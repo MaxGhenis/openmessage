@@ -104,8 +104,9 @@ func (a *App) sendGooglePayloadWithCachedMeta(
 	conversationID string,
 	buildPayload func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest,
 ) (GoogleSendDispatch, *gmproto.SendMessageResponse, error, error) {
+	session := a.BeginGoogleSendSession()
 	fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
-		return getGoogleConversationForSend(a, id)
+		return session.GetConversation(id)
 	}
 	meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
 	if err != nil {
@@ -114,10 +115,13 @@ func (a *App) sendGooglePayloadWithCachedMeta(
 	if meta.Conversation == nil {
 		return GoogleSendDispatch{}, nil, nil, fmt.Errorf("no conversation returned")
 	}
+	if !session.IsCurrent() {
+		return GoogleSendDispatch{}, nil, nil, fmt.Errorf("%w: Google client changed before send", ErrGooglePreDispatch)
+	}
 	attempt := func(m GoogleConversationSendMeta) (GoogleSendDispatchResult, error) {
 		dispatch, resp, sendErr := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := buildPayload(m.ParticipantID, m.SIMPayload, wireTmpID)
-			return sendGoogleTextPayload(a, payload)
+			return session.SendText(payload)
 		})
 		return GoogleSendDispatchResult{Dispatch: dispatch, Response: resp}, sendErr
 	}
@@ -125,6 +129,8 @@ func (a *App) sendGooglePayloadWithCachedMeta(
 	finalRes, finalErr, aborted := RetryOnStaleGoogleMeta(
 		ctx,
 		a.GoogleConversationCache(),
+		session.Generation(),
+		session.IsCurrent,
 		conversationID,
 		meta,
 		res,

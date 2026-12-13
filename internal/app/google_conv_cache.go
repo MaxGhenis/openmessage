@@ -51,6 +51,9 @@ type storeOptions struct {
 	expectedChanges uint64
 	checkMaxKeySeq  bool
 	maxKeySeq       uint64
+	checkMaxLiveSeq bool
+	maxLiveSeq      uint64
+	isLive          bool
 	onlyIfAbsent    bool
 	updatedAt       time.Time
 }
@@ -63,6 +66,7 @@ type GoogleConversationCache struct {
 	changes    uint64
 	entries    map[string]googleConvCacheEntry
 	keySeq     map[string]uint64
+	liveSeq    map[string]uint64
 	ttl        time.Duration
 	maxEntries int
 	now        func() time.Time
@@ -290,10 +294,10 @@ func (c *GoogleConversationCache) HandleSnapshot(conv *gmproto.Conversation) {
 		return
 	}
 	if !HasGoogleSendMeta(conv) {
-		c.Invalidate(id)
+		c.invalidateLive(id)
 		return
 	}
-	c.storeKeyed(id, conv, storeOptions{})
+	c.storeKeyed(id, conv, storeOptions{isLive: true})
 }
 
 // StoreIfToken stores conv under conversationID only if the cache generation
@@ -326,12 +330,35 @@ func (c *GoogleConversationCache) bumpKeySeqLocked(id string, maxEntries int) {
 		c.version++
 		c.entries = nil
 		c.keySeq = make(map[string]uint64)
+		c.liveSeq = nil
 	}
 	c.changes++
 	c.keySeq[id] = c.changes
 }
 
+func (c *GoogleConversationCache) invalidateLive(conversationID string) {
+	if c == nil {
+		return
+	}
+	id := strings.TrimSpace(conversationID)
+	if id == "" {
+		return
+	}
+	maxEntries := c.effectiveMaxEntries()
+	c.mu.Lock()
+	delete(c.entries, id)
+	c.bumpKeySeqLocked(id, maxEntries)
+	if c.liveSeq == nil {
+		c.liveSeq = make(map[string]uint64)
+	}
+	c.liveSeq[id] = c.changes
+	c.mu.Unlock()
+}
+
 func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversation, opts storeOptions) {
+	if c == nil || conv == nil || id == "" {
+		return
+	}
 	cloned := proto.Clone(conv).(*gmproto.Conversation)
 	now := c.clock()
 	ttl := c.effectiveTTL()
@@ -361,12 +388,23 @@ func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversati
 			return
 		}
 	}
+	if opts.checkMaxLiveSeq {
+		if lastLive, ok := c.liveSeq[id]; ok && lastLive > opts.maxLiveSeq {
+			return
+		}
+	}
 	if opts.onlyIfAbsent {
 		if existing, ok := c.entries[id]; ok && existing.conv != nil && existing.version == c.version && now.Sub(existing.updatedAt) < ttl {
 			return
 		}
 	}
 	c.bumpKeySeqLocked(id, maxEntries)
+	if opts.isLive {
+		if c.liveSeq == nil {
+			c.liveSeq = make(map[string]uint64)
+		}
+		c.liveSeq[id] = c.changes
+	}
 	if c.entries == nil {
 		c.entries = make(map[string]googleConvCacheEntry)
 	}
@@ -417,6 +455,38 @@ func (c *GoogleConversationCache) Invalidate(conversationID string) {
 	c.mu.Unlock()
 }
 
+// InvalidateIfVersion removes conversationID only if the cache generation
+// still matches expectedVersion.
+func (c *GoogleConversationCache) InvalidateIfVersion(conversationID string, expectedVersion uint64) {
+	if c == nil {
+		return
+	}
+	id := strings.TrimSpace(conversationID)
+	if id == "" {
+		return
+	}
+	maxEntries := c.effectiveMaxEntries()
+	c.mu.Lock()
+	if c.version == expectedVersion {
+		delete(c.entries, id)
+		c.bumpKeySeqLocked(id, maxEntries)
+	}
+	c.mu.Unlock()
+}
+
+func (c *GoogleConversationCache) invalidateIfVersionAndMaxLiveSeq(id string, expectedVersion, maxLiveSeq uint64) {
+	if c == nil || id == "" {
+		return
+	}
+	maxEntries := c.effectiveMaxEntries()
+	c.mu.Lock()
+	if c.version == expectedVersion && c.liveSeq[id] <= maxLiveSeq {
+		delete(c.entries, id)
+		c.bumpKeySeqLocked(id, maxEntries)
+	}
+	c.mu.Unlock()
+}
+
 // InvalidateAll bumps the cache generation and drops all cached entries.
 func (c *GoogleConversationCache) InvalidateAll() {
 	if c == nil {
@@ -427,6 +497,24 @@ func (c *GoogleConversationCache) InvalidateAll() {
 	c.changes++
 	c.entries = nil
 	c.keySeq = nil
+	c.liveSeq = nil
+	c.mu.Unlock()
+}
+
+// InvalidateAllIfVersion bumps the cache generation and drops all cached entries
+// only if the cache generation still matches expectedVersion.
+func (c *GoogleConversationCache) InvalidateAllIfVersion(expectedVersion uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.version == expectedVersion {
+		c.version++
+		c.changes++
+		c.entries = nil
+		c.keySeq = nil
+		c.liveSeq = nil
+	}
 	c.mu.Unlock()
 }
 
@@ -463,7 +551,20 @@ func (c *GoogleConversationCache) ResolveWith(
 	return meta, nil
 }
 
-func (c *GoogleConversationCache) lookupNewerInGeneration(id string, expectedVer, startSeq uint64) (GoogleConversationSendMeta, bool) {
+func (c *GoogleConversationCache) refreshToken(id string) (version, liveSeq uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.RLock()
+	version = c.version
+	if id != "" {
+		liveSeq = c.liveSeq[id]
+	}
+	c.mu.RUnlock()
+	return version, liveSeq
+}
+
+func (c *GoogleConversationCache) lookupNewerLiveInGeneration(id string, expectedVer, startLiveSeq uint64) (GoogleConversationSendMeta, bool) {
 	if c == nil || id == "" {
 		return GoogleConversationSendMeta{}, false
 	}
@@ -471,7 +572,7 @@ func (c *GoogleConversationCache) lookupNewerInGeneration(id string, expectedVer
 	ttl := c.effectiveTTL()
 
 	c.mu.RLock()
-	if c.version != expectedVer || c.keySeq[id] == startSeq {
+	if c.version != expectedVer || c.liveSeq[id] <= startLiveSeq {
 		c.mu.RUnlock()
 		return GoogleConversationSendMeta{}, false
 	}
@@ -487,28 +588,51 @@ func (c *GoogleConversationCache) lookupNewerInGeneration(id string, expectedVer
 // RefreshOnStaleSend invalidates cached metadata for conversationID, fetches a
 // fresh snapshot once, and reports whether participant ID or SIM payload
 // changed compared to prev. If a live update in the same cache generation
-// populated a newer entry while fetch was in flight, that newer entry is
-// preferred over the fetch result.
+// populated a newer entry while fetch was in flight, that newer live entry is
+// preferred over the fetch result; otherwise the fetch result is used and cached
+// when routing changed.
 func (c *GoogleConversationCache) RefreshOnStaleSend(
 	ctx context.Context,
 	conversationID string,
 	prev GoogleConversationSendMeta,
 	fetch func(context.Context, string) (*gmproto.Conversation, error),
 ) (refreshed GoogleConversationSendMeta, changed bool, err error) {
+	return c.refreshOnStaleSend(ctx, conversationID, prev, false, 0, fetch)
+}
+
+func (c *GoogleConversationCache) refreshOnStaleSend(
+	ctx context.Context,
+	conversationID string,
+	prev GoogleConversationSendMeta,
+	pinVersion bool,
+	expectedVersion uint64,
+	fetch func(context.Context, string) (*gmproto.Conversation, error),
+) (refreshed GoogleConversationSendMeta, changed bool, err error) {
 	id := strings.TrimSpace(conversationID)
-	c.Invalidate(id)
+	if pinVersion {
+		c.InvalidateIfVersion(id, expectedVersion)
+	} else {
+		c.Invalidate(id)
+	}
 	if fetch == nil {
 		return GoogleConversationSendMeta{}, false, nil
 	}
-	startVer, startSeq := c.Token(id)
+	startVer, startLiveSeq := c.refreshToken(id)
+	if pinVersion && startVer != expectedVersion {
+		return GoogleConversationSendMeta{}, false, nil
+	}
 	conv, err := fetch(ctx, id)
 	if err != nil {
 		if IsGoogleAccountSwitchError(err) {
-			c.InvalidateAll()
+			if pinVersion {
+				c.InvalidateAllIfVersion(expectedVersion)
+			} else {
+				c.InvalidateAll()
+			}
 		}
 		return GoogleConversationSendMeta{}, false, err
 	}
-	if live, ok := c.lookupNewerInGeneration(id, startVer, startSeq); ok {
+	if live, ok := c.lookupNewerLiveInGeneration(id, startVer, startLiveSeq); ok {
 		changed = live.ParticipantID != prev.ParticipantID || !proto.Equal(live.SIMPayload, prev.SIMPayload)
 		return live, changed, nil
 	}
@@ -518,7 +642,14 @@ func (c *GoogleConversationCache) RefreshOnStaleSend(
 	refreshed = NewGoogleConversationSendMeta(conv, false)
 	changed = refreshed.ParticipantID != prev.ParticipantID || !proto.Equal(refreshed.SIMPayload, prev.SIMPayload)
 	if changed && (refreshed.ParticipantID != "" || refreshed.SIMPayload != nil) {
-		c.StoreIfToken(id, conv, startVer, startSeq)
+		c.storeKeyed(id, conv, storeOptions{
+			checkVersion:    true,
+			expectedVersion: startVer,
+			checkMaxLiveSeq: true,
+			maxLiveSeq:      startLiveSeq,
+		})
+	} else if !changed {
+		c.invalidateIfVersionAndMaxLiveSeq(id, startVer, startLiveSeq)
 	}
 	return refreshed, changed, nil
 }
@@ -536,12 +667,16 @@ func IsGoogleRefreshAbortError(err error) bool {
 
 // RetryOnStaleGoogleMeta performs at most one fallback refresh+retry when a
 // send using cached metadata is definitively rejected (e.g. due to a stale
-// SIM payload or participant ID). Any rejection always invalidates the cache
-// entry for conversationID. If onRefreshError returns true, retry stops and
-// returns the refresh error with aborted=true.
+// SIM payload or participant ID). Any rejection invalidates the cache entry for
+// conversationID within expectedVersion. When sessionCurrent reports that the
+// client or cache generation changed, retry stops and returns the original
+// refusal. If onRefreshError returns true, retry stops and returns the refresh
+// error with aborted=true.
 func RetryOnStaleGoogleMeta[R any](
 	ctx context.Context,
 	cache *GoogleConversationCache,
+	expectedVersion uint64,
+	sessionCurrent func() bool,
 	conversationID string,
 	meta GoogleConversationSendMeta,
 	result R,
@@ -552,30 +687,43 @@ func RetryOnStaleGoogleMeta[R any](
 	retrySend func(GoogleConversationSendMeta) (R, error),
 	onRefreshError func(error) bool,
 ) (finalResult R, finalErr error, aborted bool) {
+	isSessionCurrent := func() bool {
+		if sessionCurrent != nil && !sessionCurrent() {
+			return false
+		}
+		return cache == nil || cache.Version() == expectedVersion
+	}
 	if sendErr != nil {
 		if IsGoogleAccountSwitchError(sendErr) {
-			cache.InvalidateAll()
+			cache.InvalidateAllIfVersion(expectedVersion)
 		} else {
-			cache.Invalidate(conversationID)
+			cache.InvalidateIfVersion(conversationID, expectedVersion)
 		}
 		return result, sendErr, false
 	}
 	if isRejected == nil || !isRejected(result) {
 		return result, sendErr, false
 	}
-	cache.Invalidate(conversationID)
+	if !isSessionCurrent() {
+		cache.InvalidateIfVersion(conversationID, expectedVersion)
+		return result, sendErr, false
+	}
+	cache.InvalidateIfVersion(conversationID, expectedVersion)
 	if !meta.FromCache || fetch == nil || retrySend == nil {
 		return result, sendErr, false
 	}
-	refreshed, changed, refreshErr := cache.RefreshOnStaleSend(ctx, conversationID, meta, fetch)
+	refreshed, changed, refreshErr := cache.refreshOnStaleSend(ctx, conversationID, meta, true, expectedVersion, fetch)
 	if refreshErr != nil {
+		if !isSessionCurrent() && (ctx == nil || ctx.Err() == nil) {
+			return result, sendErr, false
+		}
 		if onRefreshError != nil && onRefreshError(refreshErr) {
 			var zero R
 			return zero, refreshErr, true
 		}
 		return result, sendErr, false
 	}
-	if !changed {
+	if !changed || !isSessionCurrent() {
 		return result, sendErr, false
 	}
 	if ctx != nil {
@@ -586,27 +734,30 @@ func RetryOnStaleGoogleMeta[R any](
 	}
 	if beforeRetry != nil {
 		if err := beforeRetry(refreshed); err != nil {
-			cache.Invalidate(conversationID)
+			cache.InvalidateIfVersion(conversationID, expectedVersion)
 			var zero R
 			return zero, err, true
 		}
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			cache.Invalidate(conversationID)
+			cache.InvalidateIfVersion(conversationID, expectedVersion)
 			var zero R
 			return zero, err, true
 		}
 	}
+	if !isSessionCurrent() {
+		return result, sendErr, false
+	}
 	retryResult, retryErr := retrySend(refreshed)
 	if retryErr != nil {
 		if IsGoogleAccountSwitchError(retryErr) {
-			cache.InvalidateAll()
+			cache.InvalidateAllIfVersion(expectedVersion)
 		} else {
-			cache.Invalidate(conversationID)
+			cache.InvalidateIfVersion(conversationID, expectedVersion)
 		}
 	} else if isRejected(retryResult) {
-		cache.Invalidate(conversationID)
+		cache.InvalidateIfVersion(conversationID, expectedVersion)
 	}
 	return retryResult, retryErr, false
 }

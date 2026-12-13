@@ -11,32 +11,120 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
 var (
-	getGoogleConversationForSend = func(a *App, conversationID string) (*gmproto.Conversation, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(ErrNotConnected)
-		}
-		return cli.GM.GetConversation(context.Background(), conversationID)
-	}
-	sendGoogleTextPayload = func(a *App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(ErrNotConnected)
-		}
-		return cli.GM.SendMessage(context.Background(), payload)
-	}
-	uploadGoogleMedia = func(a *App, data []byte, filename, mime string) (*gmproto.MediaContent, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(ErrNotConnected)
-		}
-		return cli.GM.UploadMedia(context.Background(), data, filename, mime)
-	}
+	// Test-only overrides for Google send operations when tests don't install
+	// a mock *client.Client on App. Production paths capture the client and cache
+	// generation once via BeginGoogleSendSession and keep using that client.
+	getGoogleConversationForSend func(a *App, conversationID string) (*gmproto.Conversation, error)
+	sendGoogleTextPayload        func(a *App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+	uploadGoogleMedia            func(a *App, data []byte, filename, mime string) (*gmproto.MediaContent, error)
 )
+
+// GoogleSendSession pins a single Google client pointer and cache generation
+// across a multi-step send (upload, lookup, send, and stale-SIM retry) so a
+// phone or session switch mid-operation never mixes phones or resends to a
+// newly connected device.
+type GoogleSendSession struct {
+	app        *App
+	cli        *client.Client
+	generation uint64
+}
+
+// BeginGoogleSendSession atomically captures the current Google client and
+// conversation cache generation.
+func (a *App) BeginGoogleSendSession() GoogleSendSession {
+	if a == nil {
+		return GoogleSendSession{}
+	}
+	a.clientMu.RLock()
+	cli := a.Client
+	gen := a.googleConvCache.Version()
+	a.clientMu.RUnlock()
+	return GoogleSendSession{
+		app:        a,
+		cli:        cli,
+		generation: gen,
+	}
+}
+
+// Client returns the Google client captured when the session started.
+func (s GoogleSendSession) Client() *client.Client {
+	return s.cli
+}
+
+// Generation returns the cache generation captured when the session started.
+func (s GoogleSendSession) Generation() uint64 {
+	return s.generation
+}
+
+// IsCurrent reports whether both the App's Google client and cache generation
+// still match what was captured at the start of this session.
+func (s GoogleSendSession) IsCurrent() bool {
+	if s.app == nil {
+		return true
+	}
+	s.app.clientMu.RLock()
+	same := s.app.Client == s.cli && s.app.googleConvCache.Version() == s.generation
+	s.app.clientMu.RUnlock()
+	return same
+}
+
+func (s GoogleSendSession) GetConversation(conversationID string) (*gmproto.Conversation, error) {
+	if getGoogleConversationForSend != nil {
+		return getGoogleConversationForSend(s.app, conversationID)
+	}
+	if s.cli == nil {
+		return nil, fmt.Errorf(ErrNotConnected)
+	}
+	return s.cli.GM.GetConversation(context.Background(), conversationID)
+}
+
+func (s GoogleSendSession) SendText(payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	if sendGoogleTextPayload != nil {
+		return sendGoogleTextPayload(s.app, payload)
+	}
+	if s.cli == nil {
+		return nil, fmt.Errorf(ErrNotConnected)
+	}
+	return s.cli.GM.SendMessage(context.Background(), payload)
+}
+
+func (s GoogleSendSession) UploadMedia(data []byte, filename, mime string) (*gmproto.MediaContent, error) {
+	if uploadGoogleMedia != nil {
+		return uploadGoogleMedia(s.app, data, filename, mime)
+	}
+	if s.cli == nil {
+		return nil, fmt.Errorf(ErrNotConnected)
+	}
+	return s.cli.GM.UploadMedia(context.Background(), data, filename, mime)
+}
+
+// LookupConversation performs a fresh GetConversation call with the pinned
+// client, updating the shared cache within this session's generation if the
+// response carries routing metadata.
+func (s GoogleSendSession) LookupConversation(conversationID string) (GoogleConversationSendMeta, error) {
+	id := strings.TrimSpace(conversationID)
+	cache := s.app.GoogleConversationCache()
+	startVer, startSeq := cache.Token(id)
+	conv, err := s.GetConversation(id)
+	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			cache.InvalidateAllIfVersion(s.generation)
+		}
+		return GoogleConversationSendMeta{}, err
+	}
+	if conv == nil {
+		return GoogleConversationSendMeta{}, nil
+	}
+	if HasGoogleSendMeta(conv) {
+		cache.StoreIfToken(id, conv, startVer, startSeq)
+	}
+	return NewGoogleConversationSendMeta(conv, false), nil
+}
 
 // ErrNotConnected is the error message returned when an operation requires
 // a Google Messages connection but one is not established.

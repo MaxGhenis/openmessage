@@ -160,6 +160,10 @@ func (a *App) fetchGoogleAvatarCandidate(candidate db.ContactAvatarCandidate) {
 		return gm.GetParticipantThumbnail(identifier)
 	}()
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+			return
+		}
 		a.Logger.Debug().
 			Err(err).
 			Str("avatar_source", avatarCandidateLogSource(candidate)).

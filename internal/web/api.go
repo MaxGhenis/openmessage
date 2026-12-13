@@ -287,9 +287,33 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return c.GM.GetConversation(fetchCtx, id)
 		})
 	}
+	lookupGoogleConvFresh := func(ctx context.Context, c *client.Client, convID string) (app.GoogleConversationSendMeta, error) {
+		cache := activeConvCache(c)
+		startVer, startSeq := cache.Token(convID)
+		conv, err := c.GM.GetConversation(ctx, convID)
+		if err != nil {
+			if app.IsGoogleAccountSwitchError(err) {
+				cache.InvalidateAllIfVersion(startVer)
+			}
+			return app.GoogleConversationSendMeta{}, err
+		}
+		if conv != nil && app.HasGoogleSendMeta(conv) {
+			cache.StoreIfToken(convID, conv, startVer, startSeq)
+		}
+		return app.NewGoogleConversationSendMeta(conv, false), nil
+	}
+	webSessionCurrent := func(c *client.Client, startGen uint64) func() bool {
+		return func() bool {
+			if opts.Client != nil && getClient() != c {
+				return false
+			}
+			return activeConvCache(c).Version() == startGen
+		}
+	}
 	retryGoogleWebSend := func(
 		ctx context.Context,
 		c *client.Client,
+		startGen uint64,
 		convID string,
 		meta app.GoogleConversationSendMeta,
 		dispatch app.GoogleSendDispatch,
@@ -300,6 +324,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		res, finalErr, aborted := app.RetryOnStaleGoogleMeta(
 			ctx,
 			activeConvCache(c),
+			startGen,
+			webSessionCurrent(c, startGen),
 			convID,
 			meta,
 			app.GoogleSendDispatchResult{Dispatch: dispatch, Response: resp},
@@ -910,11 +936,28 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
+		startGen := activeConvCache(cli).Version()
+
+		var (
+			meta app.GoogleConversationSendMeta
+			err  error
+		)
+		if idempotencyKey != "" {
+			meta, err = lookupGoogleConvFresh(ctx, cli, convID)
+			if err != nil {
+				if !markGoogleAuthExpired(err) {
+					recordGoogleSendError(err)
+				}
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+				return
+			}
+		}
 
 		media, err := uploadGoogleMediaWeb(ctx, cli, data, filename, mimeType)
 		if err != nil {
 			if app.IsGoogleAccountSwitchError(err) {
-				activeConvCache(cli).InvalidateAll()
+				activeConvCache(cli).InvalidateAllIfVersion(startGen)
 			}
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -924,14 +967,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		meta, err := resolveGoogleConv(ctx, cli, convID)
-		if err != nil {
-			if !markGoogleAuthExpired(err) {
-				recordGoogleSendError(err)
+		if idempotencyKey == "" {
+			meta, err = resolveGoogleConv(ctx, cli, convID)
+			if err != nil {
+				if !markGoogleAuthExpired(err) {
+					recordGoogleSendError(err)
+				}
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+				return
 			}
-			releaseIdempotentSend(idempotencyKey)
-			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
-			return
 		}
 
 		logger.Info().
@@ -958,7 +1003,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			})
 		}
 		dispatch, resp, err := attemptMedia(meta)
-		dispatch, resp, err, refreshAborted := retryGoogleWebSend(ctx, cli, convID, meta, dispatch, resp, err, attemptMedia)
+		dispatch, resp, err, refreshAborted := retryGoogleWebSend(ctx, cli, startGen, convID, meta, dispatch, resp, err, attemptMedia)
 		if refreshAborted {
 			handleGoogleWebRefreshAbort(w, idempotencyKey, err)
 			return
@@ -2019,8 +2064,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
-		// Fetch conversation to get SIM and participant info (using warm cache when available)
-		meta, err := resolveGoogleConv(r.Context(), cli, req.ConversationID)
+		startGen := activeConvCache(cli).Version()
+		// Fetch conversation to get SIM and participant info (always fresh on keyed
+		// sends so an offline phone releases the key before SendMessage; unkeyed
+		// sends use the warm cache).
+		var meta app.GoogleConversationSendMeta
+		if idempotencyKey != "" {
+			meta, err = lookupGoogleConvFresh(r.Context(), cli, req.ConversationID)
+		} else {
+			meta, err = resolveGoogleConv(r.Context(), cli, req.ConversationID)
+		}
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2051,7 +2104,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			})
 		}
 		dispatch, resp, err := attemptText(meta)
-		dispatch, resp, err, refreshAborted := retryGoogleWebSend(r.Context(), cli, req.ConversationID, meta, dispatch, resp, err, attemptText)
+		dispatch, resp, err, refreshAborted := retryGoogleWebSend(r.Context(), cli, startGen, req.ConversationID, meta, dispatch, resp, err, attemptText)
 		if refreshAborted {
 			handleGoogleWebRefreshAbort(w, idempotencyKey, err)
 			return
@@ -2419,6 +2472,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			rc.Close()
 		}
 		if err != nil {
+			if app.IsGoogleAccountSwitchError(err) {
+				activeConvCache(cli).InvalidateAll()
+			}
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("download media", err), 502)
 			return
@@ -2479,6 +2535,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
+		startGen := activeConvCache(cli).Version()
 
 		// Get SIM payload from conversation (using warm cache when available)
 		var meta app.GoogleConversationSendMeta
@@ -2509,6 +2566,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			resp, err, aborted = app.RetryOnStaleGoogleMeta(
 				r.Context(),
 				activeConvCache(cli),
+				startGen,
+				webSessionCurrent(cli, startGen),
 				req.ConversationID,
 				meta,
 				resp,
@@ -2535,7 +2594,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		if err != nil {
 			if app.IsGoogleAccountSwitchError(err) {
-				activeConvCache(cli).InvalidateAll()
+				activeConvCache(cli).InvalidateAllIfVersion(startGen)
 			}
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
@@ -3141,21 +3200,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// claim so a silent phone or daemon exit during lookup (or routing
 		// refresh) cannot strand a "sending" / "failed" claim returning 409
 		// indefinitely.
-		startVer, startSeq := activeConvCache(cli).Token(draft.ConversationID)
-		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
+		meta, err := lookupGoogleConvFresh(r.Context(), cli, draft.ConversationID)
 		if err != nil {
-			if app.IsGoogleAccountSwitchError(err) {
-				activeConvCache(cli).InvalidateAll()
-			}
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
 			}
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
-		}
-		meta := app.NewGoogleConversationSendMeta(conv, false)
-		if app.HasGoogleSendMeta(conv) {
-			activeConvCache(cli).StoreIfToken(draft.ConversationID, conv, startVer, startSeq)
 		}
 
 		// Use a stable tmp_-prefixed message ID independent of the internal

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -243,28 +242,34 @@ func (a *App) recordScheduledSend(msg *db.Message, err error) (*db.Message, erro
 	return msg, nil
 }
 
-// sendSMSMedia uploads and sends a Google Messages (SMS/RCS) media attachment
-// and records it locally. The SMS media payload carries no caption, so a
-// non-empty caption is sent as a follow-up text (lossless).
+// sendSMSMedia looks up the conversation, uploads, and sends a Google Messages
+// (SMS/RCS) media attachment and records it locally. The SMS media payload
+// carries no caption, so a non-empty caption is sent as a follow-up text
+// (lossless).
 func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
-	media, err := uploadGoogleMedia(a, data, filename, mime)
+	session := a.BeginGoogleSendSession()
+	meta, err := session.LookupConversation(conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("get conversation: %w", err)
+	}
+	if meta.Conversation == nil {
+		return nil, fmt.Errorf("get conversation: no conversation returned")
+	}
+	if !session.IsCurrent() {
+		return nil, fmt.Errorf("get conversation: %s", ErrNotConnected)
+	}
+	media, err := session.UploadMedia(data, filename, mime)
 	if err != nil {
 		return nil, fmt.Errorf("upload media: %w", err)
 	}
-	dispatch, resp, err, lookupErr := a.sendGooglePayloadWithCachedMeta(
-		context.Background(),
-		conversationID,
-		func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest {
-			return BuildSendMediaPayloadWithTmpID(conversationID, media, participantID, sim, wireTmpID)
-		},
-	)
-	if lookupErr != nil {
-		return nil, fmt.Errorf("get conversation: %w", lookupErr)
-	}
+	dispatch, resp, err := dispatchGoogleSessionSend(a, session, conversationID, func(wireTmpID string) *gmproto.SendMessageRequest {
+		return BuildSendMediaPayloadWithTmpID(conversationID, media, meta.ParticipantID, meta.SIMPayload, wireTmpID)
+	})
 	if err != nil {
 		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		a.GoogleConversationCache().InvalidateIfVersion(conversationID, session.Generation())
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
@@ -321,22 +326,25 @@ func (a *App) routeReady(conversationID string) bool {
 	}
 }
 
-// sendSMSText sends a Google Messages (SMS/RCS) text and records it locally.
+// sendSMSText sends a Google Messages (SMS/RCS) text after a fresh
+// GetConversation lookup and records it locally.
 func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, error) {
-	dispatch, resp, err, lookupErr := a.sendGooglePayloadWithCachedMeta(
-		context.Background(),
-		conversationID,
-		func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest {
-			return BuildSendPayloadWithTmpID(conversationID, body, replyToID, participantID, sim, wireTmpID)
-		},
-	)
-	if lookupErr != nil {
-		return nil, fmt.Errorf("get conversation: %w", lookupErr)
+	session := a.BeginGoogleSendSession()
+	meta, err := session.LookupConversation(conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("get conversation: %w", err)
 	}
+	if meta.Conversation == nil {
+		return nil, fmt.Errorf("get conversation: no conversation returned")
+	}
+	dispatch, resp, err := dispatchGoogleSessionSend(a, session, conversationID, func(wireTmpID string) *gmproto.SendMessageRequest {
+		return BuildSendPayloadWithTmpID(conversationID, body, replyToID, meta.ParticipantID, meta.SIMPayload, wireTmpID)
+	})
 	if err != nil {
 		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		a.GoogleConversationCache().InvalidateIfVersion(conversationID, session.Generation())
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
@@ -354,4 +362,26 @@ func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, 
 		msg.MessageID = resolvedID
 	}
 	return msg, nil
+}
+
+func dispatchGoogleSessionSend(
+	a *App,
+	session GoogleSendSession,
+	conversationID string,
+	buildPayload func(wireTmpID string) *gmproto.SendMessageRequest,
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	if !session.IsCurrent() {
+		return GoogleSendDispatch{}, nil, fmt.Errorf("%w: Google client changed before send", ErrGooglePreDispatch)
+	}
+	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		return session.SendText(buildPayload(wireTmpID))
+	})
+	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.GoogleConversationCache().InvalidateAllIfVersion(session.Generation())
+		} else {
+			a.GoogleConversationCache().InvalidateIfVersion(conversationID, session.Generation())
+		}
+	}
+	return dispatch, resp, err
 }

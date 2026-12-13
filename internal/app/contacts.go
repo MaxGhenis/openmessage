@@ -36,6 +36,9 @@ func (a *App) SyncGoogleContacts() (int, error) {
 	}
 	resp, err := gm.ListContacts()
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+		}
 		return 0, fmt.Errorf("list contacts: %w", err)
 	}
 	count := 0

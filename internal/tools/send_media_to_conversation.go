@@ -31,27 +31,9 @@ var (
 	sendSignalMediaMessage = func(a *app.App, conversationID string, data []byte, filename, mimeType, caption, replyToID string) (*db.Message, error) {
 		return a.SendSignalMedia(conversationID, data, filename, mimeType, caption, replyToID)
 	}
-	uploadGoogleMedia = func(a *app.App, data []byte, filename, mimeType string) (*gmproto.MediaContent, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(app.ErrNotConnected)
-		}
-		return cli.GM.UploadMedia(context.Background(), data, filename, mimeType)
-	}
-	getGoogleConversation = func(a *app.App, conversationID string) (*gmproto.Conversation, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(app.ErrNotConnected)
-		}
-		return cli.GM.GetConversation(context.Background(), conversationID)
-	}
-	sendGoogleMediaMessage = func(a *app.App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(app.ErrNotConnected)
-		}
-		return cli.GM.SendMessage(context.Background(), payload)
-	}
+	uploadGoogleMedia      func(a *app.App, data []byte, filename, mimeType string) (*gmproto.MediaContent, error)
+	getGoogleConversation  func(a *app.App, conversationID string) (*gmproto.Conversation, error)
+	sendGoogleMediaMessage func(a *app.App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 )
 
 func sendMediaToConversationTool(v2Enabled ...bool) mcp.Tool {
@@ -151,15 +133,49 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			}
 			return textResult(fmt.Sprintf("Media sent to %s (%s): %s", conversationName(conv), conversationID, filename)), nil
 		case "", "sms":
-			media, err := uploadGoogleMedia(a, data, filename, mimeType)
+			session := a.BeginGoogleSendSession()
+			uploadMedia := func() (*gmproto.MediaContent, error) {
+				if uploadGoogleMedia != nil {
+					return uploadGoogleMedia(a, data, filename, mimeType)
+				}
+				cli := session.Client()
+				if cli == nil {
+					return nil, fmt.Errorf(app.ErrNotConnected)
+				}
+				return cli.GM.UploadMedia(context.Background(), data, filename, mimeType)
+			}
+			fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
+				if getGoogleConversation != nil {
+					return getGoogleConversation(a, id)
+				}
+				cli := session.Client()
+				if cli == nil {
+					return nil, fmt.Errorf(app.ErrNotConnected)
+				}
+				return cli.GM.GetConversation(context.Background(), id)
+			}
+			sendMedia := func(payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+				if sendGoogleMediaMessage != nil {
+					return sendGoogleMediaMessage(a, payload)
+				}
+				cli := session.Client()
+				if cli == nil {
+					return nil, fmt.Errorf(app.ErrNotConnected)
+				}
+				return cli.GM.SendMessage(context.Background(), payload)
+			}
+			media, err := uploadMedia()
 			if err != nil {
+				if app.IsGoogleAccountSwitchError(err) {
+					a.GoogleConversationCache().InvalidateAllIfVersion(session.Generation())
+				}
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
 				}
 				return errorResult(fmt.Sprintf("upload media: %v", err)), nil
 			}
-			fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
-				return getGoogleConversation(a, id)
+			if !session.IsCurrent() {
+				return errorResult(fmt.Sprintf("get conversation: %s", app.ErrNotConnected)), nil
 			}
 			meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
 			if err != nil {
@@ -168,10 +184,13 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				}
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
+			if !session.IsCurrent() {
+				return errorResult(fmt.Sprintf("get conversation: %s", app.ErrNotConnected)), nil
+			}
 			attempt := func(m app.GoogleConversationSendMeta) (app.GoogleSendDispatchResult, error) {
 				d, r, sendErr := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 					payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, m.ParticipantID, m.SIMPayload, wireTmpID)
-					return sendGoogleMediaMessage(a, payload)
+					return sendMedia(payload)
 				})
 				return app.GoogleSendDispatchResult{Dispatch: d, Response: r}, sendErr
 			}
@@ -179,6 +198,8 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			finalRes, err, aborted := app.RetryOnStaleGoogleMeta(
 				ctx,
 				a.GoogleConversationCache(),
+				session.Generation(),
+				session.IsCurrent,
 				conversationID,
 				meta,
 				initialRes,

@@ -19,20 +19,8 @@ var (
 	sendSignalReactionMessage = func(a *app.App, conversationID, messageID, emoji, action string) error {
 		return a.SendSignalReaction(conversationID, messageID, emoji, action)
 	}
-	sendGoogleReaction = func(a *app.App, payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(app.ErrNotConnected)
-		}
-		return cli.GM.SendReaction(context.Background(), payload)
-	}
-	getGoogleReactionConversation = func(a *app.App, conversationID string) (*gmproto.Conversation, error) {
-		cli := a.GetClient()
-		if cli == nil {
-			return nil, fmt.Errorf(app.ErrNotConnected)
-		}
-		return cli.GM.GetConversation(context.Background(), conversationID)
-	}
+	sendGoogleReaction            func(a *app.App, payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
+	getGoogleReactionConversation func(a *app.App, conversationID string) (*gmproto.Conversation, error)
 )
 
 func reactToMessageTool(v2Enabled ...bool) mcp.Tool {
@@ -103,25 +91,48 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 				return errorResult(fmt.Sprintf("failed to send reaction: %v", err)), nil
 			}
 		case "", "sms":
+			session := a.BeginGoogleSendSession()
 			fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
-				return getGoogleReactionConversation(a, id)
+				if getGoogleReactionConversation != nil {
+					return getGoogleReactionConversation(a, id)
+				}
+				cli := session.Client()
+				if cli == nil {
+					return nil, fmt.Errorf(app.ErrNotConnected)
+				}
+				return cli.GM.GetConversation(context.Background(), id)
+			}
+			sendReact := func(payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error) {
+				if sendGoogleReaction != nil {
+					return sendGoogleReaction(a, payload)
+				}
+				cli := session.Client()
+				if cli == nil {
+					return nil, fmt.Errorf(app.ErrNotConnected)
+				}
+				return cli.GM.SendReaction(context.Background(), payload)
 			}
 			meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
 			if err != nil {
 				if app.IsGoogleAccountSwitchError(err) {
-					a.InvalidateGoogleConversationCache()
+					a.GoogleConversationCache().InvalidateAllIfVersion(session.Generation())
 				}
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
+			if !session.IsCurrent() {
+				return errorResult(fmt.Sprintf("get conversation: %s", app.ErrNotConnected)), nil
+			}
 			attempt := func(m app.GoogleConversationSendMeta) (*gmproto.SendReactionResponse, error) {
 				payload := app.BuildReactionPayload(messageID, emoji, action, m.SIMPayload)
-				return sendGoogleReaction(a, payload)
+				return sendReact(payload)
 			}
 			resp, err := attempt(meta)
 			resp, err, aborted := app.RetryOnStaleGoogleMeta(
 				ctx,
 				a.GoogleConversationCache(),
+				session.Generation(),
+				session.IsCurrent,
 				conversationID,
 				meta,
 				resp,
@@ -136,14 +147,14 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 			)
 			if aborted {
 				if app.IsGoogleAccountSwitchError(err) {
-					a.InvalidateGoogleConversationCache()
+					a.GoogleConversationCache().InvalidateAllIfVersion(session.Generation())
 				}
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
 			if err != nil {
 				if app.IsGoogleAccountSwitchError(err) {
-					a.InvalidateGoogleConversationCache()
+					a.GoogleConversationCache().InvalidateAllIfVersion(session.Generation())
 				}
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("failed to send reaction: %v", err)), nil

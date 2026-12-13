@@ -388,3 +388,63 @@ func (c *countingMediaSendClient) GetConversation(ctx context.Context, conversat
 	c.conversationCalls++
 	return c.fakeMediaSendClient.GetConversation(ctx, conversationID)
 }
+
+func TestAdapterFreshLookupPopulatesCache(t *testing.T) {
+	fake := &fakeTextSendClient{
+		conversationResult: &gmproto.Conversation{
+			ConversationID: "remote-conversation",
+			Type:           gmproto.ConversationType_RCS,
+			Participants: []*gmproto.Participant{
+				{
+					ID:         &gmproto.SmallInfo{Number: targetSelf},
+					IsMe:       true,
+					SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+				},
+				{ID: &gmproto.SmallInfo{Number: targetVic}},
+			},
+		},
+		sendResult: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
+	}
+	a := newTextSendTestAdapter(t, fake)
+	if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+		t.Fatal("expected cold cache before SendText")
+	}
+
+	if _, err := a.SendText(context.Background(), bridge.TextRequest{
+		AccountID:    "google-primary",
+		Conversation: storedThreadRef("direct", targetVic),
+		Body:         "hello",
+		RequestID:    "req-populate-1",
+	}); err != nil {
+		t.Fatalf("first SendText: %v", err)
+	}
+	meta, ok := a.googleConvCache().Lookup("remote-conversation")
+	if !ok || meta.ParticipantID != targetSelf || meta.SIMPayload.GetSIMNumber() != 1 || !meta.IsRCS {
+		t.Fatalf("cache after v2 lookup = (ok=%v, meta=%+v), want SIM=1 IsRCS=true", ok, meta)
+	}
+
+	fake.conversationResult = &gmproto.Conversation{
+		ConversationID: "remote-conversation",
+		Type:           gmproto.ConversationType_SMS,
+		Participants: []*gmproto.Participant{
+			{
+				ID:         &gmproto.SmallInfo{Number: targetSelf},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 2},
+			},
+			{ID: &gmproto.SmallInfo{Number: targetVic}},
+		},
+	}
+	if _, err := a.SendText(context.Background(), bridge.TextRequest{
+		AccountID:    "google-primary",
+		Conversation: storedThreadRef("direct", targetVic),
+		Body:         "hello 2",
+		RequestID:    "req-populate-2",
+	}); err != nil {
+		t.Fatalf("second SendText: %v", err)
+	}
+	meta2, ok := a.googleConvCache().Lookup("remote-conversation")
+	if !ok || meta2.SIMPayload.GetSIMNumber() != 2 || meta2.IsRCS {
+		t.Fatalf("cache after refreshed v2 lookup = (ok=%v, meta=%+v), want SIM=2 IsRCS=false", ok, meta2)
+	}
+}

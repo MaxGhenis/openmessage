@@ -1,9 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +17,8 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/pblite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/maxghenis/openmessage/internal/client"
@@ -249,12 +255,12 @@ func TestAppSendTextWarmCacheAndStaleSIMFallback(t *testing.T) {
 		t.Fatalf("after warm send: lookups=%d sends=%d, want 1 and 2", lookupCalls.Load(), sendCalls.Load())
 	}
 
-	// 3. Scheduler send reuses the same warm cache.
+	// 3. Scheduler send always looks up fresh metadata and updates the shared cache.
 	if _, err := a.sendSMSText("sms-warm-1", "scheduled", ""); err != nil {
 		t.Fatalf("sendSMSText: %v", err)
 	}
-	if lookupCalls.Load() != 1 || sendCalls.Load() != 3 {
-		t.Fatalf("after scheduler send: lookups=%d sends=%d, want 1 and 3", lookupCalls.Load(), sendCalls.Load())
+	if lookupCalls.Load() != 2 || sendCalls.Load() != 3 {
+		t.Fatalf("after scheduler send: lookups=%d sends=%d, want 2 and 3", lookupCalls.Load(), sendCalls.Load())
 	}
 
 	// 4. Phone switches SIM: cached send rejects, refreshes once, and retries once with SIM 2.
@@ -262,8 +268,8 @@ func TestAppSendTextWarmCacheAndStaleSIMFallback(t *testing.T) {
 	if _, _, err := a.SendTextToConversation("sms-warm-1", "after sim switch"); err != nil {
 		t.Fatalf("SendTextToConversation after SIM switch: %v", err)
 	}
-	if lookupCalls.Load() != 2 || sendCalls.Load() != 5 {
-		t.Fatalf("after stale-SIM fallback: lookups=%d sends=%d, want 2 and 5", lookupCalls.Load(), sendCalls.Load())
+	if lookupCalls.Load() != 3 || sendCalls.Load() != 5 {
+		t.Fatalf("after stale-SIM fallback: lookups=%d sends=%d, want 3 and 5", lookupCalls.Load(), sendCalls.Load())
 	}
 	if a.googleSendFailures.Load() != 0 {
 		t.Fatalf("googleSendFailures = %d, want 0 after successful fallback retry", a.googleSendFailures.Load())
@@ -273,8 +279,8 @@ func TestAppSendTextWarmCacheAndStaleSIMFallback(t *testing.T) {
 	if _, _, err := a.SendTextToConversation("sms-warm-1", "now warm on sim 2"); err != nil {
 		t.Fatalf("SendTextToConversation on refreshed cache: %v", err)
 	}
-	if lookupCalls.Load() != 2 || sendCalls.Load() != 6 {
-		t.Fatalf("after refreshed warm send: lookups=%d sends=%d, want 2 and 6", lookupCalls.Load(), sendCalls.Load())
+	if lookupCalls.Load() != 3 || sendCalls.Load() != 6 {
+		t.Fatalf("after refreshed warm send: lookups=%d sends=%d, want 3 and 6", lookupCalls.Load(), sendCalls.Load())
 	}
 }
 
@@ -691,6 +697,8 @@ func TestRefreshOnStaleSendPrefersNewerLiveUpdateAndCancelsAfterFetch(t *testing
 	res, err, aborted := RetryOnStaleGoogleMeta(
 		context.Background(),
 		cache,
+		cache.Version(),
+		nil,
 		"conv-live-newer",
 		prev,
 		GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}},
@@ -722,6 +730,8 @@ func TestRefreshOnStaleSendPrefersNewerLiveUpdateAndCancelsAfterFetch(t *testing
 	_, abortErr, aborted := RetryOnStaleGoogleMeta(
 		ctx,
 		cache,
+		cache.Version(),
+		nil,
 		"conv-cancel-after-fetch",
 		prev,
 		GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}},
@@ -751,4 +761,449 @@ func TestRefreshOnStaleSendPrefersNewerLiveUpdateAndCancelsAfterFetch(t *testing
 	if retryCalled {
 		t.Fatal("retrySend must not run when ctx cancels after fetch")
 	}
+}
+
+func newMockAppGoogleClient(
+	t *testing.T,
+	onAction func(cli *libgm.Client, reqID string, rpcData *gmproto.OutgoingRPCData),
+) *client.Client {
+	t.Helper()
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	var (
+		mu    sync.Mutex
+		gmCli *libgm.Client
+	)
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return rtFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				c := gmCli
+				mu.Unlock()
+				if onAction != nil {
+					onAction(c, out.GetData().GetRequestID(), &rpcData)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+	return &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+}
+
+func encodeAppTestReply(t *testing.T, cli *libgm.Client, reqID string, action gmproto.ActionType, msg proto.Message) *gmproto.IncomingRPCMessage {
+	t.Helper()
+	raw, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal reply: %v", err)
+	}
+	encrypted, err := cli.AuthData.RequestCrypto.Encrypt(raw)
+	if err != nil {
+		t.Fatalf("encrypt reply: %v", err)
+	}
+	respData, err := proto.Marshal(&gmproto.RPCMessageData{
+		SessionID:     reqID,
+		Action:        action,
+		EncryptedData: encrypted,
+	})
+	if err != nil {
+		t.Fatalf("marshal RPCMessageData: %v", err)
+	}
+	return &gmproto.IncomingRPCMessage{
+		ResponseID:  "resp-" + reqID,
+		BugleRoute:  gmproto.BugleRoute_DataEvent,
+		MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+		MessageData: respData,
+	}
+}
+
+func TestSharedTextHelperStopsRetryOnPhoneSwitch(t *testing.T) {
+	a := testSendApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-switch-text",
+		Name:           "Vic",
+		LastMessageTS:  time.Now().UnixMilli(),
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var phoneALookups, phoneASends, phoneBLookups, phoneBSends atomic.Int32
+	var cliB *client.Client
+	cliA := newMockAppGoogleClient(t, func(c *libgm.Client, reqID string, rpcData *gmproto.OutgoingRPCData) {
+		switch rpcData.GetAction() {
+		case gmproto.ActionType_GET_CONVERSATION:
+			phoneALookups.Add(1)
+			go c.HandleRPCMsg(encodeAppTestReply(t, c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+				Conversation: testGMConversation("conv-switch-text", "+15550001111", 1, false),
+			}))
+		case gmproto.ActionType_SEND_MESSAGE:
+			phoneASends.Add(1)
+			// Switch to phone B before phone A's refusal is processed so the retry
+			// would hit phone B if client/generation weren't pinned.
+			a.BeginGoogleGeneration(cliB)
+			go c.HandleRPCMsg(encodeAppTestReply(t, c, reqID, gmproto.ActionType_SEND_MESSAGE, &gmproto.SendMessageResponse{
+				Status: gmproto.SendMessageResponse_FAILURE_2,
+			}))
+		}
+	})
+	cliB = newMockAppGoogleClient(t, func(c *libgm.Client, reqID string, rpcData *gmproto.OutgoingRPCData) {
+		switch rpcData.GetAction() {
+		case gmproto.ActionType_GET_CONVERSATION:
+			phoneBLookups.Add(1)
+			go c.HandleRPCMsg(encodeAppTestReply(t, c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+				Conversation: testGMConversation("conv-switch-text", "+15550009999", 2, false),
+			}))
+		case gmproto.ActionType_SEND_MESSAGE:
+			phoneBSends.Add(1)
+			go c.HandleRPCMsg(encodeAppTestReply(t, c, reqID, gmproto.ActionType_SEND_MESSAGE, &gmproto.SendMessageResponse{
+				Status: gmproto.SendMessageResponse_SUCCESS,
+			}))
+		}
+	})
+
+	a.BeginGoogleGeneration(cliA)
+	a.SeedGoogleConversation(testGMConversation("conv-switch-text", "+15550001111", 1, false))
+
+	_, _, err := a.SendTextToConversation("conv-switch-text", "for Vic")
+	if err == nil || !strings.Contains(err.Error(), "FAILURE_2") {
+		t.Fatalf("expected phone A refusal FAILURE_2, got %v", err)
+	}
+	if phoneALookups.Load() != 0 || phoneASends.Load() != 1 || phoneBLookups.Load() != 0 || phoneBSends.Load() != 0 {
+		t.Fatalf("unexpected RPC counts after phone switch: A(lookups=%d sends=%d) B(lookups=%d sends=%d), want A(0,1) B(0,0)",
+			phoneALookups.Load(), phoneASends.Load(), phoneBLookups.Load(), phoneBSends.Load())
+	}
+}
+
+func TestScheduledSMSAndMediaLookUpWithWarmCacheAndRetryWhenPhoneSilent(t *testing.T) {
+	for _, kind := range []string{"text", "media"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newSchedulerTestApp(t)
+			a.SeedGoogleConversation(testGMConversation("c1", "+15550001111", 1, false))
+
+			var phoneSilent atomic.Bool
+			phoneSilent.Store(true)
+			var lookups, uploads, sends atomic.Int32
+			var sentWithSIM atomic.Int32
+
+			origGet, origSend, origUpload := getGoogleConversationForSend, sendGoogleTextPayload, uploadGoogleMedia
+			t.Cleanup(func() {
+				getGoogleConversationForSend, sendGoogleTextPayload, uploadGoogleMedia = origGet, origSend, origUpload
+			})
+			getGoogleConversationForSend = func(_ *App, conversationID string) (*gmproto.Conversation, error) {
+				lookups.Add(1)
+				if phoneSilent.Load() {
+					return nil, fmt.Errorf("unanswered request: %w", libgm.ErrPhoneNotResponding)
+				}
+				return testGMConversation(conversationID, "+15550001111", 2, false), nil
+			}
+			uploadGoogleMedia = func(_ *App, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+				uploads.Add(1)
+				return &gmproto.MediaContent{MediaID: "media-sched-1", MimeType: "image/png"}, nil
+			}
+			sendGoogleTextPayload = func(_ *App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+				sends.Add(1)
+				sentWithSIM.Store(payload.GetSIMPayload().GetSIMNumber())
+				return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+			}
+
+			if kind == "text" {
+				seedDue(t, a, "sched-silent-1")
+			} else {
+				seedDueMedia(t, a, "sched-silent-1")
+			}
+
+			// Tick 1: warm cache must NOT skip lookup; silent lookup keeps message pending for retry.
+			a.processDueScheduledMessages()
+			if lookups.Load() != 1 || uploads.Load() != 0 || sends.Load() != 0 {
+				t.Fatalf("tick 1 counts: lookups=%d uploads=%d sends=%d, want 1, 0, 0",
+					lookups.Load(), uploads.Load(), sends.Load())
+			}
+			got, err := a.Store.GetScheduledMessage("sched-silent-1")
+			if err != nil || got == nil || got.Status != db.ScheduleStatusPending || got.Attempts != 1 {
+				t.Fatalf("after silent lookup = (%+v, %v), want status=pending attempts=1", got, err)
+			}
+
+			// Tick 2: phone comes back online and the retry succeeds with fresh SIM 2.
+			phoneSilent.Store(false)
+			a.processDueScheduledMessages()
+			got2, err := a.Store.GetScheduledMessage("sched-silent-1")
+			if err != nil || got2 == nil || got2.Status != db.ScheduleStatusSent {
+				t.Fatalf("after recovery tick = (%+v, %v), want status=sent", got2, err)
+			}
+			if sends.Load() != 1 || sentWithSIM.Load() != 2 {
+				t.Fatalf("sends=%d sim=%d, want 1 and 2", sends.Load(), sentWithSIM.Load())
+			}
+		})
+	}
+}
+
+func TestRefreshOnStaleSendPrefersLiveOverNonLiveLookupAndCachesRefresh(t *testing.T) {
+	cache := NewGoogleConversationCache()
+	prev := GoogleConversationSendMeta{
+		ParticipantID: "+15550001111",
+		SIMPayload:    &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		FromCache:     true,
+	}
+	cache.Seed(testGMConversation("conv-order", "+15550001111", 1, false))
+
+	var retriedSIM int32
+	res, err, aborted := RetryOnStaleGoogleMeta(
+		context.Background(),
+		cache,
+		cache.Version(),
+		nil,
+		"conv-order",
+		prev,
+		GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}},
+		nil,
+		func(ctx context.Context, id string) (*gmproto.Conversation, error) {
+			// While the refresh is in flight, a concurrent non-live lookup caches stale SIM 1.
+			if _, rerr := cache.ResolveWith(ctx, id, func(context.Context, string) (*gmproto.Conversation, error) {
+				return testGMConversation(id, "+15550001111", 1, false), nil
+			}); rerr != nil {
+				return nil, rerr
+			}
+			return testGMConversation(id, "+15550001111", 2, true), nil
+		},
+		func(r GoogleSendDispatchResult) bool {
+			return r.Response != nil && r.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
+		},
+		nil,
+		func(m GoogleConversationSendMeta) (GoogleSendDispatchResult, error) {
+			retriedSIM = m.SIMPayload.GetSIMNumber()
+			return GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}}, nil
+		},
+		IsGoogleRefreshAbortError,
+	)
+	if aborted || err != nil || res.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		t.Fatalf("expected retry with refresh SIM 2 to succeed: res=%+v err=%v aborted=%v", res, err, aborted)
+	}
+	if retriedSIM != 2 {
+		t.Fatalf("retried with SIM %d, want 2 (must ignore non-live lookup SIM 1)", retriedSIM)
+	}
+	if cached, ok := cache.Lookup("conv-order"); !ok || cached.SIMPayload.GetSIMNumber() != 2 || !cached.IsRCS {
+		t.Fatalf("cache after refresh = ok=%v meta=%+v, want refreshed SIM 2", ok, cached)
+	}
+
+	// If refresh confirms SIM 1 is unchanged while a concurrent non-live lookup cached SIM 1,
+	// do not leave the stale entry cached.
+	cache.Seed(testGMConversation("conv-unchanged", "+15550001111", 1, false))
+	_, changed, err := cache.RefreshOnStaleSend(context.Background(), "conv-unchanged", prev, func(ctx context.Context, id string) (*gmproto.Conversation, error) {
+		_, _ = cache.ResolveWith(ctx, id, func(context.Context, string) (*gmproto.Conversation, error) {
+			return testGMConversation(id, "+15550001111", 1, false), nil
+		})
+		return testGMConversation(id, "+15550001111", 1, false), nil
+	})
+	if err != nil || changed {
+		t.Fatalf("unchanged refresh: changed=%v err=%v, want false, nil", changed, err)
+	}
+	if _, ok := cache.Lookup("conv-unchanged"); ok {
+		t.Fatal("unchanged refresh must not leave non-live stale SIM 1 in cache")
+	}
+}
+
+type accountSwitchAvatarGMClient struct {
+	*mockGMClient
+	err error
+}
+
+func (c *accountSwitchAvatarGMClient) GetParticipantThumbnail(...string) (*gmproto.GetThumbnailResponse, error) {
+	return nil, c.err
+}
+
+func (c *accountSwitchAvatarGMClient) GetContactThumbnail(...string) (*gmproto.GetThumbnailResponse, error) {
+	return nil, c.err
+}
+
+func TestAccountSwitchInCatchUpAndSyncClearsCacheWithoutListingRefill(t *testing.T) {
+	accountSwitchErr := &libgm.ResponsePayloadError{Action: gmproto.ActionType_LIST_MESSAGES, AccountSwitch: true}
+
+	t.Run("StartupBackfillOpenListing", func(t *testing.T) {
+		a := testSendApp(t)
+		a.avatarSyncClosed = true
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{
+					testGMConversation("open-1", "+15550002222", 1, false),
+					testGMConversation("open-2", "+15550003333", 2, true),
+				}},
+			},
+			fetchMsgErrors: map[string]error{
+				"open-1": accountSwitchErr,
+			},
+		}
+		a.gmClient = mock
+		if err := a.Backfill(); err == nil {
+			t.Fatal("expected Backfill error on FetchMessages AccountSwitch")
+		}
+		for _, id := range []string{"warm-other", "open-1", "open-2"} {
+			if _, ok := a.GoogleConversationCache().Lookup(id); ok {
+				t.Fatalf("cache must not hold %q after Backfill AccountSwitch", id)
+			}
+		}
+		// Even if the open listing kept calling storeConversation, its stale listing token cannot refill the cache.
+		catchUp := &googleCatchUp{
+			app:          a,
+			reason:       "startup_backfill",
+			cacheListing: GoogleConversationListingToken{version: a.GoogleConversationCache().Version() - 1, listedAt: time.Now()},
+		}
+		if err := catchUp.storeConversation(testGMConversation("open-2", "+15550003333", 2, true)); err != nil {
+			t.Fatalf("storeConversation: %v", err)
+		}
+		if _, ok := a.GoogleConversationCache().Lookup("open-2"); ok {
+			t.Fatal("open listing must not refill cache after AccountSwitch")
+		}
+	})
+
+	t.Run("RecentReconcileOpenListing", func(t *testing.T) {
+		a := testSendApp(t)
+		a.avatarSyncClosed = true
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{
+					testGMConversation("rec-1", "+15550002222", 1, false),
+					testGMConversation("rec-2", "+15550003333", 2, true),
+				}},
+			},
+			fetchMsgErrors: map[string]error{
+				"rec-1": accountSwitchErr,
+			},
+		}
+		a.gmClient = mock
+		a.reconcileRunning.Store(true)
+		a.reconcileRecentConversations("test_switch")
+		for _, id := range []string{"warm-other", "rec-1", "rec-2"} {
+			if _, ok := a.GoogleConversationCache().Lookup(id); ok {
+				t.Fatalf("cache must not hold %q after reconcile AccountSwitch", id)
+			}
+		}
+	})
+
+	t.Run("DeepBackfillMessagesAndContacts", func(t *testing.T) {
+		a := testSendApp(t)
+		a.avatarSyncClosed = true
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{
+					testGMConversation("deep-1", "+15550002222", 1, false),
+				}},
+			},
+			fetchMsgErrors: map[string]error{
+				"deep-1": accountSwitchErr,
+			},
+		}
+		a.gmClient = mock
+		a.DeepBackfill()
+		if _, ok := a.GoogleConversationCache().Lookup("warm-other"); ok {
+			t.Fatal("deep backfill FetchMessages AccountSwitch must clear whole cache")
+		}
+
+		// Phase C contact discovery errors also clear whole cache.
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+		catchUp := &googleCatchUp{
+			app:      a,
+			reason:   "deep_backfill",
+			gm:       &mockGMClient{listContactsErr: accountSwitchErr},
+			progress: &a.BackfillProgress,
+		}
+		if aborted := a.discoverFromContacts(catchUp, map[string]*gmproto.Conversation{}); !aborted {
+			t.Fatal("expected discoverFromContacts to abort on ListContacts AccountSwitch")
+		}
+		if _, ok := a.GoogleConversationCache().Lookup("warm-other"); ok {
+			t.Fatal("discoverFromContacts ListContacts AccountSwitch must clear whole cache")
+		}
+
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+		catchUp2 := &googleCatchUp{
+			app:    a,
+			reason: "deep_backfill",
+			gm: &mockGMClient{
+				contacts: []*gmproto.Contact{{Number: &gmproto.ContactNumber{Number: "+15550004444"}}},
+				getOrCreateErrs: map[string]error{
+					"+15550004444": accountSwitchErr,
+				},
+			},
+			progress: &a.BackfillProgress,
+		}
+		if aborted := a.discoverFromContacts(catchUp2, map[string]*gmproto.Conversation{}); !aborted {
+			t.Fatal("expected discoverFromContacts to abort on GetOrCreateConversation AccountSwitch")
+		}
+		if _, ok := a.GoogleConversationCache().Lookup("warm-other"); ok {
+			t.Fatal("discoverFromContacts GetOrCreateConversation AccountSwitch must clear whole cache")
+		}
+	})
+
+	t.Run("PendingMediaRefresh", func(t *testing.T) {
+		a := testSendApp(t)
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+		a.gmClient = &mockGMClient{
+			fetchMsgErrors: map[string]error{
+				"conv-pending": accountSwitchErr,
+			},
+		}
+		refreshed, resolved := a.refreshPendingMediaMessageAttempt("conv-pending", "msg-pending")
+		if refreshed || !resolved {
+			t.Fatalf("refreshPendingMediaMessageAttempt = (%v, %v), want (false, true) on AccountSwitch", refreshed, resolved)
+		}
+		if _, ok := a.GoogleConversationCache().Lookup("warm-other"); ok {
+			t.Fatal("pending media refresh AccountSwitch must clear whole cache")
+		}
+	})
+
+	t.Run("SyncGoogleContacts", func(t *testing.T) {
+		a := testSendApp(t)
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+		a.gmClient = &mockGMClient{listContactsErr: accountSwitchErr}
+		if _, err := a.SyncGoogleContacts(); err == nil {
+			t.Fatal("expected SyncGoogleContacts error on AccountSwitch")
+		}
+		if _, ok := a.GoogleConversationCache().Lookup("warm-other"); ok {
+			t.Fatal("SyncGoogleContacts AccountSwitch must clear whole cache")
+		}
+	})
+
+	t.Run("AvatarSync", func(t *testing.T) {
+		a := testSendApp(t)
+		a.SeedGoogleConversation(testGMConversation("warm-other", "+15550001111", 1, false))
+		a.gmClient = &accountSwitchAvatarGMClient{
+			mockGMClient: &mockGMClient{},
+			err:          accountSwitchErr,
+		}
+		a.fetchGoogleAvatarCandidate(db.ContactAvatarCandidate{
+			SourcePlatform: "sms",
+			ContactID:      "contact-1",
+			PhoneNumber:    "+15550009999",
+			Source:         "contacts",
+		})
+		if _, ok := a.GoogleConversationCache().Lookup("warm-other"); ok {
+			t.Fatal("avatar fetch AccountSwitch must clear whole cache")
+		}
+	})
 }

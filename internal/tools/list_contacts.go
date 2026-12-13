@@ -85,6 +85,9 @@ func fetchAndCacheContacts(a *app.App) error {
 	}
 	resp, err := cli.GM.ListContacts(context.Background())
 	if err != nil {
+		if app.IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+		}
 		return err
 	}
 	for _, c := range resp.GetContacts() {

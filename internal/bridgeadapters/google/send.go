@@ -591,6 +591,9 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 	readCtx, cancelRead := context.WithTimeout(ctx, a.lookupTimeout())
 	defer cancelRead()
 	if err := transport.MarkRead(readCtx, req.Conversation.RemoteID, messageID); err != nil {
+		if app.IsGoogleAccountSwitchError(err) {
+			a.googleConvCache().InvalidateAll()
+		}
 		if isPhoneWaitDeadline(readCtx, ctx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
 			err = fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
 		}
@@ -645,6 +648,9 @@ func (a *Adapter) DownloadMedia(
 	}
 	data, transportMIME, err := transport.DownloadMedia(ctx, decoded.mediaID, decoded.key)
 	if err != nil {
+		if app.IsGoogleAccountSwitchError(err) {
+			a.googleConvCache().InvalidateAll()
+		}
 		return bridge.MediaStream{}, a.classifyDownloadTransportError(
 			fmt.Errorf("download Google media: %w", err),
 			"google_media_download_failed",
@@ -764,6 +770,9 @@ func (a *Adapter) SendMedia(
 		cancelUpload()
 	}
 	if err != nil {
+		if app.IsGoogleAccountSwitchError(err) {
+			a.googleConvCache().InvalidateAll()
+		}
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("upload Google media: %w", err),
 			"google_media_upload_failed",

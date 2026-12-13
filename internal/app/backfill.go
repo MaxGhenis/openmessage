@@ -110,6 +110,10 @@ func (a *App) Backfill() error {
 
 		msgResp, err := catchUp.gm.FetchMessages(conv.GetConversationID(), 20, nil)
 		if err != nil {
+			if IsGoogleAccountSwitchError(err) {
+				a.InvalidateGoogleConversationCache()
+				return fmt.Errorf("fetch messages %s: %w", conv.GetConversationID(), err)
+			}
 			if a.HandleGoogleAuthExpiredError(err) {
 				return fmt.Errorf("fetch messages %s: %w", conv.GetConversationID(), err)
 			}
@@ -335,6 +339,9 @@ func (a *App) paginateFolder(
 		resp, err := catchUp.gm.ListConversationsWithCursor(100, folder, cursor)
 		a.recordGoogleListPull(catchUp.token, catchUp.reason, folder, cursor == nil, resp, err)
 		if err != nil {
+			if IsGoogleAccountSwitchError(err) {
+				a.InvalidateGoogleConversationCache()
+			}
 			if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "folders", fmt.Sprintf("list %s: %v", folder.String(), err)) {
 				return found, true
 			}
@@ -469,6 +476,11 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 		resp, err := catchUp.gm.FetchMessages(convID, 50, cursor)
 		if err != nil {
+			if IsGoogleAccountSwitchError(err) {
+				a.InvalidateGoogleConversationCache()
+				recordErr(fmt.Errorf("fetch messages %s: %w", convID, err))
+				return total, true, err
+			}
 			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
 				return total, true, err
 			}
@@ -641,6 +653,11 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 	}
 	contactsResp, err := catchUp.gm.ListContacts()
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+			a.BackfillProgress.addError(fmt.Sprintf("list contacts: %v", err))
+			return true
+		}
 		if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "contacts", fmt.Sprintf("list contacts: %v", err)) {
 			return true
 		}
@@ -674,6 +691,11 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 			},
 		})
 		if err != nil {
+			if IsGoogleAccountSwitchError(err) {
+				a.InvalidateGoogleConversationCache()
+				a.BackfillProgress.addError(fmt.Sprintf("get or create conversation %s: %v", phone, err))
+				return true
+			}
 			if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "contacts", fmt.Sprintf("get or create conversation %s: %v", phone, err)) {
 				return true
 			}
@@ -867,6 +889,10 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 
 		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
 		if err != nil {
+			if IsGoogleAccountSwitchError(err) {
+				a.InvalidateGoogleConversationCache()
+				return false, true
+			}
 			if a.HandleGoogleAuthExpiredError(err) {
 				return false, true
 			}
@@ -935,6 +961,10 @@ func (a *App) refreshPendingMediaMessageAttempt(convID, messageID string) (bool,
 		}
 		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
 		if err != nil {
+			if IsGoogleAccountSwitchError(err) {
+				a.InvalidateGoogleConversationCache()
+				return false, true
+			}
 			if a.HandleGoogleAuthExpiredError(err) {
 				return false, true
 			}
