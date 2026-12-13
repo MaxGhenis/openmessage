@@ -7283,10 +7283,6 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   let legacyMediaSent = false;
   let legacySentTS = Date.now();
   let echoPhase = 0;
-  let slowSendMode = false;
-  let slowSendEchoReady = false;
-  let slowSendTS = 0;
-  let releaseSlowSend = null;
 
   await page.addInitScript(() => {
     try {
@@ -7308,16 +7304,6 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     }),
   }));
   await page.route('**/api/send-media', async route => {
-    if (slowSendMode) {
-      slowSendTS = Date.now();
-      await new Promise(resolve => { releaseSlowSend = resolve; });
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'SENT', success: true }),
-      });
-      return;
-    }
     legacyMediaSent = true;
     legacySentTS = Date.now();
     echoPhase = 1;
@@ -7363,18 +7349,6 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
         MimeType: 'image/png',
       });
     }
-    if (slowSendEchoReady) {
-      messages.push({
-        MessageID: 'e2e-slow-send-echo',
-        ConversationID: rachelConvoID,
-        Body: '',
-        IsFromMe: true,
-        TimestampMS: slowSendTS - 2500,
-        Status: 'SENT',
-        MediaID: 'e2e-slow-send-echo',
-        MimeType: 'image/png',
-      });
-    }
     await route.fulfill({ response, json: messages });
   });
   await page.route(/\/api\/media\/e2e-other-device-photo(\?|$)/, async route => {
@@ -7385,13 +7359,6 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     });
   });
   await page.route(/\/api\/media\/e2e-legacy-google-echo(\?|$)/, async route => {
-    await route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'image/png', 'Content-Length': String(swapPng.length) },
-      body: swapPng,
-    });
-  });
-  await page.route(/\/api\/media\/e2e-slow-send-echo(\?|$)/, async route => {
     await route.fulfill({
       status: 200,
       headers: { 'Content-Type': 'image/png', 'Content-Length': String(swapPng.length) },
@@ -7454,60 +7421,181 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     await expect(legacyTmpMsg).toHaveCount(0);
     await expect(overlay).toBeVisible();
 
-    // Next poll delivers the actual legacy Google echo at acceptance time; Pass 2 must rebind trigger focus to it.
+    // Next poll delivers the legacy Google echo with no returned message_id and a non-matching MediaID;
+    // without an explicit ID or exact MediaID match, Pass 2 leaves the viewer unbound without focusing either photo.
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     const echoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-legacy-google-echo"]');
     const echoImg = echoMsg.locator('.msg-media img');
     await expect(echoImg).toBeAttached({ timeout: 10_000 });
     await echoMsg.scrollIntoViewIfNeeded();
     await expect(echoImg).toBeVisible({ timeout: 10_000 });
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(legacyTmpID);
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
-    await expect(echoImg).toBeFocused();
+    await expect(echoImg).not.toBeFocused();
     await expect(otherPhotoImg).not.toBeFocused();
-
-    // (e) Slow /api/send-media upload where HTTP acceptance finishes >5s after send start:
-    // Pass 2 uses send-start timestamp so a post-acceptance echo stamped near dispatch still matches.
-    slowSendMode = true;
-    await page.locator('#file-input').setInputFiles({
-      name: 'legacy-google-slow.png',
-      mimeType: 'image/png',
-      buffer: swapPng,
-    });
-    await page.locator('#send-btn').click();
-    const slowTmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
-    const slowTmpImg = slowTmpMsg.locator('.msg-media img[src^="blob:"]');
-    await expect(slowTmpMsg).toBeAttached();
-    await slowTmpMsg.scrollIntoViewIfNeeded();
-    await expect(slowTmpImg).toBeVisible();
-    await expect.poll(() => slowSendTS).toBeGreaterThan(0);
-
-    await slowTmpImg.focus();
-    await slowTmpImg.press('Enter');
-    await expect(overlay).toBeVisible();
-
-    // Hold the HTTP response >5s past the echo timestamp (slowSendTS - 2500) so an acceptance-only bound would fail.
-    await page.waitForTimeout(3500);
-    slowSendEchoReady = true;
-    releaseSlowSend();
-    const slowEchoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-slow-send-echo"]');
-    const slowEchoImg = slowEchoMsg.locator('.msg-media img');
-    await expect(slowEchoImg).toBeAttached({ timeout: 10_000 });
-    await slowEchoMsg.scrollIntoViewIfNeeded();
-    await expect(slowEchoImg).toBeVisible({ timeout: 10_000 });
-    await expect(slowTmpMsg).toHaveCount(0, { timeout: 10_000 });
-    await expect(overlay).toBeVisible();
-
-    await page.keyboard.press('Escape');
-    await expect(overlay).toHaveCount(0);
-    await expect(slowEchoImg).toBeFocused();
   } finally {
-    if (releaseSlowSend) releaseSlowSend();
     await page.evaluate(() => {
       window.localStorage.removeItem('e2e_offline');
       window.dispatchEvent(new Event('online'));
     });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('Pass 2 rebinds fullscreen trigger on exact MediaID match even after tmp_ drops alongside competing video', async ({ page }) => {
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  const baseTS = Date.now();
+  let phase = 'tmp';
+  let probe404Count = 0;
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages-around`), async route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('message_id') === 'tmp_exact_media_a') {
+      probe404Count += 1;
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    if (phase === 'tmp') {
+      messages.push({
+        MessageID: 'tmp_exact_media_a',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: baseTS + 100,
+        Status: 'OUTGOING_SENDING',
+        MediaID: 'e2e-shared-media-id-a',
+        MimeType: 'video/webm',
+      });
+    } else {
+      messages.push({
+        MessageID: 'e2e-exact-competing-b',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: baseTS + 200,
+        Status: 'SENT',
+        MediaID: 'e2e-exact-competing-b',
+        MimeType: 'video/webm',
+      });
+      if (phase === 'echo_a') {
+        messages.push({
+          MessageID: 'e2e-exact-echo-a',
+          ConversationID: rachelConvoID,
+          Body: '',
+          IsFromMe: true,
+          TimestampMS: baseTS + 300,
+          Status: 'SENT',
+          MediaID: 'e2e-shared-media-id-a',
+          MimeType: 'video/webm',
+        });
+      }
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/(tmp_exact_media_a|e2e-exact-(competing-b|echo-a))(\?|$)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id="tmp_exact_media_a"]');
+    const tmpVideo = tmpMsg.locator('.msg-media video');
+    await expect(tmpVideo).toBeVisible();
+    await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+
+    const box = await tmpVideo.boundingBox();
+    await tmpVideo.click({
+      position: { x: Math.round(box.width / 2), y: Math.round(box.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+    const fsVideo = overlay.locator('video');
+    await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+    await fsVideo.evaluate(el => {
+      el.pause();
+      el.currentTime = 0.25;
+    });
+
+    // tmp_A drops while only competing video B is present -> viewer stays unbound via _pendingTmpMedia.
+    phase = 'b_only';
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-exact-competing-b"] .msg-media video');
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
+    await expect(tmpMsg).toHaveCount(0);
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe('tmp_exact_media_a');
+
+    // Canonical echo A arrives with the exact MediaID -> Pass 2 rebinds, seeks A on Escape, leaves B at 0.
+    phase = 'echo_a';
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-exact-echo-a"] .msg-media video');
+    await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => overlay.evaluate(el => el._triggerMsgID)).toBe('e2e-exact-echo-a');
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect.poll(() => echoAVideo.evaluate(el => el.currentTime)).toBeCloseTo(0.25, 1);
+    expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+    expect(probe404Count).toBe(0);
+  } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
@@ -7653,21 +7741,22 @@ test('legacy media echo cache does not rebind fullscreen trigger to a later same
       el.currentTime = 0.25;
     });
 
-    // Poll 1: A's own echo renders mid-send while tmp_ row is still visible.
+    // Poll 1: A's echo renders mid-send while tmp_ row is still visible.
     showEchoA = true;
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-ambiguous-echo-a"] .msg-media video');
     await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
     await expect(tmpMsg).toHaveCount(1);
 
-    // Poll 2: a second same-kind video B arrives from phone before tmp_ settles.
+    // Upload finishes without returning message_id; tmp_ settles and leaves the viewer unbound.
+    releaseSlowSend();
+    await expect(tmpMsg).toHaveCount(0, { timeout: 10_000 });
+
+    // Poll 2: a later video B arrives within 2 minutes after acceptance; viewer must stay unbound without seeking B.
     showEchoB = true;
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     const echoBVideo = page.locator('#messages-area .msg[data-msg-id="e2e-ambiguous-echo-b"] .msg-media video');
     await expect(echoBVideo).toBeVisible({ timeout: 10_000 });
-
-    releaseSlowSend();
-    await expect(tmpMsg).toHaveCount(0, { timeout: 10_000 });
     await expect(overlay).toBeVisible();
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
@@ -7897,7 +7986,7 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
   }
 });
 
-test('Pass 2 counts out-of-window unbaselined echoes and refuses rebind to another video', async ({ page }) => {
+test('Pass 2 leaves viewer unbound when first post-acceptance page holds competing video B and slow-clock echo A', async ({ page }) => {
   await openConversation(page, 'Rachel Green');
 
   const rachelConvoID = await page.evaluate(async () => {
@@ -8038,19 +8127,14 @@ test('Pass 2 counts out-of-window unbaselined echoes and refuses rebind to anoth
       el.currentTime = 0.25;
     });
 
-    // Poll 1: A's echo arrives outside the timestamp window (-8s), outside the dispatch snapshot.
+    // First page after acceptance holds both A's slow-clock echo (-8s) and competing video B (+200ms).
     showEchoA = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-out-of-window-echo-a"] .msg-media video');
-    await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
-
-    // Poll 2: another phone video B arrives inside the window (+200ms). Pass 2 must count A too and refuse B.
     showVideoB = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-in-window-video-b"] .msg-media video');
-    await expect(videoB).toBeVisible({ timeout: 10_000 });
-
     releaseSlowSend();
+    const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-out-of-window-echo-a"] .msg-media video');
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-in-window-video-b"] .msg-media video');
+    await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
     await expect(tmpMsg).toHaveCount(0, { timeout: 10_000 });
     await expect(overlay).toBeVisible();
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
@@ -8224,7 +8308,6 @@ test('Pass 2 skips legacy echo rebind when dispatch snapshot is missing', async 
     await expect(overlay).toHaveCount(0);
     expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
   } finally {
-    if (releaseSlowSend) releaseSlowSend();
     await page.evaluate(() => {
       window.localStorage.removeItem('e2e_offline');
       window.dispatchEvent(new Event('online'));
@@ -8464,7 +8547,7 @@ test('off-window queued video uses acceptedTempMessageIDs before legacy echo mat
   }
 });
 
-test('Pass 2 skips legacy rebind while off-window settling entry stays in loadedMessages and counts off-window echoes', async ({ page }) => {
+test('Pass 2 leaves off-window settling video unbound without seeking competing video B', async ({ page }) => {
   await page.addInitScript(() => {
     try {
       Object.defineProperty(navigator, 'onLine', {
@@ -8750,10 +8833,10 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
       return queue.length;
     })).toBe(0);
     // Wait until the post-echo fetch (carrying off-window echo A) commits and renders the bottom marker.
-    // Video B arrived in an earlier fetch, so Pass 2 treats B as not A's echo and rebinds to off-window echo A.
+    // Without a returned message_id or exact MediaID match, Pass 2 leaves the viewer unbound without seeking B.
     await expect(page.locator('#messages-area .msg[data-msg-id="e2e-echo-arrived-marker"]')).toBeVisible({ timeout: 10_000 });
     await expect(videoB).toBeVisible({ timeout: 10_000 });
-    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe('e2e-offwindow-echo-a');
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
@@ -8769,7 +8852,7 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
   }
 });
 
-test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptance refresh serves B alone on ahead clock', async ({ page }) => {
+test('Pass 2 drops settling tmp_ copy without probing when post-acceptance refresh serves B alone on ahead clock', async ({ page }) => {
   await page.addInitScript(() => {
     try {
       Object.defineProperty(navigator, 'onLine', {
@@ -9007,10 +9090,12 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
 
     const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-ahead-clock-video-b"] .msg-media video');
     await expect(videoB).toBeVisible({ timeout: 10_000 });
-    await expect.poll(() => placeholder200Count).toBeGreaterThanOrEqual(1);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
+    expect(placeholder200Count).toBe(0);
+    expect(placeholder404Count).toBe(0);
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
-    // Scrolling up while A's kept copy is in loadedMessages must paginate from the oldest server row, not A's local copy.
+    // Scrolling up paginates from the oldest server row.
     await page.evaluate(() => {
       const area = document.getElementById('messages-area');
       if (area) {
@@ -9023,19 +9108,7 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
     expect(olderRequests[0].before).toBe(aheadClockStartTS);
     expect(olderRequests[0].beforeID).toBe('e2e-ahead-clock-spacer-0');
 
-    // Second post-acceptance refresh while tmp_A still exists on the server keeps tmp_A.
-    const prev200Count = placeholder200Count;
-    const secondRefresh = page.waitForResponse(resp =>
-      resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
-      && resp.status() === 200,
-    );
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await secondRefresh;
-    await expect.poll(() => placeholder200Count).toBeGreaterThan(prev200Count);
-    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
-
-    // Once the server deletes tmp_A on an off-page echo, 404 probe drops tmp_A and declines rebinding to earlier video B.
-    tmpDeletedOnServer = true;
+    // Echo A arrives later (without returned message_id or matching MediaID); viewer remains unbound without seeking B.
     includeEchoA = true;
     const echoRefresh = page.waitForResponse(resp =>
       resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
@@ -9043,8 +9116,7 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
     );
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await echoRefresh;
-    await expect.poll(() => placeholder404Count).toBeGreaterThanOrEqual(1);
-    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
+    expect(placeholder404Count).toBe(0);
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
     await page.keyboard.press('Escape');
@@ -9060,15 +9132,7 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
   }
 });
 
-test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and probe, then rebinds to post-404 echo A', async ({ page }) => {
-  await page.addInitScript(() => {
-    try {
-      Object.defineProperty(navigator, 'onLine', {
-        configurable: true,
-        get: () => !window.localStorage.getItem('e2e_offline'),
-      });
-    } catch {}
-  });
+test('Pass 2 leaves viewer unbound without seeking video B after 404 or mid-probe refresh when A is off-page', async ({ page }) => {
   await openConversation(page, 'Rachel Green');
 
   const rachelConvoID = await page.evaluate(async () => {
@@ -9078,11 +9142,11 @@ test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and pro
   });
   expect(rachelConvoID).toBeTruthy();
 
-  let releaseMediaSend = null;
-  let mediaSendStartedTS = 0;
+  const baseTS = Date.now();
   let phase = 'initial';
-  let targetTmpID = '';
   let probe404Count = 0;
+  let releaseProbe = null;
+  let probeHit = false;
 
   const fulfillVideo = async (route) => {
     const req = route.request();
@@ -9123,30 +9187,14 @@ test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and pro
     });
   };
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      v2_primary: false,
-      connected: true,
-      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-      whatsapp: { connected: true, paired: true },
-      signal: { connected: false, paired: true },
-    }),
-  }));
-  await page.route('**/api/send-media', async route => {
-    mediaSendStartedTS = Date.now();
-    await new Promise(resolve => { releaseMediaSend = resolve; });
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ status: 'SENT', success: true }),
-    });
-  });
   await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages-around`), async route => {
     const url = new URL(route.request().url());
     const messageID = url.searchParams.get('message_id') || '';
-    if (targetTmpID && messageID === targetTmpID) {
+    if (messageID === 'tmp_404_offpage_a') {
+      probeHit = true;
+      if (releaseProbe === null) {
+        await new Promise(resolve => { releaseProbe = resolve; });
+      }
       probe404Count += 1;
       await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
       return;
@@ -9157,11 +9205,26 @@ test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and pro
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before') || phase === 'initial') {
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
       await route.fulfill({ response, json: messages });
       return;
     }
-    const spacerStartTS = mediaSendStartedTS + 10_000;
+    if (phase === 'initial') {
+      messages.push({
+        MessageID: 'tmp_404_offpage_a',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: baseTS + 100,
+        Status: 'OUTGOING_SENDING',
+        MediaID: 'tmp-404-offpage-media-a',
+        MimeType: 'video/webm',
+      });
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    // Echo A sits outside the newest 100 rows; newest 100 rows omit tmp_A and (on post_404_b) include video B.
+    const spacerStartTS = baseTS + 10_000;
     for (let i = 0; i < 100; i++) {
       messages.push({
         MessageID: `e2e-404-race-spacer-${i}`,
@@ -9172,53 +9235,30 @@ test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and pro
         Status: 'RECEIVED',
       });
     }
-    messages.push({
-      MessageID: 'e2e-404-race-video-b',
-      ConversationID: rachelConvoID,
-      Body: '',
-      IsFromMe: true,
-      TimestampMS: spacerStartTS + 15_000,
-      Status: 'SENT',
-      MediaID: 'e2e-404-race-video-b',
-      MimeType: 'video/webm',
-    });
-    if (phase === 'post_404_echo') {
+    if (phase === 'post_404_b') {
       messages.push({
-        MessageID: 'e2e-404-race-echo-a',
+        MessageID: 'e2e-404-race-video-b',
         ConversationID: rachelConvoID,
         Body: '',
         IsFromMe: true,
-        TimestampMS: spacerStartTS + 16_000,
+        TimestampMS: spacerStartTS + 15_000,
         Status: 'SENT',
-        MediaID: 'e2e-404-race-echo-a',
+        MediaID: 'e2e-404-race-video-b',
         MimeType: 'video/webm',
       });
     }
     messages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
     await route.fulfill({ response, json: messages.slice(0, 100) });
   });
-  await page.route(/\/api\/media\/(e2e-404-race-(video-b|echo-a)|tmp_)/, fulfillVideo);
+  await page.route(/\/api\/media\/(tmp_404_offpage_a|e2e-404-race-video-b)(\?|$)/, fulfillVideo);
 
   try {
     await page.reload();
     await openConversation(page, 'Rachel Green');
-    await page.evaluate(() => {
-      window.localStorage.setItem('e2e_offline', '1');
-      window.dispatchEvent(new Event('offline'));
-    });
 
-    await page.locator('#file-input').setInputFiles({
-      name: '404-race-a.webm',
-      mimeType: 'video/webm',
-      buffer: sampleWebM320x240,
-    });
-    await page.locator('#send-btn').click();
-    const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id="tmp_404_offpage_a"]');
     const tmpVideo = tmpMsg.locator('.msg-media video');
     await expect(tmpVideo).toBeVisible();
-    const tmpID = await tmpMsg.getAttribute('data-msg-id');
-    expect(tmpID).toMatch(/^tmp_/);
-    targetTmpID = tmpID;
     await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
 
     const box = await tmpVideo.boundingBox();
@@ -9234,43 +9274,36 @@ test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and pro
       el.currentTime = 0.25;
     });
 
-    // Go online: pre-404 refresh serves B in a full newer page (no echo A), then probe returns 404.
-    await page.evaluate(() => {
-      window.localStorage.removeItem('e2e_offline');
-      window.dispatchEvent(new Event('online'));
-    });
-    await expect.poll(() => mediaSendStartedTS).toBeGreaterThan(0);
+    // First refresh drops tmp_A from the newest 100 rows and pauses on the messages-around probe.
+    phase = 'pre_404_full_page';
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect.poll(() => probeHit).toBe(true);
 
-    phase = 'pre_404_b_only';
-    releaseMediaSend();
+    // Second refresh starts mid-probe and fetches video B without A, then probe resolves 404.
+    phase = 'post_404_b';
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    if (releaseProbe) releaseProbe();
     const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-404-race-video-b"] .msg-media video');
     await expect(videoB).toBeVisible({ timeout: 10_000 });
     await expect.poll(() => probe404Count).toBeGreaterThanOrEqual(1);
-    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
-    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+    await expect(tmpMsg).toHaveCount(0);
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe('tmp_404_offpage_a');
 
-    // Next refresh fetched after the 404 delivers echo A alongside earlier video B -> rebinds cleanly to echo A.
-    phase = 'post_404_echo';
+    // A third refresh after the 404 still has B without A; viewer stays unbound without seeking B.
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-404-race-echo-a"] .msg-media video');
-    await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
-    await expect.poll(() => overlay.evaluate(el => el._triggerMsgID)).toBe('e2e-404-race-echo-a');
+    await expect(videoB).toBeVisible();
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe('tmp_404_offpage_a');
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
     expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
-    await expect.poll(() => echoAVideo.evaluate(el => el.currentTime)).toBeGreaterThan(0);
   } finally {
-    if (releaseMediaSend) releaseMediaSend();
-    await page.evaluate(() => {
-      window.localStorage.removeItem('e2e_offline');
-      window.dispatchEvent(new Event('online'));
-    });
+    if (releaseProbe) releaseProbe();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
 
-test('Pass 2 drops kept tmp_ copy on 404 without showing duplicate Sending row when echo beats finalization', async ({ page }) => {
+test('Pass 2 drops settling tmp_ copy without duplicate Sending row when probe returns 500 with slow drafts', async ({ page }) => {
   await page.addInitScript(() => {
     try {
       Object.defineProperty(navigator, 'onLine', {
@@ -9292,7 +9325,7 @@ test('Pass 2 drops kept tmp_ copy on 404 without showing duplicate Sending row w
   let mediaSendStartedTS = 0;
   let serveEchoFullPage = false;
   let targetTmpID = '';
-  let probe404Count = 0;
+  let probe500Count = 0;
 
   const fulfillVideo = async (route) => {
     const req = route.request();
@@ -9357,11 +9390,21 @@ test('Pass 2 drops kept tmp_ copy on 404 without showing duplicate Sending row w
     const url = new URL(route.request().url());
     const messageID = url.searchParams.get('message_id') || '';
     if (targetTmpID && messageID === targetTmpID) {
-      probe404Count += 1;
-      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+      probe500Count += 1;
+      await route.fulfill({ status: 500, contentType: 'text/plain', body: 'server error' });
       return;
     }
     await route.continue();
+  });
+  await page.route(/\/api\/drafts(\?|$)/, async route => {
+    if (serveEchoFullPage) {
+      await new Promise(resolve => setTimeout(resolve, 2100));
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: '[]',
+    });
   });
   await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
@@ -9428,9 +9471,12 @@ test('Pass 2 drops kept tmp_ copy on 404 without showing duplicate Sending row w
 
     const echoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-echo-beats-finalize-a"]');
     await expect(echoMsg).toBeVisible({ timeout: 10_000 });
-    await expect.poll(() => probe404Count).toBeGreaterThanOrEqual(1);
+    // First render with the echo must already drop tmp_ without showing a duplicate Sending row.
     await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
-    await expect(page.locator('#messages-area .msg.outgoing .msg-status.status-sending')).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg.sent .msg-status.status-sending')).toHaveCount(0);
+    await page.waitForTimeout(500);
+    await expect(page.locator('#messages-area .msg.sent .msg-status.status-sending')).toHaveCount(0);
+    expect(probe500Count).toBe(0);
   } finally {
     if (releaseMediaSend) releaseMediaSend();
     await page.evaluate(() => {
