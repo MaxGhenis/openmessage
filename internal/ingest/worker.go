@@ -2186,10 +2186,24 @@ func (w *Worker) messageProjection(
 		})
 	}
 
+	messageID := v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID)
+	if platform == bridge.PlatformGoogle {
+		// This thread number may have led to another conversation before, which
+		// keeps its row under this ID: a new group's first message goes to its
+		// sender's private thread until the group's update comes.
+		holder, err := w.messages.GetMessage(ctx, messageID)
+		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
+			return sqlite.MessageProjection{}, nil, err
+		}
+		if err == nil && holder.ConversationID != conversation.ConversationID {
+			messageID = v2keys.DeriveID("message", accountID, conversation.ConversationID+"\x1f"+remoteMessageID)
+		}
+	}
+
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
-			MessageID:        v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID),
+			MessageID:        messageID,
 			ConversationID:   conversation.ConversationID,
 			AccountID:        accountID,
 			RemoteMessageID:  remoteMessageID,

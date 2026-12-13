@@ -591,7 +591,15 @@ moves the id to the sender's thread (minting one if needed); a
 ConversationEvent whose roster contradicts the bound row re-binds by roster;
 re-delivered content (same direction, sender, millisecond, body) is skipped.
 Displaced rows keep their history under `displaced:<id>:<conversation_id>` and
-are re-linked by peer when their thread shows up under its new id. Watch
+are re-linked by peer when their thread shows up under its new id. A group's
+ConversationEvent never turns a stored direct thread into the group (#380):
+texts queued there would go to everyone in it. The group gets its own row, and
+sends in the displaced thread are refused until its person writes one-to-one
+again. A group message stored there before the update stays; a later frame of
+it (its photo has finished, a reaction) stores it in the group too. A thread
+minted from a message on that same id, which no event has named, does hand its
+rows to the group, under a new conversation id so an open page can't send
+there; not if anything but a read receipt was queued in it. Watch
 `v2_ingest.per_account.<account>.remote_rebinds` and `content_dupes_skipped`
 in `/api/status` — a burst right after a re-pair is the fix working, not a
 fault.

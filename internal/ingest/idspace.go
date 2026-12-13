@@ -175,14 +175,37 @@ func (w *Worker) googleConversationEventTarget(
 		return target, nil
 	}
 
-	if len(eventPeers) == 0 {
+	// A one-to-one thread never turns into a group. Texts queued in it, and
+	// pages that still show it, go by its conversation ID, so everyone in the
+	// group would get them. A group update on one names a different thread.
+	becomesGroup := !direct && stored.Kind == sqlite.ConversationKindDirect
+	if becomesGroup && stored.Title == "" &&
+		stored.ConversationID == v2keys.DeriveID("conversation", accountID, remoteID) {
+		// Only a message on this very ID made this thread, and a message
+		// carries no kind: its messages are most likely the group's. (After a
+		// phone swap they can be this person's; nothing stored tells the two
+		// apart.) The group takes them under an ID of its own, unless something
+		// was queued here while the thread looked private.
+		groupID, err := w.mintConversationID(accountID, remoteID)
+		if err != nil {
+			return sqlite.Conversation{}, err
+		}
+		moved, err := w.store.RekeyDirectAsGroup(stored.ConversationID, groupID)
+		if err != nil {
+			return sqlite.Conversation{}, err
+		}
+		if moved {
+			return w.store.GetConversation(groupID)
+		}
+	}
+	if len(eventPeers) == 0 && !becomesGroup {
 		return stored, nil
 	}
 	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, stored.ConversationID)
 	if err != nil {
 		return sqlite.Conversation{}, err
 	}
-	if len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers) {
+	if !becomesGroup && (len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers)) {
 		return stored, nil
 	}
 
@@ -360,21 +383,27 @@ func (w *Worker) bindRemoteConversationID(
 
 // mintConversationID derives a new conversation primary key for a remote ID,
 // stepping past keys still owned by displaced former holders of the same ID.
+// Once a salted key exists, the plain one has an owner or was given up by
+// RekeyDirectAsGroup; a page may still send to it, so it isn't used again.
 func (w *Worker) mintConversationID(accountID, remoteID string) (string, error) {
 	candidate := v2keys.DeriveID("conversation", accountID, remoteID)
 	for salt := 1; ; salt++ {
-		_, err := w.store.GetConversation(candidate)
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return candidate, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		candidate = v2keys.DeriveID(
+		salted := v2keys.DeriveID(
 			"conversation",
 			accountID,
 			remoteID+"\x1frebind\x1f"+strconv.Itoa(salt),
 		)
+		_, err := w.store.GetConversation(candidate)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			_, err = w.store.GetConversation(salted)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				return candidate, nil
+			}
+		}
+		if err != nil {
+			return "", err
+		}
+		candidate = salted
 	}
 }
 

@@ -305,3 +305,51 @@ func (s *Store) DisplaceConversationRemoteID(
 	}
 	return true, nil
 }
+
+// RekeyDirectAsGroup makes a direct conversation the group groupID, with its
+// messages, reactions and read state. Nothing answers to the old conversation
+// ID afterwards, so a send still addressed to it is refused. It changes
+// nothing and reports false when the conversation isn't direct or has any
+// intent other than read receipts, finished ones included: SendAgain reuses
+// their conversation.
+func (s *Store) RekeyDirectAsGroup(conversationID, groupID string) (bool, error) {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("rekey conversation %q: begin: %w", conversationID, err)
+	}
+	defer tx.Rollback()
+
+	// The rows below name each other's conversation, so their foreign keys
+	// hold again only once all of them have moved.
+	if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys = ON`); err != nil {
+		return false, fmt.Errorf("rekey conversation %q: defer foreign keys: %w", conversationID, err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE conversations SET conversation_id = ?, kind = 'group'
+		WHERE conversation_id = ? AND kind = 'direct'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM outbox
+		      WHERE conversation_id = conversations.conversation_id AND kind <> 'read'
+		  )
+	`, groupID, conversationID)
+	if err != nil {
+		return false, fmt.Errorf("rekey conversation %q: %w", conversationID, err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected == 0 {
+		return false, err
+	}
+	for _, table := range []string{
+		"conversation_participants", "messages", "reactions", "read_cursors", "outbox",
+	} {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE `+table+` SET conversation_id = ? WHERE conversation_id = ?
+		`, groupID, conversationID); err != nil {
+			return false, fmt.Errorf("rekey conversation %q: move %s: %w", conversationID, table, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("rekey conversation %q: commit: %w", conversationID, err)
+	}
+	return true, nil
+}
