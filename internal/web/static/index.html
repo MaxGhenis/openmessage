@@ -6707,6 +6707,7 @@ body::after {
   let outboxRefreshFailures = 0;
   let outboxRetryUntil = 0;
   let outboxRows = [];
+  const OUTBOX_LIST_LIMIT = 500;
   const scheduledV2IntentKeys = new Map();
   const sendAgainKeys = new Map();
   let eventSource = null;
@@ -15985,7 +15986,7 @@ body::after {
       setOutboxStatus('Loading…');
     }
     try {
-      const response = await fetchJSON('/api/v1/outbox?limit=500', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      const response = await fetchJSON(`/api/v1/outbox?limit=${OUTBOX_LIST_LIMIT}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       outboxRows = Array.isArray(response) ? response : [];
       for (const [id, minRequestID] of outboxSettledPendingActions.entries()) {
@@ -18573,6 +18574,7 @@ body::after {
   let nextReactionFetchSeq = 0;
   let reactionFetchReconcileSeq = 0;
   let reactionOutboxReconcileSeq = 0;
+  let reactionOutboxLookupSeq = 0;
 
   function resolvePendingReactionMessageKey(msgKey) {
     let key = String(msgKey || '').trim();
@@ -18612,25 +18614,65 @@ body::after {
       .join('\u0000');
   }
 
-  function clearUnresolvedReactionKey(entry) {
-    if (entry && entry.intent && entry.key && unresolvedReactionKeys.get(entry.intent) === entry.key) {
-      unresolvedReactionKeys.delete(entry.intent);
-      const watcher = detachedReactionKeyWatchers.get(entry.intent);
-      if (watcher && watcher.key === entry.key) {
-        detachedReactionKeyWatchers.delete(entry.intent);
+  function hasActivePendingReactionIntentKey(intent, key, excludeNode = null) {
+    if (!intent || !key) return false;
+    for (const head of pendingReactions.values()) {
+      let node = head;
+      while (node) {
+        if (
+          node !== excludeNode
+          && node.intent === intent
+          && node.key === key
+          && (node.status === 'sending' || node.status === 'queued')
+        ) {
+          return true;
+        }
+        node = node.previousPending;
       }
+    }
+    return false;
+  }
+
+  function deleteDetachedWatcherIfKeyMatch(intent, key) {
+    const watcher = detachedReactionKeyWatchers.get(intent);
+    if (watcher && watcher.key === key) {
+      detachedReactionKeyWatchers.delete(intent);
+    }
+  }
+
+  function clearUnresolvedReactionKey(entry) {
+    if (
+      entry
+      && entry.intent
+      && entry.key
+      && unresolvedReactionKeys.get(entry.intent) === entry.key
+      && !hasActivePendingReactionIntentKey(entry.intent, entry.key, entry)
+    ) {
+      unresolvedReactionKeys.delete(entry.intent);
+      deleteDetachedWatcherIfKeyMatch(entry.intent, entry.key);
     }
   }
 
   function detachUnresolvedReactionKey(entry) {
     if (!entry || !entry.intent || !entry.key) return;
     if (unresolvedReactionKeys.get(entry.intent) !== entry.key) return;
+    if (hasActivePendingReactionIntentKey(entry.intent, entry.key, entry)) return;
+    const existing = detachedReactionKeyWatchers.get(entry.intent);
+    const nextSeq = entry.queuedAfterOutboxSeq || 0;
+    const nextOutboxId = entry.outboxId || '';
+    if (existing && existing.key === entry.key) {
+      existing.queuedAfterOutboxSeq = Math.max(existing.queuedAfterOutboxSeq || 0, nextSeq);
+      if (!existing.outboxId && nextOutboxId) {
+        existing.outboxId = nextOutboxId;
+      }
+      return;
+    }
     detachedReactionKeyWatchers.set(entry.intent, {
       key: entry.key,
       intent: entry.intent,
       conversationId: entry.conversationId || '',
-      outboxId: entry.outboxId || '',
-      queuedAfterOutboxSeq: entry.queuedAfterOutboxSeq || 0,
+      outboxId: nextOutboxId,
+      queuedAfterOutboxSeq: nextSeq,
       checkingOutboxId: '',
     });
     if (state.v2Primary === true) {
@@ -18853,6 +18895,15 @@ body::after {
     if (!node || !node.status || node.status === 'failed') {
       return 'drop';
     }
+    if (fetchStartSeq > (node.createdSeq || 0)) {
+      const lastSeen = node.lastSeenOwnSignature !== undefined
+        ? node.lastSeenOwnSignature
+        : (node.baselineOwnSignature || '');
+      if (currentOwnSig !== lastSeen) {
+        node.sawOwnReactionChange = true;
+        node.lastSeenOwnSignature = currentOwnSig;
+      }
+    }
     const reflected = reactionReflectedInServer(reactions, node.emoji, node.baseUntrackedCount, activeConversation);
     if (node.status === 'confirmed') {
       if (fetchStartSeq <= (node.confirmedSeq || 0)) {
@@ -18864,7 +18915,7 @@ body::after {
       }
       const baselineOwnSig = node.baselineOwnSignature || '';
       const ownReactionChanged = currentOwnSig !== baselineOwnSig
-        || (currentOwnSig !== '' && node.storedLocally !== false && currentOwnSig !== node.emoji);
+        || (node.storedLocally === false && !!node.sawOwnReactionChange);
       if (ownReactionChanged || isConfirmedEntryExpired(node, now)) {
         return 'drop';
       }
@@ -18885,12 +18936,22 @@ body::after {
         owner = prev;
         continue;
       }
+      owner.previousPending = prev.previousPending || null;
       if (verdict === 'drop-keep-key') {
         detachUnresolvedReactionKey(prev);
       } else {
         clearUnresolvedReactionKey(prev);
       }
-      owner.previousPending = prev.previousPending || null;
+      if (prev.status === 'confirmed' || verdict === 'drop-keep-key') {
+        let later = headEntry;
+        while (later) {
+          later.baselineOwnSignature = currentOwnSig;
+          later.lastSeenOwnSignature = currentOwnSig;
+          later.sawOwnReactionChange = false;
+          if (later === owner) break;
+          later = later.previousPending;
+        }
+      }
     }
   }
 
@@ -18914,12 +18975,12 @@ body::after {
         prunePreviousPendingChain(entry, reactions, currentOwnSig, fetchStartSeq, now);
         const verdict = reconcileReactionNodeWithMessage(entry, reactions, currentOwnSig, fetchStartSeq, now);
         if (verdict === 'drop') {
-          detachPreviousPendingKeys(entry);
           deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
-        } else if (verdict === 'drop-keep-key') {
           detachPreviousPendingKeys(entry);
-          detachUnresolvedReactionKey(entry);
+        } else if (verdict === 'drop-keep-key') {
           deletePendingReactionEntry(msgId, entry, { clearIntentKey: false });
+          detachUnresolvedReactionKey(entry);
+          detachPreviousPendingKeys(entry);
         }
       }
     }
@@ -18936,6 +18997,9 @@ body::after {
       const chainBaseline = confirmedBaselineFromChain(entry);
       if (chainBaseline !== null) {
         entry.baselineOwnSignature = chainBaseline;
+        if (!entry.sawOwnReactionChange) {
+          entry.lastSeenOwnSignature = chainBaseline;
+        }
       }
       entry.previousPending = null;
       clearUnresolvedReactionKey(entry);
@@ -18970,6 +19034,7 @@ body::after {
       return;
     }
     const list = Array.isArray(rows) ? rows : [];
+    const outboxListTruncated = list.length >= OUTBOX_LIST_LIMIT;
     const byOutboxId = new Map();
     list.forEach(r => {
       if (r && r.outbox_id) byOutboxId.set(r.outbox_id, r);
@@ -19004,14 +19069,17 @@ body::after {
           if (matchedRow.outbox_id) {
             entry.outboxId = matchedRow.outbox_id;
           }
-        } else if (!entry.reconcilingUntracked) {
+        } else if (!entry.reconcilingUntracked && !outboxListTruncated) {
           untrackedQueued.push({ msgId, entry });
         }
       }
     }
 
     for (const [intent, watcher] of detachedReactionKeyWatchers.entries()) {
-      if (unresolvedReactionKeys.get(intent) !== watcher.key) {
+      if (
+        unresolvedReactionKeys.get(intent) !== watcher.key
+        || hasActivePendingReactionIntentKey(intent, watcher.key)
+      ) {
         detachedReactionKeyWatchers.delete(intent);
         continue;
       }
@@ -19034,7 +19102,7 @@ body::after {
           if (matchedRow.outbox_id) {
             watcher.outboxId = matchedRow.outbox_id;
           }
-        } else {
+        } else if (!outboxListTruncated) {
           unresolvedReactionKeys.delete(intent);
           detachedReactionKeyWatchers.delete(intent);
         }
@@ -19060,17 +19128,20 @@ body::after {
           if (entry.checkingOutboxId === outboxId) entry.checkingOutboxId = '';
           const current = pendingReactions.get(msgId);
           if (!current || current.opToken !== entry.opToken || current.status !== 'queued') {
+            reactionOutboxLookupSeq += 1;
             reactionOutboxReconcileSeq += 1;
             return;
           }
           const deliveryState = String(delivery && delivery.state || '').trim().toLowerCase();
           if (OUTBOX_REACTION_STATES.has(deliveryState)) {
+            reactionOutboxLookupSeq += 1;
             reactionOutboxReconcileSeq += 1;
             return;
           }
           const outcome = applySettledOutboxReactionState(msgId, current, deliveryState, { skipSideEffects: true });
           if (outcome.changedActive) rerenderActiveThreadIfMatch(current.conversationId);
           if (outcome.refreshOutbox) scheduleOutboxRefresh(0);
+          reactionOutboxLookupSeq += 1;
           reactionOutboxReconcileSeq += 1;
           if (outcome.reloadConvoId) await refreshActiveThreadAfterReaction(outcome.reloadConvoId);
         })
@@ -19078,6 +19149,7 @@ body::after {
           if (entry.checkingOutboxId === outboxId) entry.checkingOutboxId = '';
           const current = pendingReactions.get(msgId);
           if (!current || current.opToken !== entry.opToken) {
+            reactionOutboxLookupSeq += 1;
             reactionOutboxReconcileSeq += 1;
             return;
           }
@@ -19085,6 +19157,7 @@ body::after {
             current.status = 'failed';
             restorePreviousPendingOnFailure(msgId, current, { clearIntentKey: true });
           }
+          reactionOutboxLookupSeq += 1;
           reactionOutboxReconcileSeq += 1;
         });
     }
@@ -19158,6 +19231,7 @@ body::after {
     const intent = JSON.stringify([conversationId, initialMsgKey, trimmedEmoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
     unresolvedReactionKeys.set(intent, key);
+    deleteDetachedWatcherIfKeyMatch(intent, key);
     const targetMsg = Array.isArray(loadedMessages)
       ? loadedMessages.find(m => messageIDString(m) === initialMsgKey)
       : null;
@@ -19186,6 +19260,9 @@ body::after {
       hadOwnEmojiBefore,
       baseUntrackedCount,
       baselineOwnSignature,
+      lastSeenOwnSignature: baselineOwnSignature,
+      sawOwnReactionChange: false,
+      createdSeq: ++nextReactionFetchSeq,
       storedLocally: true,
       confirmedAt: 0,
       confirmedSeq: 0,
@@ -19258,6 +19335,9 @@ body::after {
         const chainBaseline = confirmedBaselineFromChain(entry);
         if (chainBaseline !== null) {
           entry.baselineOwnSignature = chainBaseline;
+          if (!entry.sawOwnReactionChange) {
+            entry.lastSeenOwnSignature = chainBaseline;
+          }
         }
         entry.previousPending = null;
       }
@@ -21281,6 +21361,7 @@ body::after {
         return {
           fetchReconcileSeq: reactionFetchReconcileSeq,
           outboxReconcileSeq: reactionOutboxReconcileSeq,
+          outboxLookupSeq: reactionOutboxLookupSeq,
           hasPending: !!entry,
           pendingStatus: entry ? entry.status : '',
           pendingEmoji: entry ? entry.emoji : '',

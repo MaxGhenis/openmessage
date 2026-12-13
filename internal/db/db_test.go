@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -597,20 +598,14 @@ func TestMigrateFailsWhenWriteLockBlocksAlterColumn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open legacy db: %v", err)
 	}
-	if _, err := legacyDB.Exec(`
-		CREATE TABLE messages (
-			message_id TEXT PRIMARY KEY,
-			conversation_id TEXT NOT NULL DEFAULT '',
-			sender_name TEXT NOT NULL DEFAULT '',
-			sender_number TEXT NOT NULL DEFAULT '',
-			body TEXT NOT NULL DEFAULT '',
-			timestamp_ms INTEGER NOT NULL DEFAULT 0,
-			status TEXT NOT NULL DEFAULT '',
-			is_from_me INTEGER NOT NULL DEFAULT 0
-		);
-	`); err != nil {
+	seedStore := &Store{db: legacyDB}
+	if err := seedStore.migrate(); err != nil {
 		legacyDB.Close()
-		t.Fatalf("create legacy messages table: %v", err)
+		t.Fatalf("seed schema: %v", err)
+	}
+	if _, err := legacyDB.Exec(`ALTER TABLE messages DROP COLUMN reactions_version`); err != nil {
+		legacyDB.Close()
+		t.Fatalf("drop reactions_version to simulate legacy schema: %v", err)
 	}
 	tx, err := legacyDB.Begin()
 	if err != nil {
@@ -634,7 +629,11 @@ func TestMigrateFailsWhenWriteLockBlocksAlterColumn(t *testing.T) {
 	defer migratingDB.Close()
 
 	s := &Store{db: migratingDB}
-	if err := s.migrate(); err == nil {
+	err = s.migrate()
+	if err == nil {
 		t.Fatal("migrate() succeeded while another connection held write lock; expected error so reactions_version cannot be skipped")
+	}
+	if !strings.Contains(err.Error(), "ALTER TABLE messages ADD COLUMN reactions_version") {
+		t.Fatalf("migrate() error = %v, want failure on ALTER TABLE messages ADD COLUMN reactions_version", err)
 	}
 }
