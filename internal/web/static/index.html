@@ -14076,11 +14076,6 @@ body::after {
         if (boundaryCheckStale) return;
 
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
-        // TEMPORARY mutation (reverted before merge): stamp after the drafts fetch, before the commit check.
-        latestMsgs.forEach(m => {
-          const id = messageIDString(m);
-          if (id) unmarkRestoredTempPlaceholder(id, latestRequestSeq);
-        });
         if (!canCommitThreadFetch(fetchGeneration)) {
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
             const stillDeletedBoundaryIDs = new Set(

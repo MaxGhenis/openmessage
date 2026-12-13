@@ -3287,6 +3287,7 @@ test('renders read receipts for read messages', async ({ page, request }) => {
 test('rerenders when an older visible message changes outside the former tail window', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
   await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+    if (process.env.E2E_STORM) await page.evaluate(() => { setInterval(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0), 30); });
 
   // The reaction exists only in this page, and any refresh of the open thread
   // replaces the loaded messages with the server's. Update, render and read the
@@ -9032,6 +9033,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   // fetch arrives, `phase` is the phase of the page its refresh was served.
   let draftsFetchCount = 0;
   let heldDraftsCount = 0;
+  let heldDraftsAnswered = 0;
   let initialPagesServed = 0;
   let refresh1PagesServed = 0;
   let refresh2PagesServed = 0;
@@ -9060,7 +9062,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     }
   };
   const initialPageMarker = pageNumber => `Initial page ${pageNumber} marker`;
-  const gateState = () => `phase=${phase}, drafts fetches=${draftsFetchCount}, held=${heldDraftsCount}, `
+  const gateState = () => `phase=${phase}, drafts fetches=${draftsFetchCount}, held=${heldDraftsCount}, answered=${heldDraftsAnswered}, `
     + `initial pages=${initialPagesServed}, refresh 1 pages=${refresh1PagesServed}, refresh 2 pages=${refresh2PagesServed}`;
 
   try {
@@ -9070,12 +9072,13 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     await page.route(
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
+        draftsFetchCount += 1;
+        // In this phase every drafts fetch comes from a refresh that was served
+        // a Refresh 1 page, which still lists olderDeletedID. Hold them all, so
+        // none commits before Refresh 2 does.
+        const held = phase === 'refresh1_seen_then_aborted';
         try {
-          draftsFetchCount += 1;
-          // In this phase every drafts fetch comes from a refresh that was served
-          // a Refresh 1 page, which still lists olderDeletedID. Hold them all, so
-          // none commits before Refresh 2 does.
-          if (phase === 'refresh1_seen_then_aborted') {
+          if (held) {
             heldDraftsCount += 1;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
@@ -9084,6 +9087,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
           await route.fulfill({ response, json: await response.json() });
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
+        } finally {
+          if (held) heldDraftsAnswered += 1;
         }
       },
     );
@@ -9179,6 +9184,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
 
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+    if (process.env.E2E_STORM) await page.evaluate(() => { setInterval(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0), 30); });
 
     // Start older pagination so /messages-around 404 probe for olderDeletedID is in flight.
     await page.locator('#messages-area').evaluate(el => {
@@ -9228,6 +9234,12 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       check();
     }, olderDeletedID);
     releaseAbortedDrafts();
+    // Refresh 1 must run to its end before the 404 lands. Otherwise a stamp made
+    // after its drafts fetch comes too late to hide the 404, and this test would
+    // miss it. The short wait lets the page read the answer; a correct app drops
+    // Refresh 1 whenever it arrives, so the wait can only miss a bug, not invent one.
+    await expect.poll(() => heldDraftsAnswered, { message: 'held /api/drafts fetches answered' }).toBe(heldDraftsCount);
+    await page.waitForTimeout(50);
     releaseOlder404();
     await expect(page.locator('#messages-area')).toContainText('Paged message 050');
     await expect(page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`)).toHaveCount(0);
