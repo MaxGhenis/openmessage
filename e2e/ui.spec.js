@@ -14905,6 +14905,11 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
   let mediaSendHeld = false;
   let mediaSendFulfilled = false;
   let releaseHeldMediaSend = () => {};
+  let holdNextTextSend = false;
+  let textSendHeld = false;
+  let textSendFulfilled = false;
+  let releaseHeldTextSend = () => {};
+  let mockTextSendResponse = null;
   let injectOutgoingPhoneMessage = null;
 
   try {
@@ -14930,7 +14935,26 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
         try {
           const payload = route.request().postDataJSON?.() || {};
           sendRequests.push(payload);
+          if (holdNextTextSend) {
+            holdNextTextSend = false;
+            textSendHeld = true;
+            await new Promise(resolve => {
+              releaseHeldTextSend = resolve;
+            });
+          }
+          if (mockTextSendResponse) {
+            const mock = mockTextSendResponse;
+            mockTextSendResponse = null;
+            await route.fulfill({
+              status: mock.status,
+              contentType: 'application/json',
+              body: JSON.stringify(mock.body),
+            });
+            textSendFulfilled = true;
+            return;
+          }
           await route.continue();
+          textSendFulfilled = true;
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
         }
@@ -15278,11 +15302,21 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
-    // 3d. Failed photo + pending paired caption with attempts: 1 and rejected IDB open removes the caption when an identical outgoing echo arrives after queue time.
+    // 3d. Failed photo + pending paired caption with attempts: 1 and rejected IDB open retries with the idempotency key and removes the caption when the server answers 409 and an identical outgoing echo is present.
     const attemptedQueueTime = Date.now();
     const attemptedPhotoID = `tmp_attempted_photo_${attemptedQueueTime}`;
     const attemptedCaptionID = `tmp_attempted_caption_${attemptedQueueTime}`;
     const attemptedCaptionText = `Already sent ${attemptedQueueTime}`;
+    mockTextSendResponse = {
+      status: 409,
+      body: {
+        deduplicated: true,
+        success: false,
+        status: 'FAILED',
+        error: 'message send already failed for this idempotency key',
+      },
+    };
+    textSendFulfilled = false;
     injectOutgoingPhoneMessage = {
       MessageID: `phone-sent-attempted-${attemptedQueueTime}`,
       ConversationID: pagedConversationID,
@@ -15332,6 +15366,8 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     await page.reload({ waitUntil: 'domcontentloaded' });
     await openConversation(page, 'Paged Thread');
     await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-attempted-${attemptedQueueTime}"]`)).toBeVisible();
+    await expect.poll(() => textSendFulfilled).toBe(true);
+    expect(sendRequests.some(req => req && req.idempotency_key === attemptedCaptionID)).toBe(true);
     await expect
       .poll(() => page.evaluate((captionID) => {
         const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
@@ -15339,8 +15375,89 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
       }, attemptedCaptionID))
       .toBe(false);
     await expect(page.locator(`#messages-area .msg[data-msg-id="${attemptedCaptionID}"]`)).toHaveCount(0);
-    await page.waitForTimeout(300);
-    expect(sendRequests.some(req => req && (req.message === attemptedCaptionText || req.body === attemptedCaptionText))).toBe(false);
+    injectOutgoingPhoneMessage = null;
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 3e. Failed photo + pending paired caption with attempts: 1 and rejected IDB open keeps the caption despite an identical outgoing message until the server accepts the retry.
+    const acceptedQueueTime = Date.now();
+    const acceptedPhotoID = `tmp_accepted_photo_${acceptedQueueTime}`;
+    const acceptedCaptionID = `tmp_accepted_caption_${acceptedQueueTime}`;
+    const acceptedCaptionText = `Retry accepted ${acceptedQueueTime}`;
+    holdNextTextSend = true;
+    textSendHeld = false;
+    textSendFulfilled = false;
+    injectOutgoingPhoneMessage = {
+      MessageID: `phone-sent-accepted-${acceptedQueueTime}`,
+      ConversationID: pagedConversationID,
+      SenderName: 'Me',
+      Body: acceptedCaptionText,
+      TimestampMS: acceptedQueueTime + 5000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      source_platform: 'sms',
+    };
+    await page.evaluate(({ convID, mediaID, captionID, caption, queueTS }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'failed-413-accepted-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: queueTS,
+          status: 'failed',
+          last_error: 'Attachment is too large.',
+        },
+        {
+          id: captionID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: queueTS + 1,
+          status: 'pending',
+          attempts: 1,
+        },
+      ]));
+    }, {
+      convID: pagedConversationID,
+      mediaID: acceptedPhotoID,
+      captionID: acceptedCaptionID,
+      caption: acceptedCaptionText,
+      queueTS: acceptedQueueTime,
+    });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-accepted-${acceptedQueueTime}"]`)).toBeVisible();
+    await expect.poll(() => textSendHeld).toBe(true);
+    expect(sendRequests.some(req => req && req.idempotency_key === acceptedCaptionID)).toBe(true);
+    await page.waitForTimeout(200);
+    const keptBeforeAccept = await page.evaluate((captionID) => {
+      const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+      const item = queue.find(entry => entry.id === captionID);
+      return Boolean(item && item.paired_media_id === '' && item.status === 'sending');
+    }, acceptedCaptionID);
+    expect(keptBeforeAccept).toBe(true);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${acceptedCaptionID}"]`)).toBeVisible();
+    releaseHeldTextSend();
+    await expect.poll(() => textSendFulfilled).toBe(true);
+    await expect
+      .poll(() => page.evaluate((captionID) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.id === captionID);
+      }, acceptedCaptionID))
+      .toBe(false);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${acceptedCaptionID}"]`)).toHaveCount(0);
     injectOutgoingPhoneMessage = null;
     await page.evaluate(() => {
       sessionStorage.removeItem('testRejectIDBOpen');
@@ -15372,6 +15489,7 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
   } finally {
     releaseHeldMediaSend();
+    releaseHeldTextSend();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
@@ -15491,14 +15609,12 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
         }
         if (isHeldPoll) {
           await heldPollPromise;
-        }
-        const finalMsgs = incomingMessage ? [incomingMessage, ...msgs] : msgs;
-        if (isHeldPoll) {
+          const finalMsgs = incomingMessage ? [incomingMessage, ...msgs] : msgs;
           await route.fulfill({ response, json: Array.isArray(payload) ? finalMsgs : { ...payload, messages: finalMsgs } });
           pollFulfilled = true;
           return { handled: true };
         }
-        return { response, payload, messages: finalMsgs };
+        return { response, payload, messages: msgs };
       },
     );
 
@@ -15546,10 +15662,10 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry follow line 6');
-    incomingMessage = null;
-    blockCompetingPolls = false;
     await expectLastMessageVisible(page);
     await expectThreadNearBottom(page);
+    incomingMessage = null;
+    blockCompetingPolls = false;
 
     // 2. Later jump landing at bottom while the poll is in flight blocks follow via jumpOccurredSinceStart after the later anchor expires.
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -15565,12 +15681,12 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry later-jump line 6');
-    incomingMessage = null;
-    blockCompetingPolls = false;
     await page.waitForTimeout(150);
     const afterLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
     expect(Math.abs(afterLaterJump.scrollTop - beforeLaterJump.scrollTop)).toBeLessThanOrEqual(4);
     expect(afterLaterJump.scrollHeight - afterLaterJump.scrollTop - afterLaterJump.clientHeight).toBeGreaterThan(72);
+    incomingMessage = null;
+    blockCompetingPolls = false;
 
     // 3. Held poll under an above-bottom anchor + wheel stopping within 72px of bottom keeps position when tall message arrives after 400ms intent window.
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -15593,8 +15709,6 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry above-anchor-wheel line 6');
-    incomingMessage = null;
-    blockCompetingPolls = false;
     await page.waitForTimeout(150);
     const afterAboveAnchorWheel = await page.locator('#messages-area').evaluate(el => ({
       scrollTop: el.scrollTop,
@@ -15602,6 +15716,27 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
     }));
     expect(Math.abs(afterAboveAnchorWheel.scrollTop - afterWheel.scrollTop)).toBeLessThanOrEqual(4);
     expect(afterAboveAnchorWheel.distanceFromBottom).toBeGreaterThan(72);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 4. Held poll under an above-bottom anchor + wheel all the way to bottom keeps following when tall message arrives after 400ms intent window.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollDuringReplyJump('above-anchor-wheel-bottom', { aboveBottom: true });
+    const distBeforeBottomWheel = await page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+    expect(distBeforeBottomWheel).toBeGreaterThan(72);
+    await page.locator('#messages-area').hover();
+    await page.mouse.wheel(0, Math.round(distBeforeBottomWheel + 200));
+    await expect
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeLessThanOrEqual(2);
+    await page.waitForTimeout(500);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry above-anchor-wheel-bottom line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+    incomingMessage = null;
+    blockCompetingPolls = false;
   } finally {
     releaseHeldPoll();
     await page.unrouteAll({ behavior: 'ignoreErrors' });

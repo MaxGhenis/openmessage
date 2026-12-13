@@ -11382,13 +11382,19 @@ body::after {
     pendingSendQueue
       .filter(candidate => candidate.status === 'pending' && candidate.paired_media_id === mediaID)
       .forEach(candidate => {
-        updateQueuedSend(candidate.id, {
-          status: 'failed',
-          wait_for_reconnect: false,
-          next_attempt_at: 0,
-          last_error: message,
-          failed_without_send: Number(candidate.attempts || 0) === 0,
-        });
+        if (Number(candidate.attempts || 0) === 0) {
+          updateQueuedSend(candidate.id, {
+            status: 'failed',
+            wait_for_reconnect: false,
+            next_attempt_at: 0,
+            last_error: message,
+            failed_without_send: true,
+          });
+        } else {
+          updateQueuedSend(candidate.id, {
+            paired_media_id: '',
+          });
+        }
       });
   }
 
@@ -14954,10 +14960,11 @@ body::after {
         && !userScrollIntentSinceStart
         && threadShouldFollowBottom
         && !threadFollowBottomPausedByJump;
+      const isAtBottomBeforeRedraw = threadDistanceFromBottom() <= 2;
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll && !jumpOccurredSinceStart && allowBottomFollow)
-        || (!older && (wasNearBottom || followFromExpiredAnchor) && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadUserScrollIntent());
+        || (!older && (wasNearBottom || followFromExpiredAnchor || isAtBottomBeforeRedraw) && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadUserScrollIntent());
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
