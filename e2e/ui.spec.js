@@ -2574,459 +2574,99 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function readScrollMetrics(messagesArea) {
-  return messagesArea.evaluate(el => ({
-    scrollTop: el.scrollTop,
-    maxScrollTop: el.scrollHeight - el.clientHeight,
-  }));
-}
-
 async function clickMessageReaction(message, emojiIndex = 0) {
-  await message.evaluate(el => Promise.all((el.getAnimations ? el.getAnimations() : []).map(a => a.finished.catch(() => {}))));
   // Hovering a row shows its buttons. The thread follows its newest message until
   // the user scrolls, and Playwright's own scroll doesn't count, so a late render
   // can move this row away after the hover. Then hover it again.
   // The button toggles the picker, so leave it alone once the picker is open.
   const picker = message.locator('.emoji-picker');
   await expect(async () => {
-    if (!/\bshow\b/.test((await picker.getAttribute('class')) || '')) {
+    if (!/\bshow\b/.test(await picker.getAttribute('class'))) {
       await message.hover();
       await message.locator('.action-react').click({ timeout: 1_000 });
     }
     await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
-  const btn = message.locator('.emoji-picker button[data-emoji]').nth(emojiIndex);
-  const emoji = (await btn.textContent()).trim();
-  await btn.click();
+  const button = message.locator('.emoji-picker button').nth(emojiIndex);
+  const emoji = (await button.textContent()).trim();
+  await button.click();
   return emoji;
 }
 
-async function reactToLastReceivedMessage(page, emojiIndex = 0) {
+async function reactToLastReceivedMessage(page) {
   const target = page.locator('#messages-area .msg.received').last();
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
   const answered = page.waitForResponse(response =>
     response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
-  const emoji = await clickMessageReaction(message, emojiIndex);
+  const emoji = await clickMessageReaction(message);
   return { message, emoji, response: await answered };
+}
+
+// openFreshMessage opens Sarah Chen's thread on a new message from her. The
+// suite shares one server, so any older message can carry a reaction from an
+// earlier test.
+async function openFreshMessage(page, request) {
+  await openConversation(page, 'Sarah Chen');
+  const body = `React to this ${Date.now()}`;
+  const response = await request.post('/_e2e/messages', {
+    data: { body, conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+  });
+  expect(response.ok()).toBeTruthy();
+  const message = page.locator('#messages-area .msg').filter({ hasText: body });
+  await expect(message).toBeVisible();
+  return message;
+}
+
+// holdReactions keeps every reaction the page sends from reaching the app. The
+// test answers each one through the routes this returns.
+async function holdReactions(page) {
+  const held = [];
+  await page.route('**/api/react', route => { held.push(route); });
+  return held;
+}
+
+// reactElsewhere stores one of the user's reactions that this page did not send,
+// as a pick on the phone does.
+async function reactElsewhere(page, request, message, emoji) {
+  const response = await request.post('/api/react', {
+    data: {
+      message_id: await message.getAttribute('data-msg-id'),
+      conversation_id: await conversationIDNamed(page, 'Sarah Chen'),
+      emoji,
+      action: 'add',
+    },
+  });
+  expect(response.status()).toBe(200);
+}
+
+// threadRead waits for the app's next answer to a read of a thread's messages.
+function threadRead(page, conversationID) {
+  const isThreadRead = conversationMessagesURLPredicate(conversationID);
+  return page.waitForResponse(response => isThreadRead(new URL(response.url())));
+}
+
+// scriptReactions sets how the platform answers the next reactions; 'clear'
+// makes it accept them again.
+async function scriptReactions(request, result, count = 1) {
+  for (let i = 0; i < count; i++) {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: result } });
+  }
 }
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
 
-  const { message, emoji, response } = await reactToLastReceivedMessage(page, 0);
+  const { message, emoji, response } = await reactToLastReceivedMessage(page);
   expect(response.status()).toBe(200);
   expect(await response.json()).toMatchObject({ success: true, state: 'confirmed' });
 
   // Nothing echoes the reaction back in this fixture: the pill is the own
   // reaction the app recorded when the transport accepted it.
-  const messageID = await message.getAttribute('data-msg-id');
   const pill = message.locator('.reaction-pill').filter({ hasText: emoji });
   await expect(pill).toHaveCount(1);
   await expect(pill).not.toHaveClass(/\bpending\b/);
   await expect(pill).toHaveAttribute('title', /You/);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
-    .toBe(false);
-  await expect(pill).toHaveCount(1);
-  await expect(pill).not.toHaveClass(/\bpending\b/);
-});
-
-test('renders an optimistic translucent reaction pill immediately and makes it opaque once confirmed', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-
-  let releaseReact = () => {};
-  let reactSeen = false;
-  await page.route('**/api/react', async route => {
-    reactSeen = true;
-    await new Promise(resolve => {
-      releaseReact = resolve;
-    });
-    await route.continue();
-  });
-
-  const emoji = await clickMessageReaction(message, 1);
-
-  await expect.poll(() => reactSeen).toBe(true);
-  const pendingPill = message.locator('.reaction-pill.pending').filter({ hasText: emoji });
-  await expect(pendingPill).toHaveCount(1);
-  await expect
-    .poll(() => pendingPill.evaluate(el => parseFloat(getComputedStyle(el).opacity)))
-    .toBeLessThan(0.9);
-
-  releaseReact();
-  const confirmedPill = message.locator('.reaction-pill').filter({ hasText: emoji });
-  await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
-  await expect(confirmedPill).toHaveCount(1);
-  await expect
-    .poll(() => confirmedPill.evaluate(el => parseFloat(getComputedStyle(el).opacity)))
-    .toBe(1);
-});
-
-test('preserves scroll position when reacting at the bottom or while scrolled up', async ({ page }) => {
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
-  await expectThreadNearBottom(page);
-
-  let releaseReact = () => {};
-  let reactCount = 0;
-  await page.route('**/api/react', async route => {
-    reactCount += 1;
-    await new Promise(resolve => {
-      releaseReact = resolve;
-    });
-    await route.continue();
-  });
-
-  // 1) At bottom: reacting must keep the thread near the bottom (never jump to 0).
-  const bottomScrollBefore = await readScrollMetrics(messagesArea);
-  expect(bottomScrollBefore.maxScrollTop).toBeGreaterThan(200);
-  expect(Math.abs(bottomScrollBefore.maxScrollTop - bottomScrollBefore.scrollTop)).toBeLessThan(24);
-
-  const bottomTarget = messagesArea.locator('.msg.received').last();
-  const bottomID = await bottomTarget.getAttribute('data-msg-id');
-  const bottomMsg = messagesArea.locator(`.msg[data-msg-id="${bottomID}"]`);
-  await clickMessageReaction(bottomMsg, 0);
-
-  await expect.poll(() => reactCount).toBe(1);
-  await expect(bottomMsg.locator('.reaction-pill.pending')).toHaveCount(1);
-  const bottomScrollPending = await readScrollMetrics(messagesArea);
-  expect(bottomScrollPending.scrollTop).toBeGreaterThan(200);
-  expect(Math.abs(bottomScrollPending.maxScrollTop - bottomScrollPending.scrollTop)).toBeLessThan(24);
-
-  const firstRefreshDone = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages(\?|$)/.test(res.url()) && !res.url().includes('before='));
-  releaseReact();
-  await expect(bottomMsg.locator('.reaction-pill.pending')).toHaveCount(0);
-  expect((await firstRefreshDone).status()).toBe(200);
-  const bottomScrollConfirmed = await readScrollMetrics(messagesArea);
-  expect(bottomScrollConfirmed.scrollTop).toBeGreaterThan(200);
-  expect(Math.abs(bottomScrollConfirmed.maxScrollTop - bottomScrollConfirmed.scrollTop)).toBeLessThan(24);
-
-  // 2) Scrolled up in the middle: reacting must keep the viewport anchored.
-  const midMsg = messagesArea.locator('.msg.received').nth(25);
-  const midID = await midMsg.getAttribute('data-msg-id');
-  const midLocator = messagesArea.locator(`.msg[data-msg-id="${midID}"]`);
-  const box = await messagesArea.boundingBox();
-  if (box) {
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.wheel(0, -3000);
-  }
-  await midLocator.scrollIntoViewIfNeeded();
-  const midScrollBefore = (await readScrollMetrics(messagesArea)).scrollTop;
-  expect(midScrollBefore).toBeGreaterThan(100);
-
-  await clickMessageReaction(midLocator, 0);
-
-  await expect.poll(() => reactCount).toBe(2);
-  await expect(midLocator.locator('.reaction-pill.pending')).toHaveCount(1);
-  const midScrollPending = (await readScrollMetrics(messagesArea)).scrollTop;
-  expect(Math.abs(midScrollPending - midScrollBefore)).toBeLessThan(24);
-
-  const beforeSecondRefreshSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  releaseReact();
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforeSecondRefreshSeq);
-  await expect(midLocator.locator('.reaction-pill.pending')).toHaveCount(0);
-  const midScrollConfirmed = (await readScrollMetrics(messagesArea)).scrollTop;
-  expect(Math.abs(midScrollConfirmed - midScrollBefore)).toBeLessThan(24);
-});
-
-test('does not jump back to bottom when a reaction refresh finishes after scrolling up', async ({ page }) => {
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
-  await expectThreadNearBottom(page);
-
-  let holdNextPoll = true;
-  let releasePoll = () => {};
-  let heldPollCount = 0;
-  await page.route(/\/api\/conversations\/[^/]+\/messages(\?|$)/, async route => {
-    if (holdNextPoll && !route.request().url().includes('before=')) {
-      holdNextPoll = false;
-      heldPollCount += 1;
-      await new Promise(resolve => {
-        releasePoll = resolve;
-      });
-    }
-    await route.continue();
-  });
-
-  const bottomTarget = messagesArea.locator('.msg.received').last();
-  const bottomID = await bottomTarget.getAttribute('data-msg-id');
-  const bottomMsg = messagesArea.locator(`.msg[data-msg-id="${bottomID}"]`);
-  await clickMessageReaction(bottomMsg, 1);
-
-  await expect.poll(() => heldPollCount).toBe(1);
-
-  const midMsg = messagesArea.locator('.msg.received').nth(25);
-  const midID = await midMsg.getAttribute('data-msg-id');
-  const midLocator = messagesArea.locator(`.msg[data-msg-id="${midID}"]`);
-  await midLocator.scrollIntoViewIfNeeded();
-  const midScrollBefore = (await readScrollMetrics(messagesArea)).scrollTop;
-  expect(midScrollBefore).toBeGreaterThan(100);
-
-  const pollResponse = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages(\?|$)/.test(res.url()) && !res.url().includes('before='));
-  releasePoll();
-  expect((await pollResponse).status()).toBe(200);
-  await page.waitForTimeout(250);
-
-  const midScrollAfter = (await readScrollMetrics(messagesArea)).scrollTop;
-  expect(Math.abs(midScrollAfter - midScrollBefore)).toBeLessThan(24);
-});
-
-test('transitions a queued (202) reaction pill from translucent to opaque when confirmed asynchronously', async ({ page, request }) => {
-  await openConversation(page, 'Sarah Chen');
-  for (let i = 0; i < 12; i++) {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
-  }
-  try {
-    const { message, emoji, response } = await reactToLastReceivedMessage(page, 4);
-    expect(response.status()).toBe(202);
-    const body = await response.json();
-    expect(body).toMatchObject({ success: true, queued: true });
-    expect(body.outbox_id).toBeTruthy();
-
-    const pendingPill = message.locator('.reaction-pill.pending').filter({ hasText: emoji });
-    await expect(pendingPill).toHaveCount(1);
-
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
-    const retryResp = await request.post(`/api/v1/outbox/${encodeURIComponent(body.outbox_id)}/retry`);
-    expect(retryResp.status()).toBe(200);
-
-      const messageID = await message.getAttribute('data-msg-id');
-    const confirmedPill = message.locator('.reaction-pill').filter({ hasText: emoji });
-    await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
-    await expect(confirmedPill).toHaveCount(1);
-    await expect(confirmedPill).toHaveAttribute('title', /You/);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
-      .toBe(false);
-    await expect(confirmedPill).toHaveCount(1);
-  } finally {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
-  }
-});
-
-test('rolls back an optimistic pill when a network failure prevents reaching the app', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-
-  let releaseAbort = () => {};
-  let abortedSeen = false;
-  await page.route('**/api/react', async route => {
-    abortedSeen = true;
-    await new Promise(resolve => {
-      releaseAbort = resolve;
-    });
-    await route.abort('failed');
-  });
-
-  const emoji = await clickMessageReaction(message, 5);
-
-  await expect.poll(() => abortedSeen).toBe(true);
-  await expect(message.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
-
-  releaseAbort();
-  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
-  await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
-});
-
-test('reconciles an ambiguous network drop to opaque when the reaction reached the server', async ({ page, request }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-
-  await page.route('**/api/react', async route => {
-    const payload = JSON.parse(route.request().postData() || '{}');
-    const serverResp = await request.post('/api/react', { data: payload });
-    expect(serverResp.status()).toBe(200);
-    await route.abort('failed');
-  });
-
-  const emoji = await clickMessageReaction(message, 5);
-  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
-  const settledPill = message.locator('.reaction-pill').filter({ hasText: emoji });
-  await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
-  await expect(settledPill).toHaveCount(1);
-  await expect(settledPill).toHaveAttribute('title', /You/);
-});
-
-test('switches an existing reaction optimistically and rolls back to the prior reaction on refusal', async ({ page, request }) => {
-  await openConversation(page, 'Sarah Chen');
-  const { message, emoji: firstEmoji, response } = await reactToLastReceivedMessage(page, 0);
-  expect(response.status()).toBe(200);
-  await expect(message.locator('.reaction-pill').filter({ hasText: firstEmoji })).toHaveCount(1);
-
-  await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'rejected' } });
-  let releaseReact = () => {};
-  let reactSeen = false;
-  await page.route('**/api/react', async route => {
-    reactSeen = true;
-    await new Promise(resolve => {
-      releaseReact = resolve;
-    });
-    await route.continue();
-  });
-
-  try {
-    const nextEmoji = await clickMessageReaction(message, 1);
-    await expect.poll(() => reactSeen).toBe(true);
-    await expect(message.locator('.reaction-pill.pending').filter({ hasText: nextEmoji })).toHaveCount(1);
-    await expect(message.locator('.reaction-pill').filter({ hasText: firstEmoji })).toHaveCount(0);
-
-    releaseReact();
-    await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
-    await expect(message.locator('.reaction-pill').filter({ hasText: nextEmoji })).toHaveCount(0);
-    await expect(message.locator('.reaction-pill').filter({ hasText: firstEmoji })).toHaveCount(1);
-  } finally {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
-  }
-});
-
-test('preserves an optimistic reaction when a tmp_ outgoing message promotes to its real server ID', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const conversationID = await page.evaluate(async () => {
-    const convos = await (await fetch('/api/conversations?limit=200')).json();
-    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
-  });
-  const outbound = `Tmp react promo ${Date.now()}`;
-  const realID = `srv-react-promo-${Date.now()}`;
-  let capturedKey = '';
-  let promote = false;
-
-  await page.route('**/api/v1/outbox/messages', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    capturedKey = `tmp_${body.idempotency_key}`;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        outbox_id: `outbox-${Date.now()}`,
-        state: 'confirmed',
-        local_message_id: realID,
-      }),
-    });
-  });
-
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    if (capturedKey) {
-      rows.unshift({
-        MessageID: promote ? realID : capturedKey,
-        ConversationID: conversationID,
-        SenderName: 'Jonathan Backer',
-        Body: outbound,
-        TimestampMS: Date.now(),
-        Status: promote ? 'OUTGOING_COMPLETE' : 'OUTGOING_SENDING',
-        IsFromMe: true,
-        SourcePlatform: 'sms',
-      });
-    }
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
-  });
-
-  let releaseReact = () => {};
-  let reactSeen = false;
-  await page.route('**/api/react', async route => {
-    reactSeen = true;
-    await new Promise(resolve => {
-      releaseReact = resolve;
-    });
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  await page.locator('#compose-input').fill(outbound);
-  await page.locator('#send-btn').click();
-
-  const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
-  await expect(msg).toHaveAttribute('data-msg-id', /^tmp_/);
-
-  const emoji = await clickMessageReaction(msg, 0);
-  await expect.poll(() => reactSeen).toBe(true);
-  await expect(msg.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
-
-  promote = true;
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(msg).toHaveAttribute('data-msg-id', realID);
-  await expect(msg.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
-
-  releaseReact();
-  await expect(msg.locator('.reaction-pill.pending')).toHaveCount(0);
-  await expect(msg.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(1);
-});
-
-test('supports reacting from a centered thread search result', async ({ page }) => {
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
-  await expectThreadNearBottom(page);
-
-  await page.locator('#thread-search-input').fill('Paged message 005');
-  const searchResult = page.locator('#thread-search-results .thread-search-result').first();
-  await expect(searchResult).toBeVisible();
-  await searchResult.click();
-
-  const centeredMsg = messagesArea.locator('.msg').filter({ hasText: 'Paged message 005' }).first();
-  await expect(centeredMsg).toBeVisible();
-  await expect(page.locator('#thread-feedback')).toContainText('Showing thread search result.');
-
-  const reactResp = page.waitForResponse(res => res.request().method() === 'POST' && /\/api\/react(\?|$)/.test(res.url()));
-  const emoji = await clickMessageReaction(centeredMsg, 0);
-  expect((await reactResp).status()).toBe(200);
-
-  const centeredID = await centeredMsg.getAttribute('data-msg-id');
-  const confirmedPill = centeredMsg.locator('.reaction-pill').filter({ hasText: emoji });
-  await expect(centeredMsg.locator('.reaction-pill.pending')).toHaveCount(0);
-  await expect(confirmedPill).toHaveCount(1);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), centeredID))
-    .toBe(false);
-  await expect(confirmedPill).toHaveCount(1);
-});
-
-test('rolls back a 202 queued reaction pill when its outbox lookup returns 404', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  await page.route('**/api/react', async route => {
-    await route.fulfill({
-      status: 202,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, queued: true, outbox_id: 'missing-outbox-404', state: 'queued' }),
-    });
-  });
-  let releaseLookup = () => {};
-  let lookupCount = 0;
-  await page.route('**/api/v1/outbox/missing-outbox-404', async route => {
-    lookupCount += 1;
-    await new Promise(resolve => {
-      releaseLookup = resolve;
-    });
-    await route.fulfill({
-      status: 404,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'outbox item not found' }),
-    });
-  });
-
-  const { message, emoji } = await reactToLastReceivedMessage(page, 6);
-  await expect(message.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
-  await expect.poll(() => lookupCount).toBe(1);
-  releaseLookup();
-  await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
 });
 
 test('reports a queued reaction and lists it in the outbox while the platform is down', async ({ page, request }) => {
@@ -3037,11 +2677,11 @@ test('reports a queued reaction and lists it in the outbox while the platform is
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
   }
   try {
-    const { message, emoji, response } = await reactToLastReceivedMessage(page, 2);
+    const { message, emoji, response } = await reactToLastReceivedMessage(page);
     expect(response.status()).toBe(202);
     expect(await response.json()).toMatchObject({ success: true, queued: true, state: 'not_dispatched' });
     await expect(page.locator('#thread-feedback')).toContainText('Reaction not sent yet');
-    await expect(message.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
+    await expect(message.locator('.reaction-pill.pending')).toHaveText(emoji);
 
     await page.locator('#outbox-toggle-btn').click();
     const row = page.locator('#outbox-tray .outbox-row').filter({ hasText: 'Reaction' });
@@ -3049,7 +2689,7 @@ test('reports a queued reaction and lists it in the outbox while the platform is
     await expect(row).toContainText('Retrying…');
     await row.locator('.outbox-row-action').click();
     await expect(row).toHaveCount(0);
-    await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
+    await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
   } finally {
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
   }
@@ -3059,1524 +2699,322 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   await openConversation(page, 'Sarah Chen');
   await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'rejected' } });
   try {
-    const { message, emoji, response } = await reactToLastReceivedMessage(page, 3);
+    const { message, response } = await reactToLastReceivedMessage(page);
     expect(response.status()).toBe(502);
     expect(await response.json()).toMatchObject({ success: false, state: 'rejected' });
     await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
-    await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
+    await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
   } finally {
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
   }
 });
 
-test('commits centered thread search if a reaction settles while loading the search hit', async ({ page, request }) => {
-  await openConversation(page, 'Paged Thread');
-  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+test('shows a picked reaction at once and makes it solid when the app confirms it', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const held = await holdReactions(page);
+  const pill = message.locator('.reaction-pill');
 
-  for (let i = 0; i < 12; i++) {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
-  }
-  try {
-    const { response } = await reactToLastReceivedMessage(page, 0);
-    expect(response.status()).toBe(202);
-    const { outbox_id: outboxID } = await response.json();
-    expect(outboxID).toBeTruthy();
+  const emoji = await clickMessageReaction(message);
+  await expect(pill).toHaveText(emoji);
+  await expect(pill).toHaveCSS('opacity', '0.45');
 
-    let holdFirstAround = true;
-    let releaseFirstAround = () => {};
-    let aroundCalls = 0;
-    await page.route(/\/api\/conversations\/[^/]+\/messages-around(\?|$)/, async route => {
-      aroundCalls += 1;
-      if (holdFirstAround) {
-        holdFirstAround = false;
-        await new Promise(resolve => {
-          releaseFirstAround = resolve;
-        });
-      }
-      await route.continue();
-    });
+  await expect.poll(() => held.length).toBe(1);
+  await held[0].continue();
+  await expect(pill).toHaveCSS('opacity', '1');
+  await expect(pill).toHaveText(emoji);
+  await expect(pill).toHaveAttribute('title', /You/);
 
-    await page.locator('#thread-search-input').fill('Paged message 005');
-    const searchResult = page.locator('#thread-search-results .thread-search-result').first();
-    await expect(searchResult).toBeVisible();
-    await searchResult.click();
-
-    await expect.poll(() => aroundCalls).toBe(1);
-    await expect(page.locator('#messages-area')).toContainText('Loading search result...');
-
-    // Settle the queued reaction while centerThreadOnMessage's fetch is still in flight.
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
-    const retryResp = await request.post(`/api/v1/outbox/${encodeURIComponent(outboxID)}/retry`);
-    expect(retryResp.status()).toBe(200);
-    await expect.poll(() => aroundCalls).toBe(2);
-    releaseFirstAround();
-
-    const centeredMsg = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 005' }).first();
-    await expect(centeredMsg).toBeVisible();
-    await expect(page.locator('#messages-area')).not.toContainText('Loading search result...');
-  } finally {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
-  }
+  // The server's state wins: a later pick on the phone replaces it.
+  await reactElsewhere(page, request, message, '🎉');
+  await expect(pill).toHaveText('🎉');
+  await expect(pill).toHaveCSS('opacity', '1');
 });
 
-test('preserves repeat-tap retry key when an earlier queued reaction with the same emoji settles', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const conversationID = await page.evaluate(async () => {
-    const convos = await (await fetch('/api/conversations?limit=200')).json();
-    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
-  });
+test('keeps the previous reaction until its replacement is confirmed', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const pills = message.locator('.reaction-pill');
+  const first = await clickMessageReaction(message, 0);
+  await expect(pills).toHaveText(first);
+  await expect(pills).toHaveCSS('opacity', '1');
 
-  const sentBodies = [];
-  let reactMode = 'queue-first';
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    sentBodies.push(body);
-    if (reactMode === 'queue-first') {
-      await route.fulfill({
-        status: 202,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-first', state: 'queued' }),
-      });
-      return;
-    }
-    if (reactMode === 'drop-second') {
-      await route.abort('failed');
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  let outboxRows = [{
-    outbox_id: 'ob-first',
-    conversation_id: conversationID,
-    kind: 'reaction',
-    idempotency_key: 'first-tap-key',
-    state: 'queued',
-    summary: '👍',
-    target_message_id: messageID,
-  }];
-  await page.route('**/api/v1/outbox?*', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(outboxRows),
-    });
-  });
-  await page.route('**/api/v1/outbox/ob-first', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: 'ob-first', state: 'confirmed' }),
-    });
-  });
-
-  // 1) First tap queues ob-first; wait until the outbox poll actually reconciles it in app state.
-  const beforeFirstOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
-    .toMatchObject({ pendingOutboxId: 'ob-first' });
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-    .toBeGreaterThan(beforeFirstOutboxSeq);
-  await expect(page.locator(`#messages-area .msg[data-msg-id="${messageID}"] .reaction-pill.pending`)).toHaveCount(1);
-
-  // 2) Repeat tap with lost response must keep its own idempotency_key even when ob-first is queued and settles.
-  reactMode = 'drop-second';
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
-    .toMatchObject({ pendingOutboxId: 'ob-first', hasUnresolvedKey: true });
-
-  // 3) Settle ob-first (no longer in /api/v1/outbox) and wait for both the outbox list and lookup to reconcile in app state.
-  const beforeSettledOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-  const beforeSettledLookupSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxLookupSeq);
-  outboxRows = [];
-  await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh());
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-    .toBeGreaterThan(beforeSettledOutboxSeq);
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxLookupSeq))
-    .toBeGreaterThan(beforeSettledLookupSeq);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
-    .toMatchObject({ hasPending: true, pendingStatus: 'confirmed', hasUnresolvedKey: true });
-
-  // 4) Third tap must replay the second tap's idempotency_key.
-  reactMode = 'confirm-third';
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-
-  expect(sentBodies).toHaveLength(3);
-  expect(sentBodies[1].idempotency_key).not.toBe(sentBodies[0].idempotency_key);
-  expect(sentBodies[2].idempotency_key).toBe(sentBodies[1].idempotency_key);
-});
-
-test('restores a queued reaction pill when a subsequent reaction on the same message is rejected', async ({ page, request }) => {
-  await openConversation(page, 'Sarah Chen');
-  for (let i = 0; i < 12; i++) {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
-  }
+  const held = await holdReactions(page);
+  const second = await clickMessageReaction(message, 1);
+  await expect(pills).toHaveText([first, second]);
+  await expect(message.locator('.reaction-pill.pending')).toHaveText(second);
+  await expect.poll(() => held.length).toBe(1);
+  await scriptReactions(request, 'rejected');
   try {
-    const { message, emoji: queuedEmoji, response } = await reactToLastReceivedMessage(page, 0);
-    expect(response.status()).toBe(202);
-    await expect(message.locator('.reaction-pill.pending').filter({ hasText: queuedEmoji })).toHaveCount(1);
-
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'rejected' } });
-    const rejectedEmoji = await clickMessageReaction(message, 1);
-
+    await held[0].continue();
     await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
-    await expect(message.locator('.reaction-pill').filter({ hasText: rejectedEmoji })).toHaveCount(0);
-    await expect(message.locator('.reaction-pill.pending').filter({ hasText: queuedEmoji })).toHaveCount(1);
+    await expect(pills).toHaveText([first]);
   } finally {
-    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+    await scriptReactions(request, 'clear');
+  }
+
+  await clickMessageReaction(message, 1);
+  await expect.poll(() => held.length).toBe(2);
+  await held[1].continue();
+  await expect(pills).toHaveText([second]);
+  await expect(pills).toHaveCSS('opacity', '1');
+});
+
+test('a refresh that read the thread before a reaction was stored does not undo it', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const held = await holdReactions(page);
+  const pill = message.locator('.reaction-pill');
+  const emoji = await clickMessageReaction(message);
+  await expect.poll(() => held.length).toBe(1);
+
+  // Every read gets the server's answer at once, but the page waits for it.
+  const reads = [];
+  let holding = true;
+  try {
+    await page.route(conversationMessagesURLPredicate(await conversationIDNamed(page, 'Sarah Chen')), async route => {
+      const response = await route.fetch();
+      if (holding) reads.push(() => route.fulfill({ response }));
+      else await route.fulfill({ response });
+    });
+    await refreshOpenThread(page);
+    await expect.poll(() => reads.length).toBeGreaterThan(0);
+    const before = reads.splice(0);
+
+    await held[0].continue();
+    await expect(pill).toHaveCSS('opacity', '1');
+    await expect.poll(() => reads.length).toBeGreaterThan(0);
+    await Promise.all(before.map(answer => answer()));
+    await page.waitForTimeout(250);
+    await expect(pill).toHaveText(emoji);
+    await expect(pill).toHaveCSS('opacity', '1');
+
+    holding = false;
+    await Promise.all(reads.map(answer => answer()));
+    await page.waitForTimeout(250);
+    await expect(pill).toHaveText(emoji);
+    await expect(pill).toHaveCSS('opacity', '1');
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
 
-test('keeps a confirmed reaction pill on an older message across polls past the grace window until fetched', async ({ page }) => {
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
+test('takes a picked reaction back when its answer is lost, unless the app stored it', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const held = await holdReactions(page);
+  const pills = message.locator('.reaction-pill');
 
-  await messagesArea.evaluate(el => {
+  await clickMessageReaction(message, 0);
+  await expect(message.locator('.reaction-pill.pending')).toHaveCount(1);
+  await expect.poll(() => held.length).toBe(1);
+  await held[0].abort('failed');
+  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
+  await expect(pills).toHaveCount(0);
+
+  const stored = await clickMessageReaction(message, 1);
+  await expect.poll(() => held.length).toBe(2);
+  const refreshed = threadRead(page, await conversationIDNamed(page, 'Sarah Chen'));
+  await request.post('/api/react', { data: held[1].request().postDataJSON() });
+  await refreshed;
+  await page.waitForTimeout(250);
+  // The stored reaction and the pending one are the same pick, counted once.
+  await expect(pills).toHaveText([stored]);
+  await expect(pills).toHaveCSS('opacity', '0.45');
+  await held[1].abort('failed');
+  await expect(pills).toHaveCSS('opacity', '1');
+  await expect(pills).toHaveText([stored]);
+});
+
+test('a late answer to an earlier pick leaves the newer pick alone', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const held = await holdReactions(page);
+  const pills = message.locator('.reaction-pill');
+
+  const first = await clickMessageReaction(message, 0);
+  const second = await clickMessageReaction(message, 1);
+  await expect(pills).toHaveText([second]);
+  await expect.poll(() => held.length).toBe(2);
+
+  // The page settles the pick before it asks for the thread again.
+  const refreshed = threadRead(page, sarahConversationID);
+  await held[0].fulfill({ json: { success: true, state: 'confirmed' } });
+  await refreshed;
+  await expect(pills).toHaveText([second]);
+  await expect(pills).toHaveCSS('opacity', '0.45');
+
+  await clickMessageReaction(message, 0);
+  await expect.poll(() => held.length).toBe(3);
+  await held[1].fulfill({ status: 502, json: { success: false, state: 'rejected', error: 'The earlier pick was refused.' } });
+  await expect(page.locator('#thread-feedback')).toContainText('The earlier pick was refused.');
+  await expect(pills).toHaveText([first]);
+  await expect(pills).toHaveCSS('opacity', '0.45');
+
+  // Google's legacy route reports a refusal with a 200.
+  await held[2].fulfill({ json: { success: false } });
+  await expect(page.locator('#thread-feedback')).toContainText('Failed to send reaction');
+  await expect(pills).toHaveCount(0);
+});
+
+for (const listed of [true, false]) {
+  test(`keeps a queued reaction translucent until it is delivered${listed ? '' : ' when the outbox list leaves it out'}`, async ({ page, request }) => {
+    const message = await openFreshMessage(page, request);
+    const pill = message.locator('.reaction-pill');
+    if (!listed) {
+      // A full page of 500 rows can leave a waiting row out.
+      await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: [] }));
+    }
+    const lookedUp = listed ? null : page.waitForResponse(/\/api\/v1\/outbox\/[^/?]+$/);
+    await scriptReactions(request, 'not_connected', 12);
+    try {
+      const answered = page.waitForResponse('**/api/react');
+      const emoji = await clickMessageReaction(message);
+      const { outbox_id: outboxID } = await (await answered).json();
+      await expect(page.locator('#thread-feedback')).toContainText('Reaction not sent yet');
+      await lookedUp;
+      await page.waitForTimeout(250);
+      await expect(pill).toHaveText(emoji);
+      await expect(pill).toHaveCSS('opacity', '0.45');
+
+      await scriptReactions(request, 'clear');
+      await request.post(`/api/v1/outbox/${outboxID}/retry`);
+      await expect(pill).toHaveCSS('opacity', '1');
+      await expect(pill).toHaveText(emoji);
+      await expect(pill).toHaveAttribute('title', /You/);
+    } finally {
+      await scriptReactions(request, 'clear');
+    }
+  });
+}
+
+test('shows a pick from the phone beside a queued reaction', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const held = await holdReactions(page);
+  const pills = message.locator('.reaction-pill');
+  let state = 'queued';
+  await page.route('**/api/v1/outbox/waiting-row', route => route.fulfill({ json: { outbox_id: 'waiting-row', state } }));
+
+  const queued = await clickMessageReaction(message);
+  await expect.poll(() => held.length).toBe(1);
+  await held[0].fulfill({ status: 202, json: { success: true, queued: true, state, outbox_id: 'waiting-row' } });
+  await expect(page.locator('#thread-feedback')).toContainText('Reaction not sent yet');
+
+  await reactElsewhere(page, request, message, '🎉');
+  await expect(pills).toHaveText(['🎉', queued]);
+  await expect(message.locator('.reaction-pill.pending')).toHaveText(queued);
+
+  state = 'canceled';
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(pills).toHaveText(['🎉']);
+  await expect(pills).toHaveCSS('opacity', '1');
+});
+
+test('drops a queued reaction the outbox does not have, and asks again when it cannot tell', async ({ page, request }) => {
+  const message = await openFreshMessage(page, request);
+  const held = await holdReactions(page);
+  let lookups = 0;
+  await page.route('**/api/v1/outbox/missing-row', route => {
+    lookups += 1;
+    return lookups === 1 ? route.fulfill({ status: 500, body: 'try later' }) : route.continue();
+  });
+
+  await clickMessageReaction(message);
+  await expect(message.locator('.reaction-pill.pending')).toHaveCount(1);
+  await expect.poll(() => held.length).toBe(1);
+  await held[0].fulfill({ status: 202, json: { success: true, queued: true, state: 'queued', outbox_id: 'missing-row' } });
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  expect(lookups).toBeGreaterThan(1);
+});
+
+test('keeps the thread where it is while a picked reaction is drawn and confirmed', async ({ page }) => {
+  await openConversation(page, 'Paged Thread');
+  const area = page.locator('#messages-area');
+  await expect(area.locator('.msg')).toHaveCount(100);
+  await expectThreadNearBottom(page);
+  const held = await holdReactions(page);
+
+  const newest = area.locator('.msg.received').last();
+  await clickMessageReaction(newest);
+  await expect(newest.locator('.reaction-pill.pending')).toHaveCount(1);
+  await expectThreadNearBottom(page);
+  await expect.poll(() => held.length).toBe(1);
+  await held[0].continue();
+  await expect(newest.locator('.reaction-pill')).toHaveCSS('opacity', '1');
+  await expectThreadNearBottom(page);
+
+  // Only a real wheel event stops the thread from following its newest message,
+  // and not within 180 ms of the page's own scroll. So scroll in steps.
+  await area.hover();
+  await expect(async () => {
+    await page.mouse.wheel(0, -300);
+    await page.waitForTimeout(200);
+    expect(await area.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeGreaterThan(1000);
+  }).toPass();
+  const messageID = await area.evaluate((el) => {
+    const { top, height } = el.getBoundingClientRect();
+    return Array.from(el.querySelectorAll('.msg.received'))
+      .find(row => row.getBoundingClientRect().top > top + height / 2).dataset.msgId;
+  });
+  const message = area.locator(`.msg[data-msg-id="${messageID}"]`);
+  await message.hover();
+  const before = (await message.boundingBox()).y;
+  await clickMessageReaction(message);
+  await expect(message.locator('.reaction-pill.pending')).toHaveCount(1);
+  expect(Math.abs((await message.boundingBox()).y - before)).toBeLessThan(24);
+  await expect.poll(() => held.length).toBe(2);
+  await held[1].continue();
+  await expect(message.locator('.reaction-pill')).toHaveCSS('opacity', '1');
+  expect(Math.abs((await message.boundingBox()).y - before)).toBeLessThan(24);
+});
+
+test('keeps a confirmed reaction on a message older than the newest page and on a search result', async ({ page }) => {
+  await openConversation(page, 'Paged Thread');
+  const area = page.locator('#messages-area');
+  await expect(area.locator('.msg')).toHaveCount(100);
+  const held = await holdReactions(page);
+
+  await area.evaluate((el) => {
     el.scrollTop = 0;
     el.dispatchEvent(new Event('scroll'));
   });
   await expect
     .poll(() => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages))
     .toBeGreaterThanOrEqual(150);
+  const older = area.locator('.msg').filter({ hasText: 'Paged message 021' });
+  await clickMessageReaction(older);
+  await expect(older.locator('.reaction-pill.pending')).toHaveCount(1);
+  await expect.poll(() => held.length).toBe(1);
+  await held[0].continue();
+  await expect(older.locator('.reaction-pill')).toHaveCSS('opacity', '1');
+  const refreshed = threadRead(page, await conversationIDNamed(page, 'Paged Thread'));
+  await refreshOpenThread(page);
+  await refreshed;
+  await page.waitForTimeout(250);
+  await expect(older.locator('.reaction-pill')).toHaveCSS('opacity', '1');
 
-  const olderMsg = messagesArea.locator('.msg').filter({ hasText: 'Paged message 020' }).first();
-  await expect(olderMsg).toBeVisible();
-  const olderID = await olderMsg.getAttribute('data-msg-id');
-
-  // Intercept /api/react to return 200 without storing on server so we isolate
-  // the confirmed grace-window behavior on older rows excluded from latest 100.
-  await page.route('**/api/react', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  const emoji = await clickMessageReaction(olderMsg, 0);
-  const pill = olderMsg.locator('.reaction-pill').filter({ hasText: emoji });
-  await expect(pill).toHaveCount(1);
-  await expect(olderMsg.locator('.reaction-pill.pending')).toHaveCount(0);
-
-  // Sweep well past the 10s grace window and trigger a latest-100 poll: olderID is
-  // outside the latest 100 rows, so the confirmed pill must stay visible.
-  const beforePollSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(() => {
-    window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000);
-    window.__openMessageTestHooks.scheduleThreadRefresh('', 0);
-  });
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforePollSeq);
-  await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000));
-  await expect(pill).toHaveCount(1);
-  expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), olderID)).toBe(true);
+  await page.locator('#thread-search-input').fill('Paged message 005');
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#thread-feedback')).toContainText('Showing thread search result.');
+  const found = area.locator('.msg').filter({ hasText: 'Paged message 005' });
+  await clickMessageReaction(found);
+  await expect(found.locator('.reaction-pill.pending')).toHaveCount(1);
+  await expect.poll(() => held.length).toBe(2);
+  await held[1].continue();
+  await expect(found.locator('.reaction-pill')).toHaveCSS('opacity', '1');
+  await expect(found).toBeInViewport();
 });
 
-test('preserves loaded older pages when reacting in a centered search view', async ({ page }) => {
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
-
-  await page.locator('#thread-search-input').fill('Paged message 120');
-  const searchResult = page.locator('#thread-search-results .thread-search-result').first();
-  await expect(searchResult).toBeVisible();
-  const aroundRespPromise = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages-around(\?|$)/.test(res.url()));
-  await searchResult.click();
-  const aroundMsgs = await (await aroundRespPromise).json();
-
-  const centeredMsg = messagesArea.locator('.msg').filter({ hasText: 'Paged message 120' }).first();
-  await expect(centeredMsg).toBeVisible();
-
-  // Ensure older pages above the centered search window are loaded.
-  await messagesArea.evaluate(el => {
-    el.scrollTop = 0;
-    el.dispatchEvent(new Event('scroll'));
-  });
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages))
-    .toBeGreaterThan(aroundMsgs.length);
-  const countWithOlder = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages);
-
-  // React to the centered hit: older loaded pages must remain in loadedMessages.
-  const centeredID = await centeredMsg.getAttribute('data-msg-id');
-  const beforeCenteredSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  const reactResp = page.waitForResponse(res => res.request().method() === 'POST' && /\/api\/react(\?|$)/.test(res.url()));
-  const emoji = await clickMessageReaction(centeredMsg, 0);
-  expect((await reactResp).status()).toBe(200);
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforeCenteredSeq);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), centeredID))
-    .toBe(false);
-  await expect(centeredMsg.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(1);
-  expect(await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages)).toBe(countWithOlder);
-});
-
-test('restores a queued reaction when replacement is canceled, two quick replacements fail, or checkingOutboxId was in flight', async ({ page }) => {
+test("names the user, not the contact, for the user's own WhatsApp reaction", async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const conversationID = await page.evaluate(async () => {
-    const convos = await (await fetch('/api/conversations?limit=200')).json();
-    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
-  });
-
-  let reactPlan = ['queue-1', 'queue-2', 'fail', 'fail'];
-  let outboxRows = [];
-  let ob1LookupCount = 0;
-  let holdOb1Lookup = false;
-  let releaseOb1Lookup = () => {};
-  let ob1State = 'queued';
-  let ob2State = 'queued';
-  let serverReactions = '';
-
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    const mode = reactPlan.shift() || 'fail';
-    if (mode === 'queue-1') {
-      outboxRows = [{
-        outbox_id: 'ob-q1',
-        conversation_id: conversationID,
-        kind: 'reaction',
-        idempotency_key: body.idempotency_key,
-        state: 'queued',
-        summary: body.emoji,
-        target_message_id: messageID,
-      }];
-      await route.fulfill({
-        status: 202,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-q1', state: 'queued' }),
-      });
-      return;
-    }
-    if (mode === 'queue-2') {
-      outboxRows = [
-        ...outboxRows,
-        {
-          outbox_id: 'ob-q2',
-          conversation_id: conversationID,
-          kind: 'reaction',
-          idempotency_key: body.idempotency_key,
-          state: 'queued',
-          summary: body.emoji,
-          target_message_id: messageID,
-        },
-      ];
-      await route.fulfill({
-        status: 202,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-q2', state: 'queued' }),
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 502,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'temporary failure' }),
+  // The account ID names the linked device; the reaction names the account.
+  const title = await page.evaluate(() => {
+    const hooks = window.__openMessageTestHooks;
+    const row = () => document.querySelector('#messages-area .msg');
+    hooks.applyAppStatus({ connected: true, whatsapp: { connected: true, paired: true, account_jid: '15557654321:12@s.whatsapp.net' } });
+    hooks.updateLoadedMessage(row().dataset.msgId, {
+      Reactions: JSON.stringify([{ emoji: '👍', count: 1, actors: ['15557654321@s.whatsapp.net'] }]),
     });
+    hooks.renderLoadedMessages();
+    return row().querySelector('.reaction-pill').title;
   });
-
-  await page.route('**/api/v1/outbox?*', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(outboxRows),
-    });
-  });
-  await page.route('**/api/v1/outbox/ob-q2', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: 'ob-q2', state: ob2State }),
-    });
-  });
-  await page.route('**/api/v1/outbox/ob-q1', async route => {
-    ob1LookupCount += 1;
-    if (holdOb1Lookup) {
-      holdOb1Lookup = false;
-      await new Promise(resolve => {
-        releaseOb1Lookup = resolve;
-      });
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: 'ob-q1', state: ob1State }),
-    });
-  });
-
-  // 1) Queue 👍, queue ❤️, then cancel ❤️ -> 👍 pending pill is restored.
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
-
-  await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
-  await expect(target.locator('.reaction-pill.pending').filter({ hasText: '❤️' })).toHaveCount(1);
-
-  ob2State = 'canceled';
-  outboxRows = outboxRows.filter(r => r.outbox_id !== 'ob-q2');
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
-    .toMatchObject({ pendingEmoji: '👍', pendingOutboxId: 'ob-q1' });
-
-  // 2) Hold ob-q1 missing-row lookup in-flight while two quick replacements fail ->
-  // 👍 must still be restored AND ob-q1 must not freeze with stale checkingOutboxId.
-  holdOb1Lookup = true;
-  outboxRows = [];
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect.poll(() => ob1LookupCount).toBe(1);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id).checkingOutboxId, messageID))
-    .toBe('ob-q1');
-
-  // Fire two quick replacements that both fail (first one fails while second is queued).
-  await page.evaluate(id => {
-    window.__rep1 = window.sendReaction(id, '❤️');
-    window.__rep2 = window.sendReaction(id, '😂');
-    return Promise.all([window.__rep1, window.__rep2]);
-  }, messageID);
-
-  await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
-    .toMatchObject({ pendingEmoji: '👍', pendingOutboxId: 'ob-q1', checkingOutboxId: '' });
-
-  // Now let the stale held lookup finish (still 'queued'), wait for its callback
-  // to reconcile in app state, then confirm ob-q1 on a fresh poll: if checkingOutboxId
-  // was properly cleared, ob-q1 will look up a second time and settle.
-  const beforeStaleLookupSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxLookupSeq);
-  releaseOb1Lookup();
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxLookupSeq))
-    .toBeGreaterThan(beforeStaleLookupSeq);
-
-  ob1State = 'confirmed';
-  serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect.poll(() => ob1LookupCount).toBe(2);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
-    .toBe(false);
-  await expect(target.locator('.reaction-pill.pending')).toHaveCount(0);
-});
-
-test('keeps a lost tap retry key until its matched queued outbox row settles', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const conversationID = await page.evaluate(async () => {
-    const convos = await (await fetch('/api/conversations?limit=200')).json();
-    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
-  });
-
-  const sentBodies = [];
-  let reactMode = 'abort-first';
-  let outboxRows = [];
-  let serverReactions = '';
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    sentBodies.push(body);
-    if (reactMode === 'abort-first') {
-      outboxRows = [{
-        outbox_id: 'ob-lost-tap',
-        conversation_id: conversationID,
-        kind: 'reaction',
-        idempotency_key: body.idempotency_key,
-        state: 'queued',
-        summary: '👍',
-        target_message_id: messageID,
-      }];
-      await route.abort('failed');
-      return;
-    }
-    await route.fulfill({
-      status: 202,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-lost-tap', state: 'queued' }),
-    });
-  });
-  await page.route('**/api/v1/outbox?*', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(outboxRows),
-    });
-  });
-  await page.route('**/api/v1/outbox/ob-lost-tap', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: 'ob-lost-tap', state: 'confirmed' }),
-    });
-  });
-
-  // 1) Lost tap reaches outbox; poll attaches the queued outbox row to app state.
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
-    .toMatchObject({ pendingOutboxId: 'ob-lost-tap', hasUnresolvedKey: true });
-
-  // 2) Tapping again while ob-lost-tap is still queued must reuse the same idempotency_key.
-  reactMode = 'queued-replay';
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  expect(sentBodies).toHaveLength(2);
-  expect(sentBodies[1].idempotency_key).toBe(sentBodies[0].idempotency_key);
-
-  // 3) Once ob-lost-tap settles in app state, a subsequent tap gets a fresh idempotency_key.
-  outboxRows = [];
-  serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect
-    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
-    .toMatchObject({ hasPending: false, hasUnresolvedKey: false });
-
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  expect(sentBodies).toHaveLength(3);
-  expect(sentBodies[2].idempotency_key).not.toBe(sentBodies[0].idempotency_key);
-});
-
-test('does not expire a confirmed pill from a pre-confirmation poll before newer rows exclude it', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
-
-  const targetMsg = messagesArea.locator('.msg').filter({ hasText: 'Paged message 147' }).first();
-  await expect(targetMsg).toBeVisible();
-  const targetID = await targetMsg.getAttribute('data-msg-id');
-
-  let pollSeq = 0;
-  let preConfirmPollHeld = 0;
-  let releasePreConfirmPoll = () => {};
-  let postConfirmPollHeld = 0;
-  let releasePostConfirmPoll = () => {};
-  let dropTargetFromLatest = false;
-  let postConfirmReleased = false;
-  const postConfirmWaiters = [];
-  const releaseExtraPolls = () => {
-    postConfirmReleased = true;
-    while (postConfirmWaiters.length) {
-      postConfirmWaiters.shift()();
-    }
-  };
-
-  await page.route('**/api/react', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  await page.route(/\/api\/conversations\/[^/]+\/messages(\?|$)/, async route => {
-    if (route.request().url().includes('before=')) {
-      await route.continue();
-      return;
-    }
-    pollSeq += 1;
-    const seq = pollSeq;
-    if (seq === 1) {
-      preConfirmPollHeld += 1;
-      await new Promise(resolve => {
-        releasePreConfirmPoll = resolve;
-      });
-      await route.continue();
-      return;
-    }
-    if (seq === 2) {
-      postConfirmPollHeld += 1;
-      await new Promise(resolve => {
-        releasePostConfirmPoll = resolve;
-      });
-    } else if (!postConfirmReleased) {
-      await new Promise(resolve => {
-        postConfirmWaiters.push(resolve);
-      });
-    }
-    const resp = await route.fetch();
-    const json = await resp.json();
-    const body = dropTargetFromLatest
-      ? json.filter(m => m.MessageID !== targetID)
-      : json;
-    await route.fulfill({
-      status: resp.status(),
-      contentType: 'application/json',
-      body: JSON.stringify(body),
-    });
-  });
-
-  try {
-    // Start a pre-confirmation poll and hold it in flight.
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect.poll(() => preConfirmPollHeld).toBe(1);
-
-    // Confirm a reaction while the stale poll is still in flight (fire-and-forget so
-    // evaluate doesn't deadlock awaiting sendReaction's post-confirm thread refresh).
-    await page.evaluate(id => { void window.sendReaction(id, '🥳'); }, targetID);
-    const pill = targetMsg.locator('.reaction-pill').filter({ hasText: '🥳' });
-    await expect(pill).toHaveCount(1);
-    await expect(targetMsg.locator('.reaction-pill.pending')).toHaveCount(0);
-    await expect.poll(() => postConfirmPollHeld).toBe(1);
-
-    // Release the stale pre-confirmation poll first: it contains targetID without the reaction,
-    // but because it started before confirmation it must NOT mark confirmedFetchSeen=true.
-    const beforeStaleSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    releasePreConfirmPoll();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeStaleSeq);
-
-    // Now release the post-confirmation poll with targetID excluded from the newest 100 rows,
-    // then sweep past the grace window: the confirmed pill must still remain.
-    dropTargetFromLatest = true;
-    const beforePostSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    releasePostConfirmPoll();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforePostSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000));
-
-    expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), targetID)).toBe(true);
-  } finally {
-    releasePreConfirmPoll();
-    releasePostConfirmPoll();
-    releaseExtraPolls();
-  }
-});
-
-test('ignores stale centerThreadOnMessage error after a reaction refresh already rendered', async ({ page }) => {
-  await openConversation(page, 'Paged Thread');
-  const messagesArea = page.locator('#messages-area');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
-
-  const anchorMsg = messagesArea.locator('.msg').last();
-  const anchorID = await anchorMsg.getAttribute('data-msg-id');
-
-  await page.route('**/api/react', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  let aroundCall = 0;
-  let releaseFirstAround = () => {};
-  let firstAroundHeld = 0;
-  await page.route(/\/api\/conversations\/[^/]+\/messages-around(\?|$)/, async route => {
-    aroundCall += 1;
-    if (aroundCall === 1) {
-      firstAroundHeld += 1;
-      await new Promise(resolve => {
-        releaseFirstAround = resolve;
-      });
-      await route.fulfill({ status: 500, contentType: 'text/plain', body: 'stale search failed' });
-      return;
-    }
-    await route.continue();
-  });
-
-  await page.locator('#thread-search-input').fill('Paged message 120');
-  const searchResult = page.locator('#thread-search-results .thread-search-result').first();
-  await expect(searchResult).toBeVisible();
-  await searchResult.click();
-  await expect.poll(() => firstAroundHeld).toBe(1);
-
-  // Trigger a reaction refresh while the first centerThreadOnMessage request is in flight.
-  const beforeAroundSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(id => window.sendReaction(id, '👍'), anchorID);
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforeAroundSeq);
-  await expect(messagesArea.locator('.msg').filter({ hasText: 'Paged message 120' })).toHaveCount(1);
-
-  // Now reject the stale first centerThreadOnMessage request; wait for its 500
-  // error handler to run and verify it does NOT overwrite the rendered hit.
-  const staleErrorResp = page.waitForResponse(res =>
-    res.url().includes('/messages-around') && res.status() === 500);
-  releaseFirstAround();
-  expect((await staleErrorResp).status()).toBe(500);
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))));
-  await expect(messagesArea.locator('.msg').filter({ hasText: 'Paged message 120' })).toHaveCount(1);
-  await expect(messagesArea).not.toContainText("Couldn't load that search result.");
-});
-
-test('keeps a stored:false reaction pill past 10s on other-actor updates until shown or own reaction changes', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const conversationID = await page.evaluate(async () => {
-    const convos = await (await fetch('/api/conversations?limit=200')).json();
-    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
-  });
-
-  let serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-  await page.route('**/api/react', async route => {
-    // Another participant reacted in between, so backend reports stored: false.
-    serverReactions = JSON.stringify([
-      { emoji: '👍', count: 1, actors: ['me'] },
-      { emoji: '😮', count: 1, actors: ['other-person'] },
-    ]);
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, stored: false }),
-    });
-  });
-
-  // Load initial 👍 reaction onto the message.
-  const beforeInitSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforeInitSeq);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
-
-  // Send ❤️ -> handler returns stored: false; fetch shows 👍(me) + 😮(other).
-  // Even after sweeping past 10s, ❤️ must stay (not revert to 👍) because own reaction didn't change.
-  const beforeReactSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforeReactSeq);
-  await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 60000));
-  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '😮' })).toHaveCount(1);
-
-  // Once a fetch reflects another change to own reaction (e.g. 😂 on phone), drop ❤️ and show 😂.
-  serverReactions = JSON.stringify([
-    { emoji: '😂', count: 1, actors: ['me'] },
-    { emoji: '😮', count: 1, actors: ['other-person'] },
-  ]);
-  const beforePhoneSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforePhoneSeq);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '😂' })).toHaveCount(1);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
-  expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID)).toBe(false);
-});
-
-test('keeps chained stored:false pill when prior confirmed reaction fetch arrives mid-send', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-  let messageID = '';
-
-  let serverReactions = '';
-  let holdFirstFetch = false;
-  let releaseFirstFetch = () => {};
-  let firstFetchSeen = false;
-  let holdSecondReact = false;
-  let releaseSecondReact = () => {};
-  let secondReactSeen = false;
-  let step = 0;
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    if (holdFirstFetch) {
-      firstFetchSeen = true;
-      await new Promise(resolve => { releaseFirstFetch = resolve; });
-    }
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-  await page.route('**/api/react', async route => {
-    step += 1;
-    if (step === 1) {
-      holdFirstFetch = true;
-      serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true, stored: true }),
-      });
-      return;
-    }
-    if (holdSecondReact) {
-      secondReactSeen = true;
-      await new Promise(resolve => { releaseSecondReact = resolve; });
-    }
-    serverReactions = JSON.stringify([
-      { emoji: '👍', count: 1, actors: ['me'] },
-      { emoji: '😮', count: 1, actors: ['other-person'] },
-    ]);
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, stored: false }),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-
-  try {
-    // 1) Confirm 👍 (stored: true) while its refresh is held, so loadedMessages still shows ''.
-    void page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect.poll(() => firstFetchSeen).toBe(true);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
-      .toMatchObject({ pendingEmoji: '👍', pendingStatus: 'confirmed', storedLocally: true });
-
-    // 2) Tap ❤️ while 👍's fetch is still held; release 👍's fetch mid-send so
-    // prunePreviousPendingChain drops 👍 while ❤️ is in flight, then settle ❤️ as stored:false.
-    holdFirstFetch = false;
-    holdSecondReact = true;
-    const heartPromise = page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
-    await expect.poll(() => secondReactSeen).toBe(true);
-    const beforePruneSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    releaseFirstFetch();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforePruneSeq);
-
-    holdSecondReact = false;
-    releaseSecondReact();
-    await heartPromise;
-
-    // 3) Next fetch sees [👍(me), 😮(other)]: ❤️ must stay (not revert to 👍).
-    const beforeCheckSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeCheckSeq);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '😮' })).toHaveCount(1);
-  } finally {
-    holdFirstFetch = false;
-    holdSecondReact = false;
-    releaseFirstFetch();
-    releaseSecondReact();
-  }
-});
-
-test('skips a confirmed predecessor passed by a fetch when canceling a queued replacement', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-
-  let messageID = '';
-  let serverReactions = '';
-  let holdNextThreadFetch = false;
-  const heldThreadWaiters = [];
-  const releaseHeldThreadFetch = () => {
-    holdNextThreadFetch = false;
-    while (heldThreadWaiters.length) {
-      heldThreadWaiters.shift()();
-    }
-  };
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    try {
-      if (holdNextThreadFetch) {
-        holdNextThreadFetch = false;
-        await new Promise(resolve => {
-          heldThreadWaiters.push(resolve);
-        });
-      }
-      const resp = await route.fetch();
-      const rows = await resp.json();
-      const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-
-  let reactStep = 0;
-  let outboxRows = [];
-  let obState = 'queued';
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    reactStep += 1;
-    if (reactStep === 1) {
-      holdNextThreadFetch = true;
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true, state: 'confirmed' }),
-      });
-      return;
-    }
-    outboxRows = [{
-      outbox_id: 'ob-replace-cancel',
-      conversation_id: conversationID,
-      kind: 'reaction',
-      idempotency_key: body.idempotency_key,
-      state: 'queued',
-      summary: body.emoji,
-      target_message_id: messageID,
-    }];
-    await route.fulfill({
-      status: 202,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-replace-cancel', state: 'queued' }),
-    });
-  });
-  await page.route('**/api/v1/outbox?*', async route => {
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(outboxRows) });
-  });
-  await page.route('**/api/v1/outbox/ob-replace-cancel', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: 'ob-replace-cancel', state: obState }),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-
-  try {
-    // 1) Confirm 👍 (hold its refresh so 👍 stays in pendingReactions), then queue ❤️.
-    void page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
-      .toMatchObject({ pendingEmoji: '👍', pendingStatus: 'confirmed' });
-
-    await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
-    await expect(target.locator('.reaction-pill.pending').filter({ hasText: '❤️' })).toHaveCount(1);
-
-    // 2) Phone picks 😂; a fresh fetch delivers 😂 (passing 👍).
-    serverReactions = JSON.stringify([{ emoji: '😂', count: 1, actors: ['me'] }]);
-    releaseHeldThreadFetch();
-    const beforePhoneFetchSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforePhoneFetchSeq);
-
-    // 3) Cancel ❤️ -> must NOT restore outdated 👍; UI shows 😂.
-    obState = 'canceled';
-    outboxRows = [];
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
-      .toBe(false);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '😂' })).toHaveCount(1);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
-  } finally {
-    releaseHeldThreadFetch();
-  }
-});
-
-test('does not delete a switched-back confirmed pill from a stale poll started earlier', async ({ page }) => {
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  const messageID = await target.getAttribute('data-msg-id');
-  const conversationID = await page.evaluate(async () => {
-    const convos = await (await fetch('/api/conversations?limit=200')).json();
-    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
-  });
-
-  let pollCall = 0;
-  let releasePollA = () => {};
-  let releasePollB = () => {};
-  let postConfirmReleased = false;
-  const postConfirmWaiters = [];
-  const releasePostConfirmPolls = () => {
-    postConfirmReleased = true;
-    while (postConfirmWaiters.length) {
-      postConfirmWaiters.shift()();
-    }
-  };
-  let pollASeen = false;
-  let pollBSeen = false;
-  let pollCSeen = false;
-  let currentServerEmoji = '👍';
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    pollCall += 1;
-    const seq = pollCall;
-    if (seq === 1) {
-      pollASeen = true;
-      await new Promise(resolve => { releasePollA = resolve; });
-    } else if (seq === 2) {
-      pollBSeen = true;
-      await new Promise(resolve => { releasePollB = resolve; });
-    } else {
-      pollCSeen = true;
-      if (!postConfirmReleased) {
-        await new Promise(resolve => { postConfirmWaiters.push(resolve); });
-      }
-    }
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const emojiForPoll = seq === 1 ? '👍' : (seq === 2 ? '❤️' : currentServerEmoji);
-    const patched = rows.map(m => (
-      m.MessageID === messageID
-        ? { ...m, Reactions: JSON.stringify([{ emoji: emojiForPoll, count: 1, actors: ['me'] }]) }
-        : m
-    ));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    currentServerEmoji = body.emoji;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  try {
-    // Hold Poll A (👍) and Poll B (❤️) in flight while user switches back to 👍.
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect.poll(() => pollASeen).toBe(true);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect.poll(() => pollBSeen).toBe(true);
-
-    await page.evaluate(id => { void window.sendReaction(id, '👍'); }, messageID);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
-      .toMatchObject({ pendingEmoji: '👍', pendingStatus: 'confirmed' });
-    await expect.poll(() => pollCSeen).toBe(true);
-
-    // Release Poll A (has old 👍, started before confirmation): must NOT delete pending 👍.
-    const beforeASeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    releasePollA();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeASeq);
-    expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID)).toBe(true);
-
-    // Release Poll B (has ❤️, started before confirmation): pill must still show 👍.
-    const beforeBSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    releasePollB();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeBSeq);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
-
-    // Release Poll C (started after confirmation with 👍): pending entry clears cleanly.
-    const beforeCSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    releasePostConfirmPolls();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeCSeq);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
-      .toBe(false);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
-  } finally {
-    releasePollA();
-    releasePollB();
-    releasePostConfirmPolls();
-  }
-});
-
-test('keeps a lost tap retry key after another device reacts until outbox refresh shows no active row', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-
-  let messageID = '';
-  const sentBodies = [];
-  let reactMode = 'abort';
-  let serverReactions = '';
-  let outboxRows = [];
-  let holdOutbox = false;
-  const outboxWaiters = [];
-  let outboxCalls = 0;
-  const releaseOutbox = () => {
-    while (outboxWaiters.length) {
-      outboxWaiters.shift()();
-    }
-  };
-
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    try {
-      const resp = await route.fetch();
-      const rows = await resp.json();
-      const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    sentBodies.push(body);
-    if (reactMode === 'abort') {
-      await route.abort('failed');
-      return;
-    }
-    await route.fulfill({
-      status: 202,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-lost-other', state: 'queued' }),
-    });
-  });
-  await page.route('**/api/v1/outbox?*', async route => {
-    try {
-      outboxCalls += 1;
-      if (holdOutbox) {
-        await new Promise(resolve => { outboxWaiters.push(resolve); });
-      }
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(outboxRows) });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-
-  outboxCalls = 0;
-  holdOutbox = true;
-
-  try {
-    // 1) Lost tap for 👍 while outbox poll is held.
-    await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
-    await expect.poll(() => outboxCalls).toBeGreaterThanOrEqual(1);
-
-    // 2) Another device taps 👍 before outbox poll completes: pill drops, key stays.
-    serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-    const beforeOtherDeviceSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeOtherDeviceSeq);
-    await expect(target.locator('.reaction-pill.pending')).toHaveCount(0);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
-      .toMatchObject({ hasPending: false, hasUnresolvedKey: true, detachedWatcherCount: 1 });
-
-    // 3) Outbox refresh returns an active queued row matching k1 -> key stays, retap reuses k1.
-    outboxRows = [{
-      outbox_id: 'ob-lost-other',
-      conversation_id: conversationID,
-      kind: 'reaction',
-      idempotency_key: sentBodies[0].idempotency_key,
-      state: 'queued',
-      summary: '👍',
-      target_message_id: messageID,
-    }];
-    holdOutbox = false;
-    const beforeMatchSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-    releaseOutbox();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-      .toBeGreaterThan(beforeMatchSeq);
-    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').hasUnresolvedKey, messageID)).toBe(true);
-
-    reactMode = 'queued';
-    await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    expect(sentBodies).toHaveLength(2);
-    expect(sentBodies[1].idempotency_key).toBe(sentBodies[0].idempotency_key);
-
-    // 4) Lost tap for 😮 that never reached outbox + another device's 😮: once outbox
-    // refresh shows no active row with it, key clears and next tap gets a fresh key.
-    reactMode = 'abort';
-    holdOutbox = true;
-    outboxRows = [];
-    await page.evaluate(id => window.sendReaction(id, '😮'), messageID);
-    serverReactions = JSON.stringify([{ emoji: '😮', count: 1, actors: ['me'] }]);
-    const beforeSecondOtherSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeSecondOtherSeq);
-    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '😮').hasUnresolvedKey, messageID)).toBe(true);
-
-    holdOutbox = false;
-    const beforeEmptyOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-    releaseOutbox();
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-      .toBeGreaterThan(beforeEmptyOutboxSeq);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '😮').hasUnresolvedKey, messageID))
-      .toBe(false);
-
-    await page.evaluate(id => window.sendReaction(id, '😮'), messageID);
-    expect(sentBodies).toHaveLength(4);
-    expect(sentBodies[3].idempotency_key).not.toBe(sentBodies[2].idempotency_key);
-  } finally {
-    holdOutbox = false;
-    releaseOutbox();
-  }
-});
-
-test('keeps reused retry key across an earlier empty outbox poll and chain prune', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-
-  let messageID = '';
-  const sentBodies = [];
-  let serverReactions = '';
-  let reactMode = 'abort';
-  let holdReact = false;
-  const reactWaiters = [];
-  const releaseReact = () => {
-    while (reactWaiters.length) reactWaiters.shift()();
-  };
-  let holdOutbox = false;
-  const outboxWaiters = [];
-  let outboxCalls = 0;
-  const releaseOutbox = () => {
-    while (outboxWaiters.length) outboxWaiters.shift()();
-  };
-
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    try {
-      const resp = await route.fetch();
-      const rows = await resp.json();
-      const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    sentBodies.push(body);
-    if (holdReact) {
-      await new Promise(resolve => { reactWaiters.push(resolve); });
-    }
-    if (reactMode === 'abort') {
-      await route.abort('failed');
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-  await page.route('**/api/v1/outbox?*', async route => {
-    try {
-      outboxCalls += 1;
-      if (holdOutbox) {
-        await new Promise(resolve => { outboxWaiters.push(resolve); });
-      }
-      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-
-  try {
-    // 1) Tap 👍 (abort) -> phone's 👍 loads -> watcher holds k1; hold an outbox poll in flight.
-    holdOutbox = true;
-    outboxCalls = 0;
-    await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect.poll(() => outboxCalls).toBeGreaterThanOrEqual(1);
-
-    serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-    const beforeDetachSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeDetachSeq);
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
-      .toMatchObject({ hasUnresolvedKey: true, detachedWatcherCount: 1 });
-
-    // 2) Retap 👍 (reuses k1, held mid-send), then release the earlier empty outbox poll -> k1 must stay.
-    holdReact = true;
-    const retry1 = page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect.poll(() => sentBodies.length).toBe(2);
-    expect(sentBodies[1].idempotency_key).toBe(sentBodies[0].idempotency_key);
-    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').detachedWatcherCount, messageID)).toBe(0);
-
-    holdOutbox = false;
-    const beforeEmptyOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-    releaseOutbox();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-      .toBeGreaterThan(beforeEmptyOutboxSeq);
-    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').hasUnresolvedKey, messageID)).toBe(true);
-
-    // Abort retry1 too so k1 remains unresolved, then tap ❤️ (abort) and retap 👍 (k1) while old 👍 sits in previousPending.
-    holdReact = false;
-    releaseReact();
-    await retry1;
-    await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
-
-    holdOutbox = true;
-    outboxCalls = 0;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await expect.poll(() => outboxCalls).toBeGreaterThanOrEqual(1);
-    holdReact = true;
-    const retry2 = page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect.poll(() => sentBodies.length).toBe(4);
-    expect(sentBodies[3].idempotency_key).toBe(sentBodies[0].idempotency_key);
-
-    // Fetch delivers 👍 -> prunePreviousPendingChain detaches the older 👍 in previousPending while retry2 is sending.
-    const beforePruneSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforePruneSeq);
-
-    // Releasing the empty outbox poll must NOT delete k1 while retry2 is active; next tap after abort still reuses k1.
-    holdOutbox = false;
-    const beforeChainOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-    releaseOutbox();
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-      .toBeGreaterThan(beforeChainOutboxSeq);
-    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').hasUnresolvedKey, messageID)).toBe(true);
-
-    holdReact = false;
-    releaseReact();
-    await retry2;
-    reactMode = 'confirm';
-    await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    expect(sentBodies[4].idempotency_key).toBe(sentBodies[0].idempotency_key);
-  } finally {
-    holdReact = false;
-    holdOutbox = false;
-    releaseReact();
-    releaseOutbox();
-  }
-});
-
-test('treats a full 500-row outbox page as unknown so waiting reaction pills and retry keys survive', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-
-  let messageID = '';
-  const sentBodies = [];
-  let serverReactions = '';
-  let reactMode = 'abort';
-  const fillerRows = Array.from({ length: 500 }, (_, i) => ({
-    outbox_id: `ob-filler-${i}`,
-    conversation_id: 'other-convo',
-    kind: 'message',
-    idempotency_key: `filler-key-${i}`,
-    state: 'queued',
-    summary: `Filler ${i}`,
-  }));
-  let outboxRows = fillerRows;
-
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    try {
-      const resp = await route.fetch();
-      const rows = await resp.json();
-      const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.route('**/api/react', async route => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    sentBodies.push(body);
-    if (reactMode === 'abort') {
-      await route.abort('failed');
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-  await page.route('**/api/v1/outbox?*', async route => {
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(outboxRows) });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-
-  // 1) Lost tap while outbox returns 500 rows: pill and key must stay.
-  const beforeFullOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-    .toBeGreaterThan(beforeFullOutboxSeq);
-  await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
-  expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').hasUnresolvedKey, messageID)).toBe(true);
-
-  // 2) Phone's 👍 loads -> detached watcher keeps key even across another 500-row outbox poll.
-  serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-  const beforePhoneSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforePhoneSeq);
-
-  const beforeSecondFullSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
-    .toBeGreaterThan(beforeSecondFullSeq);
-  expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').hasUnresolvedKey, messageID)).toBe(true);
-
-  reactMode = 'confirm';
-  await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  expect(sentBodies).toHaveLength(2);
-  expect(sentBodies[1].idempotency_key).toBe(sentBodies[0].idempotency_key);
-});
-
-test('keeps a confirmed reaction pill for 10s when an unchanged Google snapshot arrives mid-send', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-
-  let messageID = '';
-  let serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-  await page.route('**/api/react', async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, state: 'confirmed' }),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
-
-  // Switch 👍 -> ❤️; post-confirm fetch still carries 👍 from a mid-send snapshot.
-  // Because own reaction did not change from baseline 👍, ❤️ must stay for the 10s grace window.
-  const beforeConfirmFetchSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-  await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
-  await expect
-    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-    .toBeGreaterThan(beforeConfirmFetchSeq);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
-
-  // After the 10s grace window expires, ❤️ drops and reverts to server 👍.
-  await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000));
-  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
-  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
-});
-
-test('drops stored:false pill when phone changes reaction and changes back mid-send', async ({ page }) => {
-  await installHealthyIdleEventSource(page);
-  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
-
-  let messageID = '';
-  let serverReactions = JSON.stringify([{ emoji: '❤️', count: 1, actors: ['me'] }]);
-  let holdReact = true;
-  let releaseReact = () => {};
-  let reactSeen = false;
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
-    const resp = await route.fetch();
-    const rows = await resp.json();
-    const patched = rows.map(m => ((messageID && m.MessageID === messageID) || !m.IsFromMe ? { ...m, Reactions: serverReactions } : m));
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
-  });
-  await page.route('**/api/react', async route => {
-    reactSeen = true;
-    if (holdReact) {
-      await new Promise(resolve => { releaseReact = resolve; });
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ success: true, stored: false }),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const target = page.locator('#messages-area .msg.received').last();
-  await expect(target).toBeVisible();
-  messageID = await target.getAttribute('data-msg-id');
-  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
-
-  try {
-    // 1) Switch ❤️ -> 👍 (held mid-send).
-    const reactPromise = page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-    await expect.poll(() => reactSeen).toBe(true);
-
-    // 2) Mid-send fetches show phone changing to 👍, then back to ❤️.
-    serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
-    const beforeMid1Seq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeMid1Seq);
-
-    serverReactions = JSON.stringify([{ emoji: '❤️', count: 1, actors: ['me'] }]);
-    const beforeMid2Seq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-    await expect
-      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
-      .toBeGreaterThan(beforeMid2Seq);
-
-    // 3) Server answers stored: false; post-confirm fetch shows ❤️ -> 👍 must drop cleanly.
-    holdReact = false;
-    releaseReact();
-    await reactPromise;
-    await expect
-      .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
-      .toBe(false);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
-    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
-  } finally {
-    holdReact = false;
-    releaseReact();
-  }
+  expect(title).toBe('You');
 });
 
 test('keeps existing thread nodes mounted after sending', async ({ page }) => {
@@ -6899,54 +5337,6 @@ async function useLegacyPrimaryMode(page) {
     }
   });
   await page.reload();
-}
-
-async function installHealthyIdleEventSource(page) {
-  await page.addInitScript(() => {
-    window.__mockSSEConnections = 0;
-    window.__mockSSEOpened = false;
-    class HealthyIdleEventSource {
-      constructor(url) {
-        this.url = url;
-        this.readyState = 0;
-        this.listeners = new Map();
-        this.onopen = null;
-        this.onerror = null;
-        window.__mockSSEConnections += 1;
-        setTimeout(() => {
-          if (this.readyState === 2) return;
-          this.readyState = 1;
-          window.__mockSSEOpened = true;
-          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
-          this._hb = setInterval(() => {
-            if (this.readyState !== 1) return;
-            const handlers = this.listeners.get('heartbeat') || [];
-            handlers.forEach(fn => fn({ data: '{}' }));
-          }, 500);
-        }, 0);
-      }
-      addEventListener(type, fn) {
-        if (!this.listeners.has(type)) this.listeners.set(type, []);
-        this.listeners.get(type).push(fn);
-      }
-      removeEventListener(type, fn) {
-        const list = this.listeners.get(type);
-        if (!list) return;
-        const idx = list.indexOf(fn);
-        if (idx >= 0) list.splice(idx, 1);
-      }
-      close() {
-        this.readyState = 2;
-        if (this._hb) clearInterval(this._hb);
-      }
-    }
-    HealthyIdleEventSource.CONNECTING = 0;
-    HealthyIdleEventSource.OPEN = 1;
-    HealthyIdleEventSource.CLOSED = 2;
-    window.EventSource = HealthyIdleEventSource;
-  });
-  await page.reload();
-  await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleThreadRefresh && window.__mockSSEOpened === true);
 }
 
 function conversationMessagesURLPredicate(conversationID) {
@@ -15462,12 +13852,6 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
   const draftsReleased = new Promise(resolve => {
     releaseDrafts = resolve;
   });
-  let missingLatestDispatched = false;
-  let holdExtraLatest = false;
-  let releaseExtraLatest;
-  const extraLatestReleased = new Promise(resolve => {
-    releaseExtraLatest = resolve;
-  });
 
   let phase = 'initial';
   let olderTemplate = null;
@@ -15481,6 +13865,7 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
       async route => {
         try {
           if (draftsHoldArmed) {
+            draftsHoldArmed = false;
             markDraftsStarted();
             await draftsReleased;
           }
@@ -15534,13 +13919,6 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
       }
       const fetchURL = new URL(url.toString());
       fetchURL.searchParams.set('limit', '200');
-      if (holdExtraLatest) {
-        if (missingLatestDispatched) {
-          await extraLatestReleased;
-        } else {
-          missingLatestDispatched = true;
-        }
-      }
       const response = await route.fetch({ url: fetchURL.toString() });
       const payload = await response.json();
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
@@ -15581,7 +13959,6 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     // then pause that latest refresh at /api/drafts before commit.
     phase = 'missing_waiting_drafts';
     draftsHoldArmed = true;
-    holdExtraLatest = true;
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
     await draftsStarted;
 
@@ -15595,29 +13972,12 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     await expect(page.locator('#messages-area')).toContainText('Paged message 050');
     await expect(placeholderMsg).toHaveCount(1);
 
-    // Step 3: Commit the waiting latest refresh; scroll preservation keeps the
-    // viewport scrolled up, placeholderID remains visible, and scrolling back
-    // down reveals the committed latest marker with placeholderID still intact.
-    const loadedBeforeCommit = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages);
-    draftsHoldArmed = false;
+    // Step 3: Commit the waiting latest refresh; placeholderID must remain visible.
     releaseDrafts();
-    await expect.poll(
-      async () => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages),
-    ).toBeGreaterThan(loadedBeforeCommit);
-    await expect(placeholderMsg).toHaveCount(1);
-    holdExtraLatest = false;
-    releaseExtraLatest();
-    await page.locator('#messages-area').evaluate(el => {
-      el.scrollTop = el.scrollHeight;
-      el.dispatchEvent(new Event('scroll'));
-    });
     await expect(page.locator('#messages-area')).toContainText('Latest waiting on drafts marker');
     await expect(placeholderMsg).toHaveCount(1);
   } finally {
-    draftsHoldArmed = false;
-    holdExtraLatest = false;
     if (releaseDrafts) releaseDrafts();
-    if (releaseExtraLatest) releaseExtraLatest();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });

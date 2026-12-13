@@ -2410,12 +2410,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled before reaction", 499)
 			return
 		}
-		releaseReactionLock, err := reactionLocks.acquire(r.Context(), req.MessageID)
-		if err != nil {
-			httpError(w, "request canceled before reaction", 499)
-			return
-		}
-		defer releaseReactionLock()
+		// From here the reaction goes out even if the caller leaves: the user has
+		// already seen it. A holder keeps the lock for one send at most.
+		defer reactionLocks.acquire(req.MessageID)()
 
 		var preSendVersion int64
 		var preSendLookupFailed bool
@@ -2433,10 +2430,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				preSendLookupFailed = true
 			}
 		}
-		if err := r.Context().Err(); err != nil {
-			httpError(w, "request canceled before reaction", 499)
-			return
-		}
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
 		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
 		defer cancelSend()
@@ -2446,7 +2439,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
 			return
 		}
-		stored := false
 		if resp.GetSuccess() && store != nil && !preSendLookupFailed {
 			if convID == "" {
 				if msg, err := store.GetMessageByID(req.MessageID); err == nil && msg != nil {
@@ -2458,19 +2450,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if strings.EqualFold(req.Action, "remove") {
 				storeEmoji = ""
 			}
-			changed, versionMatched, err := store.ApplyMessageReactionAtVersionStatus(req.MessageID, preSendVersion, actorID, storeEmoji, aliases...)
+			changed, err := store.ApplyMessageReactionAtVersion(req.MessageID, preSendVersion, actorID, storeEmoji, aliases...)
 			if err != nil {
 				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to store Google reaction update")
-			} else {
-				stored = versionMatched
-				if changed && convID != "" {
-					publishMessages(convID)
-				}
+			} else if changed && convID != "" {
+				publishMessages(convID)
 			}
 		}
 		writeJSON(w, map[string]any{
 			"success": resp.GetSuccess(),
-			"stored":  stored,
 		})
 	})
 
@@ -5198,42 +5186,33 @@ type reactionMessageLocks struct {
 }
 
 type reactionLockEntry struct {
-	sem  chan struct{}
-	refs int
+	sending sync.Mutex
+	refs    int
 }
 
 func newReactionMessageLocks() *reactionMessageLocks {
 	return &reactionMessageLocks{entries: make(map[string]*reactionLockEntry)}
 }
 
-// acquire serializes reaction operations per message while honoring caller cancellation.
-func (l *reactionMessageLocks) acquire(ctx context.Context, messageID string) (func(), error) {
+// acquire waits until no other reaction to the message is being sent, and
+// returns the function that lets the next one go.
+func (l *reactionMessageLocks) acquire(messageID string) func() {
 	l.mu.Lock()
 	entry := l.entries[messageID]
 	if entry == nil {
-		entry = &reactionLockEntry{sem: make(chan struct{}, 1)}
+		entry = &reactionLockEntry{}
 		l.entries[messageID] = entry
 	}
 	entry.refs++
 	l.mu.Unlock()
 
-	releaseRef := func() {
+	entry.sending.Lock()
+	return func() {
+		entry.sending.Unlock()
 		l.mu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
+		defer l.mu.Unlock()
+		if entry.refs--; entry.refs == 0 {
 			delete(l.entries, messageID)
 		}
-		l.mu.Unlock()
-	}
-
-	select {
-	case entry.sem <- struct{}{}:
-		return func() {
-			<-entry.sem
-			releaseRef()
-		}, nil
-	case <-ctx.Done():
-		releaseRef()
-		return nil, ctx.Err()
 	}
 }

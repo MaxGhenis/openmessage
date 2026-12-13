@@ -204,7 +204,7 @@ func TestApplyMessageReactionSerializesConcurrentStores(t *testing.T) {
 		select {
 		case err := <-bDone:
 			bDone <- fmt.Errorf("storeB finished before storeA wrote (err=%v)", err)
-		case <-time.After(30 * time.Millisecond):
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 

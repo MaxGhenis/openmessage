@@ -108,11 +108,10 @@ type ListPendingParams struct {
 // by the messaging layer to build kind-specific summaries.
 type PendingRow struct {
 	OutboxItem
-	Body            *string
-	MediaFile       *string
-	MediaMIME       *string
-	Emoji           *string
-	TargetMessageID *string
+	Body      *string
+	MediaFile *string
+	MediaMIME *string
+	Emoji     *string
 }
 
 // CarryableIntent is the complete, self-contained payload needed to recreate
@@ -1223,7 +1222,16 @@ func (r *OutboxRepository) ListPending(
 		return nil, fmt.Errorf("list pending outbox items: limit must be positive")
 	}
 
-	query := pendingRowSelect + `
+	query := `
+		SELECT ` + prefixedOutboxColumns("o") + `,
+			m.body,
+			oa.filename,
+			oa.mime,
+			orx.emoji
+		FROM outbox o
+		LEFT JOIN messages m ON m.message_id = o.local_message_id
+		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+		LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id
 		WHERE o.state IN ('queued','dispatching','not_dispatched','uncertain','store_failed')`
 	args := make([]any, 0, 3)
 	if p.AccountID != "" {
@@ -1262,7 +1270,16 @@ func (r *OutboxRepository) ListConfirmedSince(
 		return nil, fmt.Errorf("list confirmed outbox items: limit must be positive")
 	}
 
-	rows, err := r.store.db.QueryContext(ctx, pendingRowSelect+`
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT `+prefixedOutboxColumns("o")+`,
+			m.body,
+			oa.filename,
+			oa.mime,
+			orx.emoji
+		FROM outbox o
+		LEFT JOIN messages m ON m.message_id = o.local_message_id
+		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+		LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id
 		WHERE o.state = 'confirmed'
 		  AND o.updated_at_ms > ?
 		ORDER BY o.updated_at_ms, o.outbox_id
@@ -3211,7 +3228,16 @@ func (r *OutboxRepository) FindPendingRowByTransportRequestID(
 	ctx context.Context,
 	accountID, requestID string,
 ) (PendingRow, error) {
-	rows, err := r.store.db.QueryContext(ctx, pendingRowSelect+`
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT `+prefixedOutboxColumns("o")+`,
+			m.body,
+			oa.filename,
+			oa.mime,
+			orx.emoji
+		FROM outbox o
+		LEFT JOIN messages m ON m.message_id = o.local_message_id
+		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+		LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id
 		WHERE o.account_id = ? AND o.transport_request_id = ?
 	`, accountID, requestID)
 	if err != nil {
@@ -3263,20 +3289,6 @@ const outboxColumns = `
 	created_at_ms,
 	updated_at_ms`
 
-const pendingRowColumnsSuffix = `
-	m.body,
-	oa.filename,
-	oa.mime,
-	orx.emoji,
-	orx.target_message_id`
-
-var pendingRowSelect = `
-	SELECT ` + prefixedOutboxColumns("o") + `,` + pendingRowColumnsSuffix + `
-	FROM outbox o
-	LEFT JOIN messages m ON m.message_id = o.local_message_id
-	LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
-	LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id`
-
 func prefixedOutboxColumns(alias string) string {
 	columns := strings.TrimSpace(outboxColumns)
 	return alias + "." + strings.ReplaceAll(columns, "\n\t", "\n\t"+alias+".")
@@ -3313,7 +3325,6 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.MediaFile,
 		&pending.MediaMIME,
 		&pending.Emoji,
-		&pending.TargetMessageID,
 	)
 	return pending, err
 }

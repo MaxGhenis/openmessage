@@ -24,8 +24,8 @@ type Store struct {
 	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
 	// begun. Tests cancel the pass's context here.
 	afterReclaimBeginHook func(context.Context) error
-	// afterReactionReadHook runs in applyMessageReaction right after reading
-	// reactions and reactions_version inside the write transaction.
+	// afterReactionReadHook runs in applyMessageReaction and ApplyTapback right
+	// after they read the stored reactions inside the write transaction.
 	afterReactionReadHook func()
 	path                  string
 	// logger reports what the store recovers from without returning an error,

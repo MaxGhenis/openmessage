@@ -103,6 +103,9 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 	if target == nil {
 		return false, nil
 	}
+	if s.afterReactionReadHook != nil {
+		s.afterReactionReadHook()
+	}
 	actor := strings.TrimSpace(m.SenderNumber)
 	if m.IsFromMe {
 		actor = "me"
@@ -127,18 +130,10 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 	return true, nil
 }
 
-// findTapbackTarget locates the message a tapback refers to: the most recent
+// findTapbackTargetTx locates the message a tapback refers to: the most recent
 // message in the conversation (at or before the tapback) whose body equals the
 // quoted text, or — for truncated quotes — starts with it.
-func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
-	return findTapbackTargetTx(s.db, conversationID, quoted, beforeTS, truncated)
-}
-
-type tapbackQueryRower interface {
-	Query(query string, args ...any) (*sql.Rows, error)
-}
-
-func findTapbackTargetTx(q tapbackQueryRower, conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
+func findTapbackTargetTx(tx *sql.Tx, conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
 	quoted = strings.TrimSpace(quoted)
 	// iMessage truncates long quotes with an ellipsis; for those, strip the
 	// trailing ellipsis/period so the remaining text can prefix-match the
@@ -151,7 +146,7 @@ func findTapbackTargetTx(q tapbackQueryRower, conversationID, quoted string, bef
 	if quoted == "" {
 		return nil, nil
 	}
-	rows, err := q.Query(
+	rows, err := tx.Query(
 		`SELECT message_id, body, reactions FROM messages
 		 WHERE conversation_id = ? AND timestamp_ms <= ? AND TRIM(body) != ''
 		 ORDER BY timestamp_ms DESC LIMIT 200`,

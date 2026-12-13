@@ -5048,13 +5048,6 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if staleRec.Code != http.StatusOK {
 		t.Fatalf("stale-write POST /api/react = %d (%s), want 200", staleRec.Code, staleRec.Body.String())
 	}
-	var staleBody map[string]any
-	if err := json.Unmarshal(staleRec.Body.Bytes(), &staleBody); err != nil {
-		t.Fatalf("unmarshal stale-write response: %v", err)
-	}
-	if staleBody["stored"] != false {
-		t.Fatalf("stale-write stored = %v, want false", staleBody["stored"])
-	}
 	msg, err = ts.store.GetMessageByID("msg-gm-race")
 	if err != nil || msg == nil {
 		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
@@ -5065,7 +5058,7 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	}
 
 	// Even when pre-send and post-phone reactions text match (ABA revert back to ❤️),
-	// bumping reactions_version prevents overwriting ❤️ with 👍 and reports stored: false.
+	// bumping reactions_version prevents overwriting ❤️ with 👍.
 	mu.Lock()
 	onSendReaction = func() {
 		_ = ts.store.UpsertMessage(&db.Message{
@@ -5096,13 +5089,6 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if abaRec.Code != http.StatusOK {
 		t.Fatalf("ABA POST /api/react = %d (%s), want 200", abaRec.Code, abaRec.Body.String())
 	}
-	var abaBody map[string]any
-	if err := json.Unmarshal(abaRec.Body.Bytes(), &abaBody); err != nil {
-		t.Fatalf("unmarshal ABA response: %v", err)
-	}
-	if abaBody["stored"] != false {
-		t.Fatalf("ABA stored = %v, want false", abaBody["stored"])
-	}
 	msg, err = ts.store.GetMessageByID("msg-gm-race")
 	if err != nil || msg == nil {
 		t.Fatalf("GetMessageByID after ABA = (%+v, %v)", msg, err)
@@ -5113,7 +5099,7 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	}
 
 	// Unchanged Google echo during a reaction send must NOT bump reactions_version,
-	// so the new reaction still stores (stored: true).
+	// so the new reaction still stores.
 	mu.Lock()
 	onSendReaction = func() {
 		_ = ts.store.UpsertMessage(&db.Message{
@@ -5135,13 +5121,6 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if echoRec.Code != http.StatusOK {
 		t.Fatalf("unchanged-echo POST /api/react = %d (%s), want 200", echoRec.Code, echoRec.Body.String())
 	}
-	var echoBody map[string]any
-	if err := json.Unmarshal(echoRec.Body.Bytes(), &echoBody); err != nil {
-		t.Fatalf("unmarshal unchanged-echo response: %v", err)
-	}
-	if echoBody["stored"] != true {
-		t.Fatalf("unchanged-echo stored = %v, want true", echoBody["stored"])
-	}
 	msg, err = ts.store.GetMessageByID("msg-gm-race")
 	if err != nil || msg == nil {
 		t.Fatalf("GetMessageByID after unchanged echo = (%+v, %v)", msg, err)
@@ -5151,8 +5130,7 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 		t.Fatalf("stored reactions after unchanged echo = %+v (%v), want 🔥", reactions, err)
 	}
 
-	// When another participant reacts while a reaction is in flight, CAS skips local write
-	// and reports stored: false.
+	// When another participant reacts while a reaction is in flight, CAS skips local write.
 	mu.Lock()
 	onSendReaction = func() {
 		_, _ = ts.store.ApplyMessageReaction("msg-gm-race", "434", "😮")
@@ -5166,17 +5144,18 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if otherRec.Code != http.StatusOK {
 		t.Fatalf("concurrent-other POST /api/react = %d (%s), want 200", otherRec.Code, otherRec.Body.String())
 	}
-	var otherBody map[string]any
-	if err := json.Unmarshal(otherRec.Body.Bytes(), &otherBody); err != nil {
-		t.Fatalf("unmarshal concurrent-other response: %v", err)
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after concurrent other = (%+v, %v)", msg, err)
 	}
-	if otherBody["stored"] != false {
-		t.Fatalf("concurrent-other stored = %v, want false", otherBody["stored"])
+	reactions, err = db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 2 || strings.Contains(msg.Reactions, "👍") {
+		t.Fatalf("stored reactions after another participant's = %+v (%v), want their 😮 and the earlier 🔥", reactions, err)
 	}
 
 	// 3. Two quick concurrent taps on the same message serialize per-message so
-	// the second tap snapshots after the first local write and wins, while a
-	// caller canceled while waiting never calls SendReaction.
+	// the second tap snapshots after the first local write and wins, even when
+	// its caller leaves while it waits.
 	if err := ts.store.UpdateMessageReactions("msg-gm-race", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -5206,32 +5185,19 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	<-firstEnteredSend
 
 	secondRec := httptest.NewRecorder()
+	callerGone := make(chan struct{})
 	tapWG.Add(1)
 	go func() {
 		defer tapWG.Done()
-		req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"❤️","action":"add"}`))
+		// Without a conversation ID the handler asks the phone nothing before
+		// it checks for a canceled caller, so this caller leaves right after.
+		ctx := newContextCanceledAfterFirstCheck(callerGone)
+		req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"message_id":"msg-gm-race","emoji":"❤️","action":"add"}`)).WithContext(ctx)
 		req2.Header.Set("Content-Type", "application/json")
 		req2.RemoteAddr = "127.0.0.1:12345"
 		handler.ServeHTTP(secondRec, req2)
 	}()
-
-	// A canceled third request waiting on the per-message lock must exit with 499 without sending.
-	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
-	canceledRec := httptest.NewRecorder()
-	canceledDone := make(chan struct{})
-	go func() {
-		defer close(canceledDone)
-		req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"😂","action":"add"}`)).WithContext(cancelCtx)
-		req3.Header.Set("Content-Type", "application/json")
-		req3.RemoteAddr = "127.0.0.1:12345"
-		handler.ServeHTTP(canceledRec, req3)
-	}()
-	time.Sleep(30 * time.Millisecond)
-	cancelWaiter()
-	<-canceledDone
-	if canceledRec.Code != 499 {
-		t.Fatalf("canceled waiting POST /api/react = %d (%s), want 499", canceledRec.Code, canceledRec.Body.String())
-	}
+	<-callerGone
 
 	close(releaseFirstSend)
 	tapWG.Wait()
@@ -5239,7 +5205,7 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 		t.Fatalf("concurrent taps = (%d, %d), want (200, 200)", firstRec.Code, secondRec.Code)
 	}
 	if gotCalls := sendCalls.Load(); gotCalls != 2 {
-		t.Fatalf("SendReaction call count = %d, want 2 (canceled caller must not send)", gotCalls)
+		t.Fatalf("SendReaction call count = %d, want 2", gotCalls)
 	}
 	msg, err = ts.store.GetMessageByID("msg-gm-race")
 	if err != nil || msg == nil {
@@ -5249,4 +5215,21 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
 		t.Fatalf("stored reactions after concurrent quick taps = %+v (%v), want second tap ❤️", reactions, err)
 	}
+}
+
+// contextCanceledAfterFirstCheck is a caller that leaves right after the
+// handler first asks whether it is still there.
+type contextCanceledAfterFirstCheck struct {
+	context.Context
+	leave func()
+}
+
+func newContextCanceledAfterFirstCheck(gone chan struct{}) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &contextCanceledAfterFirstCheck{ctx, sync.OnceFunc(func() { cancel(); close(gone) })}
+}
+
+func (c *contextCanceledAfterFirstCheck) Err() error {
+	defer c.leave()
+	return c.Context.Err()
 }
