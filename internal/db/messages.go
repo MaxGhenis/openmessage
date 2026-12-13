@@ -78,55 +78,6 @@ func shouldTrackIngestSeq(m *Message) bool {
 	return plat == "" || plat == "sms"
 }
 
-// UpsertMessageAndInsertConversationIfAbsent stores m (updating FTS),
-// inserts c if no row with c.ConversationID exists yet, and advances the
-// conversation's last_message_ts forward when m carries real content, all in a
-// single SQLite transaction. Reports whether a new conversation row was inserted.
-func (s *Store) UpsertMessageAndInsertConversationIfAbsent(m *Message, c *Conversation) (bool, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return false, err
-	}
-	var created bool
-	if c != nil {
-		created, err = insertConversationIfAbsent(tx, c)
-		if err != nil {
-			return false, err
-		}
-	}
-	if err := advanceConversationRecencyTx(tx, m); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return created, nil
-}
-
-// UpsertMessageAndAdvanceRecency stores m (updating FTS) and advances the
-// conversation's last_message_ts forward when m carries real content, all in a
-// single SQLite transaction.
-func (s *Store) UpsertMessageAndAdvanceRecency(m *Message) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return err
-	}
-	if err := advanceConversationRecencyTx(tx, m); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {

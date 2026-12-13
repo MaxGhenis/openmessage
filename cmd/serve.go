@@ -214,9 +214,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			return fmt.Errorf("acquire OpenMessage instance lock: %w", err)
 		}
 		defer lock.Close()
-		if removed := importer.SweepSignalDesktopSnapshotDirs(); removed > 0 {
-			logger.Info().Int("dirs", removed).Msg("Swept leftover Signal Desktop snapshot temp dirs")
-		}
 	}
 
 	v2Mode, err := resolveV2RuntimeMode(isDemo, dataDir)
@@ -539,61 +536,37 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			Msg("V2 stack enabled")
 	}
 
-	resolveSignalAccount := func() (string, bool) {
-		status := a.SignalStatus()
-		return status.Account, status.Paired
-	}
-	// Keep one persistent SignalDesktop importer per loop so idle 30s/30m ticks
-	// skip snapshotting and spawning Node when Signal Desktop's DB files are unchanged.
-	incrementalSignalImporter := &importer.SignalDesktop{
-		MyName:         identityName,
-		Incremental:    true,
-		SkipUnchanged:  true,
-		SkipIfLocked:   true,
-		ResolveAccount: resolveSignalAccount,
-	}
-	fullSignalImporter := &importer.SignalDesktop{
-		MyName:           strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
-		SinceMS:          -1, // explicit full scan, ignore incremental window
-		SkipUnchanged:    true,
-		RetryFailed:      true,
-		SkipIfFileLocked: true,
-		ResolveAccount:   resolveSignalAccount,
-	}
-
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
 	// incremental), plus Signal Desktop's belt-and-suspenders 30m full rescan.
 	// Both respect OPENMESSAGES_DISABLE_LOCAL_IMPORT, sandbox mode, and demo mode.
-	localImportCtx, stopLocalImports := context.WithCancel(context.Background())
-	var localImportWG sync.WaitGroup
-	defer func() {
-		stopLocalImports()
-		if !waitForWaitGroup(&localImportWG, localImportStopTimeout) {
-			logger.Warn().Msg("Timed out waiting for local import loops to stop; continuing shutdown")
-		}
-	}()
-
 	imessageSync := &imessageSyncScheduler{}
 	localImports := &localImportRunner{
-		ctx:               localImportCtx,
-		policy:            app.LocalImportPolicyFromEnv(),
-		sandboxed:         app.Sandboxed(),
-		isDemo:            isDemo,
-		logger:            logger,
-		lastImportErr:     map[string]string{},
-		usesWhatsAppLive:  a.UsesWhatsAppLiveBridge,
-		signalAccount:     resolveSignalAccount,
+		policy:           app.LocalImportPolicyFromEnv(),
+		sandboxed:        app.Sandboxed(),
+		isDemo:           isDemo,
+		logger:           logger,
+		lastImportErr:    map[string]string{},
+		usesWhatsAppLive: a.UsesWhatsAppLiveBridge,
+		signalAccount: func() (string, bool) {
+			status := a.SignalStatus()
+			return status.Account, status.Paired
+		},
 		iMessageSupported: iMessageSyncSupported,
 		importWhatsApp: func() (*importer.ImportResult, error) {
 			return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(a.Store)
 		},
-		importSignalIncremental: func(ctx context.Context, account string) (*importer.ImportResult, error) {
-			incrementalSignalImporter.MyAddress = account
-			return incrementalSignalImporter.ImportFromDBContext(ctx, a.Store)
+		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
+			return (&importer.SignalDesktop{
+				MyName:    identityName,
+				MyAddress: account,
+			}).ImportFromDB(a.Store)
 		},
-		importSignalFull: func(ctx context.Context, account string) (*importer.ImportResult, error) {
-			fullSignalImporter.MyAddress = account
-			return fullSignalImporter.ImportFromDBContext(ctx, a.Store)
+		importSignalFull: func(account string) (*importer.ImportResult, error) {
+			return (&importer.SignalDesktop{
+				MyName:    strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
+				MyAddress: account,
+				SinceMS:   -1, // explicit full scan, ignore incremental window
+			}).ImportFromDB(a.Store)
 		},
 		importIMessage: func() (*importer.ImportResult, error) {
 			incremental := imessageSync.shouldUseIncremental()
@@ -611,6 +584,15 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			events.PublishMessages("")
 		},
 	}
+
+	localImportCtx, stopLocalImports := context.WithCancel(context.Background())
+	var localImportWG sync.WaitGroup
+	defer func() {
+		stopLocalImports()
+		if !waitForWaitGroup(&localImportWG, localImportStopTimeout) {
+			logger.Warn().Msg("Timed out waiting for local import loops to stop; continuing shutdown")
+		}
+	}()
 
 	// Run once immediately, then every 30 seconds. Each tick is wrapped in a
 	// recover() so a panic from one bad row (corrupt iMessage chat.db entry,
@@ -669,9 +651,25 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		go func() {
 			defer localImportWG.Done()
 			// First full rescan 2 minutes after startup so a crash-restart
-			// cycle doesn't hammer the DB immediately, then every 30 minutes
-			// (retrying after 2 minutes if a cross-process lock skipped a run).
-			localImports.runSignalFullLoop(signalFullInitialDelay, signalFullRescanInterval, signalFullLockedRetryDelay)
+			// cycle doesn't hammer the DB immediately, then every 30 minutes.
+			timer := time.NewTimer(2 * time.Minute)
+			select {
+			case <-localImportCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			localImports.safeSyncSignalFull()
+			ticker := time.NewTicker(30 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncSignalFull()
+				}
+			}
 		}()
 	}
 

@@ -1,8 +1,6 @@
 package cmd
 
 import (
-	"context"
-	"errors"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -13,12 +11,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/importer"
 )
 
-const (
-	iMessageFullRescanInterval = 30 * time.Minute
-	signalFullInitialDelay     = 2 * time.Minute
-	signalFullRescanInterval   = 30 * time.Minute
-	signalFullLockedRetryDelay = 2 * time.Minute
-)
+const iMessageFullRescanInterval = 30 * time.Minute
 
 type imessageSyncScheduler struct {
 	mu           sync.Mutex
@@ -55,7 +48,6 @@ func (s *imessageSyncScheduler) recordFullSync() {
 }
 
 type localImportRunner struct {
-	ctx                     context.Context
 	policy                  app.LocalImportPolicy
 	sandboxed               bool
 	isDemo                  bool
@@ -65,17 +57,10 @@ type localImportRunner struct {
 	signalAccount           func() (account string, paired bool)
 	iMessageSupported       func() bool
 	importWhatsApp          func() (*importer.ImportResult, error)
-	importSignalIncremental func(ctx context.Context, account string) (*importer.ImportResult, error)
-	importSignalFull        func(ctx context.Context, account string) (*importer.ImportResult, error)
+	importSignalIncremental func(account string) (*importer.ImportResult, error)
+	importSignalFull        func(account string) (*importer.ImportResult, error)
 	importIMessage          func() (*importer.ImportResult, error)
 	publish                 func()
-}
-
-func (r *localImportRunner) runContext() context.Context {
-	if r.ctx != nil {
-		return r.ctx
-	}
-	return context.Background()
 }
 
 func (r *localImportRunner) shouldStartIncremental() bool {
@@ -90,27 +75,16 @@ func (r *localImportRunner) syncIncremental() {
 	if r.sandboxed || r.isDemo {
 		return
 	}
-	ctx := r.runContext()
-	if ctx.Err() != nil {
-		return
-	}
 	if r.lastImportErr == nil {
 		r.lastImportErr = map[string]string{}
 	}
 	changed := false
 	syncPlatform := func(platform, successMsg string, run func() (*importer.ImportResult, error)) {
-		if ctx.Err() != nil || !r.policy.Enabled(platform) || run == nil {
+		if !r.policy.Enabled(platform) || run == nil {
 			return
 		}
 		result, err := run()
 		if err != nil {
-			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-				return
-			}
-			if errors.Is(err, importer.ErrSignalImportLocked) {
-				r.logger.Debug().Str("platform", platform).Msg("Local platform sync skipped while import lock is held")
-				return
-			}
 			logSyncError(r.logger, r.lastImportErr, platform, err)
 			return
 		}
@@ -136,7 +110,7 @@ func (r *localImportRunner) syncIncremental() {
 				if r.importSignalIncremental == nil {
 					return nil, nil
 				}
-				return r.importSignalIncremental(ctx, account)
+				return r.importSignalIncremental(account)
 			})
 		}
 	}
@@ -160,29 +134,21 @@ func (r *localImportRunner) safeSyncIncremental() {
 	r.syncIncremental()
 }
 
-func (r *localImportRunner) syncSignalFull() bool {
-	ctx := r.runContext()
-	if r.isDemo || !r.policy.Enabled("signal") || ctx.Err() != nil {
-		return false
+func (r *localImportRunner) syncSignalFull() {
+	if r.isDemo || !r.policy.Enabled("signal") {
+		return
 	}
 	if r.signalAccount == nil || r.importSignalFull == nil {
-		return false
+		return
 	}
 	account, paired := r.signalAccount()
 	if !paired {
-		return false
+		return
 	}
-	result, err := r.importSignalFull(ctx, account)
+	result, err := r.importSignalFull(account)
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			return false
-		}
-		if errors.Is(err, importer.ErrSignalImportLocked) {
-			r.logger.Debug().Msg("Periodic Signal full rescan skipped while import lock is held")
-			return true
-		}
 		r.logger.Debug().Err(err).Msg("Periodic Signal full rescan failed")
-		return false
+		return
 	}
 	if result != nil && result.MessagesImported > 0 {
 		r.logger.Info().
@@ -192,10 +158,9 @@ func (r *localImportRunner) syncSignalFull() bool {
 			r.publish()
 		}
 	}
-	return false
 }
 
-func (r *localImportRunner) safeSyncSignalFull() bool {
+func (r *localImportRunner) safeSyncSignalFull() {
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.logger.Error().
@@ -204,37 +169,5 @@ func (r *localImportRunner) safeSyncSignalFull() bool {
 				Msg("periodic Signal full rescan panicked; will retry next interval")
 		}
 	}()
-	return r.syncSignalFull()
-}
-
-func (r *localImportRunner) runSignalFullLoop(initialDelay, interval, lockedRetryDelay time.Duration) {
-	ctx := r.runContext()
-	if initialDelay > 0 {
-		timer := time.NewTimer(initialDelay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		delay := interval
-		if r.safeSyncSignalFull() {
-			delay = lockedRetryDelay
-		}
-		if delay <= 0 {
-			delay = interval
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
+	r.syncSignalFull()
 }

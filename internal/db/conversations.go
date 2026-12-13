@@ -53,28 +53,11 @@ func parseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
-	return s.upsertConversation(c, false)
-}
-
-// UpsertImportedConversation upserts a conversation from a local history import
-// without letting an older snapshot regress a newer live last_message_ts or
-// wipe existing unread counts.
-func (s *Store) UpsertImportedConversation(c *Conversation) error {
-	return s.upsertConversation(c, true)
-}
-
-func (s *Store) upsertConversation(c *Conversation, preserveNewerRecency bool) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	lastTSExpr := "excluded.last_message_ts"
-	unreadExpr := "excluded.unread_count"
-	if preserveNewerRecency {
-		lastTSExpr = "MAX(conversations.last_message_ts, excluded.last_message_ts)"
-		unreadExpr = "conversations.unread_count"
-	}
 	_, err := s.db.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
@@ -82,8 +65,8 @@ func (s *Store) upsertConversation(c *Conversation, preserveNewerRecency bool) e
 				name=excluded.name,
 				is_group=excluded.is_group,
 				participants=excluded.participants,
-				last_message_ts=`+lastTSExpr+`,
-				unread_count=`+unreadExpr+`,
+				last_message_ts=excluded.last_message_ts,
+				unread_count=excluded.unread_count,
 				source_platform=excluded.source_platform,
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
@@ -92,17 +75,16 @@ func (s *Store) upsertConversation(c *Conversation, preserveNewerRecency bool) e
 	return err
 }
 
-type sqlExecer interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
-
-func insertConversationIfAbsent(execer sqlExecer, c *Conversation) (bool, error) {
+// InsertConversationIfAbsent inserts a legacy conversation only when no row
+// with the same conversation_id exists, preserving existing participants,
+// unread counts, and recency untouched. Reports whether a row was inserted.
+func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
-	res, err := execer.Exec(`
+	res, err := s.db.Exec(`
 		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 		ON CONFLICT(conversation_id) DO NOTHING
@@ -115,13 +97,6 @@ func insertConversationIfAbsent(execer sqlExecer, c *Conversation) (bool, error)
 		return false, err
 	}
 	return affected > 0, nil
-}
-
-// InsertConversationIfAbsent inserts a legacy conversation only when no row
-// with the same conversation_id exists, preserving existing participants,
-// unread counts, and recency untouched. Reports whether a row was inserted.
-func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
-	return insertConversationIfAbsent(s.db, c)
 }
 
 func (s *Store) GetConversation(id string) (*Conversation, error) {
@@ -186,6 +161,10 @@ func (s *Store) SetConversationSubjectState(id, subjectState string) error {
 
 func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 	return bumpConversationTimestampExec(s.db, id, ts)
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
 }
 
 func bumpConversationTimestampExec(exec sqlExecer, id string, ts int64) error {
