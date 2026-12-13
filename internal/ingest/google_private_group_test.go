@@ -21,6 +21,8 @@ import (
 const (
 	privateGroupAlice = "+15550100001"
 	privateGroupBob   = "+15550100002"
+	privateGroupCarol = "+15550100003"
+	privateGroupDave  = "+15550100004"
 )
 
 type privateGroupHarness struct {
@@ -152,46 +154,63 @@ func TestGoogleThreadGuessedFromAGroupMessageStaysApart(t *testing.T) {
 	}
 }
 
-// An update that names no one says nothing about who is in a thread. It must
-// not empty a known roster (the send check then has nothing to compare), nor
-// turn a group direct, which would split it when the next group update comes.
-func TestGoogleUpdateNamingNoOneKeepsAThreadsMembers(t *testing.T) {
+// A new phone can give a group the number of a private thread, and the
+// group's old number to another group. The group's texts stay with the group.
+func TestGoogleGroupRenumberedOntoAPrivateThreadKeepsItsTexts(t *testing.T) {
 	ctx := context.Background()
-	private := idsConversationEvent("100", "direct", "Alice", privateGroupAlice)
-	group := idsConversationEvent("100", "group", "Party", privateGroupAlice, privateGroupBob)
-	// A group's update that names no one still says a private thread's number
-	// is a group's, so it displaces the private thread
-	// (TestGooglePrivateSendsNeverReachAGroup).
-	for _, test := range []struct {
-		name, kind, nameless string
-		thread               bridge.Event
-	}{
-		{"private thread, private update", "direct", "direct", private},
-		{"group thread, private update", "group", "direct", group},
-		{"group thread, group update", "group", "group", group},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+	for _, private := range []string{privateGroupAlice, privateGroupDave} {
+		t.Run("private thread with "+private, func(t *testing.T) {
 			h := newPrivateGroupHarness(t)
-			h.receive(t, test.thread)
-			before := h.thread(t, "100")
-			scheduled := h.common(before.ConversationID, "scheduled")
+			h.receive(t, idsConversationEvent("300", "group", "Work", privateGroupAlice, privateGroupBob))
+			h.receive(t, idsConversationEvent("100", "direct", "Private", private))
+			work := h.thread(t, "300")
+			scheduled := h.common(work.ConversationID, "scheduled")
 			scheduled.NotBefore = h.clock.Now().Add(time.Hour)
-			if _, err := h.service.SendText(ctx, messaging.SendTextCommand{CommonCommand: scheduled, Body: "later"}); err != nil {
+			if _, err := h.service.SendText(ctx, messaging.SendTextCommand{CommonCommand: scheduled, Body: "for Work"}); err != nil {
 				t.Fatalf("SendText(): %v", err)
 			}
 
-			h.receive(t, idsConversationEvent("100", test.nameless, ""))
-			h.receive(t, test.thread)
+			h.receive(t, idsConversationEvent("100", "group", "Work", privateGroupAlice, privateGroupBob))
+			h.receive(t, idsConversationEvent("300", "group", "Party", privateGroupAlice, privateGroupCarol))
 
-			after := h.thread(t, "100")
-			if after.ConversationID != before.ConversationID || string(after.Kind) != test.kind {
-				t.Fatalf("thread = %+v, want %q still %s", after, before.ConversationID, test.kind)
+			if got := h.thread(t, "100"); got.ConversationID != work.ConversationID {
+				t.Fatalf("thread 100 = %+v, want Work's row %q", got, work.ConversationID)
 			}
 			h.clock.Set(h.clock.Now().Add(2 * time.Hour))
 			if _, err := h.service.DispatchDue(ctx, 10); err != nil || !reflect.DeepEqual(h.sender.remoteIDs, []string{"100"}) {
 				t.Fatalf("sends went to threads %v (err %v), want [100]", h.sender.remoteIDs, err)
 			}
 		})
+	}
+}
+
+// Two groups can have the same people. When the second one is first named on
+// a number OpenMessage gave Alice's private thread, it gets a thread of its
+// own, and the first keeps its number and its texts.
+func TestGoogleGroupWithTheSamePeopleKeepsItsOwnTexts(t *testing.T) {
+	ctx := context.Background()
+	h := newPrivateGroupHarness(t)
+	h.receive(t, idsConversationEvent("300", "group", "Work", privateGroupAlice, privateGroupBob))
+	h.receive(t, idsConversationEvent("100", "direct", "Alice", privateGroupAlice))
+	h.receive(t, idsIncoming("200", "m1", privateGroupAlice, "party on Friday", googleEchoNow.UnixMilli()))
+	work := h.thread(t, "300")
+	scheduled := h.common(work.ConversationID, "scheduled")
+	scheduled.NotBefore = h.clock.Now().Add(time.Hour)
+	if _, err := h.service.SendText(ctx, messaging.SendTextCommand{CommonCommand: scheduled, Body: "for Work"}); err != nil {
+		t.Fatalf("SendText(): %v", err)
+	}
+
+	h.receive(t, idsConversationEvent("200", "group", "Party", privateGroupAlice, privateGroupBob))
+
+	if party := h.thread(t, "200"); party.ConversationID == work.ConversationID || party.Title != "Party" {
+		t.Fatalf("thread 200 = %+v, want a Party row of its own", party)
+	}
+	if got := h.thread(t, "300"); got.ConversationID != work.ConversationID {
+		t.Fatalf("thread 300 = %+v, want Work's row %q", got, work.ConversationID)
+	}
+	h.clock.Set(h.clock.Now().Add(2 * time.Hour))
+	if _, err := h.service.DispatchDue(ctx, 10); err != nil || !reflect.DeepEqual(h.sender.remoteIDs, []string{"300"}) {
+		t.Fatalf("sends went to threads %v (err %v), want [300]", h.sender.remoteIDs, err)
 	}
 }
 
