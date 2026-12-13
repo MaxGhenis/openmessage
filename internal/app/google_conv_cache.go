@@ -34,11 +34,33 @@ type googleConvCacheEntry struct {
 	updatedAt time.Time
 }
 
+// GoogleConversationListingToken fences a catch-up listing request against
+// subsequent per-thread mutations/drops, generation changes, and TTL aging.
+type GoogleConversationListingToken struct {
+	version  uint64
+	seq      uint64
+	listedAt time.Time
+}
+
+type storeOptions struct {
+	checkVersion    bool
+	expectedVersion uint64
+	checkSeq        bool
+	expectedSeq     uint64
+	checkChanges    bool
+	expectedChanges uint64
+	checkMaxKeySeq  bool
+	maxKeySeq       uint64
+	onlyIfAbsent    bool
+	updatedAt       time.Time
+}
+
 // GoogleConversationCache is a thread-safe, generation-scoped per-conversation
 // cache of Google Messages conversation metadata.
 type GoogleConversationCache struct {
 	mu         sync.RWMutex
 	version    uint64
+	changes    uint64
 	entries    map[string]googleConvCacheEntry
 	keySeq     map[string]uint64
 	ttl        time.Duration
@@ -131,6 +153,51 @@ func (c *GoogleConversationCache) Token(conversationID string) (version, seq uin
 	return version, seq
 }
 
+// WriteToken returns the current cache generation and global mutation counter
+// before a create-conversation RPC whose conversation ID is not yet known.
+func (c *GoogleConversationCache) WriteToken() (version, changes uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.RLock()
+	version = c.version
+	changes = c.changes
+	c.mu.RUnlock()
+	return version, changes
+}
+
+// BeginListing captures the cache generation, global mutation sequence, and
+// request clock before a catch-up listing request.
+func (c *GoogleConversationCache) BeginListing() GoogleConversationListingToken {
+	if c == nil {
+		return GoogleConversationListingToken{}
+	}
+	c.mu.RLock()
+	tok := GoogleConversationListingToken{
+		version:  c.version,
+		seq:      c.changes,
+		listedAt: c.clock(),
+	}
+	c.mu.RUnlock()
+	return tok
+}
+
+// RefreshListing updates tok's sequence and request time right before the
+// listing RPC runs, provided the cache generation has not changed since
+// tok was created.
+func (c *GoogleConversationCache) RefreshListing(tok GoogleConversationListingToken) GoogleConversationListingToken {
+	if c == nil {
+		return tok
+	}
+	c.mu.RLock()
+	if c.version == tok.version {
+		tok.seq = c.changes
+		tok.listedAt = c.clock()
+	}
+	c.mu.RUnlock()
+	return tok
+}
+
 // Lookup returns a cloned snapshot of cached conversation metadata if present,
 // unexpired, and belonging to the current session generation.
 func (c *GoogleConversationCache) Lookup(conversationID string) (GoogleConversationSendMeta, bool) {
@@ -166,15 +233,13 @@ func (c *GoogleConversationCache) Seed(conv *gmproto.Conversation) {
 	if id == "" || !HasGoogleSendMeta(conv) {
 		return
 	}
-	c.storeKeyed(id, conv, 0, 0, false, false, false)
+	c.storeKeyed(id, conv, storeOptions{})
 }
 
-// SeedIfAbsentIfVersion caches conv under conv.GetConversationID() only if the
-// cache generation still matches expectedVersion, conv carries usable routing
-// metadata, and no unexpired entry for the same generation is already present.
-// Used by catch-up/backfill paths so older list snapshots never overwrite
-// fresher live DataEvent or GetConversation metadata.
-func (c *GoogleConversationCache) SeedIfAbsentIfVersion(conv *gmproto.Conversation, expectedVersion uint64) {
+// SeedIfUnchanged stores conv only if neither the cache generation version nor
+// the global mutation counter changed since (expectedVersion, expectedChanges)
+// was captured before a create-conversation RPC.
+func (c *GoogleConversationCache) SeedIfUnchanged(conv *gmproto.Conversation, expectedVersion, expectedChanges uint64) {
 	if c == nil || conv == nil {
 		return
 	}
@@ -182,7 +247,34 @@ func (c *GoogleConversationCache) SeedIfAbsentIfVersion(conv *gmproto.Conversati
 	if id == "" || !HasGoogleSendMeta(conv) {
 		return
 	}
-	c.storeKeyed(id, conv, expectedVersion, 0, true, false, true)
+	c.storeKeyed(id, conv, storeOptions{
+		checkVersion:    true,
+		expectedVersion: expectedVersion,
+		checkChanges:    true,
+		expectedChanges: expectedChanges,
+	})
+}
+
+// SeedListingIfAbsent caches conv from a catch-up listing only if the cache
+// generation matches tok, the listing has not expired relative to tok.listedAt,
+// the thread was not updated or dropped after tok.seq, and no unexpired entry
+// is already present. Entries stored from listings are dated at tok.listedAt.
+func (c *GoogleConversationCache) SeedListingIfAbsent(conv *gmproto.Conversation, tok GoogleConversationListingToken) {
+	if c == nil || conv == nil {
+		return
+	}
+	id := strings.TrimSpace(conv.GetConversationID())
+	if id == "" || !HasGoogleSendMeta(conv) {
+		return
+	}
+	c.storeKeyed(id, conv, storeOptions{
+		checkVersion:    true,
+		expectedVersion: tok.version,
+		checkMaxKeySeq:  true,
+		maxKeySeq:       tok.seq,
+		onlyIfAbsent:    true,
+		updatedAt:       tok.listedAt,
+	})
 }
 
 // HandleSnapshot updates the cache from an authoritative live conversation
@@ -201,7 +293,7 @@ func (c *GoogleConversationCache) HandleSnapshot(conv *gmproto.Conversation) {
 		c.Invalidate(id)
 		return
 	}
-	c.storeKeyed(id, conv, 0, 0, false, false, false)
+	c.storeKeyed(id, conv, storeOptions{})
 }
 
 // StoreIfToken stores conv under conversationID only if the cache generation
@@ -218,7 +310,12 @@ func (c *GoogleConversationCache) StoreIfToken(conversationID string, conv *gmpr
 	if id == "" || !HasGoogleSendMeta(conv) {
 		return
 	}
-	c.storeKeyed(id, conv, expectedVersion, expectedSeq, true, true, false)
+	c.storeKeyed(id, conv, storeOptions{
+		checkVersion:    true,
+		expectedVersion: expectedVersion,
+		checkSeq:        true,
+		expectedSeq:     expectedSeq,
+	})
 }
 
 func (c *GoogleConversationCache) bumpKeySeqLocked(id string, maxEntries int) {
@@ -230,24 +327,41 @@ func (c *GoogleConversationCache) bumpKeySeqLocked(id string, maxEntries int) {
 		c.entries = nil
 		c.keySeq = make(map[string]uint64)
 	}
-	c.keySeq[id]++
+	c.changes++
+	c.keySeq[id] = c.changes
 }
 
-func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversation, expectedVersion, expectedSeq uint64, checkVersion, checkSeq, onlyIfAbsent bool) {
+func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversation, opts storeOptions) {
 	cloned := proto.Clone(conv).(*gmproto.Conversation)
 	now := c.clock()
 	ttl := c.effectiveTTL()
 	maxEntries := c.effectiveMaxEntries()
 
+	entryTime := opts.updatedAt
+	if entryTime.IsZero() {
+		entryTime = now
+	}
+	if now.Sub(entryTime) >= ttl {
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if checkVersion && c.version != expectedVersion {
+	if opts.checkVersion && c.version != opts.expectedVersion {
 		return
 	}
-	if checkSeq && c.keySeq[id] != expectedSeq {
+	if opts.checkChanges && c.changes != opts.expectedChanges {
 		return
 	}
-	if onlyIfAbsent {
+	if opts.checkSeq && c.keySeq[id] != opts.expectedSeq {
+		return
+	}
+	if opts.checkMaxKeySeq {
+		if lastSeq, ok := c.keySeq[id]; ok && lastSeq > opts.maxKeySeq {
+			return
+		}
+	}
+	if opts.onlyIfAbsent {
 		if existing, ok := c.entries[id]; ok && existing.conv != nil && existing.version == c.version && now.Sub(existing.updatedAt) < ttl {
 			return
 		}
@@ -262,7 +376,7 @@ func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversati
 	c.entries[id] = googleConvCacheEntry{
 		version:   c.version,
 		conv:      cloned,
-		updatedAt: now,
+		updatedAt: entryTime,
 	}
 }
 
@@ -310,6 +424,7 @@ func (c *GoogleConversationCache) InvalidateAll() {
 	}
 	c.mu.Lock()
 	c.version++
+	c.changes++
 	c.entries = nil
 	c.keySeq = nil
 	c.mu.Unlock()
@@ -333,6 +448,9 @@ func (c *GoogleConversationCache) ResolveWith(
 	startVer, startSeq := c.Token(id)
 	conv, err := fetch(ctx, id)
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			c.InvalidateAll()
+		}
 		return GoogleConversationSendMeta{}, err
 	}
 	if conv == nil {
@@ -345,9 +463,32 @@ func (c *GoogleConversationCache) ResolveWith(
 	return meta, nil
 }
 
+func (c *GoogleConversationCache) lookupNewerInGeneration(id string, expectedVer, startSeq uint64) (GoogleConversationSendMeta, bool) {
+	if c == nil || id == "" {
+		return GoogleConversationSendMeta{}, false
+	}
+	now := c.clock()
+	ttl := c.effectiveTTL()
+
+	c.mu.RLock()
+	if c.version != expectedVer || c.keySeq[id] == startSeq {
+		c.mu.RUnlock()
+		return GoogleConversationSendMeta{}, false
+	}
+	entry, ok := c.entries[id]
+	c.mu.RUnlock()
+	if !ok || entry.conv == nil || entry.version != expectedVer || now.Sub(entry.updatedAt) >= ttl {
+		return GoogleConversationSendMeta{}, false
+	}
+	cloned := proto.Clone(entry.conv).(*gmproto.Conversation)
+	return NewGoogleConversationSendMeta(cloned, false), true
+}
+
 // RefreshOnStaleSend invalidates cached metadata for conversationID, fetches a
 // fresh snapshot once, and reports whether participant ID or SIM payload
-// changed compared to prev.
+// changed compared to prev. If a live update in the same cache generation
+// populated a newer entry while fetch was in flight, that newer entry is
+// preferred over the fetch result.
 func (c *GoogleConversationCache) RefreshOnStaleSend(
 	ctx context.Context,
 	conversationID string,
@@ -362,7 +503,14 @@ func (c *GoogleConversationCache) RefreshOnStaleSend(
 	startVer, startSeq := c.Token(id)
 	conv, err := fetch(ctx, id)
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			c.InvalidateAll()
+		}
 		return GoogleConversationSendMeta{}, false, err
+	}
+	if live, ok := c.lookupNewerInGeneration(id, startVer, startSeq); ok {
+		changed = live.ParticipantID != prev.ParticipantID || !proto.Equal(live.SIMPayload, prev.SIMPayload)
+		return live, changed, nil
 	}
 	if conv == nil {
 		return GoogleConversationSendMeta{}, false, nil
@@ -404,7 +552,15 @@ func RetryOnStaleGoogleMeta[R any](
 	retrySend func(GoogleConversationSendMeta) (R, error),
 	onRefreshError func(error) bool,
 ) (finalResult R, finalErr error, aborted bool) {
-	if sendErr != nil || isRejected == nil || !isRejected(result) {
+	if sendErr != nil {
+		if IsGoogleAccountSwitchError(sendErr) {
+			cache.InvalidateAll()
+		} else {
+			cache.Invalidate(conversationID)
+		}
+		return result, sendErr, false
+	}
+	if isRejected == nil || !isRejected(result) {
 		return result, sendErr, false
 	}
 	cache.Invalidate(conversationID)
@@ -435,8 +591,21 @@ func RetryOnStaleGoogleMeta[R any](
 			return zero, err, true
 		}
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			cache.Invalidate(conversationID)
+			var zero R
+			return zero, err, true
+		}
+	}
 	retryResult, retryErr := retrySend(refreshed)
-	if retryErr != nil || isRejected(retryResult) {
+	if retryErr != nil {
+		if IsGoogleAccountSwitchError(retryErr) {
+			cache.InvalidateAll()
+		} else {
+			cache.Invalidate(conversationID)
+		}
+	} else if isRejected(retryResult) {
 		cache.Invalidate(conversationID)
 	}
 	return retryResult, retryErr, false
@@ -465,6 +634,16 @@ func (a *App) SeedGoogleConversation(conv *gmproto.Conversation) {
 		return
 	}
 	a.googleConvCache.Seed(conv)
+}
+
+// SeedGoogleConversationIfUnchanged seeds the shared cache only if neither the
+// generation version nor the mutation sequence changed since (expectedVersion,
+// expectedChanges) was captured before a create-conversation RPC.
+func (a *App) SeedGoogleConversationIfUnchanged(conv *gmproto.Conversation, expectedVersion, expectedChanges uint64) {
+	if a == nil {
+		return
+	}
+	a.googleConvCache.SeedIfUnchanged(conv, expectedVersion, expectedChanges)
 }
 
 // HandleGoogleConversationSnapshot updates or invalidates the shared cache from

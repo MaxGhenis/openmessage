@@ -108,6 +108,9 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 			}
 			meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
 			if err != nil {
+				if app.IsGoogleAccountSwitchError(err) {
+					a.InvalidateGoogleConversationCache()
+				}
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
@@ -132,10 +135,16 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 				app.IsGoogleRefreshAbortError,
 			)
 			if aborted {
+				if app.IsGoogleAccountSwitchError(err) {
+					a.InvalidateGoogleConversationCache()
+				}
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
 			if err != nil {
+				if app.IsGoogleAccountSwitchError(err) {
+					a.InvalidateGoogleConversationCache()
+				}
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("failed to send reaction: %v", err)), nil
 			}

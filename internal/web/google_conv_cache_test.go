@@ -232,18 +232,21 @@ func TestWebSendPathsShareCacheAndFallbackOnStaleSIM(t *testing.T) {
 		t.Fatalf("after cold send: getConv=%d send=%d, want 1 and 1", getConvCalls.Load(), sendCalls.Load())
 	}
 
-	// 2. Warm /api/send, /api/drafts/send, and /api/react all skip GET_CONVERSATION.
+	// 2. Warm /api/send and /api/react skip GET_CONVERSATION; /api/drafts/send always looks up before claiming.
 	if rec := postJSON("/api/send", `{"conversation_id":"conv-web-cache","message":"hello 2"}`); rec.Code != http.StatusOK {
 		t.Fatalf("warm /api/send: %d %s", rec.Code, rec.Body.String())
-	}
-	if rec := postJSON("/api/drafts/send", `{"draft_id":"draft-web-cache","body":"draft body"}`); rec.Code != http.StatusOK {
-		t.Fatalf("warm /api/drafts/send: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := postJSON("/api/react", `{"conversation_id":"conv-web-cache","message_id":"msg-1","emoji":"👍","action":"add"}`); rec.Code != http.StatusOK {
 		t.Fatalf("warm /api/react: %d %s", rec.Code, rec.Body.String())
 	}
-	if getConvCalls.Load() != 1 || sendCalls.Load() != 3 || reactionCalls.Load() != 1 {
-		t.Fatalf("after warm sends: getConv=%d send=%d react=%d, want 1, 3, 1", getConvCalls.Load(), sendCalls.Load(), reactionCalls.Load())
+	if getConvCalls.Load() != 1 || sendCalls.Load() != 2 || reactionCalls.Load() != 1 {
+		t.Fatalf("after warm sends: getConv=%d send=%d react=%d, want 1, 2, 1", getConvCalls.Load(), sendCalls.Load(), reactionCalls.Load())
+	}
+	if rec := postJSON("/api/drafts/send", `{"draft_id":"draft-web-cache","body":"draft body"}`); rec.Code != http.StatusOK {
+		t.Fatalf("/api/drafts/send: %d %s", rec.Code, rec.Body.String())
+	}
+	if getConvCalls.Load() != 2 || sendCalls.Load() != 3 {
+		t.Fatalf("after /api/drafts/send: getConv=%d send=%d, want 2 and 3", getConvCalls.Load(), sendCalls.Load())
 	}
 
 	// 3. Stale SIM on /api/send triggers 1 refresh + 1 retry and succeeds.
@@ -251,8 +254,8 @@ func TestWebSendPathsShareCacheAndFallbackOnStaleSIM(t *testing.T) {
 	if rec := postJSON("/api/send", `{"conversation_id":"conv-web-cache","message":"after sim switch"}`); rec.Code != http.StatusOK {
 		t.Fatalf("stale-SIM /api/send: %d %s", rec.Code, rec.Body.String())
 	}
-	if getConvCalls.Load() != 2 || sendCalls.Load() != 5 {
-		t.Fatalf("after stale-SIM fallback: getConv=%d send=%d, want 2 and 5", getConvCalls.Load(), sendCalls.Load())
+	if getConvCalls.Load() != 3 || sendCalls.Load() != 5 {
+		t.Fatalf("after stale-SIM fallback: getConv=%d send=%d, want 3 and 5", getConvCalls.Load(), sendCalls.Load())
 	}
 
 	// 4. /api/new-conversation seeds cache so immediate /api/send skips GET_CONVERSATION.
@@ -269,8 +272,8 @@ func TestWebSendPathsShareCacheAndFallbackOnStaleSIM(t *testing.T) {
 	if rec := postJSON("/api/send", `{"conversation_id":"`+newResp.ConversationID+`","message":"immediate"}`); rec.Code != http.StatusOK {
 		t.Fatalf("send after new conversation: %d %s", rec.Code, rec.Body.String())
 	}
-	if getConvCalls.Load() != 2 {
-		t.Fatalf("getConv=%d after new-conversation send, want 2 (seeded from GetOrCreateConversation)", getConvCalls.Load())
+	if getConvCalls.Load() != 3 {
+		t.Fatalf("getConv=%d after new-conversation send, want 3 (seeded from GetOrCreateConversation)", getConvCalls.Load())
 	}
 }
 
@@ -353,7 +356,7 @@ func TestWebSendMediaUsesWarmCache(t *testing.T) {
 	}
 }
 
-func TestWebDraftSendReleasesClaimOnRefreshDeadlineAbort(t *testing.T) {
+func TestWebDraftSendLooksUpBeforeClaimAcrossSilentPhoneAndRestart(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("db.New: %v", err)
@@ -361,16 +364,119 @@ func TestWebDraftSendReleasesClaimOnRefreshDeadlineAbort(t *testing.T) {
 	t.Cleanup(func() { store.Close() })
 
 	if err := store.UpsertConversation(&db.Conversation{
-		ConversationID: "conv-draft-abort",
+		ConversationID: "conv-draft-guard",
 		Name:           "Bob",
 		SourcePlatform: "sms",
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	postDraft := func(handler http.Handler, ctx context.Context, draftID string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"`+draftID+`","body":"draft body"}`)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Case 1: Phone never answers GetConversation even with warm cache -> no claim taken, retry succeeds (not 409).
 	if err := store.UpsertDraft(&db.Draft{
-		DraftID:        "draft-abort-1",
-		ConversationID: "conv-draft-abort",
+		DraftID:        "draft-silent-1",
+		ConversationID: "conv-draft-guard",
 		Body:           "draft body",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var currentSIM, getConvCalls, sendCalls, reactionCalls atomic.Int32
+	currentSIM.Store(2)
+	sharedCache := app.NewGoogleConversationCache()
+	sharedCache.Seed(&gmproto.Conversation{
+		ConversationID: "conv-draft-guard",
+		Participants: []*gmproto.Participant{{
+			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+			IsMe:       true,
+			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		}},
+	})
+
+	var dropFirstLookup atomic.Bool
+	dropFirstLookup.Store(true)
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel1()
+	cli := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls, func() {
+		if dropFirstLookup.Swap(false) {
+			<-ctx1.Done()
+		}
+	})
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: sharedCache,
+	})
+	rec1 := postDraft(handler, ctx1, "draft-silent-1")
+	if rec1.Code != http.StatusBadGateway {
+		t.Fatalf("silent-phone /api/drafts/send: status=%d body=%s, want 502", rec1.Code, rec1.Body.String())
+	}
+	if sendCalls.Load() != 0 {
+		t.Fatalf("SendMessage called %d times while phone ignored GetConversation", sendCalls.Load())
+	}
+	recRetry := postDraft(handler, context.Background(), "draft-silent-1")
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("retried /api/drafts/send after silent phone: status=%d body=%s, want 200 (not 409)", recRetry.Code, recRetry.Body.String())
+	}
+
+	// Case 2: App "restarts" while lookup is in flight even with warm stale cache ->
+	// fresh handler over same SQLite store sees no stranded claim and succeeds (not 409).
+	if err := store.UpsertDraft(&db.Draft{
+		DraftID:        "draft-restart-1",
+		ConversationID: "conv-draft-guard",
+		Body:           "draft body",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sharedCache.Seed(&gmproto.Conversation{
+		ConversationID: "conv-draft-guard",
+		Participants: []*gmproto.Participant{{
+			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+			IsMe:       true,
+			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		}},
+	})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cliBeforeRestart := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls, func() {
+		cancel2()
+		<-ctx2.Done()
+	})
+	handlerBeforeRestart := APIHandlerWithOptions(store, cliBeforeRestart, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: sharedCache,
+	})
+	recAbort := postDraft(handlerBeforeRestart, ctx2, "draft-restart-1")
+	if recAbort.Code != http.StatusBadGateway {
+		t.Fatalf("aborted lookup /api/drafts/send: status=%d body=%s, want 502", recAbort.Code, recAbort.Body.String())
+	}
+	cliAfterRestart := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls)
+	handlerAfterRestart := APIHandlerWithOptions(store, cliAfterRestart, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: app.NewGoogleConversationCache(),
+	})
+	recAfterRestart := postDraft(handlerAfterRestart, context.Background(), "draft-restart-1")
+	if recAfterRestart.Code == http.StatusConflict {
+		t.Fatalf("retried /api/drafts/send after restart returned 409 Conflict; draft claim was stranded")
+	}
+	if recAfterRestart.Code != http.StatusOK {
+		t.Fatalf("retried /api/drafts/send after restart: status=%d body=%s, want 200", recAfterRestart.Code, recAfterRestart.Body.String())
+	}
+}
+
+func TestWebSendReleasesClaimOnRefreshDeadlineAbort(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-send-abort",
+		Name:           "Bob",
+		SourcePlatform: "sms",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +485,7 @@ func TestWebDraftSendReleasesClaimOnRefreshDeadlineAbort(t *testing.T) {
 	currentSIM.Store(2) // Cache holds stale SIM 1 so initial attempt fails and triggers refresh.
 	sharedCache := app.NewGoogleConversationCache()
 	sharedCache.Seed(&gmproto.Conversation{
-		ConversationID: "conv-draft-abort",
+		ConversationID: "conv-send-abort",
 		Participants: []*gmproto.Participant{{
 			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
 			IsMe:       true,
@@ -397,26 +503,172 @@ func TestWebDraftSendReleasesClaimOnRefreshDeadlineAbort(t *testing.T) {
 		GoogleConvCache: sharedCache,
 	})
 
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-abort-1","body":"draft body"}`)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", strings.NewReader(`{"conversation_id":"conv-send-abort","message":"hello","idempotency_key":"key-abort-1"}`)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Google Messages is offline") {
-		t.Fatalf("aborted /api/drafts/send: status=%d body=%s, want 502 offline error", rec.Code, rec.Body.String())
+		t.Fatalf("aborted /api/send: status=%d body=%s, want 502 offline error", rec.Code, rec.Body.String())
 	}
 
-	// Retry must NOT return 409 Conflict — the draft claim must have been released.
-	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-abort-1","body":"draft body"}`))
+	// Retry with same idempotency key must NOT return 409 Conflict — the claim must have been released.
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", strings.NewReader(`{"conversation_id":"conv-send-abort","message":"hello","idempotency_key":"key-abort-1"}`))
 	req2.Header.Set("Content-Type", "application/json")
 	req2.RemoteAddr = "127.0.0.1:12345"
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, req2)
 	if rec2.Code == http.StatusConflict {
-		t.Fatalf("retried /api/drafts/send returned 409 Conflict; draft claim was permanently stranded")
+		t.Fatalf("retried /api/send returned 409 Conflict; idempotency claim was permanently stranded")
 	}
 	if rec2.Code != http.StatusOK {
-		t.Fatalf("retried /api/drafts/send: status=%d body=%s, want 200", rec2.Code, rec2.Body.String())
+		t.Fatalf("retried /api/send: status=%d body=%s, want 200", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestWebNewConversationDoesNotOverwriteNewerLiveSnapshot(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	sharedCache := app.NewGoogleConversationCache()
+	origCreate := getOrCreateGoogleConversationWeb
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		// Simulate live DataEvent delivering SIM 2 while GetOrCreateConversation is in flight.
+		sharedCache.HandleSnapshot(&gmproto.Conversation{
+			ConversationID: "conv-new-created",
+			Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 2},
+			}},
+		})
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID: "conv-new-created",
+				Participants: []*gmproto.Participant{{
+					ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+					IsMe:       true,
+					SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+				}},
+			},
+		}, nil
+	}
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = origCreate })
+
+	var currentSIM, getConvCalls, sendCalls, reactionCalls atomic.Int32
+	currentSIM.Store(2)
+	cli := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls)
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: sharedCache,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/new-conversation", strings.NewReader(`{"phone_number":"+15550100222"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/new-conversation: %d %s", rec.Code, rec.Body.String())
+	}
+	if meta, ok := sharedCache.Lookup("conv-new-created"); !ok || meta.SIMPayload.GetSIMNumber() != 2 {
+		t.Fatalf("/api/new-conversation overwrote newer live snapshot: ok=%v meta=%+v", ok, meta)
+	}
+}
+
+func TestWebReactAccountSwitchClearsWholeCache(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	sharedCache := app.NewGoogleConversationCache()
+	sharedCache.Seed(&gmproto.Conversation{
+		ConversationID: "conv-other-warm",
+		Participants: []*gmproto.Participant{{
+			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+			IsMe:       true,
+			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		}},
+	})
+
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	var (
+		mu    sync.Mutex
+		gmCli *libgm.Client
+	)
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				reqID := rpcData.GetRequestID()
+				mu.Lock()
+				c := gmCli
+				mu.Unlock()
+				// Account-container-only GAIA_1 frame without EncryptedData triggers
+				// libgm.ErrNoResponsePayload with AccountSwitch=true immediately.
+				acctPlain, err := proto.Marshal(&gmproto.EncryptedData2Container{
+					AccountChange: &gmproto.AccountChangeOrSomethingEvent{Account: "user@example.com"},
+				})
+				if err != nil {
+					t.Fatalf("marshal account container: %v", err)
+				}
+				acctEnc, err := c.AuthData.RequestCrypto.Encrypt(acctPlain)
+				if err != nil {
+					t.Fatalf("encrypt account container: %v", err)
+				}
+				respData, _ := proto.Marshal(&gmproto.RPCMessageData{
+					SessionID:      reqID,
+					Action:         rpcData.GetAction(),
+					EncryptedData2: acctEnc,
+				})
+				go c.HandleRPCMsg(&gmproto.IncomingRPCMessage{
+					ResponseID:  "resp-" + reqID,
+					BugleRoute:  gmproto.BugleRoute_DataEvent,
+					MessageType: gmproto.MessageType_GAIA_1,
+					MessageData: respData,
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: sharedCache,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-cold-switch","message_id":"msg-1","emoji":"👍","action":"add"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if _, ok := sharedCache.Lookup("conv-other-warm"); ok {
+		t.Fatal("AccountSwitch during /api/react must clear whole cache")
 	}
 }
 

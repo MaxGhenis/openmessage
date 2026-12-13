@@ -342,15 +342,136 @@ func TestEventHandlerAndBackfillSeedGoogleConvCache(t *testing.T) {
 		t.Fatalf("DataEvent did not update ready-conv: ok=%v meta=%+v", ok, meta)
 	}
 
-	// SeedIfAbsentIfVersion must not clobber fresher live entries or write across generations.
-	genVer := a.GoogleConversationCache().Version()
-	a.GoogleConversationCache().SeedIfAbsentIfVersion(testGMConversation("ready-conv", "+15550002222", 1, false), genVer)
-	if meta, ok := a.GoogleConversationCache().Lookup("ready-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 3 {
-		t.Fatalf("SeedIfAbsentIfVersion overwrote fresher live entry: ok=%v meta=%+v", ok, meta)
+	// SeedListingIfAbsent (and catch-up Backfill/reconcileRecentConversations) must not clobber fresher live entries,
+	// resurrect live-dropped entries, write across generations, or over-extend TTL past the listing request time.
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
 	}
-	a.GoogleConversationCache().SeedIfAbsentIfVersion(testGMConversation("cold-conv", "+15550003333", 4, false), genVer+99)
-	if _, ok := a.GoogleConversationCache().Lookup("cold-conv"); ok {
-		t.Fatal("SeedIfAbsentIfVersion must ignore mismatched generation version")
+	advanceNow := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	catchUpApp := testSendApp(t)
+	catchUpApp.avatarSyncClosed = true
+	catchUpApp.googleConvCache.now = getNow
+	if err := catchUpApp.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "ready-conv",
+		Name:           "Ready",
+		LastMessageTS:  getNow().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	catchUpGen := catchUpApp.BeginGoogleGeneration(&client.Client{Logger: zerolog.Nop()})
+	defer catchUpGen.Release()
+
+	// Seed a fresher live entry before catch-up runs.
+	catchUpGen.Handler.Handle(testGMConversation("ready-conv", "+15550002222", 3, false))
+
+	var backfillHookRan bool
+	listingMock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				testGMConversation("ready-conv", "+15550002222", 1, false),
+				testGMConversation("dropped-during-catchup", "+15550003333", 2, true),
+				testGMConversation("cold-catchup-conv", "+15550004444", 4, false),
+			}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			"ready-conv": {{
+				{MessageID: "msg-ready-1", ConversationID: "ready-conv", Timestamp: getNow().UnixMicro()},
+			}},
+		},
+	}
+	// While Backfill fetches messages for ready-conv (before reaching dropped-during-catchup),
+	// a live partial snapshot drops dropped-during-catchup and 4 minutes pass since the listing.
+	listingMock.afterFetchMessages = func(convID string, _ int) {
+		if convID == "ready-conv" && !backfillHookRan {
+			backfillHookRan = true
+			catchUpGen.Handler.Handle(&gmproto.Conversation{ConversationID: "dropped-during-catchup"})
+			advanceNow(4 * time.Minute)
+		}
+	}
+	catchUpApp.gmClient = listingMock
+	if err := catchUpApp.Backfill(); err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if !backfillHookRan {
+		t.Fatal("expected Backfill afterFetchMessages hook to run")
+	}
+	if meta, ok := catchUpApp.GoogleConversationCache().Lookup("ready-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 3 {
+		t.Fatalf("Backfill overwrote fresher live entry: ok=%v meta=%+v", ok, meta)
+	}
+	if _, ok := catchUpApp.GoogleConversationCache().Lookup("dropped-during-catchup"); ok {
+		t.Fatal("Backfill restored entry dropped by live update during catch-up")
+	}
+	if meta, ok := catchUpApp.GoogleConversationCache().Lookup("cold-catchup-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 4 {
+		t.Fatalf("Backfill did not seed cold-catchup-conv: ok=%v meta=%+v", ok, meta)
+	}
+	// cold-catchup-conv was dated from the listing request (t0), not storeConversation (t0+4m),
+	// so advancing 1 more minute reaches the 5m TTL and expires it.
+	advanceNow(time.Minute)
+	if _, ok := catchUpApp.GoogleConversationCache().Lookup("cold-catchup-conv"); ok {
+		t.Fatal("cold-catchup-conv must expire 5m after listing request, not 5m after storeConversation")
+	}
+	// A listing already older than TTL before storeConversation is skipped.
+	staleListing := catchUpApp.GoogleConversationCache().BeginListing()
+	advanceNow(defaultGoogleConvCacheTTL)
+	catchUpApp.GoogleConversationCache().SeedListingIfAbsent(testGMConversation("expired-listing-conv", "+15550005555", 1, false), staleListing)
+	if _, ok := catchUpApp.GoogleConversationCache().Lookup("expired-listing-conv"); ok {
+		t.Fatal("expired listing must not enter cache")
+	}
+
+	// Recent reconcile catch-up also preserves dropped entries and skips mismatched generations.
+	advanceNow(time.Second)
+	reconcileApp := testSendApp(t)
+	reconcileApp.avatarSyncClosed = true
+	reconcileApp.googleConvCache.now = getNow
+	reconcileGen := reconcileApp.BeginGoogleGeneration(&client.Client{Logger: zerolog.Nop()})
+	defer reconcileGen.Release()
+
+	reconcileGen.Handler.Handle(testGMConversation("reconcile-drop", "+15550006666", 2, false))
+	var reconcileHookRan bool
+	reconcileMock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				testGMConversation("reconcile-first", "+15550007777", 1, false),
+				testGMConversation("reconcile-drop", "+15550006666", 1, false),
+			}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			"reconcile-first": {{
+				{MessageID: "msg-rec-1", ConversationID: "reconcile-first", Timestamp: getNow().UnixMicro()},
+			}},
+		},
+	}
+	reconcileMock.afterFetchMessages = func(convID string, _ int) {
+		if convID == "reconcile-first" && !reconcileHookRan {
+			reconcileHookRan = true
+			reconcileGen.Handler.Handle(&gmproto.Conversation{ConversationID: "reconcile-drop"})
+		}
+	}
+	reconcileApp.gmClient = reconcileMock
+	reconcileApp.reconcileRunning.Store(true)
+	reconcileApp.reconcileRecentConversations("test_gap")
+	if !reconcileHookRan {
+		t.Fatal("expected reconcile afterFetchMessages hook to run")
+	}
+	if _, ok := reconcileApp.GoogleConversationCache().Lookup("reconcile-drop"); ok {
+		t.Fatal("reconcileRecentConversations restored entry dropped by live update")
+	}
+	badGenTok := GoogleConversationListingToken{
+		version:  reconcileApp.GoogleConversationCache().Version() + 99,
+		listedAt: getNow(),
+	}
+	reconcileApp.GoogleConversationCache().SeedListingIfAbsent(testGMConversation("cold-conv", "+15550003333", 4, false), badGenTok)
+	if _, ok := reconcileApp.GoogleConversationCache().Lookup("cold-conv"); ok {
+		t.Fatal("SeedListingIfAbsent must ignore mismatched generation version")
 	}
 
 	// Retired generation callbacks must not mutate the new generation's cache.
@@ -482,5 +603,152 @@ func TestGoogleConversationCacheKeySeqEpochRollover(t *testing.T) {
 	cache.StoreIfToken("conv-in-flight", testGMConversation("conv-in-flight", "+15550001111", 1, false), ver0, seq0)
 	if _, ok := cache.Lookup("conv-in-flight"); ok {
 		t.Fatal("stale pre-rollover token must not store into rolled-over epoch")
+	}
+}
+
+func TestSeedIfUnchangedSkipsAfterLiveMutationOrDrop(t *testing.T) {
+	cache := NewGoogleConversationCache()
+
+	// 1. Live snapshot updates a conversation while GetOrCreateConversation is in flight.
+	ver, changes := cache.WriteToken()
+	cache.HandleSnapshot(testGMConversation("conv-create-race", "+15550001111", 2, true))
+	cache.SeedIfUnchanged(testGMConversation("conv-create-race", "+15550001111", 1, false), ver, changes)
+	if meta, ok := cache.Lookup("conv-create-race"); !ok || meta.SIMPayload.GetSIMNumber() != 2 || !meta.IsRCS {
+		t.Fatalf("SeedIfUnchanged overwrote live update: ok=%v meta=%+v", ok, meta)
+	}
+
+	// 2. Live partial snapshot drops routing while GetOrCreateConversation is in flight.
+	ver, changes = cache.WriteToken()
+	cache.HandleSnapshot(&gmproto.Conversation{ConversationID: "conv-create-drop"})
+	cache.SeedIfUnchanged(testGMConversation("conv-create-drop", "+15550001111", 1, false), ver, changes)
+	if _, ok := cache.Lookup("conv-create-drop"); ok {
+		t.Fatal("SeedIfUnchanged resurrected conversation dropped during create RPC")
+	}
+
+	// 3. Unchanged cache stores cleanly.
+	ver, changes = cache.WriteToken()
+	cache.SeedIfUnchanged(testGMConversation("conv-create-clean", "+15550001111", 4, true), ver, changes)
+	if meta, ok := cache.Lookup("conv-create-clean"); !ok || meta.SIMPayload.GetSIMNumber() != 4 {
+		t.Fatalf("SeedIfUnchanged skipped clean store: ok=%v meta=%+v", ok, meta)
+	}
+}
+
+func TestAccountSwitchClearsWholeCacheInResolveRefreshAndScheduler(t *testing.T) {
+	accountSwitchErr := &libgm.ResponsePayloadError{Action: gmproto.ActionType_GET_CONVERSATION, AccountSwitch: true}
+
+	// 1. ResolveWith clears other warm entries on AccountSwitch.
+	cache := NewGoogleConversationCache()
+	cache.Seed(testGMConversation("conv-other", "+15550001111", 1, false))
+	if _, err := cache.ResolveWith(context.Background(), "conv-cold", func(context.Context, string) (*gmproto.Conversation, error) {
+		return nil, accountSwitchErr
+	}); err == nil {
+		t.Fatal("expected AccountSwitch error from ResolveWith")
+	}
+	if _, ok := cache.Lookup("conv-other"); ok {
+		t.Fatal("ResolveWith must clear whole cache on AccountSwitch")
+	}
+
+	// 2. RefreshOnStaleSend clears other warm entries on AccountSwitch.
+	cache.Seed(testGMConversation("conv-other", "+15550001111", 1, false))
+	cache.Seed(testGMConversation("conv-stale", "+15550002222", 1, false))
+	prev := GoogleConversationSendMeta{ParticipantID: "+15550002222", SIMPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1}, FromCache: true}
+	if _, _, err := cache.RefreshOnStaleSend(context.Background(), "conv-stale", prev, func(context.Context, string) (*gmproto.Conversation, error) {
+		return nil, accountSwitchErr
+	}); err == nil {
+		t.Fatal("expected AccountSwitch error from RefreshOnStaleSend")
+	}
+	if _, ok := cache.Lookup("conv-other"); ok {
+		t.Fatal("RefreshOnStaleSend must clear whole cache on AccountSwitch")
+	}
+
+	// 3. Scheduled send hitting AccountSwitch on lookup clears other warm entries.
+	a := testSendApp(t)
+	a.SeedGoogleConversation(testGMConversation("sched-other", "+15550001111", 1, false))
+	origGet := getGoogleConversationForSend
+	getGoogleConversationForSend = func(_ *App, _ string) (*gmproto.Conversation, error) {
+		return nil, accountSwitchErr
+	}
+	t.Cleanup(func() { getGoogleConversationForSend = origGet })
+	if _, err := a.sendSMSText("sched-cold", "hi", ""); err == nil {
+		t.Fatal("expected scheduled send error on AccountSwitch")
+	}
+	if _, ok := a.GoogleConversationCache().Lookup("sched-other"); ok {
+		t.Fatal("scheduled send AccountSwitch lookup error must clear whole cache")
+	}
+}
+
+func TestRefreshOnStaleSendPrefersNewerLiveUpdateAndCancelsAfterFetch(t *testing.T) {
+	cache := NewGoogleConversationCache()
+	prev := GoogleConversationSendMeta{
+		ParticipantID: "+15550001111",
+		SIMPayload:    &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		FromCache:     true,
+	}
+
+	// P3: If a live HandleSnapshot delivers SIM 2 while fetch returns stale SIM 1,
+	// RefreshOnStaleSend prefers SIM 2 and RetryOnStaleGoogleMeta retries with it.
+	var retriedWithSIM int32
+	res, err, aborted := RetryOnStaleGoogleMeta(
+		context.Background(),
+		cache,
+		"conv-live-newer",
+		prev,
+		GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}},
+		nil,
+		func(_ context.Context, id string) (*gmproto.Conversation, error) {
+			cache.HandleSnapshot(testGMConversation(id, "+15550001111", 2, true))
+			return testGMConversation(id, "+15550001111", 1, false), nil
+		},
+		func(r GoogleSendDispatchResult) bool {
+			return r.Response != nil && r.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
+		},
+		nil,
+		func(m GoogleConversationSendMeta) (GoogleSendDispatchResult, error) {
+			retriedWithSIM = m.SIMPayload.GetSIMNumber()
+			return GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}}, nil
+		},
+		IsGoogleRefreshAbortError,
+	)
+	if aborted || err != nil || res.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		t.Fatalf("expected retry with newer live snapshot to succeed: res=%+v err=%v aborted=%v", res, err, aborted)
+	}
+	if retriedWithSIM != 2 {
+		t.Fatalf("retried with SIM %d, want 2 from newer live snapshot", retriedWithSIM)
+	}
+
+	// P3: Cancellation occurring AFTER fetch's own check completes aborts before retrySend.
+	ctx, cancel := context.WithCancel(context.Background())
+	var retryCalled bool
+	_, abortErr, aborted := RetryOnStaleGoogleMeta(
+		ctx,
+		cache,
+		"conv-cancel-after-fetch",
+		prev,
+		GoogleSendDispatchResult{Response: &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}},
+		nil,
+		func(fetchCtx context.Context, id string) (*gmproto.Conversation, error) {
+			if err := fetchCtx.Err(); err != nil {
+				return nil, err
+			}
+			return testGMConversation(id, "+15550001111", 3, false), nil
+		},
+		func(r GoogleSendDispatchResult) bool {
+			return r.Response != nil && r.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
+		},
+		func(GoogleConversationSendMeta) error {
+			cancel()
+			return nil
+		},
+		func(GoogleConversationSendMeta) (GoogleSendDispatchResult, error) {
+			retryCalled = true
+			return GoogleSendDispatchResult{}, nil
+		},
+		IsGoogleRefreshAbortError,
+	)
+	if !aborted || !errors.Is(abortErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled abort after fetch, got aborted=%v err=%v", aborted, abortErr)
+	}
+	if retryCalled {
+		t.Fatal("retrySend must not run when ctx cancels after fetch")
 	}
 }

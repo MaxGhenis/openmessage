@@ -114,6 +114,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		}
 		phones = distinctPhones
 		if v2 != nil {
+			startVer, startChanges := a.GoogleConversationCache().WriteToken()
 			conv, err := getOrCreateGoogleGroupConversationV2(a, phones)
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
@@ -124,7 +125,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
 				return errorResult("no conversation ID returned by Google Messages"), nil
 			}
-			a.SeedGoogleConversation(conv)
+			a.SeedGoogleConversationIfUnchanged(conv, startVer, startChanges)
 			if !conv.GetIsGroupChat() {
 				return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 			}
@@ -146,6 +147,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult(app.ErrNotConnected), nil
 		}
 
+		startVer, startChanges := a.GoogleConversationCache().WriteToken()
 		convResp, err := getOrCreateGoogleGroupConversationLegacy(ctx, cli, phones)
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
@@ -158,7 +160,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
 			return errorResult("no conversation ID returned by Google Messages"), nil
 		}
-		a.SeedGoogleConversation(conv)
+		a.SeedGoogleConversationIfUnchanged(conv, startVer, startChanges)
 		if !conv.GetIsGroupChat() {
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}

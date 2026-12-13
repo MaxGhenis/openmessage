@@ -188,6 +188,7 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
 			}
+			startVer, startChanges := a.GoogleConversationCache().WriteToken()
 			conv, err := getOrCreateGoogleConversation(a, recipient)
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
@@ -198,7 +199,7 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
 				return errorResult("no conversation ID returned by Google Messages"), nil
 			}
-			a.SeedGoogleConversation(conv)
+			a.SeedGoogleConversationIfUnchanged(conv, startVer, startChanges)
 			if v2 != nil {
 				targetID := conv.GetConversationID()
 				if v2.V2Primary {

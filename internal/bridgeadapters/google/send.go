@@ -271,8 +271,8 @@ func (a *Adapter) googleConvCache() *app.GoogleConversationCache {
 	return a.host.GoogleConversationCache()
 }
 
-func (a *Adapter) resolveGoogleConversation(
-	lookupCtx context.Context,
+func (a *Adapter) lookupGoogleConversationForSend(
+	callCtx context.Context,
 	parentCtx context.Context,
 	operation string,
 	accountID string,
@@ -282,89 +282,48 @@ func (a *Adapter) resolveGoogleConversation(
 	classifyTransport func(error, string, bridge.DispatchCertainty) bridge.OpError,
 	contextDoneFingerprint string,
 ) (app.GoogleConversationSendMeta, error) {
-	fetch := a.googleLookupFunc(lookupCtx, parentCtx, operation, reqID, getConv, classifyTransport, contextDoneFingerprint)
-	meta, err := a.googleConvCache().ResolveWith(lookupCtx, ref.RemoteID, fetch)
+	cache := a.googleConvCache()
+	startVer, startSeq := cache.Token(ref.RemoteID)
+	conversation, err := a.getConversationBounded(callCtx, parentCtx, getConv, ref.RemoteID)
 	if err != nil {
-		return app.GoogleConversationSendMeta{}, err
+		if app.IsGoogleAccountSwitchError(err) {
+			cache.InvalidateAll()
+		}
+		failure := classifyTransport(
+			fmt.Errorf("get Google conversation: %w", err),
+			"google_conversation_get_failed",
+			bridge.DispatchNotCalled,
+		)
+		return app.GoogleConversationSendMeta{}, a.classifyLookup(failure, err, reqID)
 	}
-	if refused := a.refuseMovedThread(operation, accountID, ref, meta.Conversation); refused != nil {
-		if !meta.FromCache {
-			return app.GoogleConversationSendMeta{}, *refused
+	a.phoneAnswered(reqID)
+	if err := callCtx.Err(); err != nil {
+		// The dispatcher or whole-call bound expired while the lookup ran:
+		// nothing has been sent, so don't send now.
+		return app.GoogleConversationSendMeta{}, bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   operation,
+			Fingerprint: contextDoneFingerprint,
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
 		}
-		a.googleConvCache().Invalidate(ref.RemoteID)
-		startVer, startSeq := a.googleConvCache().Token(ref.RemoteID)
-		freshConv, freshErr := fetch(lookupCtx, ref.RemoteID)
-		if freshErr != nil {
-			return app.GoogleConversationSendMeta{}, freshErr
-		}
-		if freshRefused := a.refuseMovedThread(operation, accountID, ref, freshConv); freshRefused != nil {
-			return app.GoogleConversationSendMeta{}, *freshRefused
-		}
-		meta = app.NewGoogleConversationSendMeta(freshConv, false)
-		if meta.ParticipantID != "" || meta.SIMPayload != nil {
-			a.googleConvCache().StoreIfToken(ref.RemoteID, freshConv, startVer, startSeq)
-		}
+	}
+	if conversation == nil {
+		return app.GoogleConversationSendMeta{}, classifyTransport(
+			errors.New("get Google conversation: transport returned no conversation"),
+			"google_conversation_get_failed",
+			bridge.DispatchNotCalled,
+		)
+	}
+	if refused := a.refuseMovedThread(operation, accountID, ref, conversation); refused != nil {
+		cache.Invalidate(ref.RemoteID)
+		return app.GoogleConversationSendMeta{}, *refused
+	}
+	meta := app.NewGoogleConversationSendMeta(conversation, false)
+	if app.HasGoogleSendMeta(conversation) {
+		cache.StoreIfToken(ref.RemoteID, conversation, startVer, startSeq)
 	}
 	return meta, nil
-}
-
-func (a *Adapter) movedThreadRetryCheck(
-	operation string,
-	accountID string,
-	ref bridge.ConversationRef,
-) func(app.GoogleConversationSendMeta) error {
-	return func(refreshed app.GoogleConversationSendMeta) error {
-		if refused := a.refuseMovedThread(operation, accountID, ref, refreshed.Conversation); refused != nil {
-			return *refused
-		}
-		return nil
-	}
-}
-
-func (a *Adapter) googleLookupFunc(
-	lookupCtx context.Context,
-	parentCtx context.Context,
-	operation string,
-	reqID string,
-	getConv func(context.Context, string) (*gmproto.Conversation, error),
-	classifyTransport func(error, string, bridge.DispatchCertainty) bridge.OpError,
-	contextDoneFingerprint string,
-) func(context.Context, string) (*gmproto.Conversation, error) {
-	return func(ctx context.Context, id string) (*gmproto.Conversation, error) {
-		callCtx := lookupCtx
-		var cancel context.CancelFunc
-		if callCtx == nil {
-			callCtx, cancel = context.WithTimeout(parentCtx, a.lookupTimeout())
-			defer cancel()
-		}
-		conversation, err := a.getConversationBounded(callCtx, parentCtx, getConv, id)
-		if err != nil {
-			failure := classifyTransport(
-				fmt.Errorf("get Google conversation: %w", err),
-				"google_conversation_get_failed",
-				bridge.DispatchNotCalled,
-			)
-			return nil, a.classifyLookup(failure, err, reqID)
-		}
-		a.phoneAnswered(reqID)
-		if err := callCtx.Err(); err != nil {
-			return nil, bridge.OpError{
-				Class:       bridge.FailureTransient,
-				Operation:   operation,
-				Fingerprint: contextDoneFingerprint,
-				Dispatch:    bridge.DispatchNotCalled,
-				Cause:       err,
-			}
-		}
-		if conversation == nil {
-			return nil, classifyTransport(
-				errors.New("get Google conversation: transport returned no conversation"),
-				"google_conversation_get_failed",
-				bridge.DispatchNotCalled,
-			)
-		}
-		return conversation, nil
-	}
 }
 
 // SendText adapts the durable text outbox request to the connected libgm
@@ -403,7 +362,7 @@ func (a *Adapter) SendText(
 	callCtx, cancelCall := context.WithTimeout(ctx, a.lookupTimeout())
 	defer cancelCall()
 
-	meta, err := a.resolveGoogleConversation(
+	meta, err := a.lookupGoogleConversationForSend(
 		callCtx,
 		ctx,
 		"send_text",
@@ -421,68 +380,39 @@ func (a *Adapter) SendText(
 	if req.ReplyTo != nil {
 		replyToID = req.ReplyTo.RemoteID
 	}
-	sendAttempt := func(sendCtx context.Context, m app.GoogleConversationSendMeta) (*gmproto.SendMessageRequest, *gmproto.SendMessageResponse, error) {
-		payload := app.BuildSendPayloadWithTmpID(
-			req.Conversation.RemoteID,
-			req.Body,
-			replyToID,
-			m.ParticipantID,
-			m.SIMPayload,
-			req.RequestID,
-		)
-		resp, sendErr := transport.SendMessage(sendCtx, payload)
-		if sendErr != nil {
-			failure := a.classifyTextTransportError(
-				fmt.Errorf("send Google text: %w", sendErr),
-				"google_text_send_failed",
-				"",
-			)
-			return payload, nil, a.classifyUnansweredSend(failure, sendErr)
-		}
-		if resp == nil {
-			return payload, nil, a.classifyTextTransportError(
-				errors.New("send Google text: transport returned no response"),
-				"google_text_send_failed",
-				"",
-			)
-		}
-		if m.FromCache {
-			a.phoneAnswered(req.RequestID)
-		} else {
-			a.phoneAnswered("")
-		}
-		return payload, resp, nil
-	}
-	type textAttempt struct {
-		payload  *gmproto.SendMessageRequest
-		response *gmproto.SendMessageResponse
-	}
-	payload, response, err := sendAttempt(callCtx, meta)
-	res, err, _ := app.RetryOnStaleGoogleMeta(
-		ctx,
-		a.googleConvCache(),
+	payload := app.BuildSendPayloadWithTmpID(
 		req.Conversation.RemoteID,
-		meta,
-		textAttempt{payload: payload, response: response},
-		err,
-		a.googleLookupFunc(nil, ctx, "send_text", req.RequestID, transport.GetConversation, a.classifyTextTransportError, "google_text_context_done"),
-		func(r textAttempt) bool {
-			return r.response != nil && r.response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
-		},
-		a.movedThreadRetryCheck("send_text", req.AccountID, req.Conversation),
-		func(refreshed app.GoogleConversationSendMeta) (textAttempt, error) {
-			retryCtx, cancelRetry := context.WithTimeout(ctx, a.lookupTimeout())
-			defer cancelRetry()
-			p, r, retryErr := sendAttempt(retryCtx, refreshed)
-			return textAttempt{payload: p, response: r}, retryErr
-		},
-		func(error) bool { return true },
+		req.Body,
+		replyToID,
+		meta.ParticipantID,
+		meta.SIMPayload,
+		req.RequestID,
 	)
+	response, err := transport.SendMessage(callCtx, payload)
 	if err != nil {
-		return bridge.SendResult{}, ensureOpError(err, preDispatchTextError, "google_text_context_done")
+		if app.IsGoogleAccountSwitchError(err) {
+			a.googleConvCache().InvalidateAll()
+		} else {
+			a.googleConvCache().Invalidate(req.Conversation.RemoteID)
+		}
+		failure := a.classifyTextTransportError(
+			fmt.Errorf("send Google text: %w", err),
+			"google_text_send_failed",
+			"",
+		)
+		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
-	payload, response = res.payload, res.response
+	if response == nil {
+		failure := a.classifyTextTransportError(
+			errors.New("send Google text: transport returned no response"),
+			"google_text_send_failed",
+			"",
+		)
+		return bridge.SendResult{}, failure
+	}
+	a.phoneAnswered("")
 	if response.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		a.googleConvCache().Invalidate(req.Conversation.RemoteID)
 		// A rejected status proves the connection is healthy enough to respond;
 		// this must not touch the receive lifecycle.
 		return bridge.SendResult{}, bridge.OpError{
@@ -539,7 +469,7 @@ func (a *Adapter) SendReaction(
 	callCtx, cancelCall := context.WithTimeout(ctx, a.lookupTimeout())
 	defer cancelCall()
 
-	meta, err := a.resolveGoogleConversation(
+	meta, err := a.lookupGoogleConversationForSend(
 		callCtx,
 		ctx,
 		"send_reaction",
@@ -553,71 +483,41 @@ func (a *Adapter) SendReaction(
 	if err != nil {
 		return bridge.SendResult{}, err
 	}
-	sendAttempt := func(sendCtx context.Context, m app.GoogleConversationSendMeta) (*gmproto.SendReactionResponse, error) {
-		payload := app.BuildReactionPayload(
-			req.Target.RemoteID,
-			req.Emoji,
-			string(req.Action),
-			m.SIMPayload,
-		)
-		resp, sendErr := transport.SendReaction(sendCtx, payload)
-		if sendErr != nil {
-			failure := a.classifyReactionTransportError(
-				fmt.Errorf("send Google reaction: %w", sendErr),
-				"google_reaction_send_failed",
-				"",
-			)
-			return nil, a.classifyUnansweredSend(failure, sendErr)
-		}
-		// Neither failure below proves the connection unhealthy, so neither
-		// touches the receive lifecycle.
-		if resp == nil {
-			// No answer is not a refusal; the reaction is safe to retry.
-			return nil, bridge.OpError{
-				Class:       bridge.FailureTransient,
-				Operation:   "send_reaction",
-				Fingerprint: "google_reaction_no_response",
-				Dispatch:    bridge.DispatchNotCalled,
-				Cause:       errors.New("send Google reaction: transport returned no response"),
-			}
-		}
-		if m.FromCache {
-			a.phoneAnswered(req.RequestID)
+	payload := app.BuildReactionPayload(
+		req.Target.RemoteID,
+		req.Emoji,
+		string(req.Action),
+		meta.SIMPayload,
+	)
+	response, err := transport.SendReaction(callCtx, payload)
+	if err != nil {
+		if app.IsGoogleAccountSwitchError(err) {
+			a.googleConvCache().InvalidateAll()
 		} else {
-			a.phoneAnswered("")
-		}
-		return resp, nil
-	}
-	response, err := sendAttempt(callCtx, meta)
-	if req.Target.ProvisionalRemoteID {
-		if err == nil && !response.GetSuccess() {
 			a.googleConvCache().Invalidate(req.Conversation.RemoteID)
 		}
-	} else {
-		response, err, _ = app.RetryOnStaleGoogleMeta(
-			ctx,
-			a.googleConvCache(),
-			req.Conversation.RemoteID,
-			meta,
-			response,
-			err,
-			a.googleLookupFunc(nil, ctx, "send_reaction", req.RequestID, transport.GetConversation, a.classifyReactionTransportError, "google_reaction_context_done"),
-			func(r *gmproto.SendReactionResponse) bool {
-				return r != nil && !r.GetSuccess()
-			},
-			a.movedThreadRetryCheck("send_reaction", req.AccountID, req.Conversation),
-			func(refreshed app.GoogleConversationSendMeta) (*gmproto.SendReactionResponse, error) {
-				retryCtx, cancelRetry := context.WithTimeout(ctx, a.lookupTimeout())
-				defer cancelRetry()
-				return sendAttempt(retryCtx, refreshed)
-			},
-			func(error) bool { return true },
+		failure := a.classifyReactionTransportError(
+			fmt.Errorf("send Google reaction: %w", err),
+			"google_reaction_send_failed",
+			"",
 		)
+		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
-	if err != nil {
-		return bridge.SendResult{}, ensureOpError(err, preDispatchReactionError, "google_reaction_context_done")
+	// Neither failure below proves the connection unhealthy, so neither
+	// touches the receive lifecycle.
+	if response == nil {
+		// No answer is not a refusal; the reaction is safe to retry.
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "send_reaction",
+			Fingerprint: "google_reaction_no_response",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("send Google reaction: transport returned no response"),
+		}
 	}
+	a.phoneAnswered("")
 	if !response.GetSuccess() && req.Target.ProvisionalRemoteID {
+		a.googleConvCache().Invalidate(req.Conversation.RemoteID)
 		// The target is this account's message, sent less than a minute ago
 		// and still named by its send's request ID. The phone may know it
 		// only by its own ID, which the echo brings and the next attempt then
@@ -632,6 +532,7 @@ func (a *Adapter) SendReaction(
 		}
 	}
 	if !response.GetSuccess() {
+		a.googleConvCache().Invalidate(req.Conversation.RemoteID)
 		// The phone answered and refused a reaction to a message named by
 		// an ID that will not change. A retry would send the same request,
 		// so the refusal is final.
@@ -828,7 +729,7 @@ func (a *Adapter) SendMedia(
 	// UploadMedia use the full upload budget (reserving WholeCallTimeout at
 	// the tail of ctx's deadline when enough headroom exists).
 	lookupCtx, cancelLookup := context.WithTimeout(ctx, a.lookupTimeout())
-	meta, err := a.resolveGoogleConversation(
+	meta, err := a.lookupGoogleConversationForSend(
 		lookupCtx,
 		ctx,
 		"send_media",
@@ -883,72 +784,41 @@ func (a *Adapter) SendMedia(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
-	sendMediaAttempt := func(m app.GoogleConversationSendMeta) (*gmproto.SendMessageRequest, *gmproto.SendMessageResponse, error) {
-		p := app.BuildSendMediaPayloadWithTmpID(
-			req.Conversation.RemoteID,
-			media,
-			m.ParticipantID,
-			m.SIMPayload,
-			req.RequestID,
-		)
-		sendCtx, cancelSend := context.WithTimeout(ctx, a.lookupTimeout())
-		resp, sendErr := transport.SendMessage(sendCtx, p)
-		cancelSend()
-		if sendErr != nil {
-			failure := a.classifyMediaTransportError(
-				fmt.Errorf("send Google media: %w", sendErr),
-				"google_media_send_failed",
-				"",
-			)
-			return p, nil, a.classifyUnansweredSend(failure, sendErr)
-		}
-		if resp == nil {
-			return p, nil, a.classifyMediaTransportError(
-				errors.New("send Google media: transport returned no response"),
-				"google_media_send_failed",
-				"",
-			)
-		}
-		if m.FromCache {
-			a.phoneAnswered(req.RequestID)
-		} else {
-			a.phoneAnswered("")
-		}
-		return p, resp, nil
-	}
-	type mediaAttempt struct {
-		payload  *gmproto.SendMessageRequest
-		response *gmproto.SendMessageResponse
-	}
-	payload, response, err := sendMediaAttempt(meta)
-	mediaRes, err, _ := app.RetryOnStaleGoogleMeta(
-		ctx,
-		a.googleConvCache(),
+	participantID, sim := meta.ParticipantID, meta.SIMPayload
+	payload := app.BuildSendMediaPayloadWithTmpID(
 		req.Conversation.RemoteID,
-		meta,
-		mediaAttempt{payload: payload, response: response},
-		err,
-		a.googleLookupFunc(nil, ctx, "send_media", req.RequestID, transport.GetConversation, a.classifyMediaTransportError, "google_media_context_done"),
-		func(r mediaAttempt) bool {
-			return r.response != nil && r.response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
-		},
-		a.movedThreadRetryCheck("send_media", req.AccountID, req.Conversation),
-		func(refreshed app.GoogleConversationSendMeta) (mediaAttempt, error) {
-			p, r, retryErr := sendMediaAttempt(refreshed)
-			return mediaAttempt{payload: p, response: r}, retryErr
-		},
-		func(error) bool { return true },
+		media,
+		participantID,
+		sim,
+		req.RequestID,
 	)
+	sendCtx, cancelSend := context.WithTimeout(ctx, a.lookupTimeout())
+	response, err := transport.SendMessage(sendCtx, payload)
+	cancelSend()
 	if err != nil {
-		return bridge.SendResult{}, ensureOpError(err, preDispatchMediaError, "google_media_context_done")
+		if app.IsGoogleAccountSwitchError(err) {
+			a.googleConvCache().InvalidateAll()
+		} else {
+			a.googleConvCache().Invalidate(req.Conversation.RemoteID)
+		}
+		failure := a.classifyMediaTransportError(
+			fmt.Errorf("send Google media: %w", err),
+			"google_media_send_failed",
+			"",
+		)
+		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
-	if mediaRes.payload != nil {
-		payload = mediaRes.payload
+	if response == nil {
+		failure := a.classifyMediaTransportError(
+			errors.New("send Google media: transport returned no response"),
+			"google_media_send_failed",
+			"",
+		)
+		return bridge.SendResult{}, failure
 	}
-	if mediaRes.response != nil {
-		response = mediaRes.response
-	}
+	a.phoneAnswered("")
 	if response.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		a.googleConvCache().Invalidate(req.Conversation.RemoteID)
 		// A rejected status proves the connection is healthy enough to respond;
 		// this must not touch the receive lifecycle.
 		return bridge.SendResult{}, bridge.OpError{
@@ -961,11 +831,6 @@ func (a *Adapter) SendMedia(
 				response.GetStatus().String(),
 			),
 		}
-	}
-	participantID, sim := meta.ParticipantID, meta.SIMPayload
-	if payload != nil {
-		participantID = payload.GetMessagePayload().GetParticipantID()
-		sim = payload.GetSIMPayload()
 	}
 	// The image is out. Its echo can come while the caption's own call below
 	// still runs, so the caller is told now rather than when SendMedia returns.
@@ -990,6 +855,11 @@ func (a *Adapter) SendMedia(
 		captionResponse, err := transport.SendMessage(captionCtx, captionPayload)
 		cancelCaption()
 		if err != nil {
+			if app.IsGoogleAccountSwitchError(err) {
+				a.googleConvCache().InvalidateAll()
+			} else {
+				a.googleConvCache().Invalidate(req.Conversation.RemoteID)
+			}
 			failure := a.classifyMediaTransportError(
 				fmt.Errorf("send Google media caption: %w", err),
 				"google_caption_send_failed",
@@ -1010,6 +880,7 @@ func (a *Adapter) SendMedia(
 			return bridge.SendResult{}, failure
 		}
 		if captionResponse.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+			a.googleConvCache().Invalidate(req.Conversation.RemoteID)
 			// The connection just delivered the media; a rejected caption is not a
 			// lifecycle event.
 			return bridge.SendResult{}, bridge.OpError{
@@ -1194,16 +1065,6 @@ func (a *Adapter) reportIfAuthIndicting(failure bridge.OpError) {
 		bridge.FailureUpgradeRequired:
 		a.ReportError(failure)
 	}
-}
-
-func ensureOpError(err error, wrap func(string, error) bridge.OpError, fingerprint string) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := asOpError(err); ok {
-		return err
-	}
-	return wrap(fingerprint, err)
 }
 
 func firstNonEmpty(values ...string) string {

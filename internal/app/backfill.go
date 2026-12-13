@@ -81,9 +81,13 @@ func (a *App) Backfill() error {
 
 	a.Logger.Info().Msg("Starting backfill of conversations and messages")
 
+	catchUp.beginListing()
 	resp, err := catchUp.gm.ListConversationsWithCursor(100, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "backfill", gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+		}
 		a.HandleGoogleAuthExpiredError(err)
 		return fmt.Errorf("list conversations: %w", err)
 	}
@@ -718,11 +722,15 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 	}
 	defer catchUp.finish()
 
+	catchUp.beginListing()
 	convResp, err := catchUp.gm.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
 		Numbers: NewContactNumbers([]string{phone}),
 	})
 	a.recordGoogleLookupPull(catchUp.token, "targeted", convResp.GetConversation(), err)
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+		}
 		a.HandleGoogleAuthExpiredError(err)
 		return fmt.Errorf("get or create conversation: %w", err)
 	}
@@ -777,9 +785,13 @@ func (a *App) reconcileRecentConversations(reason string) {
 		Int("message_limit", recentReconcileMessageLimit).
 		Msg("Reconciling recent conversations")
 
+	catchUp.beginListing()
 	resp, err := catchUp.gm.ListConversationsWithCursor(recentReconcileConversationLimit, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "reconcile:"+reason, gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
+		if IsGoogleAccountSwitchError(err) {
+			a.InvalidateGoogleConversationCache()
+		}
 		if a.HandleGoogleAuthExpiredError(err) {
 			a.Logger.Warn().Err(err).Str("reason", reason).Msg("Recent reconcile aborted because Google auth expired")
 			return

@@ -337,6 +337,9 @@ func (a *Adapter) classifyTransportError(err error, operation, fingerprint strin
 	if failure, ok := asOpError(err); ok {
 		return failure
 	}
+	if app.IsGoogleAccountSwitchError(err) {
+		a.googleConvCache().InvalidateAll()
+	}
 	if app.IsGoogleAuthExpiredError(err) {
 		class := bridge.FailureCredentialsExpired
 		if !a.repairAvailable() {

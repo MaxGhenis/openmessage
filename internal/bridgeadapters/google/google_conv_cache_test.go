@@ -4,184 +4,323 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
-func TestAdapterSharesGoogleConvCacheAcrossSendPathsAndFallbacksOnStaleSIM(t *testing.T) {
-	var currentSIM atomic.Int32
-	currentSIM.Store(1)
+func TestAdapterMovedThreadRefusedWithWarmVicCacheAcrossAllV2Sends(t *testing.T) {
+	seedWarmVic := func(a *Adapter) {
+		a.host.SeedGoogleConversation(&gmproto.Conversation{
+			ConversationID: "remote-conversation",
+			IsGroupChat:    false,
+			Participants: []*gmproto.Participant{
+				{
+					ID:         &gmproto.SmallInfo{Number: targetSelf},
+					IsMe:       true,
+					SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+				},
+				{ID: &gmproto.SmallInfo{Number: targetVic}},
+			},
+		})
+	}
 
-	makeConv := func(id string) *gmproto.Conversation {
-		return &gmproto.Conversation{
-			ConversationID: id,
-			Participants: []*gmproto.Participant{{
-				ID:         &gmproto.SmallInfo{Number: "+15550100100"},
-				IsMe:       true,
-				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: currentSIM.Load()},
-			}},
+	t.Run("SendText", func(t *testing.T) {
+		fake := &fakeTextSendClient{
+			conversationResult: phoneThread(false, targetLee),
+			sendResult:         &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
 		}
-	}
+		a := newTextSendTestAdapter(t, fake)
+		seedWarmVic(a)
 
-	textFake := &fakeTextSendClient{
-		conversationResult: makeConv("remote-conv-cache"),
-		sendResult:         &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
-	}
-	a := newTextSendTestAdapter(t, textFake)
-
-	// Install reaction fake on the same host client.
-	reactFake := &fakeReactionSendClient{
-		conversationResult: makeConv("remote-conv-cache"),
-		sendResult:         &gmproto.SendReactionResponse{Success: true},
-	}
-	installReactionSendClient(t, a.host.GetClient(), reactFake)
-
-	// 1. Cold SendText populates cache (1 GetConversation).
-	if _, err := a.SendText(context.Background(), bridge.TextRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-cache"},
-		Body:         "first",
-		RequestID:    "req-1",
-	}); err != nil {
-		t.Fatalf("cold SendText: %v", err)
-	}
-	if textFake.conversationCalls != 1 || textFake.sendCalls != 1 {
-		t.Fatalf("cold SendText: lookups=%d sends=%d, want 1 and 1", textFake.conversationCalls, textFake.sendCalls)
-	}
-
-	// 2. Warm SendText and SendReaction skip GetConversation.
-	if _, err := a.SendText(context.Background(), bridge.TextRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-cache"},
-		Body:         "second",
-		RequestID:    "req-2",
-	}); err != nil {
-		t.Fatalf("warm SendText: %v", err)
-	}
-	if _, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-cache"},
-		Target:       bridge.MessageRef{RemoteID: "msg-1"},
-		Emoji:        "👍",
-		Action:       bridge.ReactionAdd,
-		RequestID:    "req-3",
-	}); err != nil {
-		t.Fatalf("warm SendReaction: %v", err)
-	}
-	if textFake.conversationCalls != 1 || textFake.sendCalls != 2 || reactFake.conversationCalls != 0 || reactFake.sendCalls != 1 {
-		t.Fatalf("warm reuse counts: textLookups=%d textSends=%d reactLookups=%d reactSends=%d",
-			textFake.conversationCalls, textFake.sendCalls, reactFake.conversationCalls, reactFake.sendCalls)
-	}
-
-	// 3. Stale SIM triggers single fallback refresh + retry.
-	currentSIM.Store(2)
-	dynamicText := &dynamicSIMTextClient{
-		currentSIM: &currentSIM,
-		makeConv:   makeConv,
-	}
-	installTextSendClient(t, a.host.GetClient(), dynamicText)
-
-	if _, err := a.SendText(context.Background(), bridge.TextRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-cache"},
-		Body:         "after sim change",
-		RequestID:    "req-4",
-	}); err != nil {
-		t.Fatalf("stale-SIM SendText: %v", err)
-	}
-	if dynamicText.lookups != 1 || dynamicText.sends != 2 {
-		t.Fatalf("stale-SIM fallback: lookups=%d sends=%d, want 1 and 2", dynamicText.lookups, dynamicText.sends)
-	}
-}
-
-type dynamicSIMTextClient struct {
-	currentSIM *atomic.Int32
-	makeConv   func(string) *gmproto.Conversation
-	lookups    int
-	sends      int
-}
-
-func (d *dynamicSIMTextClient) GetConversation(_ context.Context, id string) (*gmproto.Conversation, error) {
-	d.lookups++
-	return d.makeConv(id), nil
-}
-
-func (d *dynamicSIMTextClient) SendMessage(_ context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
-	d.sends++
-	if payload.GetSIMPayload().GetSIMNumber() != d.currentSIM.Load() {
-		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}, nil
-	}
-	return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
-}
-
-func TestAdapterProvisionalReactionFailureInvalidatesCache(t *testing.T) {
-	makeConv := func(id string, sim int32) *gmproto.Conversation {
-		return &gmproto.Conversation{
-			ConversationID: id,
-			Participants: []*gmproto.Participant{{
-				ID:         &gmproto.SmallInfo{Number: "+15550100100"},
-				IsMe:       true,
-				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: sim},
-			}},
+		_, err := a.SendText(context.Background(), bridge.TextRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Body:         "for Vic",
+			RequestID:    "req-p0-text",
+		})
+		requireMovedThreadRefusal(t, requireTextOpError(t, err), "send_text")
+		if fake.conversationCalls != 1 || fake.sendCalls != 0 {
+			t.Fatalf("lookups=%d sends=%d, want 1 and 0", fake.conversationCalls, fake.sendCalls)
 		}
-	}
-
-	textFake := &fakeTextSendClient{
-		conversationResult: makeConv("remote-conv-prov", 1),
-		sendResult:         &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
-	}
-	a := newTextSendTestAdapter(t, textFake)
-	a.host.SeedGoogleConversation(makeConv("remote-conv-prov", 1))
-
-	reactFake := &fakeReactionSendClient{
-		conversationResult: makeConv("remote-conv-prov", 2),
-		sendResult:         &gmproto.SendReactionResponse{Success: false},
-	}
-	installReactionSendClient(t, a.host.GetClient(), reactFake)
-
-	_, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-prov"},
-		Target:       bridge.MessageRef{RemoteID: "tmp-1", ProvisionalRemoteID: true},
-		Emoji:        "👍",
-		Action:       bridge.ReactionAdd,
-		RequestID:    "req-prov",
+		if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+			t.Fatal("moved-thread refusal must invalidate cached Vic metadata")
+		}
 	})
-	if err == nil {
-		t.Fatal("expected provisional reaction refusal error")
-	}
-	if reactFake.conversationCalls != 0 || reactFake.sendCalls != 1 {
-		t.Fatalf("provisional refusal: lookups=%d sends=%d, want 0 and 1", reactFake.conversationCalls, reactFake.sendCalls)
-	}
-	if _, ok := a.googleConvCache().Lookup("remote-conv-prov"); ok {
-		t.Fatal("provisional reaction refusal must invalidate stale cached metadata")
-	}
+
+	t.Run("SendMedia", func(t *testing.T) {
+		fake := &countingMediaSendClient{
+			fakeMediaSendClient: &fakeMediaSendClient{
+				uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+				conversationResult: phoneThread(false, targetLee),
+				sendResults:        []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+			},
+		}
+		a := newMediaSendTestAdapter(t, fake.fakeMediaSendClient)
+		installMediaSendClient(t, a.host.GetClient(), fake)
+		seedWarmVic(a)
+
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Reader:       bytes.NewBufferString("data"),
+			Size:         4,
+			Filename:     "photo.png",
+			MIME:         "image/png",
+			Caption:      "for Vic",
+			RequestID:    "req-p0-media",
+		})
+		requireMovedThreadRefusal(t, requireMediaOpError(t, err), "send_media")
+		if fake.conversationCalls != 1 || fake.uploadCalls != 0 || len(fake.sent) != 0 {
+			t.Fatalf("lookups=%d uploads=%d sends=%d, want 1, 0, 0", fake.conversationCalls, fake.uploadCalls, len(fake.sent))
+		}
+		if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+			t.Fatal("moved-thread refusal must invalidate cached Vic metadata")
+		}
+	})
+
+	t.Run("SendReaction", func(t *testing.T) {
+		fake := &fakeReactionSendClient{
+			conversationResult: phoneThread(false, targetLee),
+			sendResult:         &gmproto.SendReactionResponse{Success: true},
+		}
+		a := newReactionSendTestAdapter(t, fake)
+		seedWarmVic(a)
+
+		_, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Target:       bridge.MessageRef{RemoteID: "msg-1"},
+			Emoji:        "👍",
+			Action:       bridge.ReactionAdd,
+			RequestID:    "req-p0-react",
+		})
+		requireMovedThreadRefusal(t, requireReactionOpError(t, err), "send_reaction")
+		if fake.conversationCalls != 1 || fake.sendCalls != 0 {
+			t.Fatalf("lookups=%d sends=%d, want 1 and 0", fake.conversationCalls, fake.sendCalls)
+		}
+		if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+			t.Fatal("moved-thread refusal must invalidate cached Vic metadata")
+		}
+	})
 }
 
-func TestAdapterMovedThreadRefreshFencesCacheVersion(t *testing.T) {
+func TestAdapterSilentPhoneWithWarmCacheStaysNotDispatched(t *testing.T) {
+	seedWarm := func(a *Adapter) {
+		a.host.SeedGoogleConversation(phoneThread(false, targetVic))
+	}
+
+	t.Run("SendText", func(t *testing.T) {
+		fake := &fakeTextSendClient{
+			conversationErr: libgm.ErrPhoneNotResponding,
+			sendResult:      &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
+		}
+		a := newTextSendTestAdapter(t, fake)
+		seedWarm(a)
+
+		_, err := a.SendText(context.Background(), bridge.TextRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Body:         "hello",
+			RequestID:    "req-silent-text",
+		})
+		opErr := requireTextOpError(t, err)
+		if opErr.Dispatch != bridge.DispatchNotCalled {
+			t.Fatalf("Dispatch = %q, want %q", opErr.Dispatch, bridge.DispatchNotCalled)
+		}
+		if fake.conversationCalls != 1 || fake.sendCalls != 0 {
+			t.Fatalf("lookups=%d sends=%d, want 1 and 0", fake.conversationCalls, fake.sendCalls)
+		}
+		if a.holdIfPhoneSilent("send_text") == nil {
+			t.Fatal("expected phoneSilence gate to close after unanswered lookup")
+		}
+	})
+
+	t.Run("SendMedia", func(t *testing.T) {
+		fake := &countingMediaSendClient{
+			fakeMediaSendClient: &fakeMediaSendClient{
+				uploadResult:    &gmproto.MediaContent{MediaID: "uploaded"},
+				conversationErr: libgm.ErrPhoneNotResponding,
+				sendResults:     []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+			},
+		}
+		a := newMediaSendTestAdapter(t, fake.fakeMediaSendClient)
+		installMediaSendClient(t, a.host.GetClient(), fake)
+		seedWarm(a)
+
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Reader:       bytes.NewBufferString("data"),
+			Size:         4,
+			Filename:     "photo.png",
+			MIME:         "image/png",
+			RequestID:    "req-silent-media",
+		})
+		opErr := requireMediaOpError(t, err)
+		if opErr.Dispatch != bridge.DispatchNotCalled {
+			t.Fatalf("Dispatch = %q, want %q", opErr.Dispatch, bridge.DispatchNotCalled)
+		}
+		if fake.conversationCalls != 1 || fake.uploadCalls != 0 || len(fake.sent) != 0 {
+			t.Fatalf("lookups=%d uploads=%d sends=%d, want 1, 0, 0", fake.conversationCalls, fake.uploadCalls, len(fake.sent))
+		}
+		if a.holdIfPhoneSilent("send_media") == nil {
+			t.Fatal("expected phoneSilence gate to close after unanswered lookup")
+		}
+	})
+
+	t.Run("SendReaction", func(t *testing.T) {
+		fake := &fakeReactionSendClient{
+			conversationErr: libgm.ErrPhoneNotResponding,
+			sendResult:      &gmproto.SendReactionResponse{Success: true},
+		}
+		a := newReactionSendTestAdapter(t, fake)
+		seedWarm(a)
+
+		_, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Target:       bridge.MessageRef{RemoteID: "msg-1"},
+			Emoji:        "👍",
+			Action:       bridge.ReactionAdd,
+			RequestID:    "req-silent-react",
+		})
+		opErr := requireReactionOpError(t, err)
+		if opErr.Dispatch != bridge.DispatchNotCalled {
+			t.Fatalf("Dispatch = %q, want %q", opErr.Dispatch, bridge.DispatchNotCalled)
+		}
+		if fake.conversationCalls != 1 || fake.sendCalls != 0 {
+			t.Fatalf("lookups=%d sends=%d, want 1 and 0", fake.conversationCalls, fake.sendCalls)
+		}
+		if a.holdIfPhoneSilent("send_reaction") == nil {
+			t.Fatal("expected phoneSilence gate to close after unanswered lookup")
+		}
+	})
+}
+
+func TestAdapterRefusedSendDoesNotIssueFollowupLookupAndInvalidatesCache(t *testing.T) {
+	t.Run("SendText", func(t *testing.T) {
+		fake := &fakeTextSendClient{
+			conversationResult: phoneThread(false, targetVic),
+			sendResult:         &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2},
+		}
+		a := newTextSendTestAdapter(t, fake)
+		a.host.SeedGoogleConversation(phoneThread(false, targetVic))
+
+		_, err := a.SendText(context.Background(), bridge.TextRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Body:         "hello",
+			RequestID:    "req-refused-text",
+		})
+		opErr := requireTextOpError(t, err)
+		if opErr.Dispatch != bridge.DispatchNotCalled || opErr.Fingerprint != "google_text_send_rejected" {
+			t.Fatalf("opErr = %+v, want google_text_send_rejected DispatchNotCalled", opErr)
+		}
+		if fake.conversationCalls != 1 || fake.sendCalls != 1 {
+			t.Fatalf("lookups=%d sends=%d, want 1 and 1 (no follow-up lookup or resend)", fake.conversationCalls, fake.sendCalls)
+		}
+		if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+			t.Fatal("refused SendText must invalidate cached metadata")
+		}
+	})
+
+	t.Run("SendReactionProvisional", func(t *testing.T) {
+		fake := &fakeReactionSendClient{
+			conversationResult: phoneThread(false, targetVic),
+			sendResult:         &gmproto.SendReactionResponse{Success: false},
+		}
+		a := newReactionSendTestAdapter(t, fake)
+		a.host.SeedGoogleConversation(phoneThread(false, targetVic))
+
+		_, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Target:       bridge.MessageRef{RemoteID: "tmp-1", ProvisionalRemoteID: true},
+			Emoji:        "👍",
+			Action:       bridge.ReactionAdd,
+			RequestID:    "req-refused-react",
+		})
+		opErr := requireReactionOpError(t, err)
+		if opErr.Dispatch != bridge.DispatchNotCalled {
+			t.Fatalf("Dispatch = %q, want %q", opErr.Dispatch, bridge.DispatchNotCalled)
+		}
+		if fake.conversationCalls != 1 || fake.sendCalls != 1 {
+			t.Fatalf("lookups=%d sends=%d, want 1 and 1", fake.conversationCalls, fake.sendCalls)
+		}
+		if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+			t.Fatal("refused SendReaction must invalidate cached metadata")
+		}
+	})
+}
+
+func TestAdapterAccountSwitchClearsWholeCache(t *testing.T) {
+	accountSwitchErr := &libgm.ResponsePayloadError{Action: gmproto.ActionType_GET_CONVERSATION, AccountSwitch: true}
+
+	t.Run("SendTextLookup", func(t *testing.T) {
+		fake := &fakeTextSendClient{
+			conversationErr: accountSwitchErr,
+		}
+		a := newTextSendTestAdapter(t, fake)
+		a.host.SeedGoogleConversation(&gmproto.Conversation{
+			ConversationID: "other-warm-thread",
+			Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: targetSelf},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+			}},
+		})
+
+		if _, err := a.SendText(context.Background(), bridge.TextRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Body:         "hello",
+			RequestID:    "req-acct-switch",
+		}); err == nil {
+			t.Fatal("expected error on AccountSwitch")
+		}
+		if _, ok := a.googleConvCache().Lookup("other-warm-thread"); ok {
+			t.Fatal("AccountSwitch on v2 SendText lookup must clear whole cache")
+		}
+	})
+
+	t.Run("SendReactionLookup", func(t *testing.T) {
+		fake := &fakeReactionSendClient{
+			conversationErr: accountSwitchErr,
+		}
+		a := newReactionSendTestAdapter(t, fake)
+		a.host.SeedGoogleConversation(&gmproto.Conversation{
+			ConversationID: "other-warm-thread",
+			Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: targetSelf},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+			}},
+		})
+
+		if _, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Target:       bridge.MessageRef{RemoteID: "msg-1"},
+			Emoji:        "👍",
+			Action:       bridge.ReactionAdd,
+			RequestID:    "req-acct-switch-react",
+		}); err == nil {
+			t.Fatal("expected error on AccountSwitch")
+		}
+		if _, ok := a.googleConvCache().Lookup("other-warm-thread"); ok {
+			t.Fatal("AccountSwitch on v2 SendReaction lookup must clear whole cache")
+		}
+	})
+}
+
+func TestAdapterFreshLookupFencesCacheVersion(t *testing.T) {
 	a := newTextSendTestAdapter(t, &fakeTextSendClient{})
-	// Seed cache with a group thread while stored ref expects direct peer -> triggers moved-thread refresh.
-	a.host.SeedGoogleConversation(&gmproto.Conversation{
-		ConversationID: "remote-conv-fence",
-		IsGroupChat:    true,
-		Participants: []*gmproto.Participant{
-			{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true, SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1}},
-			{ID: &gmproto.SmallInfo{Number: "+15550100222"}},
-			{ID: &gmproto.SmallInfo{Number: "+15550100333"}},
-		},
-	})
-
-	ref := bridge.ConversationRef{
-		RemoteID: "remote-conv-fence",
-		Kind:     "direct",
-		Self:     []bridge.IdentityRef{{Kind: "e164", Canonical: "+15550100100"}},
-		Peers:    []bridge.IdentityRef{{Kind: "e164", Canonical: "+15550100222"}},
-	}
-	_, err := a.resolveGoogleConversation(
+	ref := storedThreadRef("direct", targetVic)
+	_, err := a.lookupGoogleConversationForSend(
 		context.Background(),
 		context.Background(),
 		"send_text",
@@ -191,176 +330,61 @@ func TestAdapterMovedThreadRefreshFencesCacheVersion(t *testing.T) {
 		func(_ context.Context, id string) (*gmproto.Conversation, error) {
 			// Simulate session reset while GetConversation is in flight.
 			a.host.InvalidateGoogleConversationCache()
-			return &gmproto.Conversation{
-				ConversationID: id,
-				Participants: []*gmproto.Participant{
-					{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true, SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 2}},
-					{ID: &gmproto.SmallInfo{Number: "+15550100222"}},
-				},
-			}, nil
+			return phoneThread(false, targetVic), nil
 		},
 		a.classifyTextTransportError,
 		"google_text_context_done",
 	)
 	if err != nil {
-		t.Fatalf("resolveGoogleConversation: %v", err)
+		t.Fatalf("lookupGoogleConversationForSend: %v", err)
 	}
-	if _, ok := a.googleConvCache().Lookup("remote-conv-fence"); ok {
-		t.Fatal("moved-thread refresh must not write pre-invalidation snapshot into new cache generation")
+	if _, ok := a.googleConvCache().Lookup("remote-conversation"); ok {
+		t.Fatal("fresh lookup must not write pre-invalidation snapshot into new cache generation")
 	}
 }
 
-type cancelDuringRefreshTextClient struct {
+func TestAdapterSendTextPostLookupContextCancelReturnsNotDispatched(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &cancelAfterLookupTextClient{cancel: cancel}
+	a := newTextSendTestAdapter(t, &fakeTextSendClient{})
+	installTextSendClient(t, a.host.GetClient(), fake)
+
+	_, err := a.SendText(ctx, bridge.TextRequest{
+		AccountID:    "google-primary",
+		Conversation: storedThreadRef("direct", targetVic),
+		Body:         "hello",
+		RequestID:    "req-cancel",
+	})
+	opErr := requireTextOpError(t, err)
+	if opErr.Dispatch != bridge.DispatchNotCalled {
+		t.Fatalf("Dispatch = %q, want %q", opErr.Dispatch, bridge.DispatchNotCalled)
+	}
+	if fake.sends != 0 {
+		t.Fatalf("sends=%d, want 0 after post-lookup cancel", fake.sends)
+	}
+}
+
+type cancelAfterLookupTextClient struct {
 	cancel context.CancelFunc
 	sends  int
 }
 
-func (c *cancelDuringRefreshTextClient) GetConversation(_ context.Context, id string) (*gmproto.Conversation, error) {
+func (c *cancelAfterLookupTextClient) GetConversation(_ context.Context, _ string) (*gmproto.Conversation, error) {
 	c.cancel()
-	return &gmproto.Conversation{
-		ConversationID: id,
-		Participants: []*gmproto.Participant{{
-			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
-			IsMe:       true,
-			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 2},
-		}},
-	}, nil
+	return phoneThread(false, targetVic), nil
 }
 
-func (c *cancelDuringRefreshTextClient) SendMessage(_ context.Context, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+func (c *cancelAfterLookupTextClient) SendMessage(_ context.Context, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 	c.sends++
-	return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}, nil
+	return nil, errors.New("unexpected SendMessage after cancel")
 }
 
-func TestAdapterSendTextPostRefreshContextAbortReturnsOpError(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cli := &cancelDuringRefreshTextClient{cancel: cancel}
-	a := newTextSendTestAdapter(t, &fakeTextSendClient{})
-	installTextSendClient(t, a.host.GetClient(), cli)
-	a.host.SeedGoogleConversation(&gmproto.Conversation{
-		ConversationID: "remote-conv-abort",
-		Participants: []*gmproto.Participant{{
-			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
-			IsMe:       true,
-			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
-		}},
-	})
-
-	_, err := a.SendText(ctx, bridge.TextRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-abort"},
-		Body:         "hello",
-		RequestID:    "req-abort",
-	})
-	if err == nil {
-		t.Fatal("expected error when ctx cancels during post-refresh retry")
-	}
-	if cli.sends != 1 {
-		t.Fatalf("sends=%d, want 1 (retry must not dispatch after cancel)", cli.sends)
-	}
-	var opErr bridge.OpError
-	if !errors.As(err, &opErr) {
-		t.Fatalf("SendText returned non-OpError %T (%v); outbox would treat as OutboxUncertain", err, err)
-	}
-	if opErr.Dispatch != bridge.DispatchNotCalled {
-		t.Fatalf("opErr.Dispatch=%q, want %q", opErr.Dispatch, bridge.DispatchNotCalled)
-	}
+type countingMediaSendClient struct {
+	*fakeMediaSendClient
+	conversationCalls int
 }
 
-type dynamicSIMMediaClient struct {
-	currentSIM   *atomic.Int32
-	currentPID   *atomic.Value
-	lookups      int
-	uploadCalls  int
-	sentPayloads []*gmproto.SendMessageRequest
-}
-
-func (m *dynamicSIMMediaClient) UploadMedia(_ context.Context, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
-	m.uploadCalls++
-	return &gmproto.MediaContent{MediaID: "media-1", MimeType: "image/png"}, nil
-}
-
-func (m *dynamicSIMMediaClient) GetConversation(_ context.Context, id string) (*gmproto.Conversation, error) {
-	m.lookups++
-	pid, _ := m.currentPID.Load().(string)
-	return &gmproto.Conversation{
-		ConversationID: id,
-		Participants: []*gmproto.Participant{{
-			ID:         &gmproto.SmallInfo{Number: pid},
-			IsMe:       true,
-			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: m.currentSIM.Load()},
-		}},
-	}, nil
-}
-
-func (m *dynamicSIMMediaClient) SendMessage(_ context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
-	m.sentPayloads = append(m.sentPayloads, payload)
-	if payload.GetSIMPayload().GetSIMNumber() != m.currentSIM.Load() {
-		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}, nil
-	}
-	return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
-}
-
-func TestAdapterSendMediaUsesWarmCacheAndPropagatesRefreshedMetaToCaption(t *testing.T) {
-	var currentSIM atomic.Int32
-	currentSIM.Store(1)
-	var currentPID atomic.Value
-	currentPID.Store("+15550100100")
-
-	mediaCli := &dynamicSIMMediaClient{currentSIM: &currentSIM, currentPID: &currentPID}
-	a := newTextSendTestAdapter(t, &fakeTextSendClient{})
-	installMediaSendClient(t, a.host.GetClient(), mediaCli)
-
-	// Warm cache via Seed.
-	a.host.SeedGoogleConversation(&gmproto.Conversation{
-		ConversationID: "remote-conv-media",
-		Participants: []*gmproto.Participant{{
-			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
-			IsMe:       true,
-			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
-		}},
-	})
-
-	// 1. Warm SendMedia skips GetConversation.
-	if _, err := a.SendMedia(context.Background(), bridge.MediaRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-media"},
-		Reader:       bytes.NewReader([]byte("png")),
-		Size:         3,
-		Filename:     "photo.png",
-		MIME:         "image/png",
-		RequestID:    "req-media-1",
-	}); err != nil {
-		t.Fatalf("warm SendMedia: %v", err)
-	}
-	if mediaCli.lookups != 0 || mediaCli.uploadCalls != 1 || len(mediaCli.sentPayloads) != 1 {
-		t.Fatalf("warm SendMedia: lookups=%d uploads=%d sends=%d, want 0, 1, 1", mediaCli.lookups, mediaCli.uploadCalls, len(mediaCli.sentPayloads))
-	}
-
-	// 2. Stale SIM on SendMedia with Caption refreshes once, retries media, and sends caption with refreshed SIM & ParticipantID.
-	currentSIM.Store(2)
-	currentPID.Store("+15550100999")
-	if _, err := a.SendMedia(context.Background(), bridge.MediaRequest{
-		AccountID:    "google-primary",
-		Conversation: bridge.ConversationRef{RemoteID: "remote-conv-media"},
-		Reader:       bytes.NewReader([]byte("png")),
-		Size:         3,
-		Filename:     "photo.png",
-		MIME:         "image/png",
-		Caption:      "look at this",
-		RequestID:    "req-media-2",
-	}); err != nil {
-		t.Fatalf("stale-SIM SendMedia with caption: %v", err)
-	}
-	if mediaCli.lookups != 1 || len(mediaCli.sentPayloads) != 4 {
-		t.Fatalf("stale-SIM SendMedia: lookups=%d sends=%d, want 1 and 4 (fail + retry + caption)", mediaCli.lookups, len(mediaCli.sentPayloads))
-	}
-	retriedMedia := mediaCli.sentPayloads[2]
-	captionSend := mediaCli.sentPayloads[3]
-	if retriedMedia.GetSIMPayload().GetSIMNumber() != 2 || retriedMedia.GetMessagePayload().GetParticipantID() != "+15550100999" {
-		t.Fatalf("retried media used stale meta: sim=%d pid=%q", retriedMedia.GetSIMPayload().GetSIMNumber(), retriedMedia.GetMessagePayload().GetParticipantID())
-	}
-	if captionSend.GetSIMPayload().GetSIMNumber() != 2 || captionSend.GetMessagePayload().GetParticipantID() != "+15550100999" {
-		t.Fatalf("caption send used stale meta: sim=%d pid=%q", captionSend.GetSIMPayload().GetSIMNumber(), captionSend.GetMessagePayload().GetParticipantID())
-	}
+func (c *countingMediaSendClient) GetConversation(ctx context.Context, conversationID string) (*gmproto.Conversation, error) {
+	c.conversationCalls++
+	return c.fakeMediaSendClient.GetConversation(ctx, conversationID)
 }

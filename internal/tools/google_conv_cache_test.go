@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -134,5 +135,100 @@ func TestToolsShareGoogleConvCacheAndFallbackOnStaleSIM(t *testing.T) {
 	}
 	if reactLookupCalls.Load() != 1 || reactSendCalls.Load() != 3 {
 		t.Fatalf("stale-SIM react: lookups=%d sends=%d, want 1 and 3", reactLookupCalls.Load(), reactSendCalls.Load())
+	}
+}
+
+func TestToolsCreateConversationDoesNotOverwriteNewerLiveSnapshot(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	a := &app.App{Store: store, Logger: zerolog.Nop()}
+	origCreate := getOrCreateGoogleConversation
+	origSend := sendGoogleTextPayload
+	origGroupCreate := getOrCreateGoogleGroupConversationLegacy
+	origGroupSend := sendGoogleGroupMessageLegacy
+	t.Cleanup(func() {
+		getOrCreateGoogleConversation = origCreate
+		sendGoogleTextPayload = origSend
+		getOrCreateGoogleGroupConversationLegacy = origGroupCreate
+		sendGoogleGroupMessageLegacy = origGroupSend
+	})
+
+	getOrCreateGoogleConversation = func(appInst *app.App, _ string) (*gmproto.Conversation, error) {
+		appInst.HandleGoogleConversationSnapshot(&gmproto.Conversation{
+			ConversationID: "conv-mcp-create",
+			Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 2},
+			}},
+		})
+		return &gmproto.Conversation{
+			ConversationID: "conv-mcp-create",
+			Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+			}},
+		}, nil
+	}
+	sendGoogleTextPayload = func(_ *app.App, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	}
+
+	res, err := sendMessageHandler(a)(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Arguments: map[string]any{
+			"phone_number": "+15550100222",
+			"message":      "hi",
+		}},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("send_message failed: res=%+v err=%v", res, err)
+	}
+	if meta, ok := a.GoogleConversationCache().Lookup("conv-mcp-create"); !ok || meta.SIMPayload.GetSIMNumber() != 2 {
+		t.Fatalf("send_message overwrote newer live snapshot: ok=%v meta=%+v", ok, meta)
+	}
+
+	a.Client = &client.Client{Logger: zerolog.Nop()}
+	getOrCreateGoogleGroupConversationLegacy = func(_ context.Context, _ *client.Client, _ []string) (*gmproto.GetOrCreateConversationResponse, error) {
+		a.HandleGoogleConversationSnapshot(&gmproto.Conversation{
+			ConversationID: "conv-mcp-group",
+			IsGroupChat:    true,
+			Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 3},
+			}},
+		})
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID: "conv-mcp-group",
+				IsGroupChat:    true,
+				Participants: []*gmproto.Participant{{
+					ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+					IsMe:       true,
+					SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+				}},
+			},
+		}, nil
+	}
+	sendGoogleGroupMessageLegacy = func(_ context.Context, _ *client.Client, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	}
+	resGroup, err := sendGroupMessageHandler(a)(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Arguments: map[string]any{
+			"phone_numbers": `["+15550100222","+15550100333"]`,
+			"message":       "hi group",
+		}},
+	})
+	if err != nil || resGroup.IsError {
+		t.Fatalf("send_group_message failed: res=%+v err=%v", resGroup, err)
+	}
+	if meta, ok := a.GoogleConversationCache().Lookup("conv-mcp-group"); !ok || meta.SIMPayload.GetSIMNumber() != 3 {
+		t.Fatalf("send_group_message overwrote newer live snapshot: ok=%v meta=%+v", ok, meta)
 	}
 }

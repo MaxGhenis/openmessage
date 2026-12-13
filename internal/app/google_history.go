@@ -47,7 +47,7 @@ type googleCatchUp struct {
 	gm           GMClient
 	token        any
 	reason       string
-	cacheVersion uint64
+	cacheListing GoogleConversationListingToken
 	history      GoogleHistoryIngress
 	progress     *BackfillProgress
 
@@ -71,7 +71,7 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 			gm:           newFailFastGMClient(a.gmClient),
 			token:        a.gmClient,
 			reason:       reason,
-			cacheVersion: a.GoogleConversationCache().Version(),
+			cacheListing: a.GoogleConversationCache().BeginListing(),
 			history:      a.gmHistory,
 		}
 	}
@@ -81,7 +81,7 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 	if generation := a.googleGeneration; generation != nil && cli != nil && generation.Client == cli {
 		history = generation.history
 	}
-	cacheVersion := a.googleConvCache.Version()
+	cacheListing := a.googleConvCache.BeginListing()
 	a.clientMu.RUnlock()
 	if cli == nil || cli.GM == nil {
 		return nil
@@ -91,9 +91,16 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 		gm:           newFailFastGMClient(newRealGMClient(cli.GM)),
 		token:        cli.GM,
 		reason:       reason,
-		cacheVersion: cacheVersion,
+		cacheListing: cacheListing,
 		history:      history,
 	}
+}
+
+func (c *googleCatchUp) beginListing() {
+	if c == nil || c.app == nil {
+		return
+	}
+	c.cacheListing = c.app.GoogleConversationCache().RefreshListing(c.cacheListing)
 }
 
 func (c *googleCatchUp) stillCurrent() bool {
@@ -131,7 +138,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 		return err
 	}
 	if c.reason != "deep_backfill" && c.reason != "window_backfill" {
-		c.app.GoogleConversationCache().SeedIfAbsentIfVersion(conversation, c.cacheVersion)
+		c.app.GoogleConversationCache().SeedListingIfAbsent(conversation, c.cacheListing)
 	}
 	return nil
 }
