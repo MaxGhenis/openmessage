@@ -6738,6 +6738,7 @@ body::after {
   let pendingSendQueue = [];
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
+  let pendingSendFlushTargetAt = 0;
   let pendingSendsDBPromise = null;
   let queuedSendPlatformReady = { sms: false, whatsapp: false, signal: false };
   const pendingSendFiles = new Map();
@@ -10962,13 +10963,25 @@ body::after {
     ].some(needle => message.includes(needle));
   }
 
-  function userFacingErrorMessage(error, context = 'request') {
+  function isFetchNetworkError(error) {
+    if (!error || Number(error.status || 0) > 0) return false;
+    const message = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+    return [
+      'failed to fetch',
+      'load failed',
+      'networkerror',
+      'network request failed',
+      'network connection was lost',
+    ].some(needle => message.includes(needle));
+  }
+
+  function userFacingErrorMessage(error, context = 'request', { markOffline = true } = {}) {
     const message = error instanceof Error
       ? error.message
       : String(error || '');
     if (!message) return '';
-    if (isConnectivityErrorMessage(message)) {
-      markConnectivityIssue();
+    if (isFetchNetworkError(error) || isConnectivityErrorMessage(message)) {
+      if (markOffline) markConnectivityIssue();
       return offlineFeedbackMessage(context);
     }
     return message;
@@ -11545,11 +11558,15 @@ body::after {
     if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
-    pendingSendQueue.push(normalized);
-    saveQueuedSends();
     if (file) {
       await storePendingSendFile(normalized.id, file);
+      if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
+        await deletePendingSendFile(normalized.id);
+        throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
+      }
     }
+    pendingSendQueue.push(normalized);
+    saveQueuedSends();
     if (activeConvoId === normalized.conversation_id) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
@@ -11605,12 +11622,7 @@ body::after {
     const now = Date.now();
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
-      if (onlyDue) {
-        const nextAttemptAt = Number(item.next_attempt_at || 0);
-        const isDue = nextAttemptAt > 0 && nextAttemptAt <= now;
-        const unscheduledWithinLimit = nextAttemptAt <= 0 && Number(item.attempts || 0) <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
-        if (!isDue && !unscheduledWithinLimit) return;
-      }
+      if (onlyDue && Number(item.next_attempt_at || 0) > now) return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
       changed = true;
@@ -11681,9 +11693,17 @@ body::after {
     return '';
   }
 
+  function showQueuedSendWaitingFeedback(items) {
+    const waitingFeedback = (items || []).map(queuedSendWaitingFeedback).find(Boolean);
+    if (waitingFeedback) {
+      showThreadFeedback(waitingFeedback, 'send');
+    }
+  }
+
   const QUEUED_TRANSIENT_MAX_ATTEMPTS = 6;
 
   function queuedSendErrorRequiresReconnect(err) {
+    if (isFetchNetworkError(err)) return true;
     const message = err instanceof Error ? err.message : String(err || '');
     const lower = message.toLowerCase();
     return isConnectivityErrorMessage(lower)
@@ -11769,11 +11789,19 @@ body::after {
 
   function scheduleQueuedSendFlush(delay = 250) {
     if (!pendingSendQueue.some(item => item.status === 'pending')) return;
+    const safeDelay = Math.max(0, Number(delay || 0));
+    const nowMonotonic = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+    const targetAt = nowMonotonic + safeDelay;
+    if (pendingSendFlushTimer && pendingSendFlushTargetAt <= targetAt) return;
     clearTimeout(pendingSendFlushTimer);
+    pendingSendFlushTargetAt = targetAt;
     pendingSendFlushTimer = setTimeout(() => {
       pendingSendFlushTimer = null;
+      pendingSendFlushTargetAt = 0;
       flushQueuedSends().catch(err => console.error('Queued send flush failed:', err));
-    }, delay);
+    }, safeDelay);
   }
 
   async function flushQueuedSends() {
@@ -11804,17 +11832,18 @@ body::after {
           const platformReady = platformReadyForQueuedSend(item.platform);
           const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReady);
           const canTimedRetry = retryable && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS && (!requiresReconnect || platformReady);
+          const waitForReconnect = requiresReconnect && (!platformReady || canTimedRetry);
           const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
-          const keepPending = requiresReconnect || canTimedRetry;
-          const message = requiresReconnect
+          const keepPending = waitForReconnect || canTimedRetry;
+          const message = waitForReconnect
             ? queuedSendWaitingMessage(item)
             : (canTimedRetry
               ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
-              : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
+              : (userFacingErrorMessage(err, 'send', { markOffline: false }) || 'Failed to send message'));
           updateQueuedSend(item.id, {
             status: keepPending ? 'pending' : 'failed',
             attempts,
-            wait_for_reconnect: requiresReconnect,
+            wait_for_reconnect: waitForReconnect,
             next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
             last_error: message,
           });
@@ -11875,6 +11904,7 @@ body::after {
     }
     const updated = updateQueuedSend(id, {
       status: 'pending',
+      attempts: 0,
       wait_for_reconnect: false,
       next_attempt_at: 0,
       last_error: '',
@@ -14576,7 +14606,7 @@ body::after {
   }
 
   async function sendMessage() {
-    if (composeSendInFlight) {
+    if (composeSendInFlight || gifSending) {
       return;
     }
     if (editingMsg) {
@@ -14664,10 +14694,7 @@ body::after {
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
-      const waitingFeedback = queuedItems.map(queuedSendWaitingFeedback).find(Boolean);
-      if (waitingFeedback) {
-        showThreadFeedback(waitingFeedback, 'send');
-      }
+      showQueuedSendWaitingFeedback(queuedItems);
     } catch (err) {
       await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
         console.warn('Failed to roll back queued send after enqueue failure:', removeErr);
@@ -16450,7 +16477,7 @@ body::after {
 	  }
 
 	  async function sendComposeGif(result) {
-	    if (gifSending) return;
+	    if (gifSending || composeSendInFlight) return;
 	    if (!activeConversation || !activeConvoId) return;
 	    const disabledReason = gifResultDisabledReason(result);
 	    if (disabledReason) {
@@ -16522,10 +16549,7 @@ body::after {
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
-	      const waitingFeedback = queuedItems.map(queuedSendWaitingFeedback).find(Boolean);
-	      if (waitingFeedback) {
-	        showThreadFeedback(waitingFeedback, 'send');
-	      }
+	      showQueuedSendWaitingFeedback(queuedItems);
 
 	      closeComposePopovers({ schedule: false });
 	    } catch (err) {
@@ -17018,7 +17042,14 @@ body::after {
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
     backfillStatus = normalizeBackfillStatus(appStatus.backfill || {});
-    updateQueuedSendPlatformReadiness();
+    if (
+      networkIssueDetected
+      && browserReportsOnline()
+      && (appStatus.connected || googleStatus.connected || whatsAppStatus.connected || signalStatus.connected)
+    ) {
+      networkIssueDetected = false;
+    }
+    const readinessChanged = updateQueuedSendPlatformReadiness();
     // Only re-render when something the always-on UI actually shows changed.
     // The banner and empty state key off whether secondary platforms are
     // PAIRED, not their live connected flag — so a Signal/WhatsApp bridge
@@ -17032,11 +17063,13 @@ body::after {
     const sig = JSON.stringify([
       googleStatus, hasSecondaryPaired,
       backfillStatus.running, allConversations.length,
-      browserReportsOnline(), activeConvoId, overlayOpen,
+      browserIsOffline(), activeConvoId, overlayOpen,
       overlayOpen ? [whatsAppStatus, signalStatus] : null,
     ]);
     if (sig === lastStatusRenderSig) {
-      scheduleQueuedSendFlush();
+      if (readinessChanged || pendingSendQueue.some(queuedSendCanFlush)) {
+        scheduleQueuedSendFlush();
+      }
       return;
     }
     lastStatusRenderSig = sig;
@@ -17049,7 +17082,9 @@ body::after {
     if (activeConversation) {
       refreshConversationChrome();
     }
-    scheduleQueuedSendFlush();
+    if (readinessChanged || pendingSendQueue.some(queuedSendCanFlush)) {
+      scheduleQueuedSendFlush();
+    }
   }
 
   function showGoogleError(message, context = 'google') {

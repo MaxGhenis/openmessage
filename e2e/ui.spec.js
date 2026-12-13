@@ -2143,6 +2143,40 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .toBe(0);
 });
 
+const ONLINE_E2E_STATUS = {
+  v2_primary: true,
+  connected: true,
+  google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+  whatsapp: { connected: true, paired: true },
+  signal: { connected: true, paired: true },
+  backfill: { running: false },
+};
+
+async function stubOnlineStatus(page, status = ONLINE_E2E_STATUS) {
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(status),
+  }));
+}
+
+function fulfillOutboxAccepted(route, prefix, seq) {
+  return route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      outbox_id: `${prefix}-${seq}`,
+      local_message_id: `${prefix}-msg-${seq}`,
+      state: 'queued',
+      deduplicated: false,
+    }),
+  });
+}
+
+function readPendingSends(page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+}
+
 test('holds later queued messages in the same conversation in FIFO order across retry backoff', async ({ page }) => {
   const stamp = Date.now();
   const firstMsg = `FIFO first ${stamp}`;
@@ -2151,18 +2185,7 @@ test('holds later queued messages in the same conversation in FIFO order across 
   const deliveredBodies = [];
   let firstAttempts = 0;
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      v2_primary: true,
-      connected: true,
-      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-      whatsapp: { connected: true, paired: true },
-      signal: { connected: true, paired: true },
-      backfill: { running: false },
-    }),
-  }));
+  await stubOnlineStatus(page);
   await page.route('**/api/v1/outbox/messages', async route => {
     const payload = route.request().postDataJSON();
     attemptedBodies.push(payload.body);
@@ -2175,16 +2198,7 @@ test('holds later queued messages in the same conversation in FIFO order across 
       });
     }
     deliveredBodies.push(payload.body);
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        outbox_id: `e2e-fifo-${deliveredBodies.length}`,
-        local_message_id: `e2e-fifo-msg-${deliveredBodies.length}`,
-        state: 'queued',
-        deduplicated: false,
-      }),
-    });
+    return fulfillOutboxAccepted(route, 'e2e-fifo', deliveredBodies.length);
   });
 
   await page.reload();
@@ -2204,9 +2218,7 @@ test('holds later queued messages in the same conversation in FIFO order across 
   await expect(page.locator('#thread-feedback')).not.toContainText('reconnects');
 
   await expect.poll(() => deliveredBodies).toEqual([firstMsg, secondMsg]);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
-    .toBe(0);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
 test('flushes queued messages in another conversation while one conversation waits on retry', async ({ page }) => {
@@ -2216,18 +2228,7 @@ test('flushes queued messages in another conversation while one conversation wai
   let sarahAttempts = 0;
   const deliveredBodies = [];
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      v2_primary: true,
-      connected: true,
-      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-      whatsapp: { connected: true, paired: true },
-      signal: { connected: true, paired: true },
-      backfill: { running: false },
-    }),
-  }));
+  await stubOnlineStatus(page);
   await page.route('**/api/v1/outbox/messages', async route => {
     const payload = route.request().postDataJSON();
     if (payload.body === sarahMsg) {
@@ -2239,16 +2240,7 @@ test('flushes queued messages in another conversation while one conversation wai
       });
     }
     deliveredBodies.push(payload.body);
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        outbox_id: `e2e-cross-${deliveredBodies.length}`,
-        local_message_id: `e2e-cross-msg-${deliveredBodies.length}`,
-        state: 'queued',
-        deduplicated: false,
-      }),
-    });
+    return fulfillOutboxAccepted(route, 'e2e-cross', deliveredBodies.length);
   });
 
   await page.reload();
@@ -2262,9 +2254,7 @@ test('flushes queued messages in another conversation while one conversation wai
   await page.locator('#send-btn').click();
 
   await expect.poll(() => deliveredBodies).toEqual([marcusMsg]);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').map(i => i.body)))
-    .toEqual([sarahMsg]);
+  await expect.poll(() => readPendingSends(page).then(q => q.map(i => i.body))).toEqual([sarahMsg]);
 });
 
 test('flushes later queued messages in the same conversation after an earlier message fails terminally', async ({ page }) => {
@@ -2278,18 +2268,7 @@ test('flushes later queued messages in the same conversation after an earlier me
     releaseFirst = resolve;
   });
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      v2_primary: true,
-      connected: true,
-      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-      whatsapp: { connected: true, paired: true },
-      signal: { connected: true, paired: true },
-      backfill: { running: false },
-    }),
-  }));
+  await stubOnlineStatus(page);
   await page.route('**/api/v1/outbox/messages', async route => {
     const payload = route.request().postDataJSON();
     attemptedBodies.push(payload.body);
@@ -2302,16 +2281,7 @@ test('flushes later queued messages in the same conversation after an earlier me
       });
     }
     deliveredBodies.push(payload.body);
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        outbox_id: `e2e-term-${deliveredBodies.length}`,
-        local_message_id: `e2e-term-msg-${deliveredBodies.length}`,
-        state: 'queued',
-        deduplicated: false,
-      }),
-    });
+    return fulfillOutboxAccepted(route, 'e2e-term', deliveredBodies.length);
   });
 
   await page.reload();
@@ -2333,31 +2303,19 @@ test('flushes later queued messages in the same conversation after an earlier me
   await expect(firstBubble.locator('.msg-retry-send')).toBeVisible();
   await expect.poll(() => deliveredBodies).toEqual([secondMsg]);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').map(i => ({ body: i.body, status: i.status }))))
+    .poll(() => readPendingSends(page).then(q => q.map(i => ({ body: i.body, status: i.status }))))
     .toEqual([{ body: firstMsg, status: 'failed' }]);
 });
 
-test('recovers a reconnect-waiting queued message without a false-to-true status edge while keeping FIFO order', async ({ page }) => {
+test('recovers a reconnect-waiting queued message via backoff while status stays online and preserves FIFO order', async ({ page }) => {
   const stamp = Date.now();
   const firstMsg = `Blip first ${stamp}`;
   const secondMsg = `Blip second ${stamp}`;
   const attemptedBodies = [];
   const deliveredBodies = [];
   let firstAttempts = 0;
-  const onlineStatus = {
-    v2_primary: true,
-    connected: true,
-    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-    whatsapp: { connected: true, paired: true },
-    signal: { connected: true, paired: true },
-    backfill: { running: false },
-  };
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify(onlineStatus),
-  }));
+  await stubOnlineStatus(page);
   await page.route('**/api/v1/outbox/messages', async route => {
     const payload = route.request().postDataJSON();
     attemptedBodies.push(payload.body);
@@ -2370,20 +2328,10 @@ test('recovers a reconnect-waiting queued message without a false-to-true status
       });
     }
     deliveredBodies.push(payload.body);
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        outbox_id: `e2e-race-${deliveredBodies.length}`,
-        local_message_id: `e2e-race-msg-${deliveredBodies.length}`,
-        state: 'queued',
-        deduplicated: false,
-      }),
-    });
+    return fulfillOutboxAccepted(route, 'e2e-race', deliveredBodies.length);
   });
 
   await page.reload();
-  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
   await openConversation(page, 'Sarah Chen');
 
   await page.locator('#compose-input').fill(firstMsg);
@@ -2397,30 +2345,134 @@ test('recovers a reconnect-waiting queued message without a false-to-true status
   expect(attemptedBodies).toEqual([firstMsg]);
   expect(deliveredBodies).toEqual([]);
 
-  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), onlineStatus);
-
   await expect.poll(() => deliveredBodies).toEqual([firstMsg, secondMsg]);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
-    .toBe(0);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('clears due wait_for_reconnect on repeated online status without a false-to-true edge', async ({ page }) => {
+  const stamp = Date.now();
+  const firstMsg = `Due edge first ${stamp}`;
+  const secondMsg = `Due edge second ${stamp}`;
+  const attemptedBodies = [];
+  const deliveredBodies = [];
+  let firstAttempts = 0;
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    attemptedBodies.push(payload.body);
+    if (payload.body === firstMsg && firstAttempts === 0) {
+      firstAttempts += 1;
+      return route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Google auth session expired; refreshing and reconnecting' }),
+      });
+    }
+    deliveredBodies.push(payload.body);
+    return fulfillOutboxAccepted(route, 'e2e-due', deliveredBodies.length);
+  });
+
+  await page.clock.install();
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-input').fill(firstMsg);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => attemptedBodies.length).toBe(1);
+
+  await page.locator('#compose-input').fill(secondMsg);
+  await page.locator('#send-btn').click();
+
+  await page.clock.pauseAt(Date.now() + 200);
+  expect(attemptedBodies).toEqual([firstMsg]);
+  expect(deliveredBodies).toEqual([]);
+
+  // Advance wall-clock Date.now() past next_attempt_at without firing the paused 2s timer.
+  await page.clock.setSystemTime(Date.now() + 2500);
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), ONLINE_E2E_STATUS);
+
+  const queueAfterStatus = await readPendingSends(page);
+  expect(queueAfterStatus[0]?.wait_for_reconnect).toBe(false);
+  expect(queueAfterStatus[0]?.next_attempt_at).toBe(0);
+
+  await page.clock.runFor(300);
+  await page.clock.resume();
+  await expect.poll(() => deliveredBodies).toEqual([firstMsg, secondMsg]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('marks reconnect-error queued message failed after max attempts while online, unblocks FIFO, and resets attempts on manual retry', async ({ page }) => {
+  const stamp = Date.now();
+  const firstMsg = `MaxAttempts first ${stamp}`;
+  const secondMsg = `MaxAttempts second ${stamp}`;
+  const attemptedBodies = [];
+  const deliveredBodies = [];
+  let firstAttempts = 0;
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    attemptedBodies.push(payload.body);
+    if (payload.body === firstMsg) {
+      firstAttempts += 1;
+      if (firstAttempts <= 2) {
+        return route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Google Messages is offline. Check your internet connection, then try again.' }),
+        });
+      }
+    }
+    deliveredBodies.push(payload.body);
+    return fulfillOutboxAccepted(route, 'e2e-max', deliveredBodies.length);
+  });
+
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.evaluate(({ firstMsg, stamp, conversationID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: `tmp_max_${stamp}`,
+      conversation_id: conversationID,
+      platform: 'sms',
+      type: 'text',
+      body: firstMsg,
+      reply_to_id: '',
+      timestamp_ms: stamp - 5000,
+      status: 'pending',
+      wait_for_reconnect: false,
+      attempts: 6,
+      next_attempt_at: 0,
+      last_error: '',
+    }]));
+  }, { firstMsg, stamp, conversationID: sarahConversationID });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  const firstBubble = page.locator('#messages-area .msg').filter({ hasText: firstMsg }).last();
+  await expect(firstBubble.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(firstBubble.locator('.msg-retry-send')).toBeVisible();
+  // Exhausting one item's retry budget must not trip the global offline banner/flag.
+  await expect(page.locator('#connection-banner')).toBeHidden();
+
+  await page.locator('#compose-input').fill(secondMsg);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => deliveredBodies).toEqual([secondMsg]);
+
+  // Manual retry resets attempts to 0, so a single 502 triggers timed retry (stays pending) and then succeeds.
+  await firstBubble.locator('.msg-retry-send').click();
+  await expect.poll(() => firstAttempts).toBe(2);
+  await expect(firstBubble.locator('.msg-status.status-sending')).toBeVisible();
+  await expect.poll(() => deliveredBodies).toEqual([secondMsg, firstMsg]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
 test('recovers a reconnect-waiting queued message across browser offline to online events', async ({ page }) => {
   const outbound = `Browser offline recovery ${Date.now()}`;
   let sendAttempts = 0;
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      v2_primary: true,
-      connected: true,
-      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-      whatsapp: { connected: true, paired: true },
-      signal: { connected: true, paired: true },
-      backfill: { running: false },
-    }),
-  }));
+  await stubOnlineStatus(page);
   await page.route('**/api/v1/outbox/messages', async route => {
     sendAttempts += 1;
     if (sendAttempts === 1) {
@@ -2431,16 +2483,35 @@ test('recovers a reconnect-waiting queued message across browser offline to onli
         body: JSON.stringify({ error: 'Google Messages is offline. Check your internet connection, then try again.' }),
       });
     }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        outbox_id: 'e2e-offline-recovery',
-        local_message_id: 'e2e-offline-recovery-msg',
-        state: 'queued',
-        deduplicated: false,
-      }),
-    });
+    return fulfillOutboxAccepted(route, 'e2e-offline-recovery', sendAttempts);
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => sendAttempts).toBe(1);
+  await expect.poll(() => readPendingSends(page).then(q => q[0]?.wait_for_reconnect)).toBe(true);
+
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  await expect.poll(() => sendAttempts).toBe(2);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('keeps a fetch network-aborted queued send waiting until browser online recovery', async ({ page }) => {
+  const outbound = `Fetch abort recovery ${Date.now()}`;
+  let sendAttempts = 0;
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', async route => {
+    sendAttempts += 1;
+    if (sendAttempts === 1) {
+      await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+      return route.abort('internetdisconnected');
+    }
+    return fulfillOutboxAccepted(route, 'e2e-abort-recovery', sendAttempts);
   });
 
   await page.reload();
@@ -2450,15 +2521,13 @@ test('recovers a reconnect-waiting queued message across browser offline to onli
 
   await expect.poll(() => sendAttempts).toBe(1);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]')[0]?.wait_for_reconnect))
-    .toBe(true);
+    .poll(() => readPendingSends(page).then(q => q.map(i => ({ status: i.status, wait_for_reconnect: i.wait_for_reconnect }))))
+    .toEqual([{ status: 'pending', wait_for_reconnect: true }]);
 
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
 
   await expect.poll(() => sendAttempts).toBe(2);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
-    .toBe(0);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
