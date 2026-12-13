@@ -5,9 +5,30 @@ package media
 import (
 	"fmt"
 	"math"
+	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+func fileAllocatedBytes(info os.FileInfo) int64 {
+	if info == nil {
+		return 0
+	}
+	sz := info.Size()
+	if sz < 0 {
+		sz = 0
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil && st.Blocks > 0 {
+		if st.Blocks > math.MaxInt64/512 {
+			return math.MaxInt64
+		}
+		if alloc := st.Blocks * 512; alloc > sz {
+			return alloc
+		}
+	}
+	return sz
+}
 
 func cacheAvailableBytes(dir string) (uint64, error) {
 	var stat unix.Statfs_t

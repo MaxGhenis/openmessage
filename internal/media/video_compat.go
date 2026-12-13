@@ -322,6 +322,14 @@ type legacyRefFlight struct {
 	waiters  int
 }
 
+type resolveFlight struct {
+	done     chan struct{}
+	res      VideoCompatResult
+	err      error
+	finished bool
+	waiters  int
+}
+
 type inFlightOutputSpace struct {
 	path     string
 	reserved int64
@@ -342,9 +350,10 @@ type VideoCompatCache struct {
 	initErr   error
 	cleanOnce sync.Once
 
-	group      singleflight.Group
-	refMu      sync.Mutex
-	refFlights map[string]*legacyRefFlight
+	resolveMu      sync.Mutex
+	resolveFlights map[string]*resolveFlight
+	refMu          sync.Mutex
+	refFlights     map[string]*legacyRefFlight
 
 	sem         chan struct{}
 	queuedJobs  atomic.Int32
@@ -390,6 +399,7 @@ func NewVideoCompatCache(dir string) *VideoCompatCache {
 		sem:              make(chan struct{}, maxConcurrentVideoTranscodes),
 		fetchSem:       make(chan struct{}, maxConcurrentLegacyFetches),
 		respSem:        make(chan struct{}, maxConcurrentBufferedResponses),
+		resolveFlights: make(map[string]*resolveFlight),
 		passthrough:    make(map[string]struct{}),
 		hashETags:      make(map[string]string),
 		variantFiles:   make(map[string]string),
@@ -451,12 +461,12 @@ func (c *VideoCompatCache) SetFreeSpaceCheckForTest(minFree int64, fn func(strin
 var (
 	beforeFreeSpaceWriteHook     func(pending int64)
 	afterFreeSpaceChunkWriteHook func()
+	beforeResolveCallerOpenHook  func()
 )
 
 type outputSpaceSnapshot struct {
-	path   string
-	size   int64
-	hadRem bool
+	path string
+	size int64
 }
 
 func (c *VideoCompatCache) checkCacheFreeMarginWithNeedLocked(dir string, pendingWrite int64) (bool, uint64) {
@@ -495,9 +505,8 @@ func (c *VideoCompatCache) checkCacheFreeMarginWithNeedLocked(dir string, pendin
 				pendingTotal += rem
 				if entry.path != "" {
 					snapshots = append(snapshots, outputSpaceSnapshot{
-						path:   entry.path,
-						size:   observedSize,
-						hadRem: true,
+						path: entry.path,
+						size: observedSize,
 					})
 				}
 			}
@@ -532,9 +541,6 @@ func (c *VideoCompatCache) checkCacheFreeMarginWithNeedLocked(dir string, pendin
 		if attempt < maxFreeSpaceGrowthRetries && len(snapshots) > 0 {
 			grew := false
 			for _, snap := range snapshots {
-				if !snap.hadRem {
-					continue
-				}
 				if info, err := os.Stat(snap.path); err == nil && info.Size() > snap.size {
 					grew = true
 					break
@@ -561,25 +567,21 @@ func (c *VideoCompatCache) ensureCacheFreeMarginLocked(dir string, pendingWrite 
 		return false
 	}
 
-	// Reclaim stale crash-leftover temp files even if cleanOnce already ran
-	// before they reached staleTempAge and even when no cache entries exist.
+	// Take pruneMu once after spaceMu, sweep stale crash-leftover temp files,
+	// and always recheck free space in case a concurrent prune already freed enough.
 	c.pruneMu.Lock()
-	sweptBytes := sweepStaleTempFiles(dir, staleTempAge)
-	c.pruneMu.Unlock()
-	if sweptBytes > 0 {
-		ok, shortfall = c.checkCacheFreeMarginWithNeedLocked(dir, pendingWrite)
-		if ok {
-			return true
-		}
-		if shortfall == math.MaxUint64 {
-			return false
-		}
+	defer c.pruneMu.Unlock()
+	sweepStaleTempFiles(dir, staleTempAge)
+	ok, shortfall = c.checkCacheFreeMarginWithNeedLocked(dir, pendingWrite)
+	if ok {
+		return true
+	}
+	if shortfall == math.MaxUint64 {
+		return false
 	}
 
 	// Evict idle unpinned entries oldest-first only when doing so can actually
 	// free enough space for this write; otherwise leave warm entries intact.
-	c.pruneMu.Lock()
-	defer c.pruneMu.Unlock()
 	for shortfall > 0 {
 		files, _ := c.scanDiskUsage(dir)
 		if len(files) == 0 {
@@ -589,12 +591,13 @@ func (c *VideoCompatCache) ensureCacheFreeMarginLocked(dir string, pendingWrite 
 		var unpinned []cacheDiskFile
 		var reclaimable uint64
 		for _, f := range files {
-			if len(c.linkedPins[f.name]) == 0 && f.size > 0 {
+			reclaimBytes := max(f.size, f.allocSize)
+			if len(c.linkedPins[f.name]) == 0 && reclaimBytes > 0 {
 				unpinned = append(unpinned, f)
-				if uint64(f.size) > math.MaxUint64-reclaimable {
+				if uint64(reclaimBytes) > math.MaxUint64-reclaimable {
 					reclaimable = math.MaxUint64
 				} else {
-					reclaimable += uint64(f.size)
+					reclaimable += uint64(reclaimBytes)
 				}
 			}
 		}
@@ -616,17 +619,18 @@ func (c *VideoCompatCache) ensureCacheFreeMarginLocked(dir string, pendingWrite 
 				break
 			}
 			removed, _ := c.removeCacheEntryWithPinCheck(dir, f.name, f.size, false)
-			if remainingReclaimable < math.MaxUint64 && f.size > 0 {
-				if uint64(f.size) >= remainingReclaimable {
+			reclaimBytes := max(f.size, f.allocSize)
+			if remainingReclaimable < math.MaxUint64 && reclaimBytes > 0 {
+				if uint64(reclaimBytes) >= remainingReclaimable {
 					remainingReclaimable = 0
 				} else {
-					remainingReclaimable -= uint64(f.size)
+					remainingReclaimable -= uint64(reclaimBytes)
 				}
 			}
 			if removed {
 				evictedAny = true
-				if f.size > 0 {
-					freed += uint64(f.size)
+				if reclaimBytes > 0 {
+					freed += uint64(reclaimBytes)
 				}
 			}
 		}
@@ -644,27 +648,22 @@ func (c *VideoCompatCache) ensureCacheFreeMarginLocked(dir string, pendingWrite 
 	return true
 }
 
-func (c *VideoCompatCache) reserveCacheFreeMarginWithCheck(dir string, pendingReserve, minCheck int64) (int64, bool) {
+func (c *VideoCompatCache) reserveCacheFreeMargin(dir string, pendingWrite int64) (int64, bool) {
 	if c == nil || c.minFreeBytes <= 0 || c.availableSpaceFn == nil {
 		return 0, true
 	}
-	checkNeed := max(pendingReserve, minCheck)
 	c.spaceMu.Lock()
 	defer c.spaceMu.Unlock()
-	if !c.ensureCacheFreeMarginLocked(dir, checkNeed) {
+	if !c.ensureCacheFreeMarginLocked(dir, pendingWrite) {
 		return 0, false
 	}
-	if pendingReserve > 0 {
+	if pendingWrite > 0 {
 		c.pendingMu.Lock()
-		c.pendingFreeSpaceBytes += pendingReserve
+		c.pendingFreeSpaceBytes += pendingWrite
 		c.pendingMu.Unlock()
-		return pendingReserve, true
+		return pendingWrite, true
 	}
 	return 0, true
-}
-
-func (c *VideoCompatCache) reserveCacheFreeMargin(dir string, pendingWrite int64) (int64, bool) {
-	return c.reserveCacheFreeMarginWithCheck(dir, pendingWrite, pendingWrite)
 }
 
 func (c *VideoCompatCache) reserveOutputCacheFreeMargin(dir string, pendingOutput int64) (uint64, int64, bool) {
@@ -2579,30 +2578,117 @@ func (c *VideoCompatCache) ResolveReader(
 
 	workBase := context.WithoutCancel(ctx)
 	key := passthroughCacheKey(sourceHash, mode, normMIME)
-	ch := c.group.DoChan(key, func() (any, error) {
-		workCtx, cancel := context.WithTimeout(workBase, videoTranscodeTimeout)
-		defer cancel()
-		return c.resolveUncached(workCtx, openSource, sourceHash, normMIME, sourceSizeHint, mode, ffmpegPath, ffprobePath)
-	})
-	var sfRes VideoCompatResult
+
+	c.resolveMu.Lock()
+	if c.resolveFlights == nil {
+		c.resolveFlights = make(map[string]*resolveFlight)
+	}
+	flight, ok := c.resolveFlights[key]
+	if !ok {
+		flight = &resolveFlight{
+			done:    make(chan struct{}),
+			waiters: 1,
+		}
+		c.resolveFlights[key] = flight
+		go c.runResolveFlight(workBase, key, flight, func(workCtx context.Context) (VideoCompatResult, error) {
+			return c.resolveUncached(workCtx, openSource, sourceHash, normMIME, sourceSizeHint, mode, ffmpegPath, ffprobePath)
+		})
+	} else {
+		flight.waiters++
+	}
+	c.resolveMu.Unlock()
+
+	var releaseOnce sync.Once
+	releaseWaiter := func() {
+		releaseOnce.Do(func() {
+			var pinToClose *PinnedMediaFile
+			c.resolveMu.Lock()
+			flight.waiters--
+			if flight.finished && flight.waiters == 0 && flight.res.File != nil {
+				pinToClose = flight.res.File
+				flight.res.File = nil
+			}
+			c.resolveMu.Unlock()
+			if pinToClose != nil {
+				_ = pinToClose.Close()
+			}
+		})
+	}
+
 	select {
 	case <-ctx.Done():
+		releaseWaiter()
 		return VideoCompatResult{}, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return VideoCompatResult{}, res.Err
+	case <-flight.done:
+		if flight.err != nil {
+			releaseWaiter()
+			return VideoCompatResult{}, flight.err
 		}
-		sfRes = res.Val.(VideoCompatResult)
+		if flight.res.Passthrough {
+			releaseWaiter()
+			return VideoCompatResult{Passthrough: true, TransientFallback: flight.res.TransientFallback}, nil
+		}
+		// Open an independent pinned descriptor per caller while the flight holds
+		// its pin so concurrent HTTP Range callers never share one seek offset
+		// and eviction cannot drop the result before the caller opens it.
+		if beforeResolveCallerOpenHook != nil {
+			beforeResolveCallerOpenHook()
+		}
+		var out VideoCompatResult
+		if pinned, ok := c.OpenCached(sourceHash, mode, normMIME); ok && pinned.File != nil {
+			out = pinned
+		} else {
+			c.resolveMu.Lock()
+			if flight.res.File != nil {
+				if cloned, ok := flight.res.File.Clone(); ok {
+					out = flight.res
+					out.File = cloned
+				}
+			}
+			c.resolveMu.Unlock()
+		}
+		releaseWaiter()
+		if out.File != nil {
+			return out, nil
+		}
+		return VideoCompatResult{}, os.ErrNotExist
 	}
-	if sfRes.Passthrough {
-		return VideoCompatResult{Passthrough: true, TransientFallback: sfRes.TransientFallback}, nil
-	}
-	// Open an independent pinned file descriptor per caller so concurrent HTTP
-	// Range callers never share one seek offset, and fail cleanly if evicted.
-	if pinned, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
-		return pinned, nil
-	}
-	return VideoCompatResult{}, os.ErrNotExist
+}
+
+func (c *VideoCompatCache) runResolveFlight(
+	workBase context.Context,
+	key string,
+	flight *resolveFlight,
+	fn func(context.Context) (VideoCompatResult, error),
+) {
+	workCtx, cancel := context.WithTimeout(workBase, videoTranscodeTimeout)
+	defer cancel()
+
+	var (
+		res VideoCompatResult
+		err error
+	)
+	defer func() {
+		var pinToClose *PinnedMediaFile
+		c.resolveMu.Lock()
+		if c.resolveFlights[key] == flight {
+			delete(c.resolveFlights, key)
+		}
+		flight.res = res
+		flight.err = err
+		flight.finished = true
+		if (flight.waiters == 0 || err != nil) && flight.res.File != nil {
+			pinToClose = flight.res.File
+			flight.res.File = nil
+		}
+		c.resolveMu.Unlock()
+		close(flight.done)
+		if pinToClose != nil {
+			_ = pinToClose.Close()
+		}
+	}()
+
+	res, err = fn(workCtx)
 }
 
 // ResolveBytes inspects and, if needed, transcodes an in-memory video payload.
@@ -2633,8 +2719,6 @@ func (c *VideoCompatCache) resolveUncached(
 	ffmpegPath, ffprobePath string,
 ) (VideoCompatResult, error) {
 	if cached, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
-		_ = cached.File.Close()
-		cached.File = nil
 		return cached, nil
 	}
 	if c.isPassthrough(sourceHash, mode, normMIME) {
@@ -2648,8 +2732,6 @@ func (c *VideoCompatCache) resolveUncached(
 	defer releaseWorker()
 
 	if cached, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
-		_ = cached.File.Close()
-		cached.File = nil
 		return cached, nil
 	}
 	if c.isPassthrough(sourceHash, mode, normMIME) {
@@ -2699,13 +2781,11 @@ func (c *VideoCompatCache) resolveUncached(
 		}
 	}()
 	initialSpaceNeed := int64(headN)
-	minCheckNeed := initialSpaceNeed
-	if sourceSizeHint > 0 {
+	if sourceSizeHint > 0 && inReserve > initialSpaceNeed {
 		initialSpaceNeed = inReserve
-		minCheckNeed = initialSpaceNeed + c.expectedOutputBudgetCap(cacheDir, inReserve)
 	}
-	if initialSpaceNeed > 0 || minCheckNeed > 0 {
-		reservedSpace, ok := c.reserveCacheFreeMarginWithCheck(cacheDir, initialSpaceNeed, minCheckNeed)
+	if initialSpaceNeed > 0 {
+		reservedSpace, ok := c.reserveCacheFreeMargin(cacheDir, initialSpaceNeed)
 		if !ok {
 			_ = rc.Close()
 			return compatFreeSpaceShortfall(mode)
@@ -2899,7 +2979,8 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, err
 	}
 	finalPath := filepath.Join(cacheDir, finalBase)
-	if _, err := c.publishCacheTempFile(cacheDir, outPath, finalBase, outETag, outSize, true); err != nil {
+	_, pinnedOut, err := c.publishAndPinCacheTempFile(cacheDir, outPath, finalBase, outETag, outSize, true, true)
+	if err != nil {
 		return VideoCompatResult{}, err
 	}
 
@@ -2907,6 +2988,11 @@ func (c *VideoCompatCache) resolveUncached(
 	prevBase := c.variantFiles[variantKey]
 	c.variantFiles[variantKey] = finalBase
 	c.mu.Unlock()
+	if pinnedOut == nil {
+		if cached, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
+			pinnedOut = cached.File
+		}
+	}
 	if prevBase != "" && prevBase != finalBase {
 		c.removeCacheEntry(cacheDir, prevBase)
 	}
@@ -2916,8 +3002,12 @@ func (c *VideoCompatCache) resolveUncached(
 	c.releaseReservation(outReserve)
 	outReserve = 0
 	c.pruneCacheDir(cacheDir, finalBase)
+	if pinnedOut == nil {
+		return VideoCompatResult{}, os.ErrNotExist
+	}
 
 	return VideoCompatResult{
+		File:     pinnedOut,
 		FilePath: finalPath,
 		ETag:     outETag,
 		Size:     outSize,
@@ -3013,20 +3103,27 @@ func (c *VideoCompatCache) scanDiskUsage(cacheDir string) (files []cacheDiskFile
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		diskBytes += info.Size()
+		sz := info.Size()
+		allocSz := fileAllocatedBytes(info)
+		if allocSz < sz {
+			allocSz = sz
+		}
+		diskBytes += sz
 		files = append(files, cacheDiskFile{
-			name:    name,
-			size:    info.Size(),
-			modTime: info.ModTime(),
+			name:      name,
+			size:      sz,
+			allocSize: allocSz,
+			modTime:   info.ModTime(),
 		})
 	}
 	return files, diskBytes
 }
 
 type cacheDiskFile struct {
-	name    string
-	size    int64
-	modTime time.Time
+	name      string
+	size      int64
+	allocSize int64
+	modTime   time.Time
 }
 
 func (c *VideoCompatCache) detachLinkedPinsLocked(fileName string, fallbackSize int64) {
@@ -3103,7 +3200,7 @@ func (c *VideoCompatCache) removeCacheEntry(cacheDir, fileName string) {
 	_ = c.removeCacheEntryLocked(cacheDir, fileName, info.Size())
 }
 
-func (c *VideoCompatCache) remainingBudgetLocked(cacheDir string, extraReserve int64) int64 {
+func (c *VideoCompatCache) remainingBudgetLocked(cacheDir string) int64 {
 	files, _ := c.scanDiskUsage(cacheDir)
 	c.mu.RLock()
 	var pinnedLinkedBytes int64
@@ -3112,7 +3209,7 @@ func (c *VideoCompatCache) remainingBudgetLocked(cacheDir string, extraReserve i
 			pinnedLinkedBytes += f.size
 		}
 	}
-	nonReclaimable := pinnedLinkedBytes + c.unlinkedPinnedBytes + c.reservedStagingBytes + extraReserve
+	nonReclaimable := pinnedLinkedBytes + c.unlinkedPinnedBytes + c.reservedStagingBytes
 	c.mu.RUnlock()
 	rem := c.maxBytes - nonReclaimable
 	if rem < 0 {
@@ -3121,25 +3218,11 @@ func (c *VideoCompatCache) remainingBudgetLocked(cacheDir string, extraReserve i
 	return rem
 }
 
-func (c *VideoCompatCache) expectedOutputBudgetCap(cacheDir string, inReserve int64) int64 {
-	outCap := c.maxOutputBytes
-	if outCap <= 0 {
-		return 0
-	}
-	c.pruneMu.Lock()
-	rem := c.remainingBudgetLocked(cacheDir, inReserve)
-	c.pruneMu.Unlock()
-	if rem < outCap {
-		return rem
-	}
-	return outCap
-}
-
 func (c *VideoCompatCache) remainingBudgetForOutput(cacheDir string) int64 {
 	c.pruneMu.Lock()
 	defer c.pruneMu.Unlock()
 	c.pruneWithTargetLocked(cacheDir, "", c.maxBytes, c.maxEntries)
-	return c.remainingBudgetLocked(cacheDir, 0)
+	return c.remainingBudgetLocked(cacheDir)
 }
 
 func (c *VideoCompatCache) reserveBudget(cacheDir, keepBase string, bytesToReserve int64) bool {

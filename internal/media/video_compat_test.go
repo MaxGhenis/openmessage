@@ -1988,8 +1988,13 @@ esac
 		t.Fatal("timed out waiting for chunk 1 write")
 	}
 	// Remaining above 256 KiB margin is 640 - 256 = 384 KiB.
-	// While chunk 1 holds spaceMu.RLock(), reserveCacheFreeMargin must wait; once released,
-	// pendingFreeSpaceBytes has shrunk by 256 KiB so 124 KiB fits exactly (260 + 124 = 384 KiB).
+	// While chunk 1 holds spaceMu.RLock(), TryLock must fail and reserveCacheFreeMargin must wait;
+	// once released, pendingFreeSpaceBytes has shrunk by 256 KiB so 124 KiB fits exactly (260 + 124 = 384 KiB).
+	if lc.spaceMu.TryLock() {
+		lc.spaceMu.Unlock()
+		closeRelease()
+		t.Fatal("expected spaceMu.RLock to be held mid-chunk write")
+	}
 	var reserved2 int64
 	var ok2 bool
 	reserve2Done := make(chan struct{})
@@ -2000,7 +2005,11 @@ esac
 	select {
 	case <-reserve2Done:
 		closeRelease()
-		<-writeDone
+		select {
+		case <-writeDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for writeChunkedReleasingFreeSpace after early reserve2Done")
+		}
 		t.Fatalf("reserveCacheFreeMargin returned (%d, %v) while chunk writer held spaceMu.RLock", reserved2, ok2)
 	case <-time.After(20 * time.Millisecond):
 	}
@@ -2200,7 +2209,7 @@ esac
 		}
 		return resTotal - used, nil
 	})
-	idle1 := bytes.Repeat([]byte("I"), 150<<10)
+	idle1 := bytes.Repeat([]byte("I"), 300<<10)
 	idle1Hash := HashBytesSHA256(idle1)
 	if err := rc.StoreLegacyRaw(idle1Hash, idle1); err != nil {
 		t.Fatal(err)
@@ -2211,8 +2220,8 @@ esac
 
 	hevc150 := make([]byte, 150<<10)
 	copy(hevc150, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
-	// Available before input = 650 - 150 = 500 KiB. Known input (150) + outCap (200) needs 256+350 = 606 KiB ->
-	// input check evicts idle1 (150 KiB) so 650 >= 606 and transcode succeeds.
+	// Available before input = 650 - 300 = 350 KiB. Known input (150) needs 256+150 = 406 KiB ->
+	// input check evicts idle1 (300 KiB) so 650 >= 406 (and >= 256+150+200 = 606) and transcode succeeds.
 	res1, err := rc.ResolveBytes(context.Background(), hevc150, HashBytesSHA256(hevc150), "video/quicktime", VideoCompatH264)
 	if err != nil || res1.Passthrough || res1.File == nil {
 		t.Fatalf("ResolveBytes with evictable idle entry = (%+v, %v), want transcoded file", res1, err)
@@ -2238,6 +2247,7 @@ esac
 		return rocTotal - used, nil
 	})
 	var concurrentSeedBase string
+	var seedErr error
 	var seededOnce atomic.Bool
 	openWithProbeIdle := func() (io.ReadCloser, error) {
 		return &hookedCloseReader{
@@ -2246,8 +2256,16 @@ esac
 				if seededOnce.CompareAndSwap(false, true) {
 					extra := bytes.Repeat([]byte("E"), 120<<10)
 					eh := HashBytesSHA256(extra)
-					concurrentSeedBase, _ = roc.origFileName(eh)
-					_ = os.WriteFile(filepath.Join(resOutDir, concurrentSeedBase), extra, 0o600)
+					base, err := roc.origFileName(eh)
+					if err != nil {
+						seedErr = err
+						return
+					}
+					if err := os.WriteFile(filepath.Join(resOutDir, base), extra, 0o600); err != nil {
+						seedErr = err
+						return
+					}
+					concurrentSeedBase = base
 				}
 			},
 		}, nil
@@ -2255,6 +2273,9 @@ esac
 	// After 150 KiB input + 120 KiB idle entry = 270 KiB on disk, free = 380 KiB < 256 + 200 = 456 KiB.
 	// Output check evicts concurrentSeedBase (120 KiB) -> 500 KiB free >= 456 KiB -> succeeds.
 	res2, err := roc.ResolveReader(context.Background(), openWithProbeIdle, HashBytesSHA256(hevc150), "video/quicktime", -1, VideoCompatH264)
+	if seedErr != nil {
+		t.Fatalf("concurrent idle seed failed: %v", seedErr)
+	}
 	if err != nil || res2.Passthrough || res2.File == nil {
 		t.Fatalf("ResolveReader(-1) output eviction = (%+v, %v), want transcoded file", res2, err)
 	}
@@ -2318,11 +2339,8 @@ esac
 	gc.inFlightOutputSpaces = map[uint64]*inFlightOutputSpace{
 		1: {path: growOutPath, reserved: 128 << 10},
 	}
-	// Total free before FFmpeg output = 368 KiB (minus 60 KiB = 308 KiB; minus 80 KiB = 288 KiB).
-	// Margin 256 + unlanded (128-60=68) + new write (100) = 424? Set total = 512 KiB:
-	// On pass 1: os.Stat sees 60 KiB (rem=68), then FFmpeg appends 20 KiB before statfs ->
-	// avail = 512 - 80 = 432? Set total = 490 KiB:
-	// Pass 1: rem=68, FFmpeg writes 20 KiB -> avail = 490 - 80 = 410 < 256 + 68 + 100 (424) -> fails!
+	// Volume = 490 KiB, margin = 256 KiB, reserved output = 128 KiB, new write = 100 KiB.
+	// Pass 1: os.Stat sees 60 KiB (rem=68), FFmpeg appends 20 KiB before statfs -> avail = 490 - 80 = 410 < 256 + 68 + 100 (424) -> fails!
 	// Pass 2 (retry): os.Stat sees 80 KiB (rem=48), avail = 410 >= 256 + 48 + 100 (404) -> succeeds!
 	const growTotal = 490 << 10
 	var statCalls atomic.Int32
@@ -2355,47 +2373,6 @@ esac
 	}
 	gc.releaseCacheFreeMargin(gRes)
 
-	// 4. P3#1: Known-size resolveUncached checks input + output cap before first prune,
-	// so an output shortfall never evicts a warm variant even when input alone fits.
-	p3Dir := filepath.Join(t.TempDir(), "preprune-check")
-	p3c := NewVideoCompatCache(p3Dir)
-	p3c.SetMaxCacheBytesForTest(700 << 10)
-	p3c.SetMaxInputBytesForTest(600 << 10)
-	p3c.SetMaxOutputBytesForTest(256 << 10)
-	warmHevc := make([]byte, 120<<10)
-	copy(warmHevc, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
-	warmRes, err := p3c.ResolveBytes(context.Background(), warmHevc, HashBytesSHA256(warmHevc), "video/quicktime", VideoCompatH264)
-	if err != nil || warmRes.Passthrough || warmRes.File == nil {
-		t.Fatalf("warm ResolveBytes = (%+v, %v)", warmRes, err)
-	}
-	warmVariantPath := warmRes.FilePath
-	_ = warmRes.File.Close()
-	idlePad := bytes.Repeat([]byte("K"), 200<<10)
-	if err := p3c.StoreLegacyRaw(HashBytesSHA256(idlePad), idlePad); err != nil {
-		t.Fatal(err)
-	}
-	p3c.maxEntries = 1
-	// Volume total = 560 KiB. Used = ~200 KiB (2 entries) -> free = 360 KiB.
-	// Next job is 100 KiB input + 256 KiB output cap = 356 KiB -> needs 256 + 356 = 612 KiB.
-	// Even evicting all ~200 KiB leaves only 560 KiB < 612 KiB, though input alone (256+100=356 <= 360)
-	// would pass and then reserveBudget (maxEntries=1) would prune warmVariantPath before failing output check.
-	// Must fail before any prune so warmVariantPath survives.
-	const p3Total = 560 << 10
-	p3c.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
-		used := dirBytes(dir)
-		if used >= p3Total {
-			return 0, nil
-		}
-		return p3Total - used, nil
-	})
-	hevc100 := make([]byte, 100<<10)
-	copy(hevc100, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
-	if _, err := p3c.ResolveBytes(context.Background(), hevc100, HashBytesSHA256(hevc100), "video/quicktime", VideoCompatH264); !errors.Is(err, ErrInsufficientCacheSpace) {
-		t.Fatalf("ResolveBytes(100KiB) with output shortfall = %v, want ErrInsufficientCacheSpace", err)
-	}
-	if _, err := os.Stat(warmVariantPath); err != nil {
-		t.Fatalf("expected warm variant %s to survive known-size output shortfall without pruning, stat err=%v", warmVariantPath, err)
-	}
 }
 
 type hookedCloseReader struct {
@@ -2412,3 +2389,381 @@ func (h *hookedCloseReader) Read(p []byte) (int, error) {
 }
 
 func (h *hookedCloseReader) Close() error { return nil }
+
+func TestRound14ReviewFixes(t *testing.T) {
+	dirBytes := func(dir string) uint64 {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return 0
+		}
+		var total uint64
+		for _, entry := range entries {
+			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+				total += uint64(info.Size())
+			}
+		}
+		return total
+	}
+
+	// 1. P2#1: Compatible H.264 MP4 needs only margin + input before probing, not + maxOutputBytes.
+	binDir := t.TempDir()
+	ffmpegH264 := filepath.Join(binDir, "ffmpeg")
+	ffprobeH264 := filepath.Join(binDir, "ffprobe")
+	if err := os.WriteFile(ffmpegH264, []byte(`#!/bin/sh
+if [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-encoders" ]; then
+  echo " V..... libx264"
+  exit 0
+fi
+exit 1
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ffprobeH264, []byte(`#!/bin/sh
+echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,"pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", ffmpegH264)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", ffprobeH264)
+
+	h264Dir := filepath.Join(t.TempDir(), "compat-h264-space")
+	hc := NewVideoCompatCache(h264Dir)
+	hc.SetMaxCacheBytesForTest(2 << 20)
+	hc.SetMaxInputBytesForTest(1 << 20)
+	hc.SetMaxOutputBytesForTest(256 << 10)
+	const h264Avail = 380 << 10 // >= 256+100 (356 KiB), < 256+100+256 (612 KiB)
+	hc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= h264Avail {
+			return 0, nil
+		}
+		return h264Avail - used, nil
+	})
+	h264Payload := make([]byte, 100<<10)
+	copy(h264Payload, []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x00"))
+	resH264, err := hc.ResolveBytes(context.Background(), h264Payload, HashBytesSHA256(h264Payload), "video/mp4", VideoCompatH264)
+	if err != nil || !resH264.Passthrough || resH264.TransientFallback {
+		t.Fatalf("compatible H.264 ResolveBytes with 380KiB free = (%+v, %v), want passthrough nil err", resH264, err)
+	}
+
+	// 2. P2#2: Newly published conversion (and resolveUncached cache hits) remain pinned
+	// until every waiting caller opens its own handle or cancels.
+	binDir2 := t.TempDir()
+	ffmpegPin := filepath.Join(binDir2, "ffmpeg")
+	ffprobePin := filepath.Join(binDir2, "ffprobe")
+	ffmpegEntered := filepath.Join(binDir2, "ffmpeg-entered")
+	ffmpegGate := filepath.Join(binDir2, "ffmpeg-gate")
+	if err := os.WriteFile(ffmpegPin, []byte(`#!/bin/sh
+if [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-encoders" ]; then
+  echo " V..... libx264"
+  exit 0
+fi
+out=""
+for arg in "$@"; do out="$arg"; done
+touch "`+ffmpegEntered+`"
+if [ -f "`+ffmpegGate+`.wait" ]; then
+  while [ ! -f "`+ffmpegGate+`" ]; do
+    sleep 0.01
+  done
+fi
+printf '\000\000\000\030ftypisom\000\000\002\000isom\000\000\000\000' > "$out"
+dd if=/dev/zero bs=1024 count=80 2>/dev/null >> "$out"
+exit 0
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ffprobePin, []byte(`#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  *.compat-out-*)
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,"pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+  *)
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", ffmpegPin)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", ffprobePin)
+
+	pinDir := filepath.Join(t.TempDir(), "publish-pin")
+	pc := NewVideoCompatCache(pinDir)
+	pc.SetMaxCacheBytesForTest(2 << 20)
+	pc.SetMaxInputBytesForTest(1 << 20)
+	pc.SetMaxOutputBytesForTest(128 << 10)
+	const pinTotal = 450 << 10 // 450 - 80 (out) = 370 free; 120KiB needs 256+120=376 (only fits if out evicted)
+	pc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= pinTotal {
+			return 0, nil
+		}
+		return pinTotal - used, nil
+	})
+
+	hookEntered := make(chan struct{})
+	hookRelease := make(chan struct{})
+	var hookOnce sync.Once
+	beforeResolveCallerOpenHook = func() {
+		hookOnce.Do(func() {
+			close(hookEntered)
+			<-hookRelease
+		})
+	}
+	t.Cleanup(func() { beforeResolveCallerOpenHook = nil })
+
+	hevc60 := make([]byte, 60<<10)
+	copy(hevc60, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	hevc60Hash := HashBytesSHA256(hevc60)
+
+	type resolveOut struct {
+		res VideoCompatResult
+		err error
+	}
+	resCh := make(chan resolveOut, 1)
+	go func() {
+		r, rErr := pc.ResolveBytes(context.Background(), hevc60, hevc60Hash, "video/quicktime", VideoCompatH264)
+		resCh <- resolveOut{res: r, err: rErr}
+	}()
+
+	select {
+	case <-hookEntered:
+	case out := <-resCh:
+		t.Fatalf("ResolveBytes exited before caller open hook: (%+v, %v)", out.res, out.err)
+	case <-time.After(5 * time.Second):
+		close(hookRelease)
+		t.Fatal("timed out waiting for beforeResolveCallerOpenHook")
+	}
+
+	// Output is published and pinned before the caller opens its handle; concurrent
+	// 120 KiB write must NOT evict the newly published MP4.
+	competing120 := bytes.Repeat([]byte("M"), 120<<10)
+	if p, pErr := pc.StoreLegacyRawPinned(HashBytesSHA256(competing120), competing120); !errors.Is(pErr, ErrInsufficientCacheSpace) || p != nil {
+		close(hookRelease)
+		t.Fatalf("StoreLegacyRawPinned while publish pin held = (%v, %v), want ErrInsufficientCacheSpace", p, pErr)
+	}
+	close(hookRelease)
+	beforeResolveCallerOpenHook = nil
+
+	gotOut := <-resCh
+	if gotOut.err != nil || gotOut.res.Passthrough || gotOut.res.File == nil {
+		t.Fatalf("ResolveBytes = (%+v, %v), want pinned file", gotOut.res, gotOut.err)
+	}
+	publishedPath := gotOut.res.FilePath
+	if _, statErr := os.Stat(publishedPath); statErr != nil {
+		t.Fatalf("expected published MP4 %s to remain intact, stat err=%v", publishedPath, statErr)
+	}
+	// Once caller closes its handle, the published MP4 is unpinned and evictable.
+	_ = gotOut.res.File.Close()
+	pComp, pCompErr := pc.StoreLegacyRawPinned(HashBytesSHA256(competing120), competing120)
+	if pCompErr != nil || pComp == nil {
+		t.Fatalf("StoreLegacyRawPinned after caller closed pin = (%v, %v), want success", pComp, pCompErr)
+	}
+	_ = pComp.Close()
+	if _, statErr := os.Stat(publishedPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected unpinned %s to be evicted, stat err=%v", publishedPath, statErr)
+	}
+
+	// 2b. Cached hit in resolveUncached returns a live pinned File != nil.
+	warm2, err := pc.ResolveBytes(context.Background(), hevc60, hevc60Hash, "video/quicktime", VideoCompatH264)
+	if err != nil || warm2.File == nil {
+		t.Fatalf("warm ResolveBytes = (%+v, %v)", warm2, err)
+	}
+	_ = warm2.File.Close()
+	cachedDirect, err := pc.resolveUncached(context.Background(), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hevc60)), nil
+	}, hevc60Hash, "video/quicktime", int64(len(hevc60)), VideoCompatH264, ffmpegPin, ffprobePin)
+	if err != nil || cachedDirect.File == nil {
+		t.Fatalf("resolveUncached cached hit = (%+v, %v), want non-nil pinned File", cachedDirect, err)
+	}
+	_ = cachedDirect.File.Close()
+	pc.mu.RLock()
+	pinsAfterCachedDirect := len(pc.linkedPins[filepath.Base(cachedDirect.FilePath)])
+	pc.mu.RUnlock()
+	if pinsAfterCachedDirect != 0 {
+		t.Fatalf("expected 0 pins after closing resolveUncached cached hit, got %d", pinsAfterCachedDirect)
+	}
+
+	// 2c. All waiting callers cancelling mid-flight releases the publish pin when transcode completes.
+	cancelDir := filepath.Join(t.TempDir(), "cancel-pin")
+	cc := NewVideoCompatCache(cancelDir)
+	cc.SetMaxCacheBytesForTest(2 << 20)
+	cc.SetMaxInputBytesForTest(1 << 20)
+	cc.SetMaxOutputBytesForTest(128 << 10)
+	_ = os.Remove(ffmpegEntered)
+	if err := os.WriteFile(ffmpegGate+".wait", []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(ffmpegGate, []byte("1"), 0o600)
+		_ = os.Remove(ffmpegGate + ".wait")
+	})
+
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	cancelErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := cc.ResolveBytes(ctxCancel, hevc60, hevc60Hash, "video/quicktime", VideoCompatH264)
+		cancelErrCh <- rErr
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ffmpegEntered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ffmpeg to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if rErr := <-cancelErrCh; !errors.Is(rErr, context.Canceled) {
+		t.Fatalf("cancelled ResolveBytes err = %v, want context.Canceled", rErr)
+	}
+	if err := os.WriteFile(ffmpegGate, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(ffmpegGate + ".wait")
+	drainDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		cc.resolveMu.Lock()
+		flightsLeft := len(cc.resolveFlights)
+		cc.resolveMu.Unlock()
+		cc.mu.RLock()
+		pinsLeft := len(cc.linkedPins)
+		cc.mu.RUnlock()
+		if flightsLeft == 0 && pinsLeft == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cc.mu.RLock()
+	remainingPins := len(cc.linkedPins)
+	cc.mu.RUnlock()
+	if remainingPins != 0 {
+		t.Fatalf("expected 0 linkedPins after cancelled ResolveBytes finished, got %d", remainingPins)
+	}
+
+	// 3. P2#3: Waiting on pruneMu rechecks free space even when sweep removes 0 bytes
+	// (another goroutine holding pruneMu freed space while we waited).
+	recheckDir := filepath.Join(t.TempDir(), "prune-recheck")
+	rc := NewVideoCompatCache(recheckDir)
+	const recheckTotal = 500 << 10
+	var recheckAvailCalls atomic.Int32
+	rc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		recheckAvailCalls.Add(1)
+		used := dirBytes(dir)
+		if used >= recheckTotal {
+			return 0, nil
+		}
+		return recheckTotal - used, nil
+	})
+	idle200 := bytes.Repeat([]byte("D"), 200<<10)
+	idle200Hash := HashBytesSHA256(idle200)
+	if err := rc.StoreLegacyRaw(idle200Hash, idle200); err != nil {
+		t.Fatal(err)
+	}
+	idle200Base, _ := rc.origFileName(idle200Hash)
+
+	pruneEntered := make(chan struct{})
+	pruneRelease := make(chan struct{})
+	var pruneHookOnce sync.Once
+	pruneBeforeRemoveHook = func(name string) {
+		if name == idle200Base {
+			pruneHookOnce.Do(func() {
+				close(pruneEntered)
+				<-pruneRelease
+			})
+		}
+	}
+	t.Cleanup(func() { pruneBeforeRemoveHook = nil })
+
+	removeDone := make(chan struct{})
+	go func() {
+		defer close(removeDone)
+		rc.removeCacheEntry(recheckDir, idle200Base)
+	}()
+	<-pruneEntered
+
+	recheckAvailCalls.Store(0)
+	type reserveOut struct {
+		reserved int64
+		ok       bool
+	}
+	reserveCh := make(chan reserveOut, 1)
+	go func() {
+		// Needs 256 + 150 = 406 KiB; current avail = 500 - 200 = 300 KiB -> fails initial check,
+		// waits on pruneMu while removeCacheEntry deletes idle200Base, then must recheck and succeed.
+		res, ok := rc.reserveCacheFreeMargin(recheckDir, 150<<10)
+		reserveCh <- reserveOut{reserved: res, ok: ok}
+	}()
+	callDeadline := time.Now().Add(5 * time.Second)
+	for recheckAvailCalls.Load() < 1 {
+		if time.Now().After(callDeadline) {
+			close(pruneRelease)
+			t.Fatal("timed out waiting for initial free-space check")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(pruneRelease)
+	<-removeDone
+	pruneBeforeRemoveHook = nil
+	resOut := <-reserveCh
+	if !resOut.ok || resOut.reserved != 150<<10 {
+		t.Fatalf("reserveCacheFreeMargin after concurrent prune = (%d, %v), want (150KiB, true)", resOut.reserved, resOut.ok)
+	}
+	rc.releaseCacheFreeMargin(resOut.reserved)
+
+	// 4. P2#4: Eviction loop counts max(file length, allocated blocks).
+	dirBlockBytes := func(dir string) uint64 {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return 0
+		}
+		var total uint64
+		for _, entry := range entries {
+			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+				sz := uint64(info.Size())
+				blk := ((sz + 4095) / 4096) * 4096
+				if blk > sz {
+					sz = blk
+				}
+				total += sz
+			}
+		}
+		return total
+	}
+	blockDir := filepath.Join(t.TempDir(), "block-evict")
+	bc := NewVideoCompatCache(blockDir)
+	const blockTotal = 256<<10 + 64<<10
+	bc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBlockBytes(dir)
+		if used >= blockTotal {
+			return 0, nil
+		}
+		return blockTotal - used, nil
+	})
+	oddPayload := bytes.Repeat([]byte("B"), (64<<10)-1)
+	oddHash := HashBytesSHA256(oddPayload)
+	if err := bc.StoreLegacyRaw(oddHash, oddPayload); err != nil {
+		t.Fatal(err)
+	}
+	oddBase, _ := bc.origFileName(oddHash)
+	oddInfo, err := os.Stat(filepath.Join(blockDir, oddBase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileAllocatedBytes(oddInfo) < 64<<10 {
+		t.Skipf("filesystem reports allocated bytes %d < 64 KiB for 65535-byte file", fileAllocatedBytes(oddInfo))
+	}
+	need64 := bytes.Repeat([]byte("N"), 64<<10)
+	pin64, err := bc.StoreLegacyRawPinned(HashBytesSHA256(need64), need64)
+	if err != nil || pin64 == nil {
+		t.Fatalf("StoreLegacyRawPinned(64KiB) with 65535B block-rounded idle entry = (%v, %v), want success", pin64, err)
+	}
+	_ = pin64.Close()
+	if _, err := os.Stat(filepath.Join(blockDir, oddBase)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected 65535B idle entry %s to be evicted, stat err=%v", oddBase, err)
+	}
+}
