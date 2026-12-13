@@ -16,6 +16,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/importer"
 	"github.com/maxghenis/openmessage/internal/signallive"
@@ -1611,6 +1612,44 @@ func TestSendGroupMessageInvalidJSON(t *testing.T) {
 	text := result.Content[0].(mcp.TextContent).Text
 	if !strings.Contains(text, "JSON array") {
 		t.Errorf("expected JSON array error, got: %s", text)
+	}
+}
+
+func TestToolsGoogleAuthExpiredIgnoresStaleClient(t *testing.T) {
+	a := testApp(t)
+	a.Connected.Store(true)
+	a.SessionPath = filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(a.SessionPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	staleCli := client.NewForPairing(zerolog.Nop())
+	currentCli := client.NewForPairing(zerolog.Nop())
+	a.BeginGoogleGeneration(currentCli)
+	a.Connected.Store(true)
+
+	originalGetOrCreate := getOrCreateGoogleConversation
+	t.Cleanup(func() { getOrCreateGoogleConversation = originalGetOrCreate })
+	getOrCreateGoogleConversation = func(_ *app.App, _ string) (*gmproto.Conversation, error) {
+		return nil, app.WrapGoogleClientError(staleCli, errors.New("HTTP 401: invalid authentication credentials"))
+	}
+
+	handler := sendMessageHandler(a)
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{
+		"phone_number": "+15551230000",
+		"message":      "hi sms",
+	}
+	result, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("expected error result")
+	}
+	if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
+		t.Fatalf("stale-client tool 401 mutated active connection: connected=%v status=%+v",
+			a.Connected.Load(), a.GoogleStatus())
 	}
 }
 

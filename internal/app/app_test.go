@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/client"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -633,7 +635,125 @@ func TestAppSetOnAuthExpiredIgnoresStaleClient(t *testing.T) {
 
 func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
 	dir := t.TempDir()
-	for i := 0; i < 200; i++ {
+
+	// Deterministically block inside OnStatusChange so Unpair() must wait for the running callback.
+	t.Run("Unpair waits for running callback", func(t *testing.T) {
+		a := &App{Logger: zerolog.Nop(), SessionPath: filepath.Join(dir, "unpair-wait.json")}
+		cli := newTest401Client(t)
+		a.setClient(cli)
+		a.Connected.Store(true)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		a.OnStatusChange = func(bool) {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+		}
+		a.bindClientAuthObserver(cli)
+
+		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		<-started
+
+		unpaired := make(chan error, 1)
+		go func() {
+			unpaired <- a.Unpair()
+		}()
+
+		select {
+		case err := <-unpaired:
+			t.Fatalf("Unpair() returned (%v) while OnAuthExpired callback was still running", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case err := <-unpaired:
+			if err != nil {
+				t.Fatalf("Unpair() error = %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for Unpair() after releasing callback")
+		}
+		st := a.GoogleStatus()
+		if st.AuthExpired || st.LastError != "" || st.ClientLoaded {
+			t.Fatalf("post-Unpair status corrupted: %+v", st)
+		}
+	})
+
+	// Deterministically block inside OnStatusChange so Close() must wait for the running callback.
+	t.Run("Close waits for running callback", func(t *testing.T) {
+		a := &App{Logger: zerolog.Nop()}
+		cli := newTest401Client(t)
+		a.setClient(cli)
+		a.Connected.Store(true)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var statusCalls int
+		var statusMu sync.Mutex
+		a.OnStatusChange = func(bool) {
+			statusMu.Lock()
+			statusCalls++
+			call := statusCalls
+			statusMu.Unlock()
+			if call == 1 {
+				close(started)
+				<-release
+			}
+		}
+		a.bindClientAuthObserver(cli)
+
+		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		<-started
+
+		closed := make(chan struct{})
+		go func() {
+			a.Close()
+			close(closed)
+		}()
+
+		select {
+		case <-closed:
+			t.Fatal("Close() returned while OnAuthExpired callback was still running")
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for Close() after releasing callback")
+		}
+		if a.GetClient() != nil {
+			t.Fatal("expected Close() to clear App.Client")
+		}
+		statusMu.Lock()
+		beforeSecond := statusCalls
+		statusMu.Unlock()
+		if beforeSecond != 1 {
+			t.Fatalf("statusCalls = %d, want 1", beforeSecond)
+		}
+		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected post-Close SetActiveSession() to fail with HTTP 401")
+		}
+		cli.SetOnAuthExpired(nil)
+		statusMu.Lock()
+		afterSecond := statusCalls
+		statusMu.Unlock()
+		if afterSecond != 1 {
+			t.Fatalf("post-Close 401 triggered extra status calls: got %d, want 1", afterSecond)
+		}
+	})
+
+	// Race stress loop for concurrent Unpair() vs SetActiveSession() 401.
+	for i := 0; i < 50; i++ {
 		a := &App{Logger: zerolog.Nop(), SessionPath: filepath.Join(dir, "session.json")}
 		cli := newTest401Client(t)
 		a.setClient(cli)
@@ -654,27 +774,156 @@ func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
 			t.Fatalf("iter %d: post-Unpair status corrupted by late 401 callback: %+v", i, st)
 		}
 	}
+}
 
-	// Verify Close() clears client/observer and does not emit status changes after returning.
-	a := &App{Logger: zerolog.Nop()}
+func TestOnSessionInvalidWaitsForAuthObserverBeforeClearingClient(t *testing.T) {
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	if err := client.SaveSession(sessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession(): %v", err)
+	}
 	cli := newTest401Client(t)
+	a := &App{Logger: zerolog.Nop(), SessionPath: sessionPath}
 	a.setClient(cli)
 	a.Connected.Store(true)
-	a.bindClientAuthObserver(cli)
 
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var statusMu sync.Mutex
 	var statusCalls int
 	a.OnStatusChange = func(bool) {
+		statusMu.Lock()
 		statusCalls++
+		call := statusCalls
+		statusMu.Unlock()
+		if call == 1 {
+			close(started)
+			<-release
+		}
 	}
-	a.Close()
-	if a.GetClient() != nil {
-		t.Fatal("expected Close() to clear App.Client")
+	a.EventHandler = &client.EventHandler{
+		SessionPath: sessionPath,
+		Client:      cli,
+		OnSessionInvalid: func() {
+			a.Connected.Store(false)
+			cli.SetOnAuthExpired(nil)
+			a.clearClient(cli)
+			_ = os.Remove(a.SessionPath)
+			a.setGoogleLastError("Google Messages session invalidated; pair again")
+			a.emitStatusChange(false)
+		},
 	}
+	a.bindClientAuthObserver(cli)
+
 	if err := cli.GM.SetActiveSession(context.Background()); err == nil {
 		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
 	}
-	cli.SetOnAuthExpired(nil)
-	if statusCalls != 0 || a.GoogleStatus().AuthExpired {
-		t.Fatalf("post-Close 401 triggered statusCalls=%d authExpired=%v, want 0/false", statusCalls, a.GoogleStatus().AuthExpired)
+	<-started
+
+	invalidDone := make(chan struct{})
+	go func() {
+		a.EventHandler.OnSessionInvalid()
+		close(invalidDone)
+	}()
+
+	// While OnSessionInvalid waits on SetOnAuthExpired(nil), a.GetClient() must
+	// still be non-nil so a concurrent Unpair() also waits on disconnectClient().
+	select {
+	case <-invalidDone:
+		t.Fatal("OnSessionInvalid returned while OnAuthExpired callback was still running")
+	case <-time.After(25 * time.Millisecond):
+	}
+	if a.GetClient() != cli {
+		t.Fatal("OnSessionInvalid cleared App.Client before draining OnAuthExpired callback")
+	}
+
+	unpairDone := make(chan error, 1)
+	go func() {
+		unpairDone <- a.Unpair()
+	}()
+	select {
+	case err := <-unpairDone:
+		t.Fatalf("Unpair() returned (%v) while OnSessionInvalid was still draining callback", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-invalidDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnSessionInvalid")
+	}
+	select {
+	case err := <-unpairDone:
+		if err != nil {
+			t.Fatalf("Unpair() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Unpair()")
+	}
+	if st := a.GoogleStatus(); st.AuthExpired || st.ClientLoaded {
+		t.Fatalf("post-teardown status = %+v, want auth_expired=false and client_loaded=false", st)
+	}
+}
+
+func TestAppCallersHandleGoogleAuthExpiredErrorIgnoresStaleClient(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-1",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	a := &App{Store: store, Logger: zerolog.Nop()}
+	staleCli := newTest401Client(t)
+	currentCli := newTest401Client(t)
+	a.setClient(currentCli)
+	a.Connected.Store(true)
+	notifier := &recordingGoogleLifecycleNotifier{}
+	a.SetGoogleLifecycleNotifier(notifier)
+
+	authErr := errors.New("HTTP 401: invalid authentication credentials")
+	if !a.HandleGoogleAuthExpiredErrorForClient(staleCli, authErr) {
+		t.Fatal("expected HandleGoogleAuthExpiredErrorForClient to recognize auth error")
+	}
+	if !a.HandleGoogleAuthExpiredError(WrapGoogleClientError(staleCli, authErr)) {
+		t.Fatal("expected HandleGoogleAuthExpiredError(wrapped stale client) to recognize auth error")
+	}
+	if !a.Connected.Load() || a.GoogleStatus().AuthExpired || len(notifier.reported) != 0 {
+		t.Fatalf("stale client auth error mutated active connection: connected=%v status=%+v reported=%v",
+			a.Connected.Load(), a.GoogleStatus(), notifier.reported)
+	}
+
+	// Simulate an App send call that captured staleCli before currentCli took over.
+	prevGetConv := getGoogleConversationForSend
+	t.Cleanup(func() { getGoogleConversationForSend = prevGetConv })
+	getGoogleConversationForSend = func(_ *App, _ string) (*gmproto.Conversation, error) {
+		return nil, WrapGoogleClientError(staleCli, authErr)
+	}
+	if _, _, err := a.SendTextToConversation("conv-1", "hi"); err == nil {
+		t.Fatal("expected SendTextToConversation() error from stale client")
+	}
+	if !a.Connected.Load() || a.GoogleStatus().AuthExpired || len(notifier.reported) != 0 || a.googleSendFailures.Load() != 0 {
+		t.Fatalf("stale-client SendTextToConversation affected active connection: connected=%v status=%+v reported=%v sendFailures=%d",
+			a.Connected.Load(), a.GoogleStatus(), notifier.reported, a.googleSendFailures.Load())
+	}
+
+	// Simulate a catch-up (reconcile/backfill) whose captured client was replaced before its RPC returned 401.
+	a.setClient(staleCli)
+	catchUp := a.beginGoogleCatchUp("test_stale")
+	if catchUp == nil {
+		t.Fatal("beginGoogleCatchUp() = nil")
+	}
+	a.setClient(currentCli)
+	if !catchUp.handleAuthExpiredError(authErr) {
+		t.Fatal("expected catchUp.handleAuthExpiredError to recognize auth error")
+	}
+	if !a.Connected.Load() || a.GoogleStatus().AuthExpired || len(notifier.reported) != 0 {
+		t.Fatalf("stale-client catchUp affected active connection: connected=%v status=%+v reported=%v",
+			a.Connected.Load(), a.GoogleStatus(), notifier.reported)
 	}
 }

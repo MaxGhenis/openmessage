@@ -627,10 +627,7 @@ func (a *App) bindClientAuthObserver(cli *client.Client) {
 		return
 	}
 	cli.SetOnAuthExpired(func(err error) {
-		if a.GetClient() != cli {
-			return
-		}
-		a.HandleGoogleAuthExpiredError(err)
+		a.HandleGoogleAuthExpiredErrorForClient(cli, err)
 	})
 }
 
@@ -702,8 +699,8 @@ func (a *App) LoadAndConnect() error {
 		},
 		OnSessionInvalid: func() {
 			a.Connected.Store(false)
-			a.clearClient(cli)
 			cli.SetOnAuthExpired(nil)
+			a.clearClient(cli)
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 			}
@@ -748,11 +745,11 @@ func (a *App) LoadAndConnect() error {
 	// state (also covers the path right after re-pairing).
 	a.ClearGoogleRepairFlag()
 	a.googleAuthExpired.Store(false)
-	a.bindClientAuthObserver(cli)
 	a.RecordGooglePhoneResponding(true)
 	a.Connected.Store(true)
 	a.setGoogleLastError("")
 	a.emitStatusChange(true)
+	a.bindClientAuthObserver(cli)
 	a.Logger.Info().Msg("Connected to Google Messages")
 	a.StartGoogleContactSync()
 	return nil

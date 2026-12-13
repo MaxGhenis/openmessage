@@ -248,6 +248,16 @@ func (a *Adapter) Start(
 	r.generation = a.host.BeginGoogleGenerationWithHistory(legacy, r)
 	generation := r.generation
 	transport.SetEventHandler(r.handleEvent)
+	// Observe HTTP 401 on any authenticated Google Messages RPC (including
+	// background ack retries and best-effort calls that libgm only logs without
+	// emitting a fatal event) so expired cookies transition to credential repair
+	// immediately instead of stalling until a ping or user send fails. Register
+	// before Connect so 401s on initial RPCs during Connect are not missed.
+	legacy.SetOnAuthExpired(func(err error) {
+		if app.IsGoogleAuthExpiredError(err) {
+			r.reportError(err)
+		}
+	})
 	a.mu.Lock()
 	a.current = r
 	a.starting = false
@@ -261,22 +271,13 @@ func (a *Adapter) Start(
 		failure := a.classifyTransportError(err, "connect", "connect_failed")
 		r.applyFailureStatus(failure)
 		r.closeAdmission()
-		transport.SetEventHandler(nil)
+		legacy.SetOnAuthExpired(nil)
 		transport.Disconnect()
 		r.callbacks.Wait()
 		generation.Release()
 		a.clearCurrent(r)
 		return nil, failure
 	}
-	// Observe HTTP 401 on any authenticated Google Messages RPC (including
-	// background ack retries and best-effort calls that libgm only logs without
-	// emitting a fatal event) so expired cookies transition to credential repair
-	// immediately instead of stalling until a ping or user send fails.
-	legacy.SetOnAuthExpired(func(err error) {
-		if app.IsGoogleAuthExpiredError(err) {
-			r.reportError(err)
-		}
-	})
 	go r.coordinate(ctx)
 	return r, nil
 }
@@ -289,6 +290,42 @@ func (a *Adapter) ReportError(err error) bool {
 		return false
 	}
 	return a.currentRun().reportError(err)
+}
+
+// ReportErrorForClient terminates the generation that owns cli, ignoring stale
+// clients after a newer generation has started.
+func (a *Adapter) ReportErrorForClient(cli *client.Client, err error) bool {
+	if err == nil {
+		return false
+	}
+	if cli == nil {
+		return a.ReportError(err)
+	}
+	return a.runForClient(cli).reportError(err)
+}
+
+func (a *Adapter) runForClient(cli *client.Client) *run {
+	if a == nil || cli == nil {
+		return nil
+	}
+	a.mu.Lock()
+	r := a.current
+	a.mu.Unlock()
+	if r == nil || r.legacy != cli {
+		return nil
+	}
+	return r
+}
+
+func (a *Adapter) activeClientRun() (*client.Client, *run) {
+	if a == nil || a.host == nil || !a.host.Connected.Load() {
+		return nil, nil
+	}
+	cli := a.host.GetClient()
+	if cli == nil || cli.GM == nil {
+		return nil, nil
+	}
+	return cli, a.runForClient(cli)
 }
 
 func (r *run) reportError(err error) bool {
@@ -571,7 +608,6 @@ func (r *run) coordinate(ctx context.Context) {
 	if r.legacy != nil {
 		r.legacy.SetOnAuthExpired(nil)
 	}
-	r.transport.SetEventHandler(nil)
 	r.transport.Disconnect()
 	r.callbacks.Wait()
 	if terminal == nil || errors.Is(terminal, context.Canceled) {

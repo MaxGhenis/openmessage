@@ -32,7 +32,7 @@ var (
 			Numbers: app.NewContactNumbers([]string{phone}),
 		})
 		if err != nil {
-			return nil, err
+			return nil, app.WrapGoogleClientError(cli, err)
 		}
 		return convResp.GetConversation(), nil
 	}
@@ -41,7 +41,8 @@ var (
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.SendMessage(context.Background(), payload)
+		resp, err := cli.GM.SendMessage(context.Background(), payload)
+		return resp, app.WrapGoogleClientError(cli, err)
 	}
 )
 

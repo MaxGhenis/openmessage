@@ -36,21 +36,24 @@ var (
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.UploadMedia(context.Background(), data, filename, mimeType)
+		media, err := cli.GM.UploadMedia(context.Background(), data, filename, mimeType)
+		return media, app.WrapGoogleClientError(cli, err)
 	}
 	getGoogleConversation = func(a *app.App, conversationID string) (*gmproto.Conversation, error) {
 		cli := a.GetClient()
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.GetConversation(context.Background(), conversationID)
+		conv, err := cli.GM.GetConversation(context.Background(), conversationID)
+		return conv, app.WrapGoogleClientError(cli, err)
 	}
 	sendGoogleMediaMessage = func(a *app.App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 		cli := a.GetClient()
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.SendMessage(context.Background(), payload)
+		resp, err := cli.GM.SendMessage(context.Background(), payload)
+		return resp, app.WrapGoogleClientError(cli, err)
 	}
 )
 

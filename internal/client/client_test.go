@@ -408,8 +408,9 @@ func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T)
 	}))
 	defer srv.Close()
 
-	notified := make(chan error, 1)
-	cli, err := NewFromSessionWithOptions(
+	// 1) Real Transport built by newGMClientWithSettings when TransportOverride returns nil.
+	notifiedRPC := make(chan error, 1)
+	rpcCli, err := NewFromSessionWithOptions(
 		&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
 		zerolog.Nop(),
 		ClientOptions{
@@ -418,23 +419,29 @@ func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T)
 			},
 			OnAuthExpired: func(err error) {
 				select {
-				case notified <- err:
+				case notifiedRPC <- err:
 				default:
 				}
 			},
 		},
 	)
 	if err != nil {
-		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+		t.Fatalf("NewFromSessionWithOptions(rpc) error = %v", err)
 	}
-
-	// Exercise the real Transport built by newGMClientWithSettings when TransportOverride returns nil.
-	if _, err := cli.GM.DownloadAvatar(context.Background(), srv.URL+"/$rpc/google.internal.communications.instantmessaging.v1.Messaging/AckMessages"); err == nil {
+	if _, err := rpcCli.GM.DownloadAvatar(context.Background(), srv.URL+"/$rpc/google.internal.communications.instantmessaging.v1.Messaging/AckMessages"); err == nil {
 		t.Fatal("expected HTTP 401 error from test server")
 	}
+	select {
+	case got := <-notifiedRPC:
+		if got == nil || !strings.Contains(strings.ToLower(got.Error()), "http 401") {
+			t.Fatalf("rpc OnAuthExpired err = %v, want HTTP 401", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for nil-override RPC OnAuthExpired notification")
+	}
 
-	// Also verify SAPISIDHASH-authorized non-/$rpc/ requests trigger OnAuthExpired
-	// and CloseIdleConnections safely handles a nil base RoundTripper.
+	// 2) SAPISIDHASH-authorized non-/$rpc/ request with a nil base RoundTripper.
+	notifiedSAPISID := make(chan error, 1)
 	sapisidReq, err := http.NewRequest(http.MethodGet, srv.URL+"/config", nil)
 	if err != nil {
 		t.Fatalf("NewRequest() error = %v", err)
@@ -442,7 +449,7 @@ func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T)
 	sapisidReq.Header.Set("Authorization", "SAPISIDHASH 123_abc")
 	sapisidObserver := &authObserver{onAuthExpired: func(err error) {
 		select {
-		case notified <- err:
+		case notifiedSAPISID <- err:
 		default:
 		}
 	}}
@@ -455,7 +462,7 @@ func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T)
 	sapisidRT.CloseIdleConnections()
 
 	select {
-	case got := <-notified:
+	case got := <-notifiedSAPISID:
 		if got == nil || !strings.Contains(strings.ToLower(got.Error()), "http 401") {
 			t.Fatalf("SAPISIDHASH OnAuthExpired err = %v, want HTTP 401", got)
 		}
@@ -463,23 +470,55 @@ func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T)
 		t.Fatal("timed out waiting for SAPISIDHASH OnAuthExpired notification")
 	}
 
-	// Also verify authObservingRoundTripper with a nil base RoundTripper falls back safely.
+	// 3) authObservingRoundTripper with a nil base RoundTripper and its own observer.
+	notifiedNilBase := make(chan error, 1)
+	nilBaseObserver := &authObserver{onAuthExpired: func(err error) {
+		select {
+		case notifiedNilBase <- err:
+		default:
+		}
+	}}
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/$rpc/google.internal.communications.instantmessaging.v1.Messaging/AckMessages", nil)
 	if err != nil {
 		t.Fatalf("NewRequest() error = %v", err)
 	}
-	resp, err := (&authObservingRoundTripper{observer: cli.authObserver}).RoundTrip(req)
+	resp, err := (&authObservingRoundTripper{observer: nilBaseObserver}).RoundTrip(req)
 	if err != nil {
 		t.Fatalf("authObservingRoundTripper(base=nil).RoundTrip() error = %v", err)
 	}
 	_ = resp.Body.Close()
 
 	select {
-	case got := <-notified:
+	case got := <-notifiedNilBase:
 		if got == nil || !strings.Contains(strings.ToLower(got.Error()), "http 401") {
 			t.Fatalf("OnAuthExpired err = %v, want HTTP 401", got)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for OnAuthExpired notification")
+		t.Fatal("timed out waiting for nil-base OnAuthExpired notification")
+	}
+
+	// 4) Non-RPC avatar 401 on its own nil-override client must never trigger OnAuthExpired.
+	var avatarCalls atomic.Int32
+	avatarCli, err := NewFromSessionWithOptions(
+		&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+		zerolog.Nop(),
+		ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return nil
+			},
+			OnAuthExpired: func(error) {
+				avatarCalls.Add(1)
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions(avatar) error = %v", err)
+	}
+	if _, err := avatarCli.GM.DownloadAvatar(context.Background(), srv.URL+"/avatar.png"); err == nil {
+		t.Fatal("expected HTTP 401 error from avatar endpoint")
+	}
+	avatarCli.SetOnAuthExpired(nil)
+	if got := avatarCalls.Load(); got != 0 {
+		t.Fatalf("avatar non-RPC 401 triggered OnAuthExpired %d times, want 0", got)
 	}
 }

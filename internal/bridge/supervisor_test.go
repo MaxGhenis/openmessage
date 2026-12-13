@@ -1434,6 +1434,75 @@ func (p *supervisorControlledPairer) CallCount() int {
 	return int(p.calls.Load())
 }
 
+func TestSupervisorProbeInterruptedByTerminalDonePreservesCredentialsExpired(t *testing.T) {
+	for iter := 0; iter < 25; iter++ {
+		clock := newSupervisorManualClock(supervisorTestEpoch)
+		runOne := newSupervisorTestRun()
+		probeRelease := make(chan struct{})
+		runOne.probe = func(ctx context.Context) (Liveness, error) {
+			select {
+			case <-probeRelease:
+				return Liveness{}, errors.New("Google generation ended during liveness probe")
+			case <-ctx.Done():
+				return Liveness{}, errors.New("Google generation ended during liveness probe")
+			}
+		}
+		runTwo := newSupervisorTestRun()
+		lifecycle := &supervisorTestLifecycle{scripts: []supervisorStartScript{
+			{run: runOne},
+			{run: runTwo},
+		}}
+		repairer := newSupervisorControlledRepairer()
+		policy := supervisorTestPolicy()
+		supervisor := newTestSupervisor(
+			t,
+			lifecycle,
+			policy,
+			clock,
+			&supervisorScriptedRandom{values: []int64{int64(time.Second)}},
+			WithCredentialRepairer(repairer),
+		)
+
+		if err := supervisorStart(t, supervisor, StartRequest{}); err != nil {
+			t.Fatalf("iter %d: Start() error = %v", iter, err)
+		}
+		runOne.MarkReady()
+		awaitSupervisorSnapshot(t, supervisor, "online", func(snapshot Snapshot) bool {
+			return snapshot.State == StateOnline
+		})
+
+		clock.Advance(policy.LivenessTimeout)
+		receiveSupervisorValue(t, runOne.probeStarted, "probe start")
+		awaitSupervisorSnapshot(t, supervisor, "degraded", func(snapshot Snapshot) bool {
+			return snapshot.State == StateDegraded
+		})
+
+		// Deliver both the terminal credential-expired Done error and the generic
+		// interrupted-probe error simultaneously; Done must win over generic probe failure.
+		runOne.Complete(OpError{
+			Class:       FailureCredentialsExpired,
+			Operation:   "operation",
+			Fingerprint: "google_auth_expired",
+			Cause:       errors.New("HTTP 401 Unauthorized"),
+		})
+		close(probeRelease)
+
+		req := receiveSupervisorValue(t, repairer.started, "credential repair started")
+		if req.failure.Class != FailureCredentialsExpired {
+			t.Fatalf("iter %d: repair failure class = %q, want %q", iter, req.failure.Class, FailureCredentialsExpired)
+		}
+		if snap := supervisor.Snapshot(); snap.State == StateBackoff {
+			t.Fatalf("iter %d: supervisor entered StateBackoff instead of credential repair: %+v", iter, snap)
+		}
+		repairer.responses <- nil
+		awaitSupervisorStartCount(t, lifecycle, 2)
+		runTwo.MarkReady()
+		awaitSupervisorSnapshot(t, supervisor, "generation 2 online", func(snapshot Snapshot) bool {
+			return snapshot.State == StateOnline && snapshot.Generation == 2
+		})
+	}
+}
+
 var (
 	_ Clock              = (*supervisorManualClock)(nil)
 	_ Timer              = (*supervisorManualTimer)(nil)

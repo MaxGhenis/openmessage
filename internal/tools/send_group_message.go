@@ -25,7 +25,7 @@ var getOrCreateGoogleGroupConversationV2 = func(a *app.App, phones []string) (*g
 		Numbers: app.NewContactNumbers(phones),
 	})
 	if err != nil {
-		return nil, err
+		return nil, app.WrapGoogleClientError(cli, err)
 	}
 	return response.GetConversation(), nil
 }
@@ -147,7 +147,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 
 		convResp, err := getOrCreateGoogleGroupConversationLegacy(ctx, cli, phones)
 		if err != nil {
-			if !a.HandleGoogleAuthExpiredError(err) {
+			if !a.HandleGoogleAuthExpiredErrorForClient(cli, err) {
 				a.RecordGoogleSendError(err)
 			}
 			return errorResult(fmt.Sprintf("failed to get/create group conversation: %v", err)), nil
@@ -166,7 +166,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return sendGoogleGroupMessageLegacy(ctx, cli, payload)
 		})
 		if err != nil {
-			if !a.HandleGoogleAuthExpiredError(err) {
+			if !a.HandleGoogleAuthExpiredErrorForClient(cli, err) {
 				a.RecordGoogleSendError(err)
 			}
 			return errorResult(fmt.Sprintf("failed to send group message: %v", err)), nil

@@ -24,14 +24,16 @@ var (
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.SendReaction(context.Background(), payload)
+		resp, err := cli.GM.SendReaction(context.Background(), payload)
+		return resp, app.WrapGoogleClientError(cli, err)
 	}
 	getGoogleReactionConversation = func(a *app.App, conversationID string) (*gmproto.Conversation, error) {
 		cli := a.GetClient()
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.GetConversation(context.Background(), conversationID)
+		conv, err := cli.GM.GetConversation(context.Background(), conversationID)
+		return conv, app.WrapGoogleClientError(cli, err)
 	}
 )
 

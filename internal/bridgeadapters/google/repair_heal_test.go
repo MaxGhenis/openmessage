@@ -1,6 +1,7 @@
 package google
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -164,6 +165,305 @@ func TestStaleGenerationAuthExpiredDoesNotAffectNewGeneration(t *testing.T) {
 	if snap := h.supervisor.Snapshot(); snap.State != bridge.StateOnline || snap.Generation != 2 {
 		t.Fatalf("generation 2 snapshot = %+v, want StateOnline at generation 2", snap)
 	}
+}
+
+type blocking401OperationClient struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blocking401OperationClient) blockAndFail() error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return errors.New("HTTP 401: invalid authentication credentials")
+}
+
+func (c *blocking401OperationClient) GetConversation(context.Context, string) (*gmproto.Conversation, error) {
+	return &gmproto.Conversation{ConversationID: "conv-1"}, nil
+}
+
+func (c *blocking401OperationClient) SendMessage(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	return nil, c.blockAndFail()
+}
+
+func (c *blocking401OperationClient) UploadMedia(context.Context, []byte, string, string) (*gmproto.MediaContent, error) {
+	return &gmproto.MediaContent{MediaID: "media-1"}, nil
+}
+
+func (c *blocking401OperationClient) SendReaction(context.Context, *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error) {
+	return nil, c.blockAndFail()
+}
+
+func (c *blocking401OperationClient) MarkRead(context.Context, string, string) error {
+	return c.blockAndFail()
+}
+
+func (c *blocking401OperationClient) DownloadMedia(context.Context, string, []byte) ([]byte, string, error) {
+	return nil, "", c.blockAndFail()
+}
+
+func TestOldClientOperations401DoNotDropRepairedGeneration(t *testing.T) {
+	runOldClientCase := func(t *testing.T, name string, invoke func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			h := newRepairHealHarness(t)
+			h.start(t)
+
+			oldCli := h.host.GetClient()
+			if oldCli == nil {
+				t.Fatal("expected generation 1 client")
+			}
+			op := &blocking401OperationClient{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- invoke(h, oldCli, op)
+			}()
+			select {
+			case <-op.started:
+			case <-time.After(repairHealTimeout):
+				t.Fatalf("%s never entered generation 1 client call", name)
+			}
+
+			// Generation 1 fails auth and heals into generation 2 while the old operation is in flight.
+			h.transport(0).emit(&events.PingFailed{
+				ErrorCount: 1,
+				Error:      errors.New("HTTP 401 Unauthorized"),
+			})
+			h.awaitHealed(t, 0)
+
+			// Now let the in-flight operation on oldCli finish with HTTP 401.
+			close(op.release)
+			select {
+			case err := <-errCh:
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded on 401", name)
+				}
+			case <-time.After(repairHealTimeout):
+				t.Fatalf("%s did not return after release", name)
+			}
+
+			// Generation 2 must remain healthy and online.
+			time.Sleep(15 * time.Millisecond)
+			if snap := h.supervisor.Snapshot(); snap.State != bridge.StateOnline || snap.Generation != 2 {
+				t.Fatalf("%s old-client 401 dropped generation 2: %+v", name, snap)
+			}
+			if status := h.host.GoogleStatus(); !status.Connected || status.AuthExpired {
+				t.Fatalf("%s old-client 401 mutated generation 2 status: %+v", name, status)
+			}
+		})
+	}
+
+	runOldClientCase(t, "SendText", func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error {
+		prev := textSendClientFor
+		textSendClientFor = func(cli *client.Client) textSendClient {
+			if cli == oldCli {
+				return op
+			}
+			return prev(cli)
+		}
+		defer func() { textSendClientFor = prev }()
+		_, err := h.adapter.SendText(context.Background(), bridge.TextRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Body:         "hello",
+			RequestID:    "req-text",
+		})
+		return err
+	})
+
+	runOldClientCase(t, "SendMedia", func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error {
+		prev := mediaSendClientFor
+		mediaSendClientFor = func(cli *client.Client) mediaSendClient {
+			if cli == oldCli {
+				return op
+			}
+			return prev(cli)
+		}
+		defer func() { mediaSendClientFor = prev }()
+		_, err := h.adapter.SendMedia(context.Background(), bridge.MediaRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Reader:       bytes.NewReader([]byte("img")),
+			Size:         3,
+			Filename:     "a.png",
+			MIME:         "image/png",
+			RequestID:    "req-media",
+		})
+		return err
+	})
+
+	runOldClientCase(t, "SendReaction", func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error {
+		prev := reactionSendClientFor
+		reactionSendClientFor = func(cli *client.Client) reactionSendClient {
+			if cli == oldCli {
+				return op
+			}
+			return prev(cli)
+		}
+		defer func() { reactionSendClientFor = prev }()
+		_, err := h.adapter.SendReaction(context.Background(), bridge.ReactionRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Target:       bridge.MessageRef{RemoteID: "msg-1"},
+			Emoji:        "👍",
+			Action:       bridge.ReactionAdd,
+			RequestID:    "req-react",
+		})
+		return err
+	})
+
+	runOldClientCase(t, "MarkRead", func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error {
+		prev := readSendClientFor
+		readSendClientFor = func(cli *client.Client) readSendClient {
+			if cli == oldCli {
+				return op
+			}
+			return prev(cli)
+		}
+		defer func() { readSendClientFor = prev }()
+		return h.adapter.MarkRead(context.Background(), bridge.ReadReceiptRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Messages:     []bridge.MessageRef{{RemoteID: "msg-1"}},
+		})
+	})
+
+	runOldClientCase(t, "DownloadMedia", func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error {
+		prev := downloadClientFor
+		downloadClientFor = func(cli *client.Client) downloadClient {
+			if cli == oldCli {
+				return op
+			}
+			return prev(cli)
+		}
+		defer func() { downloadClientFor = prev }()
+		_, err := h.adapter.DownloadMedia(context.Background(), "google-primary", bridge.MediaRef{
+			Opaque: []byte(`{"v":1,"media_id":"m-1","decryption_key":"0011"}`),
+		})
+		return err
+	})
+}
+
+type connectHookTransport struct {
+	*fakeTransport
+	onConnect func(ctx context.Context) error
+}
+
+func (c *connectHookTransport) Connect(ctx context.Context) error {
+	if c.onConnect != nil {
+		return c.onConnect(ctx)
+	}
+	return c.fakeTransport.Connect(ctx)
+}
+
+func TestStartRegistersAuthObserverBeforeConnectAndClearsOnError(t *testing.T) {
+	t.Run("401 during Connect still triggers repair when Connect returns nil", func(t *testing.T) {
+		h := newRepairHealHarness(t)
+		var firstAttempt atomicBool
+		h.adapter.newClient = func() (*client.Client, transportClient, error) {
+			ft := &fakeTransport{}
+			h.mu.Lock()
+			h.transports = append(h.transports, ft)
+			h.mu.Unlock()
+			legacy, err := client.NewFromSessionWithOptions(
+				&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+				zerolog.Nop(),
+				client.ClientOptions{
+					TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+						return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusUnauthorized,
+								Status:     "401 Unauthorized",
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						})
+					},
+				},
+			)
+			if err != nil {
+				t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+			}
+			if firstAttempt.swap(true) == false {
+				return legacy, &connectHookTransport{
+					fakeTransport: ft,
+					onConnect: func(ctx context.Context) error {
+						// Fire an RPC 401 before Connect returns.
+						_ = legacy.GM.SetActiveSession(ctx)
+						return nil
+					},
+				}, nil
+			}
+			return legacy, ft, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), repairHealTimeout)
+		defer cancel()
+		if err := h.supervisor.Start(ctx, bridge.StartRequest{}); err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		h.awaitHealed(t, 0)
+	})
+
+	t.Run("Connect error clears auth observer", func(t *testing.T) {
+		host := newTestApp(t)
+		a := New("google-primary", host, func() bool { return true })
+		var captured *client.Client
+		ft := &fakeTransport{connectErr: errors.New("connect failed")}
+		a.newClient = func() (*client.Client, transportClient, error) {
+			var err error
+			captured, err = client.NewFromSessionWithOptions(
+				&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+				zerolog.Nop(),
+				client.ClientOptions{
+					TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+						return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusUnauthorized,
+								Status:     "401 Unauthorized",
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						})
+					},
+				},
+			)
+			if err != nil {
+				t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+			}
+			return captured, ft, nil
+		}
+		_, err := a.Start(context.Background(), bridge.StartRequest{AccountID: "google-primary", Generation: 1}, nil)
+		if err == nil {
+			t.Fatal("expected Start() error on Connect failure")
+		}
+		if captured == nil {
+			t.Fatal("expected client to be constructed")
+		}
+		// Observer must have been cleared on Connect error so post-Connect 401s do not fire.
+		if err := captured.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		captured.SetOnAuthExpired(nil)
+		if host.GoogleStatus().AuthExpired {
+			t.Fatal("cleared auth observer still marked host auth_expired after Connect error")
+		}
+	})
+}
+
+type atomicBool struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (b *atomicBool) swap(n bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	prev := b.v
+	b.v = n
+	return prev
 }
 
 // repairHealHarness wires one real Adapter to one real Supervisor on the wall

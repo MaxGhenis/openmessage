@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/client"
 )
 
 var (
@@ -44,6 +46,7 @@ type GoogleHistoryIngress interface {
 // stored in the legacy store exactly as before and then offered to v2.
 type googleCatchUp struct {
 	app      *App
+	cli      *client.Client
 	gm       GMClient
 	token    any
 	reason   string
@@ -85,11 +88,25 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 	}
 	return &googleCatchUp{
 		app:     a,
+		cli:     cli,
 		gm:      newFailFastGMClient(newRealGMClient(cli.GM)),
 		token:   cli.GM,
 		reason:  reason,
 		history: history,
 	}
+}
+
+func (c *googleCatchUp) handleAuthExpiredError(err error) bool {
+	if c == nil || c.app == nil {
+		return false
+	}
+	if c.cli != nil {
+		return c.app.HandleGoogleAuthExpiredErrorForClient(c.cli, err)
+	}
+	if c.token != nil && !c.app.backfillClientStillCurrent(c.token) {
+		return IsGoogleAuthExpiredError(err)
+	}
+	return c.app.HandleGoogleAuthExpiredError(err)
 }
 
 func (c *googleCatchUp) stillCurrent() bool {

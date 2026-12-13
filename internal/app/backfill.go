@@ -54,8 +54,14 @@ func orphanContactDiscoveryEnabled() bool {
 	}
 }
 
-func (a *App) abortBackfillForGoogleAuthError(progress *BackfillProgress, err error, phase, detail string) bool {
-	if !a.HandleGoogleAuthExpiredError(err) {
+func (a *App) abortBackfillForGoogleAuthError(catchUp *googleCatchUp, progress *BackfillProgress, err error, phase, detail string) bool {
+	handled := false
+	if catchUp != nil {
+		handled = catchUp.handleAuthExpiredError(err)
+	} else {
+		handled = a.HandleGoogleAuthExpiredError(err)
+	}
+	if !handled {
 		return false
 	}
 	if progress != nil && detail != "" {
@@ -84,7 +90,7 @@ func (a *App) Backfill() error {
 	resp, err := catchUp.gm.ListConversationsWithCursor(100, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "backfill", gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
-		a.HandleGoogleAuthExpiredError(err)
+		catchUp.handleAuthExpiredError(err)
 		return fmt.Errorf("list conversations: %w", err)
 	}
 
@@ -102,7 +108,7 @@ func (a *App) Backfill() error {
 
 		msgResp, err := catchUp.gm.FetchMessages(conv.GetConversationID(), 20, nil)
 		if err != nil {
-			if a.HandleGoogleAuthExpiredError(err) {
+			if catchUp.handleAuthExpiredError(err) {
 				return fmt.Errorf("fetch messages %s: %w", conv.GetConversationID(), err)
 			}
 			a.Logger.Warn().Err(err).Str("conv_id", conv.GetConversationID()).Msg("Failed to fetch messages")
@@ -327,7 +333,7 @@ func (a *App) paginateFolder(
 		resp, err := catchUp.gm.ListConversationsWithCursor(100, folder, cursor)
 		a.recordGoogleListPull(catchUp.token, catchUp.reason, folder, cursor == nil, resp, err)
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "folders", fmt.Sprintf("list %s: %v", folder.String(), err)) {
+			if a.abortBackfillForGoogleAuthError(catchUp, &a.BackfillProgress, err, "folders", fmt.Sprintf("list %s: %v", folder.String(), err)) {
 				return found, true
 			}
 			a.Logger.Error().Err(err).Str("folder", folder.String()).Msg("Deep backfill: list conversations failed")
@@ -461,7 +467,7 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 		resp, err := catchUp.gm.FetchMessages(convID, 50, cursor)
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
+			if a.abortBackfillForGoogleAuthError(catchUp, catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
 				return total, true, err
 			}
 			a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Deep backfill: fetch messages failed")
@@ -633,7 +639,7 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 	}
 	contactsResp, err := catchUp.gm.ListContacts()
 	if err != nil {
-		if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "contacts", fmt.Sprintf("list contacts: %v", err)) {
+		if a.abortBackfillForGoogleAuthError(catchUp, &a.BackfillProgress, err, "contacts", fmt.Sprintf("list contacts: %v", err)) {
 			return true
 		}
 		a.Logger.Warn().Err(err).Msg("Deep backfill: list contacts failed")
@@ -666,7 +672,7 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 			},
 		})
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "contacts", fmt.Sprintf("get or create conversation %s: %v", phone, err)) {
+			if a.abortBackfillForGoogleAuthError(catchUp, &a.BackfillProgress, err, "contacts", fmt.Sprintf("get or create conversation %s: %v", phone, err)) {
 				return true
 			}
 			a.Logger.Debug().Err(err).Str("phone", phone).Msg("Deep backfill: GetOrCreateConversation failed for contact")
@@ -719,7 +725,7 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 	})
 	a.recordGoogleLookupPull(catchUp.token, "targeted", convResp.GetConversation(), err)
 	if err != nil {
-		a.HandleGoogleAuthExpiredError(err)
+		catchUp.handleAuthExpiredError(err)
 		return fmt.Errorf("get or create conversation: %w", err)
 	}
 
@@ -776,7 +782,7 @@ func (a *App) reconcileRecentConversations(reason string) {
 	resp, err := catchUp.gm.ListConversationsWithCursor(recentReconcileConversationLimit, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "reconcile:"+reason, gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
-		if a.HandleGoogleAuthExpiredError(err) {
+		if catchUp.handleAuthExpiredError(err) {
 			a.Logger.Warn().Err(err).Str("reason", reason).Msg("Recent reconcile aborted because Google auth expired")
 			return
 		}
@@ -851,7 +857,7 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 
 		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
 		if err != nil {
-			if a.HandleGoogleAuthExpiredError(err) {
+			if catchUp.handleAuthExpiredError(err) {
 				return false, true
 			}
 			// Store what was fetched, as before: a page the phone keeps
@@ -919,7 +925,7 @@ func (a *App) refreshPendingMediaMessageAttempt(convID, messageID string) (bool,
 		}
 		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
 		if err != nil {
-			if a.HandleGoogleAuthExpiredError(err) {
+			if catchUp.handleAuthExpiredError(err) {
 				return false, true
 			}
 			a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Msg("Pending media refresh fetch failed")

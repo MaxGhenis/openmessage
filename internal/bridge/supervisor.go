@@ -925,6 +925,21 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	l.probeTimedOut = false
 	l.clearTimer()
 
+	// A terminal run completion (e.g., an RPC 401 observer retiring the run
+	// while a liveness probe was in flight) wins over a generic probe error or
+	// timeout from the aborted probe.
+	if l.done != nil {
+		select {
+		case err, ok := <-l.done:
+			if !ok {
+				err = nil
+			}
+			l.handleRunDone(err)
+			return
+		default:
+		}
+	}
+
 	if timedOut {
 		if result.err != nil {
 			failure := classifyFailure(result.err, "probe", "probe_failed")

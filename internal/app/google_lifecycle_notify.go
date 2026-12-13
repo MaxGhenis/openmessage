@@ -1,6 +1,10 @@
 package app
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/maxghenis/openmessage/internal/client"
+)
 
 var errGoogleSendsRepeatedlyFailed = errors.New("Google sends repeatedly failed while the phone was responding")
 
@@ -14,6 +18,11 @@ type GoogleLifecycleNotifier interface {
 	// ParkCurrent ends the current generation in a terminal manual-repair
 	// state for a known-dead linked session.
 	ParkCurrent(error) bool
+}
+
+type googleClientLifecycleNotifier interface {
+	GoogleLifecycleNotifier
+	ReportErrorForClient(*client.Client, error) bool
 }
 
 // SetGoogleLifecycleNotifier installs the lifecycle owner notified by every
@@ -36,6 +45,20 @@ func (a *App) reportGoogleLifecycleError(err error) {
 	if notifier := a.googleLifecycle(); notifier != nil {
 		notifier.ReportError(err)
 	}
+}
+
+func (a *App) reportGoogleLifecycleErrorForClient(cli *client.Client, err error) {
+	notifier := a.googleLifecycle()
+	if notifier == nil {
+		return
+	}
+	if cli != nil {
+		if clientNotifier, ok := notifier.(googleClientLifecycleNotifier); ok {
+			clientNotifier.ReportErrorForClient(cli, err)
+			return
+		}
+	}
+	notifier.ReportError(err)
 }
 
 func (a *App) markGoogleNeedsRepairAndPark(err error) {

@@ -270,11 +270,8 @@ func (a *Adapter) SendText(
 	ctx context.Context,
 	req bridge.TextRequest,
 ) (bridge.SendResult, error) {
-	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return bridge.SendResult{}, notConnectedTextError()
-	}
-	cli := a.host.GetClient()
-	if cli == nil || cli.GM == nil {
+	cli, targetRun := a.activeClientRun()
+	if cli == nil {
 		return bridge.SendResult{}, notConnectedTextError()
 	}
 	transport := textSendClientFor(cli)
@@ -302,7 +299,8 @@ func (a *Adapter) SendText(
 
 	conversation, err := a.getConversationBounded(callCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
-		failure := a.classifyTextTransportError(
+		failure := a.classifyTextTransportErrorForRun(
+			targetRun,
 			fmt.Errorf("get Google conversation: %w", err),
 			"google_conversation_get_failed",
 			bridge.DispatchNotCalled,
@@ -316,7 +314,8 @@ func (a *Adapter) SendText(
 		return bridge.SendResult{}, preDispatchTextError("google_text_context_done", err)
 	}
 	if conversation == nil {
-		failure := a.classifyTextTransportError(
+		failure := a.classifyTextTransportErrorForRun(
+			targetRun,
 			errors.New("get Google conversation: transport returned no conversation"),
 			"google_conversation_get_failed",
 			bridge.DispatchNotCalled,
@@ -341,7 +340,8 @@ func (a *Adapter) SendText(
 	)
 	response, err := transport.SendMessage(callCtx, payload)
 	if err != nil {
-		failure := a.classifyTextTransportError(
+		failure := a.classifyTextTransportErrorForRun(
+			targetRun,
 			fmt.Errorf("send Google text: %w", err),
 			"google_text_send_failed",
 			"",
@@ -349,7 +349,8 @@ func (a *Adapter) SendText(
 		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
 	if response == nil {
-		failure := a.classifyTextTransportError(
+		failure := a.classifyTextTransportErrorForRun(
+			targetRun,
 			errors.New("send Google text: transport returned no response"),
 			"google_text_send_failed",
 			"",
@@ -384,11 +385,8 @@ func (a *Adapter) SendReaction(
 	ctx context.Context,
 	req bridge.ReactionRequest,
 ) (bridge.SendResult, error) {
-	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return bridge.SendResult{}, notConnectedReactionError()
-	}
-	cli := a.host.GetClient()
-	if cli == nil || cli.GM == nil {
+	cli, targetRun := a.activeClientRun()
+	if cli == nil {
 		return bridge.SendResult{}, notConnectedReactionError()
 	}
 	transport := reactionSendClientFor(cli)
@@ -417,6 +415,7 @@ func (a *Adapter) SendReaction(
 	conversation, err := a.getConversationBounded(callCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyReactionTransportError(
+			targetRun,
 			fmt.Errorf("get Google conversation: %w", err),
 			"google_conversation_get_failed",
 			bridge.DispatchNotCalled,
@@ -431,6 +430,7 @@ func (a *Adapter) SendReaction(
 	}
 	if conversation == nil {
 		failure := a.classifyReactionTransportError(
+			targetRun,
 			errors.New("get Google conversation: transport returned no conversation"),
 			"google_conversation_get_failed",
 			bridge.DispatchNotCalled,
@@ -450,6 +450,7 @@ func (a *Adapter) SendReaction(
 	response, err := transport.SendReaction(callCtx, payload)
 	if err != nil {
 		failure := a.classifyReactionTransportError(
+			targetRun,
 			fmt.Errorf("send Google reaction: %w", err),
 			"google_reaction_send_failed",
 			"",
@@ -504,11 +505,8 @@ func (a *Adapter) SendReaction(
 // MarkRead advances the remote Google Messages read cursor through the
 // connected libgm client retained by the lifecycle-owned App generation.
 func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
-	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return notConnectedReadError()
-	}
-	cli := a.host.GetClient()
-	if cli == nil || cli.GM == nil {
+	cli, targetRun := a.activeClientRun()
+	if cli == nil {
 		return notConnectedReadError()
 	}
 	transport := readSendClientFor(cli)
@@ -546,6 +544,7 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			err = fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
 		}
 		failure := a.classifyReadTransportError(
+			targetRun,
 			fmt.Errorf("mark Google conversation read: %w", err),
 			"google_mark_read_failed",
 		)
@@ -569,11 +568,8 @@ func (a *Adapter) DownloadMedia(
 	accountID string,
 	ref bridge.MediaRef,
 ) (bridge.MediaStream, error) {
-	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return bridge.MediaStream{}, notConnectedDownloadError()
-	}
-	cli := a.host.GetClient()
-	if cli == nil || cli.GM == nil {
+	cli, targetRun := a.activeClientRun()
+	if cli == nil {
 		return bridge.MediaStream{}, notConnectedDownloadError()
 	}
 	transport := downloadClientFor(cli)
@@ -597,6 +593,7 @@ func (a *Adapter) DownloadMedia(
 	data, transportMIME, err := transport.DownloadMedia(ctx, decoded.mediaID, decoded.key)
 	if err != nil {
 		return bridge.MediaStream{}, a.classifyDownloadTransportError(
+			targetRun,
 			fmt.Errorf("download Google media: %w", err),
 			"google_media_download_failed",
 		)
@@ -619,11 +616,8 @@ func (a *Adapter) SendMedia(
 	ctx context.Context,
 	req bridge.MediaRequest,
 ) (bridge.SendResult, error) {
-	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return bridge.SendResult{}, notConnectedMediaError()
-	}
-	cli := a.host.GetClient()
-	if cli == nil || cli.GM == nil {
+	cli, targetRun := a.activeClientRun()
+	if cli == nil {
 		return bridge.SendResult{}, notConnectedMediaError()
 	}
 	transport := mediaSendClientFor(cli)
@@ -684,6 +678,7 @@ func (a *Adapter) SendMedia(
 	cancelLookup()
 	if err != nil {
 		failure := a.classifyMediaTransportError(
+			targetRun,
 			fmt.Errorf("get Google conversation: %w", err),
 			"google_conversation_get_failed",
 			bridge.DispatchNotCalled,
@@ -693,6 +688,7 @@ func (a *Adapter) SendMedia(
 	a.phoneAnswered(req.RequestID)
 	if conversation == nil {
 		failure := a.classifyMediaTransportError(
+			targetRun,
 			errors.New("get Google conversation: transport returned no conversation"),
 			"google_conversation_get_failed",
 			bridge.DispatchNotCalled,
@@ -723,6 +719,7 @@ func (a *Adapter) SendMedia(
 	}
 	if err != nil {
 		failure := a.classifyMediaTransportError(
+			targetRun,
 			fmt.Errorf("upload Google media: %w", err),
 			"google_media_upload_failed",
 			bridge.DispatchNotCalled,
@@ -731,6 +728,7 @@ func (a *Adapter) SendMedia(
 	}
 	if media == nil {
 		failure := a.classifyMediaTransportError(
+			targetRun,
 			errors.New("upload Google media: transport returned no media"),
 			"google_media_upload_failed",
 			bridge.DispatchNotCalled,
@@ -755,6 +753,7 @@ func (a *Adapter) SendMedia(
 	cancelSend()
 	if err != nil {
 		failure := a.classifyMediaTransportError(
+			targetRun,
 			fmt.Errorf("send Google media: %w", err),
 			"google_media_send_failed",
 			"",
@@ -763,6 +762,7 @@ func (a *Adapter) SendMedia(
 	}
 	if response == nil {
 		failure := a.classifyMediaTransportError(
+			targetRun,
 			errors.New("send Google media: transport returned no response"),
 			"google_media_send_failed",
 			"",
@@ -808,6 +808,7 @@ func (a *Adapter) SendMedia(
 		cancelCaption()
 		if err != nil {
 			failure := a.classifyMediaTransportError(
+				targetRun,
 				fmt.Errorf("send Google media caption: %w", err),
 				"google_caption_send_failed",
 				"",
@@ -820,6 +821,7 @@ func (a *Adapter) SendMedia(
 		}
 		if captionResponse == nil {
 			failure := a.classifyMediaTransportError(
+				targetRun,
 				errors.New("send Google media caption: transport returned no response"),
 				"google_caption_send_failed",
 				"",
@@ -872,9 +874,18 @@ func (a *Adapter) classifyTextTransportError(
 	fingerprint string,
 	dispatch bridge.DispatchCertainty,
 ) bridge.OpError {
+	return a.classifyTextTransportErrorForRun(a.currentRun(), err, fingerprint, dispatch)
+}
+
+func (a *Adapter) classifyTextTransportErrorForRun(
+	targetRun *run,
+	err error,
+	fingerprint string,
+	dispatch bridge.DispatchCertainty,
+) bridge.OpError {
 	failure := a.classifyTransportError(err, "send_text", fingerprint)
 	failure.Dispatch = dispatch
-	a.reportIfAuthIndicting(failure)
+	reportRunIfAuthIndicting(targetRun, failure)
 	return failure
 }
 
@@ -899,13 +910,14 @@ func preDispatchReactionError(fingerprint string, cause error) bridge.OpError {
 }
 
 func (a *Adapter) classifyReactionTransportError(
+	targetRun *run,
 	err error,
 	fingerprint string,
 	dispatch bridge.DispatchCertainty,
 ) bridge.OpError {
 	failure := a.classifyTransportError(err, "send_reaction", fingerprint)
 	failure.Dispatch = dispatch
-	a.reportIfAuthIndicting(failure)
+	reportRunIfAuthIndicting(targetRun, failure)
 	return failure
 }
 
@@ -929,13 +941,13 @@ func preDispatchReadError(fingerprint string, cause error) bridge.OpError {
 	}
 }
 
-func (a *Adapter) classifyReadTransportError(err error, fingerprint string) bridge.OpError {
+func (a *Adapter) classifyReadTransportError(targetRun *run, err error, fingerprint string) bridge.OpError {
 	failure := a.classifyTransportError(err, "mark_read", fingerprint)
 	// Deliberate idempotent-read divergence: even after libgm's transport call,
 	// repeating a read receipt is harmless, so failures stay retryable as
 	// DispatchNotCalled instead of becoming uncertain like text/media sends.
 	failure.Dispatch = bridge.DispatchNotCalled
-	a.reportIfAuthIndicting(failure)
+	reportRunIfAuthIndicting(targetRun, failure)
 	return failure
 }
 
@@ -957,12 +969,12 @@ func preDownloadError(fingerprint string, cause error) bridge.OpError {
 	}
 }
 
-func (a *Adapter) classifyDownloadTransportError(err error, fingerprint string) bridge.OpError {
+func (a *Adapter) classifyDownloadTransportError(targetRun *run, err error, fingerprint string) bridge.OpError {
 	failure := a.classifyTransportError(err, "download_media", fingerprint)
 	// Downloads are idempotent reads. The media service simply retries on a
 	// later request, so the send-path Dispatch certainty does not apply here.
 	failure.Dispatch = ""
-	a.reportIfAuthIndicting(failure)
+	reportRunIfAuthIndicting(targetRun, failure)
 	return failure
 }
 
@@ -987,29 +999,31 @@ func preDispatchMediaError(fingerprint string, cause error) bridge.OpError {
 }
 
 func (a *Adapter) classifyMediaTransportError(
+	targetRun *run,
 	err error,
 	fingerprint string,
 	dispatch bridge.DispatchCertainty,
 ) bridge.OpError {
 	failure := a.classifyTransportError(err, "send_media", fingerprint)
 	failure.Dispatch = dispatch
-	a.reportIfAuthIndicting(failure)
+	reportRunIfAuthIndicting(targetRun, failure)
 	return failure
 }
 
-// reportIfAuthIndicting forwards only failures that indict the session itself
-// (credential expiry / reauth / upgrade-required) to the lifecycle owner, where
-// the supervisor routes them to repair or park — the C4 notify-on-auth-expiry
-// contract. Plain transient send failures must never retire a healthy receive
-// generation (the C4/C5/C6 lesson): a malformed conversation or media-server
-// hiccup retrying every ~5s would otherwise bounce the Google connection
-// indefinitely — the over-reconnect throttle vector the runbook warns about.
-func (a *Adapter) reportIfAuthIndicting(failure bridge.OpError) {
+// reportRunIfAuthIndicting forwards only failures that indict the session itself
+// (credential expiry / reauth / upgrade-required) to the captured run's
+// lifecycle owner, where the supervisor routes them to repair or park — the C4
+// notify-on-auth-expiry contract. Plain transient send failures must never
+// retire a healthy receive generation (the C4/C5/C6 lesson): a malformed
+// conversation or media-server hiccup retrying every ~5s would otherwise bounce
+// the Google connection indefinitely — the over-reconnect throttle vector the
+// runbook warns about.
+func reportRunIfAuthIndicting(targetRun *run, failure bridge.OpError) {
 	switch failure.Class {
 	case bridge.FailureCredentialsExpired,
 		bridge.FailureReauthRequired,
 		bridge.FailureUpgradeRequired:
-		a.ReportError(failure)
+		targetRun.reportError(failure)
 	}
 }
 
