@@ -1,3 +1,5 @@
+const fs = require('node:fs');
+const { isDeepStrictEqual } = require('node:util');
 const vm = require('node:vm');
 const assert = require('node:assert');
 
@@ -159,21 +161,49 @@ class Database {
   }
 }
 
+// Signal's addon always opens read/write with CREATE. On Linux, where
+// Signal Desktop is usually closed during an import, only give it a copy in
+// the helper's private directory. SQLite rebuilds -shm from the WAL. macOS
+// reads the running app's database in place every poll, as before.
+function snapshot(source) {
+  const destination = __filename + '.sqlite';
+  const suffixes = ['', '-wal', '-journal'];
+  function state(suffix) {
+    const file = fs.statSync(source + suffix, { bigint: true, throwIfNoEntry: suffix === '' });
+    if (!file) return null;
+    if (!file.isFile()) throw new Error('Expected a regular Signal database file');
+    return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs];
+  }
+
+  const before = suffixes.map(state);
+  const flags = fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE;
+  suffixes.forEach((suffix, i) => {
+    if (before[i]) fs.copyFileSync(source + suffix, destination + suffix, flags);
+  });
+  if (!isDeepStrictEqual(before, suffixes.map(state))) {
+    throw new Error('Signal Desktop database changed during copy. Retry with Signal Desktop closed.');
+  }
+  return destination;
+}
+
 function main() {
-  const [dbPath, sqlKey, addonPath, sinceArg] = process.argv.slice(2);
-  if (!dbPath || !sqlKey || !addonPath) {
-    throw new Error('usage: signal_desktop_export.cjs <db-path> <sql-key> <addon-path> [since-ms]');
+  const [dbPath, addonPath, sinceArg] = process.argv.slice(2);
+  if (!dbPath || !addonPath) {
+    throw new Error('usage: signal_desktop_export.cjs <db-path> <addon-path> [since-ms] < sql-key');
+  }
+  const sqlKey = fs.readFileSync(0, 'utf8').trim();
+  if (!/^[0-9a-f]+$/i.test(sqlKey)) {
+    throw new Error("Signal Desktop's database key is missing or is not hex");
   }
   const addon = loadAddon(addonPath);
   global.__signalSqlAddon = addon;
 
   const sinceMS = Number.parseInt(sinceArg || '0', 10) || 0;
-  const db = new Database(addon, dbPath);
+  const source = process.env.OPENMESSAGE_SIGNAL_DB_SNAPSHOT === '1' ? snapshot(dbPath) : dbPath;
+  const db = new Database(addon, source);
   try {
     db.pragma(`key = "x'${sqlKey}'"`);
-    db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = FULL');
-    db.pragma('foreign_keys = ON');
+    db.pragma('query_only = ON');
     db.initTokenizer();
 
     const conversations = db.prepare(`
@@ -200,12 +230,12 @@ function main() {
         m.conversationId AS conversation_id,
         m.type AS type,
         COALESCE(m.body, '') AS body,
-        COALESCE(m.sent_at, 0) AS sent_at,
-        COALESCE(m.received_at, 0) AS received_at,
+        CASE WHEN typeof(m.sent_at) IN ('integer','real') THEN CAST(m.sent_at AS INTEGER) ELSE 0 END AS sent_at,
+        CASE WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END AS received_at,
         COALESCE(m.source, '') AS source,
         COALESCE(m.sourceServiceId, '') AS source_service_id,
-        COALESCE(json_extract(m.json, '$.quote'), '') AS quote_json,
-        COALESCE(json_extract(m.json, '$.reactions'), '') AS reactions_json,
+        CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.quote') END, '') AS TEXT) AS quote_json,
+        CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.reactions') END, '') AS TEXT) AS reactions_json,
         COALESCE(a.contentType, '') AS content_type,
         COALESCE(a.path, '') AS attachment_path,
         COALESCE(a.fileName, '') AS file_name,
@@ -266,10 +296,11 @@ function main() {
             `
         ).all();
 
-    process.stdout.write(JSON.stringify({ conversations, messages }));
+    return { conversations, messages };
   } finally {
     db.close();
   }
 }
 
-main();
+const archive = main();
+process.stdout.write(JSON.stringify(archive));

@@ -57,7 +57,7 @@ func stubSignalDesktopExport(t *testing.T, exported signalDesktopExport) string 
 		signalDesktopSQLKeyFn = originalSQLKey
 		writeSignalDesktopHelperFn = originalWriteHelper
 	})
-	runSignalDesktopHelper = func(context.Context, string, string, ...string) ([]byte, error) { return raw, nil }
+	runSignalDesktopHelper = func(context.Context, string, string, string, ...string) ([]byte, error) { return raw, nil }
 	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
 	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
 	signalDesktopSQLKeyFn = func(string) (string, error) { return "deadbeef", nil }

@@ -1,0 +1,595 @@
+//go:build unix
+
+package importer
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha1"
+	"database/sql"
+	"encoding/hex"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/pbkdf2"
+
+	"github.com/maxghenis/openmessage/internal/db"
+)
+
+// linuxSignalHome makes the importer act as on Linux, with an empty home.
+func linuxSignalHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	original := signalDesktopGOOS
+	t.Cleanup(func() { signalDesktopGOOS = original })
+	signalDesktopGOOS = "linux"
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", "")
+	return home
+}
+
+func writeSignalTestFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
+	// The helper stands in for node and writes down which database it got.
+	run := func(t *testing.T) (opened string, err error) {
+		out := filepath.Join(t.TempDir(), "opened")
+		importer, store := newSignalDesktopHelperRun(t, `printf '%s' "$1" > '`+out+"'\nprintf '{}'\n")
+		importer.SupportDir = ""
+		_, err = importer.ImportFromDB(store)
+		got, _ := os.ReadFile(out)
+		return string(got), err
+	}
+
+	for _, profile := range []string{
+		"xdg/Signal",
+		".config/Signal",
+		".config/Signal Beta",
+		".config/Signal AppImage",
+		".var/app/org.signal.Signal/config/Signal",
+		".var/app/org.signal.SignalBeta/config/Signal Beta",
+		"snap/signal-desktop/current/.config/Signal",
+		"snap/signal-desktop_work/current/.config/Signal",
+	} {
+		t.Run(profile, func(t *testing.T) {
+			home := linuxSignalHome(t)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+			want := filepath.Join(home, profile, "sql", "db.sqlite")
+			writeSignalTestFile(t, want, "stub", 0o600)
+			if got, err := run(t); err != nil || got != want {
+				t.Fatalf("import opened %q, %v; want %q", got, err, want)
+			}
+		})
+	}
+
+	for _, second := range []string{".config/Signal Work", "snap/signal-desktop_work/current/.config/Signal", ".var/app/org.signal.Signal/config/Signal"} {
+		t.Run("personal and "+second, func(t *testing.T) {
+			home := linuxSignalHome(t)
+			personal, work := filepath.Join(home, ".config/Signal"), filepath.Join(home, second)
+			for _, dir := range []string{personal, work} {
+				writeSignalTestFile(t, filepath.Join(dir, "sql", "db.sqlite"), "stub", 0o600)
+			}
+			// An unreadable second profile still counts.
+			if strings.HasPrefix(second, ".var/") {
+				if err := os.Chmod(work, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(work, 0o700) })
+			}
+			if got, err := run(t); got != "" || err == nil || !strings.Contains(err.Error(), personal) || !strings.Contains(err.Error(), work) {
+				t.Fatalf("import opened %q, %v, want a choice between personal and work profiles", got, err)
+			}
+		})
+	}
+
+	for _, broken := range []string{"xdg/Signal/sql/db.sqlite", "snap"} {
+		t.Run("unavailable "+broken, func(t *testing.T) {
+			home := linuxSignalHome(t)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+			writeSignalTestFile(t, filepath.Join(home, ".var/app/org.signal.Signal/config/Signal/sql/db.sqlite"), "old", 0o600)
+			// A symlink loop fails even for root and is distinct from a missing file.
+			path := filepath.Join(home, broken)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path, path); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := run(t); got != "" || err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "as the path") {
+				t.Fatalf("import opened %q, %v, want discovery failure asking for an explicit path", got, err)
+			}
+		})
+	}
+}
+
+func TestSignalDesktopLinuxAddonPath(t *testing.T) {
+	prebuild := filepath.Join("app.asar.unpacked", "node_modules", "@signalapp", "sqlcipher", "prebuilds")
+
+	for _, layout := range []string{
+		"opt/Signal/resources",
+		"opt/Signal Beta/resources",
+		"usr/lib/signal-desktop/resources",
+		"usr/lib64/signal-desktop/resources",
+		"usr/share/signal-desktop/resources",
+		"usr/local/lib/signal-desktop/resources",
+		"usr/lib/signal-desktop",
+		"usr/share/signal-desktop",
+		"snap/signal-desktop/current/opt/Signal/resources",
+		"snap/signal-desktop/current/usr/lib/signal-desktop/resources",
+		"var/lib/flatpak/app/org.signal.Signal/current/active/files/extra/Signal/resources",
+		"var/lib/flatpak/app/org.signal.Signal/current/active/files/Signal/resources",
+		"home/.local/share/Signal/resources",
+		"home/.local/share/flatpak/app/org.signal.Signal/current/active/files/extra/Signal/resources",
+		"home/.local/share/flatpak/app/org.signal.Signal/current/active/files/Signal/resources",
+	} {
+		t.Run(layout, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(linuxSignalHome(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			addon := func(arch string) string {
+				return filepath.Join(root, layout, prebuild, arch, "@signalapp+sqlcipher.node")
+			}
+			for _, arch := range []string{"linux-x64", "linux-arm64"} {
+				writeSignalTestFile(t, addon(arch), "addon", 0o600)
+			}
+			for goarch, arch := range map[string]string{"amd64": "linux-x64", "arm64": "linux-arm64"} {
+				got, err := findSignalDesktopLinuxAddon(root, filepath.Join(root, "home"), goarch)
+				if err != nil || got != addon(arch) {
+					t.Fatalf("addon for %s = %q, %v, want %q", goarch, got, err, addon(arch))
+				}
+			}
+		})
+	}
+
+	t.Run("makes a relative override absolute", func(t *testing.T) {
+		// node would look a bare name up in /tmp/node_modules, next to the helper.
+		home := linuxSignalHome(t)
+		writeSignalTestFile(t, filepath.Join(home, "addon.node"), "addon", 0o600)
+		t.Chdir(home)
+		t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", "addon.node")
+		got, err := signalDesktopAddonPath()
+		if err != nil || !filepath.IsAbs(got) || filepath.Base(got) != "addon.node" {
+			t.Fatalf("signalDesktopAddonPath() = %q, %v; want an absolute path", got, err)
+		}
+	})
+
+	for name, loosen := range map[string]struct {
+		path string
+		mode os.FileMode
+	}{
+		"file":                  {"a/b/addon.node", 0o666},
+		"folder":                {"a/b", 0o777},
+		"sticky folder":         {"a/b", 0o777 | os.ModeSticky},
+		"group-writable folder": {"a/b", 0o770},
+		"folder above":          {"a", 0o777},
+	} {
+		t.Run("refuses when others can write to the "+name, func(t *testing.T) {
+			home := linuxSignalHome(t)
+			addon := filepath.Join(home, "a", "b", "addon.node")
+			writeSignalTestFile(t, addon, "addon", 0o600)
+			link := filepath.Join(home, "link.node")
+			if err := os.Symlink(addon, link); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", link)
+			if _, err := signalDesktopAddonPath(); err != nil {
+				t.Fatalf("private addon refused: %v", err)
+			}
+			if err := os.Chmod(filepath.Join(home, loosen.path), loosen.mode); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(filepath.Join(home, loosen.path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, group, _ := fileOwner(info); group == 0 && loosen.mode == 0o770 {
+				t.Skip("the test folder belongs to root's group, which is trusted")
+			}
+			if got, err := signalDesktopAddonPath(); err == nil {
+				t.Fatalf("signalDesktopAddonPath() = %q, want a refusal", got)
+			}
+		})
+	}
+}
+
+func TestSignalDesktopAddonRefusesAnotherUsersFile(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root's files are trusted")
+	}
+	addon := filepath.Join(linuxSignalHome(t), "addon.node")
+	writeSignalTestFile(t, addon, "addon", 0o600)
+	if got, err := trustedSignalAddon(addon, os.Getuid()+1); err == nil {
+		t.Fatalf("trustedSignalAddon() = %q for a user who doesn't own the file, want a refusal", got)
+	}
+}
+
+const signalTestKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func encryptSignalTestKey(t *testing.T, prefix, secret string) string {
+	t.Helper()
+	block, err := aes.NewCipher(pbkdf2.Key([]byte(secret), []byte("saltysalt"), 1, 16, sha1.New))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The key is a whole number of blocks, so PKCS7 adds one full block.
+	data := append([]byte(signalTestKey), bytes.Repeat([]byte{aes.BlockSize}, aes.BlockSize)...)
+	cipher.NewCBCEncrypter(block, bytes.Repeat([]byte(" "), aes.BlockSize)).CryptBlocks(data, data)
+	return hex.EncodeToString(append([]byte(prefix), data...))
+}
+
+func TestSignalDesktopLinuxSQLKey(t *testing.T) {
+	const search = `[ "$#" = 7 ] && [ "$1" = search ] && [ "$2" = --all ] && [ "$3" = --unlock ] &&
+		[ "$4" = xdg:schema ] && [ "$5" = chrome_libsecret_os_crypt_password_v2 ] &&
+		[ "$6" = application ] && [ "$7" = Signal ] && `
+	wallet := func(app string) string {
+		return `[ "$#" = 5 ] && [ "$1" = --folder ] && [ "$2" = "` + app + ` Keys" ] &&
+			[ "$3" = --read-password ] && [ "$4" = "` + app + ` Safe Storage" ] &&
+			[ "$5" = "My Vault" ] && printf '%s\n' keyring-secret`
+	}
+	v11 := encryptSignalTestKey(t, "v11", "keyring-secret")
+	// About one wrong secret in 256 leaves valid padding. Find one that does.
+	encrypted, _ := hex.DecodeString(v11)
+	wrong := "wrong-secret"
+	for {
+		if _, err := decryptSignalEncryptedKey(encrypted, []byte(wrong), 1); err == nil {
+			break
+		}
+		wrong += "x"
+	}
+	for name, tc := range map[string]struct {
+		config     string // SECRET: the key encrypted as v11 with the keyring's secret
+		secretTool string
+		kwallet    string
+		wantErr    bool
+	}{
+		"plain key": {config: `{"key":"` + signalTestKey + `"}`},
+		"v10":       {config: `{"encryptedKey":"` + encryptSignalTestKey(t, "v10", "peanuts") + `"}`},
+		"v11 from secret-tool": {
+			config:     `{"encryptedKey":"SECRET","safeStorageBackend":"gnome_libsecret"}`,
+			secretTool: search + `printf '%s\n' 'secret = keyring-secret'`,
+		},
+		"v11 with two matching Signal entries": {
+			config:     `{"encryptedKey":"SECRET","safeStorageBackend":"gnome_libsecret"}`,
+			secretTool: search + `printf '%s\n' '[/login/1]' 'label = Signal' 'secret = ` + wrong + `' '[/login/2]' 'label = Signal' 'secret = keyring-secret'`,
+		},
+		"v11 from KWallet's default wallet": {
+			config:  `{"encryptedKey":"SECRET","safeStorageBackend":"kwallet6"}`,
+			kwallet: wallet("Signal"),
+		},
+		"v11 from KWallet as older versions stored it": {
+			config:  `{"encryptedKey":"SECRET"}`,
+			kwallet: wallet("Chromium"),
+		},
+		"v11 with another app's secret": {
+			config:     `{"encryptedKey":"SECRET"}`,
+			secretTool: search + `printf '%s\n' 'secret = ` + wrong + `'`,
+			wantErr:    true,
+		},
+		"v11 without a keyring": {config: `{"encryptedKey":"SECRET"}`, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := linuxSignalHome(t)
+			writeSignalTestFile(t, filepath.Join(home, ".config", "kwalletrc"), "[Wallet]\nDefault Wallet=My Vault\n", 0o600)
+			bin := filepath.Join(home, "bin")
+			t.Setenv("PATH", bin)
+			for tool, script := range map[string]string{"secret-tool": tc.secretTool, "kwallet-query": tc.kwallet} {
+				if script != "" {
+					writeSignalTestFile(t, filepath.Join(bin, tool), "#!/bin/sh\n"+script+"\n", 0o700)
+				}
+			}
+			config := filepath.Join(home, "config.json")
+			writeSignalTestFile(t, config, strings.Replace(tc.config, "SECRET", v11, 1), 0o600)
+
+			key, err := signalDesktopSQLKey(config)
+			if tc.wantErr {
+				if err == nil || key != "" || strings.Contains(err.Error(), "wrong-secret") || !strings.Contains(err.Error(), "unlock the keyring") {
+					t.Fatalf("signalDesktopSQLKey() = %q, %v; want an error about the keyring", key, err)
+				}
+				return
+			}
+			if err != nil || key != signalTestKey {
+				t.Fatalf("signalDesktopSQLKey() = %q, %v", key, err)
+			}
+		})
+	}
+}
+
+func TestSignalDesktopLinuxRejectsMalformedKeyBeforeKeyring(t *testing.T) {
+	home := linuxSignalHome(t)
+	t.Setenv("PATH", home)
+	for _, tool := range []string{"secret-tool", "kwallet-query"} {
+		writeSignalTestFile(t, filepath.Join(home, tool), "#!/bin/sh\necho \"$0\" >> \"$HOME/calls\"\n", 0o700)
+	}
+	for _, n := range []int{0, 1, aes.BlockSize, 2 * aes.BlockSize, 5*aes.BlockSize - 1} {
+		config := `{"encryptedKey":"` + hex.EncodeToString([]byte("v11")) + strings.Repeat("00", n) + `"}`
+		if key, err := signalDesktopLinuxSQLKey([]byte(config)); err == nil || key != "" {
+			t.Errorf("accepted %d ciphertext bytes", n)
+		}
+	}
+	if calls, err := os.ReadFile(filepath.Join(home, "calls")); !os.IsNotExist(err) {
+		t.Fatalf("keyring calls = %q, %v, want none", calls, err)
+	}
+}
+
+// A locked keyring asks the person for a password. Lookups share one deadline,
+// so an unanswered dialog isn't followed by more, and a KDE user isn't asked
+// about GNOME's keyring.
+func TestSignalDesktopLinuxKeyringLookupsShareOneDeadline(t *testing.T) {
+	original := signalDesktopKeyringTimeout
+	t.Cleanup(func() { signalDesktopKeyringTimeout = original })
+	signalDesktopKeyringTimeout = 2 * time.Second
+
+	home := linuxSignalHome(t)
+	bin, calls := filepath.Join(home, "bin"), filepath.Join(home, "calls")
+	t.Setenv("PATH", bin)
+	for _, tool := range []string{"secret-tool", "kwallet-query"} {
+		// The child keeps the output pipe open after the shell is killed.
+		writeSignalTestFile(t, filepath.Join(bin, tool), "#!/bin/sh\necho "+tool+" >> '"+calls+"'\n/bin/sleep 20\n", 0o700)
+	}
+	config := filepath.Join(home, "config.json")
+	writeSignalTestFile(t, config, `{"safeStorageBackend":"kwallet6","encryptedKey":"`+encryptSignalTestKey(t, "v11", "keyring-secret")+`"}`, 0o600)
+
+	start := time.Now()
+	if _, err := signalDesktopSQLKey(config); err == nil {
+		t.Fatal("signalDesktopSQLKey succeeded with a keyring that never answers")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("gave up after %v, want about 2.5 seconds", elapsed)
+	}
+	if got, _ := os.ReadFile(calls); string(got) != "kwallet-query\n" {
+		t.Fatalf("keyring calls = %q, want one to KWallet", got)
+	}
+}
+
+// Any local user can read another process's arguments.
+func TestSignalDesktopHelperReadsKeyFromStdin(t *testing.T) {
+	out := t.TempDir()
+	importer, store := newSignalDesktopHelperRun(t,
+		`printf '%s' "$*" > '`+out+"/args'\ncat > '"+out+"/stdin'\nprintf '{}'\n")
+	if _, err := importer.ImportFromDB(store); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := os.ReadFile(filepath.Join(out, "args"))
+	stdin, _ := os.ReadFile(filepath.Join(out, "stdin"))
+	if strings.Contains(string(args), "deadbeef") || string(stdin) != "deadbeef" {
+		t.Fatalf("helper got args %q and stdin %q, want the key on stdin only", args, stdin)
+	}
+}
+
+// signalTestAddon answers the helper's addon calls with node's own SQLite.
+const signalTestAddon = `
+const { DatabaseSync } = require('node:sqlite');
+const assert = require('node:assert/strict');
+let closed = false;
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (...args) => {
+  assert.ok(closed, 'database still open during export');
+  setTimeout(() => write(...args), 25);
+};
+module.exports = {
+  databaseOpen(path) {
+    const copied = process.env.OPENMESSAGE_SIGNAL_DB_SNAPSHOT === '1';
+    assert.equal(path === process.argv[2], !copied, copied ? 'opened the original' : 'copied the database');
+    return new DatabaseSync(path);
+  },
+  databaseInitTokenizer(db) {
+    assert.equal(db.prepare('PRAGMA query_only').get().query_only, 1);
+  },
+  databaseClose(db) {
+    db.close();
+    closed = true;
+  },
+  statementNew(db, query, persistent, pluck, bigint, params) {
+    if (query.startsWith('PRAGMA key')) {
+      if (query !== "PRAGMA key = \"x'` + signalTestKey + `'\"") throw new Error('wrong key');
+      query = 'PRAGMA user_version';
+    }
+    if (query.includes('?')) params.push(null);
+    return { statement: db.prepare(query) };
+  },
+  statementStep(native, params) {
+    native.rows ??= native.statement.iterate(...(params ?? []));
+    const { done, value } = native.rows.next();
+    return done ? undefined : [...Object.keys(value), ...Object.values(value)];
+  },
+};
+`
+
+const signalTestSchema = `
+	CREATE TABLE conversations (id TEXT, type TEXT, name TEXT, profileName TEXT, profileFamilyName TEXT,
+		profileFullName TEXT, e164 TEXT, serviceId TEXT, groupId TEXT, members TEXT, active_at INTEGER);
+	CREATE TABLE message_attachments (messageId TEXT, contentType TEXT, path TEXT, fileName TEXT, caption TEXT);
+	INSERT INTO conversations (id, type, profileFullName, e164, active_at) VALUES ('ann', 'private', 'Ann', '+15551230001', 4000);`
+
+const signalTestMessages = `
+	CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at INTEGER, received_at INTEGER,
+		source TEXT, sourceServiceId TEXT, json TEXT);
+	INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
+		('1', 'ann', 'text', 'old row with a nonstandard type', 1000, '{"quote":false}'),
+		('2', 'ann', 'incoming', 'malformed json', 2000, '{broken'),
+		('3', 'ann', 'incoming', 'scalar reactions', 3000, '{"reactions":false}'),
+		('4', 'ann', 'outgoing', 'newest', 4000, '{"reactions":[{"emoji":"x","fromId":"ann"}]}');
+	UPDATE messages SET sent_at = 'bad', received_at = 1000 WHERE id = '1';
+	UPDATE messages SET received_at = 'bad' WHERE id = '4';`
+
+// The last rows of a running or interrupted Desktop are still in the WAL.
+func newSignalDesktopLinuxProfile(t *testing.T, state, schema string) (dbPath string, store *db.Store) {
+	t.Helper()
+	if err := exec.Command("node", "-e", "require('node:sqlite')").Run(); err != nil {
+		t.Skipf("needs node with node:sqlite: %v", err)
+	}
+	home := linuxSignalHome(t)
+	addon := filepath.Join(home, "addon.cjs")
+	writeSignalTestFile(t, addon, signalTestAddon, 0o600)
+	t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", addon)
+
+	profile := filepath.Join(home, ".config", "Signal")
+	dbPath = filepath.Join(profile, "sql", "db.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	live := dbPath
+	if state == "interrupted" {
+		live = filepath.Join(home, "live.sqlite")
+	}
+	desktop, err := sql.Open("sqlite", live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state == "running" {
+		t.Cleanup(func() { desktop.Close() })
+	} else {
+		defer desktop.Close()
+	}
+	desktop.SetMaxOpenConns(1)
+	if _, err := desktop.Exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;" + schema); err != nil {
+		t.Fatal(err)
+	}
+	if state == "interrupted" {
+		for _, suffix := range []string{"", "-wal"} {
+			content, err := os.ReadFile(live + suffix)
+			if err != nil || len(content) == 0 {
+				t.Fatalf("fixture %q: %d bytes, %v", suffix, len(content), err)
+			}
+			writeSignalTestFile(t, dbPath+suffix, string(content), 0o600)
+		}
+	}
+	writeSignalTestFile(t, filepath.Join(profile, "config.json"), `{"key":"`+signalTestKey+`"}`, 0o600)
+
+	store, err = db.New(filepath.Join(home, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return dbPath, store
+}
+
+// The whole path on Linux: find the profile and the addon, read the key, run
+// the embedded helper in node and store the rows.
+func TestSignalDesktopLinuxImportsHistory(t *testing.T) {
+	_, store := newSignalDesktopLinuxProfile(t, "interrupted", signalTestSchema+signalTestMessages)
+	// A newer live message must not narrow the import: no poll on Linux
+	// brings in what it leaves out.
+	if err := store.UpsertMessage(&db.Message{MessageID: "signal:live", ConversationID: "signal:+15551230002",
+		Body: "live", TimestampMS: 9_000_000, SourcePlatform: "signal"}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := (&SignalDesktop{}).ImportFromDB(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ConversationsCreated != 1 || result.MessagesImported != 3 {
+		t.Errorf("result = %+v, want 1 conversation and 3 messages", result)
+	}
+	if len(result.Errors) != 1 || !strings.HasPrefix(result.Errors[0], "message 3:") {
+		t.Errorf("errors = %q, want only message 3", result.Errors)
+	}
+	messages, err := store.GetMessagesByConversation("signal:+15551230001", 10)
+	if err != nil || len(messages) != 3 || messages[0].Body != "newest" || messages[0].Reactions == "" {
+		t.Errorf("stored messages = %+v, %v; want three, the newest with its reaction", messages, err)
+	} else if messages[2].TimestampMS != 1000 {
+		t.Errorf("invalid sent time should fall back to received time, got %d", messages[2].TimestampMS)
+	}
+}
+
+// macOS polls a running Signal Desktop every 30 seconds and reads its
+// database in place, as main does, instead of copying it each time.
+func TestSignalDesktopHelperReadsTheDatabaseInPlaceOnDarwin(t *testing.T) {
+	dbPath, store := newSignalDesktopLinuxProfile(t, "running", signalTestSchema+signalTestMessages)
+	addon := os.Getenv("OPENMESSAGES_SIGNAL_ADDON_PATH")
+	goos, addonFn, keyFn := signalDesktopGOOS, signalDesktopAddonPathFn, signalDesktopSQLKeyFn
+	t.Cleanup(func() { signalDesktopGOOS, signalDesktopAddonPathFn, signalDesktopSQLKeyFn = goos, addonFn, keyFn })
+	signalDesktopGOOS = "darwin"
+	signalDesktopAddonPathFn = func() (string, error) { return addon, nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return signalTestKey, nil }
+
+	result, err := (&SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}).ImportFromDB(store)
+	if err != nil || result.MessagesImported == 0 {
+		t.Fatalf("ImportFromDB = %+v, %v, want messages read from the original file", result, err)
+	}
+}
+
+func TestSignalDesktopHelperLeavesDatabaseUnchanged(t *testing.T) {
+	files := func(t *testing.T, dir string) map[string][]byte {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := make(map[string][]byte)
+		for _, entry := range entries {
+			content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			data[entry.Name()] = content
+		}
+		return data
+	}
+	for _, tc := range []struct {
+		state          string
+		wal, shm, fail bool
+	}{
+		{"closed", false, false, false},
+		{"running", true, true, false},
+		{"interrupted", true, false, false},
+		{"interrupted", true, false, true},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			schema := signalTestSchema
+			if !tc.fail {
+				schema += signalTestMessages
+			}
+			dbPath, store := newSignalDesktopLinuxProfile(t, tc.state, schema)
+			dir := filepath.Dir(dbPath)
+			before := files(t, dir)
+			_, wal := before["db.sqlite-wal"]
+			_, shm := before["db.sqlite-shm"]
+			if len(before["db.sqlite"]) == 0 || wal != tc.wal || shm != tc.shm {
+				t.Fatalf("unexpected fixture: WAL %t, SHM %t", wal, shm)
+			}
+			result, err := (&SignalDesktop{}).ImportFromDB(store)
+			if !maps.EqualFunc(before, files(t, dir), bytes.Equal) {
+				t.Error("import changed the files or their contents in the profile's sql directory")
+			}
+			if tc.fail && (err == nil || !strings.Contains(err.Error(), "no such table: messages")) {
+				t.Fatalf("ImportFromDB: %v, want SQLite's reason", err)
+			}
+			if !tc.fail && (err != nil || result.MessagesImported == 0) {
+				t.Fatalf("ImportFromDB = %+v, %v, want messages", result, err)
+			}
+		})
+	}
+
+	t.Run("removed during key lookup", func(t *testing.T) {
+		dbPath, store := newSignalDesktopLinuxProfile(t, "closed", signalTestSchema)
+		original := signalDesktopSQLKeyFn
+		t.Cleanup(func() { signalDesktopSQLKeyFn = original })
+		signalDesktopSQLKeyFn = func(string) (string, error) {
+			return signalTestKey, os.Remove(dbPath)
+		}
+		if _, err := (&SignalDesktop{}).ImportFromDB(store); err == nil || len(files(t, filepath.Dir(dbPath))) != 0 {
+			t.Fatalf("import must fail without recreating the database: %v", err)
+		}
+	})
+}
