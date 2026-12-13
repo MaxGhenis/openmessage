@@ -5,6 +5,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -306,57 +307,55 @@ func TestLocalImportRunnerSkipsLockedSignalWithoutStallingOtherSyncs(t *testing.
 }
 
 func TestLocalImportRunnerRetriesLockedSignalFullAfterShortDelay(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	var calls int
-	callTimes := make(chan time.Time, 8)
-	runner := &localImportRunner{
-		ctx:           ctx,
-		policy:        app.ParseLocalImportPolicy(""),
-		logger:        zerolog.Nop(),
-		signalAccount: func() (string, bool) { return "+15550100100", true },
-		importSignalFull: func(context.Context, string) (*importer.ImportResult, error) {
-			calls++
-			callTimes <- time.Now()
-			switch calls {
-			case 1:
-				return nil, importer.ErrSignalImportLocked
-			case 2:
-				return &importer.ImportResult{}, nil
-			default:
-				cancel()
-				return &importer.ImportResult{}, nil
-			}
-		},
-	}
+		var calls int
+		var gaps []time.Duration
+		last := time.Now()
+		runner := &localImportRunner{
+			ctx:           ctx,
+			policy:        app.ParseLocalImportPolicy(""),
+			logger:        zerolog.Nop(),
+			signalAccount: func() (string, bool) { return "+15550100100", true },
+			importSignalFull: func(context.Context, string) (*importer.ImportResult, error) {
+				now := time.Now()
+				if calls > 0 {
+					gaps = append(gaps, now.Sub(last))
+				}
+				last = now
+				calls++
+				switch calls {
+				case 1:
+					return nil, importer.ErrSignalImportLocked
+				case 2:
+					return &importer.ImportResult{}, nil
+				default:
+					cancel()
+					return &importer.ImportResult{}, nil
+				}
+			},
+		}
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runner.runSignalFullLoop(0, 250*time.Millisecond, 10*time.Millisecond)
-	}()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runner.runSignalFullLoop(0, signalFullRescanInterval, signalFullLockedRetryDelay)
+		}()
+		<-done
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("runSignalFullLoop did not finish after ctx cancel")
-	}
-
-	close(callTimes)
-	var times []time.Time
-	for ts := range callTimes {
-		times = append(times, ts)
-	}
-	if len(times) != 3 {
-		t.Fatalf("full rescan calls = %d, want 3", len(times))
-	}
-	lockedGap := times[1].Sub(times[0])
-	unlockedGap := times[2].Sub(times[1])
-	if lockedGap >= 150*time.Millisecond {
-		t.Fatalf("locked retry gap = %v, want short retry delay (< 150ms) instead of full interval", lockedGap)
-	}
-	if unlockedGap < 200*time.Millisecond {
-		t.Fatalf("post-success interval gap = %v, want full interval (>= 200ms)", unlockedGap)
-	}
+		if calls != 3 {
+			t.Fatalf("full rescan calls = %d, want 3", calls)
+		}
+		if len(gaps) != 2 {
+			t.Fatalf("recorded gaps = %v, want 2", gaps)
+		}
+		if gaps[0] != signalFullLockedRetryDelay {
+			t.Fatalf("locked retry gap = %v, want %v", gaps[0], signalFullLockedRetryDelay)
+		}
+		if gaps[1] != signalFullRescanInterval {
+			t.Fatalf("post-success interval gap = %v, want %v", gaps[1], signalFullRescanInterval)
+		}
+	})
 }

@@ -92,16 +92,17 @@ func (s *Store) upsertConversation(c *Conversation, preserveNewerRecency bool) e
 	return err
 }
 
-// InsertConversationIfAbsent inserts a legacy conversation only when no row
-// with the same conversation_id exists, preserving existing participants,
-// unread counts, and recency untouched. Reports whether a row was inserted.
-func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func insertConversationIfAbsent(execer sqlExecer, c *Conversation) (bool, error) {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
-	res, err := s.db.Exec(`
+	res, err := execer.Exec(`
 		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 		ON CONFLICT(conversation_id) DO NOTHING
@@ -114,6 +115,13 @@ func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
 		return false, err
 	}
 	return affected > 0, nil
+}
+
+// InsertConversationIfAbsent inserts a legacy conversation only when no row
+// with the same conversation_id exists, preserving existing participants,
+// unread counts, and recency untouched. Reports whether a row was inserted.
+func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
+	return insertConversationIfAbsent(s.db, c)
 }
 
 func (s *Store) GetConversation(id string) (*Conversation, error) {
@@ -178,10 +186,6 @@ func (s *Store) SetConversationSubjectState(id, subjectState string) error {
 
 func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 	return bumpConversationTimestampExec(s.db, id, ts)
-}
-
-type sqlExecer interface {
-	Exec(query string, args ...any) (sql.Result, error)
 }
 
 func bumpConversationTimestampExec(exec sqlExecer, id string, ts int64) error {

@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	iMessageFullRescanInterval   = 30 * time.Minute
-	signalFullInitialDelay       = 2 * time.Minute
-	signalFullRescanInterval     = 30 * time.Minute
-	signalFullLockedRetryDelay   = 2 * time.Minute
+	iMessageFullRescanInterval = 30 * time.Minute
+	signalFullInitialDelay     = 2 * time.Minute
+	signalFullRescanInterval   = 30 * time.Minute
+	signalFullLockedRetryDelay = 2 * time.Minute
 )
 
 type imessageSyncScheduler struct {

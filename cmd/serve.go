@@ -539,13 +539,18 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			Msg("V2 stack enabled")
 	}
 
+	resolveSignalAccount := func() (string, bool) {
+		status := a.SignalStatus()
+		return status.Account, status.Paired
+	}
 	// Keep one persistent SignalDesktop importer per loop so idle 30s/30m ticks
 	// skip snapshotting and spawning Node when Signal Desktop's DB files are unchanged.
 	incrementalSignalImporter := &importer.SignalDesktop{
-		MyName:        identityName,
-		Incremental:   true,
-		SkipUnchanged: true,
-		SkipIfLocked:  true,
+		MyName:         identityName,
+		Incremental:    true,
+		SkipUnchanged:  true,
+		SkipIfLocked:   true,
+		ResolveAccount: resolveSignalAccount,
 	}
 	fullSignalImporter := &importer.SignalDesktop{
 		MyName:           strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
@@ -553,6 +558,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		SkipUnchanged:    true,
 		RetryFailed:      true,
 		SkipIfFileLocked: true,
+		ResolveAccount:   resolveSignalAccount,
 	}
 
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
@@ -569,17 +575,14 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 
 	imessageSync := &imessageSyncScheduler{}
 	localImports := &localImportRunner{
-		ctx:              localImportCtx,
-		policy:           app.LocalImportPolicyFromEnv(),
-		sandboxed:        app.Sandboxed(),
-		isDemo:           isDemo,
-		logger:           logger,
-		lastImportErr:    map[string]string{},
-		usesWhatsAppLive: a.UsesWhatsAppLiveBridge,
-		signalAccount: func() (string, bool) {
-			status := a.SignalStatus()
-			return status.Account, status.Paired
-		},
+		ctx:               localImportCtx,
+		policy:            app.LocalImportPolicyFromEnv(),
+		sandboxed:         app.Sandboxed(),
+		isDemo:            isDemo,
+		logger:            logger,
+		lastImportErr:     map[string]string{},
+		usesWhatsAppLive:  a.UsesWhatsAppLiveBridge,
+		signalAccount:     resolveSignalAccount,
 		iMessageSupported: iMessageSyncSupported,
 		importWhatsApp: func() (*importer.ImportResult, error) {
 			return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(a.Store)

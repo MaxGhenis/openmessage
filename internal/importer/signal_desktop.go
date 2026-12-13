@@ -54,20 +54,21 @@ var (
 		cmd.WaitDelay = 500 * time.Millisecond
 		return cmd.Output()
 	}
-	signalDesktopNodePathFn     = signalDesktopNodePath
-	signalDesktopAddonPathFn    = signalDesktopAddonPath
-	signalDesktopSQLKeyFn       = signalDesktopSQLKey
-	writeSignalDesktopHelperFn  = writeSignalDesktopHelper
-	tempDirAvailableBytesFn        = tempDirAvailableBytes
-	signalDesktopExportDBStatFn    = os.Stat
-	signalDesktopWriteStepHook func(phase string)
+	signalDesktopNodePathFn      = signalDesktopNodePath
+	signalDesktopAddonPathFn     = signalDesktopAddonPath
+	signalDesktopSQLKeyFn        = signalDesktopSQLKey
+	writeSignalDesktopHelperFn   = writeSignalDesktopHelper
+	tempDirAvailableBytesFn      = tempDirAvailableBytes
+	signalDesktopExportDBStatFn  = os.Stat
+	signalDesktopLockWaitHook    func()
+	signalDesktopWriteStepHook   func(phase string)
 	upsertImportedConversationFn = func(store *db.Store, c *db.Conversation) error {
 		return store.UpsertImportedConversation(c)
 	}
 	snapshotCopyTimeout        = signalDesktopSnapshotTimeout
 	isOwnedLockFileFn          = isOwnedTempDir
-	openSignalImportLockFileFn     = openSignalImportLockFile
-	signalSnapshotWarnf            = log.Printf
+	openSignalImportLockFileFn = openSignalImportLockFile
+	signalSnapshotWarnf        = log.Printf
 )
 
 //go:embed signal_desktop_export.cjs
@@ -133,6 +134,11 @@ type SignalDesktop struct {
 	// Periodic full rescans set this so a concurrent 30s incremental poll does not
 	// skip the full rescan while a suspended external CLI import still cannot stall it.
 	SkipIfFileLocked bool
+	// ResolveAccount, when set, is called after both import locks are acquired
+	// to re-verify the currently paired Signal account. If paired is false, the
+	// import returns an empty ImportResult without updating SkipUnchanged state;
+	// if paired is true, the returned account overrides MyAddress.
+	ResolveAccount func() (account string, paired bool)
 
 	mu       sync.Mutex
 	lastSync *signalDesktopSyncState
@@ -322,6 +328,9 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 			return nil, ErrSignalImportLocked
 		}
 	} else {
+		if signalDesktopLockWaitHook != nil {
+			signalDesktopLockWaitHook()
+		}
 		select {
 		case signalDesktopImportLock <- struct{}{}:
 			defer func() { <-signalDesktopImportLock }()
@@ -340,6 +349,13 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	explicitSupportDir := strings.TrimSpace(s.SupportDir)
 	myName := strings.TrimSpace(s.MyName)
 	myAddress := strings.TrimSpace(s.MyAddress)
+	if s.ResolveAccount != nil {
+		account, paired := s.ResolveAccount()
+		if !paired {
+			return &ImportResult{}, nil
+		}
+		myAddress = strings.TrimSpace(account)
+	}
 	sinceKey := signalDesktopSinceKey(s.SinceMS, s.Incremental)
 
 	explicit, candidates, err := s.resolveProfileCandidates(myAddress)
@@ -415,6 +431,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	missingSeen := map[string]struct{}{}
 	writtenLatestByConvo := make(map[string]int64, len(lastMsgIdxByConvo))
 	writtenOrder := make([]string, 0, len(lastMsgIdxByConvo))
+	ensuredConvo := make(map[string]bool, len(lastMsgIdxByConvo))
 	summarizedConvo := make(map[string]bool, len(lastMsgIdxByConvo))
 
 	upsertSummary := func(rawConvoID string, latestTS int64, includeActiveAt bool) error {
@@ -423,12 +440,15 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		if !ok {
 			return nil
 		}
-		existing, _ := store.GetConversation(conversationID)
+		var existing *db.Conversation
+		if !ensuredConvo[rawConvoID] {
+			existing, _ = store.GetConversation(conversationID)
+		}
 		if err := upsertImportedConversationFn(store, conversation); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
 			return err
 		}
-		if existing == nil {
+		if !ensuredConvo[rawConvoID] && existing == nil {
 			result.ConversationsCreated++
 		}
 		summarizedConvo[rawConvoID] = true
@@ -460,7 +480,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 			return nil, err
 		}
 		func() {
-			msg, missingAttachment, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
+			msg, missingAttachment, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164, myAddress)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				return
@@ -500,9 +520,22 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 					missingAttachments = append(missingAttachments, missingAttachment)
 				}
 			}
-			if err := store.UpsertMessage(msg); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-				return
+			if !ensuredConvo[rawConvoID] {
+				_, initialConvo, _ := s.openMessageConversation(rawConvo, msg.TimestampMS, byServiceID, byE164, false)
+				created, err := store.UpsertMessageAndInsertConversationIfAbsent(msg, initialConvo)
+				if err != nil {
+					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+					return
+				}
+				ensuredConvo[rawConvoID] = true
+				if created {
+					result.ConversationsCreated++
+				}
+			} else {
+				if err := store.UpsertMessage(msg); err != nil {
+					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+					return
+				}
 			}
 			if _, seen := writtenLatestByConvo[rawConvoID]; !seen {
 				writtenOrder = append(writtenOrder, rawConvoID)
@@ -642,7 +675,7 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(ctx context.Context, explic
 			continue
 		}
 		checks = append(checks, check)
-		if err := verifySignalDesktopIdentity(exported, s.MyAddress, requirePositiveMatch); err != nil {
+		if err := verifySignalDesktopIdentity(exported, want, requirePositiveMatch); err != nil {
 			if errors.Is(err, errSignalProfileAccountMismatch) {
 				if !allowProfileFallback {
 					return "", nil, nil, err
@@ -899,7 +932,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 	}, true
 }
 
-func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, string, error) {
+func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string) (*db.Message, string, error) {
 	conversationID := signalDesktopConversationID(rawConvo)
 	if conversationID == "" {
 		return nil, "", nil
@@ -925,7 +958,7 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 	if myName == "" {
 		myName = "Me"
 	}
-	myAddress := strings.TrimSpace(s.MyAddress)
+	myAddress = strings.TrimSpace(myAddress)
 
 	senderName := myName
 	senderAddress := myAddress
@@ -1342,7 +1375,6 @@ func configuredSnapshotMaxBytes() (int64, error) {
 type snapshotSpaceBudget struct {
 	limit      int64
 	reserve    uint64
-	avail      uint64
 	checkSpace bool
 }
 
@@ -1394,7 +1426,6 @@ func resolveSnapshotCopyBudget(tmpRoot string, metas [len(sqliteSnapshotSuffixes
 	return snapshotSpaceBudget{
 		limit:      limit,
 		reserve:    reserve,
-		avail:      avail,
 		checkSpace: true,
 	}, nil
 }

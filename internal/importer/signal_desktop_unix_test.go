@@ -463,17 +463,38 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 		<-signalDesktopImportLock
 		t.Fatalf("expected ErrSignalImportLocked for SkipIfLocked on in-process lock, got %v", err)
 	}
-	canceledCtx, cancelWaitInProc := context.WithCancel(context.Background())
+	waitCtx, cancelWaitInProc := context.WithCancel(context.Background())
+	defer cancelWaitInProc()
+	origLockWaitHook := signalDesktopLockWaitHook
+	startedWaiting := make(chan struct{})
+	signalDesktopLockWaitHook = func() {
+		close(startedWaiting)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := (&SignalDesktop{
+			SupportDir:       supportDir,
+			MyName:           "Me",
+			MyAddress:        "+15550001111",
+			SinceMS:          -1,
+			SkipIfFileLocked: true,
+		}).ImportFromDBContext(waitCtx, storeA)
+		errCh <- err
+	}()
+	<-startedWaiting
+	time.Sleep(15 * time.Millisecond)
 	cancelWaitInProc()
-	if _, err := (&SignalDesktop{
-		SupportDir:       supportDir,
-		MyName:           "Me",
-		MyAddress:        "+15550001111",
-		SinceMS:          -1,
-		SkipIfFileLocked: true,
-	}).ImportFromDBContext(canceledCtx, storeA); !errors.Is(err, context.Canceled) {
+	select {
+	case err := <-errCh:
+		signalDesktopLockWaitHook = origLockWaitHook
+		if !errors.Is(err, context.Canceled) {
+			<-signalDesktopImportLock
+			t.Fatalf("expected context.Canceled for SkipIfFileLocked waiting on in-process lock, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		signalDesktopLockWaitHook = origLockWaitHook
 		<-signalDesktopImportLock
-		t.Fatalf("expected context.Canceled for SkipIfFileLocked waiting on in-process lock, got %v", err)
+		t.Fatal("ImportFromDBContext did not return after cancel while waiting on in-process lock")
 	}
 	go func() {
 		time.Sleep(25 * time.Millisecond)

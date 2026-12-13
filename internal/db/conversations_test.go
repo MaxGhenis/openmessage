@@ -973,3 +973,81 @@ func TestIsBusyError(t *testing.T) {
 		t.Fatalf("IsBusyError(%v) = false, want true", busyErr)
 	}
 }
+
+func TestUpsertMessageAndInsertConversationIfAbsent(t *testing.T) {
+	store := newTestStore(t)
+
+	// New conversation is inserted atomically with the first message.
+	created, err := store.UpsertMessageAndInsertConversationIfAbsent(
+		&Message{
+			MessageID:      "sig-1",
+			ConversationID: "signal:+15551234567",
+			SenderName:     "Alice",
+			SenderNumber:   "+15551234567",
+			Body:           "hello",
+			TimestampMS:    1000,
+			SourcePlatform: "signal",
+		},
+		&Conversation{
+			ConversationID: "signal:+15551234567",
+			Name:           "Alice",
+			Participants:   `[{"name":"Alice","number":"+15551234567"}]`,
+			LastMessageTS:  1000,
+			SourcePlatform: "signal",
+		},
+	)
+	if err != nil {
+		t.Fatalf("UpsertMessageAndInsertConversationIfAbsent(new): %v", err)
+	}
+	if !created {
+		t.Fatal("created = false, want true for new conversation")
+	}
+	convo, err := store.GetConversation("signal:+15551234567")
+	if err != nil || convo == nil || convo.LastMessageTS != 1000 {
+		t.Fatalf("unexpected conversation after insert: convo=%+v err=%v", convo, err)
+	}
+	if msg, err := store.GetMessageByID("sig-1"); err != nil || msg == nil || msg.Body != "hello" {
+		t.Fatalf("unexpected message after insert: msg=%+v err=%v", msg, err)
+	}
+
+	// Existing conversation keeps its higher recency and unread count untouched.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "signal:+15557654321",
+		Name:           "Bob",
+		LastMessageTS:  9000,
+		UnreadCount:    3,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("seed existing conversation: %v", err)
+	}
+	created, err = store.UpsertMessageAndInsertConversationIfAbsent(
+		&Message{
+			MessageID:      "sig-2",
+			ConversationID: "signal:+15557654321",
+			SenderName:     "Bob",
+			SenderNumber:   "+15557654321",
+			Body:           "earlier",
+			TimestampMS:    2000,
+			SourcePlatform: "signal",
+		},
+		&Conversation{
+			ConversationID: "signal:+15557654321",
+			Name:           "Bob Updated",
+			LastMessageTS:  2000,
+			SourcePlatform: "signal",
+		},
+	)
+	if err != nil {
+		t.Fatalf("UpsertMessageAndInsertConversationIfAbsent(existing): %v", err)
+	}
+	if created {
+		t.Fatal("created = true, want false for existing conversation")
+	}
+	existing, err := store.GetConversation("signal:+15557654321")
+	if err != nil {
+		t.Fatalf("GetConversation(existing): %v", err)
+	}
+	if existing.LastMessageTS != 9000 || existing.UnreadCount != 3 || existing.Name != "Bob" {
+		t.Fatalf("existing conversation overwritten: %+v", existing)
+	}
+}

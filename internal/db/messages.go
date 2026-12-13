@@ -78,6 +78,32 @@ func shouldTrackIngestSeq(m *Message) bool {
 	return plat == "" || plat == "sms"
 }
 
+// UpsertMessageAndInsertConversationIfAbsent stores m (updating FTS) and
+// inserts c if no row with c.ConversationID exists yet, all in a single SQLite
+// transaction. Reports whether a new conversation row was inserted.
+func (s *Store) UpsertMessageAndInsertConversationIfAbsent(m *Message, c *Conversation) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return false, err
+	}
+	var created bool
+	if c != nil {
+		created, err = insertConversationIfAbsent(tx, c)
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return created, nil
+}
+
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
