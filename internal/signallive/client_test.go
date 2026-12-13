@@ -4054,3 +4054,91 @@ func TestSendMediaLiteralPhotoCaptionProtectedAgainstSentSyncReplay(t *testing.T
 		t.Fatalf("Body after sync replay = %q, want literal caption [Photo] preserved", got.Body)
 	}
 }
+
+func TestLiveEditAndReactionPreferVerifiedSentRowOverUnverifiedLocalRow(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	const convoID = "signal:+15551234567"
+	const ts = int64(1700000999000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convoID, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	sum := sha1.Sum([]byte(strings.Join([]string{convoID, "me", strconv.FormatInt(ts, 10)}, "\x1f")))
+	unverifiedLocalID := "signal:local:" + hex.EncodeToString(sum[:])
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      unverifiedLocalID,
+		ConversationID: convoID,
+		SenderName:     "Me",
+		SenderNumber:   "+15551230000",
+		Body:           "text A",
+		TimestampMS:    ts,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(unverifiedLocalID, "signal:"),
+	}); err != nil {
+		t.Fatalf("seed unverified local text A: %v", err)
+	}
+
+	sentSum := sha1.Sum([]byte(strings.Join([]string{"sent", convoID, "me", strconv.FormatInt(ts, 10)}, "\x1f")))
+	verifiedSentID := "signal:sent:" + hex.EncodeToString(sentSum[:])
+	// Simulate Desktop importer promoting distinct photo B onto signal:sent: at ts.
+	if _, _, err := store.ReconcileSignalDesktopMessageWithOptions(&db.Message{
+		MessageID:      unverifiedLocalID,
+		ConversationID: convoID,
+		SenderName:     "Me",
+		SenderNumber:   "+15551230000",
+		Body:           "photo B caption",
+		TimestampMS:    ts,
+		Status:         "sent",
+		IsFromMe:       true,
+		MediaID:        "signallocal:photo-b",
+		MimeType:       "image/jpeg",
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(unverifiedLocalID, "signal:"),
+	}, db.SignalDesktopReconcileOptions{
+		MatchMediaID:       "signallocal:photo-b",
+		HasSentAt:          true,
+		HasDesktopMedia:    true,
+		DesktopContentType: "image/jpeg",
+		InitialState:       &db.SignalSyncState{SentAtVerified: true, BodySynthesizedKnown: true},
+	}, nil); err != nil {
+		t.Fatalf("ReconcileSignalDesktopMessageWithOptions: %v", err)
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	// Live edit for B at ts must target verifiedSentID, leaving unverifiedLocalID untouched.
+	editPayload := fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"photo B edited"}}}}}}`, ts+500, ts+500, ts, ts+500)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(editPayload+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(edit): %v", err)
+	}
+
+	// Live reaction for B at ts must target verifiedSentID, leaving unverifiedLocalID untouched.
+	reactPayload := fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":%d,"dataMessage":{"timestamp":%d,"reaction":{"emoji":"❤️","targetAuthor":"+15551230000","targetSentTimestamp":%d,"isRemove":false}}}}`, ts+800, ts+800, ts)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(reactPayload+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(reaction): %v", err)
+	}
+
+	gotA, _ := store.GetMessageByID(unverifiedLocalID)
+	if gotA == nil || gotA.Body != "text A" || gotA.Edited || gotA.Reactions != "" {
+		t.Fatalf("unverified text A altered by edit/reaction = %+v, want untouched", gotA)
+	}
+	gotB, _ := store.GetMessageByID(verifiedSentID)
+	if gotB == nil || gotB.Body != "photo B edited" || !gotB.Edited || !strings.Contains(gotB.Reactions, "❤️") {
+		t.Fatalf("verified photo B = %+v, want edited body and ❤️ reaction", gotB)
+	}
+}

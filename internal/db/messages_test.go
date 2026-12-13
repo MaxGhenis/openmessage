@@ -3913,47 +3913,68 @@ func TestSignalRound10Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("emptyRefBodyMatchesDesktop constrains placeholders by type and old revisions by canonical", func(t *testing.T) {
+	t.Run("emptyRefBodyMatchesDesktop constrains placeholders by type, edit times, and old revisions by canonical", func(t *testing.T) {
+		const ts = int64(1700000900000)
 		unverifiedPhoto := &Message{Body: "[Photo]", Edited: false}
-		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "first caption", []string{""}, false, "image/jpeg", true, false) {
-			t.Fatal("expected pre-upgrade [Photo] without edit state to match pathless Desktop photo edit history containing empty original body")
+		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "first caption", ts, []SignalDesktopEditEntry{{Body: "", Timestamp: ts}}, false, "image/jpeg", true, false) {
+			t.Fatal("expected pre-upgrade [Photo] without edit state to match pathless Desktop photo edit history containing empty original body at sent time")
+		}
+		if emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "[Photo]", ts, []SignalDesktopEditEntry{{Body: "old caption", Timestamp: ts}, {Body: "", Timestamp: ts + 500}}, true, "image/jpeg", true, true) {
+			t.Fatal("expected caption removal after non-empty original NOT to match pre-upgrade [Photo] when canonical row exists (with path)")
+		}
+		if emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "[Photo]", ts, []SignalDesktopEditEntry{{Body: "old caption", Timestamp: ts}, {Body: "", Timestamp: ts + 500}}, true, "image/jpeg", true, false) {
+			t.Fatal("expected caption removal after non-empty original NOT to match pre-upgrade [Photo] when canonical row exists (pathless)")
+		}
+		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "[Photo]", ts, []SignalDesktopEditEntry{{Body: "old caption", Timestamp: ts}, {Body: "", Timestamp: ts + 500}}, true, "image/jpeg", false, true) {
+			t.Fatal("expected caption removal without canonical row to keep in-place update")
 		}
 		unverifiedAudio := &Message{Body: "[Audio]", Edited: false}
-		if emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "first caption", []string{""}, false, "image/jpeg", true, false) {
+		if emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "first caption", ts, []SignalDesktopEditEntry{{Body: "", Timestamp: ts}}, false, "image/jpeg", true, false) {
 			t.Fatal("expected [Audio] placeholder not to match Desktop image/jpeg attachment")
 		}
-		if !emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "voice caption", []string{""}, false, "audio/ogg", true, false) {
+		if !emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "voice caption", ts, []SignalDesktopEditEntry{{Body: "", Timestamp: ts}}, false, "audio/ogg", true, false) {
 			t.Fatal("expected [Audio] placeholder to match pathless Desktop audio/ogg attachment")
 		}
 		captionOnlyText := &Message{Body: "vacation", Edited: false}
-		if emptyRefBodyMatchesDesktop(captionOnlyText, nil, "vacation", nil, false, "image/jpeg", true, false) {
+		if emptyRefBodyMatchesDesktop(captionOnlyText, nil, "vacation", ts, nil, false, "image/jpeg", true, false) {
 			t.Fatal("expected caption-only text alias not to match pathless Desktop attachment when canonical row exists")
 		}
-		if !emptyRefBodyMatchesDesktop(captionOnlyText, nil, "vacation", nil, false, "image/jpeg", true, true) {
+		if !emptyRefBodyMatchesDesktop(captionOnlyText, nil, "vacation", ts, nil, false, "image/jpeg", true, true) {
 			t.Fatal("expected caption-only alias to match Desktop attachment with path when canonical row exists")
 		}
 		editedAlias := &Message{Body: "photo caption", Edited: true}
-		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", nil, false, "image/jpeg", false, true) {
+		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", ts, nil, false, "image/jpeg", false, true) {
 			t.Fatal("expected edited alias to be rejected when Desktop has no edit history")
 		}
-		if !emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true, true) {
+		if !emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", ts, []SignalDesktopEditEntry{{Body: "old", Timestamp: ts}}, false, "image/jpeg", true, true) {
 			t.Fatal("expected edited alias to match Desktop's current body when Desktop has path and was edited")
 		}
-		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true, false) {
+		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", ts, []SignalDesktopEditEntry{{Body: "old", Timestamp: ts}}, false, "image/jpeg", true, false) {
 			t.Fatal("expected edited caption alias not to fold into canonical row on pathless Desktop attachment")
 		}
 		editedPriorRevAlias := &Message{Body: "B", Edited: true}
-		if !emptyRefBodyMatchesDesktop(editedPriorRevAlias, nil, "C", []string{"C", "A", "B"}, false, "image/jpeg", false, true) {
-			t.Fatal("expected edited alias matching Desktop history to update in place without canonical row")
+		if !emptyRefBodyMatchesDesktop(editedPriorRevAlias, nil, "C", ts, []SignalDesktopEditEntry{{Body: "C"}, {Body: "A"}, {Body: "B"}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected edited alias matching Desktop history without timestamps to update in place without canonical row")
 		}
-		if emptyRefBodyMatchesDesktop(editedPriorRevAlias, nil, "C", []string{"C", "A", "B"}, false, "image/jpeg", true, true) {
+		editedTimedState := &SignalSyncState{LiveEditedAtMS: ts + 5000, EditCount: 1}
+		editedTimedAlias := &Message{Body: "vacation", Edited: true}
+		if emptyRefBodyMatchesDesktop(editedTimedAlias, editedTimedState, "beach", ts, []SignalDesktopEditEntry{{Body: "vacation", Timestamp: ts + 10000}, {Body: "beach", Timestamp: ts + 20000}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected unrelated edited alias at T+5s NOT to match Desktop history entry at T+10s")
+		}
+		if !emptyRefBodyMatchesDesktop(editedTimedAlias, editedTimedState, "beach", ts, []SignalDesktopEditEntry{{Body: "vacation", Timestamp: ts + 5000}, {Body: "beach", Timestamp: ts + 20000}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected edited alias at T+5s to match Desktop history entry at T+5s without canonical row")
+		}
+		if !emptyRefBodyMatchesDesktop(editedTimedAlias, editedTimedState, "beach", ts, []SignalDesktopEditEntry{{Body: "vacation"}, {Body: "beach"}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected body-only history match when Desktop entry lacks edit timestamp")
+		}
+		if emptyRefBodyMatchesDesktop(editedPriorRevAlias, nil, "C", ts, []SignalDesktopEditEntry{{Body: "C"}, {Body: "A"}, {Body: "B"}}, false, "image/jpeg", true, true) {
 			t.Fatal("expected edited alias matching only older Desktop revision to be kept when canonical row exists")
 		}
 		oldRevAlias := &Message{Body: "old", Edited: false}
-		if emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true, true) {
+		if emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", ts, []SignalDesktopEditEntry{{Body: "old"}}, false, "image/jpeg", true, true) {
 			t.Fatal("expected alias matching only older Desktop revision to be kept when canonical row exists")
 		}
-		if !emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", false, true) {
+		if !emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", ts, []SignalDesktopEditEntry{{Body: "old"}}, false, "image/jpeg", false, true) {
 			t.Fatal("expected unedited alias matching Desktop history to update in place without canonical row")
 		}
 	})
@@ -4159,6 +4180,193 @@ func TestSignalRound10Regressions(t *testing.T) {
 		}
 		if keptText, _ := store.GetMessageByID(textLocalID); keptText == nil || keptText.Body != "vacation" {
 			t.Fatalf("distinct text row deleted on pathless caption match = %+v", keptText)
+		}
+	})
+
+	t.Run("ApplySignalEdit prefers signal:sent and verified signal:local over unverified signal:local", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880011"
+		const ts1 = int64(1700000960000)
+		const ts2 = int64(1700000970000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts2, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		unverifiedID := signalLocalOutgoingMessageID(conv, ts1)
+		sentID := signalVerifiedOutgoingMessageID(conv, ts1)
+		for _, m := range []*Message{
+			{
+				MessageID: unverifiedID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "text A", TimestampMS: ts1, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(unverifiedID, "signal:"),
+			},
+			{
+				MessageID: sentID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: ts1, Status: "sent", IsFromMe: true,
+				MediaID: "signallocal:photo-b", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(sentID, "signal:"),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		updated, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: ts1,
+			TargetAuthor:    "+15550001111",
+			Body:            "edited caption B",
+			EditedAtMS:      ts1 + 500,
+			WindowMS:        1000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+		if err != nil {
+			t.Fatalf("ApplySignalEdit(ts1): %v", err)
+		}
+		if updated == nil || updated.MessageID != sentID || updated.Body != "edited caption B" {
+			t.Fatalf("ApplySignalEdit targeted %+v, want %s", updated, sentID)
+		}
+		if keptA, _ := store.GetMessageByID(unverifiedID); keptA == nil || keptA.Body != "text A" || keptA.Edited {
+			t.Fatalf("unverified local text A overwritten = %+v, want preserved", keptA)
+		}
+
+		// Verified signal:local: outranks unverified signal:received: / signal:missing-edit:.
+		verifiedLocalID := signalLocalOutgoingMessageID(conv, ts2)
+		missingEditID := "signal:missing-edit:older"
+		for _, m := range []*Message{
+			{
+				MessageID: missingEditID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "placeholder", TimestampMS: ts2, Status: "sent", IsFromMe: true, Edited: true,
+				SourcePlatform: "signal", SourceID: "missing-edit:older",
+			},
+			{
+				MessageID: verifiedLocalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "verified local", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(verifiedLocalID, "signal:"),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: verifiedLocalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "verified local", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(verifiedLocalID, "signal:"),
+		}, true, &SignalSyncState{SentAtVerified: true, BodySynthesizedKnown: true}, func(_, _ *Message, _, _, state *SignalSyncState, _ func(string) bool) (bool, string, *SignalSyncState) {
+			return false, "", state
+		}); err != nil {
+			t.Fatalf("verify local row: %v", err)
+		}
+		updated2, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: ts2,
+			TargetAuthor:    "+15550001111",
+			Body:            "verified edited",
+			EditedAtMS:      ts2 + 500,
+			WindowMS:        1000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+		if err != nil {
+			t.Fatalf("ApplySignalEdit(ts2): %v", err)
+		}
+		if updated2 == nil || updated2.MessageID != verifiedLocalID || updated2.Body != "verified edited" {
+			t.Fatalf("ApplySignalEdit(ts2) targeted %+v, want %s", updated2, verifiedLocalID)
+		}
+	})
+
+	t.Run("late original keeps newer canonical edit over older missing-edit placeholder on sent-sync and incoming", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880012"
+		const tsOut = int64(1700000980000)
+		const tsIn = int64(1700000990000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: tsIn, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// Sent-sync: older missing-edit placeholder B@tsOut+500 vs newer canonical C@tsOut+1000.
+		outPlaceholderID := "signal:missing-edit:out-b"
+		outCanonID := fmt.Sprintf("signal:%d", tsOut)
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: outPlaceholderID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "B", TimestampMS: tsOut, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:out-b",
+		}, tsOut+500, false, true); err != nil {
+			t.Fatalf("seed outgoing placeholder B: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: outCanonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C longer edit", TimestampMS: tsOut, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsOut),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 3, LiveEditedAtMS: tsOut + 1000, BodySynthesizedKnown: true,
+		}, nil); err != nil {
+			t.Fatalf("seed outgoing canonical C: %v", err)
+		}
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID:  conv,
+			SenderName:      "Me",
+			SenderNumber:    "+15550001111",
+			Body:            "A",
+			TimestampMS:     tsOut,
+			SentTimestampMS: tsOut,
+			BodyLocalID:     signalLocalOutgoingMessageID(conv, tsOut),
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(late A): %v", err)
+		}
+		gotOut, _ := store.GetMessageByID(outCanonID)
+		if gotOut == nil || gotOut.Body != "C longer edit" || !gotOut.Edited {
+			t.Fatalf("outgoing canonical after late A with older placeholder = %+v, want C longer edit", gotOut)
+		}
+		if oldPH, _ := store.GetMessageByID(outPlaceholderID); oldPH != nil {
+			t.Fatalf("outgoing older placeholder not deleted: %+v", oldPH)
+		}
+		outState, err := store.GetSignalSyncState(outCanonID)
+		if err != nil || outState.LiveEditedAtMS != tsOut+1000 {
+			t.Fatalf("outgoing sync state = %+v, %v; want LiveEditedAtMS=%d", outState, err, tsOut+1000)
+		}
+
+		// Incoming: older missing-edit placeholder B@tsIn+500 vs newer canonical C@tsIn+1000.
+		inPlaceholderID := "signal:missing-edit:in-b"
+		inCanonID := fmt.Sprintf("signal:%d", tsIn)
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: inPlaceholderID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880012",
+			Body: "B", TimestampMS: tsIn, Status: "received", IsFromMe: false, Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:in-b",
+		}, tsIn+500, false, true); err != nil {
+			t.Fatalf("seed incoming placeholder B: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: inCanonID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880012",
+			Body: "C longer edit", TimestampMS: tsIn, Status: "received", IsFromMe: false, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsIn),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 3, LiveEditedAtMS: tsIn + 1000, BodySynthesizedKnown: true,
+		}, nil); err != nil {
+			t.Fatalf("seed incoming canonical C: %v", err)
+		}
+		if err := store.UpsertSignalIncomingMessage(&Message{
+			MessageID: inCanonID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880012",
+			Body: "B", TimestampMS: tsIn, Status: "received", IsFromMe: false, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsIn),
+		}, false, inPlaceholderID); err != nil {
+			t.Fatalf("UpsertSignalIncomingMessage(late A merged with older placeholder): %v", err)
+		}
+		gotIn, _ := store.GetMessageByID(inCanonID)
+		if gotIn == nil || gotIn.Body != "C longer edit" || !gotIn.Edited {
+			t.Fatalf("incoming canonical after late A with older placeholder = %+v, want C longer edit", gotIn)
+		}
+		if oldPH, _ := store.GetMessageByID(inPlaceholderID); oldPH != nil {
+			t.Fatalf("incoming older placeholder not deleted: %+v", oldPH)
+		}
+		inState, err := store.GetSignalSyncState(inCanonID)
+		if err != nil || inState.LiveEditedAtMS != tsIn+1000 {
+			t.Fatalf("incoming sync state = %+v, %v; want LiveEditedAtMS=%d", inState, err, tsIn+1000)
 		}
 	})
 }

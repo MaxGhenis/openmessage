@@ -250,9 +250,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		editEntries := parseSignalDesktopEditHistory(row.EditHistoryJSON)
-		editBodies := make([]string, 0, len(editEntries))
+		editHistory := make([]db.SignalDesktopEditEntry, 0, len(editEntries))
 		for _, entry := range editEntries {
-			editBodies = append(editBodies, entry.Body)
+			editHistory = append(editHistory, db.SignalDesktopEditEntry{
+				Body:      entry.Body,
+				Timestamp: entry.Timestamp,
+			})
 		}
 		initialState := &db.SignalSyncState{
 			EditCount:            len(editEntries),
@@ -266,7 +269,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			msg,
 			db.SignalDesktopReconcileOptions{
 				MatchMediaID:       matchMediaRef,
-				DesktopEditBodies:  editBodies,
+				DesktopEditHistory: editHistory,
 				HasSentAt:          row.SentAt > 0,
 				HasDesktopMedia:    hasDesktopMedia,
 				DesktopContentType: strings.TrimSpace(row.ContentType),
@@ -1271,15 +1274,23 @@ func mergeSignalReactions(
 			unattributed = append(unattributed, item)
 			continue
 		}
+		itemActors := map[string]struct{}{}
 		for _, actor := range item.Actors {
 			key := db.NormalizeSignalReactionActorKey(actor)
 			if key == "" {
 				continue
 			}
+			itemActors[key] = struct{}{}
 			activeByActor[key] = activeActorReaction{
 				Actor: strings.TrimSpace(actor),
 				Emoji: emoji,
 			}
+		}
+		if extra := item.Count - len(itemActors); extra > 0 {
+			unattributed = append(unattributed, signalStoredReaction{
+				Emoji: emoji,
+				Count: extra,
+			})
 		}
 	}
 
@@ -1306,6 +1317,7 @@ func mergeSignalReactions(
 	for k := range nextReactionState {
 		allKeysMap[k] = struct{}{}
 	}
+	newlyNamedByEmoji := map[string]int{}
 	for k := range allKeysMap {
 		liveMeta, hasState := nextReactionState[k]
 		dEntry, inDesktop := desktopByActor[k]
@@ -1346,6 +1358,9 @@ func mergeSignalReactions(
 					delete(activeByActor, k)
 				}
 			} else {
+				if !inExisting && !hasState && strings.TrimSpace(dEntry.Emoji) != "" {
+					newlyNamedByEmoji[strings.TrimSpace(dEntry.Emoji)]++
+				}
 				activeByActor[k] = activeActorReaction{
 					Actor: firstNonEmpty(dEntry.Actor, eEntry.Actor),
 					Emoji: dEntry.Emoji,
@@ -1377,6 +1392,21 @@ func mergeSignalReactions(
 		}
 		if !inExisting {
 			delete(nextReactionState, k)
+		}
+	}
+
+	if len(newlyNamedByEmoji) > 0 && len(unattributed) > 0 {
+		for i := range unattributed {
+			emoji := strings.TrimSpace(unattributed[i].Emoji)
+			if n := newlyNamedByEmoji[emoji]; n > 0 && unattributed[i].Count > 0 {
+				if unattributed[i].Count <= n {
+					newlyNamedByEmoji[emoji] -= unattributed[i].Count
+					unattributed[i].Count = 0
+				} else {
+					unattributed[i].Count -= n
+					newlyNamedByEmoji[emoji] = 0
+				}
+			}
 		}
 	}
 

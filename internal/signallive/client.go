@@ -3474,7 +3474,11 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, err
 	}
-	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
+	sentAtVerified, err := b.store.GetSignalSentAtVerifiedMap(messages)
+	if err != nil {
+		return nil, err
+	}
+	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, sentAtVerified); target != nil {
 		return target, nil
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
@@ -3482,16 +3486,21 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), nil
+	sentAtVerified, err = b.store.GetSignalSentAtVerifiedMap(messages)
+	if err != nil {
+		return nil, err
+	}
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, sentAtVerified), nil
 }
 
-func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {
+func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64, sentAtVerified map[string]bool) *db.Message {
 	if len(messages) == 0 {
 		return nil
 	}
 	var best *db.Message
 	bestDelta := int64(-1)
 	bestAuthorMatch := false
+	bestRank := 6
 	for _, message := range messages {
 		if message == nil {
 			continue
@@ -3501,21 +3510,31 @@ func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targ
 			continue
 		}
 		delta := absInt64(message.TimestampMS - targetTimestamp)
-		if best == nil || delta < bestDelta || (!bestAuthorMatch && authorMatch) {
+		rank := db.SignalMessageTargetRank(message, sentAtVerified[message.MessageID])
+		if best == nil ||
+			delta < bestDelta ||
+			(delta == bestDelta && !bestAuthorMatch && authorMatch) ||
+			(delta == bestDelta && bestAuthorMatch == authorMatch && rank < bestRank) {
 			best = message
 			bestDelta = delta
 			bestAuthorMatch = authorMatch
+			bestRank = rank
 		}
 	}
 	if best != nil || targetAuthor != "" {
 		return best
 	}
 	for _, message := range messages {
-		if message != nil {
-			return message
+		if message == nil {
+			continue
+		}
+		rank := db.SignalMessageTargetRank(message, sentAtVerified[message.MessageID])
+		if best == nil || rank < bestRank {
+			best = message
+			bestRank = rank
 		}
 	}
-	return nil
+	return best
 }
 
 func (b *Bridge) emitStatusChange() {

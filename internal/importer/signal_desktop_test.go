@@ -2242,21 +2242,39 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 
 		const convoID = "signal:+15551234567"
 		const ts = int64(1700000720000)
+		const ts2 = int64(1700000725000)
 		if err := store.UpsertConversation(&db.Conversation{
-			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts2, Participants: "[]",
 		}); err != nil {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
 
+		// Seed an older missing-edit placeholder B@ts2+500 before Desktop imports newer C@ts2+1000.
+		oldPlaceholderID := "signal:missing-edit:late-inc-b"
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&db.Message{
+			MessageID: oldPlaceholderID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
+			Body: "B", TimestampMS: ts2, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:late-inc-b",
+		}, ts2+500, false, true); err != nil {
+			t.Fatalf("seed older placeholder B: %v", err)
+		}
+
 		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{{
-				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts2,
 			}},
-			Messages: []signalDesktopMessageRow{{
-				ID: "desktop-inc-edit", ConversationID: "priv-peer", Type: "incoming",
-				Source: "+15551234567", Body: "B", SentAt: ts,
-				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d}]`, ts),
-			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-inc-edit", ConversationID: "priv-peer", Type: "incoming",
+					Source: "+15551234567", Body: "B", SentAt: ts,
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d}]`, ts),
+				},
+				{
+					ID: "desktop-inc-edit-c", ConversationID: "priv-peer", Type: "incoming",
+					Source: "+15551234567", Body: "C longer edit", SentAt: ts2,
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"C longer edit","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, ts2+1000, ts2, ts2+500),
+				},
+			},
 		})
 		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
 		if res, err := imp.ImportFromDB(store); err != nil || len(res.Errors) != 0 {
@@ -2264,6 +2282,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		}
 
 		incID, incSrc := signalDesktopMessageIDs(convoID, "+15551234567", ts, "", false)
+		incID2, incSrc2 := signalDesktopMessageIDs(convoID, "+15551234567", ts2, "", false)
 		// Late original A arrives via bridge; must NOT overwrite Desktop-imported B.
 		if err := store.UpsertSignalIncomingMessage(&db.Message{
 			MessageID: incID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
@@ -2274,6 +2293,17 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		got, _ := store.GetMessageByID(incID)
 		if got == nil || got.Body != "B" || !got.Edited {
 			t.Fatalf("after late original A = %+v, want body=B edited=true", got)
+		}
+		// Late original A2 merged with older placeholder B@ts2+500 must NOT overwrite Desktop-imported C@ts2+1000.
+		if err := store.UpsertSignalIncomingMessage(&db.Message{
+			MessageID: incID2, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
+			Body: "B", TimestampMS: ts2, Status: "received", Edited: true, SourcePlatform: "signal", SourceID: incSrc2,
+		}, false, oldPlaceholderID); err != nil {
+			t.Fatalf("UpsertSignalIncomingMessage(late A2 with older placeholder): %v", err)
+		}
+		got2, _ := store.GetMessageByID(incID2)
+		if got2 == nil || got2.Body != "C longer edit" || !got2.Edited {
+			t.Fatalf("after late original A2 with older placeholder = %+v, want body=C longer edit edited=true", got2)
 		}
 
 		// Force the stored row back to unedited A at equal edit_count=1 so rescan must actually repair it.
@@ -2898,11 +2928,15 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		const audioCollideTS = int64(1700000825000)
 		const audioTranscriptTS = int64(1700000830000)
 		const editedNoRefTS = int64(1700000835000)
+		const editedNoRefPathlessTS = int64(1700000837000)
 		const editedSignalAttTS = int64(1700000840000)
 		const editedPathlessTS = int64(1700000845000)
 		const pathlessCaptionCollideTS = int64(1700000850000)
+		const captionRemovalCanonTS = int64(1700000855000)
+		const captionRemovalNoCanonTS = int64(1700000860000)
+		const editedHistoryTimeTS = int64(1700000865000)
 		if err := store.UpsertConversation(&db.Conversation{
-			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: pathlessCaptionCollideTS, Participants: "[]",
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: editedHistoryTimeTS, Participants: "[]",
 		}); err != nil {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
@@ -2992,15 +3026,22 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("SetMessageTranscript(audio2Canon): %v", err)
 		}
 
-		// 5) Pre-upgrade photo aliases with live edit B (with and without signalatt: ref) before missed edit C.
+		// 5) Pre-upgrade photo aliases with live edit B (with and without signalatt: ref, with and without path) before missed edit C.
 		editedNoRefID, editedNoRefSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedNoRefTS, "", true)
+		editedNoRefPathlessID, editedNoRefPathlessSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedNoRefPathlessTS, "", true)
 		editedAttID, editedAttSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedSignalAttTS, "", true)
 		editedPathlessID, editedPathlessSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedPathlessTS, "", true)
 		for _, m := range []*db.Message{
 			{
 				MessageID: editedNoRefID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
 				Body: "A", TimestampMS: editedNoRefTS, Status: "sent", IsFromMe: true,
+				Reactions:      `[{"emoji":"❤️","count":2,"actors":["+15551234567"]}]`,
 				SourcePlatform: "signal", SourceID: editedNoRefSrc,
+			},
+			{
+				MessageID: editedNoRefPathlessID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "A", TimestampMS: editedNoRefPathlessTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: editedNoRefPathlessSrc,
 			},
 			{
 				MessageID: editedAttID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
@@ -3021,6 +3062,11 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			{
 				ConversationID: convoID, TargetTimestamp: editedNoRefTS, TargetAuthor: "+15550001111",
 				Body: "B", EditedAtMS: editedNoRefTS + 500, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			},
+			{
+				ConversationID: convoID, TargetTimestamp: editedNoRefPathlessTS, TargetAuthor: "+15550001111",
+				Body: "B", EditedAtMS: editedNoRefPathlessTS + 500, WindowMS: 1000,
 				AddressesMatch: func(a, b string) bool { return a == b },
 			},
 			{
@@ -3060,9 +3106,51 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			}
 		}
 
+		// 7) Pre-upgrade [Photo] A colliding with canonical photo B whose caption was later removed.
+		capRemLocalID, capRemLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", captionRemovalCanonTS, "", true)
+		capRemCanonID := fmt.Sprintf("signal:%d", captionRemovalCanonTS)
+		// 8) Pre-upgrade [Photo] A without canonical row when Desktop removed caption (in-place update preserved).
+		capRemNoCanonID, capRemNoCanonSrc := signalDesktopMessageIDs(convoID, "+15550001111", captionRemovalNoCanonTS, "", true)
+		// 9) Unrelated text A edited to "vacation" at T+5s vs distinct photo B (no canonical) with "vacation" at T+10s -> "beach".
+		histTimeTextID, histTimeTextSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedHistoryTimeTS, "", true)
+		for _, m := range []*db.Message{
+			{
+				MessageID: capRemLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: captionRemovalCanonTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: capRemLocalSrc,
+			},
+			{
+				MessageID: capRemCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: captionRemovalCanonTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:cap-rem", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", captionRemovalCanonTS),
+			},
+			{
+				MessageID: capRemNoCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: captionRemovalNoCanonTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: capRemNoCanonSrc,
+			},
+			{
+				MessageID: histTimeTextID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "initial text", TimestampMS: editedHistoryTimeTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: histTimeTextSrc,
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		if _, err := store.ApplySignalEdit(db.SignalEditParams{
+			ConversationID: convoID, TargetTimestamp: editedHistoryTimeTS, TargetAuthor: "+15550001111",
+			Body: "vacation", EditedAtMS: editedHistoryTimeTS + 5000, WindowMS: 1000,
+			AddressesMatch: func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("ApplySignalEdit(histTimeText): %v", err)
+		}
+
 		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{{
-				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: pathlessCaptionCollideTS,
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: editedHistoryTimeTS,
 			}},
 			Messages: []signalDesktopMessageRow{
 				{
@@ -3101,6 +3189,12 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 					EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, editedNoRefTS+1000, editedNoRefTS, editedNoRefTS+500),
 				},
 				{
+					ID: "desktop-edited-noref-pathless-c", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "C", SentAt: editedNoRefPathlessTS,
+					ContentType:     "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, editedNoRefPathlessTS+1000, editedNoRefPathlessTS, editedNoRefPathlessTS+500),
+				},
+				{
 					ID: "desktop-edited-att-c", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "C", SentAt: editedSignalAttTS,
 					AttachmentPath: "enc/edited-att.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
@@ -3117,6 +3211,24 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 					Body: "vacation", SentAt: pathlessCaptionCollideTS,
 					ContentType: "image/jpeg",
 				},
+				{
+					ID: "desktop-caption-removed-canon", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "", SentAt: captionRemovalCanonTS,
+					AttachmentPath: "enc/cap-rem.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d},{"body":"old caption","timestamp":%d}]`, captionRemovalCanonTS+500, captionRemovalCanonTS),
+				},
+				{
+					ID: "desktop-caption-removed-nocanon", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "", SentAt: captionRemovalNoCanonTS,
+					AttachmentPath: "enc/cap-rem-nocanon.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d},{"body":"old caption","timestamp":%d}]`, captionRemovalNoCanonTS+500, captionRemovalNoCanonTS),
+				},
+				{
+					ID: "desktop-history-time-mismatch", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "beach", SentAt: editedHistoryTimeTS,
+					ContentType:     "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"beach","timestamp":%d},{"body":"vacation","timestamp":%d}]`, editedHistoryTimeTS+20000, editedHistoryTimeTS+10000),
+				},
 			},
 		})
 		if res, err := (&SignalDesktop{
@@ -3125,15 +3237,17 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("ImportFromDB = %+v, %v", res, err)
 		}
 
-		msgs, err := store.GetMessagesByConversation(convoID, 20)
+		msgs, err := store.GetMessagesByConversation(convoID, 30)
 		if err != nil {
 			t.Fatalf("GetMessagesByConversation: %v", err)
 		}
-		// Expect 13 messages total:
+		// Expect 19 messages total:
 		// 1 (photoLocalID) + 1 (pathlessPhotoID) + 2 (collideLocalID + photo) + 2 (audioLocalID + photoCanonID) +
-		// 2 (audio2LocalID + audio2CanonID) + 1 (editedNoRefID) + 1 (editedAttID) + 1 (editedPathlessID) + 2 (vacTextID + vacCanonID).
-		if len(msgs) != 13 {
-			t.Fatalf("got %d messages, want 13 (%+v)", len(msgs), msgs)
+		// 2 (audio2LocalID + audio2CanonID) + 4 (editedNoRefID + editedNoRefPathlessID + editedAttID + editedPathlessID) +
+		// 2 (vacTextID + vacCanonID) + 2 (capRemLocalID + capRemCanonID) + 1 (capRemNoCanonID) +
+		// 2 (histTimeTextID + verified beach photo).
+		if len(msgs) != 19 {
+			t.Fatalf("got %d messages, want 19 (%+v)", len(msgs), msgs)
 		}
 		gotPhoto, _ := store.GetMessageByID(photoLocalID)
 		if gotPhoto == nil || gotPhoto.Body != "vacation" || !gotPhoto.Edited {
@@ -3160,17 +3274,23 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("audio2 canonical = %+v, want memo caption + voice note B", gotAudio2Canon)
 		}
 		for _, tc := range []struct {
-			name string
-			id   string
+			name    string
+			id      string
+			mediaID string
 		}{
-			{name: "editedNoRefID", id: editedNoRefID},
-			{name: "editedAttID", id: editedAttID},
-			{name: "editedPathlessID", id: editedPathlessID},
+			{name: "editedNoRefID", id: editedNoRefID, mediaID: ""},
+			{name: "editedNoRefPathlessID", id: editedNoRefPathlessID, mediaID: ""},
+			{name: "editedAttID", id: editedAttID, mediaID: "signalatt:live-b"},
+			{name: "editedPathlessID", id: editedPathlessID, mediaID: "signalatt:live-pathless-b"},
 		} {
 			got, _ := store.GetMessageByID(tc.id)
-			if got == nil || got.Body != "C" || !got.Edited {
-				t.Fatalf("%s = %+v, want Body=C Edited=true", tc.name, got)
+			if got == nil || got.Body != "C" || !got.Edited || got.MediaID != tc.mediaID {
+				t.Fatalf("%s = %+v, want Body=C Edited=true MediaID=%q", tc.name, got, tc.mediaID)
 			}
+		}
+		gotEditedNoRefReactions, _ := store.GetMessageByID(editedNoRefID)
+		if gotEditedNoRefReactions == nil || gotEditedNoRefReactions.Reactions != `[{"emoji":"❤️","count":2,"actors":["+15551234567"]}]` {
+			t.Fatalf("editedNoRefID unnamed reaction count lost = %+v, want count=2 preserved", gotEditedNoRefReactions)
 		}
 		gotVacText, _ := store.GetMessageByID(vacTextID)
 		gotVacCanon, _ := store.GetMessageByID(vacCanonID)
@@ -3179,6 +3299,44 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		}
 		if gotVacCanon == nil || gotVacCanon.Body != "vacation" || gotVacCanon.MediaID != "v2blob:vac-photo" {
 			t.Fatalf("canonical photo row on pathless caption match = %+v, want preserved", gotVacCanon)
+		}
+		if gotCapRemLocal, _ := store.GetMessageByID(capRemLocalID); gotCapRemLocal == nil || gotCapRemLocal.Body != "[Photo]" {
+			t.Fatalf("distinct [Photo] on caption removal with canonical = %+v, want preserved", gotCapRemLocal)
+		}
+		if gotCapRemNoCanon, _ := store.GetMessageByID(capRemNoCanonID); gotCapRemNoCanon == nil || gotCapRemNoCanon.Body != "[Photo]" {
+			t.Fatalf("caption removal without canonical = %+v, want in-place [Photo] preserved", gotCapRemNoCanon)
+		}
+		if capRemState, err := store.GetSignalSyncState(capRemNoCanonID); err != nil || !capRemState.SentAtVerified {
+			t.Fatalf("caption removal without canonical sync state = %+v, %v; want SentAtVerified=true", capRemState, err)
+		}
+		if gotHistText, _ := store.GetMessageByID(histTimeTextID); gotHistText == nil || gotHistText.Body != "vacation" {
+			t.Fatalf("unrelated edited row overwritten on history time mismatch = %+v, want vacation preserved", gotHistText)
+		}
+
+		// Re-import editedNoRefID when Desktop newly names the second ❤️ reactor (+15559998888):
+		// count must stay 2 (1 existing + 1 newly named, subtracting 1 from the unnamed count).
+		supportDirNamed := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: editedHistoryTimeTS,
+			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-edited-noref-c-react", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "C", SentAt: editedNoRefTS,
+					AttachmentPath: "enc/edited-noref.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, editedNoRefTS+1000, editedNoRefTS, editedNoRefTS+500),
+					ReactionsJSON:   fmt.Sprintf(`[{"emoji":"❤️","fromId":"+15559998888","targetTimestamp":%d,"timestamp":%d}]`, editedNoRefTS, editedNoRefTS+1200),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirNamed, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(newly named reactor) = %+v, %v", res, err)
+		}
+		afterNamedReact, _ := store.GetMessageByID(editedNoRefID)
+		if afterNamedReact == nil || afterNamedReact.Reactions != `[{"emoji":"❤️","count":2,"actors":["+15551234567","+15559998888"]}]` {
+			t.Fatalf("reactions after Desktop newly names second reactor = %+v, want count=2 with both actors", afterNamedReact)
 		}
 	})
 }
