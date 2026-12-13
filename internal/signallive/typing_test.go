@@ -1510,6 +1510,12 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		}
 
 		// Hold writeSem so the replacing start fails pre-write without writing to the daemon.
+		genBefore := bridge.TypingStartGeneration()
+		abandonedCh := make(chan struct{})
+		var abandonedOnce sync.Once
+		bridge.testDeferredClearAbandoned = func() {
+			abandonedOnce.Do(func() { close(abandonedCh) })
+		}
 		rpc.writeSem <- struct{}{}
 		startCtx, cancelStart := context.WithTimeout(context.Background(), 25*time.Millisecond)
 		defer cancelStart()
@@ -1517,6 +1523,14 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		<-rpc.writeSem
 		if !errors.Is(freshErr, context.DeadlineExceeded) {
 			t.Fatalf("replacing pre-write failed start err = %v, want context.DeadlineExceeded", freshErr)
+		}
+		if gotGen := bridge.TypingStartGeneration(); gotGen <= genBefore {
+			t.Fatalf("TypingStartGeneration() = %d, want > %d", gotGen, genBefore)
+		}
+		select {
+		case <-abandonedCh:
+		case <-time.After(time.Second):
+			t.Fatal("replaced 17th deferred clear was not abandoned before freeing slots")
 		}
 
 		// Unblock the 16 held slots: the re-armed deferred stop for queuedTarget must still fire.

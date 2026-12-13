@@ -14,6 +14,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 const (
@@ -29,9 +30,28 @@ const (
 // typingDrainWait and typingOptOutTotalTimeout bound opt-out lease draining and
 // clearing-stop dispatch. Vars so tests can compress them.
 var (
-	typingDrainWait          = 1500 * time.Millisecond
-	typingOptOutTotalTimeout = 2500 * time.Millisecond
+	typingDrainWait              = 1500 * time.Millisecond
+	typingOptOutTotalTimeout     = 2500 * time.Millisecond
+	testBeforeOptOutClearSelect  func(ctx context.Context, clearsDone <-chan struct{})
+	testBeforeTypingSettingsRead func()
 )
+
+func whatsAppStatusIsPaired(raw any) bool {
+	switch s := raw.(type) {
+	case whatsapplive.StatusSnapshot:
+		return s.Paired
+	case *whatsapplive.StatusSnapshot:
+		return s != nil && s.Paired
+	case map[string]any:
+		if paired, ok := s["paired"].(bool); ok {
+			return paired
+		}
+		if connected, ok := s["connected"].(bool); ok {
+			return connected
+		}
+	}
+	return false
+}
 
 type inFlightTypingLease struct {
 	cancel context.CancelFunc
@@ -248,9 +268,22 @@ const (
 	typingOutcomePossiblyDelivered
 )
 
+type typingEpochSnapshot struct {
+	global   uint64
+	platform map[string]uint64
+}
+
+func (s typingEpochSnapshot) platformEpoch(platform string) uint64 {
+	if len(s.platform) == 0 {
+		return 0
+	}
+	return s.platform[normalizeTypingPlatform(platform)]
+}
+
 type typingDispatchLease struct {
 	ctx           context.Context
 	epoch         uint64
+	platformEpoch uint64
 	finish        func(delivered bool)
 	finishOutcome func(outcome typingDispatchOutcome)
 }
@@ -260,6 +293,23 @@ func (c *typingDispatchCoordinator) currentEpoch() uint64 {
 	epoch := c.epoch
 	c.mu.Unlock()
 	return epoch
+}
+
+func (c *typingDispatchCoordinator) currentEpochSnapshot() typingEpochSnapshot {
+	c.mu.Lock()
+	var platformCopy map[string]uint64
+	if len(c.platformResetEpoch) > 0 {
+		platformCopy = make(map[string]uint64, len(c.platformResetEpoch))
+		for k, v := range c.platformResetEpoch {
+			platformCopy[k] = v
+		}
+	}
+	snap := typingEpochSnapshot{
+		global:   c.epoch,
+		platform: platformCopy,
+	}
+	c.mu.Unlock()
+	return snap
 }
 
 // ClearPlatform drops retained target records and cancels active dispatches for
@@ -302,13 +352,20 @@ func (c *typingDispatchCoordinator) acquire(
 	parent context.Context,
 	targetKey string,
 	req app.TypingTargetRequest,
-	expectedEpoch uint64,
+	expected typingEpochSnapshot,
 ) (lease typingDispatchLease, skipReason string) {
 	typing := req.Typing
+	expectedEpoch := expected.global
+	platform := normalizeTypingPlatform(req.Platform)
+	expectedPlatformEpoch := expected.platformEpoch(platform)
 	c.mu.Lock()
 	if c.epoch != expectedEpoch {
 		c.mu.Unlock()
 		return typingDispatchLease{}, "disabled"
+	}
+	if c.platformResetEpoch[platform] != expectedPlatformEpoch {
+		c.mu.Unlock()
+		return typingDispatchLease{}, "unpaired"
 	}
 	now := time.Now()
 	entry := c.perTarget[targetKey]
@@ -327,6 +384,11 @@ func (c *typingDispatchCoordinator) acquire(
 			c.pruneTargetIfIdleLocked(targetKey, entry, now)
 			c.mu.Unlock()
 			return typingDispatchLease{}, "disabled"
+		}
+		if c.platformResetEpoch[platform] != expectedPlatformEpoch {
+			c.pruneTargetIfIdleLocked(targetKey, entry, now)
+			c.mu.Unlock()
+			return typingDispatchLease{}, "unpaired"
 		}
 		if mySeq < entry.latestSeq {
 			c.pruneTargetIfIdleLocked(targetKey, entry, now)
@@ -424,6 +486,12 @@ func (c *typingDispatchCoordinator) acquire(
 				c.mu.Unlock()
 				return typingDispatchLease{}, "disabled"
 			}
+			if c.platformResetEpoch[platform] != expectedPlatformEpoch {
+				<-c.sem
+				c.pruneTargetIfIdleLocked(targetKey, entry, now)
+				c.mu.Unlock()
+				return typingDispatchLease{}, "unpaired"
+			}
 			if mySeq < entry.latestSeq {
 				<-c.sem
 				c.pruneTargetIfIdleLocked(targetKey, entry, now)
@@ -447,8 +515,6 @@ func (c *typingDispatchCoordinator) acquire(
 		entry.done = done
 		entry.lastReq = req
 		entry.lastActivityAt = now
-		platform := normalizeTypingPlatform(req.Platform)
-		leasePlatformEpoch := c.platformResetEpoch[platform]
 		c.inFlight[id] = inFlightTypingLease{
 			cancel: cancel,
 			done:   done,
@@ -470,7 +536,7 @@ func (c *typingDispatchCoordinator) acquire(
 					entry.cancelActive = nil
 					entry.done = nil
 					entry.lastActivityAt = doneNow
-					platformCurrent := c.platformResetEpoch[platform] == leasePlatformEpoch
+					platformCurrent := c.platformResetEpoch[platform] == expectedPlatformEpoch
 					switch outcome {
 					case typingOutcomeDelivered:
 						if platformCurrent && (c.epoch == expectedEpoch || !typing) {
@@ -501,8 +567,9 @@ func (c *typingDispatchCoordinator) acquire(
 			})
 		}
 		return typingDispatchLease{
-			ctx:   ctx,
-			epoch: expectedEpoch,
+			ctx:           ctx,
+			epoch:         expectedEpoch,
+			platformEpoch: expectedPlatformEpoch,
 			finish: func(delivered bool) {
 				if delivered {
 					finishOutcome(typingOutcomeDelivered)

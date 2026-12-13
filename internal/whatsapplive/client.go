@@ -339,6 +339,7 @@ type Callbacks struct {
 	OnMessagesChange      func(string)
 	OnConnectionError     func(error)
 	OnStatusChange        func()
+	OnAccountReset        func()
 	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
 	OnTypingState         func(conversationID, senderName, senderNumber string, typing bool, media string)
 }
@@ -1472,6 +1473,7 @@ func (b *Bridge) Unpair() error {
 	b.mu.Unlock()
 	waitGroupSyncTasks(rem)
 	b.emitStatusChange()
+	b.emitAccountReset()
 	if err != nil {
 		return fmt.Errorf("reset WhatsApp bridge: %w", err)
 	}
@@ -2876,12 +2878,16 @@ func (b *Bridge) applyEvent(raw any) bool {
 		b.handleDisconnected("")
 	case *waevents.LoggedOut:
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
+		b.emitAccountReset()
 	case *waevents.StreamReplaced:
 		b.handleDisconnected("stream replaced")
 	case *waevents.ClientOutdated:
 		b.handleDisconnected("client outdated")
 	case *waevents.ConnectFailure:
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
+		if evt != nil && evt.Reason.IsLoggedOut() {
+			b.emitAccountReset()
+		}
 	case *waevents.TemporaryBan:
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
 	case *waevents.ManualLoginReconnect:
@@ -3015,6 +3021,7 @@ func (b *Bridge) handlePairSuccess(_ *waevents.PairSuccess) {
 	b.qr = QRSnapshot{}
 	b.mu.Unlock()
 	b.emitStatusChange()
+	b.emitAccountReset()
 }
 
 func (b *Bridge) handlePairError(err error) {
@@ -6648,6 +6655,12 @@ func (b *Bridge) clearUnavailableRepairRequestsForSource(sourceID string) {
 func (b *Bridge) emitStatusChange() {
 	if b.callbacks.OnStatusChange != nil {
 		b.callbacks.OnStatusChange()
+	}
+}
+
+func (b *Bridge) emitAccountReset() {
+	if b.callbacks.OnAccountReset != nil {
+		b.callbacks.OnAccountReset()
 	}
 }
 

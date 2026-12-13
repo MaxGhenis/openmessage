@@ -166,6 +166,7 @@ type APIOptions struct {
 	PendingTypingTargets                func() []app.TypingTargetRequest
 	DeferPendingTypingClears            func()
 	SignalTypingStartGeneration         func() uint64
+	SubscribeTypingPlatformReset        func(func(platform string))
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -527,6 +528,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		return payload
 	}
 	typingCoord := newTypingDispatchCoordinator()
+	if opts.SubscribeTypingPlatformReset != nil {
+		opts.SubscribeTypingPlatformReset(typingCoord.ClearPlatform)
+	}
 	var typingSettingsMu sync.Mutex
 	diagnosticsPayload := func() map[string]any {
 		now := time.Now()
@@ -3436,6 +3440,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 							clearWG.Wait()
 							close(clearsDone)
 						}()
+						if testBeforeOptOutClearSelect != nil {
+							testBeforeOptOutClearSelect(optOutCtx, clearsDone)
+						}
 						select {
 						case <-clearsDone:
 							if optOutCtx.Err() != nil && opts.DeferPendingTypingClears != nil {
@@ -3588,7 +3595,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}, "legacy\x00" + platform + "\x00" + legacyConv.ConversationID, ""
 		}
 
-		epoch := typingCoord.currentEpoch()
+		epochSnap := typingCoord.currentEpochSnapshot()
+		if testBeforeTypingSettingsRead != nil {
+			testBeforeTypingSettingsRead()
+		}
 		enabled, err := store.SendTypingIndicatorsEnabled()
 		if err != nil {
 			logger.Warn().Err(err).Msg("Failed to check send_typing_indicators setting; failing closed")
@@ -3618,7 +3628,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		const maxTypingTargetReacquires = 2
 		for attempt := 0; attempt <= maxTypingTargetReacquires; attempt++ {
 			var acquireSkip string
-			lease, acquireSkip = typingCoord.acquire(r.Context(), targetKey, dispatchReq, epoch)
+			lease, acquireSkip = typingCoord.acquire(r.Context(), targetKey, dispatchReq, epochSnap)
 			if acquireSkip != "" {
 				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": acquireSkip})
 				return
@@ -3632,13 +3642,22 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
 				return
 			}
-			if !enabled || typingCoord.currentEpoch() != lease.epoch {
+			snapNow := typingCoord.currentEpochSnapshot()
+			if !enabled || snapNow.global != lease.epoch {
 				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
+				return
+			}
+			if snapNow.platformEpoch(dispatchReq.Platform) != lease.platformEpoch {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unpaired"})
 				return
 			}
 			recheckedReq, newTargetKey, recheckSkip := resolveEligibleTarget()
 			if recheckSkip != "" {
 				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": recheckSkip})
+				return
+			}
+			if typingCoord.currentEpochSnapshot().platformEpoch(recheckedReq.Platform) != epochSnap.platformEpoch(recheckedReq.Platform) {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unpaired"})
 				return
 			}
 			dispatchReq = recheckedReq
@@ -3795,9 +3814,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "whatsapp live bridge not available", 404)
 			return
 		}
+		wasPaired := whatsAppStatusIsPaired(opts.WhatsAppStatus())
 		if err := opts.ConnectWhatsApp(); err != nil {
 			httpError(w, "connect whatsapp: "+err.Error(), 502)
 			return
+		}
+		if !wasPaired {
+			typingCoord.ClearPlatform("whatsapp")
 		}
 		publishStatus(currentConnected())
 		writeJSON(w, opts.WhatsAppStatus())
@@ -3829,6 +3852,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "whatsapp pairing code: "+err.Error(), 502)
 			return
 		}
+		typingCoord.ClearPlatform("whatsapp")
 		publishStatus(currentConnected())
 		writeJSON(w, map[string]any{"code": code, "status": opts.WhatsAppStatus()})
 	})
@@ -3893,6 +3917,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "unpair whatsapp: "+err.Error(), 500)
 			return
 		}
+		typingCoord.ClearPlatform("whatsapp")
 		publishStatus(currentConnected())
 		writeJSON(w, opts.WhatsAppStatus())
 	})

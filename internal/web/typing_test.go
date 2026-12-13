@@ -760,14 +760,14 @@ func TestTypingCoordinatorOrderCoalescingPruningAndSemRelease(t *testing.T) {
 
 	// 1. Stop A is in flight; Start B cancels A and waits; newer Stop C arrives while A is shutting down.
 	// C must NOT coalesce with A, B must exit superseded, and C must acquire cleanly.
-	leaseA, skip := coord.acquire(context.Background(), "t1", reqFalse, 0)
+	leaseA, skip := coord.acquire(context.Background(), "t1", reqFalse, typingEpochSnapshot{})
 	if skip != "" {
 		t.Fatalf("acquire(A) skip = %q", skip)
 	}
 
 	bDone := make(chan string, 1)
 	go func() {
-		l, s := coord.acquire(context.Background(), "t1", reqTrue, 0)
+		l, s := coord.acquire(context.Background(), "t1", reqTrue, typingEpochSnapshot{})
 		if s == "" {
 			l.finish(true)
 		}
@@ -783,7 +783,7 @@ func TestTypingCoordinatorOrderCoalescingPruningAndSemRelease(t *testing.T) {
 
 	cAcquired := make(chan string, 1)
 	go func() {
-		l, s := coord.acquire(context.Background(), "t1", reqFalse, 0)
+		l, s := coord.acquire(context.Background(), "t1", reqFalse, typingEpochSnapshot{})
 		if s == "" {
 			l.finish(true)
 		}
@@ -814,7 +814,7 @@ func TestTypingCoordinatorOrderCoalescingPruningAndSemRelease(t *testing.T) {
 	leases := make([]typingDispatchLease, 0, maxConcurrentTypingDispatch)
 	for i := 0; i < maxConcurrentTypingDispatch; i++ {
 		r := app.TypingTargetRequest{Platform: "signal", RemoteID: fmt.Sprintf("signal:+1555000%04d", i), Typing: true}
-		l, s := coord.acquire(context.Background(), fmt.Sprintf("k-%d", i), r, 0)
+		l, s := coord.acquire(context.Background(), fmt.Sprintf("k-%d", i), r, typingEpochSnapshot{})
 		if s != "" {
 			t.Fatalf("fill sem %d skip = %q", i, s)
 		}
@@ -829,7 +829,7 @@ func TestTypingCoordinatorOrderCoalescingPruningAndSemRelease(t *testing.T) {
 	stopRes := make(chan string, 1)
 	go func() {
 		r := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15550000000", Typing: false}
-		l, s := coord.acquire(context.Background(), "k-0", r, 0)
+		l, s := coord.acquire(context.Background(), "k-0", r, typingEpochSnapshot{})
 		if s == "" {
 			l.finish(true)
 		}
@@ -991,13 +991,13 @@ func TestTypingCoordinatorWaitsForStopsAcrossCanceledStartAndFullSem(t *testing.
 	reqFalse := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230009", Typing: false}
 
 	// 1. A stop waiting past the 150ms start handoff window waits up to typingStopHandoffWait instead of returning busy.
-	leaseA, skip := coord.acquire(context.Background(), "slow-target", reqTrue, 0)
+	leaseA, skip := coord.acquire(context.Background(), "slow-target", reqTrue, typingEpochSnapshot{})
 	if skip != "" {
 		t.Fatalf("acquire(A) skip = %q", skip)
 	}
 	stopErrCh := make(chan string, 1)
 	go func() {
-		l, s := coord.acquire(context.Background(), "slow-target", reqFalse, 0)
+		l, s := coord.acquire(context.Background(), "slow-target", reqFalse, typingEpochSnapshot{})
 		if s == "" {
 			l.finish(true)
 		}
@@ -1018,7 +1018,7 @@ func TestTypingCoordinatorWaitsForStopsAcrossCanceledStartAndFullSem(t *testing.
 	otherLeases := make([]typingDispatchLease, 0, maxConcurrentTypingDispatch)
 	for i := 0; i < maxConcurrentTypingDispatch; i++ {
 		r := app.TypingTargetRequest{Platform: "signal", RemoteID: fmt.Sprintf("signal:+1555100%04d", i), Typing: true}
-		l, s := coord.acquire(context.Background(), fmt.Sprintf("other-%d", i), r, 0)
+		l, s := coord.acquire(context.Background(), fmt.Sprintf("other-%d", i), r, typingEpochSnapshot{})
 		if s != "" {
 			t.Fatalf("fill sem %d skip = %q", i, s)
 		}
@@ -1034,7 +1034,7 @@ func TestTypingCoordinatorWaitsForStopsAcrossCanceledStartAndFullSem(t *testing.
 		time.Sleep(45 * time.Millisecond)
 		otherLeases[0].finish(false)
 	}()
-	stopLease, stopSkip := coord.acquire(context.Background(), "slow-target", reqFalse, 0)
+	stopLease, stopSkip := coord.acquire(context.Background(), "slow-target", reqFalse, typingEpochSnapshot{})
 	if stopSkip != "" {
 		t.Fatalf("stop at temporarily full sem got skip=%q, want \"\"", stopSkip)
 	}
@@ -1530,7 +1530,7 @@ func TestTypingOptOutClearsPossiblyDeliveredStartAfterTimeout(t *testing.T) {
 
 func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefersOnDeadline(t *testing.T) {
 	origTimeout := typingOptOutTotalTimeout
-	typingOptOutTotalTimeout = 150 * time.Millisecond
+	typingOptOutTotalTimeout = 400 * time.Millisecond
 	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
 
 	var (
@@ -1612,12 +1612,20 @@ func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefer
 
 func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.T) {
 	origTimeout := typingOptOutTotalTimeout
-	typingOptOutTotalTimeout = 80 * time.Millisecond
-	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
+	typingOptOutTotalTimeout = 200 * time.Millisecond
+	origBeforeSelect := testBeforeOptOutClearSelect
+	testBeforeOptOutClearSelect = func(ctx context.Context, clearsDone <-chan struct{}) {
+		<-ctx.Done()
+		<-clearsDone
+	}
+	t.Cleanup(func() {
+		typingOptOutTotalTimeout = origTimeout
+		testBeforeOptOutClearSelect = origBeforeSelect
+	})
 
-	// 1. When workers exit immediately on optOutCtx.Done() (so clearsDone and optOutCtx.Done()
-	// are both ready simultaneously), DeferPendingTypingClears must still be invoked every time.
-	for iter := 0; iter < 5; iter++ {
+	// 1. When workers exit on optOutCtx.Done() and both clearsDone and optOutCtx.Done()
+	// are ready before select runs, DeferPendingTypingClears must still be invoked every time.
+	for iter := 0; iter < 8; iter++ {
 		var deferredCalled atomic.Bool
 		clearEntered := make(chan struct{})
 		var enteredOnce sync.Once
@@ -1671,6 +1679,7 @@ func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.
 	}
 
 	// 2. Client HTTP disconnect right after saving false does not cancel server-side opt-out clears.
+	testBeforeOptOutClearSelect = origBeforeSelect
 	typingOptOutTotalTimeout = 500 * time.Millisecond
 	clearEntered := make(chan struct{})
 	var enteredOnce sync.Once
@@ -1841,9 +1850,14 @@ func TestSignalUnpairClearsWebCoordinatorSignalRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var typingBody map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&typingBody); err != nil {
+			resp.Body.Close()
+			t.Fatal(err)
+		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("typing status = %d, want 200", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK || typingBody["sent"] != true {
+			t.Fatalf("typing status=%d body=%+v, want 200 sent=true", resp.StatusCode, typingBody)
 		}
 	}
 
@@ -1866,8 +1880,502 @@ func TestSignalUnpairClearsWebCoordinatorSignalRecords(t *testing.T) {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
-	if len(clearReqs) != 1 || clearReqs[0].Platform != "whatsapp" || clearReqs[0].RemoteID != "whatsapp:15557654321@s.whatsapp.net" {
-		t.Fatalf("ClearTypingTarget after Signal unpair = %+v, want only whatsapp target", clearReqs)
+	gotClears := append([]app.TypingTargetRequest(nil), clearReqs...)
+	clearReqs = nil
+	mu.Unlock()
+	if len(gotClears) != 1 || gotClears[0].Platform != "whatsapp" || gotClears[0].RemoteID != "whatsapp:15557654321@s.whatsapp.net" {
+		t.Fatalf("ClearTypingTarget after Signal unpair = %+v, want only whatsapp target", gotClears)
 	}
+
+	// Re-enable and verify a Signal start finishing after /api/signal/unpair is not retained.
+	resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enable status = %d, want 200", resp.StatusCode)
+	}
+
+	inFlightEntered := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var enteredOnce sync.Once
+	tsInFlight := newTestServerWithOptions(t, APIOptions{
+		UnpairSignal: func() error { return nil },
+		SignalStatus: func() any { return map[string]any{"connected": false} },
+		SendTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			if req.Platform == "signal" {
+				enteredOnce.Do(func() { close(inFlightEntered) })
+				<-releaseInFlight
+			}
+			return nil
+		},
+		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			clearReqs = append(clearReqs, req)
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err := tsInFlight.store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Signal Contact",
+		SourcePlatform: "signal",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startDone := make(chan error, 1)
+	go func() {
+		r, err := http.Post(tsInFlight.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"signal:+15551234567","typing":true}`))
+		if err != nil {
+			startDone <- err
+			return
+		}
+		r.Body.Close()
+		startDone <- nil
+	}()
+	select {
+	case <-inFlightEntered:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight Signal start never entered SendTypingTarget")
+	}
+
+	resp, err = http.Post(tsInFlight.server.URL+"/api/signal/unpair", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("in-flight unpair status = %d, want 200", resp.StatusCode)
+	}
+	close(releaseInFlight)
+	if err := <-startDone; err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err = http.Post(tsInFlight.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("in-flight opt-out status = %d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(clearReqs) != 0 {
+		t.Fatalf("ClearTypingTarget after post-unpair finishing Signal start = %+v, want none", clearReqs)
+	}
+}
+
+func TestSignalTypingRequestRejectsMovedPlatformEpochAcrossPreLeaseAndAcquire(t *testing.T) {
+	// 1. Coordinator unit checks: stale platform epoch in snapshot is rejected on entry,
+	// in the handoff wait loop, after semaphore wait, and in finishOutcome.
+	coord := newTypingDispatchCoordinator()
+	reqTrue := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230001", Typing: true}
+	reqFalse := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230001", Typing: false}
+
+	staleSnap := coord.currentEpochSnapshot()
+	coord.ClearPlatform("signal")
+	if _, skip := coord.acquire(context.Background(), "sig-1", reqTrue, staleSnap); skip != "unpaired" {
+		t.Fatalf("acquire on entry with stale platform epoch = %q, want unpaired", skip)
+	}
+
+	// Loop rejection: waiter enters behind an active lease with fresh snapshot, then ClearPlatform runs.
+	freshSnap := coord.currentEpochSnapshot()
+	activeLease, skip := coord.acquire(context.Background(), "sig-loop", reqTrue, freshSnap)
+	if skip != "" {
+		t.Fatalf("acquire(active) skip = %q", skip)
+	}
+	loopSkipCh := make(chan string, 1)
+	go func() {
+		l, s := coord.acquire(context.Background(), "sig-loop", reqFalse, freshSnap)
+		if s == "" {
+			l.finish(true)
+		}
+		loopSkipCh <- s
+	}()
+	select {
+	case <-activeLease.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("waiter never canceled active lease")
+	}
+	coord.ClearPlatform("signal")
+	activeLease.finish(true)
+	if s := <-loopSkipCh; s != "unpaired" {
+		t.Fatalf("acquire in handoff loop after ClearPlatform = %q, want unpaired", s)
+	}
+	if retained := coord.CancelAll(context.Background()); len(retained) != 0 {
+		t.Fatalf("finishOutcome after ClearPlatform retained %+v, want none", retained)
+	}
+
+	// Semaphore wait rejection: fill all 16 slots on other targets, wait on sem for a Signal stop,
+	// call ClearPlatform("signal"), then free a slot. The stop must exit "unpaired" and free the slot.
+	coordSem := newTypingDispatchCoordinator()
+	semSnap := coordSem.currentEpochSnapshot()
+	semLeases := make([]typingDispatchLease, 0, maxConcurrentTypingDispatch)
+	for i := 0; i < maxConcurrentTypingDispatch; i++ {
+		r := app.TypingTargetRequest{Platform: "whatsapp", RemoteID: fmt.Sprintf("whatsapp:1555000%04d@s.whatsapp.net", i), Typing: true}
+		l, s := coordSem.acquire(context.Background(), fmt.Sprintf("wa-%d", i), r, semSnap)
+		if s != "" {
+			t.Fatalf("fill sem %d skip = %q", i, s)
+		}
+		semLeases = append(semLeases, l)
+	}
+	defer func() {
+		for _, l := range semLeases[1:] {
+			l.finish(false)
+		}
+	}()
+	sigSemSnap := coordSem.currentEpochSnapshot()
+	semStopCh := make(chan string, 1)
+	go func() {
+		l, s := coordSem.acquire(context.Background(), "sig-sem", reqFalse, sigSemSnap)
+		if s == "" {
+			l.finish(true)
+		}
+		semStopCh <- s
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		coordSem.mu.Lock()
+		waiters := 0
+		if entry := coordSem.perTarget["sig-sem"]; entry != nil {
+			waiters = entry.waiters
+		}
+		coordSem.mu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Signal stop never entered semaphore wait")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	coordSem.ClearPlatform("signal")
+	semLeases[0].finish(false)
+	if s := <-semStopCh; s != "unpaired" {
+		t.Fatalf("acquire after sem wait + ClearPlatform = %q, want unpaired", s)
+	}
+	if len(coordSem.sem) != maxConcurrentTypingDispatch-1 {
+		t.Fatalf("len(coordSem.sem) = %d, want %d (slot released on unpaired rejection)", len(coordSem.sem), maxConcurrentTypingDispatch-1)
+	}
+
+	// 2. HTTP pre-lease check: Signal typing request waiting before settings read must be rejected
+	// if /api/signal/unpair runs before it acquires a lease.
+	origBeforeSettings := testBeforeTypingSettingsRead
+	settingsReached := make(chan struct{})
+	releaseSettings := make(chan struct{})
+	var settingsOnce sync.Once
+	testBeforeTypingSettingsRead = func() {
+		settingsOnce.Do(func() { close(settingsReached) })
+		<-releaseSettings
+	}
+	t.Cleanup(func() { testBeforeTypingSettingsRead = origBeforeSettings })
+
+	var sendCalls atomic.Int32
+	ts := newTestServerWithOptions(t, APIOptions{
+		UnpairSignal: func() error { return nil },
+		SignalStatus: func() any { return map[string]any{"connected": false} },
+		SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error {
+			sendCalls.Add(1)
+			return nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551239999",
+		Name:           "Signal Peer",
+		SourcePlatform: "signal",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	respCh := make(chan map[string]any, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"signal:+15551239999","typing":true}`))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		var body map[string]any
+		decErr := json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if decErr != nil {
+			errCh <- decErr
+			return
+		}
+		respCh <- body
+	}()
+
+	select {
+	case <-settingsReached:
+	case <-time.After(time.Second):
+		t.Fatal("/api/typing never reached pre-settings hook")
+	}
+
+	unpairResp, err := http.Post(ts.server.URL+"/api/signal/unpair", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpairResp.Body.Close()
+	if unpairResp.StatusCode != http.StatusOK {
+		t.Fatalf("unpair status = %d, want 200", unpairResp.StatusCode)
+	}
+	close(releaseSettings)
+
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case body := <-respCh:
+		if body["sent"] != false || body["skipped"] != "unpaired" {
+			t.Fatalf("pre-unpair typing response = %+v, want sent=false skipped=unpaired", body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for /api/typing response")
+	}
+	if sendCalls.Load() != 0 {
+		t.Fatalf("SendTypingTarget calls = %d, want 0", sendCalls.Load())
+	}
+}
+
+func TestWhatsAppUnpairAndPhoneLogoutPairClearsWebCoordinatorRecords(t *testing.T) {
+	t.Run("unpair route clears retained and in-flight whatsapp targets", func(t *testing.T) {
+		var (
+			mu              sync.Mutex
+			clearReqs       []app.TypingTargetRequest
+			inFlightEntered = make(chan struct{})
+			releaseInFlight = make(chan struct{})
+			enteredOnce     sync.Once
+		)
+		ts := newTestServerWithOptions(t, APIOptions{
+			UnpairWhatsApp: func() error { return nil },
+			WhatsAppStatus: func() any { return map[string]any{"connected": false, "paired": false} },
+			SendTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+				if req.RemoteID == "whatsapp:15559990002@s.whatsapp.net" {
+					enteredOnce.Do(func() { close(inFlightEntered) })
+					<-releaseInFlight
+				}
+				return nil
+			},
+			ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+				mu.Lock()
+				clearReqs = append(clearReqs, req)
+				mu.Unlock()
+				return nil
+			},
+		})
+		for _, conv := range []*db.Conversation{
+			{ConversationID: "whatsapp:15559990001@s.whatsapp.net", Name: "WA 1", SourcePlatform: "whatsapp", LastMessageTS: time.Now().UnixMilli()},
+			{ConversationID: "whatsapp:15559990002@s.whatsapp.net", Name: "WA 2", SourcePlatform: "whatsapp", LastMessageTS: time.Now().UnixMilli()},
+			{ConversationID: "signal:+15551234567", Name: "Signal", SourcePlatform: "signal", LastMessageTS: time.Now().UnixMilli()},
+		} {
+			if err := ts.store.UpsertConversation(conv); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, convID := range []string{"whatsapp:15559990001@s.whatsapp.net", "signal:+15551234567"} {
+			resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(fmt.Sprintf(`{"conversation_id":%q,"typing":true}`, convID)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				resp.Body.Close()
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || body["sent"] != true {
+				t.Fatalf("typing %s status=%d body=%+v, want 200 sent=true", convID, resp.StatusCode, body)
+			}
+		}
+
+		inFlightDone := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"whatsapp:15559990002@s.whatsapp.net","typing":true}`))
+			if err != nil {
+				inFlightDone <- err
+				return
+			}
+			resp.Body.Close()
+			inFlightDone <- nil
+		}()
+		select {
+		case <-inFlightEntered:
+		case <-time.After(time.Second):
+			t.Fatal("in-flight WhatsApp start never entered SendTypingTarget")
+		}
+
+		resp, err := http.Post(ts.server.URL+"/api/whatsapp/unpair", "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("whatsapp unpair status = %d, want 200", resp.StatusCode)
+		}
+		close(releaseInFlight)
+		if err := <-inFlightDone; err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(clearReqs) != 1 || clearReqs[0].Platform != "signal" || clearReqs[0].RemoteID != "signal:+15551234567" {
+			t.Fatalf("ClearTypingTarget after WhatsApp unpair = %+v, want only signal target", clearReqs)
+		}
+	})
+
+	t.Run("pairing new account after phone logout clears retained whatsapp targets", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			path string
+			body string
+		}{
+			{name: "pair-code", path: "/api/whatsapp/pair-code", body: `{"phone":"+15550009999"}`},
+			{name: "unpaired-connect", path: "/api/whatsapp/connect", body: `{}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var (
+					mu        sync.Mutex
+					clearReqs []app.TypingTargetRequest
+					paired    atomic.Bool
+				)
+				paired.Store(true)
+				ts := newTestServerWithOptions(t, APIOptions{
+					WhatsAppStatus: func() any {
+						return map[string]any{"connected": paired.Load(), "paired": paired.Load()}
+					},
+					PairWhatsAppPhone: func(string) (string, error) { return "1234-5678", nil },
+					ConnectWhatsApp:   func() error { return nil },
+					SendTypingTarget:  func(_ context.Context, _ app.TypingTargetRequest) error { return nil },
+					ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+						mu.Lock()
+						clearReqs = append(clearReqs, req)
+						mu.Unlock()
+						return nil
+					},
+				})
+				if err := ts.store.UpsertConversation(&db.Conversation{
+					ConversationID: "whatsapp:15559990003@s.whatsapp.net",
+					Name:           "WA Peer",
+					SourcePlatform: "whatsapp",
+					LastMessageTS:  time.Now().UnixMilli(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"whatsapp:15559990003@s.whatsapp.net","typing":true}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var typingBody map[string]any
+				if err := json.NewDecoder(resp.Body).Decode(&typingBody); err != nil {
+					resp.Body.Close()
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || typingBody["sent"] != true {
+					t.Fatalf("typing status=%d body=%+v, want 200 sent=true", resp.StatusCode, typingBody)
+				}
+
+				// Simulate remote logout from phone without calling /api/whatsapp/unpair,
+				// followed by initiating pairing for a new account.
+				paired.Store(false)
+				resp, err = http.Post(ts.server.URL+tc.path, "application/json", bytes.NewBufferString(tc.body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s status = %d, want 200", tc.path, resp.StatusCode)
+				}
+
+				resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+				}
+
+				mu.Lock()
+				got := append([]app.TypingTargetRequest(nil), clearReqs...)
+				mu.Unlock()
+				if len(got) != 0 {
+					t.Fatalf("ClearTypingTarget after %s = %+v, want none", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("platform reset hook clears retained whatsapp targets on remote logout or pair success", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			clearReqs []app.TypingTargetRequest
+			resetHook func(string)
+		)
+		ts := newTestServerWithOptions(t, APIOptions{
+			SubscribeTypingPlatformReset: func(fn func(string)) {
+				resetHook = fn
+			},
+			SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error { return nil },
+			ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+				mu.Lock()
+				clearReqs = append(clearReqs, req)
+				mu.Unlock()
+				return nil
+			},
+		})
+		if resetHook == nil {
+			t.Fatal("SubscribeTypingPlatformReset was not invoked")
+		}
+		if err := ts.store.UpsertConversation(&db.Conversation{
+			ConversationID: "whatsapp:15559990004@s.whatsapp.net",
+			Name:           "WA Hook Peer",
+			SourcePlatform: "whatsapp",
+			LastMessageTS:  time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"whatsapp:15559990004@s.whatsapp.net","typing":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("typing status = %d, want 200", resp.StatusCode)
+		}
+
+		resetHook("whatsapp")
+
+		resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(clearReqs) != 0 {
+			t.Fatalf("ClearTypingTarget after platform reset hook = %+v, want none", clearReqs)
+		}
+	})
 }

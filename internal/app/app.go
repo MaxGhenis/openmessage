@@ -152,6 +152,8 @@ type App struct {
 	OnTypingState          func(conversationID, senderName, senderNumber string, typing bool, media string)
 	OnWhatsAppStatusChange func()
 	OnSignalStatusChange   func()
+	platformResetMu        sync.Mutex
+	platformResetHooks     []func(string)
 	googleClientVersion    atomic.Uint64
 	googleTyping           googleTypingCache
 
@@ -982,6 +984,30 @@ func (a *App) emitMessagesChange(conversationID string) {
 func (a *App) emitStatusChange(connected bool) {
 	if a.OnStatusChange != nil {
 		a.OnStatusChange(connected)
+	}
+}
+
+// AddPlatformResetHook registers a callback invoked when a live bridge unpairs,
+// logs out remotely, or pairs a new account.
+func (a *App) AddPlatformResetHook(fn func(string)) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.platformResetMu.Lock()
+	a.platformResetHooks = append(a.platformResetHooks, fn)
+	a.platformResetMu.Unlock()
+}
+
+func (a *App) emitPlatformReset(platform string) {
+	if a == nil {
+		return
+	}
+	a.platformResetMu.Lock()
+	hooks := make([]func(string), len(a.platformResetHooks))
+	copy(hooks, a.platformResetHooks)
+	a.platformResetMu.Unlock()
+	for _, fn := range hooks {
+		fn(platform)
 	}
 }
 

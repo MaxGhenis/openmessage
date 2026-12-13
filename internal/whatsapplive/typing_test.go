@@ -239,3 +239,29 @@ func TestSendTypingDisconnectedReportsNotConnectedSkip(t *testing.T) {
 		t.Fatalf("disconnected SendTyping error = %v, want TypingSkipReason=not_connected", err)
 	}
 }
+
+func TestAccountResetCallbackFiresOnLogoutAndPairSuccessOnly(t *testing.T) {
+	var resets int
+	bridge := &Bridge{
+		logger: zerolog.Nop(),
+		callbacks: Callbacks{
+			OnAccountReset: func() { resets++ },
+		},
+	}
+
+	bridge.applyEvent(&waevents.Disconnected{})
+	if resets != 0 {
+		t.Fatalf("resets after transient Disconnected = %d, want 0", resets)
+	}
+	bridge.applyEvent(&waevents.ConnectFailure{Reason: waevents.ConnectFailureGeneric})
+	if resets != 0 {
+		t.Fatalf("resets after non-logout ConnectFailure = %d, want 0", resets)
+	}
+
+	bridge.applyEvent(&waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	bridge.applyEvent(&waevents.ConnectFailure{Reason: waevents.ConnectFailureLoggedOut})
+	bridge.applyEvent(&waevents.PairSuccess{})
+	if resets != 3 {
+		t.Fatalf("resets after LoggedOut + logout ConnectFailure + PairSuccess = %d, want 3", resets)
+	}
+}
