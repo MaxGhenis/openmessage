@@ -111,22 +111,7 @@ async function installFakeNotifications(page) {
   });
 }
 
-const e2eDebugLog = [];
-test.afterEach(async ({}, testInfo) => {
-  if (testInfo.status !== testInfo.expectedStatus) {
-    console.log(`E2EDBG FAILED ${testInfo.title}\n${e2eDebugLog.slice(-160).join('\n')}\nE2EDBG END`);
-  }
-});
-
 test.beforeEach(async ({ page, request }, testInfo) => {
-  e2eDebugLog.length = 0;
-  const note = text => e2eDebugLog.push(`E2EDBG ${Date.now()} ${text}`);
-  note(`test ${testInfo.title}`);
-  page.on('console', msg => { if (msg.text().startsWith('E2EDBG')) note(msg.text().slice(7, 400)); });
-  page.on('request', req => {
-    const url = new URL(req.url());
-    if (url.pathname.startsWith('/api/')) note(`${req.method()} ${url.pathname.slice(-60)}${url.search.slice(0, 60)}`);
-  });
   test.fixme(
     primaryRegressionSpecs.has(testInfo.title),
     'PRIMARY REGRESSION: the v2-primary product does not currently preserve this user-facing contract',
@@ -2370,6 +2355,13 @@ const onePixelPNG = Buffer.from(
   'base64',
 );
 
+// refreshOpenThread makes the app fetch the open thread again, for a test that
+// has changed what a route answers. The server publishes only real changes, so
+// nothing else will bring the new answer in.
+async function refreshOpenThread(page) {
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+}
+
 // lateImageThread adds one incoming image message to every newest-page thread
 // read, with whatever media_version the test sets, so a test controls both
 // what the UI renders from and what /api/media answers for it. A text message
@@ -2472,7 +2464,8 @@ test('shows an image that answers 404 as unavailable without retrying', async ({
   // Change the message beside it: the thread renders again, which hydrates
   // every media node, the failed image's included.
   state.neighbourBody = 'Did the photo come through?';
-  await expect(page.locator('#messages-area')).toContainText('Did the photo come through?', { timeout: 20_000 });
+  await refreshOpenThread(page);
+  await expect(page.locator('#messages-area')).toContainText('Did the photo come through?');
   await page.waitForTimeout(3_000);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD']);
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Image unavailable');
@@ -2730,7 +2723,8 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
   await expect(thread.message.locator('video')).toBeHidden();
   const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
-  await expect(page.locator('#messages-area')).toContainText('Did the clip come through?', { timeout: 20_000 });
+  await refreshOpenThread(page);
+  await expect(page.locator('#messages-area')).toContainText('Did the clip come through?');
   await page.waitForTimeout(3_000);
   expect(thread.requests).toHaveLength(requestsAfterFailure);
   expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(1);
@@ -2804,7 +2798,8 @@ test('shows Video unavailable and stays hidden if a video errors after loadedmet
 
   // Trigger a thread re-render and verify hydrateMediaElements does not unhide the errored video.
   state.neighbourBody = 'Still broken after re-render?';
-  await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?', { timeout: 20_000 });
+  await refreshOpenThread(page);
+  await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?');
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
   await expect(video).toBeHidden();
 });

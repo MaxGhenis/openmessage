@@ -7,9 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -1366,9 +1363,6 @@ func (s *MessageService) signalWake() {
 }
 
 func (s *MessageService) signalChange() {
-	if _, file, line, ok := runtime.Caller(1); ok {
-		fmt.Fprintf(os.Stderr, "E2EDBG %d signalChange %s:%d\n", time.Now().UnixMilli(), filepath.Base(file), line)
-	}
 	s.changeMu.Lock()
 	close(s.changed)
 	s.changed = make(chan struct{})
