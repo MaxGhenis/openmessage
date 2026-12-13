@@ -6693,6 +6693,8 @@ body::after {
   let confirmedDeletedTempMessageIDs = new Set();
   const confirmedDeletedSeqByID = new Map();
   let lastSeenInServerFetchSeq = new Map();
+  let messageFirstLoadedSeq = new Map();
+  let tempDroppedMinEchoSeq = new Map();
   let prunedTempSeqByID = new Map();
   let threadTimelineSeq = 0;
   let threadInvalidationSeq = 0;
@@ -11594,14 +11596,31 @@ body::after {
       MessageID: item.id,
       ConversationID: item.conversation_id,
       Body: item.body || '',
-      TimestampMS: Number(entry.acceptedAt || item.timestamp_ms || Date.now()),
+      TimestampMS: Number(entry.sendStartedAt || item.timestamp_ms || entry.acceptedAt || Date.now()),
       Status: 'OUTGOING_SENDING',
       IsFromMe: true,
       MediaID: `pending:${item.id}`,
       MimeType: isGif ? (item.mime_type || 'image/gif') : (item.mime_type || ''),
       ReplyToID: item.reply_to_id,
       SourcePlatform: item.platform,
+      _localOnly: true,
     };
+  }
+
+  function peekPromotedSettlingLegacyMessages(conversationID, fetchGeneration, fetchedMessages = null) {
+    if (!Array.isArray(fetchedMessages)) return [];
+    const fetchedIDs = new Set(fetchedMessages.map(message => String((message && message.MessageID) || '')));
+    const promoted = [];
+    for (const [id, entry] of settlingQueuedSends.entries()) {
+      if (!entry || !entry.item || entry.item.conversation_id !== conversationID) continue;
+      const hasExplicitAcceptedMatch = !!(entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID));
+      const hasTempInFetchedPage = fetchedIDs.has(id);
+      if (hasExplicitAcceptedMatch || hasTempInFetchedPage) continue;
+      if (entry.minFetchGeneration <= fetchGeneration && isLegacyMediaSettlingEntry(entry)) {
+        promoted.push(settledTempMessageFromEntry(entry));
+      }
+    }
+    return promoted;
   }
 
   function deleteSettlingQueuedSend(id) {
@@ -11687,11 +11706,13 @@ body::after {
     const sendStartedTS = sendStartedTimestamps.get(id) || 0;
     sendStartedTimestamps.delete(id);
     const acceptedAt = Date.now();
+    const settledStampTS = sendStartedTS || Number(item && item.timestamp_ms) || acceptedAt;
     if (isActiveItem && preserveVisible && !resolvedID && item && (item.type === 'media' || item.type === 'gif')) {
       acceptedTempTimestamps.set(id, { minTS: sendStartedTS || acceptedAt, maxTS: acceptedAt });
     } else {
       acceptedTempTimestamps.delete(id);
       sendBaselineMediaKeys.delete(id);
+      tempDroppedMinEchoSeq.delete(id);
     }
     if (resolvedID && resolvedID !== id && isActiveItem) {
       acceptedTempMessageIDs.set(id, resolvedID);
@@ -11709,6 +11730,7 @@ body::after {
         minFetchGeneration: latestThreadFetchGeneration + 1,
         acceptedMessageID: resolvedID,
         acceptedAt,
+        sendStartedAt: settledStampTS,
       });
       // Remove the persisted IndexedDB blob immediately on server acceptance while
       // keeping the in-memory object URL alive until settlement completes.
@@ -11947,6 +11969,7 @@ body::after {
         } catch (err) {
           sendStartedTimestamps.delete(item.id);
           sendBaselineMediaKeys.delete(item.id);
+          tempDroppedMinEchoSeq.delete(item.id);
           const openFs = document.querySelector('.msg-image-fullscreen');
           if (openFs && openFs._triggerMsgID === item.id) {
             delete openFs._pendingTmpMedia;
@@ -12532,6 +12555,8 @@ body::after {
     confirmedDeletedTempMessageIDs = new Set();
     confirmedDeletedSeqByID.clear();
     lastSeenInServerFetchSeq = new Map();
+    messageFirstLoadedSeq = new Map();
+    tempDroppedMinEchoSeq = new Map();
     prunedTempSeqByID = new Map();
     threadMessagesInvalidated = false;
     threadInvalidationSeq += 1;
@@ -12825,7 +12850,7 @@ body::after {
     olderMsgs.forEach(m => {
       const id = messageIDString(m);
       const cached = byId.get(id);
-      if (!cached || olderIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
+      if (!cached || olderIsFresher || cached._localOnly || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
         byId.set(id, m);
       }
     });
@@ -12880,9 +12905,10 @@ body::after {
   }
 
   function updateLoadedMessageBounds() {
-    oldestLoadedTS = loadedMessages.length ? loadedMessages[0].TimestampMS : 0;
+    const oldestServer = loadedMessages.find(m => m && !m._pendingSend && !m._localOnly) || null;
+    oldestLoadedTS = oldestServer ? oldestServer.TimestampMS : 0;
+    oldestLoadedID = oldestServer ? messageIDString(oldestServer) : '';
     newestLoadedTS = loadedMessages.length ? loadedMessages[loadedMessages.length - 1].TimestampMS : 0;
-    oldestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[0]) : '';
     newestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[loadedMessages.length - 1]) : '';
   }
 
@@ -13757,6 +13783,7 @@ body::after {
       acceptedTempTimestamps.delete(tmpID);
       sendStartedTimestamps.delete(tmpID);
       sendBaselineMediaKeys.delete(tmpID);
+      tempDroppedMinEchoSeq.delete(tmpID);
       const openFullscreen = document.querySelector('.msg-image-fullscreen');
       if (
         openFullscreen
@@ -13832,6 +13859,7 @@ body::after {
             acceptedTempTimestamps.delete(triggerTmpID);
             sendStartedTimestamps.delete(triggerTmpID);
             sendBaselineMediaKeys.delete(triggerTmpID);
+            tempDroppedMinEchoSeq.delete(triggerTmpID);
           }
         } else {
           const tmpIsSending = !!(queuedItem && queuedItem.status === 'sending');
@@ -13902,6 +13930,7 @@ body::after {
                 entry => entry.childHasMedia && mediaKindOf(entry.tmpMime) === tmpMediaSpec.mediaKind,
               ).length;
               const baselineKeys = sendBaselineMediaKeys.get(triggerTmpID) || null;
+              const minEchoSeq = tempDroppedMinEchoSeq.get(triggerTmpID) || 0;
               const isValidEchoItem = (item) => !!(
                 item
                 && item.message
@@ -13913,6 +13942,9 @@ body::after {
                 && tempTimestampMatches(tmpMediaSpec.tmpTS, Number(item.message.TimestampMS || 0))
               );
               const findUniqueEchoItem = () => {
+                if (!tmpIsAccepted || triggerStillInLoadedMessages) {
+                  return null;
+                }
                 if (tmpMediaSpec.mediaID && !tmpMediaSpec.mediaID.startsWith('pending:')) {
                   const exact = realMediaItems.filter(item => item.message.MediaID === tmpMediaSpec.mediaID);
                   if (exact.length === 1) return exact[0];
@@ -13920,23 +13952,27 @@ body::after {
                 if (otherActiveSameKindTempCount > 0 || (departingEntry && departingSameKindCount > 1)) {
                   return null;
                 }
-                if (!baselineKeys) {
+                if (!baselineKeys || !minEchoSeq) {
                   return null;
                 }
-                const unbaselinedSameKindItems = realMediaItems.filter(
-                  item => mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind && !baselineKeys.has(item.key),
-                );
+                const qualifyingSameKindItems = realMediaItems.filter(item => {
+                  if (mediaKindOf(item.message.MimeType) !== tmpMediaSpec.mediaKind) return false;
+                  if (baselineKeys.has(item.key)) return false;
+                  const msgID = messageIDString(item.message);
+                  const firstLoadedSeq = messageFirstLoadedSeq.get(msgID) || 0;
+                  if (firstLoadedSeq < minEchoSeq) return false;
+                  return isValidEchoItem(item);
+                });
                 if (!openFullscreen._legacyEchoCandidates) {
                   openFullscreen._legacyEchoCandidates = new Set();
                 }
-                unbaselinedSameKindItems.forEach(item => {
+                qualifyingSameKindItems.forEach(item => {
                   if (item.message && item.message.MessageID) {
                     openFullscreen._legacyEchoCandidates.add(String(item.message.MessageID));
                   }
                 });
-                if (unbaselinedSameKindItems.length === 1 && openFullscreen._legacyEchoCandidates.size === 1) {
-                  const candidate = unbaselinedSameKindItems[0];
-                  return isValidEchoItem(candidate) ? candidate : null;
+                if (qualifyingSameKindItems.length === 1 && openFullscreen._legacyEchoCandidates.size === 1) {
+                  return qualifyingSameKindItems[0];
                 }
                 return null;
               };
@@ -13946,6 +13982,7 @@ body::after {
                 acceptedTempTimestamps.delete(triggerTmpID);
                 sendStartedTimestamps.delete(triggerTmpID);
                 sendBaselineMediaKeys.delete(triggerTmpID);
+                tempDroppedMinEchoSeq.delete(triggerTmpID);
                 delete openFullscreen._pendingTmpMedia;
                 delete openFullscreen._legacyEchoCandidates;
               } else if (!triggerItem && (departingEntry || tmpIsSending || tmpIsAccepted)) {
@@ -14116,6 +14153,11 @@ body::after {
     scheduleThreadDateDividerRefresh();
   }
 
+  function markTempDroppedEchoMinSeq(id, minSeq) {
+    if (!id || !minSeq) return;
+    tempDroppedMinEchoSeq.set(id, Math.max(tempDroppedMinEchoSeq.get(id) || 0, minSeq));
+  }
+
   function markTempPlaceholderPruned(id, seq) {
     if (!id) return;
     prunedTempMessageIDs.add(id);
@@ -14131,6 +14173,10 @@ body::after {
     if (confirmedDeletedTempMessageIDs.has(id) && seenSeq > deletedSeq) {
       confirmedDeletedTempMessageIDs.delete(id);
       confirmedDeletedSeqByID.delete(id);
+    }
+    const minEchoSeq = tempDroppedMinEchoSeq.get(id) || 0;
+    if (minEchoSeq && seenSeq >= minEchoSeq) {
+      tempDroppedMinEchoSeq.delete(id);
     }
     const prunedSeq = prunedTempSeqByID.get(id) || 0;
     if (prunedTempMessageIDs.has(id) && seenSeq > prunedSeq) {
@@ -14173,6 +14219,7 @@ body::after {
             deletedIDs.add(id);
             confirmedDeletedTempMessageIDs.add(id);
             confirmedDeletedSeqByID.set(id, deletedSeq);
+            markTempDroppedEchoMinSeq(id, deletedSeq + 1);
             markTempPlaceholderPruned(id, deletedSeq);
             verifiedOlderTempMessageIDs.delete(id);
             pendingPlaceholderRetryIDs.delete(id);
@@ -14322,10 +14369,28 @@ body::after {
         if (!canCommitThreadFetch(fetchGeneration)) return;
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
+        const peekedPromoted = peekPromotedSettlingLegacyMessages(convoId, fetchGeneration, msgs);
+        const keptPromotedCandidates = pruneMissingLatestTempMessages(peekedPromoted, msgs).filter(m => {
+          const id = messageIDString(m);
+          return id && (!confirmedDeletedTempMessageIDs.has(id) || latestRequestSeq > (confirmedDeletedSeqByID.get(id) || 0));
+        });
+        if (keptPromotedCandidates.length > 0) {
+          const { stale: promotedCheckStale } = await partitionDeletedServerPlaceholders(
+            convoId,
+            threadToken,
+            keptPromotedCandidates,
+            isStaleRequest,
+            { restoreBaselineSeq: latestRequestSeq },
+          );
+          if (promotedCheckStale) return;
+        }
         msgs.forEach(m => {
           const id = messageIDString(m);
           if (id) {
             lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, latestRequestSeq));
+            if (!messageFirstLoadedSeq.has(id)) {
+              messageFirstLoadedSeq.set(id, latestRequestSeq);
+            }
           }
         });
         for (const [deletedID, deletedSeq] of Array.from(confirmedDeletedSeqByID.entries())) {
@@ -14338,7 +14403,15 @@ body::after {
           threadMessagesInvalidated = false;
         }
         const promotedSettlingMsgs = clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
-        const survivingPromoted = pruneMissingLatestTempMessages(promotedSettlingMsgs, msgs);
+        const survivingPromoted = pruneMissingLatestTempMessages(promotedSettlingMsgs, msgs)
+          .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
+        const survivingPromotedIDs = new Set(survivingPromoted.map(messageIDString));
+        promotedSettlingMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id && !confirmedDeletedTempMessageIDs.has(id) && !survivingPromotedIDs.has(id)) {
+            markTempDroppedEchoMinSeq(id, latestRequestSeq);
+          }
+        });
         loadedMessages = mergeQueuedSends(mergeMessages(survivingPromoted, msgs), convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -14403,6 +14476,9 @@ body::after {
           const id = messageIDString(m);
           if (!id) return;
           unmarkRestoredTempPlaceholder(id, olderRequestSeq);
+          if (!messageFirstLoadedSeq.has(id)) {
+            messageFirstLoadedSeq.set(id, olderRequestSeq);
+          }
           if (verifiedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id)) {
             verifiedOlderTempMessageIDs.add(id);
           }
@@ -14446,11 +14522,16 @@ body::after {
         const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
         const latestIDs = new Set(latestMsgs.map(messageIDString));
-        const missingCandidates = pruneMissingLatestTempMessages(loadedMessages, latestMsgs).filter(m => {
+        const peekedPromoted = peekPromotedSettlingLegacyMessages(convoId, fetchGeneration, latestMsgs);
+        const candidateSourceMsgs = peekedPromoted.length
+          ? mergeMessages(loadedMessages, peekedPromoted)
+          : loadedMessages;
+        const missingCandidates = pruneMissingLatestTempMessages(candidateSourceMsgs, latestMsgs).filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
           const id = messageIDString(m);
           if (!id || latestIDs.has(id) || confirmedDeletedTempMessageIDs.has(id)) return false;
-          return latestKnownTempMessageIDs.has(id)
+          return m._localOnly
+            || latestKnownTempMessageIDs.has(id)
             || !verifiedOlderTempMessageIDs.has(id)
             || pendingPlaceholderRetryIDs.has(id)
             || hasNewServerMessages;
@@ -14498,16 +14579,23 @@ body::after {
           .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
-        loadedMessages.forEach(m => {
+        baseBeforePrune.forEach(m => {
           if (isTemporaryOutgoingMessage(m)) {
             const id = messageIDString(m);
-            if (!keptIDs.has(id)) {
+            if (id && !keptIDs.has(id)) {
+              if (!confirmedDeletedTempMessageIDs.has(id)) {
+                markTempDroppedEchoMinSeq(id, latestRequestSeq);
+              }
               markTempPlaceholderPruned(id, latestRequestSeq);
             }
           }
         });
         displayLatestMsgs.forEach(m => {
-          unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
+          const id = messageIDString(m);
+          unmarkRestoredTempPlaceholder(id, latestRequestSeq);
+          if (id && !messageFirstLoadedSeq.has(id)) {
+            messageFirstLoadedSeq.set(id, latestRequestSeq);
+          }
         });
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
@@ -19283,6 +19371,7 @@ body::after {
     if (closedTriggerID.startsWith('tmp_') && !settlingQueuedSends.has(closedTriggerID) && !findQueuedSend(closedTriggerID)) {
       acceptedTempTimestamps.delete(closedTriggerID);
       sendBaselineMediaKeys.delete(closedTriggerID);
+      tempDroppedMinEchoSeq.delete(closedTriggerID);
     }
     if (vid) {
       vid.autoplay = false;

@@ -7467,8 +7467,8 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     await expect(echoImg).toBeFocused();
     await expect(otherPhotoImg).not.toBeFocused();
 
-    // (e) Slow /api/send-media upload where server echo renders during status === 'sending' (before HTTP response):
-    // Pass 2 caches the in-flight echo via dispatch-start timestamp and rebinds Escape focus once tmp_ settles.
+    // (e) Slow /api/send-media upload where HTTP acceptance finishes >5s after send start:
+    // Pass 2 uses send-start timestamp so a post-acceptance echo stamped near dispatch still matches.
     slowSendMode = true;
     await page.locator('#file-input').setInputFiles({
       name: 'legacy-google-slow.png',
@@ -7487,18 +7487,15 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     await slowTmpImg.press('Enter');
     await expect(overlay).toBeVisible();
 
+    // Hold the HTTP response >5s past the echo timestamp (slowSendTS - 2500) so an acceptance-only bound would fail.
+    await page.waitForTimeout(3500);
     slowSendEchoReady = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    releaseSlowSend();
     const slowEchoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-slow-send-echo"]');
     const slowEchoImg = slowEchoMsg.locator('.msg-media img');
     await expect(slowEchoImg).toBeAttached({ timeout: 10_000 });
     await slowEchoMsg.scrollIntoViewIfNeeded();
     await expect(slowEchoImg).toBeVisible({ timeout: 10_000 });
-    await expect(slowTmpMsg).toHaveCount(1);
-
-    // Hold the HTTP response >5s past the echo timestamp (slowSendTS - 2500) so an acceptance-only bound would fail.
-    await page.waitForTimeout(3500);
-    releaseSlowSend();
     await expect(slowTmpMsg).toHaveCount(0, { timeout: 10_000 });
     await expect(overlay).toBeVisible();
 
@@ -8492,6 +8489,7 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
   let textSendHit = false;
   let releaseTextSend = null;
   let includeOtherVideoB = false;
+  let includePostAcceptanceMarker = false;
   let includeOffWindowEchoA = false;
 
   const fulfillVideo = async (route) => {
@@ -8600,6 +8598,16 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
         Status: 'SENT',
         MediaID: 'e2e-offwindow-settling-video-b',
         MimeType: 'video/webm',
+      });
+    }
+    if (includePostAcceptanceMarker) {
+      messages.push({
+        MessageID: 'e2e-post-acceptance-marker',
+        ConversationID: rachelConvoID,
+        Body: 'Post acceptance marker',
+        IsFromMe: false,
+        TimestampMS: retryStartedTS + 60_500,
+        Status: 'RECEIVED',
       });
     }
     if (includeOffWindowEchoA) {
@@ -8722,12 +8730,14 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
     releaseMediaSend();
     await expect.poll(() => textSendHit).toBe(true);
     // Intentionally trigger a post-acceptance refresh while only B is present and A's tmp_ row is omitted.
+    includePostAcceptanceMarker = true;
     const postAcceptanceRefresh = page.waitForResponse(resp =>
       resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
       && resp.status() === 200,
     );
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await postAcceptanceRefresh;
+    await expect(page.locator('#messages-area .msg[data-msg-id="e2e-post-acceptance-marker"]')).toBeVisible({ timeout: 10_000 });
     await expect(overlay).toBeVisible();
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
@@ -8740,9 +8750,10 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
       return queue.length;
     })).toBe(0);
     // Wait until the post-echo fetch (carrying off-window echo A) commits and renders the bottom marker.
+    // Video B arrived in an earlier fetch, so Pass 2 treats B as not A's echo and rebinds to off-window echo A.
     await expect(page.locator('#messages-area .msg[data-msg-id="e2e-echo-arrived-marker"]')).toBeVisible({ timeout: 10_000 });
     await expect(videoB).toBeVisible({ timeout: 10_000 });
-    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe('e2e-offwindow-echo-a');
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
@@ -8778,12 +8789,14 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
 
   let releaseMediaSend = null;
   let mediaSendStartedTS = 0;
-  let aheadClockStartTS = 0;
+  const aheadClockStartTS = Date.now() + 60_000;
   let serveAheadClockB = false;
   let includeEchoA = false;
   let tmpDeletedOnServer = false;
-  let placeholderChecked = false;
+  let placeholder200Count = 0;
+  let placeholder404Count = 0;
   let targetTmpID = '';
+  const olderRequests = [];
 
   const fulfillVideo = async (route) => {
     const req = route.request();
@@ -8848,8 +8861,8 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
     const url = new URL(route.request().url());
     const messageID = url.searchParams.get('message_id') || '';
     if (targetTmpID && messageID === targetTmpID) {
-      placeholderChecked = true;
       if (!tmpDeletedOnServer) {
+        placeholder200Count += 1;
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -8857,6 +8870,7 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
         });
         return;
       }
+      placeholder404Count += 1;
       await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
       return;
     }
@@ -8866,12 +8880,41 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before') || !serveAheadClockB) {
+    if (Array.isArray(messages) && url.searchParams.has('before')) {
+      olderRequests.push({
+        before: Number(url.searchParams.get('before') || 0),
+        beforeID: url.searchParams.get('before_id') || '',
+      });
+      const olderPage = [
+        {
+          MessageID: 'e2e-ahead-clock-unloaded-gap',
+          ConversationID: rachelConvoID,
+          Body: 'Unloaded gap message',
+          IsFromMe: false,
+          TimestampMS: aheadClockStartTS - 1000,
+          Status: 'RECEIVED',
+        },
+        ...(includeEchoA ? [{
+          MessageID: 'e2e-ahead-clock-echo-a',
+          ConversationID: rachelConvoID,
+          Body: '',
+          IsFromMe: true,
+          TimestampMS: mediaSendStartedTS,
+          Status: 'SENT',
+          MediaID: 'e2e-ahead-clock-echo-a',
+          MimeType: 'video/webm',
+        }] : []),
+      ];
+      await route.fulfill({ response, json: olderPage });
+      return;
+    }
+    if (!Array.isArray(messages)) {
       await route.fulfill({ response, json: messages });
       return;
     }
+    const pageMessages = [];
     for (let i = 0; i < 100; i++) {
-      messages.push({
+      pageMessages.push({
         MessageID: `e2e-ahead-clock-spacer-${i}`,
         ConversationID: rachelConvoID,
         Body: `Ahead clock spacer ${i}`,
@@ -8880,36 +8923,33 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
         Status: 'RECEIVED',
       });
     }
-    messages.push({
-      MessageID: 'e2e-ahead-clock-video-b',
-      ConversationID: rachelConvoID,
-      Body: '',
-      IsFromMe: true,
-      TimestampMS: aheadClockStartTS + 10_500,
-      Status: 'SENT',
-      MediaID: 'e2e-ahead-clock-video-b',
-      MimeType: 'video/webm',
-    });
+    if (serveAheadClockB) {
+      pageMessages.push({
+        MessageID: 'e2e-ahead-clock-video-b',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: aheadClockStartTS + 10_500,
+        Status: 'SENT',
+        MediaID: 'e2e-ahead-clock-video-b',
+        MimeType: 'video/webm',
+      });
+    }
     if (includeEchoA) {
-      messages.push({
+      pageMessages.push({
         MessageID: 'e2e-ahead-clock-echo-a',
         ConversationID: rachelConvoID,
         Body: '',
         IsFromMe: true,
-        TimestampMS: mediaSendStartedTS - 1000,
+        TimestampMS: mediaSendStartedTS,
         Status: 'SENT',
         MediaID: 'e2e-ahead-clock-echo-a',
         MimeType: 'video/webm',
       });
     }
-    messages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
-    // Serve newest 100 rows (all stamped after A's acceptance time, omitting A's tmp_ row).
-    const newestPage = includeEchoA
-      ? [
-          ...messages.slice(0, 99),
-          messages.find(m => m.MessageID === 'e2e-ahead-clock-echo-a'),
-        ].filter(Boolean)
-      : messages.slice(0, 100);
+    pageMessages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
+    // Keep A's echo off the newest 100-row page so A's kept copy is dropped only by the 404 probe.
+    const newestPage = pageMessages.slice(0, 100);
     await route.fulfill({ response, json: newestPage });
   });
   await page.route(/\/api\/media\/(e2e-ahead-clock-(video-b|echo-a)|tmp_)/, fulfillVideo);
@@ -8957,7 +8997,6 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
     });
     await expect.poll(() => mediaSendStartedTS).toBeGreaterThan(0);
 
-    aheadClockStartTS = Date.now() + 60_000;
     serveAheadClockB = true;
     const postAcceptanceRefresh = page.waitForResponse(resp =>
       resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
@@ -8968,19 +9007,34 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
 
     const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-ahead-clock-video-b"] .msg-media video');
     await expect(videoB).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => placeholder200Count).toBeGreaterThanOrEqual(1);
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
+    // Scrolling up while A's kept copy is in loadedMessages must paginate from the oldest server row, not A's local copy.
+    await page.evaluate(() => {
+      const area = document.getElementById('messages-area');
+      if (area) {
+        area.scrollTop = 0;
+        area.dispatchEvent(new Event('scroll'));
+      }
+    });
+    await expect(page.locator('#messages-area .msg[data-msg-id="e2e-ahead-clock-unloaded-gap"]')).toBeVisible({ timeout: 10_000 });
+    expect(olderRequests.length).toBeGreaterThanOrEqual(1);
+    expect(olderRequests[0].before).toBe(aheadClockStartTS);
+    expect(olderRequests[0].beforeID).toBe('e2e-ahead-clock-spacer-0');
+
     // Second post-acceptance refresh while tmp_A still exists on the server keeps tmp_A.
+    const prev200Count = placeholder200Count;
     const secondRefresh = page.waitForResponse(resp =>
       resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
       && resp.status() === 200,
     );
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await secondRefresh;
-    await expect.poll(() => placeholderChecked).toBe(true);
+    await expect.poll(() => placeholder200Count).toBeGreaterThan(prev200Count);
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
-    // Once the server deletes tmp_A on echo, deleted-placeholder check drops tmp_A and B still stays untouched.
+    // Once the server deletes tmp_A on an off-page echo, 404 probe drops tmp_A and declines rebinding to earlier video B.
     tmpDeletedOnServer = true;
     includeEchoA = true;
     const echoRefresh = page.waitForResponse(resp =>
@@ -8989,12 +9043,394 @@ test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptan
     );
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await echoRefresh;
-    await expect(page.locator('#messages-area .msg[data-msg-id="e2e-ahead-clock-echo-a"]')).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => placeholder404Count).toBeGreaterThanOrEqual(1);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
     expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+  } finally {
+    if (releaseMediaSend) releaseMediaSend();
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('Pass 2 declines rebinding to video B when tmp_A 404s between fetch and probe, then rebinds to post-404 echo A', async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => !window.localStorage.getItem('e2e_offline'),
+      });
+    } catch {}
+  });
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  let releaseMediaSend = null;
+  let mediaSendStartedTS = 0;
+  let phase = 'initial';
+  let targetTmpID = '';
+  let probe404Count = 0;
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    mediaSendStartedTS = Date.now();
+    await new Promise(resolve => { releaseMediaSend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages-around`), async route => {
+    const url = new URL(route.request().url());
+    const messageID = url.searchParams.get('message_id') || '';
+    if (targetTmpID && messageID === targetTmpID) {
+      probe404Count += 1;
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before') || phase === 'initial') {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const spacerStartTS = mediaSendStartedTS + 10_000;
+    for (let i = 0; i < 100; i++) {
+      messages.push({
+        MessageID: `e2e-404-race-spacer-${i}`,
+        ConversationID: rachelConvoID,
+        Body: `Race spacer ${i}`,
+        IsFromMe: false,
+        TimestampMS: spacerStartTS + i * 100,
+        Status: 'RECEIVED',
+      });
+    }
+    messages.push({
+      MessageID: 'e2e-404-race-video-b',
+      ConversationID: rachelConvoID,
+      Body: '',
+      IsFromMe: true,
+      TimestampMS: spacerStartTS + 15_000,
+      Status: 'SENT',
+      MediaID: 'e2e-404-race-video-b',
+      MimeType: 'video/webm',
+    });
+    if (phase === 'post_404_echo') {
+      messages.push({
+        MessageID: 'e2e-404-race-echo-a',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: spacerStartTS + 16_000,
+        Status: 'SENT',
+        MediaID: 'e2e-404-race-echo-a',
+        MimeType: 'video/webm',
+      });
+    }
+    messages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
+    await route.fulfill({ response, json: messages.slice(0, 100) });
+  });
+  await page.route(/\/api\/media\/(e2e-404-race-(video-b|echo-a)|tmp_)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.evaluate(() => {
+      window.localStorage.setItem('e2e_offline', '1');
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    await page.locator('#file-input').setInputFiles({
+      name: '404-race-a.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpVideo = tmpMsg.locator('.msg-media video');
+    await expect(tmpVideo).toBeVisible();
+    const tmpID = await tmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
+    targetTmpID = tmpID;
+    await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+
+    const box = await tmpVideo.boundingBox();
+    await tmpVideo.click({
+      position: { x: Math.round(box.width / 2), y: Math.round(box.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+    const fsVideo = overlay.locator('video');
+    await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+    await fsVideo.evaluate(el => {
+      el.pause();
+      el.currentTime = 0.25;
+    });
+
+    // Go online: pre-404 refresh serves B in a full newer page (no echo A), then probe returns 404.
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => mediaSendStartedTS).toBeGreaterThan(0);
+
+    phase = 'pre_404_b_only';
+    releaseMediaSend();
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-404-race-video-b"] .msg-media video');
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => probe404Count).toBeGreaterThanOrEqual(1);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+
+    // Next refresh fetched after the 404 delivers echo A alongside earlier video B -> rebinds cleanly to echo A.
+    phase = 'post_404_echo';
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-404-race-echo-a"] .msg-media video');
+    await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => overlay.evaluate(el => el._triggerMsgID)).toBe('e2e-404-race-echo-a');
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+    await expect.poll(() => echoAVideo.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+  } finally {
+    if (releaseMediaSend) releaseMediaSend();
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('Pass 2 drops kept tmp_ copy on 404 without showing duplicate Sending row when echo beats finalization', async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => !window.localStorage.getItem('e2e_offline'),
+      });
+    } catch {}
+  });
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  let releaseMediaSend = null;
+  let mediaSendStartedTS = 0;
+  let serveEchoFullPage = false;
+  let targetTmpID = '';
+  let probe404Count = 0;
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    mediaSendStartedTS = Date.now();
+    await new Promise(resolve => { releaseMediaSend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages-around`), async route => {
+    const url = new URL(route.request().url());
+    const messageID = url.searchParams.get('message_id') || '';
+    if (targetTmpID && messageID === targetTmpID) {
+      probe404Count += 1;
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before') || !serveEchoFullPage) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    // Serve a full 100-row page newer than send start holding echo A, with no tmp_ row on the server.
+    messages.push({
+      MessageID: 'e2e-echo-beats-finalize-a',
+      ConversationID: rachelConvoID,
+      Body: '',
+      IsFromMe: true,
+      TimestampMS: mediaSendStartedTS + 500,
+      Status: 'SENT',
+      MediaID: 'e2e-echo-beats-finalize-a',
+      MimeType: 'video/webm',
+    });
+    for (let i = 0; i < 99; i++) {
+      messages.push({
+        MessageID: `e2e-echo-beats-spacer-${i}`,
+        ConversationID: rachelConvoID,
+        Body: `Echo beats spacer ${i}`,
+        IsFromMe: false,
+        TimestampMS: mediaSendStartedTS + 1000 + i * 100,
+        Status: 'RECEIVED',
+      });
+    }
+    messages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
+    await route.fulfill({ response, json: messages.slice(0, 100) });
+  });
+  await page.route(/\/api\/media\/e2e-echo-beats-finalize-a(\?|$)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.evaluate(() => {
+      window.localStorage.setItem('e2e_offline', '1');
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    await page.locator('#file-input').setInputFiles({
+      name: 'echo-beats-finalize.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    await expect(tmpMsg.locator('.msg-media video')).toBeVisible();
+    const tmpID = await tmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
+    targetTmpID = tmpID;
+
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => mediaSendStartedTS).toBeGreaterThan(0);
+
+    serveEchoFullPage = true;
+    releaseMediaSend();
+
+    const echoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-echo-beats-finalize-a"]');
+    await expect(echoMsg).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => probe404Count).toBeGreaterThanOrEqual(1);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`)).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg.outgoing .msg-status.status-sending')).toHaveCount(0);
   } finally {
     if (releaseMediaSend) releaseMediaSend();
     await page.evaluate(() => {
