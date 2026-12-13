@@ -236,13 +236,12 @@ func (s *Source) mapMessage(
 		dto.ReplyToID = *message.ReplyToRemoteID
 	}
 	if dto.IsFromMe {
-		status, sentAtMS, repairedRemoteID, idempotencyKey, err := s.sendInfoForMessage(message)
+		status, sentAtMS, repairedRemoteID, err := s.sendInfoForMessage(message)
 		if err != nil {
 			return nil, err
 		}
 		dto.Status = status
 		dto.SentAtMS = sentAtMS
-		dto.IdempotencyKey = idempotencyKey
 		if repairedRemoteID != "" {
 			dto.SourceID = repairedRemoteID
 		}
@@ -360,9 +359,9 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 // rejected/canceled read "failed". Migrated outgoing rows without an outbox
 // row preserve their carried legacy send status; incoming or non-migrated rows
 // with no outbox row carry no status.
-func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, string, error) {
+func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
-		return "", 0, "", "", nil
+		return "", 0, "", nil
 	}
 	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
@@ -370,7 +369,7 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		message.MessageID,
 	)
 	if err != nil {
-		return "", 0, "", "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
 		if message.LegacySendStatus != nil {
@@ -378,19 +377,19 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 			if raw != "" {
 				switch {
 				case bridge.IsFailedSendStatus(raw):
-					return db.OutgoingSendStatusFailed, 0, "", "", nil
+					return db.OutgoingSendStatusFailed, 0, "", nil
 				case bridge.IsSendingSendStatus(raw):
-					return db.OutgoingSendStatusSending, 0, "", "", nil
+					return db.OutgoingSendStatusSending, 0, "", nil
 				default:
-					return raw, 0, "", "", nil
+					return raw, 0, "", nil
 				}
 			}
 		}
-		return "", 0, "", "", nil
+		return "", 0, "", nil
 	}
 	switch delivery.State {
 	case sqlite.OutboxQueued, sqlite.OutboxDispatching, sqlite.OutboxNotDispatched, sqlite.OutboxUncertain:
-		return db.OutgoingSendStatusSending, 0, "", delivery.IdempotencyKey, nil
+		return db.OutgoingSendStatusSending, 0, "", nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
 		sentAtMS := int64(0)
 		if delivery.ConfirmedAtMS > message.OccurredAtMS {
@@ -400,10 +399,10 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		if delivery.State == sqlite.OutboxStoreFailed {
 			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
-		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, delivery.IdempotencyKey, nil
+		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
-		return db.OutgoingSendStatusFailed, 0, "", delivery.IdempotencyKey, nil
+		return db.OutgoingSendStatusFailed, 0, "", nil
 	default:
-		return "", 0, "", delivery.IdempotencyKey, nil
+		return "", 0, "", nil
 	}
 }
