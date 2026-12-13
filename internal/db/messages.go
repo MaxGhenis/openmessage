@@ -481,8 +481,7 @@ func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS int64, beforeID string, limit int) ([]*Message, error) {
@@ -508,8 +507,7 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS int64, afterID string, limit int) ([]*Message, error) {
@@ -535,8 +533,7 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 func (s *Store) GetMessages(phoneNumber string, afterMS, beforeMS int64, limit int) ([]*Message, error) {
@@ -567,8 +564,7 @@ func (s *Store) GetMessages(phoneNumber string, afterMS, beforeMS int64, limit i
 	if err != nil {
 		return nil, fmt.Errorf("query messages: %w", err)
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 // SearchFilter narrows a text search beyond the query string. Zero values mean
@@ -617,6 +613,9 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 		}
 		return nil, err
 	}
+	if err := s.AttachMessageIdempotencyKeys([]*Message{m}); err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 
@@ -634,8 +633,7 @@ func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, time
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS, endMS int64, limit int) ([]*Message, error) {
@@ -657,8 +655,7 @@ func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, before, after int) ([]*Message, error) {
@@ -695,8 +692,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 	if err != nil {
 		return nil, err
 	}
-	beforeMsgs, err := scanMessages(beforeRows)
-	beforeRows.Close()
+	beforeMsgs, err := s.scanMessagesWithKeys(beforeRows)
 	if err != nil {
 		return nil, err
 	}
@@ -711,8 +707,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 	if err != nil {
 		return nil, err
 	}
-	afterMsgs, err := scanMessages(afterRows)
-	afterRows.Close()
+	afterMsgs, err := s.scanMessagesWithKeys(afterRows)
 	if err != nil {
 		return nil, err
 	}
@@ -738,8 +733,7 @@ func (s *Store) ListLegacyWhatsAppMediaPlaceholders(limit int) ([]*Message, erro
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, timestampMS int64, body, sourceID string) (*Message, error) {
@@ -797,8 +791,7 @@ func (s *Store) GetMessagesByConversations(conversationIDs []string, limit int) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 // GetMessagesByConversationsRange returns messages from multiple conversations
@@ -839,8 +832,7 @@ func (s *Store) GetMessagesByConversationsRange(conversationIDs []string, afterM
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.scanMessagesWithKeys(rows)
 }
 
 // DeleteTmpMessages removes locally-created tmp_ messages for a conversation.
@@ -1133,6 +1125,18 @@ func scanMessageRow(row interface {
 		return nil, err
 	}
 	return m, nil
+}
+
+func (s *Store) scanMessagesWithKeys(rows *sql.Rows) ([]*Message, error) {
+	msgs, err := scanMessages(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.AttachMessageIdempotencyKeys(msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
 }
 
 func scanMessages(rows interface {

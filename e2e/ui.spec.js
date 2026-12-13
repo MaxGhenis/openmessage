@@ -2183,7 +2183,7 @@ async function installStallPendingSendPut(page) {
     IDBDatabase.prototype.transaction = function (storeNames, mode, ...rest) {
       const stores = Array.isArray(storeNames) ? storeNames : [storeNames];
       if (window.__e2eStallPendingSendPut && mode === 'readwrite' && stores.includes('files')) {
-        return {
+        const stalledTx = {
           objectStore() {
             return {
               put() {
@@ -2196,6 +2196,13 @@ async function installStallPendingSendPut(page) {
           onabort: null,
           onerror: null,
         };
+        window.__e2eReleasePendingSendPut = () => {
+          window.__e2eStallPendingSendPut = false;
+          if (typeof stalledTx.oncomplete === 'function') {
+            stalledTx.oncomplete();
+          }
+        };
+        return stalledTx;
       }
       return origTx.call(this, storeNames, mode, ...rest);
     };
@@ -2621,6 +2628,195 @@ test('clears stale networkIssueDetected offline banner when live status reports 
   await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
+test('clears stale networkIssueDetected offline banner immediately when status returns unchanged online state without switching conversations', async ({ page }) => {
+  await stubOnlineStatus(page);
+  await page.route('**/api/new-conversation', route => route.abort('internetdisconnected'));
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  // Hold the first probe briefly so the offline banner is visibly observed before
+  // the unchanged online /api/status response clears it on the very first probe.
+  let releaseProbe;
+  const probeGate = new Promise(resolve => { releaseProbe = resolve; });
+  let probeHeld = false;
+  await page.unroute('**/api/status');
+  await page.route('**/api/status', async route => {
+    if (!probeHeld) {
+      probeHeld = true;
+      await probeGate;
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(ONLINE_E2E_STATUS),
+    });
+  });
+
+  await page.locator('#new-msg-btn').click();
+  await page.locator('#new-msg-phone').fill('+1 (415) 555-0198');
+  await page.locator('#new-msg-go').click();
+
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await expect(page.locator('#connection-banner')).toContainText('No internet connection.');
+  await page.keyboard.press('Escape');
+
+  releaseProbe();
+  await expect(page.locator('#connection-banner')).toBeHidden();
+});
+
+test('recovers from a late status failure arriving after a newer status success', async ({ page }) => {
+  const outbound = `Late status fail ${Date.now()}`;
+  const deliveredBodies = [];
+  let statusRequestCount = 0;
+  let gifFailed = false;
+  let releaseLateFirstProbe;
+  const lateFirstProbeGate = new Promise(resolve => { releaseLateFirstProbe = resolve; });
+  let lateFirstProbeStarted = false;
+
+  await page.route('**/api/status', async route => {
+    statusRequestCount += 1;
+    const reqNum = statusRequestCount;
+    if (gifFailed && !lateFirstProbeStarted) {
+      lateFirstProbeStarted = true;
+      await lateFirstProbeGate;
+      return route.abort('internetdisconnected');
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...ONLINE_E2E_STATUS,
+        v2_primary: false,
+      }),
+    });
+  });
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => {
+    gifFailed = true;
+    return route.abort('internetdisconnected');
+  });
+  await page.route('**/api/send', async route => {
+    const payload = route.request().postDataJSON();
+    deliveredBodies.push(payload.message);
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ message_id: `late-status-${deliveredBodies.length}`, status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-gif-btn').click();
+  await expect.poll(() => lateFirstProbeStarted).toBe(true);
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // Click Retry on the offline banner to fire a second /api/status check that succeeds first.
+  await page.locator('#connection-banner-action').click();
+  await expect(page.locator('#connection-banner')).toBeHidden();
+
+  // Now let the older #1 status probe fail late; it must not mark platforms disconnected.
+  releaseLateFirstProbe();
+  await page.waitForTimeout(150);
+
+  await expect(page.locator('#connection-banner')).toBeHidden();
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => deliveredBodies).toEqual([outbound]);
+});
+
+test('keeps probing and recovers after clicking Retry during an outage', async ({ page }) => {
+  const outbound = `Retry outage ${Date.now()}`;
+  const deliveredBodies = [];
+  let statusOffline = false;
+  let statusChecksAfterRetry = 0;
+  let retryClicked = false;
+
+  await page.route('**/api/status', route => {
+    if (statusOffline) {
+      if (retryClicked) statusChecksAfterRetry += 1;
+      return route.abort('internetdisconnected');
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(ONLINE_E2E_STATUS),
+    });
+  });
+  await page.route('**/api/new-conversation', route => route.abort('internetdisconnected'));
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    deliveredBodies.push(payload.body);
+    return fulfillOutboxAccepted(route, 'e2e-retry-outage', deliveredBodies.length);
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  statusOffline = true;
+  await page.locator('#new-msg-btn').click();
+  await page.locator('#new-msg-phone').fill('+1 (415) 555-0198');
+  await page.locator('#new-msg-go').click();
+
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await expect(page.locator('#connection-banner-action')).toHaveText('Retry');
+  await page.keyboard.press('Escape');
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  retryClicked = true;
+  await page.locator('#connection-banner-action').click();
+
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await expect(page.locator('#connection-banner')).toContainText('No internet connection.');
+  // Confirm probing continues after Retry's immediate check failed.
+  await expect.poll(() => statusChecksAfterRetry).toBeGreaterThanOrEqual(3);
+  expect(deliveredBodies).toEqual([]);
+
+  statusOffline = false;
+  await expect(page.locator('#connection-banner')).toBeHidden();
+  await expect.poll(() => deliveredBodies).toEqual([outbound]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('clears offline banner after status success when only paired Google is disconnected so Reconnect shows', async ({ page }) => {
+  let gifFetchFailed = false;
+  const pairedDisconnectedStatus = {
+    v2_primary: false,
+    connected: false,
+    google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: false, paired: false },
+    signal: { connected: false, paired: false },
+    backfill: { running: false },
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(pairedDisconnectedStatus),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => {
+    gifFetchFailed = true;
+    return route.abort('internetdisconnected');
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await expect(page.locator('#connection-banner-action')).toHaveText('Reconnect');
+
+  await page.locator('#compose-gif-btn').click();
+  await expect.poll(() => gifFetchFailed).toBe(true);
+  await page.keyboard.press('Escape');
+
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await expect(page.locator('#connection-banner')).toContainText('Google Messages sync is paused');
+  await expect(page.locator('#connection-banner-action')).toHaveText('Reconnect');
+});
+
 test('recovers from a failed GIF search fetch via status probe without blocking sends', async ({ page }) => {
   const sarahMsg = `GIF offline recover ${Date.now()}`;
   const deliveredBodies = [];
@@ -2713,7 +2909,7 @@ test('keeps a captioned attachment bubble and caption across a reload mid-write'
   await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
 });
 
-test('keeps an SMS attachment bubble and draft text across a reload mid-write', async ({ page }) => {
+test('keeps an SMS attachment bubble and queued companion text across a reload mid-write', async ({ page }) => {
   const smsText = `Mid-write SMS text ${Date.now()}`;
   let outboxTextRequests = 0;
 
@@ -2744,6 +2940,13 @@ test('keeps an SMS attachment bubble and draft text across a reload mid-write', 
   await page.locator('#send-btn').click();
   await page.waitForFunction(() => window.__e2eIDBWriteStarted === true);
 
+  // Neither item should dispatch while the attachment IDB write is in flight.
+  expect(outboxTextRequests).toBe(0);
+  expect(await readPendingSends(page).then(q => q.map(i => ({ type: i.type, body: i.body })))).toEqual([
+    { type: 'media', body: '' },
+    { type: 'text', body: smsText },
+  ]);
+
   await page.reload();
   await openConversation(page, 'Sarah Chen');
 
@@ -2751,8 +2954,8 @@ test('keeps an SMS attachment bubble and draft text across a reload mid-write', 
   await expect(failedBubble).toBeVisible();
   await expect(failedBubble.locator('.msg-status.status-failed')).toBeVisible();
   await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
-  await expect(page.locator('#compose-input')).toHaveValue(smsText);
-  expect(outboxTextRequests).toBe(0);
+  await expect(page.locator('#compose-input')).toHaveValue('');
+  await expect.poll(() => outboxTextRequests).toBe(1);
 });
 
 test('recovers 504 backoff item and FIFO follower across disconnect and reconnect before deadline', async ({ page }) => {
@@ -2835,7 +3038,7 @@ test('recovers queued backoff item on reload when first status arrives after 1s 
 
   await page.route('**/api/status', async route => {
     statusRequests += 1;
-    if (holdInitialStatus && statusRequests === 1) {
+    if (holdInitialStatus) {
       await initialStatusGate;
     }
     return route.fulfill({
@@ -2943,6 +3146,215 @@ test('keeps first failed identical message Retry button when a second identical 
 
   await expect(page.locator('#messages-area .msg').filter({ hasText: bodyText })).toHaveCount(2);
   await expect(page.locator('#messages-area .msg .msg-retry-send')).toHaveCount(1);
+});
+
+test('keeps first failed identical message Retry button on legacy Google route even after canonical ID replacement', async ({ page }) => {
+  const stamp = Date.now();
+  const bodyText = `legacy ok ${stamp}`;
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  let sendCalls = 0;
+  let secondSendKey = '';
+  let useCanonicalID = false;
+
+  await stubOnlineStatus(page, { ...ONLINE_E2E_STATUS, v2_primary: false });
+  await page.route('**/api/send', async route => {
+    sendCalls += 1;
+    const payload = route.request().postDataJSON();
+    if (sendCalls === 1) {
+      return route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'send failed' }),
+      });
+    }
+    secondSendKey = payload.idempotency_key;
+    // Simulate legacy Google /api/send returning message_id (and also missing message_id case covered by idempotency_key on messages).
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ message_id: secondSendKey, status: 'SUCCESS', success: true }),
+    });
+  });
+  await page.route(`**/api/conversations/${encodeURIComponent(sarahConversationID)}/messages*`, async route => {
+    const resp = await route.fetch();
+    const msgs = await resp.json();
+    if (secondSendKey) {
+      msgs.push({
+        MessageID: useCanonicalID ? `canon-legacy-${stamp}` : secondSendKey,
+        ConversationID: sarahConversationID,
+        SenderName: 'Me',
+        Body: bodyText,
+        TimestampMS: Date.now(),
+        Status: 'OUTGOING_DELIVERED',
+        IsFromMe: true,
+        SourcePlatform: 'sms',
+        idempotency_key: secondSendKey,
+      });
+    }
+    return route.fulfill({
+      status: resp.status(),
+      contentType: 'application/json',
+      body: JSON.stringify(msgs),
+    });
+  });
+
+  await page.evaluate(({ body, now, conversationID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: `tmp_legacy_dup_${now}`,
+      conversation_id: conversationID,
+      platform: 'sms',
+      type: 'text',
+      body,
+      reply_to_id: '',
+      timestamp_ms: now - 5000,
+      status: 'pending',
+      wait_for_reconnect: false,
+      attempts: 6,
+      next_attempt_at: 0,
+      last_error: '',
+    }]));
+  }, { body: bodyText, now: Date.now(), conversationID: sarahConversationID });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  const failedBubble = page.locator('#messages-area .msg').filter({ hasText: bodyText }).first();
+  await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+
+  await page.locator('#compose-input').fill(bodyText);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => sendCalls).toBe(2);
+
+  // Now simulate Google replacing the temporary ID with a canonical ID before a refresh.
+  useCanonicalID = true;
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await expect(page.locator('#messages-area .msg').filter({ hasText: bodyText })).toHaveCount(2);
+  await expect(page.locator('#messages-area .msg .msg-retry-send')).toHaveCount(1);
+});
+
+test('keeps first failed identical message Retry button when reloading before v2 outbox response returns', async ({ page }) => {
+  const stamp = Date.now();
+  const bodyText = `v2 refresh race ${stamp}`;
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  let outboxCalls = 0;
+  let savedOnServer = false;
+  let releaseHeldResponse;
+  const heldResponseGate = new Promise(resolve => { releaseHeldResponse = resolve; });
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', async route => {
+    outboxCalls += 1;
+    if (outboxCalls === 1) {
+      return route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'send failed' }),
+      });
+    }
+    if (outboxCalls === 2) {
+      const resp = await route.fetch();
+      const body = await resp.text();
+      savedOnServer = true;
+      await heldResponseGate;
+      try {
+        await route.fulfill({ status: resp.status(), contentType: 'application/json', body });
+      } catch {}
+      return;
+    }
+    return route.continue();
+  });
+
+  await page.evaluate(({ body, now, conversationID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: `tmp_v2_dup_${now}`,
+      conversation_id: conversationID,
+      platform: 'sms',
+      type: 'text',
+      body,
+      reply_to_id: '',
+      timestamp_ms: now - 5000,
+      status: 'pending',
+      wait_for_reconnect: false,
+      attempts: 6,
+      next_attempt_at: 0,
+      last_error: '',
+    }]));
+  }, { body: bodyText, now: Date.now(), conversationID: sarahConversationID });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#messages-area .msg').filter({ hasText: bodyText }).first().locator('.msg-retry-send')).toBeVisible();
+
+  await page.locator('#compose-input').fill(bodyText);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => savedOnServer).toBe(true);
+
+  // Reload before the POST /api/v1/outbox/messages response reaches the browser.
+  await page.reload();
+  releaseHeldResponse();
+  await openConversation(page, 'Sarah Chen');
+
+  await expect.poll(() => readPendingSends(page).then(q => q.map(i => ({ body: i.body, status: i.status }))))
+    .toEqual([{ body: bodyText, status: 'failed' }]);
+  await expect(page.locator('#messages-area .msg').filter({ hasText: bodyText })).toHaveCount(2);
+  await expect(page.locator('#messages-area .msg .msg-retry-send')).toHaveCount(1);
+});
+
+test('typing an identical draft during SMS attachment write does not lose the new draft', async ({ page }) => {
+  const stamp = Date.now();
+  const bodyText = `ok ${stamp}`;
+  const delivered = [];
+  await installStallPendingSendPut(page);
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/media', async route => {
+    delivered.push('media');
+    return fulfillOutboxAccepted(route, 'e2e-draft-media', delivered.length);
+  });
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    delivered.push(`text:${payload.body}`);
+    return fulfillOutboxAccepted(route, 'e2e-draft-text', delivered.length);
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'sms-photo.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-input').fill(bodyText);
+  await page.evaluate(() => {
+    window.__e2eIDBWriteStarted = false;
+    window.__e2eStallPendingSendPut = true;
+  });
+  await page.locator('#send-btn').click();
+  await page.waitForFunction(() => window.__e2eIDBWriteStarted === true);
+
+  // Both media and text items are already persisted in the queue before the file write finishes.
+  expect(await readPendingSends(page).then(q => q.map(i => ({ type: i.type, body: i.body })))).toEqual([
+    { type: 'media', body: '' },
+    { type: 'text', body: bodyText },
+  ]);
+
+  // User types the same text again while the attachment write is still in progress.
+  await page.locator('#compose-input').fill(bodyText);
+  await page.evaluate(() => window.__e2eReleasePendingSendPut());
+
+  await expect.poll(() => delivered).toEqual(['media', `text:${bodyText}`]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+  await expect(page.locator('#compose-input')).toHaveValue(bodyText);
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#compose-input')).toHaveValue(bodyText);
 });
 
 test('shows retrying feedback when queuing media and text behind a retrying message in FIFO order', async ({ page }) => {
@@ -3894,6 +4306,10 @@ test('submits a GIF with composer text in FIFO order and ignores GIF click while
   await page.waitForTimeout(150);
   expect(gifRequests).toBe(0);
   expect(delivered).toEqual([]);
+  await expect(page.locator('#compose-input')).toHaveValue('Blocked duplicate while sending');
+  expect(await readPendingSends(page).then(q => q.map(i => ({ type: i.type, body: i.body })))).toEqual([
+    { type: 'media', body: '' },
+  ]);
 
   // Reset queue after the interrupted mid-write test, then submit a GIF and companion text together.
   await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));

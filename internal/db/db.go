@@ -95,6 +95,10 @@ type Message struct {
 	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
 	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
 	SentAtMS int64 `json:"sent_at_ms,omitempty"`
+
+	// IdempotencyKey identifies the originating send intent for outgoing messages
+	// when tracked in outgoing_send_keys (legacy) or outbox (v2).
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type Contact struct {
@@ -735,6 +739,7 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_created ON outgoing_tmp_aliases(created_at);
 		CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_expected ON outgoing_tmp_aliases(expected_remote_id) WHERE expected_remote_id != '';
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_echoed ON outgoing_tmp_aliases(echoed_message_id) WHERE echoed_message_id != '';
+		CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_message_id ON outgoing_send_keys(message_id) WHERE message_id != '';
 	`); err != nil {
 		return err
 	}

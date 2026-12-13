@@ -6653,6 +6653,9 @@ body::after {
   let lastStatusRenderSig = null;
   let connectivityProbeTimer = null;
   let connectivityProbeInFlight = false;
+  let statusCheckNextSeq = 0;
+  let statusCheckAnsweredSeq = 0;
+  let lastStatusCheckSucceeded = false;
   let applyingLiveStatus = false;
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
@@ -11503,8 +11506,13 @@ body::after {
   }
 
   function queuedTextConfirmedByMessage(item, message) {
-    if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
-    if (!message.IsFromMe) return false;
+    if (!item || item.status !== 'failed' || !message || message._pendingSend) return false;
+    if (!message.IsFromMe || isFailedMessageStatus(message.Status)) return false;
+    const messageKey = String(message.idempotency_key || '').trim();
+    if (messageKey) {
+      return messageKey === item.id;
+    }
+    if (item.type !== 'text') return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
     if (String(message.ReplyToID || '') !== String(item.reply_to_id || '')) return false;
@@ -11516,7 +11524,8 @@ body::after {
 
   function pruneQueuedSendsConfirmedByMessages(messages, conversationID) {
     const confirmedMessages = (messages || []).filter(message => {
-      if (!message || message._pendingSend || !message.IsFromMe) return false;
+      if (!message || message._pendingSend || !message.IsFromMe || isFailedMessageStatus(message.Status)) return false;
+      if (String(message.idempotency_key || '').trim()) return true;
       const messageID = String(message.MessageID || '').trim();
       return !messageID || !acceptedSendIDs.has(messageID);
     });
@@ -11641,31 +11650,51 @@ body::after {
     }
   }
 
-  async function enqueueQueuedSend(item, file = null) {
-    const normalized = normalizeQueuedSend(item);
-    if (!normalized) throw new Error('Invalid queued message.');
-    if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
+  async function enqueueQueuedSendBatch(entries) {
+    const normalizedEntries = (entries || []).map(entry => {
+      const normalized = normalizeQueuedSend(entry && entry.item);
+      if (!normalized) throw new Error('Invalid queued message.');
+      return { normalized, file: (entry && entry.file) || null };
+    });
+    if (!normalizedEntries.length) return [];
+    if (!queuedSendCapacityAvailable(normalizedEntries.length)) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
-    pendingSendQueue.push(normalized);
+    const fileWrites = [];
+    const fileWriteIDs = [];
+    let touchesActiveConvo = false;
+    normalizedEntries.forEach(({ normalized, file }) => {
+      pendingSendQueue.push(normalized);
+      if (normalized.conversation_id === activeConvoId) touchesActiveConvo = true;
+      if (file) {
+        pendingSendFileWrites.add(normalized.id);
+        fileWriteIDs.push(normalized.id);
+        fileWrites.push(storePendingSendFile(normalized.id, file));
+      }
+    });
     saveQueuedSends();
-    let fileStorePromise = null;
-    if (file) {
-      pendingSendFileWrites.add(normalized.id);
-      fileStorePromise = storePendingSendFile(normalized.id, file);
-    }
-    if (activeConvoId === normalized.conversation_id) {
+    if (touchesActiveConvo) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
-    if (fileStorePromise) {
+    if (fileWrites.length) {
       try {
-        await fileStorePromise;
+        await Promise.all(fileWrites);
+      } catch (err) {
+        await Promise.all(normalizedEntries.map(({ normalized }) => removeQueuedSend(normalized.id).catch(removeErr => {
+          console.warn('Failed to roll back queued send after enqueue failure:', removeErr);
+        })));
+        throw err;
       } finally {
-        pendingSendFileWrites.delete(normalized.id);
+        fileWriteIDs.forEach(id => pendingSendFileWrites.delete(id));
       }
     }
     scheduleQueuedSendFlush(0);
-    return normalized;
+    return normalizedEntries.map(entry => entry.normalized);
+  }
+
+  async function enqueueQueuedSend(item, file = null) {
+    const queued = await enqueueQueuedSendBatch([{ item, file }]);
+    return queued[0];
   }
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
@@ -14751,15 +14780,10 @@ body::after {
     const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
     const initialScheduleSessionID = scheduleCustomSessionID;
-    const keepDraftDuringMediaWrite = !!(hasMedia && text && !sendsCaptionedMedia);
-    const queuedItems = [];
+    const entries = [];
     composeSendInFlight = true;
     clearThreadFeedback();
-    if (keepDraftDuringMediaWrite) {
-      rememberComposeText(sendConvoId, originalText);
-    } else {
-      forgetComposeText(sendConvoId);
-    }
+    forgetComposeText(sendConvoId);
     $composeInput.value = '';
     if (activeConvoId === sendConvoId) {
       composeSyncedText = '';
@@ -14772,50 +14796,47 @@ body::after {
     autoResize();
 
     try {
+      const baseTime = Date.now();
       if (hasMedia) {
-        const mediaItem = {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'media',
-          body: sendsCaptionedMedia ? text : '',
-          reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
-          file_name: file.name || 'attachment',
-          mime_type: file.type || 'application/octet-stream',
-          file_size: file.size || 0,
-          timestamp_ms: Date.now(),
-          status: 'pending',
-        };
-        queuedItems.push(await enqueueQueuedSend(mediaItem, file));
+        entries.push({
+          item: {
+            id: queuedSendID(),
+            conversation_id: sendConvoId,
+            platform: activePlatform,
+            type: 'media',
+            body: sendsCaptionedMedia ? text : '',
+            reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
+            file_name: file.name || 'attachment',
+            mime_type: file.type || 'application/octet-stream',
+            file_size: file.size || 0,
+            timestamp_ms: baseTime,
+            status: 'pending',
+          },
+          file,
+        });
       }
       if (text && !sendsCaptionedMedia) {
-        const textItem = {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'text',
-          body: text,
-          reply_to_id: replyToID,
-          timestamp_ms: Date.now() + (queuedItems.length ? 1 : 0),
-          status: 'pending',
-        };
-        queuedItems.push(await enqueueQueuedSend(textItem));
-        if (keepDraftDuringMediaWrite && currentComposeDraft(sendConvoId) === originalText) {
-          if (activeConvoId === sendConvoId && $composeInput.value === originalText && composeSyncedText === originalText) {
-            $composeInput.value = '';
-          }
-          forgetComposeText(sendConvoId);
-        }
+        entries.push({
+          item: {
+            id: queuedSendID(),
+            conversation_id: sendConvoId,
+            platform: activePlatform,
+            type: 'text',
+            body: text,
+            reply_to_id: replyToID,
+            timestamp_ms: baseTime + (entries.length ? 1 : 0),
+            status: 'pending',
+          },
+          file: null,
+        });
       }
+      const queuedItems = await enqueueQueuedSendBatch(entries);
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
       showQueuedSendWaitingFeedback(queuedItems);
     } catch (err) {
-      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
-        console.warn('Failed to roll back queued send after enqueue failure:', removeErr);
-      })));
-      if (originalText) {
+      if (originalText && !currentComposeDraft(sendConvoId) && (activeConvoId !== sendConvoId || !$composeInput.value)) {
         rememberComposeText(sendConvoId, originalText);
         if (activeConvoId === sendConvoId) {
           $composeInput.value = originalText;
@@ -16629,39 +16650,45 @@ body::after {
 	    forgetComposeText(sendConvoId);
 	    clearReply();
 	    autoResize();
-	    const queuedItems = [];
+	    const queuedEntries = [];
 
 	    try {
-	      const gifItem = {
-	        id: queuedSendID(),
-	        conversation_id: sendConvoId,
-	        platform: activePlatform,
-	        type: 'gif',
-	        body: supportsMediaCaption ? text : '',
-	        reply_to_id: supportsMediaCaption ? replyToID : '',
-	        gif_url: result.url,
-	        fallback_gif_url: result.gif_url || '',
-	        preview_url: result.preview_url,
-	        file_name: result.title || 'GIF',
-	        mime_type: result.mime_type || 'image/gif',
-	        timestamp_ms: Date.now(),
-	        status: 'pending',
-	      };
-	      queuedItems.push(await enqueueQueuedSend(gifItem));
-
-	      if (text && !supportsMediaCaption) {
-	        const textItem = {
+	      const baseTime = Date.now();
+	      queuedEntries.push({
+	        item: {
 	          id: queuedSendID(),
 	          conversation_id: sendConvoId,
 	          platform: activePlatform,
-	          type: 'text',
-	          body: text,
-	          reply_to_id: replyToID,
-	          timestamp_ms: Date.now() + 1,
+	          type: 'gif',
+	          body: supportsMediaCaption ? text : '',
+	          reply_to_id: supportsMediaCaption ? replyToID : '',
+	          gif_url: result.url,
+	          fallback_gif_url: result.gif_url || '',
+	          preview_url: result.preview_url,
+	          file_name: result.title || 'GIF',
+	          mime_type: result.mime_type || 'image/gif',
+	          timestamp_ms: baseTime,
 	          status: 'pending',
-	        };
-	        queuedItems.push(await enqueueQueuedSend(textItem));
+	        },
+	        file: null,
+	      });
+
+	      if (text && !supportsMediaCaption) {
+	        queuedEntries.push({
+	          item: {
+	            id: queuedSendID(),
+	            conversation_id: sendConvoId,
+	            platform: activePlatform,
+	            type: 'text',
+	            body: text,
+	            reply_to_id: replyToID,
+	            timestamp_ms: baseTime + 1,
+	            status: 'pending',
+	          },
+	          file: null,
+	        });
 	      }
+	      const queuedItems = await enqueueQueuedSendBatch(queuedEntries);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
@@ -16669,9 +16696,6 @@ body::after {
 
 	      closeComposePopovers({ schedule: false });
 	    } catch (err) {
-	      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
-	        console.warn('Failed to roll back queued GIF after enqueue failure:', removeErr);
-	      })));
 	      if (text) {
 	        if (activeConvoId === sendConvoId) {
 	          $composeInput.value = originalText;
@@ -18025,6 +18049,7 @@ body::after {
   }
 
   async function checkStatus() {
+    const requestSeq = ++statusCheckNextSeq;
     const wasWAConnected = !!whatsAppStatus.connected;
     const wasSignalConnected = !!signalStatus.connected;
     const refreshActiveThreadForStatusChange = () => {
@@ -18035,6 +18060,11 @@ body::after {
     };
     try {
       const status = await fetchJSON('/api/status');
+      if (requestSeq < statusCheckAnsweredSeq) {
+        return lastStatusCheckSucceeded;
+      }
+      statusCheckAnsweredSeq = requestSeq;
+      lastStatusCheckSucceeded = true;
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
       const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
       const signalCaps = status.capabilities && status.capabilities.signal ? status.capabilities.signal : null;
@@ -18056,6 +18086,11 @@ body::after {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
+      if (networkIssueDetected && browserOnline !== false) {
+        networkIssueDetected = false;
+        stopConnectivityProbe();
+        lastStatusRenderSig = null;
+      }
       applyAppStatus(status);
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
@@ -18066,6 +18101,11 @@ body::after {
       }
       return true;
     } catch {
+      if (requestSeq < statusCheckAnsweredSeq) {
+        return lastStatusCheckSucceeded;
+      }
+      statusCheckAnsweredSeq = requestSeq;
+      lastStatusCheckSucceeded = false;
       browserOnline = browserReportsOnline();
       applyAppStatus({
         ...appStatus,
@@ -19193,7 +19233,13 @@ body::after {
     stopConnectivityProbe();
     browserOnline = browserReportsOnline();
     syncConnectivityState();
-    await checkStatus();
+    const statusOk = await checkStatus();
+    if (!statusOk && browserReportsOnline()) {
+      networkIssueDetected = true;
+      lastStatusRenderSig = null;
+      syncConnectivityState();
+      scheduleConnectivityProbe(1000);
+    }
     await loadConversations();
     if (activeConvoId) {
       await loadMessages(activeConvoId, {poll: true});

@@ -94,3 +94,101 @@ func (s *Store) ReleaseOutgoingSendKey(key string) error {
 	_, err := s.db.Exec(`DELETE FROM outgoing_send_keys WHERE idempotency_key = ?`, key)
 	return err
 }
+
+// AttachMessageIdempotencyKeys populates IdempotencyKey on outgoing messages
+// from outgoing_send_keys (both direct message_id matches and provisional
+// outgoing_tmp_aliases echoes), skipping internal draft claims.
+func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
+	if s == nil || s.db == nil || len(msgs) == 0 {
+		return nil
+	}
+	byID := make(map[string][]*Message)
+	ids := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		if m == nil || !m.IsFromMe || m.MessageID == "" {
+			continue
+		}
+		if _, seen := byID[m.MessageID]; !seen {
+			ids = append(ids, m.MessageID)
+		}
+		byID[m.MessageID] = append(byID[m.MessageID], m)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	matched := make(map[string]string, len(ids))
+	if err := forEachStringBatch(ids, tmpSQLBatchSize, func(placeholders string, args []any) error {
+		rows, err := s.db.Query(`
+			SELECT message_id, idempotency_key
+			FROM outgoing_send_keys
+			WHERE message_id IN (`+placeholders+`)
+				AND idempotency_key NOT LIKE 'internal/%'
+			ORDER BY updated_at ASC, rowid ASC
+		`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var msgID, key string
+			if err := rows.Scan(&msgID, &key); err != nil {
+				return err
+			}
+			if key != "" {
+				matched[msgID] = key
+			}
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+
+	var unresolved []string
+	for _, id := range ids {
+		if matched[id] == "" {
+			unresolved = append(unresolved, id)
+		}
+	}
+	if len(unresolved) > 0 {
+		if err := forEachStringBatch(unresolved, tmpSQLBatchSize, func(placeholders string, args []any) error {
+			rows, err := s.db.Query(`
+				SELECT a.echoed_message_id, k.idempotency_key
+				FROM outgoing_tmp_aliases a
+				JOIN outgoing_send_keys k
+					ON (
+						k.message_id = a.local_message_id
+						OR (k.message_id = '' AND k.idempotency_key = a.local_message_id)
+					)
+				WHERE a.echoed_message_id IN (`+placeholders+`)
+					AND k.idempotency_key NOT LIKE 'internal/%'
+				ORDER BY a.matched_at ASC, a.rowid ASC, k.updated_at ASC, k.rowid ASC
+			`, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var echoedID, key string
+				if err := rows.Scan(&echoedID, &key); err != nil {
+					return err
+				}
+				if key != "" {
+					matched[echoedID] = key
+				}
+			}
+			return rows.Err()
+		}); err != nil {
+			return err
+		}
+	}
+
+	for id, key := range matched {
+		if key == "" {
+			continue
+		}
+		for _, m := range byID[id] {
+			m.IdempotencyKey = key
+		}
+	}
+	return nil
+}
