@@ -10916,11 +10916,15 @@ body::after {
     return browserOnline === false || networkIssueDetected;
   }
 
-  function markConnectivityIssue() {
-    networkIssueDetected = true;
+  function syncConnectivityState() {
     updateQueuedSendPlatformReadiness();
     setConnectionState();
     autoResize();
+  }
+
+  function markConnectivityIssue() {
+    networkIssueDetected = true;
+    syncConnectivityState();
   }
 
   function offlineFeedbackMessage(context = 'request') {
@@ -11848,7 +11852,7 @@ body::after {
             last_error: message,
           });
           if (!keepPending && activeConvoId === item.conversation_id) {
-            showThreadFeedback(message, 'send');
+            showThreadFeedback(message, 'send', { markOffline: false });
           }
         }
       }
@@ -11930,8 +11934,8 @@ body::after {
     refreshOpenComposePopoverBounds();
   }
 
-  function showThreadFeedback(message, context = 'request') {
-    message = userFacingErrorMessage(message, context);
+  function showThreadFeedback(message, context = 'request', options = {}) {
+    message = userFacingErrorMessage(message, context, options);
     if (!message) return;
     if (threadFeedbackTimer) {
       clearTimeout(threadFeedbackTimer);
@@ -19065,8 +19069,7 @@ body::after {
   async function retryConnection() {
     networkIssueDetected = false;
     browserOnline = browserReportsOnline();
-    updateQueuedSendPlatformReadiness();
-    setConnectionState();
+    syncConnectivityState();
     await checkStatus();
     await loadConversations();
     if (activeConvoId) {
@@ -19233,18 +19236,14 @@ body::after {
   window.addEventListener('offline', () => {
     browserOnline = false;
     networkIssueDetected = false;
-    updateQueuedSendPlatformReadiness();
-    setConnectionState();
-    autoResize();
+    syncConnectivityState();
     showThreadFeedback('Offline. New messages will queue until you are back online.');
   });
 
   window.addEventListener('online', () => {
     browserOnline = true;
     networkIssueDetected = false;
-    updateQueuedSendPlatformReadiness();
-    setConnectionState();
-    autoResize();
+    syncConnectivityState();
     checkStatus();
     loadConversations();
     document.querySelectorAll('[data-avatar-retry-at], [data-avatar-retries]').forEach(el => {

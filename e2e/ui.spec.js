@@ -2410,6 +2410,10 @@ test('marks reconnect-error queued message failed after max attempts while onlin
   const attemptedBodies = [];
   const deliveredBodies = [];
   let firstAttempts = 0;
+  let releaseFirst;
+  const firstHeld = new Promise(resolve => {
+    releaseFirst = resolve;
+  });
 
   await stubOnlineStatus(page);
   await page.route('**/api/v1/outbox/messages', async route => {
@@ -2417,6 +2421,9 @@ test('marks reconnect-error queued message failed after max attempts while onlin
     attemptedBodies.push(payload.body);
     if (payload.body === firstMsg) {
       firstAttempts += 1;
+      if (firstAttempts === 1) {
+        await firstHeld;
+      }
       if (firstAttempts <= 2) {
         return route.fulfill({
           status: 502,
@@ -2449,11 +2456,14 @@ test('marks reconnect-error queued message failed after max attempts while onlin
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');
+  await expect.poll(() => firstAttempts).toBe(1);
+  releaseFirst();
 
   const firstBubble = page.locator('#messages-area .msg').filter({ hasText: firstMsg }).last();
   await expect(firstBubble.locator('.msg-status.status-failed')).toBeVisible();
   await expect(firstBubble.locator('.msg-retry-send')).toBeVisible();
-  // Exhausting one item's retry budget must not trip the global offline banner/flag.
+  await expect(page.locator('#thread-feedback')).toContainText('No internet connection. Message not sent.');
+  // Exhausting one item's retry budget in the open thread must not trip the global offline banner/flag.
   await expect(page.locator('#connection-banner')).toBeHidden();
 
   await page.locator('#compose-input').fill(secondMsg);
@@ -2527,6 +2537,99 @@ test('keeps a fetch network-aborted queued send waiting until browser online rec
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
 
   await expect.poll(() => sendAttempts).toBe(2);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('clears stale networkIssueDetected offline banner when live status reports connected', async ({ page }) => {
+  const outbound = `Stale offline clear ${Date.now()}`;
+  const deliveredBodies = [];
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/new-conversation', route => route.abort('internetdisconnected'));
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    deliveredBodies.push(payload.body);
+    return fulfillOutboxAccepted(route, 'e2e-stale-offline', deliveredBodies.length);
+  });
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+
+  await page.locator('#new-msg-btn').click();
+  await page.locator('#new-msg-phone').fill('+1 (415) 555-0198');
+  await page.locator('#new-msg-go').click();
+
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await expect(page.locator('#connection-banner')).toContainText('No internet connection.');
+  await page.keyboard.press('Escape');
+
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  await page.waitForTimeout(300);
+  expect(deliveredBodies).toEqual([]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(1);
+
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), ONLINE_E2E_STATUS);
+
+  await expect(page.locator('#connection-banner')).toBeHidden();
+  await expect.poll(() => deliveredBodies).toEqual([outbound]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('shows retrying feedback when queuing media and text behind a retrying message in FIFO order', async ({ page }) => {
+  const stamp = Date.now();
+  const firstMsg = `MediaFIFO first ${stamp}`;
+  const trailingText = `MediaFIFO caption ${stamp}`;
+  const delivered = [];
+  let firstAttempts = 0;
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    if (payload.body === firstMsg && firstAttempts === 0) {
+      firstAttempts += 1;
+      return route.fulfill({
+        status: 504,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'upstream gateway busy' }),
+      });
+    }
+    delivered.push(`text:${payload.body}`);
+    return fulfillOutboxAccepted(route, 'e2e-media-fifo', delivered.length);
+  });
+  await page.route('**/api/v1/outbox/media', async route => {
+    delivered.push('media:queue-fifo.png');
+    return fulfillOutboxAccepted(route, 'e2e-media-fifo', delivered.length);
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-input').fill(firstMsg);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => firstAttempts).toBe(1);
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'queue-fifo.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-input').fill(trailingText);
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('Message queued behind an earlier message that is retrying.');
+  expect(delivered).toEqual([]);
+
+  await expect.poll(() => delivered).toEqual([
+    `text:${firstMsg}`,
+    'media:queue-fifo.png',
+    `text:${trailingText}`,
+  ]);
   await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
