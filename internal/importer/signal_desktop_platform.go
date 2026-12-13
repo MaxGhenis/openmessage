@@ -164,6 +164,10 @@ func findSignalDesktopLinuxAddon(system, home, goarch string) (string, error) {
 // addon as uid. A sticky folder such as /tmp may lie further up, but may not
 // hold the addon itself.
 func trustedSignalAddon(path string, uid int) (string, error) {
+	return trustedSignalAddonWithOwner(path, uid, fileOwner)
+}
+
+func trustedSignalAddonWithOwner(path string, uid int, ownerFn func(os.FileInfo) (int, int, bool)) (string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -171,6 +175,8 @@ func trustedSignalAddon(path string, uid int) (string, error) {
 	if path, err = filepath.EvalSymlinks(path); err != nil {
 		return "", fmt.Errorf("Signal Desktop SQLCipher addon: %w", err)
 	}
+	var badParts []string
+	allGroupWritableOnly := true
 	for part := path; ; part = filepath.Dir(part) {
 		info, err := os.Lstat(part)
 		if err != nil {
@@ -179,20 +185,49 @@ func trustedSignalAddon(path string, uid int) (string, error) {
 		if part == path && !info.Mode().IsRegular() {
 			return "", fmt.Errorf("Signal Desktop SQLCipher addon %s is not a regular file", path)
 		}
-		owner, group, ok := fileOwner(info)
-		groupWritable := info.Mode().Perm()&0o020 != 0 && group != 0
-		worldWritable := info.Mode().Perm()&0o002 != 0
-		sticky := info.Mode()&os.ModeSticky != 0 && part != path && part != filepath.Dir(path)
-		if !ok || (owner != 0 && owner != uid) || ((worldWritable || groupWritable) && !sticky) {
-			if ok && (owner == 0 || owner == uid) && groupWritable && !worldWritable && !sticky {
-				return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s (run chmod g-w %q)", path, part, part)
+		owner, group, ok := ownerFn(info)
+		allowSticky := part != path && part != filepath.Dir(path)
+		if !ok {
+			badParts = append(badParts, part)
+			allGroupWritableOnly = false
+		} else if trusted, groupWritableOnly := signalAddonEntryTrusted(info.Mode(), owner, group, uid, allowSticky); !trusted {
+			badParts = append(badParts, part)
+			if !groupWritableOnly {
+				allGroupWritableOnly = false
 			}
-			return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s", path, part)
 		}
 		if part == filepath.Dir(part) {
-			return path, nil
+			break
 		}
 	}
+	if len(badParts) > 0 {
+		listed := strings.Join(badParts, ", ")
+		if allGroupWritableOnly {
+			quoted := make([]string, len(badParts))
+			for i, p := range badParts {
+				quoted[i] = fmt.Sprintf("%q", p)
+			}
+			return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s (run chmod g-w %s)", path, listed, strings.Join(quoted, " "))
+		}
+		return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s", path, listed)
+	}
+	return path, nil
+}
+
+// signalAddonEntryTrusted reports whether a single path component is safe from
+// tampering by users other than owner or root, and whether a refusal can be
+// resolved solely by removing group write permission.
+func signalAddonEntryTrusted(mode os.FileMode, owner, group, uid int, allowSticky bool) (trusted, groupWritableOnly bool) {
+	if owner != 0 && owner != uid {
+		return false, false
+	}
+	groupWritable := mode.Perm()&0o020 != 0 && group != 0
+	worldWritable := mode.Perm()&0o002 != 0
+	sticky := allowSticky && mode&os.ModeSticky != 0
+	if (worldWritable || groupWritable) && !sticky {
+		return false, groupWritable && !worldWritable
+	}
+	return true, false
 }
 
 // signalDesktopLinuxSQLKey reads the database key from Signal's config.json:

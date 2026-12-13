@@ -1040,23 +1040,22 @@ func TestReactToMessageUnsupportedPlatform(t *testing.T) {
 func TestImportMessagesSignal(t *testing.T) {
 	a := testApp(t)
 
-	if imp := newSignalDesktopImporter("/tmp/Signal", "Max", "+15551230000"); imp.SinceMS != -1 {
-		t.Fatalf("newSignalDesktopImporter().SinceMS = %d, want -1 (full import)", imp.SinceMS)
-	}
-
 	originalImportSignalDesktop := importSignalDesktop
-	importSignalDesktop = func(store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
+	importSignalDesktop = func(store *db.Store, imp *importer.SignalDesktop) (*importer.ImportResult, error) {
 		if store != a.Store {
 			t.Fatal("expected import to use app store")
 		}
-		if supportDir != "/tmp/Signal" {
-			t.Fatalf("supportDir = %q, want /tmp/Signal", supportDir)
+		if imp.SupportDir != "/tmp/Signal" {
+			t.Fatalf("SupportDir = %q, want /tmp/Signal", imp.SupportDir)
 		}
-		if name != "Max" {
-			t.Fatalf("name = %q, want Max", name)
+		if imp.MyName != "Max" {
+			t.Fatalf("MyName = %q, want Max", imp.MyName)
 		}
-		if address != "+15551230000" {
-			t.Fatalf("address = %q, want +15551230000", address)
+		if imp.MyAddress != "+15551230000" {
+			t.Fatalf("MyAddress = %q, want +15551230000", imp.MyAddress)
+		}
+		if imp.SinceMS != -1 {
+			t.Fatalf("SinceMS = %d, want -1 (full import)", imp.SinceMS)
 		}
 		return &importer.ImportResult{
 			ConversationsCreated: 2,

@@ -38,6 +38,15 @@ func linuxSignalHome(t *testing.T) string {
 	return home
 }
 
+func resolvedLinuxSignalHome(t *testing.T) string {
+	t.Helper()
+	home, err := filepath.EvalSymlinks(linuxSignalHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
 func writeSignalTestFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -165,10 +174,7 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 		"home/.local/share/flatpak/app/org.signal.Signal/current/active/files/Signal/resources",
 	} {
 		t.Run(layout, func(t *testing.T) {
-			root, err := filepath.EvalSymlinks(linuxSignalHome(t))
-			if err != nil {
-				t.Fatal(err)
-			}
+			root := resolvedLinuxSignalHome(t)
 			addon := func(arch string) string {
 				return filepath.Join(root, layout, prebuild, arch, "@signalapp+sqlcipher.node")
 			}
@@ -186,7 +192,7 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 
 	t.Run("makes a relative override absolute", func(t *testing.T) {
 		// node would look a bare name up in /tmp/node_modules, next to the helper.
-		home := linuxSignalHome(t)
+		home := resolvedLinuxSignalHome(t)
 		writeSignalTestFile(t, filepath.Join(home, "addon.node"), "addon", 0o600)
 		t.Chdir(home)
 		t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", "addon.node")
@@ -196,41 +202,18 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 		}
 	})
 
-	ensureNonzeroGroup := func(t *testing.T, target string) {
-		t.Helper()
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, group, ok := fileOwner(info); ok && group != 0 {
-			return
-		}
-		groups, _ := os.Getgroups()
-		for _, gid := range append([]int{os.Getgid()}, groups...) {
-			if gid != 0 {
-				if err := os.Chown(target, -1, gid); err == nil {
-					return
-				}
-			}
-		}
-		t.Skip("no nonzero group available for group-writable test")
-	}
-
 	for name, loosen := range map[string]struct {
-		path          string
-		mode          os.FileMode
-		groupWritable bool
+		paths []string
+		mode  os.FileMode
 	}{
-		"file":                          {"a/b/addon.node", 0o666, false},
-		"folder":                        {"a/b", 0o777, false},
-		"sticky folder":                 {"a/b", 0o777 | os.ModeSticky, false},
-		"group-writable file":           {"a/b/addon.node", 0o660, true},
-		"group-writable folder":         {"a/b", 0o770, true},
-		"group-writable umask 0002 dir": {"a/b", 0o775, true},
-		"folder above":                  {"a", 0o777, false},
+		"file":                  {[]string{"a/b/addon.node"}, 0o666},
+		"folder":                {[]string{"a/b"}, 0o777},
+		"sticky folder":         {[]string{"a/b"}, 0o777 | os.ModeSticky},
+		"folder above":          {[]string{"a"}, 0o777},
+		"multiple folders above": {[]string{"a/b", "a"}, 0o777},
 	} {
 		t.Run("refuses when others can write to the "+name, func(t *testing.T) {
-			home := linuxSignalHome(t)
+			home := resolvedLinuxSignalHome(t)
 			addon := filepath.Join(home, "a", "b", "addon.node")
 			writeSignalTestFile(t, addon, "addon", 0o600)
 			link := filepath.Join(home, "link.node")
@@ -241,28 +224,52 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 			if _, err := signalDesktopAddonPath(); err != nil {
 				t.Fatalf("private addon refused: %v", err)
 			}
-			target := filepath.Join(home, loosen.path)
-			if loosen.groupWritable {
-				ensureNonzeroGroup(t, target)
-			}
-			if err := os.Chmod(target, loosen.mode); err != nil {
-				t.Fatal(err)
+			for _, rel := range loosen.paths {
+				target := filepath.Join(home, rel)
+				if err := os.Chmod(target, loosen.mode); err != nil {
+					t.Fatal(err)
+				}
 			}
 			got, err := signalDesktopAddonPath()
 			if err == nil {
 				t.Fatalf("signalDesktopAddonPath() = %q, want a refusal", got)
 			}
-			if !strings.Contains(err.Error(), target) {
-				t.Fatalf("signalDesktopAddonPath() error = %q, want it to name %q", err.Error(), target)
-			}
-			if loosen.groupWritable && !strings.Contains(err.Error(), "chmod g-w") {
-				t.Fatalf("signalDesktopAddonPath() error = %q, want chmod g-w advice", err.Error())
+			for _, rel := range loosen.paths {
+				target := filepath.Join(home, rel)
+				if !strings.Contains(err.Error(), target) {
+					t.Fatalf("signalDesktopAddonPath() error = %q, want it to name %q", err.Error(), target)
+				}
 			}
 		})
 	}
 
+	t.Run("lists all group-writable folders in one chmod command", func(t *testing.T) {
+		home := resolvedLinuxSignalHome(t)
+		addon := filepath.Join(home, "a", "b", "addon.node")
+		writeSignalTestFile(t, addon, "addon", 0o600)
+		dirA := filepath.Join(home, "a")
+		dirB := filepath.Join(home, "a", "b")
+		for _, dir := range []string{dirA, dirB} {
+			if err := os.Chmod(dir, 0o775); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const uid = 1000
+		got, err := trustedSignalAddonWithOwner(addon, uid, func(os.FileInfo) (int, int, bool) {
+			return uid, uid, true
+		})
+		if err == nil {
+			t.Fatalf("trustedSignalAddonWithOwner() = %q, want a refusal", got)
+		}
+		for _, want := range []string{dirB, dirA, "chmod g-w", `"` + dirB + `"`, `"` + dirA + `"`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want %q", err.Error(), want)
+			}
+		}
+	})
+
 	t.Run("allows sticky folder above", func(t *testing.T) {
-		home := linuxSignalHome(t)
+		home := resolvedLinuxSignalHome(t)
 		addon := filepath.Join(home, "a", "b", "addon.node")
 		writeSignalTestFile(t, addon, "addon", 0o600)
 		if err := os.Chmod(filepath.Join(home, "a"), 0o777|os.ModeSticky); err != nil {
@@ -275,7 +282,7 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 	})
 
 	t.Run("refuses a directory target", func(t *testing.T) {
-		home := linuxSignalHome(t)
+		home := resolvedLinuxSignalHome(t)
 		dir := filepath.Join(home, "addon-dir")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -287,11 +294,150 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 	})
 }
 
+func TestSignalAddonEntryTrusted(t *testing.T) {
+	const uid = 1000
+	tests := []struct {
+		name              string
+		mode              os.FileMode
+		owner             int
+		group             int
+		uid               int
+		allowSticky       bool
+		wantTrusted       bool
+		wantGroupWritable bool
+	}{
+		{
+			name:        "root owned 0755 dir",
+			mode:        0o755,
+			owner:       0,
+			group:       0,
+			uid:         uid,
+			allowSticky: true,
+			wantTrusted: true,
+		},
+		{
+			name:        "user owned private 0600 file",
+			mode:        0o600,
+			owner:       uid,
+			group:       uid,
+			uid:         uid,
+			allowSticky: false,
+			wantTrusted: true,
+		},
+		{
+			name:              "former private-group exception uid equals gid 0775 must be refused",
+			mode:              0o775,
+			owner:             uid,
+			group:             uid,
+			uid:               uid,
+			allowSticky:       true,
+			wantTrusted:       false,
+			wantGroupWritable: true,
+		},
+		{
+			name:              "former private-group exception uid equals gid 0660 file must be refused",
+			mode:              0o660,
+			owner:             uid,
+			group:             uid,
+			uid:               uid,
+			allowSticky:       false,
+			wantTrusted:       false,
+			wantGroupWritable: true,
+		},
+		{
+			name:              "distinct nonzero group 0770 must be refused",
+			mode:              0o770,
+			owner:             uid,
+			group:             2000,
+			uid:               uid,
+			allowSticky:       true,
+			wantTrusted:       false,
+			wantGroupWritable: true,
+		},
+		{
+			name:        "root group 0 with 0775 is trusted",
+			mode:        0o775,
+			owner:       uid,
+			group:       0,
+			uid:         uid,
+			allowSticky: true,
+			wantTrusted: true,
+		},
+		{
+			name:              "root owned with nonzero group 0775 must be refused",
+			mode:              0o775,
+			owner:             0,
+			group:             2000,
+			uid:               uid,
+			allowSticky:       true,
+			wantTrusted:       false,
+			wantGroupWritable: true,
+		},
+		{
+			name:        "another owner is refused without chmod g-w",
+			mode:        0o600,
+			owner:       uid + 1,
+			group:       uid + 1,
+			uid:         uid,
+			allowSticky: false,
+			wantTrusted: false,
+		},
+		{
+			name:        "world-writable without sticky is refused without chmod g-w",
+			mode:        0o777,
+			owner:       uid,
+			group:       uid,
+			uid:         uid,
+			allowSticky: true,
+			wantTrusted: false,
+		},
+		{
+			name:        "sticky world-writable ancestor is allowed",
+			mode:        0o777 | os.ModeSticky,
+			owner:       0,
+			group:       0,
+			uid:         uid,
+			allowSticky: true,
+			wantTrusted: true,
+		},
+		{
+			name:        "sticky world-writable parent or file is refused",
+			mode:        0o777 | os.ModeSticky,
+			owner:       0,
+			group:       0,
+			uid:         uid,
+			allowSticky: false,
+			wantTrusted: false,
+		},
+		{
+			name:              "sticky group-writable parent is refused with chmod g-w",
+			mode:              0o775 | os.ModeSticky,
+			owner:             uid,
+			group:             uid,
+			uid:               uid,
+			allowSticky:       false,
+			wantTrusted:       false,
+			wantGroupWritable: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			trusted, groupWritable := signalAddonEntryTrusted(tt.mode, tt.owner, tt.group, tt.uid, tt.allowSticky)
+			if trusted != tt.wantTrusted || groupWritable != tt.wantGroupWritable {
+				t.Fatalf("signalAddonEntryTrusted(%#o, %d, %d, %d, %v) = (%v, %v), want (%v, %v)",
+					tt.mode, tt.owner, tt.group, tt.uid, tt.allowSticky,
+					trusted, groupWritable, tt.wantTrusted, tt.wantGroupWritable)
+			}
+		})
+	}
+}
+
 func TestSignalDesktopAddonRefusesAnotherUsersFile(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root's files are trusted")
 	}
-	addon := filepath.Join(linuxSignalHome(t), "addon.node")
+	addon := filepath.Join(resolvedLinuxSignalHome(t), "addon.node")
 	writeSignalTestFile(t, addon, "addon", 0o600)
 	got, err := trustedSignalAddon(addon, os.Getuid()+1)
 	if err == nil {
