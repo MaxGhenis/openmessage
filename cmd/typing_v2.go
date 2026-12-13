@@ -141,6 +141,11 @@ func publishV2TypingEphemeralWithClock(
 		senderNumber = strings.TrimSpace(typing.Actor.Raw)
 	}
 
+	accountPlatform := ""
+	if account, accErr := store.GetAccount(event.AccountID); accErr == nil {
+		accountPlatform = v2TypingAccountPlatform(account.BridgeKey)
+	}
+
 	if selfIdentities, err := store.ListSelfIdentities(event.AccountID); err == nil {
 		for _, selfID := range selfIdentities {
 			if typingActorMatchesIdentity(typing.Actor, selfID) {
@@ -151,7 +156,11 @@ func publishV2TypingEphemeralWithClock(
 
 	participants, err := store.ListParticipants(conv.ConversationID)
 	if err == nil {
-		var fallbackPeerName string
+		var (
+			fallbackPeerName         string
+			matchedNonSelfPeer       bool
+			hasNonSelfPeerWithNumber bool
+		)
 		for _, participant := range participants {
 			identity, idErr := store.GetIdentity(participant.IdentityID)
 			if idErr != nil {
@@ -165,15 +174,28 @@ func publishV2TypingEphemeralWithClock(
 				if identity.IsSelf {
 					return
 				}
+				matchedNonSelfPeer = true
 				if senderName == "" && displayName != "" {
 					senderName = displayName
 				}
 				if senderNumber == "" && strings.TrimSpace(identity.CanonicalValue) != "" {
 					senderNumber = strings.TrimSpace(identity.CanonicalValue)
 				}
-			} else if !identity.IsSelf && fallbackPeerName == "" && displayName != "" {
-				fallbackPeerName = displayName
+			} else if !identity.IsSelf {
+				if strings.TrimSpace(identity.CanonicalValue) != "" || strings.TrimSpace(identity.RawValue) != "" {
+					hasNonSelfPeerWithNumber = true
+				}
+				if fallbackPeerName == "" && displayName != "" {
+					fallbackPeerName = displayName
+				}
 			}
+		}
+		if accountPlatform == "google_messages" &&
+			conv.Kind == sqlite.ConversationKindDirect &&
+			hasNonSelfPeerWithNumber &&
+			!matchedNonSelfPeer &&
+			senderNumber != "" {
+			return
 		}
 		if senderName == "" && conv.Kind == sqlite.ConversationKindDirect {
 			if fallbackPeerName != "" {
@@ -185,10 +207,6 @@ func publishV2TypingEphemeralWithClock(
 	}
 
 	if senderName == "" {
-		accountPlatform := ""
-		if account, err := store.GetAccount(event.AccountID); err == nil {
-			accountPlatform = v2TypingAccountPlatform(account.BridgeKey)
-		}
 		if identity, isSelf, found := lookupTypingIdentity(store, event.AccountID, accountPlatform, senderNumber, strings.TrimSpace(typing.Actor.Raw)); found {
 			if isSelf {
 				return

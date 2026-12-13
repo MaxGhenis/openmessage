@@ -12613,19 +12613,29 @@ test('clears typing on stream drop, delivers gap message on reconnect, and keeps
 test('removes typing bubble when delayed timer fires after list refresh prunes expired entry', async ({ page, request }) => {
   await page.addInitScript(() => {
     const origSetTimeout = window.setTimeout.bind(window);
-    window.__deferredTypingTimers = [];
+    const origClearTimeout = window.clearTimeout.bind(window);
+    let nextDeferredID = 900000;
+    window.__deferredTypingTimers = new Map();
     window.__flushDeferredTypingTimers = () => {
-      const pending = window.__deferredTypingTimers.splice(0);
-      for (const fn of pending) {
+      const pending = Array.from(window.__deferredTypingTimers.entries());
+      window.__deferredTypingTimers.clear();
+      for (const [, fn] of pending) {
         fn();
       }
     };
     window.setTimeout = (fn, delay, ...args) => {
       if (typeof fn === 'function' && Number(delay) >= 400 && Number(delay) <= 700) {
-        window.__deferredTypingTimers.push(() => fn(...args));
-        return 900000 + window.__deferredTypingTimers.length;
+        const id = ++nextDeferredID;
+        window.__deferredTypingTimers.set(id, () => fn(...args));
+        return id;
       }
       return origSetTimeout(fn, delay, ...args);
+    };
+    window.clearTimeout = (id) => {
+      if (window.__deferredTypingTimers.delete(id)) {
+        return;
+      }
+      return origClearTimeout(id);
     };
   });
 
@@ -12662,10 +12672,65 @@ test('removes typing bubble when delayed timer fires after list refresh prunes e
   });
   await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).locator('.convo-preview')).not.toHaveClass(/is-typing/);
 
+  // The stale bubble must still be present before the delayed timer fires (proving pruning didn't cancel it).
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+
   // Releasing the delayed timer must still clear the bubble and header state.
   await page.evaluate(() => window.__flushDeferredTypingTimers());
   await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
   await expect(page.locator('#chat-header-status')).not.toHaveText('Typing...');
+});
+
+test('shows typing when browser clock runs ahead of server', async ({ page, request }) => {
+  await page.addInitScript(() => {
+    const skewMS = 30_000;
+    const origNow = Date.now.bind(Date);
+    Date.now = () => origNow() + skewMS;
+  });
+
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+
+  // Server stamps timestamp and expires_at 10s ahead of server time, which is 20s behind the page's skewed clock.
+  const serverNow = Date.now();
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      timestamp: serverNow,
+      expires_at: serverNow + 10_000,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: false,
+      timestamp: serverNow + 100,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+
+  // Short server TTL still renders and expires based on ttl_ms while the browser clock is skewed ahead.
+  const shortNow = Math.max(Date.now(), serverNow + 200);
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      timestamp: shortNow,
+      expires_at: shortNow + 550,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0, { timeout: 2500 });
 });
 
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {

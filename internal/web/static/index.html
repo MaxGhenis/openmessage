@@ -7264,9 +7264,8 @@ body::after {
     if (hasTTL && ttlMsRaw <= 0) {
       return;
     }
-    if (expiresAt > 0 && eventTS > 0) {
-      if (expiresAt <= eventTS) return;
-      if (Math.abs(now - eventTS) < 60000 && now >= expiresAt) return;
+    if (expiresAt > 0 && eventTS > 0 && expiresAt <= eventTS) {
+      return;
     }
     const senderKey = normalizeTypingSenderKey(senderName, senderNumber);
     if (typingClearedBefore(eventTS, convoID, senderKey)) {
@@ -7294,8 +7293,6 @@ body::after {
     let idleMs = TYPING_IDLE_MS;
     if (ttlMsRaw > 0) {
       idleMs = Math.min(TYPING_IDLE_MS, ttlMsRaw);
-    } else if (expiresAt > 0 && eventTS > 0) {
-      idleMs = Math.min(TYPING_IDLE_MS, Math.max(0, expiresAt - eventTS));
     }
     if (idleMs <= 0) {
       return;

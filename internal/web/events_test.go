@@ -407,3 +407,30 @@ func TestPublishTypingStateSameMillisecondTiePrefersStop(t *testing.T) {
 		}
 	})
 }
+
+func TestEventSubscriberEnqueueKeepsNonTypingPositionInQueue(t *testing.T) {
+	sub := &eventSubscriber{
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		pending: make(map[string]StreamEvent),
+	}
+
+	sub.enqueue(StreamEvent{Type: EventTypeMessages, ConversationID: "c-busy", SenderName: "first"})
+	sub.enqueue(StreamEvent{Type: EventTypeMessages, ConversationID: "c-waiting"})
+	sub.enqueue(StreamEvent{Type: EventTypeMessages, ConversationID: "c-busy", SenderName: "second"})
+
+	var events []StreamEvent
+	for {
+		evt, ok := sub.next()
+		if !ok {
+			break
+		}
+		events = append(events, evt)
+	}
+	if len(events) != 2 {
+		t.Fatalf("captured %d events (%+v), want 2", len(events), events)
+	}
+	if events[0].ConversationID != "c-busy" || events[0].SenderName != "second" || events[1].ConversationID != "c-waiting" {
+		t.Fatalf("event order = %+v, want [c-busy(second), c-waiting]", events)
+	}
+}

@@ -84,18 +84,22 @@ func (s *eventSubscriber) enqueue(evt StreamEvent) {
 
 	s.mu.Lock()
 	if existing, exists := s.pending[key]; exists {
-		if evt.Type == EventTypeTyping && evt.Timestamp > 0 && existing.Timestamp > 0 && evt.Timestamp < existing.Timestamp {
-			s.mu.Unlock()
-			return
-		}
-		for i, existingKey := range s.order {
-			if existingKey == key {
-				s.order = append(s.order[:i], s.order[i+1:]...)
-				break
+		if evt.Type == EventTypeTyping {
+			if evt.Timestamp > 0 && existing.Timestamp > 0 && evt.Timestamp < existing.Timestamp {
+				s.mu.Unlock()
+				return
 			}
+			for i, existingKey := range s.order {
+				if existingKey == key {
+					s.order = append(s.order[:i], s.order[i+1:]...)
+					break
+				}
+			}
+			s.order = append(s.order, key)
 		}
+	} else {
+		s.order = append(s.order, key)
 	}
-	s.order = append(s.order, key)
 	s.pending[key] = evt
 	if len(s.order) > subscriberMaxPending {
 		s.collapseLocked(evt)
