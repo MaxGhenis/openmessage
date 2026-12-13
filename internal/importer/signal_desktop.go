@@ -39,12 +39,14 @@ var (
 		commandArgs := append([]string{helperPath}, args...)
 		cmd := exec.CommandContext(ctx, nodePath, commandArgs...)
 		cmd.Stdin = strings.NewReader(sqlKey)
+		snapshot := "0"
 		if signalDesktopGOOS == "linux" {
 			// Read a private copy: the addon would create files beside
 			// a closed app's database. A copy on every macOS poll costs
 			// a full write when the temp folder is on another volume.
-			cmd.Env = append(os.Environ(), "OPENMESSAGE_SIGNAL_DB_SNAPSHOT=1")
+			snapshot = "1"
 		}
+		cmd.Env = append(os.Environ(), "OPENMESSAGE_SIGNAL_DB_SNAPSHOT="+snapshot)
 		return cmd.Output()
 	}
 	runSignalSafeStoragePassword = func(ctx context.Context) ([]byte, error) {

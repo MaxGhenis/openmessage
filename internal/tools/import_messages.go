@@ -16,13 +16,16 @@ import (
 
 var (
 	importGChatDirectory = importer.ImportGChatDirectory
-	importSignalDesktop  = func(store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
-		imp := &importer.SignalDesktop{
+	newSignalDesktopImporter = func(supportDir, name, address string) *importer.SignalDesktop {
+		return &importer.SignalDesktop{
 			SupportDir: supportDir,
 			MyName:     name,
 			MyAddress:  address,
+			SinceMS:    -1,
 		}
-		return imp.ImportFromDB(store)
+	}
+	importSignalDesktop = func(store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
+		return newSignalDesktopImporter(supportDir, name, address).ImportFromDB(store)
 	}
 )
 

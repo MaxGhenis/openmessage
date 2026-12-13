@@ -1040,6 +1040,10 @@ func TestReactToMessageUnsupportedPlatform(t *testing.T) {
 func TestImportMessagesSignal(t *testing.T) {
 	a := testApp(t)
 
+	if imp := newSignalDesktopImporter("/tmp/Signal", "Max", "+15551230000"); imp.SinceMS != -1 {
+		t.Fatalf("newSignalDesktopImporter().SinceMS = %d, want -1 (full import)", imp.SinceMS)
+	}
+
 	originalImportSignalDesktop := importSignalDesktop
 	importSignalDesktop = func(store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
 		if store != a.Store {

@@ -91,7 +91,7 @@ func signalDesktopLinuxSupportDir() (string, error) {
 
 func signalDesktopSubdirs(parent, prefix string) ([]string, error) {
 	entries, err := os.ReadDir(parent)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return nil, fmt.Errorf("cannot check Signal Desktop profiles; give the folder to import as the path: %w", err)
 	}
 	var dirs []string
@@ -180,10 +180,13 @@ func trustedSignalAddon(path string, uid int) (string, error) {
 			return "", fmt.Errorf("Signal Desktop SQLCipher addon %s is not a regular file", path)
 		}
 		owner, group, ok := fileOwner(info)
-		groupWritable := info.Mode().Perm()&0o020 != 0 && group != 0 && !(owner == uid && isPrivateUserGroup(uid, group))
-		writable := info.Mode().Perm()&0o002 != 0 || groupWritable
+		groupWritable := info.Mode().Perm()&0o020 != 0 && group != 0
+		worldWritable := info.Mode().Perm()&0o002 != 0
 		sticky := info.Mode()&os.ModeSticky != 0 && part != path && part != filepath.Dir(path)
-		if !ok || (owner != 0 && owner != uid) || (writable && !sticky) {
+		if !ok || (owner != 0 && owner != uid) || ((worldWritable || groupWritable) && !sticky) {
+			if ok && (owner == 0 || owner == uid) && groupWritable && !worldWritable && !sticky {
+				return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s (run chmod g-w %q)", path, part, part)
+			}
 			return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s", path, part)
 		}
 		if part == filepath.Dir(part) {

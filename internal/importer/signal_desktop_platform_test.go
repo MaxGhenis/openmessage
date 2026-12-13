@@ -132,6 +132,16 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 			t.Fatalf("import opened %q, %v; want %q", got, err, want)
 		}
 	})
+
+	t.Run("continues past a regular file at snap", func(t *testing.T) {
+		home := linuxSignalHome(t)
+		writeSignalTestFile(t, filepath.Join(home, "snap"), "not a directory", 0o600)
+		want := filepath.Join(home, ".config/Signal/sql/db.sqlite")
+		writeSignalTestFile(t, want, "stub", 0o600)
+		if got, err := run(t); err != nil || got != want {
+			t.Fatalf("import opened %q, %v; want %q", got, err, want)
+		}
+	})
 }
 
 func TestSignalDesktopLinuxAddonPath(t *testing.T) {
@@ -186,15 +196,38 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 		}
 	})
 
+	ensureNonzeroGroup := func(t *testing.T, target string) {
+		t.Helper()
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, group, ok := fileOwner(info); ok && group != 0 {
+			return
+		}
+		groups, _ := os.Getgroups()
+		for _, gid := range append([]int{os.Getgid()}, groups...) {
+			if gid != 0 {
+				if err := os.Chown(target, -1, gid); err == nil {
+					return
+				}
+			}
+		}
+		t.Skip("no nonzero group available for group-writable test")
+	}
+
 	for name, loosen := range map[string]struct {
-		path string
-		mode os.FileMode
+		path          string
+		mode          os.FileMode
+		groupWritable bool
 	}{
-		"file":                  {"a/b/addon.node", 0o666},
-		"folder":                {"a/b", 0o777},
-		"sticky folder":         {"a/b", 0o777 | os.ModeSticky},
-		"group-writable folder": {"a/b", 0o770},
-		"folder above":          {"a", 0o777},
+		"file":                          {"a/b/addon.node", 0o666, false},
+		"folder":                        {"a/b", 0o777, false},
+		"sticky folder":                 {"a/b", 0o777 | os.ModeSticky, false},
+		"group-writable file":           {"a/b/addon.node", 0o660, true},
+		"group-writable folder":         {"a/b", 0o770, true},
+		"group-writable umask 0002 dir": {"a/b", 0o775, true},
+		"folder above":                  {"a", 0o777, false},
 	} {
 		t.Run("refuses when others can write to the "+name, func(t *testing.T) {
 			home := linuxSignalHome(t)
@@ -208,36 +241,32 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 			if _, err := signalDesktopAddonPath(); err != nil {
 				t.Fatalf("private addon refused: %v", err)
 			}
-			if err := os.Chmod(filepath.Join(home, loosen.path), loosen.mode); err != nil {
+			target := filepath.Join(home, loosen.path)
+			if loosen.groupWritable {
+				ensureNonzeroGroup(t, target)
+			}
+			if err := os.Chmod(target, loosen.mode); err != nil {
 				t.Fatal(err)
 			}
-			info, err := os.Stat(filepath.Join(home, loosen.path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, group, _ := fileOwner(info); (group == 0 || isPrivateUserGroup(os.Getuid(), group)) && loosen.mode == 0o770 {
-				t.Skip("the test folder belongs to root or a single-user private group, which is trusted")
-			}
-			if got, err := signalDesktopAddonPath(); err == nil {
+			got, err := signalDesktopAddonPath()
+			if err == nil {
 				t.Fatalf("signalDesktopAddonPath() = %q, want a refusal", got)
+			}
+			if !strings.Contains(err.Error(), target) {
+				t.Fatalf("signalDesktopAddonPath() error = %q, want it to name %q", err.Error(), target)
+			}
+			if loosen.groupWritable && !strings.Contains(err.Error(), "chmod g-w") {
+				t.Fatalf("signalDesktopAddonPath() error = %q, want chmod g-w advice", err.Error())
 			}
 		})
 	}
 
-	t.Run("allows user-private-group 0775 folder under umask 0002", func(t *testing.T) {
+	t.Run("allows sticky folder above", func(t *testing.T) {
 		home := linuxSignalHome(t)
-		dir := filepath.Join(home, "upg")
-		addon := filepath.Join(dir, "addon.node")
-		writeSignalTestFile(t, addon, "addon", 0o644)
-		if err := os.Chmod(dir, 0o775); err != nil {
+		addon := filepath.Join(home, "a", "b", "addon.node")
+		writeSignalTestFile(t, addon, "addon", 0o600)
+		if err := os.Chmod(filepath.Join(home, "a"), 0o777|os.ModeSticky); err != nil {
 			t.Fatal(err)
-		}
-		info, err := os.Stat(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, group, _ := fileOwner(info); !isPrivateUserGroup(os.Getuid(), group) {
-			t.Skip("test directory does not belong to a single-user private group")
 		}
 		t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", addon)
 		if got, err := signalDesktopAddonPath(); err != nil || got != addon {
@@ -264,8 +293,13 @@ func TestSignalDesktopAddonRefusesAnotherUsersFile(t *testing.T) {
 	}
 	addon := filepath.Join(linuxSignalHome(t), "addon.node")
 	writeSignalTestFile(t, addon, "addon", 0o600)
-	if got, err := trustedSignalAddon(addon, os.Getuid()+1); err == nil {
+	got, err := trustedSignalAddon(addon, os.Getuid()+1)
+	if err == nil {
 		t.Fatalf("trustedSignalAddon() = %q for a user who doesn't own the file, want a refusal", got)
+	}
+	want := "other users can write to " + addon
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("trustedSignalAddon() error = %q, want it to name %q", err.Error(), want)
 	}
 }
 
@@ -434,7 +468,7 @@ process.stdout.write = (...args) => {
 };
 module.exports = {
   databaseOpen(path) {
-    const copied = process.env.OPENMESSAGE_SIGNAL_DB_SNAPSHOT === '1';
+    const copied = process.env.OPENMESSAGE_TEST_EXPECT_SNAPSHOT === '1';
     assert.equal(path === process.argv[2], !copied, copied ? 'opened the original' : 'copied the database');
     return new DatabaseSync(path);
   },
@@ -488,6 +522,7 @@ func newSignalDesktopLinuxProfile(t *testing.T, state, schema string) (dbPath st
 	addon := filepath.Join(home, "addon.cjs")
 	writeSignalTestFile(t, addon, signalTestAddon, 0o600)
 	t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", addon)
+	t.Setenv("OPENMESSAGE_TEST_EXPECT_SNAPSHOT", "1")
 
 	profile := filepath.Join(home, ".config", "Signal")
 	dbPath = filepath.Join(profile, "sql", "db.sqlite")
@@ -569,6 +604,9 @@ func TestSignalDesktopHelperReadsTheDatabaseInPlaceOnDarwin(t *testing.T) {
 	signalDesktopGOOS = "darwin"
 	signalDesktopAddonPathFn = func() (string, error) { return addon, nil }
 	signalDesktopSQLKeyFn = func(string) (string, error) { return signalTestKey, nil }
+	t.Setenv("OPENMESSAGE_TEST_EXPECT_SNAPSHOT", "0")
+	// Inherited snapshot=1 from the parent must not trigger copying on Darwin.
+	t.Setenv("OPENMESSAGE_SIGNAL_DB_SNAPSHOT", "1")
 
 	result, err := (&SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}).ImportFromDB(store)
 	if err != nil || result.MessagesImported == 0 {
@@ -587,6 +625,87 @@ func TestSignalDesktopHelperReadsTheDatabaseInPlaceOnDarwin(t *testing.T) {
 	}
 	if filtered.MessagesImported != 1 {
 		t.Fatalf("filtered MessagesImported = %d, want 1 (only sent_at >= 2500)", filtered.MessagesImported)
+	}
+}
+
+func TestSignalDesktopDarwinFullImportIncludesOlderProfile(t *testing.T) {
+	dbPath, store := newSignalDesktopLinuxProfile(t, "running", signalTestSchema+signalTestMessages)
+	addon := os.Getenv("OPENMESSAGES_SIGNAL_ADDON_PATH")
+	goos, addonFn, keyFn := signalDesktopGOOS, signalDesktopAddonPathFn, signalDesktopSQLKeyFn
+	t.Cleanup(func() { signalDesktopGOOS, signalDesktopAddonPathFn, signalDesktopSQLKeyFn = goos, addonFn, keyFn })
+	signalDesktopGOOS = "darwin"
+	signalDesktopAddonPathFn = func() (string, error) { return addon, nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return signalTestKey, nil }
+	t.Setenv("OPENMESSAGE_TEST_EXPECT_SNAPSHOT", "0")
+
+	// A newer received Signal message in the store anchors the incremental window
+	// past an older profile; manual full import (SinceMS: -1) must still read it.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:live-newer",
+		ConversationID: "signal:+15551230002",
+		Body:           "newer live",
+		TimestampMS:    9_000_000,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	supportDir := filepath.Dir(filepath.Dir(dbPath))
+	incremental, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: 0}).ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("incremental ImportFromDB: %v", err)
+	}
+	if incremental.MessagesImported != 0 {
+		t.Fatalf("incremental MessagesImported = %d, want 0", incremental.MessagesImported)
+	}
+
+	full, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("full ImportFromDB: %v", err)
+	}
+	if full.MessagesImported != 3 {
+		t.Fatalf("full MessagesImported = %d, want 3 from older profile", full.MessagesImported)
+	}
+}
+
+func TestSignalDesktopFractionalSentAtConsistentAcrossImportModes(t *testing.T) {
+	const fractionalSchema = signalTestSchema + `
+		CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at REAL, received_at INTEGER,
+			source TEXT, sourceServiceId TEXT, json TEXT);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, json) VALUES
+			('frac', 'ann', 'incoming', 'fractional sent_at', 0.5, 3000, '{}');`
+
+	dbPath, fullStore := newSignalDesktopLinuxProfile(t, "closed", fractionalSchema)
+	supportDir := filepath.Dir(filepath.Dir(dbPath))
+
+	full, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(fullStore)
+	if err != nil {
+		t.Fatalf("full ImportFromDB: %v", err)
+	}
+	if full.MessagesImported != 1 {
+		t.Fatalf("full MessagesImported = %d, want 1", full.MessagesImported)
+	}
+	fullMsgs, err := fullStore.GetMessagesByConversation("signal:+15551230001", 10)
+	if err != nil || len(fullMsgs) != 1 || fullMsgs[0].TimestampMS != 3000 {
+		t.Fatalf("full stored messages = %+v, %v; want 1 message with TimestampMS 3000", fullMsgs, err)
+	}
+
+	incStore, err := db.New(filepath.Join(t.TempDir(), "inc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer incStore.Close()
+	inc, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: 2500}).ImportFromDB(incStore)
+	if err != nil {
+		t.Fatalf("incremental ImportFromDB: %v", err)
+	}
+	if inc.MessagesImported != 1 {
+		t.Fatalf("incremental MessagesImported = %d, want 1", inc.MessagesImported)
+	}
+	incMsgs, err := incStore.GetMessagesByConversation("signal:+15551230001", 10)
+	if err != nil || len(incMsgs) != 1 || incMsgs[0].TimestampMS != 3000 {
+		t.Fatalf("incremental stored messages = %+v, %v; want 1 message with TimestampMS 3000", incMsgs, err)
 	}
 }
 

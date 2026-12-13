@@ -283,7 +283,7 @@ function main() {
     `;
 
     const effectiveTS =
-      "(CASE WHEN typeof(m.sent_at) IN ('integer','real') AND m.sent_at > 0 THEN CAST(m.sent_at AS INTEGER) WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END)";
+      "(CASE WHEN typeof(m.sent_at) IN ('integer','real') AND CAST(m.sent_at AS INTEGER) > 0 THEN CAST(m.sent_at AS INTEGER) WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END)";
 
     const messages = sinceMS > 0
       ? db.prepare(
