@@ -12652,6 +12652,9 @@ body::after {
   let threadViewportResizeObserver = null;
   let threadIgnoreScrollSyncUntil = 0;
   let threadScrollIntentUntil = 0;
+  let threadDownwardScrollIntentUntil = 0;
+  let threadPointerScrollIntentUntil = 0;
+  let threadPointerDownScrollTop = null;
   let threadUserScrollIntentSeq = 0;
   let threadPointerScrollActive = false;
   let threadProgrammaticScroll = null;
@@ -12738,6 +12741,9 @@ body::after {
     threadFollowBottomPausedAtTop = 0;
     threadIgnoreScrollSyncUntil = 0;
     threadScrollIntentUntil = 0;
+    threadDownwardScrollIntentUntil = 0;
+    threadPointerScrollIntentUntil = 0;
+    threadPointerDownScrollTop = null;
     threadPointerScrollActive = false;
     threadRenderWindowStart = 0;
     lastRenderedWindowStart = 0;
@@ -12802,14 +12808,39 @@ body::after {
     return threadShouldFollowBottom && performance.now() < threadIgnoreScrollSyncUntil;
   }
 
-  function armThreadUserScrollIntent(ms = 400) {
+  function armThreadUserScrollIntent(ms = 400, { kind = 'scroll' } = {}) {
     threadUserScrollIntentSeq += 1;
     threadFollowBottomPausedByJump = false;
-    threadScrollIntentUntil = Math.max(threadScrollIntentUntil, performance.now() + ms);
+    const until = performance.now() + ms;
+    if (kind === 'downward') {
+      threadDownwardScrollIntentUntil = Math.max(threadDownwardScrollIntentUntil, until);
+    } else if (kind === 'pointer') {
+      threadPointerScrollIntentUntil = Math.max(threadPointerScrollIntentUntil, until);
+    } else {
+      threadScrollIntentUntil = Math.max(threadScrollIntentUntil, until);
+    }
   }
 
   function hasThreadUserScrollIntent() {
-    return threadPointerScrollActive || performance.now() < threadScrollIntentUntil;
+    const now = performance.now();
+    return threadPointerScrollActive
+      || now < threadScrollIntentUntil
+      || now < threadDownwardScrollIntentUntil
+      || now < threadPointerScrollIntentUntil;
+  }
+
+  function hasThreadScrollIntentBlockingBottomFollow(isAtBottomBeforeRedraw) {
+    const now = performance.now();
+    if (threadPointerScrollActive) return true;
+    if (now < threadScrollIntentUntil) return true;
+    if (now < threadDownwardScrollIntentUntil && !isAtBottomBeforeRedraw) return true;
+    if (
+      now < threadPointerScrollIntentUntil
+      && (!$messagesArea || threadPointerDownScrollTop === null || Math.abs($messagesArea.scrollTop - threadPointerDownScrollTop) >= 1)
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function clearThreadProgrammaticScroll() {
@@ -13024,6 +13055,9 @@ body::after {
     threadJumpSeq += 1;
     threadShouldFollowBottom = false;
     threadScrollIntentUntil = 0;
+    threadDownwardScrollIntentUntil = 0;
+    threadPointerScrollIntentUntil = 0;
+    threadPointerDownScrollTop = null;
     threadPointerScrollActive = false;
     clearThreadProgrammaticScroll();
     clearThreadJumpAnchor();
@@ -14964,7 +14998,14 @@ body::after {
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll && !jumpOccurredSinceStart && allowBottomFollow)
-        || (!older && (wasNearBottom || followFromExpiredAnchor || isAtBottomBeforeRedraw) && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadUserScrollIntent());
+        || (!older && (wasNearBottom || followFromExpiredAnchor || isAtBottomBeforeRedraw) && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadScrollIntentBlockingBottomFollow(isAtBottomBeforeRedraw));
+      if (shouldStickToBottom) {
+        threadDownwardScrollIntentUntil = 0;
+        if (!threadPointerScrollActive) {
+          threadPointerScrollIntentUntil = 0;
+          threadPointerDownScrollTop = null;
+        }
+      }
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -15384,17 +15425,31 @@ body::after {
     }
   });
 
-  ['wheel', 'touchstart', 'touchmove'].forEach((eventName) => {
-    $messagesArea.addEventListener(eventName, () => {
-      armThreadUserScrollIntent();
-      clearThreadProgrammaticScroll();
-      clearThreadJumpAnchor();
-    }, {passive: true});
-  });
+  $messagesArea.addEventListener('wheel', (event) => {
+    armThreadUserScrollIntent(400, { kind: event && event.deltaY > 0 ? 'downward' : 'scroll' });
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
+  }, {passive: true});
+
+  $messagesArea.addEventListener('touchstart', () => {
+    if (!threadPointerScrollActive) {
+      threadPointerDownScrollTop = $messagesArea ? $messagesArea.scrollTop : null;
+    }
+    armThreadUserScrollIntent(400, { kind: 'pointer' });
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
+  }, {passive: true});
+
+  $messagesArea.addEventListener('touchmove', () => {
+    armThreadUserScrollIntent(400, { kind: 'scroll' });
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
+  }, {passive: true});
 
   $messagesArea.addEventListener('pointerdown', () => {
     threadPointerScrollActive = true;
-    armThreadUserScrollIntent(1200);
+    threadPointerDownScrollTop = $messagesArea ? $messagesArea.scrollTop : null;
+    armThreadUserScrollIntent(1200, { kind: 'pointer' });
     clearThreadProgrammaticScroll();
     clearThreadJumpAnchor();
   });
@@ -20896,7 +20951,8 @@ body::after {
       && ['PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)
       && (e.key !== ' ' || !(e.target && e.target.closest && e.target.closest('button, a, [role="button"]')))
     ) {
-      armThreadUserScrollIntent();
+      const isDownwardScrollKey = e.key === 'End' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey);
+      armThreadUserScrollIntent(400, { kind: isDownwardScrollKey ? 'downward' : 'scroll' });
       clearThreadProgrammaticScroll();
       clearThreadJumpAnchor();
     }

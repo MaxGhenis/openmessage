@@ -14933,8 +14933,9 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
       url => url.pathname === '/api/send' || url.pathname === '/api/v1/outbox/messages',
       async route => {
         try {
+          const reqURL = new URL(route.request().url());
           const payload = route.request().postDataJSON?.() || {};
-          sendRequests.push(payload);
+          sendRequests.push({ path: reqURL.pathname, ...payload });
           if (holdNextTextSend) {
             holdNextTextSend = false;
             textSendHeld = true;
@@ -14953,8 +14954,9 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
             textSendFulfilled = true;
             return;
           }
-          await route.continue();
-          textSendFulfilled = true;
+          const response = await route.fetch();
+          textSendFulfilled = response.ok();
+          await route.fulfill({ response });
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
         }
@@ -15296,13 +15298,15 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     await page.waitForTimeout(300);
     expect(sendRequests.some(req => req && (req.message === sameCaptionText || req.body === sameCaptionText))).toBe(false);
     injectOutgoingPhoneMessage = null;
+    await page.unroute('**/api/status');
     await page.evaluate(() => {
       sessionStorage.removeItem('testRejectIDBOpen');
       localStorage.removeItem('openmessage.pendingSends.v1');
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
-    // 3d. Failed photo + pending paired caption with attempts: 1 and rejected IDB open retries with the idempotency key and removes the caption when the server answers 409 and an identical outgoing echo is present.
+    // 3d. Failed photo + pending paired caption with attempts: 1 and rejected IDB open retries on legacy /api/send with the idempotency key and removes the caption when the server answers 409 and an identical outgoing echo is present.
+    await useLegacyPrimaryMode(page);
     const attemptedQueueTime = Date.now();
     const attemptedPhotoID = `tmp_attempted_photo_${attemptedQueueTime}`;
     const attemptedCaptionID = `tmp_attempted_caption_${attemptedQueueTime}`;
@@ -15367,7 +15371,12 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     await openConversation(page, 'Paged Thread');
     await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-attempted-${attemptedQueueTime}"]`)).toBeVisible();
     await expect.poll(() => textSendFulfilled).toBe(true);
-    expect(sendRequests.some(req => req && req.idempotency_key === attemptedCaptionID)).toBe(true);
+    expect(sendRequests.some(req =>
+      req
+      && req.path === '/api/send'
+      && req.idempotency_key === attemptedCaptionID
+      && req.message === attemptedCaptionText
+    )).toBe(true);
     await expect
       .poll(() => page.evaluate((captionID) => {
         const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
@@ -15387,6 +15396,14 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     const acceptedPhotoID = `tmp_accepted_photo_${acceptedQueueTime}`;
     const acceptedCaptionID = `tmp_accepted_caption_${acceptedQueueTime}`;
     const acceptedCaptionText = `Retry accepted ${acceptedQueueTime}`;
+    mockTextSendResponse = {
+      status: 200,
+      body: {
+        success: true,
+        status: 'SUCCESS',
+        message_id: `sent-${acceptedCaptionID}`,
+      },
+    };
     holdNextTextSend = true;
     textSendHeld = false;
     textSendFulfilled = false;
@@ -15440,7 +15457,12 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     await openConversation(page, 'Paged Thread');
     await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-accepted-${acceptedQueueTime}"]`)).toBeVisible();
     await expect.poll(() => textSendHeld).toBe(true);
-    expect(sendRequests.some(req => req && req.idempotency_key === acceptedCaptionID)).toBe(true);
+    expect(sendRequests.some(req =>
+      req
+      && req.path === '/api/send'
+      && req.idempotency_key === acceptedCaptionID
+      && req.message === acceptedCaptionText
+    )).toBe(true);
     await page.waitForTimeout(200);
     const keptBeforeAccept = await page.evaluate((captionID) => {
       const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
@@ -15459,6 +15481,7 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
       .toBe(false);
     await expect(page.locator(`#messages-area .msg[data-msg-id="${acceptedCaptionID}"]`)).toHaveCount(0);
     injectOutgoingPhoneMessage = null;
+    await page.unroute('**/api/status');
     await page.evaluate(() => {
       sessionStorage.removeItem('testRejectIDBOpen');
       localStorage.removeItem('openmessage.pendingSends.v1');
@@ -15735,6 +15758,255 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
     await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry above-anchor-wheel-bottom line 6');
     await expectLastMessageVisible(page);
     await expectThreadNearBottom(page);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+  } finally {
+    releaseHeldPoll();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('bottom-follow during held poll ignores unmoved click and downward wheel at bottom while keeping pointer-hold, moved-click, and upward-scroll blocks', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let incomingMessage = null;
+  let holdNextPoll = false;
+  let pollHeld = false;
+  let pollFulfilled = false;
+  let blockCompetingPolls = false;
+  let releaseHeldPoll = () => {};
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        if (blockCompetingPolls) {
+          await route.abort();
+          return { handled: true };
+        }
+        let isHeldPoll = false;
+        let heldPollPromise = null;
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          heldPollPromise = new Promise(resolve => {
+            releaseHeldPoll = resolve;
+          });
+          pollHeld = true;
+          blockCompetingPolls = true;
+          isHeldPoll = true;
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        if (isHeldPoll) {
+          await heldPollPromise;
+          const finalMsgs = incomingMessage ? [incomingMessage, ...msgs] : msgs;
+          await route.fulfill({ response, json: Array.isArray(payload) ? finalMsgs : { ...payload, messages: finalMsgs } });
+          pollFulfilled = true;
+          return { handled: true };
+        }
+        return { response, payload, messages: msgs };
+      },
+    );
+
+    const startHeldPollAtBottom = async (tag) => {
+      incomingMessage = null;
+      pollHeld = false;
+      pollFulfilled = false;
+      blockCompetingPolls = false;
+      await openConversation(page, 'Paged Thread');
+      await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+      await expect
+        .poll(async () => page.locator('#messages-area').evaluate(el => (
+          (el.scrollHeight - el.scrollTop - el.clientHeight) <= 2
+          && Array.from(el.querySelectorAll('img')).every(img => img.complete)
+        )))
+        .toBe(true);
+      await expectThreadNearBottom(page);
+
+      holdNextPoll = true;
+      await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+      await expect.poll(() => pollHeld).toBe(true);
+
+      incomingMessage = {
+        MessageID: `e2e-bottom-intent-${tag}-${Date.now()}`,
+        ConversationID: pagedConversationID,
+        SenderName: 'Pat Page',
+        SenderNumber: '+15550001111',
+        Body: Array.from({ length: 6 }, (_, idx) => `Tall bottom intent ${tag} line ${idx + 1}`).join('\n'),
+        TimestampMS: Date.now() + 1000,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        source_platform: 'sms',
+      };
+    };
+
+    // 1. Clicking message text at the bottom without scrolling still follows a tall message arriving 500 ms later.
+    await startHeldPollAtBottom('click-unmoved');
+    const beforeClickTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    const lastMsgBody = page.locator('#messages-area .msg .msg-body').last();
+    await expect(lastMsgBody).toBeVisible();
+    await lastMsgBody.click();
+    const afterClickTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    expect(afterClickTop).toBe(beforeClickTop);
+    await page.waitForTimeout(500);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent click-unmoved line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+    // A subsequent poll still within the 1,200 ms click window must keep following too.
+    pollHeld = false;
+    pollFulfilled = false;
+    blockCompetingPolls = false;
+    holdNextPoll = true;
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect.poll(() => pollHeld).toBe(true);
+    const secondClickFollowMsg = {
+      MessageID: `e2e-bottom-intent-click-unmoved-2-${Date.now()}`,
+      ConversationID: pagedConversationID,
+      SenderName: 'Pat Page',
+      SenderNumber: '+15550001111',
+      Body: Array.from({ length: 6 }, (_, idx) => `Tall bottom intent click-unmoved-2 line ${idx + 1}`).join('\n'),
+      TimestampMS: Date.now() + 2000,
+      Status: 'INCOMING_COMPLETE',
+      IsFromMe: false,
+      source_platform: 'sms',
+    };
+    incomingMessage = secondClickFollowMsg;
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent click-unmoved-2 line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 2. Wheeling down at the bottom still follows a tall message arriving within 400 ms.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollAtBottom('wheel-down');
+    await page.locator('#messages-area').hover();
+    await page.mouse.wheel(0, 200);
+    await page.waitForTimeout(100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent wheel-down line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 3. Pressing End at the bottom still follows a tall message arriving within 400 ms.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollAtBottom('end-key');
+    await page.evaluate(() => {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+    });
+    await page.keyboard.press('End');
+    await page.waitForTimeout(100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent end-key line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 4. Holding pointer down blocks bottom-follow while the pointer stays down.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollAtBottom('pointer-held');
+    const heldBox = await page.locator('#messages-area .msg .msg-body').last().boundingBox();
+    expect(heldBox).toBeTruthy();
+    const beforeHeldTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    await page.mouse.move(heldBox.x + heldBox.width / 2, heldBox.y + heldBox.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent pointer-held line 6');
+    await page.waitForTimeout(150);
+    const afterHeld = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    await page.mouse.up();
+    expect(Math.abs(afterHeld.scrollTop - beforeHeldTop)).toBeLessThanOrEqual(4);
+    expect(afterHeld.distanceFromBottom).toBeGreaterThan(72);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 5. Clicking and moving scrollTop up slightly (still within 72px) keeps the block after pointerup within 1,200 ms.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollAtBottom('click-moved');
+    const movedBox = await page.locator('#messages-area .msg .msg-body').last().boundingBox();
+    expect(movedBox).toBeTruthy();
+    await page.mouse.move(movedBox.x + movedBox.width / 2, movedBox.y + movedBox.height / 2);
+    await page.mouse.down();
+    const movedScrollTop = await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = Math.max(0, el.scrollTop - 24);
+      return el.scrollTop;
+    });
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent click-moved line 6');
+    await page.waitForTimeout(150);
+    const afterMoved = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(Math.abs(afterMoved.scrollTop - movedScrollTop)).toBeLessThanOrEqual(4);
+    expect(afterMoved.distanceFromBottom).toBeGreaterThan(72);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 6. Wheeling up at the bottom keeps the block when a tall message arrives within 400 ms.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollAtBottom('wheel-up');
+    await page.locator('#messages-area').hover();
+    await page.mouse.wheel(0, -120);
+    await expect
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeGreaterThan(2);
+    const beforeUpWheelTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    await page.waitForTimeout(100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent wheel-up line 6');
+    await page.waitForTimeout(150);
+    const afterUpWheel = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(Math.abs(afterUpWheel.scrollTop - beforeUpWheelTop)).toBeLessThanOrEqual(4);
+    expect(afterUpWheel.distanceFromBottom).toBeGreaterThan(72);
+    incomingMessage = null;
+    blockCompetingPolls = false;
+
+    // 7. Pressing PageUp at the bottom keeps the block when a tall message arrives within 400 ms.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollAtBottom('pageup-key');
+    await page.evaluate(() => {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+    });
+    const beforePageUpTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    await page.keyboard.press('PageUp');
+    await page.waitForTimeout(100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent pageup-key line 6');
+    await page.waitForTimeout(150);
+    const afterPageUp = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(Math.abs(afterPageUp.scrollTop - beforePageUpTop)).toBeLessThanOrEqual(4);
+    expect(afterPageUp.distanceFromBottom).toBeGreaterThan(72);
     incomingMessage = null;
     blockCompetingPolls = false;
   } finally {
