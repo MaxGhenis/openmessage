@@ -2579,8 +2579,18 @@ async function reactToLastReceivedMessage(page) {
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
   const answered = page.waitForResponse(response =>
     response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
-  await message.hover();
-  await message.locator('.action-react').click();
+  // Hovering a row shows its buttons. The thread follows its newest message until
+  // the user scrolls, and Playwright's own scroll doesn't count, so a late render
+  // can move this row away after the hover. Then hover it again.
+  // The button toggles the picker, so leave it alone once the picker is open.
+  const picker = message.locator('.emoji-picker');
+  await expect(async () => {
+    if (!/\bshow\b/.test(await picker.getAttribute('class'))) {
+      await message.hover();
+      await message.locator('.action-react').click({ timeout: 1_000 });
+    }
+    await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
+  }).toPass();
   const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
   await message.locator('.emoji-picker button').first().click();
   return { message, emoji, response: await answered };
@@ -2970,14 +2980,35 @@ const onePixelPNG = Buffer.from(
   'base64',
 );
 
-// lateImageThread adds one incoming image message to every newest-page thread
-// read, with whatever media_version the test sets, so a test controls both
+// refreshOpenThread makes the app fetch the open thread again, for a test that
+// has changed what a route answers. The server publishes only real changes, so
+// nothing else will bring the new answer in.
+async function refreshOpenThread(page) {
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+}
+
+// routeSarahThread answers every read of Sarah Chen's thread with handler. The
+// app opens a conversation by itself after a page load, and that can be Sarah's
+// or one a background refresh is reading, so the test leaves it first. Every
+// read after that goes to handler. The sidebar already has the ID, so looking it
+// up costs the test no read of its own.
+async function routeSarahThread(page, handler) {
+  await openConversation(page, 'Marcus Johnson');
+  const sarahConversationID = await page.locator('#conversation-list .convo-name')
+    .getByText('Sarah Chen', { exact: true })
+    .first()
+    .evaluate(name => name.closest('.convo-item').dataset.id);
+  await page.route(new RegExp(`/api/conversations/${sarahConversationID}/messages`), handler);
+}
+
+// lateImageThread adds one incoming image message to every newest-page read of
+// Sarah Chen's thread, with whatever media_version the test sets, so a test controls both
 // what the UI renders from and what /api/media answers for it. A text message
 // beside it carries state.neighbourBody, which a test changes to make the
 // thread render again without touching the image's own node.
 async function lateImageThread(page, state) {
   const timestampMS = Date.now();
-  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+  await routeSarahThread(page, async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -3040,6 +3071,10 @@ async function lateImageThread(page, state) {
 // unavailable" for good. A temporary answer (503 with Retry-After) is waited
 // out, and the image loads.
 test('retries an image whose first loads answer 503 until it loads', async ({ page }) => {
+  // The test waits for three reads before the image starts to load: the sidebar,
+  // the thread and its drafts. The app lets each run for 15 s, and the retries
+  // below add 6 s.
+  test.setTimeout(60_000);
   let gets = 0;
   const thread = await lateImageThread(page, {
     version: '0123456789ab',
@@ -3051,11 +3086,15 @@ test('retries an image whose first loads answer 503 until it loads', async ({ pa
     },
   });
 
+  // Wait for the last load by its address. The image counts as visible while any
+  // load is running, and the app waits 2 s and then 4 s before it loads again. The
+  // app may still be opening the thread, so let each wait run to the test's limit.
   const image = thread.message.locator('img');
-  await expect(image).toBeVisible({ timeout: 20_000 });
-  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
-  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/);
+  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 60_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0, { timeout: 60_000 });
+  await expect(image).toBeVisible();
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD', 'GET']);
+  expect(new URL(thread.requests.at(-1).url).searchParams.get('retry')).toBe('2');
 });
 
 // An answer that waiting cannot change is final at once: no retries, nothing
@@ -3072,6 +3111,7 @@ test('shows an image that answers 404 as unavailable without retrying', async ({
   // Change the message beside it: the thread renders again, which hydrates
   // every media node, the failed image's included.
   state.neighbourBody = 'Did the photo come through?';
+  await refreshOpenThread(page);
   await expect(page.locator('#messages-area')).toContainText('Did the photo come through?', { timeout: 20_000 });
   await page.waitForTimeout(3_000);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD']);
@@ -3105,6 +3145,7 @@ test('loads a failed image again when its media_version changes', async ({ page 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Image unavailable');
 
   state.version = 'fedcba987654';
+  await refreshOpenThread(page);
   const image = thread.message.locator('img');
   await expect(image).toBeVisible({ timeout: 20_000 });
   await expect(image).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
@@ -3134,7 +3175,7 @@ function parseByteRange(rangeHeader, totalLength) {
 
 async function lateVideoThread(page, state) {
   const timestampMS = Date.now();
-  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+  await routeSarahThread(page, async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -3330,6 +3371,7 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
   await expect(thread.message.locator('video')).toBeHidden();
   const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
+  await refreshOpenThread(page);
   await expect(page.locator('#messages-area')).toContainText('Did the clip come through?', { timeout: 20_000 });
   await page.waitForTimeout(3_000);
   expect(thread.requests).toHaveLength(requestsAfterFailure);
@@ -3347,6 +3389,7 @@ test('loads a failed video again when its media_version changes', async ({ page 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
 
   state.version = 'fedcba987654';
+  await refreshOpenThread(page);
   const video = thread.message.locator('video');
   await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
@@ -3404,6 +3447,7 @@ test('shows Video unavailable and stays hidden if a video errors after loadedmet
 
   // Trigger a thread re-render and verify hydrateMediaElements does not unhide the errored video.
   state.neighbourBody = 'Still broken after re-render?';
+  await refreshOpenThread(page);
   await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?', { timeout: 20_000 });
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
   await expect(video).toBeHidden();
@@ -3879,22 +3923,29 @@ test('renders read receipts for read messages', async ({ page, request }) => {
 
 test('rerenders when an older visible message changes outside the former tail window', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
-  const targetMessage = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 150' }).first();
-  await expect(targetMessage).toContainText('Paged message 150');
-  await expect(targetMessage.locator('.reaction-pill')).toHaveCount(0);
-
-  const targetMessageID = await targetMessage.getAttribute('data-msg-id');
-  await page.evaluate((messageID) => {
-    if (!window.__openMessageTestHooks.updateLoadedMessage(messageID, {
+  // The reaction exists only in this page, and any refresh of the open thread
+  // replaces the loaded messages with the server's. Update, render and read the
+  // row in one page task, so no refresh can run in between. The target is the
+  // oldest rendered row: the former render signature read only the newest 25.
+  const { before, after } = await page.evaluate(() => {
+    const hooks = window.__openMessageTestHooks;
+    const oldestRow = () => document.querySelector('#messages-area .msg');
+    const pillText = () => oldestRow().querySelector('.reaction-pill')?.textContent ?? null;
+    const messageID = oldestRow().dataset.msgId;
+    const before = pillText();
+    if (!hooks.updateLoadedMessage(messageID, {
       Reactions: JSON.stringify([{ emoji: '🔥', count: 1 }]),
     })) {
       throw new Error(`${messageID} not found in loadedMessages`);
     }
-    window.__openMessageTestHooks.renderLoadedMessages();
-  }, targetMessageID);
+    hooks.renderLoadedMessages();
+    return { before, after: pillText() };
+  });
 
-  await expect(targetMessage.locator('.reaction-pill')).toContainText('🔥');
+  expect(before).toBeNull();
+  expect(after).toBe('🔥');
 });
 
 test('ignores stale avatar fetches when reusing an avatar node', async ({ page }) => {
@@ -4837,6 +4888,70 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+// installControlledEventStream gives the page a healthy event stream that carries
+// only what the test emits, so the app refetches when the test says so and never
+// because the server published something. The app also refetches when the browser
+// comes back online, so the page never hears about that either. And it replaces a
+// stream it last heard from 45 s ago by the clock, so the page gets a clock that
+// never jumps. It takes effect on the next page load.
+async function installControlledEventStream(page) {
+  await page.addInitScript(() => {
+    for (const type of ['online', 'offline']) {
+      window.addEventListener(type, event => event.stopImmediatePropagation());
+    }
+    Date.now = () => Math.floor(performance.timeOrigin + performance.now());
+    window.__mockSSEConnections = 0;
+    window.__mockSSEOpened = false;
+    class HealthyMockEventSource {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.listeners = new Map();
+        this.onopen = null;
+        this.onerror = null;
+        window.__mockSSEConnections += 1;
+        window.__mockSSESource = this;
+        setTimeout(() => {
+          if (this.readyState === 2) return;
+          this.readyState = 1;
+          window.__mockSSEOpened = true;
+          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
+          this._hb = setInterval(() => {
+            if (this.readyState !== 1) return;
+            const handlers = this.listeners.get('heartbeat') || [];
+            handlers.forEach(fn => fn({ data: '{}' }));
+          }, 500);
+        }, 0);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      removeEventListener(type, fn) {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      close() {
+        this.readyState = 2;
+        if (this._hb) clearInterval(this._hb);
+      }
+    }
+    HealthyMockEventSource.CONNECTING = 0;
+    HealthyMockEventSource.OPEN = 1;
+    HealthyMockEventSource.CLOSED = 2;
+    window.EventSource = HealthyMockEventSource;
+  });
+}
+
+async function emitStreamEvent(page, type, payload = {}) {
+  await page.evaluate(({ type, payload }) => {
+    const handlers = window.__mockSSESource.listeners.get(type) || [];
+    handlers.forEach(fn => fn({ data: JSON.stringify(payload) }));
+  }, { type, payload });
+}
 
 async function useLegacyPrimaryMode(page) {
   await page.route('**/api/status', async route => {
@@ -8442,51 +8557,9 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
 });
 
 test('retries transient conversation/draft refresh failures and ignores stale conversation responses while SSE stays healthy', async ({ page }) => {
-  // Install a controlled healthy EventSource so background SSE events from
-  // other parallel tests cannot confound retry counts or mask stale renders.
-  await page.addInitScript(() => {
-    window.__mockSSEConnections = 0;
-    window.__mockSSEOpened = false;
-    class HealthyMockEventSource {
-      constructor(url) {
-        this.url = url;
-        this.readyState = 0;
-        this.listeners = new Map();
-        this.onopen = null;
-        this.onerror = null;
-        window.__mockSSEConnections += 1;
-        setTimeout(() => {
-          if (this.readyState === 2) return;
-          this.readyState = 1;
-          window.__mockSSEOpened = true;
-          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
-          this._hb = setInterval(() => {
-            if (this.readyState !== 1) return;
-            const handlers = this.listeners.get('heartbeat') || [];
-            handlers.forEach(fn => fn({ data: '{}' }));
-          }, 500);
-        }, 0);
-      }
-      addEventListener(type, fn) {
-        if (!this.listeners.has(type)) this.listeners.set(type, []);
-        this.listeners.get(type).push(fn);
-      }
-      removeEventListener(type, fn) {
-        const list = this.listeners.get(type);
-        if (!list) return;
-        const idx = list.indexOf(fn);
-        if (idx >= 0) list.splice(idx, 1);
-      }
-      close() {
-        this.readyState = 2;
-        if (this._hb) clearInterval(this._hb);
-      }
-    }
-    HealthyMockEventSource.CONNECTING = 0;
-    HealthyMockEventSource.OPEN = 1;
-    HealthyMockEventSource.CLOSED = 2;
-    window.EventSource = HealthyMockEventSource;
-  });
+  // Background SSE events from other parallel tests would confound retry counts
+  // or mask stale renders.
+  await installControlledEventStream(page);
 
   await page.reload();
   await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh && window.__mockSSEOpened === true);
@@ -8952,6 +9025,17 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
       status: 'sent',
     },
   });
+  // Earlier tests send to this thread too, and WhatsApp lets you edit a text for
+  // 15 minutes. Keep only the expired one of mine, so ArrowUp has nothing else to pick.
+  const threadReads = /\/api\/conversations\/[^/]+\/messages\?/;
+  await page.route(threadReads, async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    await route.fulfill({
+      response,
+      json: messages.filter(m => !m.IsFromMe || m.Body === expiredBody),
+    });
+  });
   const waRow = page.locator('#conversation-list > .convo-item').filter({
     has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
   }).filter({ hasText: 'WhatsApp' }).first();
@@ -8964,6 +9048,8 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
   await compose.press('ArrowUp');
   await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
   await expect(compose).toHaveValue('');
+
+  await page.unroute(threadReads);
 
   // 3. Signal: recent outgoing message is editable via ArrowUp.
   const sigOrig = `Signal typo ${Date.now()}`;
@@ -9166,14 +9252,7 @@ test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on l
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(1);
 
   phase = 'after_repair';
-  await request.post('/_e2e/messages', {
-    data: {
-      body: `Trigger SSE poll ${Date.now()}`,
-      conversation_id: sarahConversationID,
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
-    },
-  });
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now());
 
   await expect(page.locator('#messages-area .msg[data-msg-id="canon-v2-e2e-replaced"]')).toHaveCount(1);
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(0);
@@ -9575,7 +9654,7 @@ test('keeps older-page 404 deletion when an unrelated latest refresh commits dur
   }
 });
 
-test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page, request }) => {
+test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page }) => {
   const olderDeletedID = 'tmp_r5_aborted_seen_404';
   let holdOlder404 = true;
   let markOlder404Started;
@@ -9587,7 +9666,6 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  let draftsFetchCount = 0;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -9598,22 +9676,35 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   });
 
   let phase = 'initial';
+  // What the app asked for after the thread opened, by phase. Checked at the end.
+  const refreshReads = [];
 
   try {
+    // The app refetches the open thread whenever the server publishes a change,
+    // and this test needs exactly two refreshes, in order. With the stream under
+    // its control, nothing else starts one.
+    await installControlledEventStream(page);
     await useLegacyPrimaryMode(page);
+    // Opening the stream refetches the open thread, so let that happen first.
+    await page.waitForFunction(() => window.__mockSSEOpened === true);
     const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
 
     await page.route(
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
         try {
-          draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          if (phase !== 'initial') refreshReads.push(`${phase} drafts`);
+          const held = phase === 'refresh1_seen_then_aborted';
+          if (held) {
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
           const response = await route.fetch();
-          await route.fulfill({ response, json: await response.json() });
+          await route.fulfill({
+            response,
+            headers: { ...response.headers(), ...(held ? { 'x-e2e-held-drafts': '1' } : {}) },
+            json: await response.json(),
+          });
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
         }
@@ -9656,6 +9747,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [olderPlaceholder, ...list.slice(0, 99)] };
       }
+      if (phase !== 'initial') refreshReads.push(`${phase} messages`);
       const fetchURL = new URL(url.toString());
       fetchURL.searchParams.set('limit', '200');
       const response = await route.fetch({ url: fetchURL.toString() });
@@ -9695,6 +9787,29 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
+    // The app gives up on a thread read after 15 s and asks again a second later. This
+    // test holds reads open and counts them, so take that limit off all of them. Also
+    // note when the app has read the held drafts answer and run on from it: the timeout
+    // fires only after every promise step that follows the read.
+    await page.evaluate(() => {
+      const originalFetch = window.fetch;
+      window.fetch = async (url, options) => {
+        if (/\/api\/drafts\?|\/messages(-around)?\?/.test(url) && !options?.signal?.aborted) {
+          options = { ...options, signal: undefined };
+        }
+        const response = await originalFetch(url, options);
+        if (response.headers.get('x-e2e-held-drafts')) {
+          const readJSON = response.json.bind(response);
+          response.json = async () => {
+            const payload = await readJSON();
+            setTimeout(() => { window.__e2eHeldDraftsUsed = true; }, 0);
+            return payload;
+          };
+        }
+        return response;
+      };
+    });
+
     // Start older pagination so /messages-around 404 probe for olderDeletedID is in flight.
     await page.locator('#messages-area').evaluate(el => {
       el.scrollTop = 0;
@@ -9704,20 +9819,33 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
 
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
     phase = 'refresh1_seen_then_aborted';
-    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
+    await emitStreamEvent(page, 'messages', { conversation_id: pagedConversationID });
     await abortedDraftsStarted;
 
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
     phase = 'refresh2_committed';
-    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
-    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
+    await emitStreamEvent(page, 'messages', { conversation_id: pagedConversationID });
+    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker', { timeout: 30_000 });
 
-    // Release aborted Refresh 1 and the older 404 probe: olderDeletedID must be dropped, never kept.
+    // Let aborted Refresh 1 run to its end before the 404 lands. Otherwise an app that
+    // records what Refresh 1 saw would record it too late to hide the 404.
     releaseAbortedDrafts();
+    await page.waitForFunction(() => window.__e2eHeldDraftsUsed === true);
+
+    // Then release the older 404 probe: olderDeletedID must be dropped, never kept. The app
+    // renders the older page in one go, so a placeholder it kept shows up beside message 050.
     releaseOlder404();
-    await expect(page.locator('#messages-area')).toContainText('Paged message 050');
-    await expect(page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`)).toHaveCount(0);
+    await expect(page.locator('#messages-area')).toContainText('Paged message 050', { timeout: 30_000 });
+    expect(await page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`).count()).toBe(0);
     await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
+
+    // A refresh nobody asked for could have taken the place of either one.
+    expect(refreshReads).toEqual([
+      'refresh1_seen_then_aborted messages',
+      'refresh1_seen_then_aborted drafts',
+      'refresh2_committed messages',
+      'refresh2_committed drafts',
+    ]);
   } finally {
     if (releaseAbortedDrafts) releaseAbortedDrafts();
     if (releaseOlder404) releaseOlder404();
