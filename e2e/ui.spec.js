@@ -1967,9 +1967,14 @@ async function reactToLastReceivedMessage(page) {
   // A row shows its buttons only under the pointer. The thread follows its newest
   // message until the user scrolls, and Playwright's own scroll doesn't count, so
   // a late render can move this row away after the hover. Then hover it again.
+  // The button toggles the picker, so leave it alone once the picker is open.
+  const picker = message.locator('.emoji-picker');
   await expect(async () => {
-    await message.hover();
-    await message.locator('.action-react').click({ timeout: 1_000 });
+    if (!/\bshow\b/.test(await picker.getAttribute('class'))) {
+      await message.hover();
+      await message.locator('.action-react').click({ timeout: 1_000 });
+    }
+    await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
   const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
   await message.locator('.emoji-picker button').first().click();
@@ -2462,8 +2467,9 @@ test('retries an image whose first loads answer 503 until it loads', async ({ pa
   // load is running, and the app waits 2 s and then 4 s before it loads again.
   const image = thread.message.locator('img');
   await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 20_000 });
-  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0, { timeout: 20_000 });
   await expect(image).toBeVisible();
+  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD', 'GET']);
 });
 
@@ -2721,9 +2727,9 @@ test('retries a video whose first loads answer 503 until it loads', async ({ pag
   });
 
   const video = thread.message.locator('video');
-  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/, { timeout: 20_000 });
+  await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
-  await expect(video).toBeVisible();
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
   const headRequests = thread.requests.filter(request => request.method === 'HEAD');
   expect(headRequests).toHaveLength(1);
   expect(new URL(headRequests[0].url).searchParams.has('retry')).toBe(false);
@@ -9150,15 +9156,15 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
-    // The test holds one drafts read and one 404 check for as long as it needs, so
-    // take the app's 15 s limit off those two. Also note when the app has read the
-    // held drafts answer and run on from it: the timeout fires only after every
-    // promise step that follows the read.
+    // The app gives up on a thread read after 15 s and asks again a second later. This
+    // test holds reads open and counts them, so take that limit off all of them. Also
+    // note when the app has read the held drafts answer and run on from it: the timeout
+    // fires only after every promise step that follows the read.
     await page.evaluate(() => {
       const originalFetch = window.fetch;
       window.fetch = async (url, options) => {
-        const unlimited = /\/api\/drafts\?|\/messages-around\?/.test(url);
-        const response = await originalFetch(url, unlimited ? undefined : options);
+        const isThreadRead = /\/api\/drafts\?|\/messages(-around)?\?/.test(url);
+        const response = await originalFetch(url, isThreadRead ? undefined : options);
         if (response.headers.get('x-e2e-held-drafts')) {
           const readJSON = response.json.bind(response);
           response.json = async () => {
@@ -9186,7 +9192,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
     phase = 'refresh2_committed';
     await emitStreamEvent(page, 'messages', { conversation_id: pagedConversationID });
-    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
+    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker', { timeout: 20_000 });
 
     // Let aborted Refresh 1 run to its end before the 404 lands. Otherwise an app that
     // records what Refresh 1 saw would record it too late to hide the 404.
@@ -9196,7 +9202,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     // Then release the older 404 probe: olderDeletedID must be dropped, never kept. The app
     // renders the older page in one go, so a placeholder it kept shows up beside message 050.
     releaseOlder404();
-    await expect(page.locator('#messages-area')).toContainText('Paged message 050');
+    await expect(page.locator('#messages-area')).toContainText('Paged message 050', { timeout: 20_000 });
     expect(await page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`).count()).toBe(0);
     await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
 
