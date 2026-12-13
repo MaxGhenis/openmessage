@@ -92,6 +92,10 @@ func (a *App) Backfill() error {
 	a.Logger.Info().Int("count", len(convos)).Msg("Fetched conversations")
 
 	for _, conv := range convos {
+		if !catchUp.stillCurrent() {
+			a.Logger.Warn().Msg("Startup backfill aborted because client changed or disconnected")
+			break
+		}
 		if err := catchUp.storeConversation(conv); err != nil {
 			if errors.Is(err, ErrGoogleHistoryClosed) {
 				break

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -17,8 +18,8 @@ const (
 )
 
 // GoogleConversationSendMeta holds per-conversation Google Messages routing
-// and protocol metadata needed to send texts, media, reactions, or typing
-// updates without a mandatory synchronous GET_CONVERSATION phone RPC.
+// and protocol metadata needed to send texts, media, or reactions
+// without a mandatory synchronous GET_CONVERSATION phone RPC.
 type GoogleConversationSendMeta struct {
 	Conversation  *gmproto.Conversation
 	ParticipantID string
@@ -39,6 +40,7 @@ type GoogleConversationCache struct {
 	mu         sync.RWMutex
 	version    uint64
 	entries    map[string]googleConvCacheEntry
+	keySeq     map[string]uint64
 	ttl        time.Duration
 	maxEntries int
 	now        func() time.Time
@@ -75,6 +77,22 @@ func (c *GoogleConversationCache) effectiveMaxEntries() int {
 	return defaultGoogleConvCacheMaxEntries
 }
 
+// NewGoogleConversationSendMeta extracts routing metadata from conv and marks
+// whether the snapshot was served from cache.
+func NewGoogleConversationSendMeta(conv *gmproto.Conversation, fromCache bool) GoogleConversationSendMeta {
+	if conv == nil {
+		return GoogleConversationSendMeta{FromCache: fromCache}
+	}
+	pid, sim := ExtractSIMAndParticipant(conv)
+	return GoogleConversationSendMeta{
+		Conversation:  conv,
+		ParticipantID: pid,
+		SIMPayload:    sim,
+		IsRCS:         conv.GetType() == gmproto.ConversationType_RCS,
+		FromCache:     fromCache,
+	}
+}
+
 // HasGoogleSendMeta reports whether conv carries usable routing metadata
 // (a self participant ID or a SIM payload) for Google Messages sends.
 func HasGoogleSendMeta(conv *gmproto.Conversation) bool {
@@ -94,6 +112,23 @@ func (c *GoogleConversationCache) Version() uint64 {
 	v := c.version
 	c.mu.RUnlock()
 	return v
+}
+
+// Token returns the current cache generation and per-conversation mutation
+// sequence for conversationID, used to fence in-flight lookups against
+// concurrent live snapshots or invalidations.
+func (c *GoogleConversationCache) Token(conversationID string) (version, seq uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	id := strings.TrimSpace(conversationID)
+	c.mu.RLock()
+	version = c.version
+	if id != "" {
+		seq = c.keySeq[id]
+	}
+	c.mu.RUnlock()
+	return version, seq
 }
 
 // Lookup returns a cloned snapshot of cached conversation metadata if present,
@@ -117,14 +152,7 @@ func (c *GoogleConversationCache) Lookup(conversationID string) (GoogleConversat
 		return GoogleConversationSendMeta{}, false
 	}
 	cloned := proto.Clone(entry.conv).(*gmproto.Conversation)
-	pid, sim := ExtractSIMAndParticipant(cloned)
-	return GoogleConversationSendMeta{
-		Conversation:  cloned,
-		ParticipantID: pid,
-		SIMPayload:    sim,
-		IsRCS:         cloned.GetType() == gmproto.ConversationType_RCS,
-		FromCache:     true,
-	}, true
+	return NewGoogleConversationSendMeta(cloned, true), true
 }
 
 // Seed caches conv if it has a non-empty conversation ID and usable routing
@@ -138,7 +166,23 @@ func (c *GoogleConversationCache) Seed(conv *gmproto.Conversation) {
 	if id == "" || !HasGoogleSendMeta(conv) {
 		return
 	}
-	c.storeKeyed(id, conv, c.Version(), false)
+	c.storeKeyed(id, conv, 0, 0, false, false, false)
+}
+
+// SeedIfAbsentIfVersion caches conv under conv.GetConversationID() only if the
+// cache generation still matches expectedVersion, conv carries usable routing
+// metadata, and no unexpired entry for the same generation is already present.
+// Used by catch-up/backfill paths so older list snapshots never overwrite
+// fresher live DataEvent or GetConversation metadata.
+func (c *GoogleConversationCache) SeedIfAbsentIfVersion(conv *gmproto.Conversation, expectedVersion uint64) {
+	if c == nil || conv == nil {
+		return
+	}
+	id := strings.TrimSpace(conv.GetConversationID())
+	if id == "" || !HasGoogleSendMeta(conv) {
+		return
+	}
+	c.storeKeyed(id, conv, expectedVersion, 0, true, false, true)
 }
 
 // HandleSnapshot updates the cache from an authoritative live conversation
@@ -157,12 +201,13 @@ func (c *GoogleConversationCache) HandleSnapshot(conv *gmproto.Conversation) {
 		c.Invalidate(id)
 		return
 	}
-	c.storeKeyed(id, conv, c.Version(), false)
+	c.storeKeyed(id, conv, 0, 0, false, false, false)
 }
 
-// StoreIfVersion stores conv under conversationID only if the cache generation
-// still matches expectedVersion and conv carries usable routing metadata.
-func (c *GoogleConversationCache) StoreIfVersion(conversationID string, conv *gmproto.Conversation, expectedVersion uint64) {
+// StoreIfToken stores conv under conversationID only if the cache generation
+// and per-conversation mutation sequence still match (expectedVersion, expectedSeq)
+// and conv carries usable routing metadata.
+func (c *GoogleConversationCache) StoreIfToken(conversationID string, conv *gmproto.Conversation, expectedVersion, expectedSeq uint64) {
 	if c == nil || conv == nil {
 		return
 	}
@@ -173,10 +218,22 @@ func (c *GoogleConversationCache) StoreIfVersion(conversationID string, conv *gm
 	if id == "" || !HasGoogleSendMeta(conv) {
 		return
 	}
-	c.storeKeyed(id, conv, expectedVersion, true)
+	c.storeKeyed(id, conv, expectedVersion, expectedSeq, true, true, false)
 }
 
-func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversation, expectedVersion uint64, checkVersion bool) {
+func (c *GoogleConversationCache) bumpKeySeqLocked(id string, maxEntries int) {
+	if c.keySeq == nil {
+		c.keySeq = make(map[string]uint64)
+	}
+	if _, exists := c.keySeq[id]; !exists && len(c.keySeq) >= maxEntries*4 {
+		c.version++
+		c.entries = nil
+		c.keySeq = make(map[string]uint64)
+	}
+	c.keySeq[id]++
+}
+
+func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversation, expectedVersion, expectedSeq uint64, checkVersion, checkSeq, onlyIfAbsent bool) {
 	cloned := proto.Clone(conv).(*gmproto.Conversation)
 	now := c.clock()
 	ttl := c.effectiveTTL()
@@ -187,6 +244,15 @@ func (c *GoogleConversationCache) storeKeyed(id string, conv *gmproto.Conversati
 	if checkVersion && c.version != expectedVersion {
 		return
 	}
+	if checkSeq && c.keySeq[id] != expectedSeq {
+		return
+	}
+	if onlyIfAbsent {
+		if existing, ok := c.entries[id]; ok && existing.conv != nil && existing.version == c.version && now.Sub(existing.updatedAt) < ttl {
+			return
+		}
+	}
+	c.bumpKeySeqLocked(id, maxEntries)
 	if c.entries == nil {
 		c.entries = make(map[string]googleConvCacheEntry)
 	}
@@ -230,8 +296,10 @@ func (c *GoogleConversationCache) Invalidate(conversationID string) {
 	if id == "" {
 		return
 	}
+	maxEntries := c.effectiveMaxEntries()
 	c.mu.Lock()
 	delete(c.entries, id)
+	c.bumpKeySeqLocked(id, maxEntries)
 	c.mu.Unlock()
 }
 
@@ -243,6 +311,7 @@ func (c *GoogleConversationCache) InvalidateAll() {
 	c.mu.Lock()
 	c.version++
 	c.entries = nil
+	c.keySeq = nil
 	c.mu.Unlock()
 }
 
@@ -261,7 +330,7 @@ func (c *GoogleConversationCache) ResolveWith(
 	if fetch == nil {
 		return GoogleConversationSendMeta{}, fmt.Errorf(ErrNotConnected)
 	}
-	startVersion := c.Version()
+	startVer, startSeq := c.Token(id)
 	conv, err := fetch(ctx, id)
 	if err != nil {
 		return GoogleConversationSendMeta{}, err
@@ -269,17 +338,11 @@ func (c *GoogleConversationCache) ResolveWith(
 	if conv == nil {
 		return GoogleConversationSendMeta{}, nil
 	}
-	pid, sim := ExtractSIMAndParticipant(conv)
-	if pid != "" || sim != nil {
-		c.StoreIfVersion(id, conv, startVersion)
+	meta := NewGoogleConversationSendMeta(conv, false)
+	if meta.ParticipantID != "" || meta.SIMPayload != nil {
+		c.StoreIfToken(id, conv, startVer, startSeq)
 	}
-	return GoogleConversationSendMeta{
-		Conversation:  conv,
-		ParticipantID: pid,
-		SIMPayload:    sim,
-		IsRCS:         conv.GetType() == gmproto.ConversationType_RCS,
-		FromCache:     false,
-	}, nil
+	return meta, nil
 }
 
 // RefreshOnStaleSend invalidates cached metadata for conversationID, fetches a
@@ -296,7 +359,7 @@ func (c *GoogleConversationCache) RefreshOnStaleSend(
 	if fetch == nil {
 		return GoogleConversationSendMeta{}, false, nil
 	}
-	startVersion := c.Version()
+	startVer, startSeq := c.Token(id)
 	conv, err := fetch(ctx, id)
 	if err != nil {
 		return GoogleConversationSendMeta{}, false, err
@@ -304,18 +367,23 @@ func (c *GoogleConversationCache) RefreshOnStaleSend(
 	if conv == nil {
 		return GoogleConversationSendMeta{}, false, nil
 	}
-	pid, sim := ExtractSIMAndParticipant(conv)
-	changed = pid != prev.ParticipantID || !proto.Equal(sim, prev.SIMPayload)
-	if changed && (pid != "" || sim != nil) {
-		c.StoreIfVersion(id, conv, startVersion)
+	refreshed = NewGoogleConversationSendMeta(conv, false)
+	changed = refreshed.ParticipantID != prev.ParticipantID || !proto.Equal(refreshed.SIMPayload, prev.SIMPayload)
+	if changed && (refreshed.ParticipantID != "" || refreshed.SIMPayload != nil) {
+		c.StoreIfToken(id, conv, startVer, startSeq)
 	}
-	return GoogleConversationSendMeta{
-		Conversation:  conv,
-		ParticipantID: pid,
-		SIMPayload:    sim,
-		IsRCS:         conv.GetType() == gmproto.ConversationType_RCS,
-		FromCache:     false,
-	}, changed, nil
+	return refreshed, changed, nil
+}
+
+// IsGoogleRefreshAbortError reports whether a fallback GetConversation error
+// during stale-metadata retry indicates a session/auth failure or caller
+// cancellation/timeout that should abort rather than return the prior rejection.
+func IsGoogleRefreshAbortError(err error) bool {
+	return IsGoogleAuthExpiredError(err) ||
+		isGoogleAuthInvalid(err) ||
+		IsGoogleAccountSwitchError(err) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // RetryOnStaleGoogleMeta performs at most one fallback refresh+retry when a

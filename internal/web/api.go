@@ -52,6 +52,10 @@ var getOrCreateGoogleConversationWeb = func(ctx context.Context, cli *client.Cli
 	})
 }
 
+var uploadGoogleMediaWeb = func(ctx context.Context, cli *client.Client, data []byte, filename, mimeType string) (*gmproto.MediaContent, error) {
+	return cli.GM.UploadMedia(ctx, data, filename, mimeType)
+}
+
 //go:embed static/*
 var staticFS embed.FS
 
@@ -266,12 +270,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !ownsConvCache {
 			return convCache
 		}
+		current := getClient()
 		convCacheClientMu.Lock()
-		if convCacheClient != c {
+		if convCacheClient != current {
 			convCache.InvalidateAll()
-			convCacheClient = c
+			convCacheClient = current
 		}
 		convCacheClientMu.Unlock()
+		if c != current {
+			return nil
+		}
 		return convCache
 	}
 	resolveGoogleConv := func(ctx context.Context, c *client.Client, convID string) (app.GoogleConversationSendMeta, error) {
@@ -307,7 +315,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				d, r, err := attempt(m)
 				return app.GoogleSendDispatchResult{Dispatch: d, Response: r}, err
 			},
-			app.IsGoogleAuthExpiredError,
+			app.IsGoogleRefreshAbortError,
 		)
 		return res.Dispatch, res.Response, finalErr, aborted
 	}
@@ -698,6 +706,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release idempotent send")
 		}
 	}
+	handleGoogleWebRefreshAbort := func(w http.ResponseWriter, idempotencyKey string, err error) {
+		if !markGoogleAuthExpired(err) && !errors.Is(err, context.Canceled) {
+			recordGoogleSendError(err)
+		}
+		releaseIdempotentSend(idempotencyKey)
+		if errors.Is(err, context.Canceled) {
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+	}
 	writeLocalStoreFailedSend := func(w http.ResponseWriter, messageID string, err error) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
@@ -892,7 +911,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		media, err := cli.GM.UploadMedia(ctx, data, filename, mimeType)
+		media, err := uploadGoogleMediaWeb(ctx, cli, data, filename, mimeType)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -938,16 +957,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		dispatch, resp, err := attemptMedia(meta)
 		dispatch, resp, err, refreshAborted := retryGoogleWebSend(ctx, cli, convID, meta, dispatch, resp, err, attemptMedia)
 		if refreshAborted {
-			if markGoogleAuthExpired(err) {
-				releaseIdempotentSend(idempotencyKey)
-			} else if errors.Is(err, context.Canceled) {
-				releaseIdempotentSend(idempotencyKey)
-				httpError(w, "request canceled before send", 499)
-				return
-			} else {
-				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
-			}
-			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+			handleGoogleWebRefreshAbort(w, idempotencyKey, err)
 			return
 		}
 		if err != nil {
@@ -2040,16 +2050,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		dispatch, resp, err := attemptText(meta)
 		dispatch, resp, err, refreshAborted := retryGoogleWebSend(r.Context(), cli, req.ConversationID, meta, dispatch, resp, err, attemptText)
 		if refreshAborted {
-			if markGoogleAuthExpired(err) {
-				releaseIdempotentSend(idempotencyKey)
-			} else if errors.Is(err, context.Canceled) {
-				releaseIdempotentSend(idempotencyKey)
-				httpError(w, "request canceled before send", 499)
-				return
-			} else {
-				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
-			}
-			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+			handleGoogleWebRefreshAbort(w, idempotencyKey, err)
 			return
 		}
 		if err != nil {
@@ -2517,9 +2518,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				},
 				nil,
 				attemptReaction,
-				markGoogleAuthExpired,
+				app.IsGoogleRefreshAbortError,
 			)
 			if aborted {
+				markGoogleAuthExpired(err)
 				if errors.Is(err, context.Canceled) {
 					httpError(w, "request canceled before reaction", 499)
 					return
@@ -3175,16 +3177,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		dispatch, resp, err := attemptDraft(meta)
 		dispatch, resp, err, refreshAborted := retryGoogleWebSend(r.Context(), cli, draft.ConversationID, meta, dispatch, resp, err, attemptDraft)
 		if refreshAborted {
-			if markGoogleAuthExpired(err) {
-				releaseIdempotentSend(draftSendKey)
-			} else if errors.Is(err, context.Canceled) {
-				releaseIdempotentSend(draftSendKey)
-				httpError(w, "request canceled before send", 499)
-				return
-			} else {
-				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
-			}
-			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+			handleGoogleWebRefreshAbort(w, draftSendKey, err)
 			return
 		}
 		if err != nil {

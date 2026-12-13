@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -340,6 +341,35 @@ func TestEventHandlerAndBackfillSeedGoogleConvCache(t *testing.T) {
 	if meta, ok := a.GoogleConversationCache().Lookup("ready-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 3 || meta.IsRCS {
 		t.Fatalf("DataEvent did not update ready-conv: ok=%v meta=%+v", ok, meta)
 	}
+
+	// SeedIfAbsentIfVersion must not clobber fresher live entries or write across generations.
+	genVer := a.GoogleConversationCache().Version()
+	a.GoogleConversationCache().SeedIfAbsentIfVersion(testGMConversation("ready-conv", "+15550002222", 1, false), genVer)
+	if meta, ok := a.GoogleConversationCache().Lookup("ready-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 3 {
+		t.Fatalf("SeedIfAbsentIfVersion overwrote fresher live entry: ok=%v meta=%+v", ok, meta)
+	}
+	a.GoogleConversationCache().SeedIfAbsentIfVersion(testGMConversation("cold-conv", "+15550003333", 4, false), genVer+99)
+	if _, ok := a.GoogleConversationCache().Lookup("cold-conv"); ok {
+		t.Fatal("SeedIfAbsentIfVersion must ignore mismatched generation version")
+	}
+
+	// Retired generation callbacks must not mutate the new generation's cache.
+	gen2 := a.BeginGoogleGeneration(&client.Client{Logger: zerolog.Nop()})
+	defer gen2.Release()
+	a.SeedGoogleConversation(testGMConversation("new-gen-conv", "+15550004444", 5, true))
+	gen.Handler.Handle(&events.ClientReady{
+		SessionID: "stale-sess",
+		Conversations: []*gmproto.Conversation{
+			testGMConversation("stale-ready-conv", "+15550005555", 1, false),
+		},
+	})
+	gen.Handler.Handle(testGMConversation("new-gen-conv", "+15550004444", 1, false))
+	if meta, ok := a.GoogleConversationCache().Lookup("new-gen-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 5 {
+		t.Fatalf("retired generation mutated active cache: ok=%v meta=%+v", ok, meta)
+	}
+	if _, ok := a.GoogleConversationCache().Lookup("stale-ready-conv"); ok {
+		t.Fatal("retired generation ClientReady seeded active cache")
+	}
 }
 
 func TestGoogleConversationCacheConcurrentAccess(t *testing.T) {
@@ -366,4 +396,91 @@ func TestGoogleConversationCacheConcurrentAccess(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestResolveAndRefreshDoNotOverwriteNewerSnapshot(t *testing.T) {
+	cache := NewGoogleConversationCache()
+	_, err := cache.ResolveWith(context.Background(), "conv-race-4", func(_ context.Context, id string) (*gmproto.Conversation, error) {
+		// While GetConversation is in flight with stale SIM 1, live DataEvent delivers SIM 2.
+		cache.HandleSnapshot(testGMConversation(id, "+15550001111", 2, true))
+		return testGMConversation(id, "+15550001111", 1, false), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta, ok := cache.Lookup("conv-race-4"); !ok || meta.SIMPayload.GetSIMNumber() != 2 {
+		t.Fatalf("live HandleSnapshot SIM=2 overwritten by in-flight ResolveWith: ok=%v meta=%+v", ok, meta)
+	}
+
+	// Partial snapshot (lacking routing meta) invalidates during in-flight ResolveWith; must not resurrect.
+	_, err = cache.ResolveWith(context.Background(), "conv-inval-4", func(_ context.Context, id string) (*gmproto.Conversation, error) {
+		cache.HandleSnapshot(&gmproto.Conversation{ConversationID: id})
+		return testGMConversation(id, "+15550001111", 1, false), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.Lookup("conv-inval-4"); ok {
+		t.Fatal("in-flight ResolveWith resurrected entry invalidated during fetch")
+	}
+
+	// RefreshOnStaleSend must likewise not overwrite a newer live snapshot delivered mid-fetch.
+	prev := GoogleConversationSendMeta{ParticipantID: "+15550001111", SIMPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1}, FromCache: true}
+	_, changed, err := cache.RefreshOnStaleSend(context.Background(), "conv-refresh-4", prev, func(_ context.Context, id string) (*gmproto.Conversation, error) {
+		cache.HandleSnapshot(testGMConversation(id, "+15550001111", 3, true))
+		return testGMConversation(id, "+15550001111", 2, false), nil
+	})
+	if err != nil || !changed {
+		t.Fatalf("RefreshOnStaleSend: changed=%v err=%v", changed, err)
+	}
+	if meta, ok := cache.Lookup("conv-refresh-4"); !ok || meta.SIMPayload.GetSIMNumber() != 3 {
+		t.Fatalf("live HandleSnapshot SIM=3 overwritten by in-flight RefreshOnStaleSend: ok=%v meta=%+v", ok, meta)
+	}
+}
+
+func TestGoogleGenerationConcurrentSnapshotAndReplacement(t *testing.T) {
+	a := testSendApp(t)
+	for i := 0; i < 40; i++ {
+		gen1 := a.BeginGoogleGeneration(&client.Client{Logger: zerolog.Nop()})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			gen1.Handler.Handle(testGMConversation("conv-gen-race", "+15550001111", 1, false))
+			gen1.Release()
+		}()
+		var gen2 *GoogleGeneration
+		go func() {
+			defer wg.Done()
+			gen2 = a.BeginGoogleGeneration(&client.Client{Logger: zerolog.Nop()})
+			a.SeedGoogleConversation(testGMConversation("conv-gen-race", "+15550001111", 2, true))
+		}()
+		wg.Wait()
+		if meta, ok := a.GoogleConversationCache().Lookup("conv-gen-race"); ok && meta.SIMPayload.GetSIMNumber() == 1 {
+			t.Fatalf("iteration %d: retired gen1 overwrote gen2 cache with SIM=1", i)
+		}
+		if gen2 != nil {
+			gen2.Release()
+		}
+	}
+}
+
+func TestGoogleConversationCacheKeySeqEpochRollover(t *testing.T) {
+	cache := &GoogleConversationCache{
+		ttl:        5 * time.Minute,
+		maxEntries: 2,
+		now:        time.Now,
+	}
+	ver0, seq0 := cache.Token("conv-in-flight")
+	// Churn > maxEntries*4 (8) distinct conversations to trigger bumpKeySeqLocked epoch rollover.
+	for i := 0; i < 9; i++ {
+		cache.Seed(testGMConversation(fmt.Sprintf("conv-churn-%d", i), "+15550001111", 1, false))
+	}
+	if cache.Version() <= ver0 {
+		t.Fatalf("expected keySeq rollover to bump cache version past %d, got %d", ver0, cache.Version())
+	}
+	cache.StoreIfToken("conv-in-flight", testGMConversation("conv-in-flight", "+15550001111", 1, false), ver0, seq0)
+	if _, ok := cache.Lookup("conv-in-flight"); ok {
+		t.Fatal("stale pre-rollover token must not store into rolled-over epoch")
+	}
 }

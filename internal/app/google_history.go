@@ -43,12 +43,13 @@ type GoogleHistoryIngress interface {
 // generation, all captured together. Every fetched conversation and message is
 // stored in the legacy store exactly as before and then offered to v2.
 type googleCatchUp struct {
-	app      *App
-	gm       GMClient
-	token    any
-	reason   string
-	history  GoogleHistoryIngress
-	progress *BackfillProgress
+	app          *App
+	gm           GMClient
+	token        any
+	reason       string
+	cacheVersion uint64
+	history      GoogleHistoryIngress
+	progress     *BackfillProgress
 
 	teed   int
 	failed int
@@ -66,11 +67,12 @@ type googleCatchUp struct {
 func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 	if a.gmClient != nil {
 		return &googleCatchUp{
-			app:     a,
-			gm:      newFailFastGMClient(a.gmClient),
-			token:   a.gmClient,
-			reason:  reason,
-			history: a.gmHistory,
+			app:          a,
+			gm:           newFailFastGMClient(a.gmClient),
+			token:        a.gmClient,
+			reason:       reason,
+			cacheVersion: a.GoogleConversationCache().Version(),
+			history:      a.gmHistory,
 		}
 	}
 	a.clientMu.RLock()
@@ -79,16 +81,18 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 	if generation := a.googleGeneration; generation != nil && cli != nil && generation.Client == cli {
 		history = generation.history
 	}
+	cacheVersion := a.googleConvCache.Version()
 	a.clientMu.RUnlock()
 	if cli == nil || cli.GM == nil {
 		return nil
 	}
 	return &googleCatchUp{
-		app:     a,
-		gm:      newFailFastGMClient(newRealGMClient(cli.GM)),
-		token:   cli.GM,
-		reason:  reason,
-		history: history,
+		app:          a,
+		gm:           newFailFastGMClient(newRealGMClient(cli.GM)),
+		token:        cli.GM,
+		reason:       reason,
+		cacheVersion: cacheVersion,
+		history:      history,
 	}
 }
 
@@ -127,7 +131,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 		return err
 	}
 	if c.reason != "deep_backfill" && c.reason != "window_backfill" {
-		c.app.SeedGoogleConversation(conversation)
+		c.app.GoogleConversationCache().SeedIfAbsentIfVersion(conversation, c.cacheVersion)
 	}
 	return nil
 }

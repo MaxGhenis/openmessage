@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
@@ -30,6 +32,7 @@ func newMockGoogleWebCacheClient(
 	getConvCalls *atomic.Int32,
 	sendCalls *atomic.Int32,
 	reactionCalls *atomic.Int32,
+	beforeGetConv ...func(),
 ) *client.Client {
 	t.Helper()
 
@@ -71,9 +74,6 @@ func newMockGoogleWebCacheClient(
 	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
 		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
 			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if strings.Contains(req.URL.Path, "upload") || strings.Contains(req.URL.Host, "upload") || !strings.Contains(req.URL.String(), "SendMessage") && strings.Contains(req.Header.Get("Content-Type"), "octet-stream") {
-					// Not used in this mock; handled below for PBLite RPCs.
-				}
 				body, err := io.ReadAll(req.Body)
 				if err != nil {
 					return nil, err
@@ -94,6 +94,11 @@ func newMockGoogleWebCacheClient(
 				switch rpcData.GetAction() {
 				case gmproto.ActionType_GET_CONVERSATION:
 					getConvCalls.Add(1)
+					for _, hook := range beforeGetConv {
+						if hook != nil {
+							hook()
+						}
+					}
 					plain, err := c.AuthData.RequestCrypto.Decrypt(rpcData.GetEncryptedProtoData())
 					if err != nil {
 						t.Fatalf("decrypt GetConversationRequest: %v", err)
@@ -284,6 +289,17 @@ func TestWebSendMediaUsesWarmCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	origUpload := uploadGoogleMediaWeb
+	uploadGoogleMediaWeb = func(_ context.Context, _ *client.Client, _ []byte, filename, mimeType string) (*gmproto.MediaContent, error) {
+		return &gmproto.MediaContent{
+			MediaID:       "media-web-1",
+			MediaName:     filename,
+			MimeType:      mimeType,
+			DecryptionKey: []byte{1, 2, 3, 4},
+		}, nil
+	}
+	t.Cleanup(func() { uploadGoogleMediaWeb = origUpload })
+
 	var currentSIM, getConvCalls, sendCalls, reactionCalls atomic.Int32
 	currentSIM.Store(1)
 	cli := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls)
@@ -297,29 +313,147 @@ func TestWebSendMediaUsesWarmCache(t *testing.T) {
 		}},
 	})
 
-	// Intercept UploadMedia by replacing HTTP transport only if needed; here we
-	// verify /api/send-media reaches SendMessage without GET_CONVERSATION when
-	// UploadMedia fails or succeeds. Even simpler: test multipart /api/send-media
-	// against a handler with a warm cache and verify 0 GET_CONVERSATION calls.
 	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{
 		GoogleConvCache: sharedCache,
 	})
 
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	_ = mw.WriteField("conversation_id", "conv-media-cache")
-	fw, _ := mw.CreateFormFile("file", "note.txt")
-	_, _ = fw.Write([]byte("hi"))
-	_ = mw.Close()
+	postMedia := func() *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("conversation_id", "conv-media-cache")
+		fw, _ := mw.CreateFormFile("file", "note.txt")
+		_, _ = fw.Write([]byte("hi"))
+		_ = mw.Close()
 
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send-media", &body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send-media", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Warm /api/send-media reaches SendMessage with 0 GET_CONVERSATION calls.
+	rec := postMedia()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("warm /api/send-media: status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if getConvCalls.Load() != 0 || sendCalls.Load() != 1 {
+		t.Fatalf("warm /api/send-media: getConv=%d send=%d, want 0 and 1", getConvCalls.Load(), sendCalls.Load())
+	}
+
+	// 2. Stale SIM on /api/send-media refreshes once and retries send.
+	currentSIM.Store(2)
+	rec2 := postMedia()
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("stale-SIM /api/send-media: status=%d body=%s, want 200", rec2.Code, rec2.Body.String())
+	}
+	if getConvCalls.Load() != 1 || sendCalls.Load() != 3 {
+		t.Fatalf("stale-SIM /api/send-media: getConv=%d send=%d, want 1 and 3", getConvCalls.Load(), sendCalls.Load())
+	}
+}
+
+func TestWebDraftSendReleasesClaimOnRefreshDeadlineAbort(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-draft-abort",
+		Name:           "Bob",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDraft(&db.Draft{
+		DraftID:        "draft-abort-1",
+		ConversationID: "conv-draft-abort",
+		Body:           "draft body",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var currentSIM, getConvCalls, sendCalls, reactionCalls atomic.Int32
+	currentSIM.Store(2) // Cache holds stale SIM 1 so initial attempt fails and triggers refresh.
+	sharedCache := app.NewGoogleConversationCache()
+	sharedCache.Seed(&gmproto.Conversation{
+		ConversationID: "conv-draft-abort",
+		Participants: []*gmproto.Participant{{
+			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+			IsMe:       true,
+			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		}},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	cli := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls, func() {
+		<-ctx.Done()
+	})
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: sharedCache,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-abort-1","body":"draft body"}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	// UploadMedia in libgm hits real HTTP upload endpoint and fails in unit test,
-	// so verify GET_CONVERSATION was never called.
-	if getConvCalls.Load() != 0 {
-		t.Fatalf("getConv=%d, want 0", getConvCalls.Load())
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Google Messages is offline") {
+		t.Fatalf("aborted /api/drafts/send: status=%d body=%s, want 502 offline error", rec.Code, rec.Body.String())
+	}
+
+	// Retry must NOT return 409 Conflict — the draft claim must have been released.
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-abort-1","body":"draft body"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.RemoteAddr = "127.0.0.1:12345"
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code == http.StatusConflict {
+		t.Fatalf("retried /api/drafts/send returned 409 Conflict; draft claim was permanently stranded")
+	}
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("retried /api/drafts/send: status=%d body=%s, want 200", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestWebReactAbortsOnRefreshDeadlineInsteadOfReturning200(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	sharedCache := app.NewGoogleConversationCache()
+	sharedCache.Seed(&gmproto.Conversation{
+		ConversationID: "conv-react-abort",
+		Participants: []*gmproto.Participant{{
+			ID:         &gmproto.SmallInfo{Number: "+15550100100"},
+			IsMe:       true,
+			SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+		}},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	var currentSIM, getConvCalls, sendCalls, reactionCalls atomic.Int32
+	currentSIM.Store(2)
+	cli := newMockGoogleWebCacheClient(t, &currentSIM, &getConvCalls, &sendCalls, &reactionCalls, func() {
+		<-ctx.Done()
+	})
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{
+		GoogleConvCache: sharedCache,
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-react-abort","message_id":"msg-1","emoji":"👍","action":"add"}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("aborted /api/react: status=%d body=%s, want 502", rec.Code, rec.Body.String())
 	}
 }

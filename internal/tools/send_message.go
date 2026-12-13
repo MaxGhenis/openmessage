@@ -221,12 +221,14 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				return sendGoogleTextPayload(a, payload)
 			})
 			if err != nil {
+				a.GoogleConversationCache().Invalidate(conv.GetConversationID())
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
 				}
 				return errorResult(fmt.Sprintf("failed to send: %v", err)), nil
 			}
 			if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+				a.GoogleConversationCache().Invalidate(conv.GetConversationID())
 				a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 				return errorResult(app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding())), nil
 			}

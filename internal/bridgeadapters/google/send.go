@@ -292,6 +292,7 @@ func (a *Adapter) resolveGoogleConversation(
 			return app.GoogleConversationSendMeta{}, *refused
 		}
 		a.googleConvCache().Invalidate(ref.RemoteID)
+		startVer, startSeq := a.googleConvCache().Token(ref.RemoteID)
 		freshConv, freshErr := fetch(lookupCtx, ref.RemoteID)
 		if freshErr != nil {
 			return app.GoogleConversationSendMeta{}, freshErr
@@ -299,19 +300,25 @@ func (a *Adapter) resolveGoogleConversation(
 		if freshRefused := a.refuseMovedThread(operation, accountID, ref, freshConv); freshRefused != nil {
 			return app.GoogleConversationSendMeta{}, *freshRefused
 		}
-		pid, sim := app.ExtractSIMAndParticipant(freshConv)
-		if pid != "" || sim != nil {
-			a.googleConvCache().StoreIfVersion(ref.RemoteID, freshConv, a.googleConvCache().Version())
-		}
-		meta = app.GoogleConversationSendMeta{
-			Conversation:  freshConv,
-			ParticipantID: pid,
-			SIMPayload:    sim,
-			IsRCS:         freshConv.GetType() == gmproto.ConversationType_RCS,
-			FromCache:     false,
+		meta = app.NewGoogleConversationSendMeta(freshConv, false)
+		if meta.ParticipantID != "" || meta.SIMPayload != nil {
+			a.googleConvCache().StoreIfToken(ref.RemoteID, freshConv, startVer, startSeq)
 		}
 	}
 	return meta, nil
+}
+
+func (a *Adapter) movedThreadRetryCheck(
+	operation string,
+	accountID string,
+	ref bridge.ConversationRef,
+) func(app.GoogleConversationSendMeta) error {
+	return func(refreshed app.GoogleConversationSendMeta) error {
+		if refused := a.refuseMovedThread(operation, accountID, ref, refreshed.Conversation); refused != nil {
+			return *refused
+		}
+		return nil
+	}
 }
 
 func (a *Adapter) googleLookupFunc(
@@ -462,12 +469,7 @@ func (a *Adapter) SendText(
 		func(r textAttempt) bool {
 			return r.response != nil && r.response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
 		},
-		func(refreshed app.GoogleConversationSendMeta) error {
-			if refused := a.refuseMovedThread("send_text", req.AccountID, req.Conversation, refreshed.Conversation); refused != nil {
-				return *refused
-			}
-			return nil
-		},
+		a.movedThreadRetryCheck("send_text", req.AccountID, req.Conversation),
 		func(refreshed app.GoogleConversationSendMeta) (textAttempt, error) {
 			retryCtx, cancelRetry := context.WithTimeout(ctx, a.lookupTimeout())
 			defer cancelRetry()
@@ -477,7 +479,7 @@ func (a *Adapter) SendText(
 		func(error) bool { return true },
 	)
 	if err != nil {
-		return bridge.SendResult{}, err
+		return bridge.SendResult{}, ensureOpError(err, preDispatchTextError, "google_text_context_done")
 	}
 	payload, response = res.payload, res.response
 	if response.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
@@ -587,7 +589,11 @@ func (a *Adapter) SendReaction(
 		return resp, nil
 	}
 	response, err := sendAttempt(callCtx, meta)
-	if !req.Target.ProvisionalRemoteID {
+	if req.Target.ProvisionalRemoteID {
+		if err == nil && !response.GetSuccess() {
+			a.googleConvCache().Invalidate(req.Conversation.RemoteID)
+		}
+	} else {
 		response, err, _ = app.RetryOnStaleGoogleMeta(
 			ctx,
 			a.googleConvCache(),
@@ -599,12 +605,7 @@ func (a *Adapter) SendReaction(
 			func(r *gmproto.SendReactionResponse) bool {
 				return r != nil && !r.GetSuccess()
 			},
-			func(refreshed app.GoogleConversationSendMeta) error {
-				if refused := a.refuseMovedThread("send_reaction", req.AccountID, req.Conversation, refreshed.Conversation); refused != nil {
-					return *refused
-				}
-				return nil
-			},
+			a.movedThreadRetryCheck("send_reaction", req.AccountID, req.Conversation),
 			func(refreshed app.GoogleConversationSendMeta) (*gmproto.SendReactionResponse, error) {
 				retryCtx, cancelRetry := context.WithTimeout(ctx, a.lookupTimeout())
 				defer cancelRetry()
@@ -614,7 +615,7 @@ func (a *Adapter) SendReaction(
 		)
 	}
 	if err != nil {
-		return bridge.SendResult{}, err
+		return bridge.SendResult{}, ensureOpError(err, preDispatchReactionError, "google_reaction_context_done")
 	}
 	if !response.GetSuccess() && req.Target.ProvisionalRemoteID {
 		// The target is this account's message, sent less than a minute ago
@@ -931,12 +932,7 @@ func (a *Adapter) SendMedia(
 		func(r mediaAttempt) bool {
 			return r.response != nil && r.response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
 		},
-		func(refreshed app.GoogleConversationSendMeta) error {
-			if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed.Conversation); refused != nil {
-				return *refused
-			}
-			return nil
-		},
+		a.movedThreadRetryCheck("send_media", req.AccountID, req.Conversation),
 		func(refreshed app.GoogleConversationSendMeta) (mediaAttempt, error) {
 			p, r, retryErr := sendMediaAttempt(refreshed)
 			return mediaAttempt{payload: p, response: r}, retryErr
@@ -944,7 +940,7 @@ func (a *Adapter) SendMedia(
 		func(error) bool { return true },
 	)
 	if err != nil {
-		return bridge.SendResult{}, err
+		return bridge.SendResult{}, ensureOpError(err, preDispatchMediaError, "google_media_context_done")
 	}
 	if mediaRes.payload != nil {
 		payload = mediaRes.payload
@@ -1198,6 +1194,16 @@ func (a *Adapter) reportIfAuthIndicting(failure bridge.OpError) {
 		bridge.FailureUpgradeRequired:
 		a.ReportError(failure)
 	}
+}
+
+func ensureOpError(err error, wrap func(string, error) bridge.OpError, fingerprint string) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := asOpError(err); ok {
+		return err
+	}
+	return wrap(fingerprint, err)
 }
 
 func firstNonEmpty(values ...string) string {

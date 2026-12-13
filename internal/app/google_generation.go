@@ -3,6 +3,8 @@ package app
 import (
 	"os"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
 	"github.com/maxghenis/openmessage/internal/client"
 )
 
@@ -46,12 +48,18 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange:               a.OnTypingChange,
-		OnGoogleAvatarCandidates:     a.QueueGoogleAvatarCandidates,
-		OnGoogleSessionReset:         a.InvalidateGoogleConversationCache,
-		OnGoogleConversationSnapshot: a.HandleGoogleConversationSnapshot,
+		OnTypingChange:           a.OnTypingChange,
+		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		OnGoogleSessionReset: func() {
+			generation.withCurrent(a.InvalidateGoogleConversationCache)
+		},
+		OnGoogleConversationSnapshot: func(conv *gmproto.Conversation) {
+			generation.withCurrent(func() {
+				a.HandleGoogleConversationSnapshot(conv)
+			})
+		},
 		OnRealtimeGapRecovered: func(reason string) {
-			a.InvalidateGoogleConversationCache()
+			generation.withCurrent(a.InvalidateGoogleConversationCache)
 			a.StartRecentReconcile(reason)
 		},
 		OnPhoneRespondingChange: generation.PhoneResponding,
@@ -70,11 +78,18 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 }
 
 func (g *GoogleGeneration) current() bool {
+	return g.withCurrent(nil)
+}
+
+func (g *GoogleGeneration) withCurrent(fn func()) bool {
 	if g == nil || g.app == nil {
 		return false
 	}
 	g.app.clientMu.RLock()
 	current := g.Client != nil && g.app.googleGeneration == g && g.app.Client == g.Client
+	if current && fn != nil {
+		fn()
+	}
 	g.app.clientMu.RUnlock()
 	return current
 }
@@ -113,25 +128,30 @@ func (g *GoogleGeneration) PhoneResponding(responding bool) {
 }
 
 func (g *GoogleGeneration) ConnectionLost() {
-	if !g.current() {
+	a := g.app
+	if !g.withCurrent(func() {
+		a.Connected.Store(false)
+		a.InvalidateGoogleConversationCache()
+	}) {
 		return
 	}
-	a := g.app
-	a.Connected.Store(false)
-	a.InvalidateGoogleConversationCache()
 	a.setGoogleLastError("Google Messages connection lost; reconnecting…")
 	a.emitStatusChange(false)
 	a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
 }
 
 func (g *GoogleGeneration) AuthExpired(err error) {
-	if !g.current() || !IsGoogleAuthExpiredError(err) {
+	if !IsGoogleAuthExpiredError(err) {
 		return
 	}
 	a := g.app
-	a.Connected.Store(false)
-	a.InvalidateGoogleConversationCache()
-	a.googleAuthExpired.Store(true)
+	if !g.withCurrent(func() {
+		a.Connected.Store(false)
+		a.InvalidateGoogleConversationCache()
+		a.googleAuthExpired.Store(true)
+	}) {
+		return
+	}
 	a.setGoogleLastError(googleAuthExpiredStatusMessage)
 	a.emitStatusChange(false)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
@@ -147,9 +167,9 @@ func (g *GoogleGeneration) SessionInvalid() {
 	if a.googleGeneration == g && a.Client == g.Client {
 		a.Client = nil
 		a.EventHandler = nil
+		a.InvalidateGoogleConversationCache()
 	}
 	a.clientMu.Unlock()
-	a.InvalidateGoogleConversationCache()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}
@@ -159,12 +179,13 @@ func (g *GoogleGeneration) SessionInvalid() {
 }
 
 func (g *GoogleGeneration) SyncInterrupted() {
-	if !g.current() {
+	a := g.app
+	if !g.withCurrent(func() {
+		a.Connected.Store(false)
+		a.InvalidateGoogleConversationCache()
+	}) {
 		return
 	}
-	a := g.app
-	a.Connected.Store(false)
-	a.InvalidateGoogleConversationCache()
 	a.setGoogleLastError("Google Messages sync interrupted; reconnecting…")
 	a.emitStatusChange(false)
 }
@@ -186,11 +207,11 @@ func (g *GoogleGeneration) Release() {
 			a.EventHandler = nil
 		}
 		a.googleGeneration = nil
+		a.InvalidateGoogleConversationCache()
 		released = true
 	}
 	a.clientMu.Unlock()
 	if released {
-		a.InvalidateGoogleConversationCache()
 		if a.Connected.Swap(false) {
 			a.emitStatusChange(false)
 		}

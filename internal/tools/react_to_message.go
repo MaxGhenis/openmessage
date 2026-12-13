@@ -129,7 +129,7 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 				},
 				nil,
 				attempt,
-				app.IsGoogleAuthExpiredError,
+				app.IsGoogleRefreshAbortError,
 			)
 			if aborted {
 				a.HandleGoogleAuthExpiredError(err)

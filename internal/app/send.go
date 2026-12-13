@@ -135,9 +135,7 @@ func (a *App) sendGooglePayloadWithCachedMeta(
 		},
 		nil,
 		attempt,
-		func(refreshErr error) bool {
-			return IsGoogleAuthExpiredError(refreshErr) || isGoogleAuthInvalid(refreshErr)
-		},
+		IsGoogleRefreshAbortError,
 	)
 	if aborted {
 		return GoogleSendDispatch{}, nil, nil, finalErr

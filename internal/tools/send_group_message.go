@@ -168,6 +168,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return sendGoogleGroupMessageLegacy(ctx, cli, payload)
 		})
 		if err != nil {
+			a.GoogleConversationCache().Invalidate(conv.GetConversationID())
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
 			}
@@ -176,6 +177,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		// Surface a carrier/Google rejection instead of reporting success on a
 		// non-SUCCESS status (matches the 1:1 send path).
 		if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+			a.GoogleConversationCache().Invalidate(conv.GetConversationID())
 			a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 			return errorResult(app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding())), nil
 		}

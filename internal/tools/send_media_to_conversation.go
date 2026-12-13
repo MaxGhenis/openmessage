@@ -189,7 +189,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				},
 				nil,
 				attempt,
-				app.IsGoogleAuthExpiredError,
+				app.IsGoogleRefreshAbortError,
 			)
 			if aborted {
 				if !a.HandleGoogleAuthExpiredError(err) {
