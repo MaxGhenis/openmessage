@@ -3287,7 +3287,6 @@ test('renders read receipts for read messages', async ({ page, request }) => {
 test('rerenders when an older visible message changes outside the former tail window', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
   await expect(page.locator('#messages-area .msg')).toHaveCount(100);
-    if (process.env.E2E_STORM) await page.evaluate(() => { setInterval(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0), 30); });
 
   // The reaction exists only in this page, and any refresh of the open thread
   // replaces the loaded messages with the server's. Update, render and read the
@@ -9184,7 +9183,6 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
 
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
-    if (process.env.E2E_STORM) await page.evaluate(() => { setInterval(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0), 30); });
 
     // Start older pagination so /messages-around 404 probe for olderDeletedID is in flight.
     await page.locator('#messages-area').evaluate(el => {

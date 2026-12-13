@@ -2,7 +2,7 @@
   "name": "openmessage",
   "private": true,
   "scripts": {
-    "test:e2e": "for i in 1 2 3 4 5 6; do E2E_STORM=1 playwright test e2e/ui.spec.js --retries=0 --repeat-each=10 -g \"aborted superseded latest refresh|rerenders when an older visible message changes\" || f=1; done; for i in 1 2; do playwright test --retries=0 || f=1; done; exit ${f:-0}"
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.0"
