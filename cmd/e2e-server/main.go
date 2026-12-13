@@ -355,9 +355,10 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		mime: "image/png",
 	})
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
-		Auth:      controlAuth,
-		Reads:     v2read.New(v2Store),
-		V2Primary: true,
+		Auth:                controlAuth,
+		Reads:               v2read.New(v2Store),
+		V2Primary:           true,
+		MediaCompatCacheDir: filepath.Join(dataDir, "video-compat"),
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
 		},

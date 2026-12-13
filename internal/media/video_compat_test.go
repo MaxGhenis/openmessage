@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2977,5 +2979,148 @@ esac
 			_ = resBusy.File.Close()
 		}
 		t.Fatalf("ResolveBytes when output exceeds lowered cap = (%+v, %v), want ErrVideoTranscodeBusy", resBusy, busyErr)
+	}
+}
+
+func TestPinnedMediaFileNoSendfileInterfaceAndSeekedTCPReads(t *testing.T) {
+	assertPinnedContracts := func(label string, v any) {
+		t.Helper()
+		if _, ok := v.(io.ReadSeekCloser); !ok {
+			t.Fatalf("%s: expected *PinnedMediaFile to implement io.ReadSeekCloser", label)
+		}
+		if _, ok := v.(syscall.Conn); ok {
+			t.Fatalf("%s: *PinnedMediaFile must NOT implement syscall.Conn (would trigger sendfile from kernel FD offset)", label)
+		}
+		if _, ok := v.(io.WriterTo); ok {
+			t.Fatalf("%s: *PinnedMediaFile must NOT implement io.WriterTo (would bypass SectionReader)", label)
+		}
+		if _, ok := v.(io.ReaderFrom); ok {
+			t.Fatalf("%s: *PinnedMediaFile must NOT implement io.ReaderFrom", label)
+		}
+	}
+	assertPinnedContracts("zero-value", &PinnedMediaFile{})
+
+	const payloadSize = 128 << 10
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte((i*31 + i>>8 + i>>16) & 0xff)
+	}
+	payloadHash := HashBytesSHA256(payload)
+
+	cache := NewVideoCompatCache(filepath.Join(t.TempDir(), "pinned-no-sendfile"))
+	pinned, err := cache.StoreLegacyRawPinned(payloadHash, payload)
+	if err != nil {
+		t.Fatalf("StoreLegacyRawPinned: %v", err)
+	}
+	defer pinned.Close()
+	assertPinnedContracts("cached-pinned", pinned)
+
+	// Re-open via OpenCachedOrig so the underlying *os.File starts at kernel FD offset 0.
+	origRes, ok := cache.OpenCachedOrig(payloadHash, "video/mp4")
+	if !ok || origRes.File == nil {
+		t.Fatalf("OpenCachedOrig failed: ok=%v", ok)
+	}
+	defer origRes.File.Close()
+	assertPinnedContracts("open-cached-orig", origRes.File)
+
+	// Reproduce net/http's sniffLen (512B) read followed by (*net.TCPConn).ReadFrom
+	// after seeking to a non-zero offset (>512).
+	const seekOff = int64(1024)
+	const sniffLen = 512
+	const tailLen = 8192
+
+	if gotOff, err := origRes.File.Seek(seekOff, io.SeekStart); err != nil || gotOff != seekOff {
+		t.Fatalf("Seek(%d) = (%d, %v)", seekOff, gotOff, err)
+	}
+	sniff := make([]byte, sniffLen)
+	if _, err := io.ReadFull(origRes.File, sniff); err != nil {
+		t.Fatalf("ReadFull sniff: %v", err)
+	}
+	if !bytes.Equal(sniff, payload[seekOff:seekOff+sniffLen]) {
+		t.Fatalf("sniff mismatch at offset %d", seekOff)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	accepted := make(chan readRes, 1)
+	go func() {
+		srvConn, accErr := ln.Accept()
+		if accErr != nil {
+			accepted <- readRes{err: accErr}
+			return
+		}
+		defer srvConn.Close()
+		data, rErr := io.ReadAll(srvConn)
+		accepted <- readRes{data: data, err: rErr}
+	}()
+
+	rawConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	tcpConn, ok := rawConn.(*net.TCPConn)
+	if !ok {
+		_ = rawConn.Close()
+		t.Fatalf("expected *net.TCPConn, got %T", rawConn)
+	}
+	n, err := tcpConn.ReadFrom(io.LimitReader(origRes.File, tailLen))
+	_ = tcpConn.Close()
+	if err != nil || n != tailLen {
+		t.Fatalf("tcpConn.ReadFrom = (%d, %v), want (%d, nil)", n, err, tailLen)
+	}
+	gotTCP := <-accepted
+	if gotTCP.err != nil {
+		t.Fatalf("server TCP ReadAll: %v", gotTCP.err)
+	}
+	wantTail := payload[seekOff+sniffLen : seekOff+sniffLen+tailLen]
+	if !bytes.Equal(gotTCP.data, wantTail) {
+		t.Fatalf("TCPConn.ReadFrom after sniff mismatch (len=%d vs %d; prefix matches disk[0:]=%v)",
+			len(gotTCP.data), len(wantTail), bytes.HasPrefix(gotTCP.data, payload[:16]))
+	}
+
+	// Verify concurrent Clone() handles seeked to independent offsets via io.CopyBuffer.
+	offsets := []int64{0, 512, 1024, 4096, 32768, 65536, 98304, payloadSize - 256}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(offsets))
+	for _, off := range offsets {
+		wg.Add(1)
+		go func(start int64) {
+			defer wg.Done()
+			clone, cloned := origRes.File.Clone()
+			if !cloned || clone == nil {
+				errs <- fmt.Errorf("Clone() at offset %d failed", start)
+				return
+			}
+			defer clone.Close()
+			if got, err := clone.Seek(start, io.SeekStart); err != nil || got != start {
+				errs <- fmt.Errorf("clone.Seek(%d) = (%d, %v)", start, got, err)
+				return
+			}
+			var out bytes.Buffer
+			buf := make([]byte, 512)
+			copied, err := io.CopyBuffer(&out, clone, buf)
+			if err != nil {
+				errs <- fmt.Errorf("io.CopyBuffer at offset %d: %v", start, err)
+				return
+			}
+			want := payload[start:]
+			if copied != int64(len(want)) || !bytes.Equal(out.Bytes(), want) {
+				errs <- fmt.Errorf("clone copy mismatch at offset %d: got %d bytes, want %d", start, copied, len(want))
+				return
+			}
+		}(off)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

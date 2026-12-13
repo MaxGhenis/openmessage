@@ -3,6 +3,8 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -1459,6 +1461,305 @@ func TestRound12TransientFallbackCacheControlNoStore(t *testing.T) {
 	}
 	if gotCC := recBlob.Header().Get("Cache-Control"); gotCC != "no-store" {
 		t.Fatalf("v2 blob transient fallback Cache-Control = %q, want no-store", gotCC)
+	}
+}
+
+func TestCompatAndOrigPinnedMediaOverRealTCP(t *testing.T) {
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc2=size=384x288:rate=15:duration=3.0",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=3.0",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "mp4",
+	)
+	h264MP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc2=size=384x288:rate=15:duration=3.0",
+		"-f", "lavfi", "-i", "sine=frequency=523:duration=3.0",
+		"-c:v", "libx264", "-profile:v", "high", "-level:v", "4.0", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", "64k",
+		"-movflags", "+faststart",
+		"-f", "mp4",
+	)
+
+	cacheDir := filepath.Join(t.TempDir(), "video-compat")
+	var (
+		compatDownloads atomic.Int32
+		origDownloads   atomic.Int32
+		cloneDownloads  atomic.Int32
+	)
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: cacheDir,
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			switch msg.MessageID {
+			case "m-tcp-compat":
+				compatDownloads.Add(1)
+				return hevcMP4, "video/mp4", nil
+			case "m-tcp-orig":
+				origDownloads.Add(1)
+				return h264MP4, "video/mp4", nil
+			case "m-tcp-clone":
+				cloneDownloads.Add(1)
+				return hevcMP4, "video/mp4", nil
+			default:
+				return nil, "", fmt.Errorf("unexpected message %s", msg.MessageID)
+			}
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-tcp",
+		Name:           "TCP Video",
+		LastMessageTS:  1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []*db.Message{
+		{
+			MessageID: "m-tcp-compat", ConversationID: "c-tcp", MediaID: "wa:tcp-compat",
+			SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1,
+		},
+		{
+			MessageID: "m-tcp-orig", ConversationID: "c-tcp", MediaID: "wa:tcp-orig",
+			SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 2,
+		},
+	} {
+		if err := ts.store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tcpSrv := httptest.NewServer(ts.server.Config.Handler)
+	defer tcpSrv.Close()
+	client := tcpSrv.Client()
+
+	doTCPGet := func(path string, headers http.Header) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, tcpSrv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, vals := range headers {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read body %s: %v", path, err)
+		}
+		return resp.StatusCode, resp.Header, body
+	}
+	sha256Hex := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+
+	// Warm both cached entries (.mp4 compat transcode and .orig passthrough).
+	warmCompatStatus, _, warmCompatBody := doTCPGet("/api/media/m-tcp-compat?compat=auto", nil)
+	if warmCompatStatus != http.StatusOK {
+		t.Fatalf("warm compat status = %d, want 200", warmCompatStatus)
+	}
+	warmOrigStatus, _, warmOrigBody := doTCPGet("/api/media/m-tcp-orig?compat=auto", nil)
+	if warmOrigStatus != http.StatusOK {
+		t.Fatalf("warm orig status = %d, want 200", warmOrigStatus)
+	}
+
+	compatHash := media.HashBytesSHA256(hevcMP4)
+	compatVariantPrefix := media.VariantCacheKey(compatHash, media.VideoCompatAuto, "video/mp4") + "-"
+	var compatDiskPath string
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), compatVariantPrefix) && strings.HasSuffix(entry.Name(), ".mp4") {
+			compatDiskPath = filepath.Join(cacheDir, entry.Name())
+			break
+		}
+	}
+	if compatDiskPath == "" {
+		t.Fatalf("expected cached compat MP4 with prefix %q in %s", compatVariantPrefix, cacheDir)
+	}
+	compatDisk, err := os.ReadFile(compatDiskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compatDisk) <= 64<<10 {
+		t.Fatalf("cached compat MP4 len = %d, want > 64 KiB so sendfile path is exercised", len(compatDisk))
+	}
+	if !bytes.Equal(warmCompatBody, compatDisk) {
+		t.Fatalf("warm compat body len=%d sha=%s != disk len=%d sha=%s",
+			len(warmCompatBody), sha256Hex(warmCompatBody), len(compatDisk), sha256Hex(compatDisk))
+	}
+
+	origDiskPath := filepath.Join(cacheDir, media.HashBytesSHA256(h264MP4)+".orig")
+	origDisk, err := os.ReadFile(origDiskPath)
+	if err != nil {
+		t.Fatalf("expected cached .orig file at %s: %v", origDiskPath, err)
+	}
+	if len(origDisk) <= 64<<10 {
+		t.Fatalf("cached .orig MP4 len = %d, want > 64 KiB so sendfile path is exercised", len(origDisk))
+	}
+	if !bytes.Equal(warmOrigBody, origDisk) {
+		t.Fatalf("warm orig body len=%d sha=%s != disk len=%d sha=%s",
+			len(warmOrigBody), sha256Hex(warmOrigBody), len(origDisk), sha256Hex(origDisk))
+	}
+
+	verifyCachedTCP := func(label, urlPath string, wantDisk []byte) {
+		t.Helper()
+		wantSHA := sha256Hex(wantDisk)
+
+		// 1. Full 200 GET from warm PinnedMediaFile cache over real TCP.
+		code, _, body := doTCPGet(urlPath, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s full GET status = %d, want 200", label, code)
+		}
+		if sha256Hex(body) != wantSHA || !bytes.Equal(body, wantDisk) {
+			t.Fatalf("%s full GET mismatch: len=%d sha=%s, want len=%d sha=%s",
+				label, len(body), sha256Hex(body), len(wantDisk), wantSHA)
+		}
+
+		// 2. Range: bytes=0- (full file 206 over TCP).
+		code, hdr, body := doTCPGet(urlPath, http.Header{"Range": {"bytes=0-"}})
+		if code != http.StatusPartialContent {
+			t.Fatalf("%s bytes=0- status = %d, want 206", label, code)
+		}
+		wantCR := fmt.Sprintf("bytes 0-%d/%d", len(wantDisk)-1, len(wantDisk))
+		if gotCR := hdr.Get("Content-Range"); gotCR != wantCR {
+			t.Fatalf("%s bytes=0- Content-Range = %q, want %q", label, gotCR, wantCR)
+		}
+		if sha256Hex(body) != wantSHA || !bytes.Equal(body, wantDisk) {
+			t.Fatalf("%s bytes=0- mismatch: len=%d sha=%s, want len=%d sha=%s",
+				label, len(body), sha256Hex(body), len(wantDisk), wantSHA)
+		}
+
+		// 3. Non-zero offset Range >512 bytes (exercises sniffLen=512 + remaining body).
+		rangeCases := []struct {
+			header string
+			start  int
+			end    int // inclusive
+		}{
+			{header: "bytes=1024-4095", start: 1024, end: 4095},
+			{header: "bytes=32768-65535", start: 32768, end: 65535},
+			{header: "bytes=1024-", start: 1024, end: len(wantDisk) - 1},
+		}
+		for _, rc := range rangeCases {
+			code, hdr, body := doTCPGet(urlPath, http.Header{"Range": {rc.header}})
+			if code != http.StatusPartialContent {
+				t.Fatalf("%s Range %s status = %d, want 206", label, rc.header, code)
+			}
+			wantCR := fmt.Sprintf("bytes %d-%d/%d", rc.start, rc.end, len(wantDisk))
+			if gotCR := hdr.Get("Content-Range"); gotCR != wantCR {
+				t.Fatalf("%s Range %s Content-Range = %q, want %q", label, rc.header, gotCR, wantCR)
+			}
+			wantSlice := wantDisk[rc.start : rc.end+1]
+			if sha256Hex(body) != sha256Hex(wantSlice) || !bytes.Equal(body, wantSlice) {
+				t.Fatalf("%s Range %s mismatch: len=%d sha=%s, want len=%d sha=%s (restarted_at_0=%v)",
+					label, rc.header, len(body), sha256Hex(body), len(wantSlice), sha256Hex(wantSlice),
+					len(body) > 512 && bytes.HasPrefix(body[512:], wantDisk[:64]))
+			}
+		}
+
+		// 4. Concurrent TCP requests hitting cached PinnedMediaFile handles.
+		const workers = 8
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				if idx%2 == 0 {
+					c, _, b := doTCPGet(urlPath, nil)
+					if c != http.StatusOK || sha256Hex(b) != wantSHA || !bytes.Equal(b, wantDisk) {
+						errs <- fmt.Errorf("%s concurrent full[%d]: status=%d len=%d sha=%s want=%s",
+							label, idx, c, len(b), sha256Hex(b), wantSHA)
+					}
+					return
+				}
+				start := 1024 + idx*512
+				end := start + 4095
+				rng := fmt.Sprintf("bytes=%d-%d", start, end)
+				c, _, b := doTCPGet(urlPath, http.Header{"Range": {rng}})
+				wantSlice := wantDisk[start : end+1]
+				if c != http.StatusPartialContent || !bytes.Equal(b, wantSlice) {
+					errs <- fmt.Errorf("%s concurrent range[%d] (%s): status=%d len=%d want=%d",
+						label, idx, rng, c, len(b), len(wantSlice))
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+	}
+
+	verifyCachedTCP("compat-mp4", "/api/media/m-tcp-compat?compat=auto", compatDisk)
+	verifyCachedTCP("orig-mp4", "/api/media/m-tcp-orig?compat=auto", origDisk)
+
+	if compatDownloads.Load() != 1 {
+		t.Fatalf("compatDownloads = %d, want 1", compatDownloads.Load())
+	}
+	if origDownloads.Load() != 1 {
+		t.Fatalf("origDownloads = %d, want 1", origDownloads.Load())
+	}
+
+	// Verify concurrent coalesced CloneHoldPin() handles over real TCP while
+	// HoldPin is active across DoLegacyRef callers.
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID: "m-tcp-clone", ConversationID: "c-tcp", MediaID: "wa:tcp-clone",
+		SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const cloneWorkers = 6
+	var cloneReady atomic.Int32
+	cloneGate := make(chan struct{})
+	t.Cleanup(func() { beforeLegacyRefServeHook = nil })
+	beforeLegacyRefServeHook = func() {
+		if cloneReady.Add(1) == cloneWorkers {
+			close(cloneGate)
+		}
+		select {
+		case <-cloneGate:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	var cloneWG sync.WaitGroup
+	cloneErrs := make(chan error, cloneWorkers)
+	wantCompatSHA := sha256Hex(compatDisk)
+	for i := 0; i < cloneWorkers; i++ {
+		cloneWG.Add(1)
+		go func(idx int) {
+			defer cloneWG.Done()
+			if idx%2 == 0 {
+				c, _, b := doTCPGet("/api/media/m-tcp-clone?compat=auto", nil)
+				if c != http.StatusOK || sha256Hex(b) != wantCompatSHA || !bytes.Equal(b, compatDisk) {
+					cloneErrs <- fmt.Errorf("clone full[%d]: status=%d len=%d sha=%s want=%s",
+						idx, c, len(b), sha256Hex(b), wantCompatSHA)
+				}
+				return
+			}
+			c, _, b := doTCPGet("/api/media/m-tcp-clone?compat=auto", http.Header{"Range": {"bytes=1024-4095"}})
+			wantSlice := compatDisk[1024:4096]
+			if c != http.StatusPartialContent || !bytes.Equal(b, wantSlice) {
+				cloneErrs <- fmt.Errorf("clone range[%d]: status=%d len=%d want=%d",
+					idx, c, len(b), len(wantSlice))
+			}
+		}(i)
+	}
+	cloneWG.Wait()
+	beforeLegacyRefServeHook = nil
+	close(cloneErrs)
+	for err := range cloneErrs {
+		t.Fatal(err)
+	}
+	if cloneDownloads.Load() != 1 {
+		t.Fatalf("cloneDownloads = %d, want 1", cloneDownloads.Load())
 	}
 }
 

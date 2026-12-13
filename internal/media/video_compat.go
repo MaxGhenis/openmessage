@@ -169,13 +169,19 @@ type sharedPinnedHandle struct {
 
 // PinnedMediaFile wraps an open cache file descriptor and keeps unlinked cache
 // bytes accounted against the cache disk budget until Close is called.
+// File is a named field (not embedded) so *os.File's SyscallConn, WriteTo, and
+// ReadFrom are not promoted: SectionReader uses ReadAt/pread without advancing
+// the kernel FD offset, so net.TCPConn.ReadFrom/sendfile would otherwise read
+// from FD offset 0 after http.ServeContent's initial sniffLen read.
 type PinnedMediaFile struct {
-	*os.File
+	File      *os.File
 	shared    *sharedPinnedHandle
 	reader    io.ReadSeeker
 	closeOnce sync.Once
 	onClose   func()
 }
+
+var _ io.ReadSeekCloser = (*PinnedMediaFile)(nil)
 
 // Read reads from an independent SectionReader view when present so cloned
 // handles never contend on the underlying kernel file offset.
@@ -338,9 +344,9 @@ type inFlightOutputSpace struct {
 // VideoCompatCache probes and transcodes incompatible video payloads into a
 // bounded, private on-disk cache of faststart H.264/AAC MP4 files.
 type VideoCompatCache struct {
-	dir            string
-	maxBytes       int64
-	maxEntries     int
+	dir              string
+	maxBytes         int64
+	maxEntries       int
 	maxInputBytes    int64
 	maxOutputBytes   int64
 	minFreeBytes     int64
@@ -389,22 +395,22 @@ func NewVideoCompatCache(dir string) *VideoCompatCache {
 		maxOut = maxIn
 	}
 	return &VideoCompatCache{
-		dir:            strings.TrimSpace(dir),
-		maxBytes:       defaultVideoCompatMaxBytes,
-		maxEntries:     defaultVideoCompatMaxEntries,
+		dir:              strings.TrimSpace(dir),
+		maxBytes:         defaultVideoCompatMaxBytes,
+		maxEntries:       defaultVideoCompatMaxEntries,
 		maxInputBytes:    maxIn,
 		maxOutputBytes:   maxOut,
 		minFreeBytes:     defaultMinCacheFreeBytes,
 		availableSpaceFn: cacheAvailableBytes,
 		sem:              make(chan struct{}, maxConcurrentVideoTranscodes),
-		fetchSem:       make(chan struct{}, maxConcurrentLegacyFetches),
-		respSem:        make(chan struct{}, maxConcurrentBufferedResponses),
-		resolveFlights: make(map[string]*resolveFlight),
-		passthrough:    make(map[string]struct{}),
-		hashETags:      make(map[string]string),
-		variantFiles:   make(map[string]string),
-		refIndex:       make(map[string]videoCompatRefEntry),
-		linkedPins:     make(map[string]map[uint64]*activePin),
+		fetchSem:         make(chan struct{}, maxConcurrentLegacyFetches),
+		respSem:          make(chan struct{}, maxConcurrentBufferedResponses),
+		resolveFlights:   make(map[string]*resolveFlight),
+		passthrough:      make(map[string]struct{}),
+		hashETags:        make(map[string]string),
+		variantFiles:     make(map[string]string),
+		refIndex:         make(map[string]videoCompatRefEntry),
+		linkedPins:       make(map[string]map[uint64]*activePin),
 	}
 }
 

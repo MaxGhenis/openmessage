@@ -1,5 +1,8 @@
 const zlib = require('node:zlib');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { test, expect } = require('@playwright/test');
 
 const hikingDraft = 'Count me in for Saturday! Lands End trail looks clear — 62°F and sunny. Want me to bring snacks?';
@@ -14501,4 +14504,194 @@ test('keyboard PageUp then End restores thread bottom-follow when compose box gr
     return msgRect.bottom <= areaRect.bottom + 2 && msgRect.top >= areaRect.top - 2;
   });
   expect(lastMsgVisibleAtBottom).toBe(true);
+});
+
+function generateUnmockedCompatVideoFixture() {
+  let encoders = '';
+  try {
+    encoders = execFileSync('ffmpeg', ['-v', 'error', '-encoders'], { encoding: 'utf8' });
+  } catch {
+    return null;
+  }
+  if (!encoders.includes('libx264')) {
+    return null;
+  }
+  const useHEVC = encoders.includes('libx265');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openmessage-e2e-video-'));
+  try {
+    const outPath = path.join(tmpDir, 'compat-source.mp4');
+    const videoArgs = useHEVC
+      ? ['-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1']
+      : ['-c:v', 'mpeg4', '-q:v', '4', '-pix_fmt', 'yuv420p'];
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-v',
+        'error',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc2=size=384x288:rate=15:duration=3.0',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=3.0',
+        ...videoArgs,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '64k',
+        '-f',
+        'mp4',
+        outPath,
+      ],
+      { stdio: 'pipe' },
+    );
+    return fs.readFileSync(outPath);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test('plays and seeks >64KB transcoded compat video over real TCP without route mocks', async ({ page }) => {
+  const sourceVideo = generateUnmockedCompatVideoFixture();
+  test.skip(!sourceVideo, 'ffmpeg with libx264 is required for unmocked compat transcode E2E');
+  expect(sourceVideo.length).toBeGreaterThan(64 * 1024);
+
+  await openConversation(page, 'Taylor Price');
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
+  const readConfirmedMsgIDs = () => page.locator('#messages-area .msg').evaluateAll(nodes =>
+    nodes
+      .map(n => n.getAttribute('data-msg-id') || '')
+      .filter(id => id && !id.startsWith('tmp_'))
+  );
+  const seenMsgIDs = new Set(await readConfirmedMsgIDs());
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'hevc-real-tcp.mp4',
+    mimeType: 'video/mp4',
+    buffer: sourceVideo,
+  });
+  await page.locator('#send-btn').click();
+
+  let uploadedMsgID = '';
+  await expect.poll(async () => {
+    const ids = await readConfirmedMsgIDs();
+    const found = ids.find(id => !seenMsgIDs.has(id));
+    uploadedMsgID = found || '';
+    return uploadedMsgID;
+  }, { timeout: 20_000 }).not.toBe('');
+
+  const msg = page.locator(`#messages-area .msg[data-msg-id="${uploadedMsgID}"]`);
+  const video = msg.locator('video');
+
+  // Chromium cannot decode HEVC/MPEG-4 in MP4, so ?compat=auto (or compat=h264 fallback)
+  // transcodes to H.264 MP4 and serves via Go's real HTTP/TCP server and PinnedMediaFile.
+  await expect(video).toHaveAttribute('src', /[?&]compat=(auto|h264)(&|$)/, { timeout: 25_000 });
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(msg.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => ({
+      width: el.videoWidth,
+      height: el.videoHeight,
+      hasError: el.error !== null,
+      readyState: el.readyState,
+    })), { timeout: 20_000 })
+    .toMatchObject({ width: 384, height: 288, hasError: false });
+
+  // Verify the served compat H.264 MP4 is transcoded and >64 KB (above sendfile/sniffLen threshold)
+  // and that non-zero byte-range reads over TCP match the full body byte-for-byte.
+  const compatSrc = await video.getAttribute('src');
+  expect(compatSrc).toBeTruthy();
+  const fullResp = await page.request.get(compatSrc);
+  expect(fullResp.status()).toBe(200);
+  const fullBody = await fullResp.body();
+  expect(fullBody.length).toBeGreaterThan(64 * 1024);
+  expect(fullBody.equals(sourceVideo)).toBe(false);
+
+  const rangeResp = await page.request.get(compatSrc, {
+    headers: { Range: 'bytes=1024-4095' },
+  });
+  expect(rangeResp.status()).toBe(206);
+  expect(await rangeResp.body()).toEqual(fullBody.subarray(1024, 4096));
+
+  // Play and seek through Chromium's FFmpegDemuxer on the live compat stream.
+  const seekResult = await video.evaluate(async (el) => {
+    el.muted = true;
+    await el.play();
+    const waitForSeeked = () => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for seeked')), 10_000);
+      el.addEventListener('seeked', () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+      el.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error(`video error code=${el.error ? el.error.code : 'unknown'}`));
+      }, { once: true });
+    });
+    const seekPromise = waitForSeeked();
+    el.currentTime = 1.5;
+    await seekPromise;
+    return {
+      currentTime: el.currentTime,
+      duration: el.duration,
+      width: el.videoWidth,
+      height: el.videoHeight,
+      error: el.error ? el.error.code : null,
+      paused: el.paused,
+    };
+  });
+  expect(seekResult.error).toBeNull();
+  expect(seekResult.width).toBe(384);
+  expect(seekResult.height).toBe(288);
+  expect(seekResult.duration).toBeGreaterThan(2.0);
+  expect(seekResult.currentTime).toBeGreaterThanOrEqual(1.0);
+
+  // Reload to exercise the warm-cache OpenCached -> PinnedMediaFile path (kernel FD offset 0)
+  // and verify Chromium plays and seeks cleanly with zero MEDIA_ERR_NETWORK.
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+  const cachedMsg = page.locator(`#messages-area .msg[data-msg-id="${uploadedMsgID}"]`);
+  const cachedVideo = cachedMsg.locator('video');
+  await expect(cachedVideo).toHaveAttribute('src', /[?&]compat=(auto|h264)(&|$)/, { timeout: 20_000 });
+  await expect(cachedVideo).toBeVisible({ timeout: 20_000 });
+  await expect
+    .poll(() => cachedVideo.evaluate(el => ({
+      width: el.videoWidth,
+      height: el.videoHeight,
+      hasError: el.error !== null,
+      readyState: el.readyState,
+    })), { timeout: 20_000 })
+    .toMatchObject({ width: 384, height: 288, hasError: false });
+
+  const cachedSeekResult = await cachedVideo.evaluate(async (el) => {
+    el.muted = true;
+    await el.play();
+    const waitForSeeked = () => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for cached seeked')), 10_000);
+      el.addEventListener('seeked', () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+      el.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error(`cached video error code=${el.error ? el.error.code : 'unknown'}`));
+      }, { once: true });
+    });
+    const seekPromise = waitForSeeked();
+    el.currentTime = 2.0;
+    await seekPromise;
+    return {
+      currentTime: el.currentTime,
+      width: el.videoWidth,
+      height: el.videoHeight,
+      error: el.error ? el.error.code : null,
+    };
+  });
+  expect(cachedSeekResult.error).toBeNull();
+  expect(cachedSeekResult.width).toBe(384);
+  expect(cachedSeekResult.height).toBe(288);
+  expect(cachedSeekResult.currentTime).toBeGreaterThanOrEqual(1.5);
 });
