@@ -1808,7 +1808,6 @@ func TestRecordProjectedOutgoingMessageReplayDoesNotReUnarchive(t *testing.T) {
 		Name:           "V2 Thread",
 		LastMessageTS:  100,
 		Tab:            TabArchive,
-		KeepArchived:   true,
 	}); err != nil {
 		t.Fatalf("seed conv: %v", err)
 	}
@@ -1823,8 +1822,8 @@ func TestRecordProjectedOutgoingMessageReplayDoesNotReUnarchive(t *testing.T) {
 	if err := store.RecordProjectedOutgoingMessage(msg, "outbox-1", true); err != nil {
 		t.Fatalf("first projection: %v", err)
 	}
-	if got, _ := store.GetConversation("c-v2"); got.Tab != TabInbox || got.KeepArchived {
-		t.Fatalf("after first projection = %+v, want TabInbox keep=false", got)
+	if got, _ := store.GetConversation("c-v2"); got.Tab != TabInbox {
+		t.Fatalf("after first projection = %+v, want TabInbox", got)
 	}
 
 	// Simulate echo deleting tmp_req_1 and user archiving the thread.
@@ -1977,6 +1976,7 @@ func TestKeepArchivedVsRestrictedFolderOnOutgoingMessages(t *testing.T) {
 	}
 
 	for _, c := range []*Conversation{
+		{ConversationID: "c-unlocked-arch", Name: "UnlockedArchive", LastMessageTS: 100, Tab: TabArchive},
 		{ConversationID: "c-keep-user", Name: "KeepArchived", LastMessageTS: 100, Tab: TabArchive, KeepArchived: true},
 		{ConversationID: "c-spam", Name: "Spam", LastMessageTS: 100, Tab: TabArchive, KeepArchived: true, RestrictedFolder: true},
 		{ConversationID: "c-custom", Name: "Custom", LastMessageTS: 100, Tab: customTab.TabID, KeepArchived: true},
@@ -1987,7 +1987,22 @@ func TestKeepArchivedVsRestrictedFolderOnOutgoingMessages(t *testing.T) {
 		}
 	}
 
-	// Explicit outgoing send unarchives non-restricted KEEP_ARCHIVED.
+	// Explicit outgoing send unarchives an unlocked locally archived thread.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      "out-unlocked-arch",
+		ConversationID: "c-unlocked-arch",
+		Body:           "reply",
+		IsFromMe:       true,
+		TimestampMS:    200,
+		Status:         "OUTGOING_SENDING",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(unlocked-arch): %v", err)
+	}
+	if got, _ := store.GetConversation("c-unlocked-arch"); got.Tab != TabInbox || got.KeepArchived {
+		t.Fatalf("c-unlocked-arch = %+v, want TabInbox keep_archived=false", got)
+	}
+
+	// Explicit outgoing send leaves KEEP_ARCHIVED thread's tab and lock alone.
 	if err := store.RecordOutgoingMessage(&Message{
 		MessageID:      "out-keep-user",
 		ConversationID: "c-keep-user",
@@ -1998,8 +2013,8 @@ func TestKeepArchivedVsRestrictedFolderOnOutgoingMessages(t *testing.T) {
 	}, ""); err != nil {
 		t.Fatalf("RecordOutgoingMessage(keep-user): %v", err)
 	}
-	if got, _ := store.GetConversation("c-keep-user"); got.Tab != TabInbox || got.KeepArchived {
-		t.Fatalf("c-keep-user = %+v, want TabInbox keep_archived=false", got)
+	if got, _ := store.GetConversation("c-keep-user"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("c-keep-user = %+v, want TabArchive keep_archived=true", got)
 	}
 
 	// Explicit outgoing send NEVER unarchives a RestrictedFolder (Spam/Blocked/Trash/Deleted).
@@ -2425,5 +2440,114 @@ func TestRecordOutgoingMessageForWireTmpIDFailedSendPreservesKeepArchived(t *tes
 	}
 	if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 1_000_000 {
 		t.Fatalf("failed send modified archive/lock state: %+v, want Tab=archive KeepArchived=true FolderLockUS=1000000", conv)
+	}
+}
+
+func TestLocalArchiveSuppressesOwnGoogleEchoUnarchiveForOneMinute(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	baseNow := time.UnixMilli(1_900_000_000_000)
+	now := baseNow
+	store.SetNow(func() time.Time { return now })
+
+	for _, id := range []string{"c-own-within", "c-own-after", "c-incoming-within", "c-wa-within"} {
+		platform := "sms"
+		if id == "c-wa-within" {
+			platform = "whatsapp"
+		}
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: id,
+			Name:           id,
+			LastMessageTS:  1000,
+			LastMessageUS:  1_000_000,
+			SourcePlatform: platform,
+			Tab:            TabInbox,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", id, err)
+		}
+		if err := store.SetConversationTab(id, TabArchive); err != nil {
+			t.Fatalf("SetConversationTab(%s): %v", id, err)
+		}
+	}
+
+	// 1) Own Google echo arriving 30s after local archive (with phone clock ahead) stays archived.
+	now = baseNow.Add(30 * time.Second)
+	res, err := store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+		MessageID:      "own-echo-30s",
+		ConversationID: "c-own-within",
+		Body:           "echo within 1m",
+		IsFromMe:       true,
+		Status:         "OUTGOING_DELIVERED",
+		TimestampMS:    5000,
+		TimestampUS:    5_000_000,
+		SourcePlatform: "sms",
+	}, "", MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcileWithOptions(30s): %v", err)
+	}
+	if res.Unarchived {
+		t.Fatalf("30s own Google echo unexpectedly unarchived")
+	}
+	if got, _ := store.GetConversation("c-own-within"); got.Tab != TabArchive {
+		t.Fatalf("c-own-within tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 2) Incoming Google message 30s after local archive still unarchives immediately.
+	res, err = store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+		MessageID:      "incoming-30s",
+		ConversationID: "c-incoming-within",
+		Body:           "reply from friend",
+		IsFromMe:       false,
+		Status:         "INCOMING_COMPLETE",
+		TimestampMS:    5000,
+		TimestampUS:    5_000_000,
+		SourcePlatform: "sms",
+	}, "", MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcileWithOptions(incoming 30s): %v", err)
+	}
+	if !res.Unarchived {
+		t.Fatalf("incoming Google message within 1m did not unarchive")
+	}
+	if got, _ := store.GetConversation("c-incoming-within"); got.Tab != TabInbox {
+		t.Fatalf("c-incoming-within tab = %q, want %q", got.Tab, TabInbox)
+	}
+
+	// 3) Own non-Google (WhatsApp) message 30s after local archive still unarchives.
+	unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "wa-own-30s",
+		ConversationID: "c-wa-within",
+		Body:           "sent from phone",
+		IsFromMe:       true,
+		Status:         "sent",
+		TimestampMS:    5000,
+		TimestampUS:    5_000_000,
+		SourcePlatform: "whatsapp",
+	}, true, true, "")
+	if err != nil || !unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(whatsapp 30s) = (%v, %v), want (true, nil)", unarchived, err)
+	}
+
+	// 4) Own Google message arriving after 1 minute has elapsed unarchives normally.
+	now = baseNow.Add(time.Minute)
+	res, err = store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+		MessageID:      "own-echo-60s",
+		ConversationID: "c-own-after",
+		Body:           "sent from phone later",
+		IsFromMe:       true,
+		Status:         "OUTGOING_DELIVERED",
+		TimestampMS:    5000,
+		TimestampUS:    5_000_000,
+		SourcePlatform: "sms",
+	}, "", MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcileWithOptions(60s): %v", err)
+	}
+	if !res.Unarchived {
+		t.Fatalf("60s own Google message did not unarchive")
+	}
+	if got, _ := store.GetConversation("c-own-after"); got.Tab != TabInbox {
+		t.Fatalf("c-own-after tab = %q, want %q", got.Tab, TabInbox)
 	}
 }

@@ -998,6 +998,93 @@ func TestProjectorStartupScanErrorAndEnrichmentCutoffAndAsyncArchiveGuard(t *tes
 	if got, _ := legacy.GetConversation(convAhead); got.Tab != db.TabArchive {
 		t.Fatalf("phone-ahead echo reopened thread archived after send: tab=%q, want %q", got.Tab, db.TabArchive)
 	}
+
+	// Send via v2, archive locally, then untagged echo with phone clock ahead
+	// arrives BEFORE v2 projection runs: live unarchive is skipped (archived within 1m)
+	// and subsequent projection also keeps it in Archive.
+	convEchoBeforeProj := "google-v2-echo-before-proj"
+	seedLegacyConversation(t, legacy, convEchoBeforeProj, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convEchoBeforeProj); err != nil {
+		t.Fatalf("MirrorConversation(echo-before-proj): %v", err)
+	}
+	clock.now = clock.now.Add(2 * time.Second)
+	sendCreated := clock.now
+	if _, _, err := outbox.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID:           "outbox-echo-before-proj",
+		AccountID:          googleAccountID,
+		ConversationID:     convEchoBeforeProj,
+		Kind:               sqlite.OutboxKindText,
+		IdempotencyKey:     "outbox-echo-before-proj",
+		PayloadHash:        "hash-echo-before-proj",
+		Operation:          "send_text",
+		LocalMessageID:     "local-echo-before-proj",
+		TransportRequestID: "req-echo-before-proj",
+		ScheduledFor:       sendCreated,
+	}, sqlite.Message{
+		MessageID:       "local-echo-before-proj",
+		ConversationID:  convEchoBeforeProj,
+		AccountID:       googleAccountID,
+		RemoteMessageID: "req-echo-before-proj",
+		Direction:       sqlite.MessageDirectionOutgoing,
+		Body:            "v2 send before archive",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    sendCreated.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("enqueue outbox-echo-before-proj: %v", err)
+	}
+	leases, err = outbox.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner: "projector-test", Now: sendCreated, Duration: time.Minute, Limit: 1,
+	})
+	if err != nil || len(leases) != 1 || leases[0].OutboxID != "outbox-echo-before-proj" || leases[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue(outbox-echo-before-proj) = %+v, %v", leases, err)
+	}
+	if err := outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID: "outbox-echo-before-proj", LeaseToken: *leases[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled: %v", err)
+	}
+	if err := outbox.MarkUncertain(context.Background(), "outbox-echo-before-proj", *leases[0].LeaseToken, "transient", "timeout", "echo pending"); err != nil {
+		t.Fatalf("MarkUncertain: %v", err)
+	}
+	clock.now = sendCreated.Add(5 * time.Millisecond)
+	if err := legacy.SetConversationTab(convEchoBeforeProj, db.TabArchive); err != nil {
+		t.Fatalf("archive convEchoBeforeProj: %v", err)
+	}
+	clock.now = sendCreated.Add(10 * time.Millisecond)
+	phoneAheadTS := sendCreated.Add(5 * time.Second).UnixMilli()
+	echoRes, err := legacy.StoreGoogleMessageAndReconcileWithOptions(&db.Message{
+		MessageID:      "perm-echo-before-proj",
+		ConversationID: convEchoBeforeProj,
+		Body:           "v2 send before archive",
+		IsFromMe:       true,
+		Status:         "OUTGOING_DELIVERED",
+		TimestampMS:    phoneAheadTS,
+		TimestampUS:    phoneAheadTS * 1000,
+		SourcePlatform: "sms",
+	}, "", db.MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcileWithOptions: %v", err)
+	}
+	if echoRes.Unarchived {
+		t.Fatalf("untagged echo within 1m of archive unexpectedly unarchived")
+	}
+	if got, _ := legacy.GetConversation(convEchoBeforeProj); got.Tab != db.TabArchive {
+		t.Fatalf("after untagged echo before v2 confirm tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+	if _, err := outbox.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+		AccountID:          googleAccountID,
+		TransportRequestID: "req-echo-before-proj",
+		ResultRemoteID:     "perm-echo-before-proj",
+		ConfirmedAtMS:      phoneAheadTS,
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm: %v", err)
+	}
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &cursor, false); err != nil {
+		t.Fatalf("project echo-before-proj: %v", err)
+	}
+	if got, _ := legacy.GetConversation(convEchoBeforeProj); got.Tab != db.TabArchive {
+		t.Fatalf("after v2 projection tab = %q, want %q", got.Tab, db.TabArchive)
+	}
 }
 
 func TestProjectorGooglePreUpgradeBareRowCleanupAndProvisionalReassign(t *testing.T) {

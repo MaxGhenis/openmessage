@@ -1963,7 +1963,6 @@ func (w *Worker) observeUncorrelatedEcho(
 		AccountID:            accountID,
 		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 		RemoteMessageID:      remoteMessageID,
-		Status:               event.Status,
 		Body:                 event.Body,
 		Media:                media,
 		MIME:                 mime,
@@ -2017,7 +2016,6 @@ func (w *Worker) messageProjection(
 			AccountID:          accountID,
 			TransportRequestID: event.ClientRequestID,
 			RemoteMessageID:    remoteMessageID,
-			Status:             event.Status,
 		})
 		switch {
 		case err != nil:
@@ -2188,29 +2186,19 @@ func (w *Worker) messageProjection(
 		})
 	}
 
-	var legacySendStatus *string
-	if direction == sqlite.MessageDirectionOutgoing && bridge.IsFailedSendStatus(event.Status) {
-		if status := strings.TrimSpace(event.Status); status != "" {
-			legacySendStatus = &status
-		}
-	}
-	preserveFailedSendStatus := bridge.IsUnknownSendStatus(event.Status)
-
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
-			MessageID:                v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID),
-			ConversationID:           conversation.ConversationID,
-			AccountID:                accountID,
-			RemoteMessageID:          remoteMessageID,
-			SenderIdentityID:         senderIdentityID,
-			Direction:                direction,
-			Body:                     event.Body,
-			ReplyToRemoteID:          replyToRemoteID,
-			LegacySendStatus:         legacySendStatus,
-			PreserveFailedSendStatus: preserveFailedSendStatus,
-			State:                    sqlite.MessageStateActive,
-			OccurredAtMS:             occurredAtMS,
+			MessageID:        v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID),
+			ConversationID:   conversation.ConversationID,
+			AccountID:        accountID,
+			RemoteMessageID:  remoteMessageID,
+			SenderIdentityID: senderIdentityID,
+			Direction:        direction,
+			Body:             event.Body,
+			ReplyToRemoteID:  replyToRemoteID,
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     occurredAtMS,
 		},
 		Attachments: attachments,
 	}, nil, nil

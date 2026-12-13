@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 // Google Messages normally echoes a sent message with the TmpID it was sent
@@ -76,7 +74,6 @@ type UncorrelatedEchoRequest struct {
 	AccountID            string
 	RemoteConversationID string
 	RemoteMessageID      string
-	Status               string
 	Body                 string
 	Media                bool
 	MIME                 string
@@ -151,23 +148,11 @@ const sendWentOutPredicate = `
 	))
 `
 
-// baseUnboundIntentPredicate selects outbound intents whose local row still
-// carries the transport request ID, regardless of SendAgain or failed-echo
-// state.
-const baseUnboundIntentPredicate = `
-	(o.result_remote_id IS NULL OR o.result_remote_id = o.transport_request_id)
-	AND m.remote_message_id = o.transport_request_id
-	AND o.state IN ('confirmed', 'uncertain', 'store_failed')
-	AND m.direction = 'outgoing'
-`
-
 // unboundIntentPredicate selects sent intents whose local row still carries
-// the transport request ID because no echo has bound it to the real remote ID,
-// and that do not already own a failed echo.
+// the transport request ID because no echo has bound it to the real remote ID.
 const unboundIntentPredicate = `
 	(o.result_remote_id IS NULL OR o.result_remote_id = o.transport_request_id)
 	AND m.remote_message_id = o.transport_request_id
-	AND o.failed_echo_remote_id IS NULL
 	AND ` + sendWentOutPredicate
 
 // unboundTextIntentPredicate and unboundMediaIntentPredicate select the
@@ -177,22 +162,15 @@ const (
 	unboundMediaIntentPredicate = `o.kind = 'media' AND ` + unboundIntentPredicate
 )
 
-// baseUnsplitCaptionPredicate selects sent media intents whose local row still
+// unsplitCaptionPredicate selects sent media intents whose local row still
 // shows the caption, bound or not, and whose caption has no echo paired yet.
-const baseUnsplitCaptionPredicate = `
+// A caption that is only whitespace is selected too, and never pairs: its
+// captionText is empty.
+const unsplitCaptionPredicate = `
 	o.kind = 'media'
 	AND m.body <> ''
 	AND o.caption_remote_id IS NULL
 	AND ` + sendWentOutPredicate
-
-// unsplitCaptionPredicate selects sent media intents whose local row still
-// shows the caption, bound or not, and whose caption has no echo paired yet and
-// no recorded failed caption echo.
-// A caption that is only whitespace is selected too, and never pairs: its
-// captionText is empty.
-const unsplitCaptionPredicate = baseUnsplitCaptionPredicate + `
-	AND o.failed_caption_remote_id IS NULL
-`
 
 // mediaEchoPredicate and textEchoPredicate tell the two kinds of echo apart.
 // They expect the echo's message as e.
@@ -227,10 +205,6 @@ type echoIntent struct {
 	// class is the kind of media a media send sent (mediaClass); empty when
 	// unknown, and for a text send or a caption.
 	class string
-	// failedRemoteID is the remote ID of a failed echo already attributed to
-	// this send (or caption); when non-empty, only an explicit non-failed
-	// frame for that same remote ID may pair with this intent.
-	failedRemoteID string
 }
 
 // awaitsCaption reports whether a media send's image echo must leave the
@@ -252,9 +226,7 @@ type echoCandidate struct {
 	occurredAtMS int64
 	// class is the kind of media the echo's attachment is (mediaClass);
 	// empty when unknown, and for a text echo.
-	class         string
-	failed        bool
-	unknownStatus bool
+	class string
 }
 
 // stampFitsSeen reports whether a message's phone stamp is close enough to
@@ -349,11 +321,6 @@ func pairEchoes(intents []echoIntent, echoes []echoCandidate) []echoPair {
 // attachments are of different known kinds (mediaClass), however well their
 // timing fits.
 func echoPairCost(intent echoIntent, echo echoCandidate) (int64, bool) {
-	if intent.failedRemoteID != "" {
-		if echo.failed || intent.failedRemoteID != echo.remoteMessageID {
-			return 0, false
-		}
-	}
 	if intent.class != "" && echo.class != "" && intent.class != echo.class {
 		return 0, false
 	}
@@ -370,8 +337,7 @@ func echoPairCost(intent echoIntent, echo echoCandidate) (int64, bool) {
 // group's kind), and acts on each pair: a send is reconciled to its echo, and
 // a caption moves out of its sent message, claiming its echo. With finalized,
 // only that send's pair is acted on (see finalizedSend). It reports how many
-// pairs changed durable state, how many pairs reconciled a non-failed echo, and
-// whether incoming was one of them.
+// pairs changed durable state and whether incoming was one of them.
 func (r *OutboxRepository) reconcileEchoGroupTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -379,79 +345,47 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	group echoGroup,
 	incoming *echoCandidate,
 	finalized *finalizedSend,
-) (int, int, bool, error) {
-	// The last two columns are the type of the media a media send sent (for
-	// its class) and any failed echo remote ID already attributed to the send
-	// or caption.
-	explicitIncoming := incoming != nil && !incoming.failed && !incoming.unknownStatus
-	repairMode := incoming == nil && finalized == nil
-	var intentQuery string
-	var intentArgs []any
+) (int, bool, error) {
+	// The last column is the type of the media a media send sent, for its
+	// class; a text group's sends and captions have none.
+	intentQuery := `
+		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', m.body, o.state,
+			COALESCE((
+				SELECT oa.mime FROM outbox_attachments AS oa
+				WHERE oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+			), '')
+		FROM outbox AS o
+		JOIN messages AS m ON m.message_id = o.local_message_id
+		WHERE o.account_id = ?
+		  AND m.conversation_id = ?
+		  AND ` + unboundMediaIntentPredicate
+	intentArgs := []any{accountID, group.conversationID}
 	echoPredicate := mediaEchoPredicate
-	if group.media {
-		mediaFilter := unboundMediaIntentPredicate
-		intentArgs = []any{accountID, group.conversationID}
-		switch {
-		case incoming != nil && incoming.failed:
-			mediaFilter = `o.kind = 'media' AND ` + baseUnboundIntentPredicate + ` AND o.failed_echo_remote_id IS NULL`
-		case explicitIncoming:
-			mediaFilter = `o.kind = 'media' AND ` + baseUnboundIntentPredicate + ` AND ` + sendWentOutPredicate + ` AND (o.failed_echo_remote_id IS NULL OR o.failed_echo_remote_id = ?)`
-			intentArgs = append(intentArgs, incoming.remoteMessageID)
-		case repairMode:
-			mediaFilter = `o.kind = 'media' AND ` + baseUnboundIntentPredicate + ` AND ` + sendWentOutPredicate
-		}
-		intentQuery = `
-			SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', m.body, o.state,
-				COALESCE((
-					SELECT oa.mime FROM outbox_attachments AS oa
-					WHERE oa.outbox_id = o.outbox_id AND oa.ordinal = 0
-				), ''),
-				COALESCE(o.failed_echo_remote_id, '')
-			FROM outbox AS o
-			JOIN messages AS m ON m.message_id = o.local_message_id
-			WHERE o.account_id = ?
-			  AND m.conversation_id = ?
-			  AND ` + mediaFilter
-	} else {
-		textFilter := unboundTextIntentPredicate
-		captionFilter := unsplitCaptionPredicate
-		intentArgs = []any{accountID, group.conversationID, group.body}
-		switch {
-		case incoming != nil && incoming.failed:
-			textFilter = `o.kind = 'text' AND ` + baseUnboundIntentPredicate + ` AND o.failed_echo_remote_id IS NULL`
-			captionFilter = `o.kind = 'media' AND m.body <> '' AND o.caption_remote_id IS NULL AND o.state IN ('confirmed', 'uncertain', 'store_failed') AND m.direction = 'outgoing' AND o.failed_caption_remote_id IS NULL`
-		case explicitIncoming:
-			textFilter = `o.kind = 'text' AND ` + baseUnboundIntentPredicate + ` AND ` + sendWentOutPredicate + ` AND (o.failed_echo_remote_id IS NULL OR o.failed_echo_remote_id = ?)`
-			captionFilter = baseUnsplitCaptionPredicate + ` AND (o.failed_caption_remote_id IS NULL OR o.failed_caption_remote_id = ?)`
-			intentArgs = []any{accountID, group.conversationID, group.body, incoming.remoteMessageID, incoming.remoteMessageID}
-		case repairMode:
-			textFilter = `o.kind = 'text' AND ` + baseUnboundIntentPredicate + ` AND ` + sendWentOutPredicate
-			captionFilter = baseUnsplitCaptionPredicate
-		}
+	if !group.media {
 		intentQuery = `
 			SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms,
 				CASE WHEN o.kind = 'media' THEN m.message_id ELSE '' END,
 				CASE WHEN o.kind = 'media' THEN m.body ELSE '' END,
-				o.state, '',
-				CASE WHEN o.kind = 'media' THEN COALESCE(o.failed_caption_remote_id, '') ELSE COALESCE(o.failed_echo_remote_id, '') END
+				o.state, ''
 			FROM outbox AS o
 			JOIN messages AS m ON m.message_id = o.local_message_id
 			WHERE o.account_id = ?
 			  AND m.conversation_id = ?
-			  AND ((m.body = ? AND ` + textFilter + `) OR (` + captionFilter + `))`
+			  AND ((m.body = ? AND ` + unboundTextIntentPredicate + `) OR (` + unsplitCaptionPredicate + `))`
+		intentArgs = append(intentArgs, group.body)
 		echoPredicate = `e.body = ? AND ` + textEchoPredicate
 	}
 	rows, err := tx.QueryContext(ctx, intentQuery, intentArgs...)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("list unbound intents: %w", err)
+		return 0, false, fmt.Errorf("list unbound intents: %w", err)
 	}
 	var intents []echoIntent
 	for rows.Next() {
 		var intent echoIntent
 		var mime string
-		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption, &intent.state, &mime, &intent.failedRemoteID); err != nil {
+		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption, &intent.state, &mime); err != nil {
 			rows.Close()
-			return 0, 0, false, fmt.Errorf("scan unbound intent: %w", err)
+			return 0, false, fmt.Errorf("scan unbound intent: %w", err)
 		}
 		intent.class = mediaClass(mime)
 		if intent.captionOf != "" && captionText(intent.caption) != group.body {
@@ -463,10 +397,10 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		intents = append(intents, intent)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return 0, 0, false, fmt.Errorf("list unbound intents: %w", err)
+		return 0, false, fmt.Errorf("list unbound intents: %w", err)
 	}
 	if len(intents) == 0 {
-		return 0, 0, false, nil
+		return 0, false, nil
 	}
 	firstSent, lastSent := intents[0].sentAtMS, intents[0].sentAtMS
 	for _, intent := range intents[1:] {
@@ -491,23 +425,15 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	if !group.media {
 		echoArgs = append(echoArgs, group.body)
 	}
-	// Include the echo's stored send status, first attachment MIME, and whether
-	// an outbox send in this conversation already recorded this remote ID as a
-	// failed echo/caption.
+	// The last column is the type of the echo's attachment, for its class; a
+	// text echo has none.
 	rows, err = tx.QueryContext(ctx, `
-		SELECT e.remote_message_id, e.created_at_ms, COALESCE(e.legacy_send_status, ''),
+		SELECT e.remote_message_id, e.created_at_ms,
 			COALESCE((
 				SELECT a.mime FROM message_attachments AS a
 				WHERE a.message_id = e.message_id
 				ORDER BY a.ordinal LIMIT 1
-			), ''),
-			EXISTS (
-				SELECT 1 FROM outbox AS ofe
-				JOIN messages AS mfe ON mfe.message_id = ofe.local_message_id
-				WHERE ofe.account_id = e.account_id
-				  AND (ofe.failed_echo_remote_id = e.remote_message_id OR ofe.failed_caption_remote_id = e.remote_message_id)
-				  AND mfe.conversation_id = e.conversation_id
-			)
+			), '')
 		FROM messages AS e
 		WHERE e.account_id = ?
 		  AND e.conversation_id = ?
@@ -528,61 +454,31 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		  )
 	`, echoArgs...)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("list echo rows: %w", err)
+		return 0, false, fmt.Errorf("list echo rows: %w", err)
 	}
 	var echoes []echoCandidate
 	incomingIsRow := false
 	for rows.Next() {
 		var echo echoCandidate
-		var legacySendStatus, mime string
-		var failedClaimed bool
-		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &legacySendStatus, &mime, &failedClaimed); err != nil {
+		var mime string
+		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &mime); err != nil {
 			rows.Close()
-			return 0, 0, false, fmt.Errorf("scan echo row: %w", err)
-		}
-		isIncomingRow := incoming != nil && echo.remoteMessageID == incoming.remoteMessageID
-		if isIncomingRow {
-			incomingIsRow = true
-		}
-		isFailedRow := bridge.IsFailedSendStatus(legacySendStatus)
-		if isIncomingRow && incoming.unknownStatus && (isFailedRow || failedClaimed) {
-			continue
-		}
-		if isFailedRow {
-			if isIncomingRow && !incoming.failed && !incoming.unknownStatus {
-				// Phone retried the failed message and sent an explicit
-				// non-failed status; keep the original receipt time (seenAtMS).
-				echo.failed = false
-				echo.occurredAtMS = incoming.occurredAtMS
-				echo.class = mediaClass(mime)
-				if echo.class == "" {
-					echo.class = incoming.class
-				}
-				echoes = append(echoes, echo)
-				continue
-			}
-			if failedClaimed {
-				continue
-			}
-			echo.failed = true
-			echo.class = mediaClass(mime)
-			echoes = append(echoes, echo)
-			continue
-		}
-		if failedClaimed && !(isIncomingRow && !incoming.failed && !incoming.unknownStatus) && !repairMode {
-			continue
+			return 0, false, fmt.Errorf("scan echo row: %w", err)
 		}
 		echo.class = mediaClass(mime)
+		if incoming != nil && echo.remoteMessageID == incoming.remoteMessageID {
+			incomingIsRow = true
+		}
 		echoes = append(echoes, echo)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return 0, 0, false, fmt.Errorf("list echo rows: %w", err)
+		return 0, false, fmt.Errorf("list echo rows: %w", err)
 	}
 	if incoming != nil && !incomingIsRow && stampFitsSeen(incoming.occurredAtMS, incoming.seenAtMS) {
 		// Not yet a row: either new, or a status re-delivery of a message
 		// already bound to an intent (whose row then holds this remote ID),
-		// or of a caption echo or failed echo already claimed whose own row has
-		// not projected yet.
+		// or of a caption echo already claimed whose own row has not
+		// projected yet.
 		var bound int
 		err := tx.QueryRowContext(ctx, `
 			SELECT 1 FROM messages
@@ -590,97 +486,54 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 			UNION ALL
 			SELECT 1 FROM outbox AS oc
 			JOIN messages AS mc ON mc.message_id = oc.local_message_id
-			WHERE oc.account_id = ?
-			  AND mc.conversation_id = ?
-			  AND (oc.caption_remote_id = ? OR oc.failed_echo_remote_id = ? OR oc.failed_caption_remote_id = ?)
+			WHERE oc.account_id = ? AND oc.caption_remote_id = ? AND mc.conversation_id = ?
 			LIMIT 1
 		`, accountID, group.conversationID, incoming.remoteMessageID,
-			accountID, group.conversationID, incoming.remoteMessageID, incoming.remoteMessageID, incoming.remoteMessageID).Scan(&bound)
+			accountID, incoming.remoteMessageID, group.conversationID).Scan(&bound)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			echoes = append(echoes, *incoming)
 		case err != nil:
-			return 0, 0, false, fmt.Errorf("read incoming echo row: %w", err)
+			return 0, false, fmt.Errorf("read incoming echo row: %w", err)
 		}
 	}
 
 	changed := 0
-	reconciled := 0
 	incomingMatched := false
 	for _, pair := range pairEchoes(intents, echoes) {
 		if finalized != nil && (pair.intent.transportRequestID != finalized.requestID || pair.echo.seenAtMS < finalized.calledAtMS) {
 			continue
 		}
-		didChange, didReconcile, err := r.applyEchoPairTx(ctx, tx, accountID, group, pair)
+		applied, err := r.applyEchoPairTx(ctx, tx, accountID, group, pair)
 		if err != nil {
-			return 0, 0, false, err
+			return 0, false, err
 		}
-		if didChange {
+		if applied {
 			changed++
-		}
-		if didReconcile {
-			reconciled++
 			if incoming != nil && pair.echo.remoteMessageID == incoming.remoteMessageID {
 				incomingMatched = true
 			}
 		}
 	}
-	return changed, reconciled, incomingMatched, nil
+	return changed, incomingMatched, nil
 }
 
 // applyEchoPairTx acts on one pair and reports whether it changed durable
-// state and whether it reconciled a non-failed echo. A failed echo is recorded
-// on its send/caption so future phone sends never steal it. A non-failed send
-// is reconciled to its echo, which merges any echo row into the send's local
-// row (repointLocalMessage); an uncertain media send still awaiting its
-// caption's echo is only bound to its image's (bindUncertainMediaTx). A caption
-// is split from its media send's local row (splitCaptionTx); the echo keeps
-// its own row, or projects as one.
+// state. A send is reconciled to its echo, which merges any echo row into the
+// send's local row (repointLocalMessage); an uncertain media send still
+// awaiting its caption's echo is only bound to its image's
+// (bindUncertainMediaTx). A caption is split from its media send's local row
+// (splitCaptionTx); the echo keeps its own row, or projects as one.
 func (r *OutboxRepository) applyEchoPairTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
 	group echoGroup,
 	pair echoPair,
-) (bool, bool, error) {
-	if pair.echo.failed {
-		if pair.intent.captionOf == "" {
-			res, err := tx.ExecContext(ctx, `
-				UPDATE outbox
-				SET failed_echo_remote_id = ?
-				WHERE outbox_id = ?
-				  AND failed_echo_remote_id IS NULL
-				  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
-			`, pair.echo.remoteMessageID, pair.intent.outboxID)
-			if err != nil {
-				return false, false, fmt.Errorf("record failed echo %q on outbox item %q: %w", pair.echo.remoteMessageID, pair.intent.outboxID, err)
-			}
-			affected, err := res.RowsAffected()
-			if err != nil {
-				return false, false, fmt.Errorf("read failed echo rows affected for %q: %w", pair.intent.outboxID, err)
-			}
-			return affected > 0, false, nil
-		}
-		res, err := tx.ExecContext(ctx, `
-			UPDATE outbox
-			SET failed_caption_remote_id = ?
-			WHERE outbox_id = ?
-			  AND failed_caption_remote_id IS NULL
-			  AND caption_remote_id IS NULL
-		`, pair.echo.remoteMessageID, pair.intent.outboxID)
-		if err != nil {
-			return false, false, fmt.Errorf("record failed caption echo %q on outbox item %q: %w", pair.echo.remoteMessageID, pair.intent.outboxID, err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return false, false, fmt.Errorf("read failed caption echo rows affected for %q: %w", pair.intent.outboxID, err)
-		}
-		return affected > 0, false, nil
-	}
+) (bool, error) {
 	if pair.intent.captionOf == "" {
 		if pair.intent.awaitsCaption() {
-			applied, err := r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
-			return applied, applied, err
+			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
 		}
 		confirmedAtMS := pair.echo.occurredAtMS
 		if confirmedAtMS <= 0 {
@@ -690,20 +543,18 @@ func (r *OutboxRepository) applyEchoPairTx(
 			AccountID:          accountID,
 			TransportRequestID: pair.intent.transportRequestID,
 			ResultRemoteID:     pair.echo.remoteMessageID,
-			Status:             "OUTGOING_COMPLETE",
 			ConfirmedAtMS:      confirmedAtMS,
 		})
 		if err != nil {
-			return false, false, err
+			return false, err
 		}
-		reconciled := outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched
-		return reconciled, reconciled, nil
+		return outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched, nil
 	}
 	nowMS, err := r.nowMS("split caption")
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	applied, err := r.splitCaptionTx(
+	return r.splitCaptionTx(
 		ctx,
 		tx,
 		nowMS,
@@ -712,7 +563,6 @@ func (r *OutboxRepository) applyEchoPairTx(
 		pair.intent.caption,
 		pair.echo.remoteMessageID,
 	)
-	return applied, applied, err
 }
 
 // bindUncertainMediaTx binds the uncertain media send transportRequestID to
@@ -740,7 +590,6 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	err = tx.QueryRowContext(ctx, `
 		UPDATE outbox
 		SET result_remote_id = ?,
-			failed_echo_remote_id = NULL,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE account_id = ?
 		  AND transport_request_id = ?
@@ -803,8 +652,7 @@ func (r *OutboxRepository) splitCaptionTx(
 	}
 	result, err = tx.ExecContext(ctx, `
 		UPDATE outbox
-		SET caption_remote_id = ?,
-			failed_caption_remote_id = NULL
+		SET caption_remote_id = ?
 		WHERE outbox_id = ? AND caption_remote_id IS NULL
 	`, echoRemoteID, outboxID)
 	if err != nil {
@@ -865,9 +713,6 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 			return "", fmt.Errorf("reconcile caption echo: %s is empty", check.name)
 		}
 	}
-	if bridge.IsFailedSendStatus(req.Status) {
-		return ReconcileOutcomeNoop, nil
-	}
 
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -876,21 +721,18 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	defer tx.Rollback()
 
 	var (
-		outboxID            string
-		conversationID      string
-		state               OutboxState
-		claimed             sql.NullString
-		failedCaptionEchoID sql.NullString
-		messageID           string
-		localConversationID string
-		body                string
+		outboxID  string
+		state     OutboxState
+		claimed   sql.NullString
+		messageID string
+		body      string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT o.outbox_id, o.conversation_id, o.state, o.caption_remote_id, o.failed_caption_remote_id, m.message_id, m.conversation_id, m.body
+		SELECT o.outbox_id, o.state, o.caption_remote_id, m.message_id, m.body
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ? AND o.transport_request_id = ? AND o.kind = 'media'
-	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &conversationID, &state, &claimed, &failedCaptionEchoID, &messageID, &localConversationID, &body)
+	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &claimed, &messageID, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
 	}
@@ -899,18 +741,6 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	}
 	if claimed.Valid {
 		return ReconcileOutcomeNoop, nil
-	}
-	if bridge.IsUnknownSendStatus(req.Status) {
-		if failedCaptionEchoID.Valid && failedCaptionEchoID.String == req.ResultRemoteID {
-			return ReconcileOutcomeNoop, nil
-		}
-		storedFailed, serr := hasStoredFailedEchoStatusTx(ctx, tx, req.AccountID, localConversationID, conversationID, req.ResultRemoteID)
-		if serr != nil {
-			return "", fmt.Errorf("reconcile caption echo: check stored failure: %w", serr)
-		}
-		if storedFailed {
-			return ReconcileOutcomeNoop, nil
-		}
 	}
 	switch state {
 	case OutboxConfirmed, OutboxUncertain, OutboxStoreFailed:
@@ -975,49 +805,23 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 	if req.Media && strings.TrimSpace(req.Body) != "" {
 		return ReconcileOutcomeNotFound, nil
 	}
-	failed := bridge.IsFailedSendStatus(req.Status)
-	unknownStatus := bridge.IsUnknownSendStatus(req.Status)
-	explicitSuccess := !failed && !unknownStatus
 
 	// Most outgoing frames (sent from the phone, or status re-deliveries of a
 	// bound send) have no unbound send to pair with: answer them from a read,
 	// without taking the write lock.
 	// A text send is found by its body; an unsplit caption by its captionText,
 	// which SQL cannot compute, so it is checked here.
-	var findQuery string
-	var findArgs []any
-	if req.Media {
-		mediaFilter := unboundMediaIntentPredicate
-		findArgs = []any{req.AccountID, req.RemoteConversationID}
-		switch {
-		case failed:
-			mediaFilter = `o.kind = 'media' AND ` + baseUnboundIntentPredicate + ` AND o.failed_echo_remote_id IS NULL`
-		case explicitSuccess:
-			mediaFilter = `o.kind = 'media' AND ` + baseUnboundIntentPredicate + ` AND ` + sendWentOutPredicate + ` AND (o.failed_echo_remote_id IS NULL OR o.failed_echo_remote_id = ?)`
-			findArgs = append(findArgs, req.RemoteMessageID)
-		}
-		findQuery = `
-			SELECT m.conversation_id, ''
-			FROM outbox AS o
-			JOIN messages AS m ON m.message_id = o.local_message_id
-			JOIN conversations AS c ON c.conversation_id = m.conversation_id
-			WHERE o.account_id = ?
-			  AND c.remote_conversation_id = ?
-			  AND ` + mediaFilter + `
-			LIMIT 1`
-	} else {
-		textFilter := unboundTextIntentPredicate
-		captionFilter := unsplitCaptionPredicate
-		findArgs = []any{req.AccountID, req.RemoteConversationID, req.Body}
-		switch {
-		case failed:
-			textFilter = `o.kind = 'text' AND ` + baseUnboundIntentPredicate + ` AND o.failed_echo_remote_id IS NULL`
-			captionFilter = `o.kind = 'media' AND m.body <> '' AND o.caption_remote_id IS NULL AND o.state IN ('confirmed', 'uncertain', 'store_failed') AND m.direction = 'outgoing' AND o.failed_caption_remote_id IS NULL`
-		case explicitSuccess:
-			textFilter = `o.kind = 'text' AND ` + baseUnboundIntentPredicate + ` AND ` + sendWentOutPredicate + ` AND (o.failed_echo_remote_id IS NULL OR o.failed_echo_remote_id = ?)`
-			captionFilter = baseUnsplitCaptionPredicate + ` AND (o.failed_caption_remote_id IS NULL OR o.failed_caption_remote_id = ?)`
-			findArgs = []any{req.AccountID, req.RemoteConversationID, req.Body, req.RemoteMessageID, req.RemoteMessageID}
-		}
+	findQuery := `
+		SELECT m.conversation_id, ''
+		FROM outbox AS o
+		JOIN messages AS m ON m.message_id = o.local_message_id
+		JOIN conversations AS c ON c.conversation_id = m.conversation_id
+		WHERE o.account_id = ?
+		  AND c.remote_conversation_id = ?
+		  AND ` + unboundMediaIntentPredicate + `
+		LIMIT 1`
+	findArgs := []any{req.AccountID, req.RemoteConversationID}
+	if !req.Media {
 		findQuery = `
 			SELECT m.conversation_id, CASE WHEN o.kind = 'media' THEN m.body ELSE '' END
 			FROM outbox AS o
@@ -1025,7 +829,8 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 			JOIN conversations AS c ON c.conversation_id = m.conversation_id
 			WHERE o.account_id = ?
 			  AND c.remote_conversation_id = ?
-			  AND ((m.body = ? AND ` + textFilter + `) OR (` + captionFilter + `))`
+			  AND ((m.body = ? AND ` + unboundTextIntentPredicate + `) OR (` + unsplitCaptionPredicate + `))`
+		findArgs = append(findArgs, req.Body)
 	}
 	group := echoGroup{media: req.Media}
 	if !req.Media {
@@ -1058,13 +863,11 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		return "", fmt.Errorf("reconcile uncorrelated echo: begin transaction: %w", err)
 	}
 	defer tx.Rollback()
-	changed, _, incomingMatched, err := r.reconcileEchoGroupTx(ctx, tx, req.AccountID, group, &echoCandidate{
+	changed, incomingMatched, err := r.reconcileEchoGroupTx(ctx, tx, req.AccountID, group, &echoCandidate{
 		remoteMessageID: req.RemoteMessageID,
 		seenAtMS:        req.SeenAtMS,
 		occurredAtMS:    req.OccurredAtMS,
 		class:           mediaClass(req.MIME),
-		failed:          failed,
-		unknownStatus:   unknownStatus,
 	}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reconcile uncorrelated echo: %w", err)
@@ -1125,7 +928,7 @@ func (r *OutboxRepository) PairStoredMediaEchoes(
 		return 0, fmt.Errorf("pair stored media echoes of %q: begin transaction: %w", outboxID, err)
 	}
 	defer tx.Rollback()
-	changed, reconciled, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, echoGroup{
+	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, echoGroup{
 		conversationID: conversationID,
 		media:          true,
 	}, nil, &finalizedSend{
@@ -1141,7 +944,7 @@ func (r *OutboxRepository) PairStoredMediaEchoes(
 			return 0, fmt.Errorf("pair stored media echoes of %q: commit: %w", outboxID, err)
 		}
 	}
-	return reconciled, nil
+	return changed, nil
 }
 
 // EchoDuplicateRepairReport counts what RepairUncorrelatedEchoDuplicates saw.
@@ -1186,40 +989,14 @@ func (r *OutboxRepository) RepairUncorrelatedEchoDuplicates(ctx context.Context)
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE a.bridge_key = 'google_messages'
 		  AND m.body <> ''
-		  AND (
-			(o.kind = 'text' AND `+baseUnboundIntentPredicate+` AND `+sendWentOutPredicate+`
-			 AND (o.failed_echo_remote_id IS NULL OR EXISTS (
-				SELECT 1 FROM messages AS fe
-				WHERE fe.account_id = o.account_id
-				  AND fe.conversation_id = m.conversation_id
-				  AND fe.remote_message_id = o.failed_echo_remote_id
-				  AND fe.legacy_send_status IS NULL
-			 )))
-			OR (`+baseUnsplitCaptionPredicate+`
-			 AND (o.failed_caption_remote_id IS NULL OR EXISTS (
-				SELECT 1 FROM messages AS fe
-				WHERE fe.account_id = o.account_id
-				  AND fe.conversation_id = m.conversation_id
-				  AND fe.remote_message_id = o.failed_caption_remote_id
-				  AND fe.legacy_send_status IS NULL
-			 )))
-		  )
+		  AND ((`+unboundTextIntentPredicate+`) OR (`+unsplitCaptionPredicate+`))
 		UNION
 		SELECT DISTINCT o.account_id, m.conversation_id, 2, ''
 		FROM outbox AS o
 		JOIN accounts AS a ON a.account_id = o.account_id
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE a.bridge_key = 'google_messages'
-		  AND o.kind = 'media'
-		  AND `+baseUnboundIntentPredicate+`
-		  AND `+sendWentOutPredicate+`
-		  AND (o.failed_echo_remote_id IS NULL OR EXISTS (
-			SELECT 1 FROM messages AS fe
-			WHERE fe.account_id = o.account_id
-			  AND fe.conversation_id = m.conversation_id
-			  AND fe.remote_message_id = o.failed_echo_remote_id
-			  AND fe.legacy_send_status IS NULL
-		  ))`)
+		  AND `+unboundMediaIntentPredicate)
 	if err != nil {
 		return report, fmt.Errorf("repair echo duplicates: list groups: %w", err)
 	}
@@ -1272,7 +1049,7 @@ func (r *OutboxRepository) repairEchoGroup(ctx context.Context, accountID string
 		return 0, fmt.Errorf("repair echo duplicates in %q: begin transaction: %w", group.conversationID, err)
 	}
 	defer tx.Rollback()
-	changed, reconciled, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, group, nil, nil)
+	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, group, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("repair echo duplicates in %q: %w", group.conversationID, err)
 	}
@@ -1281,7 +1058,7 @@ func (r *OutboxRepository) repairEchoGroup(ctx context.Context, accountID string
 			return 0, fmt.Errorf("repair echo duplicates in %q: commit: %w", group.conversationID, err)
 		}
 	}
-	return reconciled, nil
+	return changed, nil
 }
 
 // BackfillOutgoingMediaAttachments gives each sent media message that has no

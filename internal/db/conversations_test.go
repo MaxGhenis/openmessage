@@ -1568,3 +1568,127 @@ func TestApplyConversationSnapshotSpamMoveAfterHostClockProjector(t *testing.T) 
 		t.Fatalf("LastMessageTS/US regressed = (%d, %d), want (5000, 5000000)", got.LastMessageTS, got.LastMessageUS)
 	}
 }
+
+func TestApplyConversationSnapshotPhoneLastMessageUSAndStaleCheck(t *testing.T) {
+	store := newTestStore(t)
+
+	// Case 1: Pre-existing row with phone_last_message_us=0 compares against last_message_us
+	// and does not raise phone_last_message_us from a rejected stale snapshot.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:     "zero-phone-us",
+		Name:               "ZeroPhoneUS",
+		LastMessageTS:      3000,
+		LastMessageUS:      3_000_000,
+		PhoneLastMessageUS: 0,
+		Tab:                TabInbox,
+	}); err != nil {
+		t.Fatalf("seed zero-phone-us: %v", err)
+	}
+	for _, snap := range []struct {
+		ts         int64
+		restricted bool
+	}{
+		{ts: 2000, restricted: false},
+		{ts: 2500, restricted: true},
+	} {
+		if err := store.ApplyConversationSnapshot(&Conversation{
+			ConversationID:    "zero-phone-us",
+			Name:              "ZeroPhoneUS",
+			LastMessageTS:     snap.ts,
+			LastMessageUS:     snap.ts * 1000,
+			Tab:               TabArchive,
+			KeepArchived:      true,
+			RestrictedFolder:  snap.restricted,
+			FolderStatusKnown: true,
+		}); err != nil {
+			t.Fatalf("ApplyConversationSnapshot(%d): %v", snap.ts, err)
+		}
+		got, err := store.GetConversation("zero-phone-us")
+		if err != nil {
+			t.Fatalf("GetConversation: %v", err)
+		}
+		if got.Tab != TabInbox || got.KeepArchived || got.RestrictedFolder || got.PhoneLastMessageUS != 0 {
+			t.Fatalf("stale snapshot %d modified zero-phone-us: %+v", snap.ts, got)
+		}
+	}
+
+	// Case 2: Snapshot at 1000 followed by live Google message with content at 3000
+	// raises phone_last_message_us to 3000000 so a late KEEP_ARCHIVED/Spam snapshot at 2000 is rejected.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "live-phone-us",
+		Name:              "LivePhoneUS",
+		LastMessageTS:     1000,
+		LastMessageUS:     1_000_000,
+		Tab:               TabInbox,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed live-phone-us: %v", err)
+	}
+	// Contentless Google frame at 4000 must NOT raise phone_last_message_us.
+	if _, err := store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+		MessageID:      "contentless-4000",
+		ConversationID: "live-phone-us",
+		Body:           "",
+		TimestampMS:    4000,
+		TimestampUS:    4_000_000,
+		Status:         "INCOMING_COMPLETE",
+		SourcePlatform: "sms",
+	}, "", MessageStoreOptions{AdvanceRecency: true}); err != nil {
+		t.Fatalf("store contentless: %v", err)
+	}
+	if got, _ := store.GetConversation("live-phone-us"); got.PhoneLastMessageUS != 1_000_000 {
+		t.Fatalf("contentless message raised PhoneLastMessageUS = %d, want 1000000", got.PhoneLastMessageUS)
+	}
+
+	// Live Google message with content at 3000 raises phone_last_message_us to 3000000.
+	if _, err := store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+		MessageID:      "content-3000",
+		ConversationID: "live-phone-us",
+		Body:           "hello from phone",
+		TimestampMS:    3000,
+		TimestampUS:    3_000_000,
+		Status:         "INCOMING_COMPLETE",
+		SourcePlatform: "sms",
+	}, "", MessageStoreOptions{AdvanceRecency: true}); err != nil {
+		t.Fatalf("store content 3000: %v", err)
+	}
+	if got, _ := store.GetConversation("live-phone-us"); got.PhoneLastMessageUS != 3_000_000 {
+		t.Fatalf("PhoneLastMessageUS after content = %d, want 3000000", got.PhoneLastMessageUS)
+	}
+
+	// Late KEEP_ARCHIVED and Spam snapshots from 2000 (< 3000) are rejected.
+	for _, restricted := range []bool{false, true} {
+		if err := store.ApplyConversationSnapshot(&Conversation{
+			ConversationID:    "live-phone-us",
+			Name:              "LivePhoneUS",
+			LastMessageTS:     2000,
+			LastMessageUS:     2_000_000,
+			Tab:               TabArchive,
+			KeepArchived:      true,
+			RestrictedFolder:  restricted,
+			FolderStatusKnown: true,
+		}); err != nil {
+			t.Fatalf("late snapshot 2000 (restricted=%v): %v", restricted, err)
+		}
+		got, _ := store.GetConversation("live-phone-us")
+		if got.Tab != TabInbox || got.KeepArchived || got.RestrictedFolder || got.PhoneLastMessageUS != 3_000_000 {
+			t.Fatalf("late snapshot 2000 moved/mutated live-phone-us: %+v", got)
+		}
+	}
+
+	// Newer snapshot at 3500 (>= 3000) is accepted and raises phone_last_message_us.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "live-phone-us",
+		Name:              "LivePhoneUS",
+		LastMessageTS:     3500,
+		LastMessageUS:     3_500_000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("newer snapshot 3500: %v", err)
+	}
+	if got, _ := store.GetConversation("live-phone-us"); got.Tab != TabArchive || !got.KeepArchived || got.PhoneLastMessageUS != 3_500_000 {
+		t.Fatalf("newer snapshot 3500 = %+v, want TabArchive KeepArchived PhoneLastMessageUS=3500000", got)
+	}
+}

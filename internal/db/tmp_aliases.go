@@ -1062,8 +1062,18 @@ func (s *Store) StoreGoogleMessageAndReconcileWithOptions(m *Message, wireTmpID 
 			return nil, err
 		}
 	}
+	if MessageHasContent(m) {
+		if msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS); msgUS > 0 {
+			if _, err := tx.Exec(
+				`UPDATE conversations SET phone_last_message_us = MAX(phone_last_message_us, ?) WHERE conversation_id = ?`,
+				msgUS, m.ConversationID,
+			); err != nil {
+				return nil, err
+			}
+		}
+	}
 
-	nowMS := time.Now().UnixMilli()
+	nowMS := s.nowMS()
 	if checkReconcile {
 		if err := s.reconcileGoogleMessageTx(tx, m, wireTmpID, state, beforeMsg, nowMS, res); err != nil {
 			return nil, err
@@ -1073,7 +1083,7 @@ func (s *Store) StoreGoogleMessageAndReconcileWithOptions(m *Message, wireTmpID 
 	matchedLocalPlaceholder := len(res.DeletedPlaceholderIDs) > 0 || res.MatchedAlias || res.MatchedFallback
 	shouldUnarchive := false
 	if !(m.IsFromMe && matchedLocalPlaceholder) {
-		shouldUnarchive, err = shouldUnarchiveOnMessageTx(tx, m, opts, beforeMsg, wireTmpID, GoogleV2PlaceholderID(wireTmpID))
+		shouldUnarchive, err = shouldUnarchiveOnMessageTx(tx, nowMS, m, opts, beforeMsg, wireTmpID, GoogleV2PlaceholderID(wireTmpID))
 		if err != nil {
 			return nil, err
 		}
@@ -1361,7 +1371,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 			// if another send owns resultRemoteID, fall through and insert the
 			// V2 placeholder so the legacy thread does not lose the send.
 			if claimed {
-				unarchive, uerr := computeProjectedOutgoingUnarchiveForModeTx(tx, m, outboxID, sendWallTS, allowUnarchive, true, prefixedID, bareRequestID)
+				unarchive, uerr := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID)
 				if uerr != nil {
 					return GoogleV2ProjectionResult{}, uerr
 				}
@@ -1406,7 +1416,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 			return GoogleV2ProjectionResult{}, rerr
 		}
 		if resolved {
-			unarchive, uerr := computeProjectedOutgoingUnarchiveForModeTx(tx, m, outboxID, sendWallTS, allowUnarchive, true, prefixedID, bareRequestID)
+			unarchive, uerr := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID)
 			if uerr != nil {
 				return GoogleV2ProjectionResult{}, uerr
 			}
@@ -1498,14 +1508,7 @@ func shouldSuppressUnarchiveForStoredEchoTx(tx *sql.Tx, m *Message, echoID strin
 	if echoMsg.ConversationID != m.ConversationID || !echoMsg.IsFromMe || (plat != "" && plat != "sms") {
 		return false, nil
 	}
-	if strings.HasPrefix(strings.TrimSpace(echoMsg.Status), "OUTGOING_FAILED") {
-		return true, nil
-	}
-	conv, err := getConversationTx(tx, m.ConversationID)
-	if err != nil {
-		return false, err
-	}
-	return lockedByFolderLock(conv, echoMsg.TimestampMS, echoMsg.TimestampUS), nil
+	return strings.HasPrefix(strings.TrimSpace(echoMsg.Status), "OUTGOING_FAILED"), nil
 }
 
 func (s *Store) resolveOutOfOrderGoogleEchoTx(tx *sql.Tx, m *Message, wireTmpID string) (string, bool, error) {

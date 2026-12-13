@@ -69,7 +69,6 @@ type MessageEvent struct {
 	ClientRequestID      string // self-echo/outbox correlation
 	Sender               IdentityRef
 	Direction            string
-	Status               string // transport message status when provided (e.g. Google OUTGOING_FAILED_*)
 	Body                 string
 	Attachments          []Attachment
 	ReplyToRemoteID      string
@@ -218,13 +217,6 @@ const (
 	WhatsAppEditWindow = 15 * time.Minute
 	SignalEditWindow   = 24 * time.Hour
 )
-
-// IsUnknownSendStatus reports whether a message frame carries no concrete
-// send status (empty, "unknown", or "STATUS_UNKNOWN").
-func IsUnknownSendStatus(status string) bool {
-	s := strings.ToUpper(strings.TrimSpace(status))
-	return s == "" || s == "UNKNOWN" || s == "STATUS_UNKNOWN"
-}
 
 // IsFailedSendStatus reports whether a message send status represents a
 // terminal failure or cancellation.

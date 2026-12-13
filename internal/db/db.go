@@ -83,7 +83,6 @@ type Conversation struct {
 	KeepArchived         bool   `json:"-"`                           // remote KEEP_ARCHIVED/SPAM/BLOCKED/TRASH lock suppresses passive auto-unarchive
 	RestrictedFolder     bool   `json:"-"`                           // remote SPAM/BLOCKED/TRASH/DELETED/CROSS_COUNTRY lock also suppresses outgoing unarchive
 	FolderLockUS         int64  `json:"-"`                           // snapshot microsecond timestamp when keep_archived/restricted_folder lock was set
-	FolderLockWallTS     int64  `json:"-"`                           // host wall-clock ms when keep_archived/restricted_folder lock was set from snapshot
 	ArchivedTS           int64  `json:"-"`                           // watermark timestamp when conversation was archived/inserted in archive
 	QualifyingActivityTS int64  `json:"-"`                           // latest timestamp of qualifying non-stub incoming/outgoing message activity
 	ArchivedUS           int64  `json:"-"`                           // microsecond-precision archive watermark when available
@@ -590,7 +589,6 @@ func (s *Store) migrate() error {
 		keep_archived INTEGER NOT NULL DEFAULT 0,
 		restricted_folder INTEGER NOT NULL DEFAULT 0,
 		folder_lock_us INTEGER NOT NULL DEFAULT 0,
-		folder_lock_wall_ts INTEGER NOT NULL DEFAULT 0,
 		archived_ts INTEGER NOT NULL DEFAULT 0,
 		qualifying_activity_ts INTEGER NOT NULL DEFAULT 0,
 		archived_us INTEGER NOT NULL DEFAULT 0,
@@ -744,7 +742,6 @@ func (s *Store) migrate() error {
 		{"conversations", "keep_archived", "ALTER TABLE conversations ADD COLUMN keep_archived INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "restricted_folder", "ALTER TABLE conversations ADD COLUMN restricted_folder INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "folder_lock_us", "ALTER TABLE conversations ADD COLUMN folder_lock_us INTEGER NOT NULL DEFAULT 0"},
-		{"conversations", "folder_lock_wall_ts", "ALTER TABLE conversations ADD COLUMN folder_lock_wall_ts INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "last_message_us", "ALTER TABLE conversations ADD COLUMN last_message_us INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "phone_last_message_us", "ALTER TABLE conversations ADD COLUMN phone_last_message_us INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "archived_ts", "ALTER TABLE conversations ADD COLUMN archived_ts INTEGER NOT NULL DEFAULT 0"},

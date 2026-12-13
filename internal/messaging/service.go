@@ -967,13 +967,6 @@ func (s *MessageService) ObserveTransportEcho(
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
-		Status:             echo.Status,
-	}
-	if bridge.IsFailedSendStatus(echo.Status) {
-		if err := s.outbox.ObserveFailedEcho(ctx, req); err != nil {
-			return "", fmt.Errorf("observe transport echo: %w", err)
-		}
-		return EchoNoop, nil
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
@@ -1012,7 +1005,6 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 		AccountID:            echo.AccountID,
 		RemoteConversationID: echo.RemoteConversationID,
 		RemoteMessageID:      echo.RemoteMessageID,
-		Status:               echo.Status,
 		Body:                 echo.Body,
 		Media:                echo.Media,
 		MIME:                 echo.MIME,

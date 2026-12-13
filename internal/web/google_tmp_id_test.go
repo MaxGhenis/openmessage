@@ -648,6 +648,8 @@ func TestGoogleLegacySendRespectsArchiveAndFolderLockBeforeAnswer(t *testing.T) 
 		name         string
 		mode         string // "local_archive", "phone_keep_archived", "phone_spam"
 		storeEcho    bool
+		echoAfterArc bool
+		untaggedEcho bool
 		echoStatus   string
 		echoTS       int64
 		wantKeepArch bool
@@ -656,6 +658,7 @@ func TestGoogleLegacySendRespectsArchiveAndFolderLockBeforeAnswer(t *testing.T) 
 		{name: "phone_keep_archived_no_echo", mode: "phone_keep_archived", wantKeepArch: true},
 		{name: "phone_spam_no_echo", mode: "phone_spam", wantKeepArch: true},
 		{name: "local_archive_with_stored_echo", mode: "local_archive", storeEcho: true, echoStatus: "OUTGOING_DELIVERED", echoTS: 2100},
+		{name: "local_archive_untagged_echo_ahead_during_send", mode: "local_archive", storeEcho: true, echoAfterArc: true, untaggedEcho: true, echoStatus: "OUTGOING_DELIVERED", echoTS: 5000},
 		{name: "phone_keep_archived_with_locked_echo", mode: "phone_keep_archived", storeEcho: true, echoStatus: "OUTGOING_DELIVERED", echoTS: 2000, wantKeepArch: true},
 		{name: "phone_keep_archived_with_failed_echo", mode: "phone_keep_archived", storeEcho: true, echoStatus: "OUTGOING_FAILED_GENERIC", echoTS: 2600, wantKeepArch: true},
 	} {
@@ -683,7 +686,11 @@ func TestGoogleLegacySendRespectsArchiveAndFolderLockBeforeAnswer(t *testing.T) 
 
 			gmCli, _ := newMockGoogleWebClientWithHook(t, convID, func(req *gmproto.SendMessageRequest) gmproto.SendMessageResponse_Status {
 				wireTmpID := req.GetTmpID()
-				if tc.storeEcho {
+				storeEcho := func() {
+					echoWireID := wireTmpID
+					if tc.untaggedEcho {
+						echoWireID = ""
+					}
 					if _, err := store.StoreGoogleMessageAndReconcileWithOptions(&db.Message{
 						MessageID:      "canon-echo-" + tc.name,
 						ConversationID: convID,
@@ -693,12 +700,15 @@ func TestGoogleLegacySendRespectsArchiveAndFolderLockBeforeAnswer(t *testing.T) 
 						TimestampMS:    tc.echoTS,
 						TimestampUS:    tc.echoTS * 1000,
 						SourcePlatform: "sms",
-					}, wireTmpID, db.MessageStoreOptions{
+					}, echoWireID, db.MessageStoreOptions{
 						AdvanceRecency: true,
 						AllowUnarchive: true,
 					}); err != nil {
 						t.Errorf("StoreGoogleMessageAndReconcileWithOptions: %v", err)
 					}
+				}
+				if tc.storeEcho && !tc.echoAfterArc {
+					storeEcho()
 				}
 				// Advance store clock before archiving/locking while Google is in flight.
 				clockMS = 2500
@@ -708,11 +718,15 @@ func TestGoogleLegacySendRespectsArchiveAndFolderLockBeforeAnswer(t *testing.T) 
 						t.Errorf("SetConversationTab: %v", err)
 					}
 				case "phone_keep_archived":
+					snapTS := int64(2000)
+					if tc.echoTS > snapTS {
+						snapTS = tc.echoTS
+					}
 					if err := store.ApplyConversationSnapshot(&db.Conversation{
 						ConversationID:    convID,
 						Name:              "SendLock",
-						LastMessageTS:     2000,
-						LastMessageUS:     2_000_000,
+						LastMessageTS:     snapTS,
+						LastMessageUS:     snapTS * 1000,
 						Tab:               db.TabArchive,
 						KeepArchived:      true,
 						FolderStatusKnown: true,
@@ -731,6 +745,13 @@ func TestGoogleLegacySendRespectsArchiveAndFolderLockBeforeAnswer(t *testing.T) 
 						FolderStatusKnown: true,
 					}); err != nil {
 						t.Errorf("ApplyConversationSnapshot(SPAM): %v", err)
+					}
+				}
+				if tc.storeEcho && tc.echoAfterArc {
+					clockMS = 2600
+					storeEcho()
+					if got, err := store.GetConversation(convID); err != nil || got.Tab != db.TabArchive {
+						t.Errorf("after echo during in-flight send tab = %q (err=%v), want %q", got.Tab, err, db.TabArchive)
 					}
 				}
 				clockMS = 5000

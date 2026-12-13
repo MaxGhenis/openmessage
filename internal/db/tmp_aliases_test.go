@@ -2496,8 +2496,6 @@ func TestProjectGoogleV2OutgoingMessageAtNotifiesEventsOnKeepArchivedUnarchiveEc
 				LastMessageUS:     1_000_000,
 				SourcePlatform:    "sms",
 				Tab:               TabArchive,
-				KeepArchived:      true,
-				FolderLockUS:      1_000_000,
 				ArchivedTS:        1000,
 				ArchivedUS:        1_000_000,
 				FolderStatusKnown: true,
@@ -2505,8 +2503,8 @@ func TestProjectGoogleV2OutgoingMessageAtNotifiesEventsOnKeepArchivedUnarchiveEc
 				t.Fatalf("UpsertConversation: %v", err)
 			}
 
-			// Phone echo arrives before v2 projector runs (via StoreGoogleMessageAndReconcileWithOptions
-			// on a KEEP_ARCHIVED thread, leaving tab=archive and keep_archived=1 with QualifyingActivityUS updated).
+			// Phone echo arrives before v2 projector runs (stored with AllowUnarchive=false,
+			// leaving tab=archive with QualifyingActivityUS updated).
 			echoID := "canon-echo-first-" + tc.name
 			if tc.resultRemoteID != "" {
 				echoID = tc.resultRemoteID
@@ -2522,7 +2520,7 @@ func TestProjectGoogleV2OutgoingMessageAtNotifiesEventsOnKeepArchivedUnarchiveEc
 				SourcePlatform: "sms",
 			}, "", MessageStoreOptions{
 				AdvanceRecency: true,
-				AllowUnarchive: true,
+				AllowUnarchive: false,
 			}); err != nil {
 				t.Fatalf("StoreGoogleMessageAndReconcileWithOptions(echo): %v", err)
 			}
@@ -2719,8 +2717,8 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 			if err != nil {
 				t.Fatalf("GetConversation: %v", err)
 			}
-			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != snapLastUS || conv.FolderLockWallTS != tc.snapWallTS {
-				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=%d FolderLockWallTS=%d", conv, snapLastUS, tc.snapWallTS)
+			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != snapLastUS {
+				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=%d", conv, snapLastUS)
 			}
 		})
 	}

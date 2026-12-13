@@ -256,55 +256,6 @@ func TestI01WorkerRoutesGenericEchoNotFoundAndProjects(t *testing.T) {
 	i01AssertNoPending(t, harness.messages)
 }
 
-func TestI01WorkerPassesMessageStatusToObserveTransportEcho(t *testing.T) {
-	recorder := &i01EchoRecorder{outcome: messaging.EchoNoop}
-	const (
-		clientRequestID = "req-failed-echo"
-		remoteMessageID = "remote-failed-echo"
-	)
-	decoder := i01DecoderFunc(func(
-		_ context.Context,
-		_ bridge.RawIngressRecord,
-	) ([]bridge.Event, error) {
-		events := i01OutgoingMessageEvents(remoteMessageID, "failed echo body", clientRequestID)
-		events[0].Message.Status = "OUTGOING_FAILED_GENERIC"
-		return events, nil
-	})
-	harness := i01NewHarness(t, decoder, recorder)
-	i01StartWorker(t, harness.worker)
-
-	i01MustAppend(t, harness.sink, i01IngressRecord(
-		"echo:remote-failed-echo",
-		[]byte("failed-echo-frame"),
-	))
-	i01WaitFor(t, "failed echo route and projection", func() bool {
-		snapshot := harness.counters.Snapshot(i01AccountID)
-		if len(recorder.snapshot()) != 1 || snapshot.EchoNoop != 1 || snapshot.Projected != 1 {
-			return false
-		}
-		_, err := i01GetMessage(harness.messages, remoteMessageID)
-		return err == nil
-	})
-
-	calls := recorder.snapshot()
-	want := messaging.TransportEcho{
-		AccountID:          i01AccountID,
-		TransportRequestID: clientRequestID,
-		RemoteMessageID:    remoteMessageID,
-		Status:             "OUTGOING_FAILED_GENERIC",
-	}
-	if len(calls) != 1 || calls[0] != want {
-		t.Fatalf("ObserveTransportEcho calls = %+v, want %+v", calls, want)
-	}
-	stored, err := i01GetMessage(harness.messages, remoteMessageID)
-	if err != nil {
-		t.Fatalf("GetMessageByRemote(%q): %v", remoteMessageID, err)
-	}
-	if stored.LegacySendStatus == nil || *stored.LegacySendStatus != "OUTGOING_FAILED_GENERIC" {
-		t.Fatalf("stored LegacySendStatus = %v, want OUTGOING_FAILED_GENERIC", stored.LegacySendStatus)
-	}
-}
-
 func TestI01WorkerStartupDrainsDurableFramesAfterCrash(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "store.sqlite3")

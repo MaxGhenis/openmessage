@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 // MessageDirection is the persisted direction of a normalized message.
@@ -55,13 +53,10 @@ type Message struct {
 	Body             string
 	ReplyToRemoteID  *string
 	LegacySendStatus *string
-	// PreserveFailedSendStatus tells upsertMessage not to clear an existing
-	// failed legacy_send_status when this frame carries no status or unknown.
-	PreserveFailedSendStatus bool
-	State                    MessageState
-	OccurredAtMS             int64
-	CreatedAtMS              int64
-	UpdatedAtMS              int64
+	State            MessageState
+	OccurredAtMS     int64
+	CreatedAtMS      int64
+	UpdatedAtMS      int64
 }
 
 // SearchQuery narrows a bounded message-body LIKE query. Zero values leave a
@@ -581,7 +576,7 @@ func (r *MessageRepository) ImportMessage(
 	if err := keepSentCaption(ctx, tx, &message); err != nil {
 		return fmt.Errorf("import message %q: %w", message.MessageID, err)
 	}
-	if err := r.upsertMessage(ctx, tx, &message, nowMS); err != nil {
+	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
@@ -765,7 +760,7 @@ func (r *MessageRepository) ProjectMessage(
 		// Execute the same SQLite write inside the transaction that will be
 		// rolled back. This keeps SQLite authoritative for orphan/cross-account
 		// validation even when the source inbox has already been processed.
-		if err := r.upsertMessage(ctx, tx, &message, processedAtMS.Int64); err != nil {
+		if err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
 			return err
 		}
 		if !naturalKeyExists || !sameProjectedMessage(existing, message) {
@@ -786,7 +781,7 @@ func (r *MessageRepository) ProjectMessage(
 	if err != nil {
 		return err
 	}
-	if err := r.upsertMessage(ctx, tx, &message, nowMS); err != nil {
+	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
@@ -845,12 +840,9 @@ func (r *MessageRepository) ProjectMessage(
 func (r *MessageRepository) upsertMessage(
 	ctx context.Context,
 	tx *sql.Tx,
-	message *Message,
+	message Message,
 	nowMS int64,
 ) error {
-	if err := preserveFailedSendStatus(ctx, tx, message); err != nil {
-		return fmt.Errorf("upsert message %q: %w", message.MessageID, err)
-	}
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
@@ -904,38 +896,7 @@ func (r *MessageRepository) upsertMessage(
 		nowMS,
 		nowMS,
 	); err != nil {
-		return r.mapMessageWriteError(ctx, tx, *message, err)
-	}
-	return nil
-}
-
-func preserveFailedSendStatus(ctx context.Context, tx *sql.Tx, message *Message) error {
-	if message == nil || !message.PreserveFailedSendStatus || nullableTrimmedString(message.LegacySendStatus) != nil {
-		return nil
-	}
-	var (
-		existingDirection MessageDirection
-		existingStatus    sql.NullString
-	)
-	err := tx.QueryRowContext(ctx, `
-		SELECT direction, legacy_send_status
-		FROM messages
-		WHERE account_id = ?
-		  AND conversation_id = ?
-		  AND remote_message_id = ?
-	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&existingDirection, &existingStatus)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read existing send status for %q: %w", message.RemoteMessageID, err)
-	}
-	if existingStatus.Valid && bridge.IsFailedSendStatus(existingStatus.String) {
-		status := existingStatus.String
-		message.LegacySendStatus = &status
-		if existingDirection == MessageDirectionOutgoing && message.SenderIdentityID == nil {
-			message.Direction = MessageDirectionOutgoing
-		}
+		return r.mapMessageWriteError(ctx, tx, message, err)
 	}
 	return nil
 }

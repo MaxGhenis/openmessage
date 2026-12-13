@@ -40,10 +40,19 @@ type MessageStoreOptions struct {
 var ErrMessageNotFound = errors.New("message not found")
 
 const (
-	MaxTranscriptBytes      = 64 << 10
-	MaxTranscriptModelBytes = 128
-	sequenceMessageIngest   = "message_ingest"
+	MaxTranscriptBytes                     = 64 << 10
+	MaxTranscriptModelBytes                = 128
+	sequenceMessageIngest                  = "message_ingest"
+	localArchiveGoogleEchoSuppressWindowMS = int64(time.Minute / time.Millisecond)
 )
+
+func isOwnGoogleMessage(m *Message) bool {
+	if m == nil || !m.IsFromMe {
+		return false
+	}
+	plat := strings.TrimSpace(m.SourcePlatform)
+	return plat == "" || strings.EqualFold(plat, "sms")
+}
 
 func currentSequenceTx(tx *sql.Tx, name string) (int64, error) {
 	var val int64
@@ -224,7 +233,7 @@ func effectiveTimestampUS(ms, us int64) int64 {
 	return ms * 1000
 }
 
-func shouldUnarchiveOnMessageTx(tx *sql.Tx, m *Message, opts MessageStoreOptions, existingMsg *Message, extraIgnoreIDs ...string) (bool, error) {
+func shouldUnarchiveOnMessageTx(tx *sql.Tx, storeWallTS int64, m *Message, opts MessageStoreOptions, existingMsg *Message, extraIgnoreIDs ...string) (bool, error) {
 	if m == nil {
 		return false, nil
 	}
@@ -261,6 +270,12 @@ func shouldUnarchiveOnMessageTx(tx *sql.Tx, m *Message, opts MessageStoreOptions
 		conv.KeepArchived ||
 		conv.RestrictedFolder ||
 		strings.EqualFold(strings.TrimSpace(conv.NotificationMode), NotificationModeMuted) {
+		return false, nil
+	}
+	if isOwnGoogleMessage(m) &&
+		conv.ArchivedWallTS > 0 &&
+		storeWallTS > 0 &&
+		storeWallTS < conv.ArchivedWallTS+localArchiveGoogleEchoSuppressWindowMS {
 		return false, nil
 	}
 	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
@@ -322,7 +337,7 @@ func storeMessageAtomicTx(s *Store, tx *sql.Tx, m *Message, opts MessageStoreOpt
 		if err != nil {
 			return false, err
 		}
-		shouldUnarchive, err = shouldUnarchiveOnMessageTx(tx, m, opts, existingMsg)
+		shouldUnarchive, err = shouldUnarchiveOnMessageTx(tx, s.nowMS(), m, opts, existingMsg)
 		if err != nil {
 			return false, err
 		}
@@ -781,10 +796,6 @@ func (s *Store) RecordProjectedOutgoingMessageAt(m *Message, outboxID string, se
 }
 
 func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string, sendWallTS int64, allowUnarchive bool, candidateIDs ...string) (bool, error) {
-	return computeProjectedOutgoingUnarchiveForModeTx(tx, m, outboxID, sendWallTS, allowUnarchive, false, candidateIDs...)
-}
-
-func computeProjectedOutgoingUnarchiveForModeTx(tx *sql.Tx, m *Message, outboxID string, sendWallTS int64, allowUnarchive, hasStoredEcho bool, candidateIDs ...string) (bool, error) {
 	firstProjection := true
 	if trimmedID := strings.TrimSpace(outboxID); trimmedID != "" {
 		res, err := tx.Exec(`INSERT OR IGNORE INTO v2_projected_outbox (outbox_id) VALUES (?)`, trimmedID)
@@ -828,14 +839,10 @@ func computeProjectedOutgoingUnarchiveForModeTx(tx *sql.Tx, m *Message, outboxID
 	if m.TimestampUS <= 0 && m.TimestampMS > 0 {
 		beforeBaseline = m.TimestampMS < archivedUS/1000 || m.TimestampMS < qualifyingUS/1000
 	}
-	folderLockedBySendWall := lockedByFolderLockWall(conv, sendWallTS)
-	if hasStoredEcho {
-		folderLockedBySendWall = conv.FolderLockWallTS > 0 && sendWallTS > 0 && (conv.KeepArchived || conv.RestrictedFolder) && sendWallTS <= conv.FolderLockWallTS
-	}
 	if m.TimestampMS < conv.LastMessageTS ||
 		beforeBaseline ||
-		lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) ||
-		folderLockedBySendWall ||
+		conv.KeepArchived ||
+		conv.RestrictedFolder ||
 		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
 		return false, nil
 	}
@@ -891,49 +898,13 @@ func computeLegacyOutgoingUnarchiveTx(tx *sql.Tx, m *Message, sendWallTS int64, 
 	if conv == nil {
 		return true, nil
 	}
-	if conv.RestrictedFolder {
+	if conv.KeepArchived || conv.RestrictedFolder {
 		return false, nil
 	}
-	if sendWallTS > 0 {
-		if conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS {
-			return false, nil
-		}
-		if storedEchoID != "" {
-			if conv.FolderLockWallTS > 0 {
-				if (conv.KeepArchived || conv.RestrictedFolder) && sendWallTS <= conv.FolderLockWallTS {
-					return false, nil
-				}
-			} else if lockedByFolderLock(conv, sendWallTS, 0) {
-				return false, nil
-			}
-		} else if lockedByFolderLockWall(conv, sendWallTS) {
-			return false, nil
-		}
-	}
-	if storedEchoID == "" && lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) {
+	if sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS {
 		return false, nil
 	}
 	return true, nil
-}
-
-func lockedByFolderLock(conv *Conversation, tsMS, tsUS int64) bool {
-	if conv == nil || (!conv.KeepArchived && !conv.RestrictedFolder) || conv.FolderLockUS <= 0 {
-		return false
-	}
-	if tsUS <= 0 && tsMS > 0 {
-		return tsMS <= conv.FolderLockUS/1000
-	}
-	return effectiveTimestampUS(tsMS, tsUS) <= conv.FolderLockUS
-}
-
-func lockedByFolderLockWall(conv *Conversation, sendWallTS int64) bool {
-	if conv == nil || (!conv.KeepArchived && !conv.RestrictedFolder) || sendWallTS <= 0 {
-		return false
-	}
-	if conv.FolderLockWallTS > 0 && sendWallTS <= conv.FolderLockWallTS {
-		return true
-	}
-	return lockedByFolderLock(conv, sendWallTS, 0)
 }
 
 func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool) (bool, error) {
@@ -948,9 +919,10 @@ func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool)
 				SELECT 1 FROM conversations
 				WHERE conversation_id = ?
 				  AND restricted_folder = 0
-				  AND (tab = ? OR (tab IN (?, ?) AND (keep_archived != 0 OR folder_lock_us != 0 OR folder_lock_wall_ts != 0)))
+				  AND keep_archived = 0
+				  AND tab = ?
 			)`,
-			m.ConversationID, TabArchive, TabArchive, TabInbox,
+			m.ConversationID, TabArchive,
 		).Scan(&folderChanged); err != nil {
 			return false, err
 		}
@@ -960,12 +932,9 @@ func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool)
 			     last_message_us = CASE WHEN last_message_us < ? THEN ? ELSE last_message_us END,
 			     qualifying_activity_ts = CASE WHEN qualifying_activity_ts < ? THEN ? ELSE qualifying_activity_ts END,
 			     qualifying_activity_us = CASE WHEN qualifying_activity_us < ? THEN ? ELSE qualifying_activity_us END,
-			     tab = CASE WHEN tab = ? AND restricted_folder = 0 THEN ? ELSE tab END,
-			     keep_archived = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE keep_archived END,
-			     folder_lock_us = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE folder_lock_us END,
-			     folder_lock_wall_ts = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE folder_lock_wall_ts END
+			     tab = CASE WHEN tab = ? AND restricted_folder = 0 AND keep_archived = 0 THEN ? ELSE tab END
 			 WHERE conversation_id = ?`,
-			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, m.ConversationID,
+			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, TabArchive, TabInbox, m.ConversationID,
 		)
 		return folderChanged && err == nil, err
 	}
