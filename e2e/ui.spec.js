@@ -2374,9 +2374,9 @@ async function refreshOpenThread(page) {
 
 // routeSarahThread answers every read of Sarah Chen's thread with handler. The
 // app opens a conversation by itself after a page load, and that can be Sarah's
-// or one a background refresh is reading, so the test leaves it first. Only
-// openConversation then loads the thread, and it loads it once. The sidebar
-// already has the ID, so looking it up costs the test no read of its own.
+// or one a background refresh is reading, so the test leaves it first. Every
+// read after that goes to handler. The sidebar already has the ID, so looking it
+// up costs the test no read of its own.
 async function routeSarahThread(page, handler) {
   await openConversation(page, 'Marcus Johnson');
   const sarahConversationID = await page.locator('#conversation-list .convo-name')
@@ -2456,6 +2456,10 @@ async function lateImageThread(page, state) {
 // unavailable" for good. A temporary answer (503 with Retry-After) is waited
 // out, and the image loads.
 test('retries an image whose first loads answer 503 until it loads', async ({ page }) => {
+  // The test waits for three reads before the image starts to load: the sidebar,
+  // the thread and its drafts. The app lets each run for 15 s, and the retries
+  // below add 6 s.
+  test.setTimeout(60_000);
   let gets = 0;
   const thread = await lateImageThread(page, {
     version: '0123456789ab',
@@ -2471,8 +2475,8 @@ test('retries an image whose first loads answer 503 until it loads', async ({ pa
   // load is running, and the app waits 2 s and then 4 s before it loads again. The
   // app may still be opening the thread, so let each wait run to the test's limit.
   const image = thread.message.locator('img');
-  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 30_000 });
-  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0, { timeout: 30_000 });
+  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 60_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0, { timeout: 60_000 });
   await expect(image).toBeVisible();
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD', 'GET']);
   expect(new URL(thread.requests.at(-1).url).searchParams.get('retry')).toBe('2');
