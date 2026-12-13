@@ -1254,6 +1254,63 @@ html, body {
   gap: 6px;
 }
 
+.messages-pane-wrap {
+  position: relative;
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scroll-to-bottom-btn {
+  position: absolute;
+  right: 18px;
+  bottom: 14px;
+  z-index: 25;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-glass);
+  color: var(--text-primary);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.scroll-to-bottom-btn[hidden] {
+  display: none;
+}
+
+.scroll-to-bottom-btn:hover,
+.scroll-to-bottom-btn:focus-visible {
+  background: var(--bg-elevated);
+  border-color: var(--border-accent);
+  color: var(--accent-strong);
+  transform: translateY(-1px);
+}
+
+.scroll-to-bottom-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.scroll-to-bottom-btn:active {
+  transform: translateY(0);
+}
+
+.scroll-to-bottom-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
 .messages-area::-webkit-scrollbar { width: 4px; }
 .messages-area::-webkit-scrollbar-track { background: transparent; }
 .messages-area::-webkit-scrollbar-thumb {
@@ -6510,7 +6567,21 @@ body::after {
       </div>
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
-    <div class="messages-area" id="messages-area" style="display:none"></div>
+    <div class="messages-pane-wrap" id="messages-pane-wrap" style="display:none">
+      <div class="messages-area" id="messages-area" style="display:none"></div>
+      <button
+        type="button"
+        class="scroll-to-bottom-btn"
+        id="scroll-to-bottom-btn"
+        aria-label="Scroll to latest messages"
+        title="Scroll to bottom"
+        hidden
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"/>
+        </svg>
+      </button>
+    </div>
     <div class="compose-accessories" id="compose-accessories">
       <div class="reply-indicator" id="reply-indicator">
         <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
@@ -6853,7 +6924,9 @@ body::after {
   const $threadSearchClear = document.getElementById('thread-search-clear');
   const $threadSearchResults = document.getElementById('thread-search-results');
   const $contactPopover = document.getElementById('contact-popover');
+  const $messagesPaneWrap = document.getElementById('messages-pane-wrap');
   const $messagesArea = document.getElementById('messages-area');
+  const $scrollToBottomBtn = document.getElementById('scroll-to-bottom-btn');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
@@ -12448,6 +12521,7 @@ body::after {
     // Show chat UI
     $emptyState.style.display = 'none';
     $chatHeader.style.display = 'flex';
+    if ($messagesPaneWrap) $messagesPaneWrap.style.display = 'flex';
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
@@ -12590,6 +12664,7 @@ body::after {
       threadSearchAnchorMessageID = '';
     }
     clearThreadFeedback();
+    syncScrollToBottomButton();
   }
 
   function renderThreadPlaceholder(message, modifier = '') {
@@ -12601,6 +12676,7 @@ body::after {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToBottomButton();
   }
 
   function threadDistanceFromBottom() {
@@ -12611,6 +12687,39 @@ body::after {
   function isThreadNearBottom(threshold = THREAD_BOTTOM_THRESHOLD_PX) {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
+  }
+
+  function shouldShowScrollToBottomButton() {
+    if (!$scrollToBottomBtn || !$messagesArea || !activeConvoId) return false;
+    if ($messagesArea.style.display === 'none') return false;
+    if (threadSearchMode === 'centered') return true;
+    if (!loadedMessages.length) return false;
+    if (lastRenderedWindowEnd < loadedMessages.length) return true;
+    const maxScrollTop = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
+    if (maxScrollTop <= 2) return false;
+    return !isThreadNearBottom();
+  }
+
+  function syncScrollToBottomButton() {
+    if (!$scrollToBottomBtn) return;
+    $scrollToBottomBtn.hidden = !shouldShowScrollToBottomButton();
+  }
+
+  async function jumpThreadToEnd() {
+    if (!activeConvoId || !$messagesArea) return;
+    if (threadSearchMode === 'centered') {
+      await clearThreadSearch({ restoreLatest: true });
+      syncScrollToBottomButton();
+      return;
+    }
+    holdThreadBottomFollow();
+    if (lastRenderedWindowEnd < loadedMessages.length) {
+      renderLoadedMessages({ stickToBottom: true });
+    } else {
+      scrollThreadToBottom(true);
+      scheduleThreadBottomScroll(true);
+    }
+    syncScrollToBottomButton();
   }
 
   function syncThreadBottomFollowState() {
@@ -12645,6 +12754,7 @@ body::after {
       lastNode.scrollIntoView({block: 'end'});
     }
     $messagesArea.scrollTop = $messagesArea.scrollHeight;
+    syncScrollToBottomButton();
   }
 
   function scheduleThreadBottomScroll(forceFollow = false) {
@@ -12671,6 +12781,7 @@ body::after {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        syncScrollToBottomButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -12686,6 +12797,7 @@ body::after {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        syncScrollToBottomButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -13772,6 +13884,7 @@ body::after {
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
       }
+      syncScrollToBottomButton();
       return;
     }
     lastThreadSignature = sig;
@@ -14040,6 +14153,7 @@ body::after {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    syncScrollToBottomButton();
   }
 
   function olderMessagesURL(convoId, beforeTS, beforeID) {
@@ -14697,6 +14811,7 @@ body::after {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToBottomButton();
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -14709,6 +14824,12 @@ body::after {
       shiftThreadRenderWindow(THREAD_RENDER_WINDOW_STEP);
     }
   });
+
+  if ($scrollToBottomBtn) {
+    $scrollToBottomBtn.addEventListener('click', () => {
+      jumpThreadToEnd();
+    });
+  }
 
   ['wheel', 'touchstart', 'touchmove'].forEach((eventName) => {
     $messagesArea.addEventListener(eventName, () => {
@@ -19971,6 +20092,7 @@ body::after {
     syncSidebarSelectionState();
     $emptyState.style.display = '';
     $chatHeader.style.display = 'none';
+    if ($messagesPaneWrap) $messagesPaneWrap.style.display = 'none';
     $messagesArea.style.display = 'none';
     $composeBar.style.display = 'none';
     if (pendingBottomScrollFrame) {
