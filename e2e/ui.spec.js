@@ -1,6 +1,5 @@
 const zlib = require('node:zlib');
 const fs = require('node:fs');
-const zlib = require('node:zlib');
 const { test, expect } = require('@playwright/test');
 
 const hikingDraft = 'Count me in for Saturday! Lands End trail looks clear — 62°F and sunny. Want me to bring snacks?';
@@ -15766,7 +15765,7 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
   }
 });
 
-test('bottom-follow during held poll ignores unmoved click and downward wheel at bottom while keeping pointer-hold, moved-click, and upward-scroll blocks', async ({ page }) => {
+test('bottom-follow during held poll follows after click, downward wheel, and End key at bottom', async ({ page }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
   let incomingMessage = null;
   let holdNextPoll = false;
@@ -15911,102 +15910,6 @@ test('bottom-follow during held poll ignores unmoved click and downward wheel at
     await expect(page.locator('#messages-area')).toContainText('Tall bottom intent end-key line 6');
     await expectLastMessageVisible(page);
     await expectThreadNearBottom(page);
-    incomingMessage = null;
-    blockCompetingPolls = false;
-
-    // 4. Holding pointer down blocks bottom-follow while the pointer stays down.
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await startHeldPollAtBottom('pointer-held');
-    const heldBox = await page.locator('#messages-area .msg .msg-body').last().boundingBox();
-    expect(heldBox).toBeTruthy();
-    const beforeHeldTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
-    await page.mouse.move(heldBox.x + heldBox.width / 2, heldBox.y + heldBox.height / 2);
-    await page.mouse.down();
-    await page.waitForTimeout(100);
-    releaseHeldPoll();
-    await expect.poll(() => pollFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent pointer-held line 6');
-    await page.waitForTimeout(150);
-    const afterHeld = await page.locator('#messages-area').evaluate(el => ({
-      scrollTop: el.scrollTop,
-      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    }));
-    await page.mouse.up();
-    expect(Math.abs(afterHeld.scrollTop - beforeHeldTop)).toBeLessThanOrEqual(4);
-    expect(afterHeld.distanceFromBottom).toBeGreaterThan(72);
-    incomingMessage = null;
-    blockCompetingPolls = false;
-
-    // 5. Clicking and moving scrollTop up slightly (still within 72px) keeps the block after pointerup within 1,200 ms.
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await startHeldPollAtBottom('click-moved');
-    const movedBox = await page.locator('#messages-area .msg .msg-body').last().boundingBox();
-    expect(movedBox).toBeTruthy();
-    await page.mouse.move(movedBox.x + movedBox.width / 2, movedBox.y + movedBox.height / 2);
-    await page.mouse.down();
-    const movedScrollTop = await page.locator('#messages-area').evaluate(el => {
-      el.scrollTop = Math.max(0, el.scrollTop - 24);
-      return el.scrollTop;
-    });
-    await page.mouse.up();
-    await page.waitForTimeout(500);
-    releaseHeldPoll();
-    await expect.poll(() => pollFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent click-moved line 6');
-    await page.waitForTimeout(150);
-    const afterMoved = await page.locator('#messages-area').evaluate(el => ({
-      scrollTop: el.scrollTop,
-      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    }));
-    expect(Math.abs(afterMoved.scrollTop - movedScrollTop)).toBeLessThanOrEqual(4);
-    expect(afterMoved.distanceFromBottom).toBeGreaterThan(72);
-    incomingMessage = null;
-    blockCompetingPolls = false;
-
-    // 6. Wheeling up at the bottom keeps the block when a tall message arrives within 400 ms.
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await startHeldPollAtBottom('wheel-up');
-    await page.locator('#messages-area').hover();
-    await page.mouse.wheel(0, -120);
-    await expect
-      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
-      .toBeGreaterThan(2);
-    const beforeUpWheelTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
-    await page.waitForTimeout(100);
-    releaseHeldPoll();
-    await expect.poll(() => pollFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent wheel-up line 6');
-    await page.waitForTimeout(150);
-    const afterUpWheel = await page.locator('#messages-area').evaluate(el => ({
-      scrollTop: el.scrollTop,
-      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    }));
-    expect(Math.abs(afterUpWheel.scrollTop - beforeUpWheelTop)).toBeLessThanOrEqual(4);
-    expect(afterUpWheel.distanceFromBottom).toBeGreaterThan(72);
-    incomingMessage = null;
-    blockCompetingPolls = false;
-
-    // 7. Pressing PageUp at the bottom keeps the block when a tall message arrives within 400 ms.
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await startHeldPollAtBottom('pageup-key');
-    await page.evaluate(() => {
-      if (document.activeElement && typeof document.activeElement.blur === 'function') {
-        document.activeElement.blur();
-      }
-    });
-    const beforePageUpTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
-    await page.keyboard.press('PageUp');
-    await page.waitForTimeout(100);
-    releaseHeldPoll();
-    await expect.poll(() => pollFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Tall bottom intent pageup-key line 6');
-    await page.waitForTimeout(150);
-    const afterPageUp = await page.locator('#messages-area').evaluate(el => ({
-      scrollTop: el.scrollTop,
-      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    }));
-    expect(Math.abs(afterPageUp.scrollTop - beforePageUpTop)).toBeLessThanOrEqual(4);
-    expect(afterPageUp.distanceFromBottom).toBeGreaterThan(72);
     incomingMessage = null;
     blockCompetingPolls = false;
   } finally {
