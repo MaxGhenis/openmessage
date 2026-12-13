@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1809,12 +1810,16 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	if _, err := (&SignalDesktop{MyName: "Me"}).ImportFromDB(store); err != nil {
 		t.Fatalf("address-less manual default full ImportFromDB: %v", err)
 	}
-	if _, err := (&SignalDesktop{MyName: "Me", MyAddress: "+15550001111", Incremental: true}).ImportFromDB(store); err != nil {
-		t.Fatalf("incremental polling ImportFromDB: %v", err)
+	incImp := &SignalDesktop{MyName: "Me", MyAddress: "+15550001111", Incremental: true}
+	if _, err := incImp.ImportFromDB(store); err != nil {
+		t.Fatalf("first incremental polling ImportFromDB: %v", err)
+	}
+	if _, err := incImp.ImportFromDB(store); err != nil {
+		t.Fatalf("second incremental polling ImportFromDB: %v", err)
 	}
 	wantLookback := "1700000200000"
-	if !slices.Equal(seenSinceArgs, []string{"0", "0", wantLookback}) {
-		t.Fatalf("seen since args = %v, want [0 0 %s]", seenSinceArgs, wantLookback)
+	if !slices.Equal(seenSinceArgs, []string{"0", "0", "0", wantLookback}) {
+		t.Fatalf("seen since args = %v, want [0 0 0 %s]", seenSinceArgs, wantLookback)
 	}
 }
 
@@ -1944,27 +1949,43 @@ func TestSignalDesktopSkipUnchangedCachesAndInvalidates(t *testing.T) {
 		t.Fatalf("MyAddress change: calls=%d want=5 err=%v", helperCalls, err)
 	}
 
-	// 7. Failed import does not cache state.
+	// 7. Helper failure after copying caches pre-copy fingerprint for 30s poll (RetryFailed=false),
+	// while RetryFailed=true (30m rescan) and file changes still retry.
 	errImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", Incremental: true, SkipUnchanged: true}
 	failNext = true
 	if _, err := errImp.ImportFromDB(store1); err == nil {
 		t.Fatal("expected helper failure")
 	}
 	failNext = false
-	if _, err := errImp.ImportFromDB(store1); err != nil || helperCalls != 7 {
-		t.Fatalf("retry after failure: calls=%d want=7 err=%v", helperCalls, err)
+	if _, err := errImp.ImportFromDB(store1); err != nil || helperCalls != 6 {
+		t.Fatalf("unchanged 30s poll after helper failure should skip: calls=%d want=6 err=%v", helperCalls, err)
 	}
-	if _, err := errImp.ImportFromDB(store1); err != nil || helperCalls != 7 {
-		t.Fatalf("repeat after recovered import should skip: calls=%d want=7 err=%v", helperCalls, err)
+	fullRetryImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", SinceMS: -1, SkipUnchanged: true, RetryFailed: true}
+	failNext = true
+	if _, err := fullRetryImp.ImportFromDB(store1); err == nil {
+		t.Fatal("expected helper failure on fullRetryImp")
+	}
+	failNext = false
+	if _, err := fullRetryImp.ImportFromDB(store1); err != nil || helperCalls != 8 {
+		t.Fatalf("RetryFailed=true should retry after helper failure: calls=%d want=8 err=%v", helperCalls, err)
+	}
+	if err := os.WriteFile(dbPath+"-wal", []byte("wal-v3-after-fail"), 0o600); err != nil {
+		t.Fatalf("update wal: %v", err)
+	}
+	if _, err := errImp.ImportFromDB(store1); err != nil || helperCalls != 9 {
+		t.Fatalf("retry after wal change: calls=%d want=9 err=%v", helperCalls, err)
+	}
+	if _, err := errImp.ImportFromDB(store1); err != nil || helperCalls != 9 {
+		t.Fatalf("repeat after recovered import should skip: calls=%d want=9 err=%v", helperCalls, err)
 	}
 
 	// 8. SkipUnchanged=false always runs helper.
 	manual := &SignalDesktop{SupportDir: supportDir, MyName: "Me", Incremental: true, SkipUnchanged: false}
-	if _, err := manual.ImportFromDB(store1); err != nil || helperCalls != 8 {
-		t.Fatalf("manual 1st run: calls=%d want=8 err=%v", helperCalls, err)
+	if _, err := manual.ImportFromDB(store1); err != nil || helperCalls != 10 {
+		t.Fatalf("manual 1st run: calls=%d want=10 err=%v", helperCalls, err)
 	}
-	if _, err := manual.ImportFromDB(store1); err != nil || helperCalls != 9 {
-		t.Fatalf("manual 2nd run: calls=%d want=9 err=%v", helperCalls, err)
+	if _, err := manual.ImportFromDB(store1); err != nil || helperCalls != 11 {
+		t.Fatalf("manual 2nd run: calls=%d want=11 err=%v", helperCalls, err)
 	}
 }
 
@@ -3615,5 +3636,579 @@ func TestImportFromDBExplicitDirRequiresPositiveMatchWithResolveAccount(t *testi
 	msgs, err := manualStore.GetMessagesByConversation("signal:+15551234567", 10)
 	if err != nil || len(msgs) != 1 || msgs[0].SenderNumber != "+15550001111" {
 		t.Fatalf("unexpected manual import messages: len=%d err=%v msgs=%+v", len(msgs), err, msgs)
+	}
+}
+
+func TestSignalDesktopMismatchAndCopyFailureSkipPollUntilInvalidated(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("profile discovery test covers linux/darwin paths")
+	}
+	setTestCacheDir(t, t.TempDir())
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	origRetryHook := snapshotRetryHook
+	origAvail := tempDirAvailableBytesFn
+	origUpsertConvo := upsertImportedConversationFn
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+		snapshotRetryHook = origRetryHook
+		tempDirAvailableBytesFn = origAvail
+		upsertImportedConversationFn = origUpsertConvo
+	})
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "test-key", nil }
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+
+	t.Run("two polls after mismatch perform zero copies while account/file/profile changes and 30m retry", func(t *testing.T) {
+		home := t.TempDir()
+		setTestHomeDir(t, home)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("OPENMESSAGES_SIGNAL_DESKTOP_DIR", "")
+
+		var stableDir, betaDir string
+		if runtime.GOOS == "darwin" {
+			stableDir = filepath.Join(home, "Library", "Application Support", "Signal")
+			betaDir = filepath.Join(home, "Library", "Application Support", "Signal Beta")
+		} else {
+			stableDir = filepath.Join(home, ".config", "Signal")
+			betaDir = filepath.Join(home, ".config", "Signal Beta")
+		}
+		if err := os.MkdirAll(filepath.Join(stableDir, "sql"), 0o700); err != nil {
+			t.Fatalf("mkdir stable sql: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(stableDir, "config.json"), []byte(`{"key":"abc"}`), 0o600); err != nil {
+			t.Fatalf("write stable config: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(stableDir, "sql", "db.sqlite"), []byte("stable-db"), 0o600); err != nil {
+			t.Fatalf("write stable db: %v", err)
+		}
+
+		var copyCount int
+		snapshotRetryHook = func(int) { copyCount++ }
+
+		desktopNum := "+15550009999"
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: desktopNum,
+				Conversations: []signalDesktopConversationRow{{
+					ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+				}},
+				Messages: []signalDesktopMessageRow{{
+					ID: "m1", ConversationID: "c1", Type: "incoming", Body: "hi", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567",
+				}},
+			})
+		}
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		pairedAccount := "+15550001111"
+		incImp := &SignalDesktop{
+			MyName:        "Me",
+			Incremental:   true,
+			SkipUnchanged: true,
+			ResolveAccount: func() (string, bool) {
+				return pairedAccount, true
+			},
+		}
+		fullImp := &SignalDesktop{
+			MyName:        "Me",
+			SinceMS:       -1,
+			SkipUnchanged: true,
+			RetryFailed:   true,
+			ResolveAccount: func() (string, bool) {
+				return pairedAccount, true
+			},
+		}
+
+		// Poll 1: mismatch copies once and returns error.
+		if _, err := incImp.ImportFromDB(store); !errors.Is(err, errSignalProfileAccountMismatch) {
+			t.Fatalf("poll 1 err = %v, want errSignalProfileAccountMismatch", err)
+		}
+		if copyCount != 1 {
+			t.Fatalf("copyCount after poll 1 = %d, want 1", copyCount)
+		}
+
+		// Two subsequent 30s polls while unchanged must skip with 0 copies.
+		for poll := 2; poll <= 3; poll++ {
+			res, err := incImp.ImportFromDB(store)
+			if err != nil {
+				t.Fatalf("poll %d err = %v, want nil skip", poll, err)
+			}
+			if res.MessagesImported != 0 {
+				t.Fatalf("poll %d res = %+v, want empty skip", poll, res)
+			}
+			if copyCount != 1 {
+				t.Fatalf("copyCount after poll %d = %d, want 1 (0 new copies)", poll, copyCount)
+			}
+		}
+
+		// 30m rescan (RetryFailed=true) retries every time even while files remain unchanged.
+		if _, err := fullImp.ImportFromDB(store); !errors.Is(err, errSignalProfileAccountMismatch) {
+			t.Fatalf("fullImp 1st err = %v, want mismatch", err)
+		}
+		if _, err := fullImp.ImportFromDB(store); !errors.Is(err, errSignalProfileAccountMismatch) {
+			t.Fatalf("fullImp 2nd err = %v, want mismatch", err)
+		}
+		if copyCount != 3 {
+			t.Fatalf("copyCount after two 30m rescans = %d, want 3", copyCount)
+		}
+
+		// Changing Signal Desktop files invalidates 30s poll cache.
+		if err := os.WriteFile(filepath.Join(stableDir, "sql", "db.sqlite-wal"), []byte("wal-change"), 0o600); err != nil {
+			t.Fatalf("write wal: %v", err)
+		}
+		if _, err := incImp.ImportFromDB(store); !errors.Is(err, errSignalProfileAccountMismatch) {
+			t.Fatalf("poll after file change err = %v, want mismatch", err)
+		}
+		if copyCount != 4 {
+			t.Fatalf("copyCount after file change = %d, want 4", copyCount)
+		}
+
+		// Adding a second profile changes the candidate list and invalidates 30s poll cache.
+		if err := os.MkdirAll(filepath.Join(betaDir, "sql"), 0o700); err != nil {
+			t.Fatalf("mkdir beta sql: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(betaDir, "config.json"), []byte(`{"key":"abc"}`), 0o600); err != nil {
+			t.Fatalf("write beta config: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(betaDir, "sql", "db.sqlite"), []byte("beta-db"), 0o600); err != nil {
+			t.Fatalf("write beta db: %v", err)
+		}
+		if _, err := incImp.ImportFromDB(store); !errors.Is(err, errSignalProfileAccountMismatch) {
+			t.Fatalf("poll after profile list change err = %v, want mismatch", err)
+		}
+		if copyCount != 6 {
+			t.Fatalf("copyCount after profile list change (both profiles tried) = %d, want 6", copyCount)
+		}
+		if _, err := incImp.ImportFromDB(store); err != nil || copyCount != 6 {
+			t.Fatalf("idle poll after multi-profile mismatch should skip: copyCount=%d err=%v", copyCount, err)
+		}
+
+		// Changing OpenMessage paired account invalidates 30s poll cache and imports.
+		pairedAccount = desktopNum
+		res, err := incImp.ImportFromDB(store)
+		if err != nil {
+			t.Fatalf("poll after account change err = %v", err)
+		}
+		if res.MessagesImported != 1 {
+			t.Fatalf("MessagesImported after account match = %d, want 1", res.MessagesImported)
+		}
+		if copyCount != 7 {
+			t.Fatalf("copyCount after account match = %d, want 7", copyCount)
+		}
+	})
+
+	t.Run("mid-copy failure caches pre-copy fingerprint and skips 30s polls until 30m retry", func(t *testing.T) {
+		supportDir := t.TempDir()
+		dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+			t.Fatalf("mkdir sql: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(supportDir, "config.json"), []byte(`{"key":"abc"}`), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if err := os.WriteFile(dbPath, bytes.Repeat([]byte("a"), 256*1024), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+
+		var availCalls int
+		failMidCopy := true
+		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
+			availCalls++
+			// Call 1: resolveSnapshotCopyBudget (enough space). Call 2+: guard.beforeWrite drops below reserve.
+			if failMidCopy && availCalls > 1 && availCalls%2 == 0 {
+				return signalSnapshotMinFreeSpaceReserve / 2, true, nil
+			}
+			return 512 << 20, true, nil
+		}
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{{
+					ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+				}},
+				Messages: []signalDesktopMessageRow{{
+					ID: "m1", ConversationID: "c1", Type: "incoming", Body: "hi", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567",
+				}},
+			})
+		}
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		incImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", Incremental: true, SkipUnchanged: true}
+		fullImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true, RetryFailed: true}
+
+		if _, err := incImp.ImportFromDB(store); err == nil {
+			t.Fatal("expected mid-copy space guard error")
+		}
+		afterFirstFailCalls := availCalls
+		for poll := 2; poll <= 3; poll++ {
+			if _, err := incImp.ImportFromDB(store); err != nil {
+				t.Fatalf("poll %d after mid-copy failure err = %v", poll, err)
+			}
+			if availCalls != afterFirstFailCalls {
+				t.Fatalf("poll %d should skip copy after mid-copy failure: availCalls=%d want=%d", poll, availCalls, afterFirstFailCalls)
+			}
+		}
+
+		// Once disk space recovers, 30m rescan (RetryFailed=true) retries and succeeds even with files unchanged.
+		failMidCopy = false
+		res, err := fullImp.ImportFromDB(store)
+		if err != nil || res.MessagesImported != 1 {
+			t.Fatalf("fullImp after mid-copy failure: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("lock, cancel, and store-write errors still retry on the next 30s poll", func(t *testing.T) {
+		supportDir := t.TempDir()
+		dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+			t.Fatalf("mkdir sql: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(supportDir, "config.json"), []byte(`{"key":"abc"}`), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if err := os.WriteFile(dbPath, []byte("db-bytes"), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		var helperCalls int
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			helperCalls++
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{{
+					ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+				}},
+				Messages: []signalDesktopMessageRow{{
+					ID: "m1", ConversationID: "c1", Type: "incoming", Body: "hi", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567",
+				}},
+			})
+		}
+
+		// 1. Lock error retries on next poll.
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", Incremental: true, SkipUnchanged: true, SkipIfLocked: true}
+		signalDesktopImportLock <- struct{}{}
+		_, err = imp.ImportFromDB(store)
+		<-signalDesktopImportLock
+		if !errors.Is(err, ErrSignalImportLocked) {
+			t.Fatalf("expected ErrSignalImportLocked, got %v", err)
+		}
+
+		// 2. Context cancel retries on next poll.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := imp.ImportFromDBContext(canceledCtx, store); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		// 3. Store-write error (result.Errors non-empty) retries on next poll.
+		failWrite := true
+		upsertImportedConversationFn = func(s *db.Store, c *db.Conversation) error {
+			if failWrite {
+				return errors.New("simulated sqlite write error")
+			}
+			return s.UpsertImportedConversation(c)
+		}
+		res, err := imp.ImportFromDB(store)
+		if err != nil || len(res.Errors) == 0 {
+			t.Fatalf("expected store write error in res.Errors, res=%+v err=%v", res, err)
+		}
+		failWrite = false
+		beforeRetry := helperCalls
+		res, err = imp.ImportFromDB(store)
+		if err != nil || len(res.Errors) != 0 || helperCalls != beforeRetry+1 {
+			t.Fatalf("expected retry after store-write error: res=%+v err=%v calls=%d->%d", res, err, beforeRetry, helperCalls)
+		}
+	})
+}
+
+func TestSignalDesktopLinuxKeyringFailureSkipsPollUntilFilesChange(t *testing.T) {
+	setTestCacheDir(t, t.TempDir())
+	supportDir := t.TempDir()
+	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+	cfgPath := filepath.Join(supportDir, "config.json")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir sql: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("db-bytes"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+
+	wantKey := strings.Repeat("a1", 32)
+	secret := []byte("unlocked-gnome-secret")
+	encHex := encryptSignalTestKey(t, "v11", wantKey, secret, 1)
+	if err := os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+encHex+`","safeStorageBackend":"gnome_libsecret"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	origRetryHook := snapshotRetryHook
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+		snapshotRetryHook = origRetryHook
+	})
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(path string) (string, error) {
+		return signalDesktopSQLKeyForOS("linux", path)
+	}
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+
+	var lookupCalls int
+	keyringLocked := true
+	stubLinuxSecretLookup(t,
+		func(file string) (string, error) {
+			if file == "secret-tool" {
+				return "/usr/bin/secret-tool", nil
+			}
+			return "", errors.New("not found")
+		},
+		func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			lookupCalls++
+			if keyringLocked {
+				return nil, errors.New("keyring locked or prompt cancelled")
+			}
+			return secret, nil
+		},
+	)
+
+	var copyCount int
+	snapshotRetryHook = func(int) { copyCount++ }
+	runSignalDesktopHelper = func(_ context.Context, _, _, key string, _ ...string) ([]byte, error) {
+		if key != wantKey {
+			return nil, fmt.Errorf("unexpected sql key %q", key)
+		}
+		return json.Marshal(signalDesktopExport{
+			SelfNumber: "+15550001111",
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "m1", ConversationID: "c1", Type: "incoming", Body: "unlocked", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567",
+			}},
+		})
+	}
+
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	incImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", Incremental: true, SkipUnchanged: true}
+	fullImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true, RetryFailed: true}
+
+	// Poll 1: fails Linux keyring lookup without copying DB.
+	if _, err := incImp.ImportFromDB(store); err == nil {
+		t.Fatal("expected locked keyring error")
+	}
+	if lookupCalls == 0 || copyCount != 0 {
+		t.Fatalf("unexpected counts after poll 1: lookupCalls=%d copyCount=%d", lookupCalls, copyCount)
+	}
+	afterFirstPoll := lookupCalls
+
+	// Polls 2 & 3 while Signal Desktop files remain unchanged must not call secret-tool again.
+	for poll := 2; poll <= 3; poll++ {
+		if _, err := incImp.ImportFromDB(store); err != nil {
+			t.Fatalf("poll %d err = %v, want nil skip", poll, err)
+		}
+		if lookupCalls != afterFirstPoll {
+			t.Fatalf("poll %d raised keyring lookup again: lookupCalls=%d want=%d", poll, lookupCalls, afterFirstPoll)
+		}
+	}
+
+	// 30m rescan (RetryFailed=true) still retries even when files remain unchanged.
+	if _, err := fullImp.ImportFromDB(store); err == nil {
+		t.Fatal("expected locked keyring error on fullImp 1st")
+	}
+	beforeFullRetry := lookupCalls
+	keyringLocked = false
+	res, err := fullImp.ImportFromDB(store)
+	if err != nil || res.MessagesImported != 1 || lookupCalls == beforeFullRetry {
+		t.Fatalf("fullImp retry after keyring unlock: res=%+v err=%v lookups=%d->%d", res, err, beforeFullRetry, lookupCalls)
+	}
+
+	// Changing Signal Desktop files also wakes the 30s poll back up.
+	if err := os.WriteFile(dbPath+"-wal", []byte("wal-updated"), 0o600); err != nil {
+		t.Fatalf("write wal: %v", err)
+	}
+	beforeFileChange := lookupCalls
+	res, err = incImp.ImportFromDB(store)
+	if err != nil || lookupCalls == beforeFileChange || copyCount == 0 {
+		t.Fatalf("expected 30s poll to retry after file change: res=%+v err=%v lookups=%d->%d copies=%d", res, err, beforeFileChange, lookupCalls, copyCount)
+	}
+}
+
+func TestSignalDesktopFirstPollScansFullHistoryAfterLiveMessage(t *testing.T) {
+	setTestCacheDir(t, t.TempDir())
+	supportDir := t.TempDir()
+	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir sql: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(supportDir, "config.json"), []byte(`{"key":"abc"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("db-bytes"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+	})
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "test-key", nil }
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	// A live Signal message lands right after linking, BEFORE the first 30s poll runs.
+	liveTS := int64(2_000_000)
+	oldHistoryTS := int64(1_000_000) // Well older than liveTS - 5m (1_700_000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551234567", Name: "Alice", SourcePlatform: "signal",
+		LastMessageTS: liveTS, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "signal:live-first", ConversationID: "signal:+15551234567",
+		SenderName: "Alice", SenderNumber: "+15551234567", Body: "live msg",
+		TimestampMS: liveTS, Status: "received", SourcePlatform: "signal", SourceID: "live-first",
+	}); err != nil {
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+
+	var seenSince []string
+	var failOnce bool
+	failOnce = true
+	account := "+15550001111"
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+		sinceArg := args[3]
+		seenSince = append(seenSince, sinceArg)
+		if failOnce {
+			failOnce = false
+			return nil, errors.New("transient export failure")
+		}
+		sinceVal, _ := strconv.ParseInt(sinceArg, 10, 64)
+		var msgs []signalDesktopMessageRow
+		if sinceVal <= oldHistoryTS {
+			msgs = append(msgs, signalDesktopMessageRow{
+				ID: "m-old", ConversationID: "c1", Type: "incoming", Body: "old history",
+				SentAt: oldHistoryTS, ReceivedAt: oldHistoryTS, Source: "+15551234567",
+			})
+		}
+		return json.Marshal(signalDesktopExport{
+			SelfNumber: account,
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: liveTS,
+			}},
+			Messages: msgs,
+		})
+	}
+
+	incImp := &SignalDesktop{
+		SupportDir:    supportDir,
+		MyName:        "Me",
+		Incremental:   true,
+		SkipUnchanged: true,
+		ResolveAccount: func() (string, bool) {
+			return account, true
+		},
+	}
+
+	// Failed attempt does not mark first sync complete.
+	if _, err := incImp.ImportFromDB(store); err == nil {
+		t.Fatal("expected transient export failure")
+	}
+
+	// After DB files update, retry still scans full history ("0") and imports old history.
+	if err := os.WriteFile(dbPath+"-wal", []byte("wal-v1"), 0o600); err != nil {
+		t.Fatalf("write wal: %v", err)
+	}
+	res, err := incImp.ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("first successful poll err = %v", err)
+	}
+	if res.MessagesImported != 1 {
+		t.Fatalf("expected old history imported on first successful poll, got %+v", res)
+	}
+	msgs, listErr := store.GetMessagesByConversation("signal:+15551234567", 10)
+	if listErr != nil || len(msgs) != 2 {
+		t.Fatalf("expected 2 messages (live + old history), got len=%d err=%v", len(msgs), listErr)
+	}
+	var sawOld bool
+	for _, m := range msgs {
+		if m.Body == "old history" && m.TimestampMS == oldHistoryTS {
+			sawOld = true
+		}
+	}
+	if !sawOld {
+		t.Fatalf("expected old history message at %d in store, got %+v", oldHistoryTS, msgs)
+	}
+
+	// Subsequent poll after files change applies the 5-minute lookback window.
+	if err := os.WriteFile(dbPath+"-wal", []byte("wal-v2"), 0o600); err != nil {
+		t.Fatalf("write wal v2: %v", err)
+	}
+	if _, err := incImp.ImportFromDB(store); err != nil {
+		t.Fatalf("second poll err = %v", err)
+	}
+
+	// Linking a different account scans full history ("0") again on its first poll.
+	account = "+15550002222"
+	if _, err := incImp.ImportFromDB(store); err != nil {
+		t.Fatalf("new account first poll err = %v", err)
+	}
+
+	wantSince := []string{"0", "0", strconv.FormatInt(liveTS-5*60*1000, 10), "0"}
+	if !slices.Equal(seenSince, wantSince) {
+		t.Fatalf("seen since args = %v, want %v", seenSince, wantSince)
 	}
 }
