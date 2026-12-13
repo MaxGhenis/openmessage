@@ -234,24 +234,23 @@ func TestIMessageSyncScheduler(t *testing.T) {
 }
 
 func TestLocalImportRunnerPublishesOnMessagesUpdatedOnly(t *testing.T) {
-	var publishes int
-	runner := &localImportRunner{
-		policy:        app.ParseLocalImportPolicy(""),
-		logger:        zerolog.Nop(),
-		signalAccount: func() (string, bool) { return "+15550100100", true },
-		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
-			return &importer.ImportResult{MessagesDuplicate: 1, MessagesUpdated: 1}, nil
-		},
-		importSignalFull: func(account string) (*importer.ImportResult, error) {
-			return &importer.ImportResult{MessagesDuplicate: 1, MessagesUpdated: 1}, nil
-		},
-		publish: func() { publishes++ },
-	}
-
-	runner.safeSyncIncremental()
-	runner.safeSyncSignalFull()
-
-	if publishes != 2 {
-		t.Fatalf("publish calls = %d, want 2 when metadata-only updates occur", publishes)
+	for updated, want := range map[int]int{0: 0, 1: 2} {
+		publishes := 0
+		scan := func(string) (*importer.ImportResult, error) {
+			return &importer.ImportResult{MessagesDuplicate: 1, MessagesUpdated: updated}, nil
+		}
+		runner := &localImportRunner{
+			policy:                  app.ParseLocalImportPolicy(""),
+			logger:                  zerolog.Nop(),
+			signalAccount:           func() (string, bool) { return "+15550100100", true },
+			importSignalIncremental: scan,
+			importSignalFull:        scan,
+			publish:                 func() { publishes++ },
+		}
+		runner.safeSyncIncremental()
+		runner.safeSyncSignalFull()
+		if publishes != want {
+			t.Fatalf("%d messages updated: published %d times, want %d", updated, publishes, want)
+		}
 	}
 }

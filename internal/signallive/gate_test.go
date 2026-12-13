@@ -353,7 +353,7 @@ func TestRepeatedSignalReceivePoisonParksAtThresholdAndCannotAutoRestart(t *test
 		return bridge.Status().Connected
 	})
 	for i := 0; i < receivePoisonLimit; i++ {
-		daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
+		daemon.mustSend(t, daemonReceiveNotification{Exception: realisticSignalGetSenderPoison})
 	}
 	waitForCondition(t, 3*time.Second, func() bool {
 		return bridge.Status().UpgradeRequired
@@ -420,17 +420,17 @@ func TestSignalReceivePoisonConsecutiveCountResetsAfterHealthyReceive(t *testing
 	}
 	<-run.Ready()
 
-	daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
-	daemon.notifCh <- daemonReceiveNotification{
+	daemon.mustSend(t, daemonReceiveNotification{Exception: realisticSignalGetSenderPoison})
+	daemon.mustSend(t, daemonReceiveNotification{
 		Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000000100,"dataMessage":{"timestamp":1700000000100,"message":"healthy"}}}`),
-	}
+	})
 	waitForCondition(t, 2*time.Second, func() bool {
 		msgs, err := store.GetMessagesByConversation("signal:+15557654321", 10)
 		return err == nil && len(msgs) == 1
 	})
 
 	// Second poison notification after a healthy batch must NOT park early.
-	daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
+	daemon.mustSend(t, daemonReceiveNotification{Exception: realisticSignalGetSenderPoison})
 	deadline := time.After(2 * time.Second)
 	for {
 		select {
@@ -449,7 +449,7 @@ postPoisonAlive:
 		t.Fatalf("single poison after healthy receive parked early: %+v", status)
 	}
 
-	daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
+	daemon.mustSend(t, daemonReceiveNotification{Exception: realisticSignalGetSenderPoison})
 	waitForCondition(t, 2*time.Second, func() bool {
 		return bridge.Status().UpgradeRequired
 	})
@@ -789,10 +789,10 @@ func TestReceiveAccountInvalidGlitchDoesNotParkReauth(t *testing.T) {
 	}
 	<-run.Ready()
 
-	daemon.notifCh <- daemonReceiveNotification{Exception: "User +15551230000 is not registered."}
-	daemon.notifCh <- daemonReceiveNotification{
+	daemon.mustSend(t, daemonReceiveNotification{Exception: "User +15551230000 is not registered."})
+	daemon.mustSend(t, daemonReceiveNotification{
 		Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000000101,"dataMessage":{"timestamp":1700000000101,"message":"recovered"}}}`),
-	}
+	})
 	waitForCondition(t, 2*time.Second, func() bool {
 		msgs, err := store.GetMessagesByConversation("signal:+15557654321", 10)
 		return err == nil && len(msgs) == 1
@@ -834,7 +834,7 @@ func TestReceiveAccountInvalidConsecutiveFailuresParkReauth(t *testing.T) {
 	}
 	<-run.Ready()
 	for i := 0; i < receiveAccountInvalidLimit; i++ {
-		daemon.notifCh <- daemonReceiveNotification{Exception: "User +15551230000 is not registered."}
+		daemon.mustSend(t, daemonReceiveNotification{Exception: "User +15551230000 is not registered."})
 	}
 	select {
 	case exit := <-run.Done():

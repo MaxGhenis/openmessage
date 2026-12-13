@@ -286,7 +286,7 @@ func MirrorReplyTarget(
 	if legacyMessageID == "" {
 		return "", fmt.Errorf("%w: message id is empty", ErrReplyTargetUnavailable)
 	}
-	target, err := legacy.ResolveSignalMessageByID(legacyMessageID)
+	target, err := legacy.GetMessageByID(legacyMessageID)
 	if err != nil {
 		return "", fmt.Errorf("load legacy reply target %q: %w", legacyMessageID, err)
 	}
@@ -368,7 +368,7 @@ func MirrorReplyTarget(
 			return "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
 		}
 	} else {
-		remoteMessageID, err = replyRemoteID(legacy, accountID, target)
+		remoteMessageID, err = replyRemoteID(accountID, target)
 		if err != nil {
 			return "", err
 		}
@@ -384,7 +384,7 @@ func MirrorReplyTarget(
 		return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
 	}
 
-	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + target.MessageID))
+	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
 	key := fmt.Sprintf("%x", digest[:])
 	messageID := "legacy-reply:" + key
 	inboxID := "legacy-reply-inbox:" + key
@@ -461,7 +461,7 @@ func MirrorReadCursor(
 	return nil
 }
 
-func replyRemoteID(legacy *db.Store, accountID string, target *db.Message) (string, error) {
+func replyRemoteID(accountID string, target *db.Message) (string, error) {
 	switch accountID {
 	case googleAccountID:
 		if remoteID := strings.TrimSpace(target.MessageID); remoteID != "" && !strings.HasPrefix(remoteID, "tmp_") {
@@ -474,18 +474,6 @@ func replyRemoteID(legacy *db.Store, accountID string, target *db.Message) (stri
 	case signalAccountID:
 		legacyID := strings.TrimSpace(target.MessageID)
 		if strings.HasPrefix(legacyID, "signal:local:") {
-			break
-		}
-		if strings.HasPrefix(legacyID, "signal:sent:") {
-			if legacy != nil && target.TimestampMS > 0 {
-				st, err := legacy.GetSignalSyncState(legacyID)
-				if err != nil {
-					return "", fmt.Errorf("load signal sync state for reply target %q: %w", legacyID, err)
-				}
-				if st != nil && st.SentAtVerified {
-					return legacyID, nil
-				}
-			}
 			break
 		}
 		if strings.HasPrefix(legacyID, "signal:") {

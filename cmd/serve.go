@@ -557,17 +557,15 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		},
 		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
 			return (&importer.SignalDesktop{
-				SignalConfigDir: a.SignalConfigPath,
-				MyName:          identityName,
-				MyAddress:       account,
+				MyName:    identityName,
+				MyAddress: account,
 			}).ImportFromDB(a.Store)
 		},
 		importSignalFull: func(account string) (*importer.ImportResult, error) {
 			return (&importer.SignalDesktop{
-				SignalConfigDir: a.SignalConfigPath,
-				MyName:          strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
-				MyAddress:       account,
-				SinceMS:         -1, // explicit full scan, ignore incremental window
+				MyName:    strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
+				MyAddress: account,
+				SinceMS:   -1, // explicit full scan, ignore incremental window
 			}).ImportFromDB(a.Store)
 		},
 		importIMessage: func() (*importer.ImportResult, error) {

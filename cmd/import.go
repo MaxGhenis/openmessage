@@ -117,10 +117,9 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 		}
 		myAddress := flagValue(args, "--account")
 		imp := &importer.SignalDesktop{
-			SupportDir:      supportDir,
-			SignalConfigDir: a.SignalConfigPath,
-			MyName:          myName,
-			MyAddress:       myAddress,
+			SupportDir: supportDir,
+			MyName:     myName,
+			MyAddress:  myAddress,
 		}
 		if hasFlag(args, "--full") {
 			imp.SinceMS = -1

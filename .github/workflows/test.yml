@@ -50,7 +50,7 @@ jobs:
   go-race:
     name: Go Race
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +60,10 @@ jobs:
           cache: true
 
       - name: Run Go race suite
-        run: go test -race ./...
+        # On a slow runner, internal/ingest and internal/storage/sqlite take
+        # close to or over 10 minutes under -race, and go test stops a
+        # package at its default 10-minute limit (issue #361).
+        run: go test -race -timeout 20m ./...
 
   e2e:
     name: Web E2E

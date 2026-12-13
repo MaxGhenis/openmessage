@@ -16,7 +16,7 @@ type ImportResult struct {
 	ConversationsCreated int
 	ConversationsUpdated int
 	MessagesImported     int
-	MessagesUpdated      int
+	MessagesUpdated      int // stored messages the import changed without adding one
 	MessagesDuplicate    int
 	Errors               []string
 }
