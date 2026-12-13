@@ -2,12 +2,15 @@ package importer
 
 import (
 	"context"
+	"crypto/sha1"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -3337,6 +3340,159 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		afterNamedReact, _ := store.GetMessageByID(editedNoRefID)
 		if afterNamedReact == nil || afterNamedReact.Reactions != `[{"emoji":"❤️","count":2,"actors":["+15551234567","+15559998888"]}]` {
 			t.Fatalf("reactions after Desktop newly names second reactor = %+v, want count=2 with both actors", afterNamedReact)
+		}
+	})
+
+	t.Run("keeps received [Photo] over canonical literal [Photo] caption and keeps same-body edit-time mismatch across two scans", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const literalPhotoTS = int64(1700000910000)
+		const twoScanPhotoTS = int64(1700000920000)
+		const twoScanTextTS = int64(1700000930000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: twoScanTextTS, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// P2 #1: Photo A (received time T, reads "[Photo]") vs Photo B (sent time T, canonical row, Desktop path, literal caption "[Photo]").
+		literalPhotoLocalID, literalPhotoLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", literalPhotoTS, "", true)
+		literalPhotoCanonID := fmt.Sprintf("signal:%d", literalPhotoTS)
+		// P2 #2 (photo): Text A (received time T1, live-edited to "vacation" at T1+5s) vs Photo B (no canonical, "vacation"@T1+10s -> "beach"@T1+20s).
+		twoScanPhotoTextID, twoScanPhotoTextSrc := signalDesktopMessageIDs(convoID, "+15550001111", twoScanPhotoTS, "", true)
+		// P2 #2 (text): Text A (received time T2, live-edited to "vacation" at T2+5s) vs Text B (no canonical, "vacation"@T2+10s -> "beach"@T2+20s).
+		twoScanTextID, twoScanTextSrc := signalDesktopMessageIDs(convoID, "+15550001111", twoScanTextTS, "", true)
+
+		for _, m := range []*db.Message{
+			{
+				MessageID: literalPhotoLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: literalPhotoTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: literalPhotoLocalSrc,
+			},
+			{
+				MessageID: literalPhotoCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: literalPhotoTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:canon-literal-photo", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", literalPhotoTS),
+			},
+			{
+				MessageID: twoScanPhotoTextID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "initial", TimestampMS: twoScanPhotoTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: twoScanPhotoTextSrc,
+			},
+			{
+				MessageID: twoScanTextID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "initial", TimestampMS: twoScanTextTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: twoScanTextSrc,
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		for _, p := range []db.SignalEditParams{
+			{
+				ConversationID: convoID, TargetTimestamp: twoScanPhotoTS, TargetAuthor: "+15550001111",
+				Body: "vacation", EditedAtMS: twoScanPhotoTS + 5000, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			},
+			{
+				ConversationID: convoID, TargetTimestamp: twoScanTextTS, TargetAuthor: "+15550001111",
+				Body: "vacation", EditedAtMS: twoScanTextTS + 5000, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			},
+		} {
+			if _, err := store.ApplySignalEdit(p); err != nil {
+				t.Fatalf("ApplySignalEdit(%d): %v", p.TargetTimestamp, err)
+			}
+		}
+
+		const relLitAtt = "enc/literal-photo.jpg"
+		const relScanPhotoAtt = "enc/two-scan-photo.jpg"
+		supportScan1 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: twoScanTextTS,
+			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-literal-photo-caption", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "[Photo]", SentAt: literalPhotoTS,
+					AttachmentPath: relLitAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+				},
+				{
+					ID: "desktop-two-scan-photo", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "vacation", SentAt: twoScanPhotoTS,
+					AttachmentPath: relScanPhotoAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"vacation","timestamp":%d},{"body":"other","timestamp":%d}]`, twoScanPhotoTS+10000, twoScanPhotoTS),
+				},
+				{
+					ID: "desktop-two-scan-text", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "vacation", SentAt: twoScanTextTS,
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"vacation","timestamp":%d},{"body":"other","timestamp":%d}]`, twoScanTextTS+10000, twoScanTextTS),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportScan1, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(scan 1) = %+v, %v", res, err)
+		}
+
+		// Scan 1 must preserve literalPhotoLocalID and must NOT put T+10s on twoScanPhotoTextID / twoScanTextID.
+		if keptLit, _ := store.GetMessageByID(literalPhotoLocalID); keptLit == nil || keptLit.Body != "[Photo]" {
+			t.Fatalf("photo A deleted/altered by literal [Photo] caption = %+v, want preserved", keptLit)
+		}
+		if stPhotoText, err := store.GetSignalSyncState(twoScanPhotoTextID); err != nil || stPhotoText.LiveEditedAtMS != twoScanPhotoTS+5000 || stPhotoText.SentAtVerified {
+			t.Fatalf("twoScanPhotoTextID state after scan 1 = (%+v, %v), want LiveEditedAtMS=%d SentAtVerified=false", stPhotoText, err, twoScanPhotoTS+5000)
+		}
+		if stText, err := store.GetSignalSyncState(twoScanTextID); err != nil || stText.LiveEditedAtMS != twoScanTextTS+5000 || stText.SentAtVerified {
+			t.Fatalf("twoScanTextID state after scan 1 = (%+v, %v), want LiveEditedAtMS=%d SentAtVerified=false", stText, err, twoScanTextTS+5000)
+		}
+
+		// Scan 2: both B messages now edit from "vacation"@T+10s to "beach"@T+20s.
+		supportScan2 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: twoScanTextTS,
+			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-two-scan-photo", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "beach", SentAt: twoScanPhotoTS,
+					AttachmentPath: relScanPhotoAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"beach","timestamp":%d},{"body":"vacation","timestamp":%d},{"body":"other","timestamp":%d}]`, twoScanPhotoTS+20000, twoScanPhotoTS+10000, twoScanPhotoTS),
+				},
+				{
+					ID: "desktop-two-scan-text", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "beach", SentAt: twoScanTextTS,
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"beach","timestamp":%d},{"body":"vacation","timestamp":%d},{"body":"other","timestamp":%d}]`, twoScanTextTS+20000, twoScanTextTS+10000, twoScanTextTS),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportScan2, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(scan 2) = %+v, %v", res, err)
+		}
+		if gotPhotoText, _ := store.GetMessageByID(twoScanPhotoTextID); gotPhotoText == nil || gotPhotoText.Body != "vacation" {
+			t.Fatalf("twoScanPhotoTextID after scan 2 = %+v, want vacation preserved", gotPhotoText)
+		}
+		if gotText, _ := store.GetMessageByID(twoScanTextID); gotText == nil || gotText.Body != "vacation" {
+			t.Fatalf("twoScanTextID after scan 2 = %+v, want vacation preserved", gotText)
+		}
+		verifiedSentID := func(ts int64) string {
+			sum := sha1.Sum([]byte(strings.Join([]string{"sent", convoID, "me", strconv.FormatInt(ts, 10)}, "\x1f")))
+			return "signal:sent:" + hex.EncodeToString(sum[:])
+		}
+		if gotBeachPhoto, _ := store.GetMessageByID(verifiedSentID(twoScanPhotoTS)); gotBeachPhoto == nil || gotBeachPhoto.Body != "beach" {
+			t.Fatalf("verified beach photo after scan 2 = %+v, want beach", gotBeachPhoto)
+		}
+		if gotBeachText, _ := store.GetMessageByID(verifiedSentID(twoScanTextTS)); gotBeachText == nil || gotBeachText.Body != "beach" {
+			t.Fatalf("verified beach text after scan 2 = %+v, want beach", gotBeachText)
 		}
 	})
 }

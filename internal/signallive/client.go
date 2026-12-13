@@ -3268,10 +3268,15 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		mimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
 		mediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
 	}
+	resolvedTargetAuthor := b.resolveContactAddress(targetAuthor)
+	resolvedAccount := b.resolveContactAddress(account)
+	targetIsFromMe := resolvedTargetAuthor != "" && resolvedAccount != "" &&
+		addressesMatch(normalizeSignalAddress(resolvedTargetAuthor), normalizeSignalAddress(resolvedAccount))
 	_, err := b.store.ApplySignalEdit(db.SignalEditParams{
 		ConversationID:  conversationID,
 		TargetTimestamp: targetTimestamp,
-		TargetAuthor:    b.resolveContactAddress(targetAuthor),
+		TargetAuthor:    resolvedTargetAuthor,
+		TargetIsFromMe:  targetIsFromMe,
 		Body:            dataMessage.displayBody(),
 		BodySynthesized: strings.TrimSpace(dataMessage.Message) == "",
 		MentionsMe:      signalMentionsMe(dataMessage.Mentions, account),
@@ -3463,10 +3468,13 @@ func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReact
 		return nil, nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	return b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor)
+	resolvedAccount := b.resolveContactAddress(account)
+	targetIsFromMe := targetAuthor != "" && resolvedAccount != "" &&
+		addressesMatch(normalizeSignalAddress(targetAuthor), normalizeSignalAddress(resolvedAccount))
+	return b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, targetIsFromMe)
 }
 
-func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string) (*db.Message, error) {
+func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string, targetIsFromMe bool) (*db.Message, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, nil
 	}
@@ -3478,7 +3486,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, err
 	}
-	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, sentAtVerified); target != nil {
+	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, targetIsFromMe, sentAtVerified); target != nil {
 		return target, nil
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
@@ -3490,51 +3498,13 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, sentAtVerified), nil
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, targetIsFromMe, sentAtVerified), nil
 }
 
-func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64, sentAtVerified map[string]bool) *db.Message {
-	if len(messages) == 0 {
-		return nil
-	}
-	var best *db.Message
-	bestDelta := int64(-1)
-	bestAuthorMatch := false
-	bestRank := 6
-	for _, message := range messages {
-		if message == nil {
-			continue
-		}
-		authorMatch := targetAuthor != "" && addressesMatch(normalizeSignalAddress(message.SenderNumber), targetAuthor)
-		if targetAuthor != "" && !authorMatch {
-			continue
-		}
-		delta := absInt64(message.TimestampMS - targetTimestamp)
-		rank := db.SignalMessageTargetRank(message, sentAtVerified[message.MessageID])
-		if best == nil ||
-			delta < bestDelta ||
-			(delta == bestDelta && !bestAuthorMatch && authorMatch) ||
-			(delta == bestDelta && bestAuthorMatch == authorMatch && rank < bestRank) {
-			best = message
-			bestDelta = delta
-			bestAuthorMatch = authorMatch
-			bestRank = rank
-		}
-	}
-	if best != nil || targetAuthor != "" {
-		return best
-	}
-	for _, message := range messages {
-		if message == nil {
-			continue
-		}
-		rank := db.SignalMessageTargetRank(message, sentAtVerified[message.MessageID])
-		if best == nil || rank < bestRank {
-			best = message
-			bestRank = rank
-		}
-	}
-	return best
+func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64, targetIsFromMe bool, sentAtVerified map[string]bool) *db.Message {
+	return db.PickSignalTargetMessage(messages, targetAuthor, targetTimestamp, targetIsFromMe, func(a, b string) bool {
+		return addressesMatch(normalizeSignalAddress(a), b)
+	}, sentAtVerified)
 }
 
 func (b *Bridge) emitStatusChange() {

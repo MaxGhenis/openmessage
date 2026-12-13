@@ -117,7 +117,7 @@ func (s *Store) dedupeSignalMessages() error {
 	}
 	rows.Close()
 
-	if err := mergeSignalDuplicatesIntoWinnersTx(tx, duplicates, winnerIDs, duplicateIDs); err != nil {
+	if err := s.mergeSignalDuplicatesIntoWinnersTx(tx, duplicates, winnerIDs, duplicateIDs); err != nil {
 		return err
 	}
 	if err := retargetSignalMessageReferencesBatchTx(tx, duplicates, winnerIDs); err != nil {
@@ -222,7 +222,7 @@ func loadSignalSyncStatesTx(tx *sql.Tx, ids []string) (map[string]*SignalSyncSta
 	return out, nil
 }
 
-func mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winnerIDs, duplicateIDs []string) error {
+func (s *Store) mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winnerIDs, duplicateIDs []string) error {
 	if len(duplicates) == 0 {
 		return nil
 	}
@@ -273,6 +273,8 @@ func mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winner
 	}
 
 	dirtyWinners := map[string]bool{}
+	dirtyBodyWinners := map[string]bool{}
+	bodyWinnerState := make(map[string]*SignalSyncState, len(winnerIDs))
 	for _, pair := range duplicates {
 		if pair.winnerID == "" || pair.winnerID == pair.dupID {
 			continue
@@ -281,6 +283,25 @@ func mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winner
 		dup := msgsByID[pair.dupID]
 		if winner == nil || dup == nil {
 			continue
+		}
+		dupState := statesByID[pair.dupID]
+		curBodyState, hasBodyState := bodyWinnerState[winner.MessageID]
+		if !hasBodyState {
+			curBodyState = statesByID[winner.MessageID]
+		}
+		dupBeatsWinner := signalPlaceholderBeatsExisting(dupState, curBodyState, dup.Edited, winner.Edited)
+		dupHasEdit := dup.Edited || (dupState != nil && (dupState.EditCount > 0 || dupState.LiveEditedAtMS > 0))
+		if dupHasEdit && !winner.Edited {
+			winner.Edited = true
+			dirtyWinners[winner.MessageID] = true
+		}
+		if (dupBeatsWinner || strings.TrimSpace(winner.Body) == "") && strings.TrimSpace(dup.Body) != "" && dup.Body != winner.Body {
+			winner.Body = dup.Body
+			dirtyWinners[winner.MessageID] = true
+			dirtyBodyWinners[winner.MessageID] = true
+		}
+		if dupBeatsWinner {
+			bodyWinnerState[winner.MessageID] = dupState
 		}
 		if strings.TrimSpace(winner.MediaID) == "" && strings.TrimSpace(dup.MediaID) != "" {
 			winner.MediaID = dup.MediaID
@@ -315,6 +336,17 @@ func mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winner
 		}
 	}
 
+	updateWinner := func(w *Message) error {
+		_, execErr := tx.Exec(`
+			UPDATE messages
+			SET body = ?, edited = ?,
+				media_id = ?, mime_type = ?, decryption_key = ?,
+				reactions = ?, reply_to_id = ?, mentions_me = ?,
+				transcript = ?, transcribed_at = ?, transcript_model = ?
+			WHERE message_id = ?
+		`, w.Body, w.Edited, w.MediaID, w.MimeType, w.DecryptionKey, w.Reactions, w.ReplyToID, w.MentionsMe, w.Transcript, w.TranscribedAtMS, w.TranscriptModel, w.MessageID)
+		return execErr
+	}
 	for _, winnerID := range winnerIDs {
 		if !dirtyWinners[winnerID] {
 			continue
@@ -323,13 +355,21 @@ func mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winner
 		if w == nil {
 			continue
 		}
-		if _, err := tx.Exec(`
-			UPDATE messages
-			SET media_id = ?, mime_type = ?, decryption_key = ?,
-				reactions = ?, reply_to_id = ?, mentions_me = ?,
-				transcript = ?, transcribed_at = ?, transcript_model = ?
-			WHERE message_id = ?
-		`, w.MediaID, w.MimeType, w.DecryptionKey, w.Reactions, w.ReplyToID, w.MentionsMe, w.Transcript, w.TranscribedAtMS, w.TranscriptModel, w.MessageID); err != nil {
+		if dirtyBodyWinners[winnerID] {
+			if err := s.withSearchIndexSyncTx(tx, winnerID, func(existed bool) (bool, error) {
+				if !existed {
+					return false, nil
+				}
+				if err := updateWinner(w); err != nil {
+					return false, err
+				}
+				return true, nil
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := updateWinner(w); err != nil {
 			return err
 		}
 	}
@@ -502,9 +542,7 @@ func preserveSignalCanonicalFieldsFromExisting(dst, existing *Message, existingS
 		dst.MimeType = existing.MimeType
 		dst.DecryptionKey = existing.DecryptionKey
 	}
-	if strings.TrimSpace(dst.Reactions) == "" {
-		dst.Reactions = existing.Reactions
-	} else if strings.TrimSpace(existing.Reactions) != "" {
+	if strings.TrimSpace(existing.Reactions) != "" {
 		dst.Reactions = MergeSignalReactionsJSONByActor(dst.Reactions, existing.Reactions, existingState)
 	}
 	if existing.MentionsMe {
@@ -863,6 +901,8 @@ func mergeSignalSyncStates(base, extra *SignalSyncState, targetID string) *Signa
 	if extra == nil {
 		return out
 	}
+	baseWinsEdit := out.LiveEditedAtMS > extra.LiveEditedAtMS ||
+		(out.LiveEditedAtMS == extra.LiveEditedAtMS && out.EditCount > extra.EditCount)
 	extraWinsEdit := extra.LiveEditedAtMS > out.LiveEditedAtMS ||
 		(extra.LiveEditedAtMS == out.LiveEditedAtMS && extra.EditCount > out.EditCount)
 	if extra.LiveEditedAtMS > out.LiveEditedAtMS {
@@ -874,12 +914,12 @@ func mergeSignalSyncStates(base, extra *SignalSyncState, targetID string) *Signa
 	if extra.SentAtVerified {
 		out.SentAtVerified = true
 	}
-	if !out.BodySynthesizedKnown && extra.BodySynthesizedKnown {
-		out.BodySynthesized = extra.BodySynthesized
-		out.BodySynthesizedKnown = true
-	} else if extraWinsEdit {
+	if extraWinsEdit {
 		out.BodySynthesized = extra.BodySynthesized
 		out.BodySynthesizedKnown = extra.BodySynthesizedKnown
+	} else if !baseWinsEdit && !out.BodySynthesizedKnown && extra.BodySynthesizedKnown {
+		out.BodySynthesized = extra.BodySynthesized
+		out.BodySynthesizedKnown = true
 	}
 	for actorKey, extraMeta := range extra.Reactions {
 		curMeta, ok := out.Reactions[actorKey]
@@ -1343,6 +1383,7 @@ type SignalEditParams struct {
 	ConversationID  string
 	TargetTimestamp int64
 	TargetAuthor    string
+	TargetIsFromMe  bool
 	Body            string
 	BodySynthesized bool
 	MentionsMe      bool
@@ -1353,6 +1394,30 @@ type SignalEditParams struct {
 	WindowMS        int64
 	AddressesMatch  func(a, b string) bool
 	IsReadableMedia func(mediaID string) bool
+}
+
+// SignalMessageHasVerifiedSentTimestamp reports whether m carries a verified
+// Signal sent timestamp rather than a receive-time or unverified local marker.
+func SignalMessageHasVerifiedSentTimestamp(m *Message, sentAtVerified bool) bool {
+	if m == nil || m.TimestampMS <= 0 {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
+		strings.HasPrefix(m.MessageID, "signal:received:") ||
+		strings.HasPrefix(m.MessageID, "signal:missing-edit:") ||
+		strings.HasPrefix(strings.TrimSpace(m.SourceID), "missing-edit:") {
+		return false
+	}
+	if _, ok := parseSignalTimestampMessageID(m.MessageID); ok {
+		return true
+	}
+	if strings.HasPrefix(m.MessageID, "signal:sent:") {
+		return true
+	}
+	if strings.HasPrefix(m.MessageID, "signal:local:") {
+		return sentAtVerified
+	}
+	return true
 }
 
 // SignalMessageTargetRank ranks Signal message rows when multiple messages
@@ -1413,11 +1478,22 @@ func signalSentAtVerifiedMapQuery(q messageQueryRower, messages []*Message) (map
 	return verified, nil
 }
 
-func pickSignalEditTarget(messages []*Message, targetAuthor string, targetTimestamp int64, addressesMatch func(a, b string) bool, sentAtVerified map[string]bool) *Message {
+// PickSignalTargetMessage chooses the best matching target row for a Signal
+// edit or reaction targeting targetAuthor at targetTimestamp.
+func PickSignalTargetMessage(
+	messages []*Message,
+	targetAuthor string,
+	targetTimestamp int64,
+	targetIsFromMe bool,
+	addressesMatch func(a, b string) bool,
+	sentAtVerified map[string]bool,
+) *Message {
 	if len(messages) == 0 {
 		return nil
 	}
 	var best *Message
+	bestExact := false
+	bestUncertain := false
 	bestDelta := int64(-1)
 	bestAuthorMatch := false
 	bestRank := 6
@@ -1425,42 +1501,53 @@ func pickSignalEditTarget(messages []*Message, targetAuthor string, targetTimest
 		if msg == nil {
 			continue
 		}
+		verified := SignalMessageHasVerifiedSentTimestamp(msg, sentAtVerified[msg.MessageID])
 		authorMatch := targetAuthor != "" && addressesMatch != nil && addressesMatch(msg.SenderNumber, targetAuthor)
-		if targetAuthor != "" && !authorMatch {
+		verifiedOutgoingNoSender := targetIsFromMe && msg.IsFromMe && strings.TrimSpace(msg.SenderNumber) == "" && verified
+		if targetAuthor != "" && !authorMatch && !verifiedOutgoingNoSender {
 			continue
 		}
 		delta := msg.TimestampMS - targetTimestamp
 		if delta < 0 {
 			delta = -delta
 		}
+		exact := delta == 0
+		uncertain := !exact && !verified
 		rank := SignalMessageTargetRank(msg, sentAtVerified[msg.MessageID])
-		if best == nil ||
-			delta < bestDelta ||
-			(delta == bestDelta && !bestAuthorMatch && authorMatch) ||
-			(delta == bestDelta && bestAuthorMatch == authorMatch && rank < bestRank) {
+		better := best == nil
+		if !better && exact != bestExact {
+			better = exact
+		}
+		if !better && exact == bestExact {
+			if exact {
+				better = rank < bestRank || (rank == bestRank && !bestAuthorMatch && authorMatch)
+			} else if uncertain != bestUncertain {
+				better = uncertain
+			} else if delta != bestDelta {
+				better = delta < bestDelta
+			} else if bestAuthorMatch != authorMatch {
+				better = authorMatch
+			} else {
+				better = rank < bestRank
+			}
+		}
+		if better {
 			best = msg
+			bestExact = exact
+			bestUncertain = uncertain
 			bestDelta = delta
 			bestAuthorMatch = authorMatch
-			bestRank = rank
-		}
-	}
-	if best != nil || targetAuthor != "" {
-		return best
-	}
-	for _, msg := range messages {
-		if msg == nil {
-			continue
-		}
-		rank := SignalMessageTargetRank(msg, sentAtVerified[msg.MessageID])
-		if best == nil || rank < bestRank {
-			best = msg
 			bestRank = rank
 		}
 	}
 	return best
 }
 
-func findSignalEditTargetTx(tx *sql.Tx, conversationID string, targetTimestamp int64, targetAuthor string, windowMS int64, addressesMatch func(a, b string) bool) (*Message, error) {
+func pickSignalEditTarget(messages []*Message, targetAuthor string, targetTimestamp int64, targetIsFromMe bool, addressesMatch func(a, b string) bool, sentAtVerified map[string]bool) *Message {
+	return PickSignalTargetMessage(messages, targetAuthor, targetTimestamp, targetIsFromMe, addressesMatch, sentAtVerified)
+}
+
+func findSignalEditTargetTx(tx *sql.Tx, conversationID string, targetTimestamp int64, targetAuthor string, targetIsFromMe bool, windowMS int64, addressesMatch func(a, b string) bool) (*Message, error) {
 	if strings.TrimSpace(conversationID) == "" || targetTimestamp == 0 {
 		return nil, nil
 	}
@@ -1483,7 +1570,7 @@ func findSignalEditTargetTx(tx *sql.Tx, conversationID string, targetTimestamp i
 	if err != nil {
 		return nil, err
 	}
-	if target := pickSignalEditTarget(messages, targetAuthor, targetTimestamp, addressesMatch, verified); target != nil {
+	if target := pickSignalEditTarget(messages, targetAuthor, targetTimestamp, targetIsFromMe, addressesMatch, verified); target != nil {
 		return target, nil
 	}
 	if windowMS <= 0 {
@@ -1508,7 +1595,7 @@ func findSignalEditTargetTx(tx *sql.Tx, conversationID string, targetTimestamp i
 	if err != nil {
 		return nil, err
 	}
-	return pickSignalEditTarget(messages, targetAuthor, targetTimestamp, addressesMatch, verified), nil
+	return pickSignalEditTarget(messages, targetAuthor, targetTimestamp, targetIsFromMe, addressesMatch, verified), nil
 }
 
 func signalMediaNeedsRepair(mediaID string, isReadable func(string) bool) bool {
@@ -1547,7 +1634,7 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 	}
 	defer tx.Rollback()
 
-	target, err := findSignalEditTargetTx(tx, p.ConversationID, p.TargetTimestamp, p.TargetAuthor, p.WindowMS, p.AddressesMatch)
+	target, err := findSignalEditTargetTx(tx, p.ConversationID, p.TargetTimestamp, p.TargetAuthor, p.TargetIsFromMe, p.WindowMS, p.AddressesMatch)
 	if err != nil {
 		return nil, err
 	}
@@ -1749,13 +1836,20 @@ func (s *Store) UpsertSignalIncomingMessage(m *Message, bodySynthesized bool, de
 		if hasDeletedPlaceholder && !signalPlaceholderBeatsExisting(placeholderState, existingState, m.Edited, existing.Edited) && strings.TrimSpace(existing.Body) != "" {
 			m.Body = existing.Body
 		}
-		preserveSignalCanonicalFieldsFromExisting(m, existing, existingState, func(id string) bool {
+		preserveSignalCanonicalFieldsFromExisting(m, existing, st, func(id string) bool {
 			return signalMessageExistsTx(tx, id)
 		})
 		preservedExistingEdit = true
+	} else if existing != nil && hasDeletedPlaceholder && strings.TrimSpace(existing.Reactions) != "" {
+		m.Reactions = MergeSignalReactionsJSONByActor(m.Reactions, existing.Reactions, st)
 	}
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return err
+	}
+	if (preservedExistingEdit || hasDeletedPlaceholder) && strings.TrimSpace(m.Reactions) == "" {
+		if _, err := tx.Exec(`UPDATE messages SET reactions = '' WHERE message_id = ?`, m.MessageID); err != nil {
+			return err
+		}
 	}
 	if !preservedExistingEdit && (!keepPlaceholderBodyMeta || !st.BodySynthesizedKnown) {
 		st.BodySynthesized = bodySynthesized
@@ -1941,6 +2035,41 @@ func signalRowsHoldDifferentTranscripts(a, b *Message) bool {
 	return ta != "" && tb != "" && ta != tb
 }
 
+func desktopCurrentBodyMatchesEditTime(
+	existingEditTS int64,
+	desktopBody string,
+	desktopBodySynthesized bool,
+	desktopEditHistory []SignalDesktopEditEntry,
+	initialState *SignalSyncState,
+) bool {
+	if existingEditTS <= 0 {
+		return true
+	}
+	trimmedDesktop := strings.TrimSpace(desktopBody)
+	var matchedMax int64
+	foundMatch := false
+	for _, entry := range desktopEditHistory {
+		trimmedHist := strings.TrimSpace(entry.Body)
+		if trimmedHist != trimmedDesktop && !(desktopBodySynthesized && trimmedHist == "") {
+			continue
+		}
+		foundMatch = true
+		if entry.Timestamp > matchedMax {
+			matchedMax = entry.Timestamp
+		}
+	}
+	if foundMatch {
+		if matchedMax <= 0 {
+			return true
+		}
+		return matchedMax == existingEditTS
+	}
+	if len(desktopEditHistory) == 0 && initialState != nil && initialState.LiveEditedAtMS > 0 {
+		return initialState.LiveEditedAtMS == existingEditTS
+	}
+	return true
+}
+
 func emptyRefBodyMatchesDesktop(
 	existing *Message,
 	existingState *SignalSyncState,
@@ -1987,20 +2116,6 @@ func emptyRefBodyMatchesDesktop(
 			matchedHistoryRevision = true
 		}
 	}
-	// With a canonical row and a pathless Desktop attachment, only fold a
-	// matching placeholder alias whose Desktop original was empty.
-	placeholderOnly := hasCanonical && !hasDesktopPathMedia
-	if !placeholderOnly {
-		if trimmedExisting == "" {
-			return !aliasHasEdit || (existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized)
-		}
-		if !desktopBodySynthesized && trimmedExisting == strings.TrimSpace(desktopBody) {
-			return true
-		}
-		if matchedHistoryRevision && !hasCanonical {
-			return true
-		}
-	}
 	existingIsPlaceholder := false
 	if existingState != nil && existingState.BodySynthesizedKnown {
 		existingIsPlaceholder = existingState.BodySynthesized
@@ -2011,14 +2126,24 @@ func emptyRefBodyMatchesDesktop(
 	if hasCanonical {
 		desktopHasEmptyOriginal = (desktopBodySynthesized && len(desktopEditHistory) == 0) || hasEmptyOriginalAtSentTime
 	}
-	if !existingIsPlaceholder || !desktopHasEmptyOriginal {
-		return false
-	}
 	expectedPlaceholder := expectedDesktopPlaceholder(desktopContentType, desktopBody, desktopBodySynthesized)
-	if expectedPlaceholder == "" {
-		return trimmedExisting == "[Attachment]"
+	matchesPlaceholder := existingIsPlaceholder && desktopHasEmptyOriginal &&
+		((expectedPlaceholder == "" && trimmedExisting == "[Attachment]") || (expectedPlaceholder != "" && trimmedExisting == expectedPlaceholder))
+	if hasCanonical && (!hasDesktopPathMedia || existingIsPlaceholder || isSignalMediaPlaceholderBody(trimmedExisting)) {
+		return matchesPlaceholder
 	}
-	return trimmedExisting == expectedPlaceholder
+	if trimmedExisting == "" {
+		return !aliasHasEdit || (existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized)
+	}
+	if !desktopBodySynthesized &&
+		trimmedExisting == strings.TrimSpace(desktopBody) &&
+		desktopCurrentBodyMatchesEditTime(existingEditTS, desktopBody, desktopBodySynthesized, desktopEditHistory, nil) {
+		return true
+	}
+	if matchedHistoryRevision && !hasCanonical {
+		return true
+	}
+	return matchesPlaceholder
 }
 
 // ReconcileSignalDesktopMessage atomically checks for existing local/canonical
@@ -2149,7 +2274,9 @@ func (s *Store) ReconcileSignalDesktopMessageWithOptions(
 			} else if !sameDesktopAttachment && !emptyRefForAttachment &&
 				(mismatchedAttachmentType ||
 					(hasDesktopAttachment && existingMedia == "") ||
-					(strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body))) {
+					(strings.TrimSpace(existing.Body) != "" &&
+						(strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) ||
+							!desktopCurrentBodyMatchesEditTime(existingState.LiveEditedAtMS, msg.Body, desktopBodySynthesized, desktopEditHistory, initialState)))) {
 				// Preserve the incompatible unverified legacy row at signal:local and
 				// promote this verified Desktop message onto a distinct verified ID.
 				verifiedID := signalVerifiedOutgoingMessageID(msg.ConversationID, msg.TimestampMS)
@@ -2733,6 +2860,7 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
+	mergedReactionState := mergeSignalSyncStates(existingState, placeholderState, targetID)
 	if existing != nil {
 		if strings.TrimSpace(existing.SenderName) != "" {
 			msg.SenderName = existing.SenderName
@@ -2746,7 +2874,7 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 		if existing.MentionsMe {
 			msg.MentionsMe = true
 		}
-		msg.Reactions = MergeSignalReactionsJSONByActor(msg.Reactions, existing.Reactions, existingState)
+		msg.Reactions = MergeSignalReactionsJSONByActor(msg.Reactions, existing.Reactions, mergedReactionState)
 		CopySignalTranscript(msg, existing)
 	}
 
@@ -2803,7 +2931,7 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 		if strings.TrimSpace(msg.DecryptionKey) == "" {
 			msg.DecryptionKey = strings.TrimSpace(placeholder.DecryptionKey)
 		}
-		msg.Reactions = MergeSignalReactionsJSONByActor(msg.Reactions, placeholder.Reactions, mergeSignalSyncStates(existingState, placeholderState, msg.MessageID))
+		msg.Reactions = MergeSignalReactionsJSONByActor(msg.Reactions, placeholder.Reactions, mergedReactionState)
 		CopySignalTranscript(msg, placeholder)
 		if placeholder.MessageID != msg.MessageID && placeholder.MessageID != foldDeleteID {
 			placeholderDeleteID = placeholder.MessageID
@@ -2840,6 +2968,11 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 
 	if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(msg.Reactions) == "" {
+		if _, err := tx.Exec(`UPDATE messages SET reactions = '' WHERE message_id = ?`, msg.MessageID); err != nil {
+			return nil, err
+		}
 	}
 	if err := persistMessageTranscriptIfNonEmptyTx(tx, msg); err != nil {
 		return nil, err

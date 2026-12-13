@@ -3977,6 +3977,27 @@ func TestSignalRound10Regressions(t *testing.T) {
 		if !emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", ts, []SignalDesktopEditEntry{{Body: "old"}}, false, "image/jpeg", false, true) {
 			t.Fatal("expected unedited alias matching Desktop history to update in place without canonical row")
 		}
+		// P2 #1: literal "[Photo]" caption with Desktop path and canonical row must not fold a [Photo] alias.
+		if emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "[Photo]", ts, nil, false, "image/jpeg", true, true) {
+			t.Fatal("expected literal [Photo] caption with Desktop path and canonical row NOT to match [Photo] alias")
+		}
+		// Still folds when captionless without history or when empty original exists at sent time.
+		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "[Photo]", ts, nil, true, "image/jpeg", true, true) {
+			t.Fatal("expected captionless [Photo] without history to match [Photo] alias when canonical row exists")
+		}
+		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "[Photo]", ts, []SignalDesktopEditEntry{{Body: "", Timestamp: ts}, {Body: "[Photo]", Timestamp: ts + 500}}, false, "image/jpeg", true, true) {
+			t.Fatal("expected [Photo] alias to match when Desktop has empty history entry at sent time")
+		}
+		// P2 #2: current body matching must reject mismatched edit times unless either side lacks one.
+		if emptyRefBodyMatchesDesktop(editedTimedAlias, editedTimedState, "vacation", ts, []SignalDesktopEditEntry{{Body: "init", Timestamp: ts}, {Body: "vacation", Timestamp: ts + 10000}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected edited alias at T+5s NOT to match Desktop current body edited at T+10s")
+		}
+		if !emptyRefBodyMatchesDesktop(editedTimedAlias, editedTimedState, "vacation", ts, []SignalDesktopEditEntry{{Body: "init", Timestamp: ts}, {Body: "vacation", Timestamp: ts + 5000}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected edited alias at T+5s to match Desktop current body edited at T+5s")
+		}
+		if !emptyRefBodyMatchesDesktop(editedTimedAlias, editedTimedState, "vacation", ts, []SignalDesktopEditEntry{{Body: "init", Timestamp: ts}, {Body: "vacation"}}, false, "image/jpeg", false, true) {
+			t.Fatal("expected edited alias at T+5s to match Desktop current body when Desktop entry lacks edit timestamp")
+		}
 	})
 
 	t.Run("ReconcileSignalDesktopMessageWithOptions keeps different transcripts, supports pathless media, and folds edited photo alias without canonical", func(t *testing.T) {
@@ -4367,6 +4388,384 @@ func TestSignalRound10Regressions(t *testing.T) {
 		inState, err := store.GetSignalSyncState(inCanonID)
 		if err != nil || inState.LiveEditedAtMS != tsIn+1000 {
 			t.Fatalf("incoming sync state = %+v, %v; want LiveEditedAtMS=%d", inState, err, tsIn+1000)
+		}
+	})
+
+	t.Run("late original preserves removed reaction from missing-edit placeholder including removed last reaction", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880013"
+		const tsInPartial = int64(1700001000000)
+		const tsInLast = int64(1700001005000)
+		const tsOutPartial = int64(1700001010000)
+		const tsOutLast = int64(1700001015000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: tsOutLast, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// 1) Incoming partial removal: Desktop edit has ❤️ (Alice) + 👍 (Bob); placeholder had Alice remove ❤️ leaving 👍.
+		inPartialPH := "signal:missing-edit:in-partial"
+		inPartialCanon := fmt.Sprintf("signal:%d", tsInPartial)
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: inPartialPH, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880013",
+			Body: "edited PH", TimestampMS: tsInPartial, Status: "received", IsFromMe: false, Edited: true,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["+15557770001"]}]`,
+			SourcePlatform: "signal", SourceID: "missing-edit:in-partial",
+		}, tsInPartial+500, false, true); err != nil {
+			t.Fatalf("seed inPartialPH: %v", err)
+		}
+		if err := store.UpdateSignalMessageReactions(inPartialPH, "", "+15559990001", "", tsInPartial+800); err != nil {
+			t.Fatalf("tombstone Alice on inPartialPH: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: inPartialCanon, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880013",
+			Body: "edited Desktop", TimestampMS: tsInPartial, Status: "received", IsFromMe: false, Edited: true,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["+15559990001"]},{"emoji":"👍","count":1,"actors":["+15557770001"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsInPartial),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsInPartial + 1000, BodySynthesizedKnown: true,
+			Reactions: map[string]SignalReactionState{
+				"+15559990001": {Source: "desktop", Emoji: "❤️", UpdatedAtMS: tsInPartial + 600},
+				"+15557770001": {Source: "desktop", Emoji: "👍", UpdatedAtMS: tsInPartial + 600},
+			},
+		}, nil); err != nil {
+			t.Fatalf("seed inPartialCanon: %v", err)
+		}
+		if err := store.UpsertSignalIncomingMessage(&Message{
+			MessageID: inPartialCanon, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880013",
+			Body: "edited PH", TimestampMS: tsInPartial, Status: "received", IsFromMe: false, Edited: true,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["+15557770001"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsInPartial),
+		}, false, inPartialPH); err != nil {
+			t.Fatalf("UpsertSignalIncomingMessage(partial removal): %v", err)
+		}
+		gotInPartial, _ := store.GetMessageByID(inPartialCanon)
+		if gotInPartial == nil || gotInPartial.Reactions != `[{"emoji":"👍","count":1,"actors":["+15557770001"]}]` {
+			t.Fatalf("incoming partial removal reactions = %+v, want only 👍", gotInPartial)
+		}
+
+		// 2) Incoming removed last reaction: Desktop edit has Alice ❤️; placeholder removed Alice ❤️ (reactions="").
+		inLastPH := "signal:missing-edit:in-last"
+		inLastCanon := fmt.Sprintf("signal:%d", tsInLast)
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: inLastPH, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880013",
+			Body: "edited PH", TimestampMS: tsInLast, Status: "received", IsFromMe: false, Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:in-last",
+		}, tsInLast+500, false, true); err != nil {
+			t.Fatalf("seed inLastPH: %v", err)
+		}
+		if err := store.UpdateSignalMessageReactions(inLastPH, "", "+15559990001", "", tsInLast+800); err != nil {
+			t.Fatalf("tombstone Alice on inLastPH: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: inLastCanon, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880013",
+			Body: "edited Desktop", TimestampMS: tsInLast, Status: "received", IsFromMe: false, Edited: true,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["+15559990001"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsInLast),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsInLast + 1000, BodySynthesizedKnown: true,
+			Reactions: map[string]SignalReactionState{
+				"+15559990001": {Source: "desktop", Emoji: "❤️", UpdatedAtMS: tsInLast + 600},
+			},
+		}, nil); err != nil {
+			t.Fatalf("seed inLastCanon: %v", err)
+		}
+		if err := store.UpsertSignalIncomingMessage(&Message{
+			MessageID: inLastCanon, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880013",
+			Body: "edited PH", TimestampMS: tsInLast, Status: "received", IsFromMe: false, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsInLast),
+		}, false, inLastPH); err != nil {
+			t.Fatalf("UpsertSignalIncomingMessage(removed last reaction): %v", err)
+		}
+		gotInLast, _ := store.GetMessageByID(inLastCanon)
+		if gotInLast == nil || gotInLast.Reactions != "" {
+			t.Fatalf("incoming removed last reaction = %+v, want empty reactions", gotInLast)
+		}
+
+		// 3) Sent-sync partial removal: Desktop edit has ❤️ (Alice) + 👍 (Bob); placeholder removed Alice ❤️ leaving 👍.
+		outPartialPH := "signal:missing-edit:out-partial"
+		outPartialCanon := fmt.Sprintf("signal:%d", tsOutPartial)
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: outPartialPH, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "edited PH", TimestampMS: tsOutPartial, Status: "sent", IsFromMe: true, Edited: true,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["+15557770001"]}]`,
+			SourcePlatform: "signal", SourceID: "missing-edit:out-partial",
+		}, tsOutPartial+500, false, true); err != nil {
+			t.Fatalf("seed outPartialPH: %v", err)
+		}
+		if err := store.UpdateSignalMessageReactions(outPartialPH, "", "+15559990001", "", tsOutPartial+800); err != nil {
+			t.Fatalf("tombstone Alice on outPartialPH: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: outPartialCanon, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "edited Desktop", TimestampMS: tsOutPartial, Status: "sent", IsFromMe: true, Edited: true,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["+15559990001"]},{"emoji":"👍","count":1,"actors":["+15557770001"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsOutPartial),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsOutPartial + 1000, BodySynthesizedKnown: true,
+			Reactions: map[string]SignalReactionState{
+				"+15559990001": {Source: "desktop", Emoji: "❤️", UpdatedAtMS: tsOutPartial + 600},
+				"+15557770001": {Source: "desktop", Emoji: "👍", UpdatedAtMS: tsOutPartial + 600},
+			},
+		}, nil); err != nil {
+			t.Fatalf("seed outPartialCanon: %v", err)
+		}
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID:     conv,
+			SenderName:         "Me",
+			SenderNumber:       "+15550001111",
+			Body:               "orig",
+			TimestampMS:        tsOutPartial,
+			SentTimestampMS:    tsOutPartial,
+			BodyLocalID:        signalLocalOutgoingMessageID(conv, tsOutPartial),
+			MissingEditAccount: "+15550001111",
+			AddressesMatch:     func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(partial removal): %v", err)
+		}
+		gotOutPartial, _ := store.GetMessageByID(outPartialCanon)
+		if gotOutPartial == nil || gotOutPartial.Reactions != `[{"emoji":"👍","count":1,"actors":["+15557770001"]}]` {
+			t.Fatalf("sent-sync partial removal reactions = %+v, want only 👍", gotOutPartial)
+		}
+
+		// 4) Sent-sync removed last reaction: Desktop edit has Alice ❤️; placeholder removed Alice ❤️ (reactions="").
+		outLastPH := "signal:missing-edit:out-last"
+		outLastCanon := fmt.Sprintf("signal:%d", tsOutLast)
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: outLastPH, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "edited PH", TimestampMS: tsOutLast, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:out-last",
+		}, tsOutLast+500, false, true); err != nil {
+			t.Fatalf("seed outLastPH: %v", err)
+		}
+		if err := store.UpdateSignalMessageReactions(outLastPH, "", "+15559990001", "", tsOutLast+800); err != nil {
+			t.Fatalf("tombstone Alice on outLastPH: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: outLastCanon, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "edited Desktop", TimestampMS: tsOutLast, Status: "sent", IsFromMe: true, Edited: true,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["+15559990001"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsOutLast),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsOutLast + 1000, BodySynthesizedKnown: true,
+			Reactions: map[string]SignalReactionState{
+				"+15559990001": {Source: "desktop", Emoji: "❤️", UpdatedAtMS: tsOutLast + 600},
+			},
+		}, nil); err != nil {
+			t.Fatalf("seed outLastCanon: %v", err)
+		}
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID:     conv,
+			SenderName:         "Me",
+			SenderNumber:       "+15550001111",
+			Body:               "orig",
+			TimestampMS:        tsOutLast,
+			SentTimestampMS:    tsOutLast,
+			BodyLocalID:        signalLocalOutgoingMessageID(conv, tsOutLast),
+			MissingEditAccount: "+15550001111",
+			AddressesMatch:     func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(removed last reaction): %v", err)
+		}
+		gotOutLast, _ := store.GetMessageByID(outLastCanon)
+		if gotOutLast == nil || gotOutLast.Reactions != "" {
+			t.Fatalf("sent-sync removed last reaction = %+v, want empty reactions", gotOutLast)
+		}
+	})
+
+	t.Run("dedupeSignalMessages on restart keeps newest edit body, placeholder flags, and FTS entry", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "messages.db")
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		const conv = "signal:+15558880014"
+		const ts1 = int64(1700001020000)
+		const ts2 = int64(1700001025000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts2, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// Case 1: Bridge stored newest edit "[Photo]" (synthesized placeholder at T+2000) in missing-edit placeholder,
+		// importer added longer, older edit "longer older edit B" (non-synthesized at T+1000) under winner ID.
+		olderWinnerID := fmt.Sprintf("signal:%d", ts1)
+		newerDupID := "signal:missing-edit:newest-c"
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: newerDupID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880014",
+			Body: "newest C", TimestampMS: ts1, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:newest-c",
+		}, ts1+2000, true, true); err != nil {
+			t.Fatalf("seed newerDupID: %v", err)
+		}
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: olderWinnerID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880014",
+			Body: "longer older edit B", TimestampMS: ts1, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts1),
+		}, ts1+1000, false, true); err != nil {
+			t.Fatalf("seed olderWinnerID: %v", err)
+		}
+
+		// Case 2: Winner already holds newer edit "longer newest edit C" (BodySynthesizedKnown=false), dup holds older synthesized "[Photo]".
+		newerWinnerID := fmt.Sprintf("signal:%d", ts2)
+		olderDupID := "signal:missing-edit:older-b"
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: newerWinnerID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880014",
+			Body: "longer newest edit C", TimestampMS: ts2, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts2),
+		}, ts2+2000, false, false); err != nil {
+			t.Fatalf("seed newerWinnerID: %v", err)
+		}
+		if err := store.UpdateSignalEditedMessageWithSynthesized(&Message{
+			MessageID: olderDupID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880014",
+			Body: "[Photo]", TimestampMS: ts2, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: "missing-edit:older-b",
+		}, ts2+1000, true, true); err != nil {
+			t.Fatalf("seed olderDupID: %v", err)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("reopen New: %v", err)
+		}
+		defer reopened.Close()
+
+		got1, _ := reopened.GetMessageByID(olderWinnerID)
+		if got1 == nil || got1.Body != "newest C" || !got1.Edited {
+			t.Fatalf("winner after dedupe = %+v, want newest C", got1)
+		}
+		if gone, _ := reopened.GetMessageByID(newerDupID); gone != nil {
+			t.Fatalf("dup placeholder still present: %+v", gone)
+		}
+		st1, err := reopened.GetSignalSyncState(olderWinnerID)
+		if err != nil || st1.LiveEditedAtMS != ts1+2000 || !st1.BodySynthesized || !st1.BodySynthesizedKnown {
+			t.Fatalf("winner sync state = (%+v, %v), want LiveEditedAtMS=%d BodySynthesized=true Known=true", st1, err, ts1+2000)
+		}
+		oldHits, err := reopened.SearchMessages("longer older edit B", "", 10)
+		if err != nil || len(oldHits) != 0 {
+			t.Fatalf("SearchMessages(old body) = (%+v, %v), want 0 hits", oldHits, err)
+		}
+		newHits, err := reopened.SearchMessages("newest C", "", 10)
+		if err != nil || len(newHits) != 1 || newHits[0].MessageID != olderWinnerID {
+			t.Fatalf("SearchMessages(newest C) = (%+v, %v), want [%s]", newHits, err, olderWinnerID)
+		}
+
+		got2, _ := reopened.GetMessageByID(newerWinnerID)
+		if got2 == nil || got2.Body != "longer newest edit C" {
+			t.Fatalf("newer winner2 = %+v, want longer newest edit C", got2)
+		}
+		st2, err := reopened.GetSignalSyncState(newerWinnerID)
+		if err != nil || st2.LiveEditedAtMS != ts2+2000 || st2.BodySynthesized || st2.BodySynthesizedKnown {
+			t.Fatalf("newer winner2 sync state = (%+v, %v), want LiveEditedAtMS=%d BodySynthesized=false Known=false", st2, err, ts2+2000)
+		}
+	})
+
+	t.Run("ApplySignalEdit accepts senderless verified outgoing rows for own account and prefers uncertain window over different verified", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880015"
+		const ts = int64(1700001030000)
+		const tsWin = int64(1700001040000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: tsWin, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// P2 #3: unverified text A with sender vs verified photo B without sender (CLI import without --account).
+		unverifiedTextID := signalLocalOutgoingMessageID(conv, ts)
+		verifiedPhotoID := signalVerifiedOutgoingMessageID(conv, ts)
+		for _, m := range []*Message{
+			{
+				MessageID: unverifiedTextID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "text A", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(unverifiedTextID, "signal:"),
+			},
+			{
+				MessageID: verifiedPhotoID, ConversationID: conv, SenderName: "Me", SenderNumber: "",
+				Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				MediaID: "signallocal:photo-no-sender", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(verifiedPhotoID, "signal:"),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		// Incoming edit (TargetIsFromMe=false) from another author must NOT pick senderless outgoing row.
+		if _, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: ts,
+			TargetAuthor:    "+15558880015",
+			TargetIsFromMe:  false,
+			Body:            "wrong author edit",
+			EditedAtMS:      ts + 400,
+			WindowMS:        1000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		}); !errors.Is(err, ErrSignalEditTargetNotFound) {
+			t.Fatalf("ApplySignalEdit(other author) err = %v, want ErrSignalEditTargetNotFound", err)
+		}
+		// Own-account sent-sync edit (TargetIsFromMe=true) picks verified senderless photo B over unverified text A.
+		updatedOwn, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: ts,
+			TargetAuthor:    "+15550001111",
+			TargetIsFromMe:  true,
+			Body:            "photo B edited",
+			EditedAtMS:      ts + 500,
+			WindowMS:        1000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+		if err != nil {
+			t.Fatalf("ApplySignalEdit(own account senderless): %v", err)
+		}
+		if updatedOwn == nil || updatedOwn.MessageID != verifiedPhotoID {
+			t.Fatalf("ApplySignalEdit(own account) targeted %+v, want %s", updatedOwn, verifiedPhotoID)
+		}
+		if keptA, _ := store.GetMessageByID(unverifiedTextID); keptA == nil || keptA.Body != "text A" || keptA.Edited {
+			t.Fatalf("unverified text A altered = %+v, want untouched", keptA)
+		}
+
+		// P2 #6: In 15s window, message A has uncertain received time tsWin-500 vs same author's message B with verified tsWin+500.
+		uncertainAID := "signal:received:uncertain-a"
+		verifiedBID := fmt.Sprintf("signal:%d", tsWin+500)
+		for _, m := range []*Message{
+			{
+				MessageID: uncertainAID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880015",
+				Body: "uncertain A", TimestampMS: tsWin - 500, Status: "received",
+				SourcePlatform: "signal", SourceID: "received:uncertain-a",
+			},
+			{
+				MessageID: verifiedBID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880015",
+				Body: "verified B", TimestampMS: tsWin + 500, Status: "received",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsWin+500),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		updatedWin, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: tsWin,
+			TargetAuthor:    "+15558880015",
+			Body:            "uncertain A edited",
+			EditedAtMS:      tsWin + 1500,
+			WindowMS:        15000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+		if err != nil {
+			t.Fatalf("ApplySignalEdit(window): %v", err)
+		}
+		if updatedWin == nil || updatedWin.MessageID != uncertainAID {
+			t.Fatalf("ApplySignalEdit(window) targeted %+v, want %s", updatedWin, uncertainAID)
+		}
+		if keptB, _ := store.GetMessageByID(verifiedBID); keptB == nil || keptB.Body != "verified B" || keptB.Edited {
+			t.Fatalf("different verified message B altered = %+v, want untouched", keptB)
 		}
 	})
 }

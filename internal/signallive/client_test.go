@@ -4142,3 +4142,123 @@ func TestLiveEditAndReactionPreferVerifiedSentRowOverUnverifiedLocalRow(t *testi
 		t.Fatalf("verified photo B = %+v, want edited body and ❤️ reaction", gotB)
 	}
 }
+
+func TestSignalSelectorsAcceptSenderlessVerifiedOutgoingAndPreferUncertainWindowOverDifferentVerified(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	const convoID = "signal:+15551234567"
+	const tsExact = int64(1700002000000)
+	const tsWin = int64(1700002010000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: tsWin + 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	// P2 #3: CLI import without --account left verified outgoing photo B with SenderNumber="",
+	// while same-time unverified text A has SenderNumber="+15551230000".
+	unverifiedSum := sha1.Sum([]byte(strings.Join([]string{convoID, "me", strconv.FormatInt(tsExact, 10)}, "\x1f")))
+	unverifiedTextID := "signal:local:" + hex.EncodeToString(unverifiedSum[:])
+	sentSum := sha1.Sum([]byte(strings.Join([]string{"sent", convoID, "me", strconv.FormatInt(tsExact, 10)}, "\x1f")))
+	senderlessPhotoID := "signal:sent:" + hex.EncodeToString(sentSum[:])
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      unverifiedTextID,
+		ConversationID: convoID,
+		SenderName:     "Me",
+		SenderNumber:   "+15551230000",
+		Body:           "text A",
+		TimestampMS:    tsExact,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(unverifiedTextID, "signal:"),
+	}); err != nil {
+		t.Fatalf("seed unverifiedTextID: %v", err)
+	}
+	if _, _, err := store.ReconcileSignalDesktopMessageWithOptions(&db.Message{
+		MessageID:      unverifiedTextID,
+		ConversationID: convoID,
+		SenderName:     "Me",
+		SenderNumber:   "",
+		Body:           "[Photo]",
+		TimestampMS:    tsExact,
+		Status:         "sent",
+		IsFromMe:       true,
+		MediaID:        "signallocal:photo-cli-no-account",
+		MimeType:       "image/jpeg",
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(unverifiedTextID, "signal:"),
+	}, db.SignalDesktopReconcileOptions{
+		MatchMediaID:       "signallocal:photo-cli-no-account",
+		HasSentAt:          true,
+		HasDesktopMedia:    true,
+		DesktopContentType: "image/jpeg",
+		InitialState:       &db.SignalSyncState{SentAtVerified: true, BodySynthesized: true, BodySynthesizedKnown: true},
+	}, nil); err != nil {
+		t.Fatalf("seed senderless verified photo B: %v", err)
+	}
+
+	// P2 #6: Peer's message A stored under received time tsWin-500 vs peer's verified message B at tsWin+500.
+	uncertainAID := "signal:received:peer-a"
+	verifiedBID := fmt.Sprintf("signal:%d", tsWin+500)
+	for _, m := range []*db.Message{
+		{
+			MessageID: uncertainAID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
+			Body: "uncertain A", TimestampMS: tsWin - 500, Status: "received",
+			SourcePlatform: "signal", SourceID: "received:peer-a",
+		},
+		{
+			MessageID: verifiedBID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
+			Body: "verified B", TimestampMS: tsWin + 500, Status: "received",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsWin+500),
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	// Own-account sent-sync edit and reaction must both select senderlessPhotoID over unverifiedTextID.
+	ownEdit := fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"photo B caption"}}}}}}`, tsExact+500, tsExact+500, tsExact, tsExact+500)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(ownEdit+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(ownEdit): %v", err)
+	}
+	ownReact := fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":%d,"dataMessage":{"timestamp":%d,"reaction":{"emoji":"❤️","targetAuthor":"+15551230000","targetSentTimestamp":%d,"isRemove":false}}}}`, tsExact+800, tsExact+800, tsExact)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(ownReact+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(ownReact): %v", err)
+	}
+	if gotA, _ := store.GetMessageByID(unverifiedTextID); gotA == nil || gotA.Body != "text A" || gotA.Edited || gotA.Reactions != "" {
+		t.Fatalf("unverified text A altered = %+v, want untouched", gotA)
+	}
+	if gotB, _ := store.GetMessageByID(senderlessPhotoID); gotB == nil || gotB.Body != "photo B caption" || !gotB.Edited || !strings.Contains(gotB.Reactions, "❤️") {
+		t.Fatalf("senderless verified photo B = %+v, want edited body and ❤️ reaction", gotB)
+	}
+
+	// Incoming edit and reaction targeting tsWin must both select uncertainAID over verifiedBID.
+	peerEdit := fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"uncertain A edited"}}}}`, tsWin+1500, tsWin, tsWin+1500)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(peerEdit+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(peerEdit): %v", err)
+	}
+	peerReact := fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":%d,"reaction":{"emoji":"👍","targetAuthor":"+15551234567","targetSentTimestamp":%d,"isRemove":false}}}}}`, tsWin+1800, tsWin+1800, tsWin)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(peerReact+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(peerReact): %v", err)
+	}
+	if gotWinA, _ := store.GetMessageByID(uncertainAID); gotWinA == nil || gotWinA.Body != "uncertain A edited" || !gotWinA.Edited || !strings.Contains(gotWinA.Reactions, "👍") {
+		t.Fatalf("uncertain A = %+v, want edited body and 👍 reaction", gotWinA)
+	}
+	if gotWinB, _ := store.GetMessageByID(verifiedBID); gotWinB == nil || gotWinB.Body != "verified B" || gotWinB.Edited || gotWinB.Reactions != "" {
+		t.Fatalf("different verified B altered = %+v, want untouched", gotWinB)
+	}
+}
