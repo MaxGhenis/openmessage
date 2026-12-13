@@ -3107,6 +3107,87 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("advances last_message_ts per message even when cancel flush stops on busy error", func(t *testing.T) {
+		origHelper := runSignalDesktopHelper
+		origUpsert := upsertImportedConversationFn
+		t.Cleanup(func() {
+			runSignalDesktopHelper = origHelper
+			upsertImportedConversationFn = origUpsert
+			signalDesktopWriteStepHook = nil
+		})
+
+		storeBusy, err := db.New(filepath.Join(t.TempDir(), "busy-recency.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer storeBusy.Close()
+
+		var flushCalls atomic.Int32
+		var cancelTriggered atomic.Bool
+		upsertImportedConversationFn = func(store *db.Store, c *db.Conversation) error {
+			if cancelTriggered.Load() {
+				flushCalls.Add(1)
+				return errors.New("database is locked (SQLITE_BUSY)")
+			}
+			return store.UpsertImportedConversation(c)
+		}
+		// Backup order: B1, A1 (years old), A2 (today), A2-out-of-order, B2, A3, B3.
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{
+					{ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 9000},
+					{ID: "c2", Type: "private", ProfileFullName: "Bob", E164: "+15557654321", ActiveAt: 8500},
+				},
+				Messages: []signalDesktopMessageRow{
+					{ID: "b1", ConversationID: "c2", Type: "incoming", Body: "b1", SentAt: 2000, ReceivedAt: 2000, Source: "+15557654321"},
+					{ID: "a1", ConversationID: "c1", Type: "incoming", Body: "a1", SentAt: 1000, ReceivedAt: 1000, Source: "+15551234567"},
+					{ID: "a2", ConversationID: "c1", Type: "incoming", Body: "a2", SentAt: 7000, ReceivedAt: 7000, Source: "+15551234567"},
+					{ID: "a2-old", ConversationID: "c1", Type: "incoming", Body: "a2-old", SentAt: 500, ReceivedAt: 500, Source: "+15551234567"},
+					{ID: "b2", ConversationID: "c2", Type: "incoming", Body: "b2", SentAt: 5000, ReceivedAt: 5000, Source: "+15557654321"},
+					{ID: "a3", ConversationID: "c1", Type: "incoming", Body: "a3", SentAt: 9000, ReceivedAt: 9000, Source: "+15551234567"},
+					{ID: "b3", ConversationID: "c2", Type: "incoming", Body: "b3", SentAt: 8500, ReceivedAt: 8500, Source: "+15557654321"},
+				},
+			})
+		}
+
+		ctxBusy, cancelBusy := context.WithCancel(context.Background())
+		msgSteps := 0
+		signalDesktopWriteStepHook = func(phase string) {
+			if phase == "message" {
+				msgSteps++
+				// Cancel right before A3 so B1, A1, A2, A2-old, and B2 have already been written.
+				if msgSteps == 6 {
+					cancelTriggered.Store(true)
+					cancelBusy()
+				}
+			}
+		}
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
+		if _, err := imp.ImportFromDBContext(ctxBusy, storeBusy); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if got := flushCalls.Load(); got != 1 {
+			t.Fatalf("flush upsert calls after busy error = %d, want 1", got)
+		}
+		// Flush hit SQLITE_BUSY on B (first in writtenOrder) and stopped before A,
+		// yet A already has A2's timestamp (and did not move backward on A2-old).
+		convoA, err := storeBusy.GetConversation("signal:+15551234567")
+		if err != nil || convoA == nil {
+			t.Fatalf("GetConversation(A): convo=%+v err=%v", convoA, err)
+		}
+		if convoA.LastMessageTS != 7000 {
+			t.Fatalf("chat A LastMessageTS = %d, want 7000", convoA.LastMessageTS)
+		}
+		convoB, err := storeBusy.GetConversation("signal:+15557654321")
+		if err != nil || convoB == nil {
+			t.Fatalf("GetConversation(B): convo=%+v err=%v", convoB, err)
+		}
+		if convoB.LastMessageTS != 5000 {
+			t.Fatalf("chat B LastMessageTS = %d, want 5000", convoB.LastMessageTS)
+		}
+	})
 }
 
 func TestImportFromDBContextRechecksPairedAccountAfterLockWait(t *testing.T) {
@@ -3174,6 +3255,13 @@ func TestImportFromDBContextRechecksPairedAccountAfterLockWait(t *testing.T) {
 		}
 
 		signalDesktopImportLock <- struct{}{}
+		t.Cleanup(func() {
+			signalDesktopLockWaitHook = nil
+			select {
+			case <-signalDesktopImportLock:
+			default:
+			}
+		})
 		waiting := make(chan struct{})
 		signalDesktopLockWaitHook = func() { close(waiting) }
 		type importOutcome struct {
@@ -3186,12 +3274,23 @@ func TestImportFromDBContextRechecksPairedAccountAfterLockWait(t *testing.T) {
 			done <- importOutcome{res: res, err: err}
 		}()
 
-		<-waiting
+		select {
+		case <-waiting:
+		case out := <-done:
+			t.Fatalf("ImportFromDBContext returned before lock wait hook: res=%+v err=%v", out.res, out.err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for lock wait hook")
+		}
 		paired.Store(false)
 		<-signalDesktopImportLock
 		signalDesktopLockWaitHook = nil
 
-		out := <-done
+		var out importOutcome
+		select {
+		case out = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ImportFromDBContext after unpair")
+		}
 		if out.err != nil {
 			t.Fatalf("ImportFromDBContext after unpair: %v", out.err)
 		}
@@ -3250,6 +3349,13 @@ func TestImportFromDBContextRechecksPairedAccountAfterLockWait(t *testing.T) {
 		}
 
 		signalDesktopImportLock <- struct{}{}
+		t.Cleanup(func() {
+			signalDesktopLockWaitHook = nil
+			select {
+			case <-signalDesktopImportLock:
+			default:
+			}
+		})
 		waiting := make(chan struct{})
 		signalDesktopLockWaitHook = func() { close(waiting) }
 		type importOutcome struct {
@@ -3262,14 +3368,25 @@ func TestImportFromDBContextRechecksPairedAccountAfterLockWait(t *testing.T) {
 			done <- importOutcome{res: res, err: err}
 		}()
 
-		<-waiting
+		select {
+		case <-waiting:
+		case out := <-done:
+			t.Fatalf("ImportFromDBContext returned before lock wait hook: res=%+v err=%v", out.res, out.err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for lock wait hook")
+		}
 		mu.Lock()
 		curAccount = "+15550002222"
 		mu.Unlock()
 		<-signalDesktopImportLock
 		signalDesktopLockWaitHook = nil
 
-		out := <-done
+		var out importOutcome
+		select {
+		case out = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ImportFromDBContext after relink")
+		}
 		if out.err != nil {
 			t.Fatalf("ImportFromDBContext after relink: %v", out.err)
 		}
@@ -3284,4 +3401,219 @@ func TestImportFromDBContextRechecksPairedAccountAfterLockWait(t *testing.T) {
 			t.Fatalf("SenderNumber = %q, want newly linked +15550002222", msgs[0].SenderNumber)
 		}
 	})
+
+	t.Run("discards export when user unpairs during export", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		var paired atomic.Bool
+		paired.Store(true)
+		var helperCalls atomic.Int32
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			if helperCalls.Add(1) == 1 {
+				paired.Store(false)
+			}
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{{
+					ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 1000,
+				}},
+				Messages: []signalDesktopMessageRow{{
+					ID: "m1", ConversationID: "c1", Type: "incoming", Body: "after unpair", SentAt: 1000, ReceivedAt: 1000, Source: "+15551234567",
+				}},
+			})
+		}
+
+		imp := &SignalDesktop{
+			SupportDir:    supportDir,
+			MyName:        "Me",
+			MyAddress:     "+15550001111",
+			SinceMS:       -1,
+			SkipUnchanged: true,
+			ResolveAccount: func() (string, bool) {
+				return "+15550001111", paired.Load()
+			},
+		}
+		res, err := imp.ImportFromDBContext(context.Background(), store)
+		if err != nil {
+			t.Fatalf("ImportFromDBContext unpair during export: %v", err)
+		}
+		if res == nil || res.MessagesImported != 0 || res.ConversationsCreated != 0 {
+			t.Fatalf("expected empty result when unpaired during export, got %+v", res)
+		}
+		if msgs, _ := store.GetMessagesByConversation("signal:+15551234567", 10); len(msgs) != 0 {
+			t.Fatalf("expected 0 stored messages after unpair during export, got %d", len(msgs))
+		}
+		if _, err := store.GetConversation("signal:+15551234567"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("expected no stored conversation after unpair during export, got %v", err)
+		}
+
+		// Re-pairing later must not be skipped by SkipUnchanged from the discarded export.
+		paired.Store(true)
+		res, err = imp.ImportFromDBContext(context.Background(), store)
+		if err != nil {
+			t.Fatalf("ImportFromDBContext after re-pair: %v", err)
+		}
+		if res.MessagesImported != 1 {
+			t.Fatalf("MessagesImported after re-pair = %d, want 1", res.MessagesImported)
+		}
+	})
+
+	t.Run("discards export when user links another account during export", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		var mu sync.Mutex
+		curAccount := "+15550001111"
+		var helperCalls atomic.Int32
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			call := helperCalls.Add(1)
+			selfNum := "+15550001111"
+			body := "old account msg"
+			if call == 1 {
+				mu.Lock()
+				curAccount = "+15550002222"
+				mu.Unlock()
+			} else {
+				selfNum = "+15550002222"
+				body = "new account msg"
+			}
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: selfNum,
+				Conversations: []signalDesktopConversationRow{{
+					ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 1000,
+				}},
+				Messages: []signalDesktopMessageRow{{
+					ID: "m1", ConversationID: "c1", Type: "outgoing", Body: body, SentAt: 1000, ReceivedAt: 1000,
+				}},
+			})
+		}
+
+		imp := &SignalDesktop{
+			SupportDir:    supportDir,
+			MyName:        "Me",
+			MyAddress:     "+15550001111",
+			SinceMS:       -1,
+			SkipUnchanged: true,
+			ResolveAccount: func() (string, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				return curAccount, true
+			},
+		}
+		res, err := imp.ImportFromDBContext(context.Background(), store)
+		if err != nil {
+			t.Fatalf("ImportFromDBContext relink during export: %v", err)
+		}
+		if res == nil || res.MessagesImported != 0 {
+			t.Fatalf("expected empty result when relinked during export, got %+v", res)
+		}
+		if msgs, _ := store.GetMessagesByConversation("signal:+15551234567", 10); len(msgs) != 0 {
+			t.Fatalf("expected 0 stored messages after relink during export, got %d", len(msgs))
+		}
+
+		res, err = imp.ImportFromDBContext(context.Background(), store)
+		if err != nil {
+			t.Fatalf("ImportFromDBContext on new account: %v", err)
+		}
+		if res.MessagesImported != 1 {
+			t.Fatalf("MessagesImported on new account = %d, want 1", res.MessagesImported)
+		}
+		msgs, err := store.GetMessagesByConversation("signal:+15551234567", 10)
+		if err != nil || len(msgs) != 1 || msgs[0].SenderNumber != "+15550002222" {
+			t.Fatalf("unexpected messages after relink: len=%d err=%v msgs=%+v", len(msgs), err, msgs)
+		}
+	})
+}
+
+func TestImportFromDBExplicitDirRequiresPositiveMatchWithResolveAccount(t *testing.T) {
+	setTestCacheDir(t, t.TempDir())
+	supportDir := t.TempDir()
+	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir sql: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("db-bytes"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+	t.Setenv("OPENMESSAGES_SIGNAL_DESKTOP_DIR", supportDir)
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+	})
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "test-key", nil }
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+
+	// Archive does not name its account (legacy/stripped items table).
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+		return json.Marshal(signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 1000,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "m1", ConversationID: "c1", Type: "outgoing", Body: "legacy outgoing", SentAt: 1000, ReceivedAt: 1000,
+			}},
+		})
+	}
+
+	// Daemon import with ResolveAccount and OPENMESSAGES_SIGNAL_DESKTOP_DIR must reject
+	// archives without a positive account match instead of attributing them to account B.
+	daemonStore, err := db.New(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("db.New daemon: %v", err)
+	}
+	defer daemonStore.Close()
+	daemonImp := &SignalDesktop{
+		MyName:  "Me",
+		SinceMS: -1,
+		ResolveAccount: func() (string, bool) {
+			return "+15550002222", true
+		},
+	}
+	if _, err := daemonImp.ImportFromDBContext(context.Background(), daemonStore); !errors.Is(err, errSignalProfileAccountMismatch) {
+		t.Fatalf("expected errSignalProfileAccountMismatch for unnamed explicit dir with ResolveAccount, got %v", err)
+	}
+	if msgs, _ := daemonStore.GetMessagesByConversation("signal:+15551234567", 10); len(msgs) != 0 {
+		t.Fatalf("expected 0 messages imported on rejected explicit dir, got %d", len(msgs))
+	}
+
+	// Manual import (ResolveAccount == nil) continues to accept legacy archives without account metadata.
+	manualStore, err := db.New(filepath.Join(t.TempDir(), "manual.db"))
+	if err != nil {
+		t.Fatalf("db.New manual: %v", err)
+	}
+	defer manualStore.Close()
+	manualImp := &SignalDesktop{
+		MyName:    "Me",
+		MyAddress: "+15550001111",
+		SinceMS:   -1,
+	}
+	res, err := manualImp.ImportFromDBContext(context.Background(), manualStore)
+	if err != nil {
+		t.Fatalf("manual ImportFromDBContext with unnamed explicit dir: %v", err)
+	}
+	if res.MessagesImported != 1 {
+		t.Fatalf("manual MessagesImported = %d, want 1", res.MessagesImported)
+	}
+	msgs, err := manualStore.GetMessagesByConversation("signal:+15551234567", 10)
+	if err != nil || len(msgs) != 1 || msgs[0].SenderNumber != "+15550001111" {
+		t.Fatalf("unexpected manual import messages: len=%d err=%v msgs=%+v", len(msgs), err, msgs)
+	}
 }

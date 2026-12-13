@@ -1050,4 +1050,102 @@ func TestUpsertMessageAndInsertConversationIfAbsent(t *testing.T) {
 	if existing.LastMessageTS != 9000 || existing.UnreadCount != 3 || existing.Name != "Bob" {
 		t.Fatalf("existing conversation overwritten: %+v", existing)
 	}
+
+	// Subsequent UpsertMessageAndAdvanceRecency raises recency forward only and ignores contentless messages.
+	if err := store.UpsertMessageAndAdvanceRecency(&Message{
+		MessageID:      "sig-1b",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Alice",
+		SenderNumber:   "+15551234567",
+		Body:           "newer",
+		TimestampMS:    5000,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessageAndAdvanceRecency(newer): %v", err)
+	}
+	if err := store.UpsertMessageAndAdvanceRecency(&Message{
+		MessageID:      "sig-1c",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Alice",
+		SenderNumber:   "+15551234567",
+		Body:           "older",
+		TimestampMS:    1500,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessageAndAdvanceRecency(older): %v", err)
+	}
+	if err := store.UpsertMessageAndAdvanceRecency(&Message{
+		MessageID:      "sig-1d",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Alice",
+		SenderNumber:   "+15551234567",
+		Body:           "   ",
+		TimestampMS:    9500,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessageAndAdvanceRecency(contentless): %v", err)
+	}
+	convo, err = store.GetConversation("signal:+15551234567")
+	if err != nil {
+		t.Fatalf("GetConversation after recency updates: %v", err)
+	}
+	if convo.LastMessageTS != 5000 {
+		t.Fatalf("LastMessageTS = %d, want 5000", convo.LastMessageTS)
+	}
+
+	// If the conversation insert fails, the entire transaction rolls back:
+	// neither the message nor its search index entry survives.
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER fail_convo_insert
+		BEFORE INSERT ON conversations
+		WHEN NEW.conversation_id = 'signal:+15559998888'
+		BEGIN
+			SELECT RAISE(ABORT, 'injected conversation insert failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	created, err = store.UpsertMessageAndInsertConversationIfAbsent(
+		&Message{
+			MessageID:      "sig-rollback",
+			ConversationID: "signal:+15559998888",
+			SenderName:     "Carol",
+			SenderNumber:   "+15559998888",
+			Body:           "rollbacksearchtoken",
+			TimestampMS:    3000,
+			SourcePlatform: "signal",
+		},
+		&Conversation{
+			ConversationID: "signal:+15559998888",
+			Name:           "Carol",
+			LastMessageTS:  3000,
+			SourcePlatform: "signal",
+		},
+	)
+	if err == nil {
+		t.Fatal("expected error when conversation insert fails")
+	}
+	if created {
+		t.Fatal("created = true on failed transaction, want false")
+	}
+	if _, err := store.GetConversation("signal:+15559998888"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows for rolled-back conversation, got %v", err)
+	}
+	if msg, err := store.GetMessageByID("sig-rollback"); err != nil || msg != nil {
+		t.Fatalf("expected rolled-back message to be absent, got msg=%+v err=%v", msg, err)
+	}
+	hits, err := store.SearchMessages("rollbacksearchtoken", "", 10)
+	if err != nil {
+		t.Fatalf("SearchMessages after rollback: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("expected 0 SearchMessages hits after rollback, got %d", len(hits))
+	}
+	var ftsCount int
+	if err := store.db.QueryRow(`SELECT count(*) FROM messages_fts_v2 WHERE messages_fts_v2 MATCH '"rollbacksearchtoken"'`).Scan(&ftsCount); err != nil {
+		t.Fatalf("query messages_fts_v2 after rollback: %v", err)
+	}
+	if ftsCount != 0 {
+		t.Fatalf("expected 0 messages_fts_v2 entries after rollback, got %d", ftsCount)
+	}
 }

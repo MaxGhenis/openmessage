@@ -135,9 +135,11 @@ type SignalDesktop struct {
 	// skip the full rescan while a suspended external CLI import still cannot stall it.
 	SkipIfFileLocked bool
 	// ResolveAccount, when set, is called after both import locks are acquired
-	// to re-verify the currently paired Signal account. If paired is false, the
-	// import returns an empty ImportResult without updating SkipUnchanged state;
-	// if paired is true, the returned account overrides MyAddress.
+	// and again after export before writing or caching anything. If paired is
+	// false or the account changed during export, the import discards the
+	// export and returns an empty ImportResult without updating SkipUnchanged
+	// state; if paired is true on initial check, the returned account overrides
+	// MyAddress and requires a positive profile identity match.
 	ResolveAccount func() (account string, paired bool)
 
 	mu       sync.Mutex
@@ -388,6 +390,12 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if s.ResolveAccount != nil {
+		currentAccount, paired := s.ResolveAccount()
+		if !paired || !sameSignalAccount(myAddress, currentAccount) {
+			return &ImportResult{}, nil
+		}
+	}
 
 	byConversation := make(map[string]signalDesktopConversationRow, len(exported.Conversations))
 	byServiceID := map[string]signalDesktopIdentity{}
@@ -532,7 +540,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 					result.ConversationsCreated++
 				}
 			} else {
-				if err := store.UpsertMessage(msg); err != nil {
+				if err := store.UpsertMessageAndAdvanceRecency(msg); err != nil {
 					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 					return
 				}
@@ -638,7 +646,7 @@ func (s *SignalDesktop) isUnchangedSinceLastSync(store *db.Store, supportDir, my
 func (s *SignalDesktop) exportMatchingDesktopProfile(ctx context.Context, explicit bool, candidates []string, want string, sinceMS int64) (string, *signalDesktopExport, []signalSnapshotCheck, error) {
 	var firstMismatchErr error
 	var firstExportErr error
-	requirePositiveMatch := !explicit && want != ""
+	requirePositiveMatch := s.ResolveAccount != nil || (!explicit && want != "")
 	allowProfileFallback := !explicit && want != "" && len(candidates) > 1
 	var checks []signalSnapshotCheck
 
@@ -718,6 +726,15 @@ func stripSignalDeviceSuffix(raw string) string {
 		}
 	}
 	return raw
+}
+
+func sameSignalAccount(a, b string) bool {
+	aNorm := stripSignalDeviceSuffix(a)
+	bNorm := stripSignalDeviceSuffix(b)
+	if aNorm == "" || bNorm == "" {
+		return false
+	}
+	return strings.EqualFold(aNorm, bNorm)
 }
 
 func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string, requirePositiveMatch bool) error {

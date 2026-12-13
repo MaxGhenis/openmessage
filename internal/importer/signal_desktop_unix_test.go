@@ -452,6 +452,14 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 	// 2b. With SkipIfFileLocked=true (used by periodic full rescan), an in-process
 	// lock holder (like the 30s incremental poll) makes the full rescan wait under
 	// ctx rather than returning ErrSignalImportLocked, while SkipIfLocked=true skips.
+	origLockWaitHook := signalDesktopLockWaitHook
+	t.Cleanup(func() {
+		signalDesktopLockWaitHook = origLockWaitHook
+		select {
+		case <-signalDesktopImportLock:
+		default:
+		}
+	})
 	signalDesktopImportLock <- struct{}{}
 	if _, err := (&SignalDesktop{
 		SupportDir:   supportDir,
@@ -465,7 +473,6 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 	}
 	waitCtx, cancelWaitInProc := context.WithCancel(context.Background())
 	defer cancelWaitInProc()
-	origLockWaitHook := signalDesktopLockWaitHook
 	startedWaiting := make(chan struct{})
 	signalDesktopLockWaitHook = func() {
 		close(startedWaiting)
@@ -481,7 +488,15 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 		}).ImportFromDBContext(waitCtx, storeA)
 		errCh <- err
 	}()
-	<-startedWaiting
+	select {
+	case <-startedWaiting:
+	case err := <-errCh:
+		signalDesktopLockWaitHook = origLockWaitHook
+		t.Fatalf("ImportFromDBContext returned before lock wait hook: %v", err)
+	case <-time.After(5 * time.Second):
+		signalDesktopLockWaitHook = origLockWaitHook
+		t.Fatal("timed out waiting for lock wait hook")
+	}
 	time.Sleep(15 * time.Millisecond)
 	cancelWaitInProc()
 	select {
