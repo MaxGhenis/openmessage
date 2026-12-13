@@ -457,16 +457,21 @@ func TestPublishV2IncomingTypingStopUsesFrameReceivedAtAndPreservesNewerStart(t 
 
 	// Projection of the earlier frame emits a stop stamped at ReceivedAt; it must not drop or overtake the newer start.
 	publishV2IncomingTypingStop(broker.PublishTypingState, "v2-conv-1", "Alice", "+15551234567", olderReceivedAt)
+	// Publish a sentinel event after the stop so we drain everything processed before it without a short fixed timer.
+	broker.PublishConversations()
 
 	var got []web.StreamEvent
-	timer := time.NewTimer(30 * time.Millisecond)
+	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	for {
 		select {
 		case evt := <-ch:
+			if evt.Type == web.EventTypeConversations {
+				goto done
+			}
 			got = append(got, evt)
 		case <-timer.C:
-			goto done
+			t.Fatalf("timed out waiting for broker barrier event; got %+v", got)
 		}
 	}
 done:

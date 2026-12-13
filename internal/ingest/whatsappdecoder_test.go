@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -493,6 +494,129 @@ func TestWhatsAppHistorySyncWorkerProjectsFirstAndImportsSecond(t *testing.T) {
 		}
 	}
 	i01AssertNoPending(t, harness.messages)
+}
+
+func TestWhatsAppHistorySyncSkipsOnIncomingProjected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.sqlite3")
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   waWorkerAccountID,
+		BridgeKey:   "whatsmeow",
+		DisplayName: "WhatsApp",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  `{}`,
+		CreatedAtMS: waWorkerNow.UnixMilli(),
+		UpdatedAtMS: waWorkerNow.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return waWorkerNow })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return waWorkerNow })
+	if err != nil {
+		t.Fatalf("NewReactionRepository(): %v", err)
+	}
+	counters := &Counters{}
+	var projectedMu sync.Mutex
+	var projectedIDs []string
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Now:       func() time.Time { return waWorkerNow },
+		OnIncomingProjected: func(conversationID, senderName, senderNumber string, receivedAt time.Time) {
+			projectedMu.Lock()
+			projectedIDs = append(projectedIDs, conversationID)
+			projectedMu.Unlock()
+		},
+		Decoders: []DecoderRegistration{NewWhatsAppDecoderRegistration()},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker(): %v", err)
+	}
+	sink := i01NewSink(t, messages, worker, counters, "whatsapp-history-typing")
+	i01StartWorker(t, worker)
+
+	recentTS := uint64(waWorkerNow.Add(-5 * time.Second).Unix())
+	history := &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{{
+			ID: proto.String(waCanonicalChatJID),
+			Messages: []*waHistorySync.HistorySyncMsg{
+				{Message: &waWeb.WebMessageInfo{
+					Key: &waCommon.MessageKey{
+						RemoteJID: proto.String(waCanonicalChatJID),
+						FromMe:    proto.Bool(false),
+						ID:        proto.String("hist-recent-in-1"),
+					},
+					Message:          &waE2E.Message{Conversation: proto.String("recent history incoming")},
+					MessageTimestamp: proto.Uint64(recentTS),
+					Participant:      proto.String(waSenderJID),
+					PushName:         proto.String("Grace Hopper"),
+				}},
+				{Message: &waWeb.WebMessageInfo{
+					Key: &waCommon.MessageKey{
+						RemoteJID: proto.String(waCanonicalChatJID),
+						FromMe:    proto.Bool(false),
+						ID:        proto.String("hist-recent-in-2"),
+					},
+					Message:          &waE2E.Message{Conversation: proto.String("second history incoming")},
+					MessageTimestamp: proto.Uint64(recentTS - 1),
+					Participant:      proto.String(waSenderJID),
+					PushName:         proto.String("Grace Hopper"),
+				}},
+			},
+		}},
+	}
+	record := waHistoryRecord(t, history)
+	record.AccountID = waWorkerAccountID
+	record.DedupeKey = "hist:" + waHash8(record.Payload)
+	record.ReceivedAt = waWorkerNow
+	if err := sink.AppendIngress(context.Background(), record); err != nil {
+		t.Fatalf("AppendIngress(history): %v", err)
+	}
+
+	i01WaitFor(t, "WhatsApp history import", func() bool {
+		snap := counters.Snapshot(waWorkerAccountID)
+		return snap.Projected == 1 && snap.Imported == 1
+	})
+
+	projectedMu.Lock()
+	afterHistory := len(projectedIDs)
+	projectedMu.Unlock()
+	if afterHistory != 0 {
+		t.Fatalf("OnIncomingProjected calls after history_sync = %d, want 0", afterHistory)
+	}
+
+	liveEnv := waBaseMessageEnvelope()
+	liveEnv.MessageID = "live-after-hist"
+	liveEnv.TimestampMS = waWorkerNow.UnixMilli()
+	liveRec, liveProto := waMessageRecord(t, liveEnv, &waE2E.Message{Conversation: proto.String("live incoming")})
+	liveRec.AccountID = waWorkerAccountID
+	liveRec.DedupeKey = "live:" + waHash8(liveProto)
+	liveRec.ReceivedAt = waWorkerNow
+	if err := sink.AppendIngress(context.Background(), liveRec); err != nil {
+		t.Fatalf("AppendIngress(live): %v", err)
+	}
+	i01WaitFor(t, "WhatsApp live projection", func() bool {
+		return counters.Snapshot(waWorkerAccountID).Projected == 2
+	})
+
+	projectedMu.Lock()
+	afterLive := len(projectedIDs)
+	projectedMu.Unlock()
+	if afterLive != 1 {
+		t.Fatalf("OnIncomingProjected calls after live message = %d, want 1", afterLive)
+	}
 }
 
 func TestWhatsAppReactionDeltasApplySwitchRemoveAndOrphanThroughWorker(t *testing.T) {

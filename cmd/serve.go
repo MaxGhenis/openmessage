@@ -270,12 +270,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	if macNotifier.Enabled() {
 		logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
 	}
-	a.OnIncomingMessage = func(msg *db.Message) {
-		if !v2Primary && msg != nil {
-			events.PublishTypingWithMedia(msg.ConversationID, msg.SenderName, msg.SenderNumber, false, "")
-		}
-		macNotifier.NotifyIncomingMessage(msg)
-	}
+	a.OnIncomingMessage = macNotifier.NotifyIncomingMessage
 
 	var googleLifecycle *googleadapter.Adapter
 	var googleSupervisor *bridge.Supervisor

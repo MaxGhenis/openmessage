@@ -318,3 +318,92 @@ func TestEventSubscriberAndBrokerPreserveNewestTypingUnderSlowSubscriber(t *test
 		}
 	}
 }
+
+func TestPublishTypingStateSameMillisecondTiePrefersStop(t *testing.T) {
+	nowMS := time.Now().UnixMilli()
+	expiresMS := nowMS + 10_000
+
+	t.Run("actor clear stop then start", func(t *testing.T) {
+		broker := NewEventBroker()
+		id, ch := broker.Subscribe()
+		defer broker.Unsubscribe(id)
+
+		broker.PublishTypingState("c1", "Alice", "+15551110001", false, "", nowMS, 0)
+		broker.PublishTypingState("c1", "Alice", "+15551110001", true, "", nowMS, expiresMS)
+		broker.PublishConversations()
+
+		var got []StreamEvent
+		for evt := range ch {
+			if evt.Type == EventTypeConversations {
+				break
+			}
+			got = append(got, evt)
+		}
+		if len(got) != 1 || got[0].Typing == nil || *got[0].Typing {
+			t.Fatalf("events = %+v, want single stop event", got)
+		}
+	})
+
+	t.Run("actor clear start then stop", func(t *testing.T) {
+		broker := NewEventBroker()
+		id, ch := broker.Subscribe()
+		defer broker.Unsubscribe(id)
+
+		broker.PublishTypingState("c1", "Alice", "+15551110001", true, "", nowMS, expiresMS)
+		broker.PublishTypingState("c1", "Alice", "+15551110001", false, "", nowMS, 0)
+		broker.PublishConversations()
+
+		var got []StreamEvent
+		for evt := range ch {
+			if evt.Type == EventTypeConversations {
+				break
+			}
+			got = append(got, evt)
+		}
+		if len(got) == 0 || got[len(got)-1].Typing == nil || *got[len(got)-1].Typing {
+			t.Fatalf("events = %+v, want final event to be stop", got)
+		}
+	})
+
+	t.Run("conversation clear stop then start", func(t *testing.T) {
+		broker := NewEventBroker()
+		id, ch := broker.Subscribe()
+		defer broker.Unsubscribe(id)
+
+		broker.PublishTypingState("c1", "", "", false, "", nowMS, 0)
+		broker.PublishTypingState("c1", "Bob", "+15551110002", true, "", nowMS, expiresMS)
+		broker.PublishConversations()
+
+		var got []StreamEvent
+		for evt := range ch {
+			if evt.Type == EventTypeConversations {
+				break
+			}
+			got = append(got, evt)
+		}
+		if len(got) != 1 || got[0].Typing == nil || *got[0].Typing {
+			t.Fatalf("events = %+v, want single conversation stop event", got)
+		}
+	})
+
+	t.Run("global clear stop then start", func(t *testing.T) {
+		broker := NewEventBroker()
+		id, ch := broker.Subscribe()
+		defer broker.Unsubscribe(id)
+
+		broker.PublishTypingState("", "", "", false, "", nowMS, 0)
+		broker.PublishTypingState("c1", "Bob", "+15551110002", true, "", nowMS, expiresMS)
+		broker.PublishConversations()
+
+		var got []StreamEvent
+		for evt := range ch {
+			if evt.Type == EventTypeConversations {
+				break
+			}
+			got = append(got, evt)
+		}
+		if len(got) != 1 || got[0].Typing == nil || *got[0].Typing {
+			t.Fatalf("events = %+v, want single global stop event", got)
+		}
+	})
+}

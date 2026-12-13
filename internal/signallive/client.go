@@ -3020,8 +3020,13 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
-	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
-		b.callbacks.OnIncomingMessage(msg)
+	if existingMsg == nil {
+		if !msg.IsFromMe && b.callbacks.OnTypingChange != nil {
+			b.callbacks.OnTypingChange(conversationID, msg.SenderName, msg.SenderNumber, false)
+		}
+		if b.callbacks.OnIncomingMessage != nil {
+			b.callbacks.OnIncomingMessage(msg)
+		}
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)

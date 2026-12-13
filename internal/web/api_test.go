@@ -192,8 +192,14 @@ func TestListConversations(t *testing.T) {
 	if got, want := convos2[0].LastMessagePreview, "You: Latest Alice preview"; got != want {
 		t.Fatalf("Alice preview = %q, want %q", got, want)
 	}
+	if convos2[0].LastMessageIsFromMe == nil || !*convos2[0].LastMessageIsFromMe {
+		t.Fatalf("Alice last_message_is_from_me = %v, want true", convos2[0].LastMessageIsFromMe)
+	}
 	if got, want := convos2[1].LastMessagePreview, "Bob received preview"; got != want {
 		t.Fatalf("Bob preview = %q, want %q", got, want)
+	}
+	if convos2[1].LastMessageIsFromMe == nil || *convos2[1].LastMessageIsFromMe {
+		t.Fatalf("Bob last_message_is_from_me = %v, want false", convos2[1].LastMessageIsFromMe)
 	}
 }
 

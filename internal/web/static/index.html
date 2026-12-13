@@ -5630,7 +5630,6 @@ body::after {
   transform: none;
 }
 
-/* Compact header buttons so all sidebar action toggles fit cleanly at 336px and narrow viewports. */
 .sidebar-header-main {
   min-width: 0;
   gap: 8px;
@@ -5643,23 +5642,6 @@ body::after {
 .sidebar-actions {
   gap: 6px;
   flex-shrink: 0;
-}
-.sidebar-actions .new-msg-btn,
-.sidebar-actions .notif-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  flex-shrink: 0;
-}
-.sidebar-actions .new-msg-btn svg,
-.sidebar-actions .notif-btn svg {
-  width: 16px;
-  height: 16px;
-}
-@media (max-width: 390px) {
-  .sidebar-actions { gap: 4px; }
-  .sidebar-actions .new-msg-btn,
-  .sidebar-actions .notif-btn { width: 32px; height: 32px; }
 }
 
 .chat-header-main {
@@ -6961,11 +6943,11 @@ body::after {
 
   function typingClearedBefore(eventTS, convoID, actorKey) {
     if (!(eventTS > 0)) return false;
-    if (typingGlobalClearedAt > 0 && eventTS < typingGlobalClearedAt) return true;
+    if (typingGlobalClearedAt > 0 && eventTS <= typingGlobalClearedAt) return true;
     const convoClear = convoID ? typingClearedAtByConvo.get(convoID) : null;
-    if (convoClear && eventTS < convoClear.ts) return true;
+    if (convoClear && eventTS <= convoClear.ts) return true;
     const actorClear = (convoID && actorKey) ? typingClearedAtByActor.get(`${convoID}::${actorKey}`) : null;
-    if (actorClear && eventTS < actorClear.ts) return true;
+    if (actorClear && eventTS <= actorClear.ts) return true;
     return false;
   }
 
@@ -7036,7 +7018,6 @@ body::after {
     for (const [key, entry] of map.entries()) {
       if (!entry || now - entry.updatedAt > TYPING_IDLE_MS || (entry.expiresAtLocal > 0 && now >= entry.expiresAtLocal)) {
         map.delete(key);
-        deleteTypingTimer(convoID, key);
       }
     }
     if (!map.size) {
@@ -7359,6 +7340,7 @@ body::after {
     if (!$convoList || !convoID) return;
     Array.from($convoList.children).forEach((el) => {
       if (el._convoData && el._convoData.ConversationID === convoID) {
+        delete el.dataset.renderSignature;
         const clustered = el.classList.contains('convo-item--clustered');
         patchConversationRowSummary(el, {
           previewHostSelector: clustered ? '.convo-meta' : '.convo-subline',
@@ -7368,6 +7350,7 @@ body::after {
           typingSummary: sidebarTypingSummaryForConversation(el._convoData),
         });
       } else if (el._contactData && Array.isArray(el._contactData.routes) && el._contactData.routes.some(r => r.ConversationID === convoID)) {
+        delete el.dataset.renderSignature;
         const { routes, primary } = el._contactData;
         patchConversationRowSummary(el, {
           previewHostSelector: '.convo-meta',
@@ -19026,10 +19009,11 @@ body::after {
       markHealthy();
     });
     source.onerror = () => {
-      startFallbackPolling();
       if (eventSource !== source) {
         return;
       }
+      clearAllTypingStates();
+      startFallbackPolling();
       scheduleStreamReconnect(source.readyState === EventSource.CLOSED ? 'stream closed' : 'stream error');
     };
   }

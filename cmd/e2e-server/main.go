@@ -607,11 +607,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.ConversationID == "" {
-			http.Error(w, "conversation_id is required", http.StatusBadRequest)
+		if req.ConversationID == "" && req.Typing {
+			http.Error(w, "conversation_id is required when typing=true", http.StatusBadRequest)
 			return
 		}
-		convID := v2ConversationIDForLegacy(store, req.ConversationID)
+		convID := ""
+		if req.ConversationID != "" {
+			convID = v2ConversationIDForLegacy(store, req.ConversationID)
+		}
 		if req.Timestamp != 0 || req.ExpiresAt != 0 {
 			events.PublishTypingState(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media, req.Timestamp, req.ExpiresAt)
 		} else {

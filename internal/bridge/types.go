@@ -73,6 +73,8 @@ type MessageEvent struct {
 	Attachments          []Attachment
 	ReplyToRemoteID      string
 	OccurredAt           time.Time
+	// History marks messages decoded from a history sync frame inside a shared codec.
+	History bool
 }
 
 type MessageMutationEvent struct {

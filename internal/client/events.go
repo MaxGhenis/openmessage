@@ -199,6 +199,13 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
+	alreadyStored := false
+	if !dbMsg.IsFromMe && !evt.IsOld && h.OnTypingChange != nil {
+		if existingMsg, lookupErr := h.Store.GetMessageByID(dbMsg.MessageID); lookupErr == nil && existingMsg != nil {
+			alreadyStored = true
+		}
+	}
+
 	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
@@ -210,8 +217,13 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
-	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil {
-		h.OnIncomingMessage(dbMsg)
+	if !dbMsg.IsFromMe && !evt.IsOld {
+		if !alreadyStored && h.OnTypingChange != nil {
+			h.OnTypingChange(dbMsg.ConversationID, dbMsg.SenderName, dbMsg.SenderNumber, false)
+		}
+		if h.OnIncomingMessage != nil {
+			h.OnIncomingMessage(dbMsg)
+		}
 	}
 	if !dbMsg.IsFromMe && !evt.IsOld && h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)

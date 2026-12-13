@@ -536,7 +536,8 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			// HistorySync is an import of message rows. Reactions and mutations
 			// inside the snapshot do not have an ordered target projection here.
 			for _, event := range decoded {
-				if event.Kind == bridge.EventMessage {
+				if event.Kind == bridge.EventMessage && event.Message != nil {
+					event.Message.History = true
 					convMessages = append(convMessages, event)
 				}
 			}

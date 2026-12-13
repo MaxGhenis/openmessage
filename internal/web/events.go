@@ -420,15 +420,17 @@ func (b *EventBroker) acceptTypingEventLocked(
 		if !typing && timestampMS > b.typingGlobalClear {
 			b.typingGlobalClear = timestampMS
 		}
-		return true
+		return !typing
 	}
 
 	state := b.typingActors[actorKey]
 	convClear := b.typingConvClears[convKey]
 
 	if typing {
-		if timestampMS < b.typingGlobalClear || timestampMS < convClear ||
-			timestampMS < state.clearedAtMS || timestampMS < state.lastEventMS {
+		if (b.typingGlobalClear > 0 && timestampMS <= b.typingGlobalClear) ||
+			(convClear > 0 && timestampMS <= convClear) ||
+			(state.clearedAtMS > 0 && timestampMS <= state.clearedAtMS) ||
+			timestampMS < state.lastEventMS {
 			return false
 		}
 		state.lastEventMS = timestampMS

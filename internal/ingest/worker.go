@@ -774,8 +774,9 @@ func (w *Worker) applyEvents(
 				continue
 			}
 			if messageCount == 0 {
+				isHistoryMessage := history || event.Message.History
 				alreadyStored := false
-				if w.onIncomingProjected != nil && projection.Message.Direction == sqlite.MessageDirectionIncoming {
+				if !isHistoryMessage && w.onIncomingProjected != nil && projection.Message.Direction == sqlite.MessageDirectionIncoming {
 					if _, lookupErr := w.messages.GetMessageByRemote(
 						ctx,
 						projection.Message.AccountID,
@@ -790,7 +791,7 @@ func (w *Worker) applyEvents(
 				}
 				projected = true
 				w.counters.account(accountID).projected.Add(1)
-				if !alreadyStored && w.onIncomingProjected != nil && projection.Message.Direction == sqlite.MessageDirectionIncoming {
+				if !isHistoryMessage && !alreadyStored && w.onIncomingProjected != nil && projection.Message.Direction == sqlite.MessageDirectionIncoming {
 					senderNum := strings.TrimSpace(event.Message.Sender.Canonical)
 					if senderNum == "" {
 						senderNum = strings.TrimSpace(event.Message.Sender.Raw)

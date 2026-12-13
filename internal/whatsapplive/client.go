@@ -3191,7 +3191,7 @@ func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID)
 	return b.handleLegacyMessageWithOptions(evt, chatJID, false)
 }
 
-func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID watypes.JID, deferGroupEnrich bool) error {
+func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID watypes.JID, isHistory bool) error {
 	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
 		return nil
 	}
@@ -3229,7 +3229,7 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		return nil
 	}
 
-	conv, err := b.upsertConversationForMessageWithOptions(evt, deferGroupEnrich)
+	conv, err := b.upsertConversationForMessageWithOptions(evt, isHistory)
 	if err != nil {
 		b.logger.Warn().Err(err).Str("chat", evt.Info.Chat.String()).Msg("Failed to upsert WhatsApp conversation")
 	}
@@ -3255,6 +3255,13 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		msg.MimeType = mimeType
 	}
 
+	alreadyStored := false
+	if !isHistory && !evt.Info.IsFromMe && isRecentMessage(evt.Info.Timestamp) && (b.callbacks.OnTypingState != nil || b.callbacks.OnTypingChange != nil) {
+		if existing, lookupErr := b.store.GetMessageByID(msg.MessageID); lookupErr == nil && existing != nil {
+			alreadyStored = true
+		}
+	}
+
 	if err := b.store.UpsertMessage(msg); err != nil {
 		b.logger.Error().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to store WhatsApp message")
 		return err
@@ -3273,8 +3280,13 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		b.logger.Warn().Err(err).Str("conv_id", msg.ConversationID).Msg("Failed to update WhatsApp conversation timestamp")
 	}
 
-	if !msg.IsFromMe && isRecentMessage(evt.Info.Timestamp) && b.callbacks.OnIncomingMessage != nil {
-		b.callbacks.OnIncomingMessage(msg)
+	if !msg.IsFromMe && isRecentMessage(evt.Info.Timestamp) {
+		if !isHistory && !alreadyStored {
+			b.emitTypingState(msg.ConversationID, msg.SenderName, msg.SenderNumber, false, "")
+		}
+		if b.callbacks.OnIncomingMessage != nil {
+			b.callbacks.OnIncomingMessage(msg)
+		}
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(msg.ConversationID)
@@ -3428,6 +3440,19 @@ func (b *Bridge) ResolveChatPresence(evt *waevents.ChatPresence) (conversationID
 	return conversationID, senderName, senderNumber, typing, media, true
 }
 
+func (b *Bridge) emitTypingState(conversationID, senderName, senderNumber string, typing bool, media string) {
+	if b == nil {
+		return
+	}
+	if b.callbacks.OnTypingState != nil {
+		b.callbacks.OnTypingState(conversationID, senderName, senderNumber, typing, media)
+		return
+	}
+	if b.callbacks.OnTypingChange != nil {
+		b.callbacks.OnTypingChange(conversationID, senderName, senderNumber, typing)
+	}
+}
+
 func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
 	if evt == nil || (b.callbacks.OnTypingChange == nil && b.callbacks.OnTypingState == nil) {
 		return
@@ -3436,11 +3461,7 @@ func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
 	if !ok {
 		return
 	}
-	if b.callbacks.OnTypingState != nil {
-		b.callbacks.OnTypingState(conversationID, senderName, senderNumber, typing, media)
-		return
-	}
-	b.callbacks.OnTypingChange(conversationID, senderName, senderNumber, typing)
+	b.emitTypingState(conversationID, senderName, senderNumber, typing, media)
 }
 
 func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
