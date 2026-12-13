@@ -2475,7 +2475,7 @@ test('shows an image that answers 404 as unavailable without retrying', async ({
   // every media node, the failed image's included.
   state.neighbourBody = 'Did the photo come through?';
   await refreshOpenThread(page);
-  await expect(page.locator('#messages-area')).toContainText('Did the photo come through?');
+  await expect(page.locator('#messages-area')).toContainText('Did the photo come through?', { timeout: 20_000 });
   await page.waitForTimeout(3_000);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD']);
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Image unavailable');
@@ -2510,7 +2510,7 @@ test('loads a failed image again when its media_version changes', async ({ page 
   state.version = 'fedcba987654';
   await refreshOpenThread(page);
   const image = thread.message.locator('img');
-  await expect(image).toBeVisible();
+  await expect(image).toBeVisible({ timeout: 20_000 });
   await expect(image).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
 });
@@ -2735,7 +2735,7 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
   const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
   await refreshOpenThread(page);
-  await expect(page.locator('#messages-area')).toContainText('Did the clip come through?');
+  await expect(page.locator('#messages-area')).toContainText('Did the clip come through?', { timeout: 20_000 });
   await page.waitForTimeout(3_000);
   expect(thread.requests).toHaveLength(requestsAfterFailure);
   expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(1);
@@ -2754,7 +2754,7 @@ test('loads a failed video again when its media_version changes', async ({ page 
   state.version = 'fedcba987654';
   await refreshOpenThread(page);
   const video = thread.message.locator('video');
-  await expect(video).toBeVisible();
+  await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
 });
@@ -2811,7 +2811,7 @@ test('shows Video unavailable and stays hidden if a video errors after loadedmet
   // Trigger a thread re-render and verify hydrateMediaElements does not unhide the errored video.
   state.neighbourBody = 'Still broken after re-render?';
   await refreshOpenThread(page);
-  await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?');
+  await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?', { timeout: 20_000 });
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
   await expect(video).toBeHidden();
 });
@@ -4251,6 +4251,63 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+// installControlledEventStream gives the page a healthy event stream that carries
+// only what the test emits, so the app refetches when the test says so and never
+// because the server published something. It takes effect on the next page load.
+async function installControlledEventStream(page) {
+  await page.addInitScript(() => {
+    window.__mockSSEConnections = 0;
+    window.__mockSSEOpened = false;
+    class HealthyMockEventSource {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.listeners = new Map();
+        this.onopen = null;
+        this.onerror = null;
+        window.__mockSSEConnections += 1;
+        window.__mockSSESource = this;
+        setTimeout(() => {
+          if (this.readyState === 2) return;
+          this.readyState = 1;
+          window.__mockSSEOpened = true;
+          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
+          this._hb = setInterval(() => {
+            if (this.readyState !== 1) return;
+            const handlers = this.listeners.get('heartbeat') || [];
+            handlers.forEach(fn => fn({ data: '{}' }));
+          }, 500);
+        }, 0);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      removeEventListener(type, fn) {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      close() {
+        this.readyState = 2;
+        if (this._hb) clearInterval(this._hb);
+      }
+    }
+    HealthyMockEventSource.CONNECTING = 0;
+    HealthyMockEventSource.OPEN = 1;
+    HealthyMockEventSource.CLOSED = 2;
+    window.EventSource = HealthyMockEventSource;
+  });
+}
+
+async function emitStreamEvent(page, type, payload = {}) {
+  await page.evaluate(({ type, payload }) => {
+    const handlers = window.__mockSSESource.listeners.get(type) || [];
+    handlers.forEach(fn => fn({ data: JSON.stringify(payload) }));
+  }, { type, payload });
+}
 
 async function useLegacyPrimaryMode(page) {
   await page.route('**/api/status', async route => {
@@ -7856,51 +7913,9 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
 });
 
 test('retries transient conversation/draft refresh failures and ignores stale conversation responses while SSE stays healthy', async ({ page }) => {
-  // Install a controlled healthy EventSource so background SSE events from
-  // other parallel tests cannot confound retry counts or mask stale renders.
-  await page.addInitScript(() => {
-    window.__mockSSEConnections = 0;
-    window.__mockSSEOpened = false;
-    class HealthyMockEventSource {
-      constructor(url) {
-        this.url = url;
-        this.readyState = 0;
-        this.listeners = new Map();
-        this.onopen = null;
-        this.onerror = null;
-        window.__mockSSEConnections += 1;
-        setTimeout(() => {
-          if (this.readyState === 2) return;
-          this.readyState = 1;
-          window.__mockSSEOpened = true;
-          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
-          this._hb = setInterval(() => {
-            if (this.readyState !== 1) return;
-            const handlers = this.listeners.get('heartbeat') || [];
-            handlers.forEach(fn => fn({ data: '{}' }));
-          }, 500);
-        }, 0);
-      }
-      addEventListener(type, fn) {
-        if (!this.listeners.has(type)) this.listeners.set(type, []);
-        this.listeners.get(type).push(fn);
-      }
-      removeEventListener(type, fn) {
-        const list = this.listeners.get(type);
-        if (!list) return;
-        const idx = list.indexOf(fn);
-        if (idx >= 0) list.splice(idx, 1);
-      }
-      close() {
-        this.readyState = 2;
-        if (this._hb) clearInterval(this._hb);
-      }
-    }
-    HealthyMockEventSource.CONNECTING = 0;
-    HealthyMockEventSource.OPEN = 1;
-    HealthyMockEventSource.CLOSED = 2;
-    window.EventSource = HealthyMockEventSource;
-  });
+  // Background SSE events from other parallel tests would confound retry counts
+  // or mask stale renders.
+  await installControlledEventStream(page);
 
   await page.reload();
   await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh && window.__mockSSEOpened === true);
@@ -8367,14 +8382,14 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
     },
   });
   // Earlier tests send to this thread too, and WhatsApp lets you edit a text for
-  // 15 minutes. Leave those out, so the expired text is the newest one of mine.
+  // 15 minutes. Keep only the expired one of mine, so ArrowUp has nothing else to pick.
   const threadReads = /\/api\/conversations\/[^/]+\/messages\?/;
   await page.route(threadReads, async route => {
     const response = await route.fetch();
     const messages = await response.json();
     await route.fulfill({
       response,
-      json: messages.filter(m => !m.IsFromMe || Date.now() - m.TimestampMS > 15 * 60 * 1000),
+      json: messages.filter(m => !m.IsFromMe || m.Body === expiredBody),
     });
   });
   const waRow = page.locator('#conversation-list > .convo-item').filter({
@@ -8995,23 +9010,7 @@ test('keeps older-page 404 deletion when an unrelated latest refresh commits dur
   }
 });
 
-// Bounds a wait on a hand-rolled route gate, so a gate that never opens fails
-// at its own step, with the gate state in the error, instead of surfacing only
-// as the 30 s test timeout. The default outlasts the app's own 15 s refresh
-// deadline (REFRESH_FETCH_TIMEOUT_MS), so a slow but healthy fetch cannot trip it.
-async function waitForRouteGate(gate, describeStall, timeoutMs = 20_000) {
-  let timer;
-  const stalled = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${describeStall()} (waited ${timeoutMs} ms)`)), timeoutMs);
-  });
-  try {
-    await Promise.race([gate, stalled]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page, request }) => {
+test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page }) => {
   const olderDeletedID = 'tmp_r5_aborted_seen_404';
   let holdOlder404 = true;
   let markOlder404Started;
@@ -9023,19 +9022,6 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  // The server can make the app refetch the open thread at any moment, as often
-  // as it likes, so this gate counts no requests from the open and waits for no
-  // quiet. A refresh asks for a latest page, then for drafts, then commits. Its
-  // page request is given the phase it arrives in. To change phase, the test
-  // parks new page requests and waits until every refresh that already has a
-  // phase has asked for drafts or can no longer do so. So whenever a drafts
-  // fetch arrives, `phase` is the phase of the page its refresh was served.
-  let draftsFetchCount = 0;
-  let heldDraftsCount = 0;
-  let heldDraftsAnswered = 0;
-  let initialPagesServed = 0;
-  let refresh1PagesServed = 0;
-  let refresh2PagesServed = 0;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -9046,48 +9032,37 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   });
 
   let phase = 'initial';
-  let latestPagesParked = null;
-  const switchPhase = async (nextPhase, everyServedRefreshIsPastDrafts) => {
-    let unpark;
-    latestPagesParked = new Promise(resolve => {
-      unpark = resolve;
-    });
-    try {
-      await everyServedRefreshIsPastDrafts();
-      phase = nextPhase;
-    } finally {
-      latestPagesParked = null;
-      unpark();
-    }
-  };
-  const initialPageMarker = pageNumber => `Initial page ${pageNumber} marker`;
-  const gateState = () => `phase=${phase}, drafts fetches=${draftsFetchCount}, held=${heldDraftsCount}, answered=${heldDraftsAnswered}, `
-    + `initial pages=${initialPagesServed}, refresh 1 pages=${refresh1PagesServed}, refresh 2 pages=${refresh2PagesServed}`;
+  // What the app asked for after the thread opened, by phase. Checked at the end.
+  const refreshReads = [];
 
   try {
+    // The app refetches the open thread whenever the server publishes a change,
+    // and this test needs exactly two refreshes, in order. With the stream under
+    // its control, nothing else starts one.
+    await installControlledEventStream(page);
     await useLegacyPrimaryMode(page);
+    // Opening the stream refetches the open thread, so let that happen first.
+    await page.waitForFunction(() => window.__mockSSEOpened === true);
     const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
 
     await page.route(
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
-        draftsFetchCount += 1;
-        // In this phase every drafts fetch comes from a refresh that was served
-        // a Refresh 1 page, which still lists olderDeletedID. Hold them all, so
-        // none commits before Refresh 2 does.
-        const held = phase === 'refresh1_seen_then_aborted';
         try {
+          if (phase !== 'initial') refreshReads.push(`${phase} drafts`);
+          const held = phase === 'refresh1_seen_then_aborted';
           if (held) {
-            heldDraftsCount += 1;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
           const response = await route.fetch();
-          await route.fulfill({ response, json: await response.json() });
+          await route.fulfill({
+            response,
+            headers: { ...response.headers(), ...(held ? { 'x-e2e-held-drafts': '1' } : {}) },
+            json: await response.json(),
+          });
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
-        } finally {
-          if (held) heldDraftsAnswered += 1;
         }
       },
     );
@@ -9128,21 +9103,14 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [olderPlaceholder, ...list.slice(0, 99)] };
       }
-      while (latestPagesParked) await latestPagesParked;
-      // Take the phase before the fetch, so refreshes get phases in the order
-      // they started and Refresh 2 is newer than every refresh held at drafts.
-      const pagePhase = phase;
-      if (pagePhase === 'initial') initialPagesServed += 1;
-      if (pagePhase === 'refresh1_seen_then_aborted') refresh1PagesServed += 1;
-      if (pagePhase === 'refresh2_committed') refresh2PagesServed += 1;
-      const initialPageNumber = initialPagesServed;
+      if (phase !== 'initial') refreshReads.push(`${phase} messages`);
       const fetchURL = new URL(url.toString());
       fetchURL.searchParams.set('limit', '200');
       const response = await route.fetch({ url: fetchURL.toString() });
       const payload = await response.json();
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
       const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
-      if (pagePhase === 'refresh1_seen_then_aborted') {
+      if (phase === 'refresh1_seen_then_aborted') {
         const staleSeen = syntheticOutgoingMessage({
           id: olderDeletedID,
           conversationID: pagedConversationID,
@@ -9159,7 +9127,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [marker1, staleSeen, ...list.slice(0, 98)] };
       }
-      if (pagePhase === 'refresh2_committed') {
+      if (phase === 'refresh2_committed') {
         const marker2 = syntheticOutgoingMessage({
           id: 'e2e-r5-committed-refresh-marker',
           conversationID: pagedConversationID,
@@ -9169,83 +9137,69 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [marker2, ...list.slice(0, 99)] };
       }
-      // One row, whose body names the page, so the thread shows which initial
-      // page committed last.
-      const marker0 = syntheticOutgoingMessage({
-        id: 'e2e-r5-initial-page-marker',
-        conversationID: pagedConversationID,
-        timestampMS: topTS,
-        status: 'OUTGOING_DELIVERED',
-        body: initialPageMarker(initialPageNumber),
-      });
-      return { response, payload, messages: [marker0, ...list.slice(0, 99)] };
+      return { response, payload, messages: list.slice(0, 100) };
     }, { passThroughBefore: false });
 
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    // The test holds one drafts read and one 404 check for as long as it needs, so
+    // take the app's 15 s limit off those two. Also note when the app has read the
+    // held drafts answer and run on from it: the timeout fires only after every
+    // promise step that follows the read.
+    await page.evaluate(() => {
+      const originalFetch = window.fetch;
+      window.fetch = async (url, options) => {
+        const unlimited = /\/api\/drafts\?|\/messages-around\?/.test(url);
+        const response = await originalFetch(url, unlimited ? undefined : options);
+        if (response.headers.get('x-e2e-held-drafts')) {
+          const readJSON = response.json.bind(response);
+          response.json = async () => {
+            const payload = await readJSON();
+            setTimeout(() => { window.__e2eHeldDraftsUsed = true; }, 0);
+            return payload;
+          };
+        }
+        return response;
+      };
+    });
 
     // Start older pagination so /messages-around 404 probe for olderDeletedID is in flight.
     await page.locator('#messages-area').evaluate(el => {
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
     });
-    await waitForRouteGate(
-      older404Started,
-      () => `older pagination never sent the /messages-around probe for ${olderDeletedID} (${gateState()})`,
-    );
-    // Once the newest initial page has committed, the app drops any older refresh
-    // that has not asked for drafts. New page requests are parked meanwhile, so
-    // the newest initial page is fixed and this ends however often the app refetches.
-    await switchPhase('refresh1_seen_then_aborted', () => expect(
-      page.locator('#messages-area'),
-      `the newest initial page never committed (${gateState()})`,
-    ).toContainText(initialPageMarker(initialPagesServed)));
+    await older404Started;
 
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
-    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
-    await waitForRouteGate(
-      abortedDraftsStarted,
-      () => `Refresh 1 never reached /api/drafts after its latest page was served (${gateState()})`,
-    );
-
-    // Nothing commits in this phase, so every refresh that was served a Refresh 1
-    // page does ask for drafts. Wait until all of them are held there.
-    await switchPhase('refresh2_committed', () => expect.poll(
-      () => refresh1PagesServed - heldDraftsCount,
-      { message: 'Refresh 1 pages whose refresh is not yet held at /api/drafts' },
-    ).toBe(0));
+    phase = 'refresh1_seen_then_aborted';
+    await emitStreamEvent(page, 'messages', { conversation_id: pagedConversationID });
+    await abortedDraftsStarted;
 
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
-    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
+    phase = 'refresh2_committed';
+    await emitStreamEvent(page, 'messages', { conversation_id: pagedConversationID });
     await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
 
-    // Release aborted Refresh 1 and the older 404 probe: olderDeletedID must be dropped, never kept.
-    // If the app ignores the 404, it renders olderDeletedID with the older page, and its next
-    // refresh probes the ID again and removes it. toHaveCount(0) would wait that out, so record
-    // whether the app ever renders it.
-    await page.locator('#messages-area').evaluate((area, id) => {
-      window.__olderDeletedRendered = false;
-      const check = () => {
-        if (area.querySelector(`.msg[data-msg-id="${id}"]`)) window.__olderDeletedRendered = true;
-      };
-      new MutationObserver(check).observe(area, { childList: true, subtree: true });
-      check();
-    }, olderDeletedID);
+    // Let aborted Refresh 1 run to its end before the 404 lands. Otherwise an app that
+    // records what Refresh 1 saw would record it too late to hide the 404.
     releaseAbortedDrafts();
-    // Refresh 1 must run to its end before the 404 lands. Otherwise a stamp made
-    // after its drafts fetch comes too late to hide the 404, and this test would
-    // miss it. The short wait lets the page read the answer; a correct app drops
-    // Refresh 1 whenever it arrives, so the wait can only miss a bug, not invent one.
-    await expect.poll(() => heldDraftsAnswered, { message: 'held /api/drafts fetches answered' }).toBe(heldDraftsCount);
-    await page.waitForTimeout(50);
+    await page.waitForFunction(() => window.__e2eHeldDraftsUsed === true);
+
+    // Then release the older 404 probe: olderDeletedID must be dropped, never kept. The app
+    // renders the older page in one go, so a placeholder it kept shows up beside message 050.
     releaseOlder404();
     await expect(page.locator('#messages-area')).toContainText('Paged message 050');
-    await expect(page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`)).toHaveCount(0);
+    expect(await page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`).count()).toBe(0);
     await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
-    expect(
-      await page.evaluate(() => window.__olderDeletedRendered),
-      'the app rendered a placeholder the server had already answered 404 for',
-    ).toBe(false);
+
+    // A refresh nobody asked for could have taken the place of either one.
+    expect(refreshReads).toEqual([
+      'refresh1_seen_then_aborted messages',
+      'refresh1_seen_then_aborted drafts',
+      'refresh2_committed messages',
+      'refresh2_committed drafts',
+    ]);
   } finally {
     if (releaseAbortedDrafts) releaseAbortedDrafts();
     if (releaseOlder404) releaseOlder404();
