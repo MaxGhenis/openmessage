@@ -1570,7 +1570,12 @@ func TestHandleProbeResultPrecedenceDirect(t *testing.T) {
 	t.Run("classified probe 401 beats queued generic completion", func(t *testing.T) {
 		for _, timedOut := range []bool{false, true} {
 			run := newSupervisorTestRun()
-			run.Complete(nil)
+			run.Complete(OpError{
+				Class:       FailureTransient,
+				Operation:   "listen",
+				Fingerprint: "google_listen_fatal",
+				Cause:       errors.New("generic connection lost"),
+			})
 			loop, repairer := newLoop(t, run)
 			loop.probeTimedOut = timedOut
 

@@ -334,6 +334,7 @@ func (r *run) reportError(err error) bool {
 	}
 	defer r.callbacks.Done()
 	failure := r.adapter.classifyTransportError(err, "operation", "operation_failed")
+	r.recordTerminalFailure(failure)
 	r.applyFailureStatus(failure)
 	r.requestFinish(failure)
 	return true
@@ -356,6 +357,7 @@ func (a *Adapter) ParkCurrent(err error) bool {
 		Fingerprint: "google_manual_repair_required",
 		Cause:       err,
 	}
+	r.recordTerminalFailure(failure)
 	r.applyFailureStatus(failure)
 	r.requestFinish(failure)
 	return true
@@ -457,6 +459,9 @@ type run struct {
 	finish     chan error
 	readyOnce  sync.Once
 	finishOnce sync.Once
+
+	terminalMu      sync.Mutex
+	terminalFailure *bridge.OpError
 
 	admissionMu sync.Mutex
 	admitting   bool
@@ -610,6 +615,15 @@ func (r *run) coordinate(ctx context.Context) {
 	}
 	r.transport.Disconnect()
 	r.callbacks.Wait()
+	r.terminalMu.Lock()
+	sticky := r.terminalFailure
+	r.terminalMu.Unlock()
+	if sticky != nil {
+		var current bridge.OpError
+		if !errors.As(terminal, &current) || !isStickyTerminalFailure(current) {
+			terminal = *sticky
+		}
+	}
 	if terminal == nil || errors.Is(terminal, context.Canceled) {
 		r.generation.ConnectionLost()
 	}
@@ -618,6 +632,32 @@ func (r *run) coordinate(ctx context.Context) {
 	r.done <- terminal
 	close(r.done)
 	close(r.stopped)
+}
+
+func isStickyTerminalFailure(failure bridge.OpError) bool {
+	switch failure.Class {
+	case bridge.FailureCredentialsExpired,
+		bridge.FailureUpgradeRequired,
+		bridge.FailureMisconfigured,
+		bridge.FailureReauthRequired,
+		bridge.FailureUnpaired,
+		bridge.FailureUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *run) recordTerminalFailure(failure bridge.OpError) {
+	if !isStickyTerminalFailure(failure) {
+		return
+	}
+	r.terminalMu.Lock()
+	if r.terminalFailure == nil {
+		copyFailure := failure
+		r.terminalFailure = &copyFailure
+	}
+	r.terminalMu.Unlock()
 }
 
 func (r *run) requestFinish(err error) {
@@ -686,6 +726,7 @@ func (r *run) handleEvent(evt any) {
 	r.teeIngress(evt, eventAt)
 	r.generation.Handler.Handle(evt)
 	if failure, terminal := r.classifyEvent(evt); terminal {
+		r.recordTerminalFailure(failure)
 		if failure.Class == bridge.FailureCredentialsExpired ||
 			failure.Class == bridge.FailureUpgradeRequired {
 			r.applyFailureStatus(failure)

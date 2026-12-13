@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/pblite"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1016,6 +1018,122 @@ func TestAppCallersHandleGoogleAuthExpiredErrorIgnoresStaleClient(t *testing.T) 
 	}
 	if !a.Connected.Load() || a.GoogleStatus().AuthExpired || len(notifier.reported) != 0 {
 		t.Fatalf("stale-client BackfillConversationByPhone affected active connection: connected=%v status=%+v reported=%v",
+			a.Connected.Load(), a.GoogleStatus(), notifier.reported)
+	}
+
+	// Also cover the second error return in BackfillConversationByPhone (line 763):
+	// GetOrCreateConversation succeeds, then FetchMessages returns 401 after
+	// currentCli takes over.
+	auth2 := libgm.NewAuthData()
+	auth2.TachyonAuthToken = []byte("test-token")
+	auth2.Browser = &gmproto.Device{SourceID: "browser"}
+	auth2.Mobile = &gmproto.Device{SourceID: "mobile"}
+	auth2JSON, err := json.Marshal(auth2)
+	if err != nil {
+		t.Fatalf("json.Marshal(auth2): %v", err)
+	}
+	fetchStarted := make(chan struct{})
+	fetchRelease := make(chan struct{})
+	var fetchOnce sync.Once
+	var staleTwoStepCli *client.Client
+	staleTwoStepCli, err = client.NewFromSessionWithOptions(
+		&client.SessionData{AuthDataJSON: auth2JSON},
+		zerolog.Nop(),
+		client.ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return appTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+					body, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					var out gmproto.OutgoingRPCMessage
+					if err := pblite.Unmarshal(body, &out); err != nil {
+						return nil, err
+					}
+					var rpcData gmproto.OutgoingRPCData
+					if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+						return nil, err
+					}
+					if rpcData.GetAction() == gmproto.ActionType_GET_OR_CREATE_CONVERSATION {
+						reqID := out.GetData().GetRequestID()
+						plain, err := proto.Marshal(&gmproto.GetOrCreateConversationResponse{
+							Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+							Conversation: &gmproto.Conversation{
+								ConversationID: "conv-phone-step2",
+								Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15551234567"}}},
+							},
+						})
+						if err != nil {
+							return nil, err
+						}
+						enc, err := staleTwoStepCli.GM.AuthData.RequestCrypto.Encrypt(plain)
+						if err != nil {
+							return nil, err
+						}
+						raw, err := proto.Marshal(&gmproto.RPCMessageData{
+							SessionID:     reqID,
+							Action:        gmproto.ActionType_GET_OR_CREATE_CONVERSATION,
+							EncryptedData: enc,
+						})
+						if err != nil {
+							return nil, err
+						}
+						go staleTwoStepCli.GM.HandleRPCMsg(&gmproto.IncomingRPCMessage{
+							ResponseID:  "resp-" + reqID,
+							BugleRoute:  gmproto.BugleRoute_DataEvent,
+							MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+							MessageData: raw,
+						})
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+							Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+							Request:    req,
+						}, nil
+					}
+					fetchOnce.Do(func() { close(fetchStarted) })
+					<-fetchRelease
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Status:     "401 Unauthorized",
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				})
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions(staleTwoStepCli) error = %v", err)
+	}
+	a.setClient(staleTwoStepCli)
+	a.Connected.Store(true)
+	backfillErrCh := make(chan error, 1)
+	go func() {
+		backfillErrCh <- a.BackfillConversationByPhone("+15551234567")
+	}()
+	select {
+	case <-fetchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second-stage FetchMessages RPC")
+	}
+	a.setClient(currentCli)
+	close(fetchRelease)
+	var step2Err error
+	select {
+	case step2Err = <-backfillErrCh:
+		if step2Err == nil {
+			t.Fatal("expected BackfillConversationByPhone() error on second-stage 401")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for BackfillConversationByPhone() to finish")
+	}
+	if !a.HandleGoogleAuthExpiredError(step2Err) {
+		t.Fatal("expected HandleGoogleAuthExpiredError to recognize second-stage phone backfill 401")
+	}
+	if !a.Connected.Load() || a.GoogleStatus().AuthExpired || len(notifier.reported) != 0 {
+		t.Fatalf("stale-client second-stage BackfillConversationByPhone affected active connection: connected=%v status=%+v reported=%v",
 			a.Connected.Load(), a.GoogleStatus(), notifier.reported)
 	}
 

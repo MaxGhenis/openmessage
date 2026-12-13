@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -140,6 +141,86 @@ func TestHTTP401TransportObserverParksWhenRepairUnavailable(t *testing.T) {
 	}
 	if status := h.host.GoogleStatus(); status.Connected || !status.NeedsRepair || !status.AuthExpired {
 		t.Fatalf("status when repair unavailable = %+v, want disconnected + needs_repair + auth_expired", status)
+	}
+}
+
+func TestObserverAuthFailureSurvivesProbeRetirementWhileStatusBlocked(t *testing.T) {
+	h := newRepairHealHarnessWithPolicy(t, bridge.Policy{
+		ConnectTimeout:     repairHealTimeout,
+		ProbeEvery:         15 * time.Millisecond,
+		ProbeTimeout:       25 * time.Millisecond,
+		LivenessTimeout:    30 * time.Millisecond,
+		MinBackoff:         time.Millisecond,
+		MaxBackoff:         20 * time.Millisecond,
+		MaxSameFingerprint: 5,
+		RepairRetryFloor:   5 * time.Millisecond,
+	})
+	install401TransportClient(t, h)
+	h.start(t)
+
+	authStatusEntered := make(chan struct{})
+	releaseAuthStatus := make(chan struct{})
+	var authOnce sync.Once
+	h.host.OnStatusChange = func(connected bool) {
+		if !connected && h.host.GoogleStatus().AuthExpired {
+			authOnce.Do(func() {
+				close(authStatusEntered)
+				<-releaseAuthStatus
+			})
+		}
+	}
+
+	rpcDone := make(chan error, 1)
+	go func() {
+		rpcDone <- h.host.GetClient().GM.SetActiveSession(context.Background())
+	}()
+
+	select {
+	case <-authStatusEntered:
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for auth observer to enter OnStatusChange(false)")
+	}
+
+	// Keep OnStatusChange(false) blocked until the liveness probe times out and
+	// retireCurrent() cancels the run context / calls Stop() -> closeAdmission().
+	r := h.adapter.currentRun()
+	if r == nil {
+		close(releaseAuthStatus)
+		t.Fatal("expected active generation 1 run")
+	}
+	deadline := time.Now().Add(repairHealTimeout)
+	for {
+		r.admissionMu.Lock()
+		admitting := r.admitting
+		r.admissionMu.Unlock()
+		if !admitting {
+			break
+		}
+		if time.Now().After(deadline) {
+			ft0 := h.transport(0)
+			ft0.mu.Lock()
+			probes, disconnects := ft0.probes, ft0.disconnects
+			ft0.mu.Unlock()
+			close(releaseAuthStatus)
+			t.Fatalf("timed out waiting for probe retirement to close admission (admitting=%v finishLen=%d probes=%d disconnects=%d); supervisor %+v",
+				admitting, len(r.finish), probes, disconnects, h.supervisor.Snapshot())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseAuthStatus)
+	select {
+	case err := <-rpcDone:
+		if err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for SetActiveSession() to return")
+	}
+
+	h.awaitHealed(t, 0)
+	if status := h.host.GoogleStatus(); !status.Connected || status.AuthExpired {
+		t.Fatalf("status after heal = %+v, want connected and auth_expired cleared", status)
 	}
 }
 
@@ -513,7 +594,12 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 		readyStarted := make(chan struct{})
 		releaseReady := make(chan struct{})
 		var readyOnce sync.Once
+		var statusMu sync.Mutex
+		var statusEvents []bool
 		host.OnStatusChange = func(connected bool) {
+			statusMu.Lock()
+			statusEvents = append(statusEvents, connected)
+			statusMu.Unlock()
 			if connected {
 				readyOnce.Do(func() {
 					close(readyStarted)
@@ -551,6 +637,18 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 		case <-time.After(25 * time.Millisecond):
 		}
 
+		// While Ready() is still blocked in OnStatusChange(true), the auth
+		// failure must NOT have published yet.
+		statusMu.Lock()
+		midEvents := append([]bool(nil), statusEvents...)
+		statusMu.Unlock()
+		if !slices.Equal(midEvents, []bool{true}) {
+			t.Fatalf("published status events while Ready() in-flight = %v, want [true]", midEvents)
+		}
+		if status := host.GoogleStatus(); !status.Connected || status.AuthExpired {
+			t.Fatalf("status while Ready() in-flight = %+v, want Connected=true AuthExpired=false (auth failure published too early)", status)
+		}
+
 		close(releaseReady)
 		select {
 		case reported := <-reportDone:
@@ -561,6 +659,12 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 			t.Fatal("timed out waiting for reportError()")
 		}
 
+		statusMu.Lock()
+		finalEvents := append([]bool(nil), statusEvents...)
+		statusMu.Unlock()
+		if !slices.Equal(finalEvents, []bool{true, false}) {
+			t.Fatalf("published status events = %v, want [true false] in exact order", finalEvents)
+		}
 		status := host.GoogleStatus()
 		if status.Connected || !status.AuthExpired {
 			t.Fatalf("status = %+v, want Connected=false AuthExpired=true after Ready+401 race", status)
@@ -569,6 +673,13 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 
 	t.Run("subsequent readiness event after AuthExpired is ignored", func(t *testing.T) {
 		host := newTestApp(t)
+		var statusMu sync.Mutex
+		var statusEvents []bool
+		host.OnStatusChange = func(connected bool) {
+			statusMu.Lock()
+			statusEvents = append(statusEvents, connected)
+			statusMu.Unlock()
+		}
 		a := New("google-primary", host, func() bool { return true })
 		ft := &fakeTransport{}
 		a.newClient = func() (*client.Client, transportClient, error) {
@@ -596,6 +707,12 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 		})
 		ft.emit(&events.ListenRecovered{})
 
+		statusMu.Lock()
+		finalEvents := append([]bool(nil), statusEvents...)
+		statusMu.Unlock()
+		if !slices.Equal(finalEvents, []bool{false}) {
+			t.Fatalf("published status events = %v, want [false] (late readiness must not publish)", finalEvents)
+		}
 		status := host.GoogleStatus()
 		if status.Connected || !status.AuthExpired {
 			t.Fatalf("status = %+v, want Connected=false AuthExpired=true after late readiness event", status)
@@ -634,6 +751,20 @@ type repairHealHarness struct {
 
 func newRepairHealHarness(t *testing.T) *repairHealHarness {
 	t.Helper()
+	return newRepairHealHarnessWithPolicy(t, bridge.Policy{
+		ConnectTimeout:     repairHealTimeout,
+		ProbeEvery:         time.Hour,
+		ProbeTimeout:       time.Second,
+		LivenessTimeout:    time.Hour,
+		MinBackoff:         time.Millisecond,
+		MaxBackoff:         20 * time.Millisecond,
+		MaxSameFingerprint: 5,
+		RepairRetryFloor:   5 * time.Millisecond,
+	})
+}
+
+func newRepairHealHarnessWithPolicy(t *testing.T, policy bridge.Policy) *repairHealHarness {
+	t.Helper()
 	h := &repairHealHarness{
 		host:          newTestApp(t),
 		repairStarted: make(chan bridge.OpError),
@@ -668,16 +799,7 @@ func newRepairHealHarness(t *testing.T) *repairHealHarness {
 		"google-primary",
 		bridge.PlatformGoogle,
 		h.adapter,
-		bridge.Policy{
-			ConnectTimeout:     repairHealTimeout,
-			ProbeEvery:         time.Hour,
-			ProbeTimeout:       time.Second,
-			LivenessTimeout:    time.Hour,
-			MinBackoff:         time.Millisecond,
-			MaxBackoff:         20 * time.Millisecond,
-			MaxSameFingerprint: 5,
-			RepairRetryFloor:   5 * time.Millisecond,
-		},
+		policy,
 		repairHealClock{},
 		&repairHealRandom{r: rand.New(rand.NewSource(1022))},
 		bridge.WithCredentialRepairer(repairer),

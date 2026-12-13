@@ -22,6 +22,8 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/pblite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -4724,6 +4726,142 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		}
 		if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
 			t.Fatalf("stale /api/backfill/phone 401 mutated current client: connected=%v status=%+v",
+				a.Connected.Load(), a.GoogleStatus())
+		}
+	})
+
+	t.Run("backfill/phone stale second-stage FetchMessages 401 does not expire current client", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+
+		auth := libgm.NewAuthData()
+		auth.TachyonAuthToken = []byte("test-token")
+		auth.Browser = &gmproto.Device{SourceID: "browser"}
+		auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+		authJSON, err := json.Marshal(auth)
+		if err != nil {
+			t.Fatalf("json.Marshal(auth): %v", err)
+		}
+
+		fetchStarted := make(chan struct{})
+		fetchRelease := make(chan struct{})
+		var fetchOnce sync.Once
+		var staleCli *client.Client
+		staleCli, err = client.NewFromSessionWithOptions(
+			&client.SessionData{AuthDataJSON: authJSON},
+			zerolog.Nop(),
+			client.ClientOptions{
+				TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+					return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						var out gmproto.OutgoingRPCMessage
+						if err := pblite.Unmarshal(body, &out); err != nil {
+							return nil, err
+						}
+						var rpcData gmproto.OutgoingRPCData
+						if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+							return nil, err
+						}
+						if rpcData.GetAction() == gmproto.ActionType_GET_OR_CREATE_CONVERSATION {
+							reqID := out.GetData().GetRequestID()
+							plain, err := proto.Marshal(&gmproto.GetOrCreateConversationResponse{
+								Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+								Conversation: &gmproto.Conversation{
+									ConversationID: "conv-phone-web-step2",
+									Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15551234567"}}},
+								},
+							})
+							if err != nil {
+								return nil, err
+							}
+							enc, err := staleCli.GM.AuthData.RequestCrypto.Encrypt(plain)
+							if err != nil {
+								return nil, err
+							}
+							raw, err := proto.Marshal(&gmproto.RPCMessageData{
+								SessionID:     reqID,
+								Action:        gmproto.ActionType_GET_OR_CREATE_CONVERSATION,
+								EncryptedData: enc,
+							})
+							if err != nil {
+								return nil, err
+							}
+							go staleCli.GM.HandleRPCMsg(&gmproto.IncomingRPCMessage{
+								ResponseID:  "resp-" + reqID,
+								BugleRoute:  gmproto.BugleRoute_DataEvent,
+								MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+								MessageData: raw,
+							})
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+								Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+								Request:    req,
+							}, nil
+						}
+						fetchOnce.Do(func() { close(fetchStarted) })
+						<-fetchRelease
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Status:     "401 Unauthorized",
+							Header:     http.Header{},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					})
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("NewFromSessionWithOptions(): %v", err)
+		}
+
+		currentCli := client.NewForPairing(zerolog.Nop())
+		a := &app.App{Store: store, Logger: zerolog.Nop()}
+		a.BeginGoogleGeneration(staleCli)
+		a.Connected.Store(true)
+
+		ts := httptest.NewServer(APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+			Client:                a.GetClient,
+			IsConnected:           func() bool { return a.Connected.Load() },
+			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
+			BackfillPhone:         a.BackfillConversationByPhone,
+		}))
+		defer ts.Close()
+
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(ts.URL+"/api/backfill/phone", "application/json", strings.NewReader(`{"phone_number":"+15551234567"}`))
+			respCh <- resp
+			errCh <- err
+		}()
+
+		select {
+		case <-fetchStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for second-stage FetchMessages RPC")
+		}
+		a.BeginGoogleGeneration(currentCli)
+		a.Connected.Store(true)
+		close(fetchRelease)
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("POST /api/backfill/phone error: %v", err)
+		}
+		resp := <-respCh
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
+			t.Fatalf("stale second-stage /api/backfill/phone 401 mutated current client: connected=%v status=%+v",
 				a.Connected.Load(), a.GoogleStatus())
 		}
 	})
