@@ -175,51 +175,38 @@ func (w *Worker) googleConversationEventTarget(
 		return target, nil
 	}
 
-	// A one-to-one thread never turns into a group. Texts queued in it, and
-	// pages that still show it, go by its conversation ID, so everyone in the
-	// group would get them. A group update on one names a different thread.
-	becomesGroup := !direct && stored.Kind == sqlite.ConversationKindDirect
-	if becomesGroup && stored.Title == "" &&
-		stored.ConversationID == v2keys.DeriveID("conversation", accountID, remoteID) {
-		// Only a message on this very ID made this thread, and a message
-		// carries no kind: its messages are most likely the group's. (After a
-		// phone swap they can be this person's; nothing stored tells the two
-		// apart.) The group takes them under an ID of its own, unless something
-		// was queued here while the thread looked private.
-		groupID, err := w.mintConversationID(accountID, remoteID)
+	// A one-to-one thread never turns into a group (#380). Texts queued in it,
+	// and pages that still show it, go by its conversation ID, so everyone in
+	// the group would get them. Nor does a group update move another stored
+	// group here: a message filed in a private thread is no sign that the
+	// phone renumbered a group. The group gets a thread of its own, and the
+	// private one is displaced until its own thread is announced again. That
+	// holds for an update that names no one: the private thread may have taken
+	// the group's number from a message, and this update says it is a group's.
+	if direct || stored.Kind != sqlite.ConversationKindDirect {
+		if len(eventPeers) == 0 {
+			return stored, nil
+		}
+		storedPeers, err := w.store.ListConversationPeerIdentities(accountID, stored.ConversationID)
 		if err != nil {
 			return sqlite.Conversation{}, err
 		}
-		moved, err := w.store.RekeyDirectAsGroup(stored.ConversationID, groupID)
-		if err != nil {
-			return sqlite.Conversation{}, err
+		if len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers) {
+			return stored, nil
 		}
-		if moved {
-			return w.store.GetConversation(groupID)
-		}
-	}
-	if len(eventPeers) == 0 && !becomesGroup {
-		return stored, nil
-	}
-	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, stored.ConversationID)
-	if err != nil {
-		return sqlite.Conversation{}, err
-	}
-	if !becomesGroup && (len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers)) {
-		return stored, nil
-	}
 
-	// The event's roster names a different thread than the stored binding:
-	// the device-local ID space has been re-keyed under this remote ID.
-	target, findErr := w.findThreadByRoster(accountID, direct, eventPeers)
-	if findErr == nil {
-		if bindErr := w.bindRemoteConversationID(accountID, remoteID, &target); bindErr != nil {
-			return sqlite.Conversation{}, bindErr
+		// The event's roster names a different thread than the stored binding:
+		// the device-local ID space has been re-keyed under this remote ID.
+		target, findErr := w.findThreadByRoster(accountID, direct, eventPeers)
+		if findErr == nil {
+			if bindErr := w.bindRemoteConversationID(accountID, remoteID, &target); bindErr != nil {
+				return sqlite.Conversation{}, bindErr
+			}
+			return target, nil
 		}
-		return target, nil
-	}
-	if !errors.Is(findErr, sqlite.ErrNotFound) {
-		return sqlite.Conversation{}, findErr
+		if !errors.Is(findErr, sqlite.ErrNotFound) {
+			return sqlite.Conversation{}, findErr
+		}
 	}
 	nowMS, err := w.nowMS()
 	if err != nil {
@@ -383,27 +370,21 @@ func (w *Worker) bindRemoteConversationID(
 
 // mintConversationID derives a new conversation primary key for a remote ID,
 // stepping past keys still owned by displaced former holders of the same ID.
-// Once a salted key exists, the plain one has an owner or was given up by
-// RekeyDirectAsGroup; a page may still send to it, so it isn't used again.
 func (w *Worker) mintConversationID(accountID, remoteID string) (string, error) {
 	candidate := v2keys.DeriveID("conversation", accountID, remoteID)
 	for salt := 1; ; salt++ {
-		salted := v2keys.DeriveID(
-			"conversation",
-			accountID,
-			remoteID+"\x1frebind\x1f"+strconv.Itoa(salt),
-		)
 		_, err := w.store.GetConversation(candidate)
 		if errors.Is(err, sqlite.ErrNotFound) {
-			_, err = w.store.GetConversation(salted)
-			if errors.Is(err, sqlite.ErrNotFound) {
-				return candidate, nil
-			}
+			return candidate, nil
 		}
 		if err != nil {
 			return "", err
 		}
-		candidate = salted
+		candidate = v2keys.DeriveID(
+			"conversation",
+			accountID,
+			remoteID+"\x1frebind\x1f"+strconv.Itoa(salt),
+		)
 	}
 }
 

@@ -127,38 +127,14 @@ func TestGooglePrivateSendsNeverReachAGroup(t *testing.T) {
 	}
 }
 
-// Someone without a private thread writes first in a new group, and nothing is
-// queued before the group's update: the group takes the message over, with its
-// reaction and read state, under an ID of its own. A page that still shows the
-// person's name can't send there.
-func TestGoogleThreadGuessedFromAGroupMessageBecomesTheGroup(t *testing.T) {
+// Someone without a private thread writes first in a new group. The thread
+// OpenMessage guessed for that message stays apart from the group, so a page
+// that still shows the person's name can't send to the group.
+func TestGoogleThreadGuessedFromAGroupMessageStaysApart(t *testing.T) {
 	h := newPrivateGroupHarness(t)
 	ctx := context.Background()
-	nowMS := googleEchoNow.UnixMilli()
-	h.receive(t,
-		idsIncoming("200", "m1", privateGroupBob, "party on Friday", nowMS),
-		bridge.Event{Kind: bridge.EventReaction, Reaction: &bridge.ReactionEvent{
-			RemoteConversationID: "200", TargetRemoteMessageID: "m1",
-			Actor: bridge.IdentityRef{Raw: privateGroupBob}, Emoji: "👍", Action: bridge.ReactionAdd,
-			OccurredAt: googleEchoNow,
-		}},
-	)
+	h.receive(t, idsIncoming("200", "m1", privateGroupBob, "party on Friday", googleEchoNow.UnixMilli()))
 	guessed := h.thread(t, "200")
-	message, err := h.messages.GetMessageByRemote(ctx, googleEchoAccountID, guessed.ConversationID, "m1")
-	if err != nil {
-		t.Fatalf("GetMessageByRemote(): %v", err)
-	}
-	if err := h.store.UpsertDevice(sqlite.Device{
-		DeviceID: "mac", AccountID: googleEchoAccountID, Kind: sqlite.DeviceKindLocalInstallation,
-		State: sqlite.DeviceStateActive, CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
-	}); err != nil {
-		t.Fatalf("UpsertDevice(): %v", err)
-	}
-	if _, err := h.service.MarkRead(ctx, messaging.MarkReadCommand{
-		CommonCommand: h.common(guessed.ConversationID, "read"), DeviceID: "mac", LastReadMessageID: message.MessageID,
-	}); err != nil {
-		t.Fatalf("MarkRead(): %v", err)
-	}
 
 	h.receive(t, idsConversationEvent("200", "group", "Party", privateGroupAlice, privateGroupBob))
 
@@ -166,25 +142,56 @@ func TestGoogleThreadGuessedFromAGroupMessageBecomesTheGroup(t *testing.T) {
 	if group.ConversationID == guessed.ConversationID || group.Kind != sqlite.ConversationKindGroup || group.Title != "Party" {
 		t.Fatalf("group = %+v, want its own ID, not the guessed thread's %q", group, guessed.ConversationID)
 	}
-	for _, table := range []struct {
-		name string
-		want int
-	}{{"messages", 1}, {"reactions", 1}, {"read_cursors", 1}, {"outbox", 1}, {"conversation_participants", 3}} {
-		query := "SELECT COUNT(*) FROM " + table.name + " WHERE conversation_id = ?"
-		if got := countSQLiteRows(t, h.storePath, query, group.ConversationID); got != table.want {
-			t.Errorf("the group's %s = %d, want %d", table.name, got, table.want)
-		}
-	}
 	if _, err := h.service.SendText(ctx, messaging.SendTextCommand{
 		CommonCommand: h.common(guessed.ConversationID, "stale page"), Body: "just us",
-	}); !errors.Is(err, sqlite.ErrNotFound) {
-		t.Fatalf("SendText() from a page that still shows Bob = %v, want ErrNotFound", err)
+	}); !errors.Is(err, messaging.ErrInvalidState) {
+		t.Fatalf("SendText() from a page that still shows Bob = %v, want ErrInvalidState", err)
 	}
+	if _, err := h.service.DispatchDue(ctx, 10); err != nil || h.sender.remoteIDs != nil {
+		t.Fatalf("sends went to threads %v (err %v), want none", h.sender.remoteIDs, err)
+	}
+}
 
-	// Nor later: another group with the number doesn't get the old ID either.
-	h.receive(t, idsConversationEvent("200", "group", "Book club", "+15550100003", "+15550100004"))
-	if got := h.thread(t, "200").ConversationID; got == guessed.ConversationID || got == group.ConversationID {
-		t.Fatalf("the next group's ID = %q, want a new one", got)
+// An update that names no one says nothing about who is in a thread. It must
+// not empty a known roster (the send check then has nothing to compare), nor
+// turn a group direct, which would split it when the next group update comes.
+func TestGoogleUpdateNamingNoOneKeepsAThreadsMembers(t *testing.T) {
+	ctx := context.Background()
+	private := idsConversationEvent("100", "direct", "Alice", privateGroupAlice)
+	group := idsConversationEvent("100", "group", "Party", privateGroupAlice, privateGroupBob)
+	// A group's update that names no one still says a private thread's number
+	// is a group's, so it displaces the private thread
+	// (TestGooglePrivateSendsNeverReachAGroup).
+	for _, test := range []struct {
+		name, kind, nameless string
+		thread               bridge.Event
+	}{
+		{"private thread, private update", "direct", "direct", private},
+		{"group thread, private update", "group", "direct", group},
+		{"group thread, group update", "group", "group", group},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPrivateGroupHarness(t)
+			h.receive(t, test.thread)
+			before := h.thread(t, "100")
+			scheduled := h.common(before.ConversationID, "scheduled")
+			scheduled.NotBefore = h.clock.Now().Add(time.Hour)
+			if _, err := h.service.SendText(ctx, messaging.SendTextCommand{CommonCommand: scheduled, Body: "later"}); err != nil {
+				t.Fatalf("SendText(): %v", err)
+			}
+
+			h.receive(t, idsConversationEvent("100", test.nameless, ""))
+			h.receive(t, test.thread)
+
+			after := h.thread(t, "100")
+			if after.ConversationID != before.ConversationID || string(after.Kind) != test.kind {
+				t.Fatalf("thread = %+v, want %q still %s", after, before.ConversationID, test.kind)
+			}
+			h.clock.Set(h.clock.Now().Add(2 * time.Hour))
+			if _, err := h.service.DispatchDue(ctx, 10); err != nil || !reflect.DeepEqual(h.sender.remoteIDs, []string{"100"}) {
+				t.Fatalf("sends went to threads %v (err %v), want [100]", h.sender.remoteIDs, err)
+			}
+		})
 	}
 }
 

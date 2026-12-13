@@ -1093,6 +1093,24 @@ func (w *Worker) refreshConversation(
 		return conversation, nil
 	}
 	existed := err == nil
+	if existed && rebind && platform == bridge.PlatformGoogle {
+		// An update that names no one says nothing about who is in the
+		// thread. Applying it would empty a known roster, and the send check
+		// has nothing to compare without one (#355 item 3).
+		named, peersErr := w.resolveEventPeers(accountID, platform, event, false)
+		if peersErr != nil {
+			return sqlite.Conversation{}, peersErr
+		}
+		if len(named) == 0 {
+			peers, peersErr := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
+			if peersErr != nil {
+				return sqlite.Conversation{}, peersErr
+			}
+			if len(peers) > 0 {
+				return conversation, nil
+			}
+		}
+	}
 	var existingParticipants []sqlite.ConversationParticipant
 	var existingTitleDerived bool
 	var existingHasLiveWaState bool
