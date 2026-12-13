@@ -13883,6 +13883,7 @@ body::after {
 
   async function loadMessages(convoId, options = {}) {
     if (!convoId || convoId !== activeConvoId) return;
+    console.log(`E2EDBG loadMessages ${JSON.stringify(options)} from ${(new Error().stack || '').split('\n').slice(2, 4).map(l => l.trim()).join(' < ')}`);
 
     const older = !!options.older;
     const reset = !!options.reset;
@@ -17955,6 +17956,7 @@ body::after {
     };
 
     source.onopen = () => {
+      console.log('E2EDBG sse open');
       markHealthy();
       refreshFromStreamReconnect();
     };
@@ -17968,6 +17970,7 @@ body::after {
       scheduleConversationsRefresh();
       scheduleOutboxRefresh();
     });
+    ['messages', 'drafts', 'status', 'conversations'].forEach(name => source.addEventListener(name, evt => console.log(`E2EDBG sse ${name} ${evt.data}`)));
     source.addEventListener('messages', (evt) => {
       markHealthy();
       const payload = parseStreamEvent(evt.data);
