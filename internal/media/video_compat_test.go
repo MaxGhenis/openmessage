@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -2364,14 +2365,15 @@ esac
 		}
 		return growTotal - used, nil
 	})
-	gRes, ok := gc.reserveCacheFreeMargin(growDir, 100<<10)
-	if !ok || gRes != 100<<10 {
-		t.Fatalf("reserveCacheFreeMargin during concurrent output growth = (%d, %v), want (100KiB, true)", gRes, ok)
+	gc.spaceMu.Lock()
+	ok, shortfall := gc.checkCacheFreeMarginWithNeedLocked(growDir, 100<<10)
+	gc.spaceMu.Unlock()
+	if !ok || shortfall != 0 {
+		t.Fatalf("checkCacheFreeMarginWithNeedLocked during concurrent output growth = (%v, %d), want (true, 0)", ok, shortfall)
 	}
 	if statCalls.Load() != 2 {
 		t.Fatalf("expected 2 availableSpaceFn calls (initial + growth retry), got %d", statCalls.Load())
 	}
-	gc.releaseCacheFreeMargin(gRes)
 
 }
 
@@ -2626,6 +2628,7 @@ esac
 	}
 	_ = os.Remove(ffmpegGate + ".wait")
 	drainDeadline := time.Now().Add(5 * time.Second)
+	drained := false
 	for time.Now().Before(drainDeadline) {
 		cc.resolveMu.Lock()
 		flightsLeft := len(cc.resolveFlights)
@@ -2634,9 +2637,13 @@ esac
 		pinsLeft := len(cc.linkedPins)
 		cc.mu.RUnlock()
 		if flightsLeft == 0 && pinsLeft == 0 {
+			drained = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !drained {
+		t.Fatal("timed out waiting for cancelled ResolveBytes flight and publish pin to drain")
 	}
 	cc.mu.RLock()
 	remainingPins := len(cc.linkedPins)
@@ -2644,6 +2651,11 @@ esac
 	if remainingPins != 0 {
 		t.Fatalf("expected 0 linkedPins after cancelled ResolveBytes finished, got %d", remainingPins)
 	}
+	publishedAfterCancel, ok := cc.OpenCached(hevc60Hash, VideoCompatH264, "video/quicktime")
+	if !ok || publishedAfterCancel.File == nil {
+		t.Fatalf("expected cancelled ResolveBytes conversion to finish and publish MP4, got (%+v, %v)", publishedAfterCancel, ok)
+	}
+	_ = publishedAfterCancel.File.Close()
 
 	// 3. P2#3: Waiting on pruneMu rechecks free space even when sweep removes 0 bytes
 	// (another goroutine holding pruneMu freed space while we waited).
@@ -2652,8 +2664,8 @@ esac
 	const recheckTotal = 500 << 10
 	var recheckAvailCalls atomic.Int32
 	rc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
-		recheckAvailCalls.Add(1)
 		used := dirBytes(dir)
+		recheckAvailCalls.Add(1)
 		if used >= recheckTotal {
 			return 0, nil
 		}
@@ -2713,6 +2725,9 @@ esac
 	if !resOut.ok || resOut.reserved != 150<<10 {
 		t.Fatalf("reserveCacheFreeMargin after concurrent prune = (%d, %v), want (150KiB, true)", resOut.reserved, resOut.ok)
 	}
+	if got := recheckAvailCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 availableSpaceFn calls (initial + pruneMu recheck), got %d", got)
+	}
 	rc.releaseCacheFreeMargin(resOut.reserved)
 
 	// 4. P2#4: Eviction loop counts max(file length, allocated blocks).
@@ -2755,7 +2770,19 @@ esac
 		t.Fatal(err)
 	}
 	if fileAllocatedBytes(oddInfo) < 64<<10 {
-		t.Skipf("filesystem reports allocated bytes %d < 64 KiB for 65535-byte file", fileAllocatedBytes(oddInfo))
+		origAllocFn := fileAllocatedBytesFn
+		fileAllocatedBytesFn = func(info os.FileInfo) int64 {
+			if info == nil || info.Size() < 0 {
+				return 0
+			}
+			sz := info.Size()
+			blk := ((sz + 4095) / 4096) * 4096
+			if blk > sz {
+				return blk
+			}
+			return sz
+		}
+		t.Cleanup(func() { fileAllocatedBytesFn = origAllocFn })
 	}
 	need64 := bytes.Repeat([]byte("N"), 64<<10)
 	pin64, err := bc.StoreLegacyRawPinned(HashBytesSHA256(need64), need64)
@@ -2765,5 +2792,190 @@ esac
 	_ = pin64.Close()
 	if _, err := os.Stat(filepath.Join(blockDir, oddBase)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected 65535B idle entry %s to be evicted, stat err=%v", oddBase, err)
+	}
+}
+
+func TestRound15ReviewFixes(t *testing.T) {
+	// 1. P2: Publishing releases the output staging reservation atomically under pruneMu
+	// while keeping input staging reserved until input deletion.
+	binDir := t.TempDir()
+	ffmpegBin := filepath.Join(binDir, "ffmpeg")
+	ffprobeBin := filepath.Join(binDir, "ffprobe")
+	fsLogPath := filepath.Join(binDir, "ffmpeg-fs.log")
+	if err := os.WriteFile(ffmpegBin, []byte(`#!/bin/sh
+if [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-encoders" ]; then
+  echo " V..... libx264"
+  exit 0
+fi
+fs=""
+prev=""
+out=""
+for arg in "$@"; do
+  if [ "$prev" = "-fs" ]; then
+    fs="$arg"
+  fi
+  prev="$arg"
+  out="$arg"
+done
+echo "$fs" >> "`+fsLogPath+`"
+printf '\000\000\000\030ftypisom\000\000\002\000isom\000\000\000\000' > "$out"
+dd if=/dev/zero bs=1024 count=100 2>/dev/null >> "$out"
+exit 0
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ffprobeBin, []byte(`#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  *.compat-out-*)
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,"pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+  *)
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", ffmpegBin)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", ffprobeBin)
+
+	cacheDir := filepath.Join(t.TempDir(), "no-double-count")
+	c := NewVideoCompatCache(cacheDir)
+	// Budget = 424 KiB:
+	// - streamed pinned file = 60 KiB
+	// - job 1 input = 64 KiB, job 1 output = ~100 KiB (cap = 128 KiB)
+	// - job 2 input = 32 KiB
+	// After job 1 publishes (~100 KiB pinned) and pauses before releasing its 64 KiB input,
+	// non-reclaimable = 60 + 100 + 64 + 32 = 256 KiB -> 168 KiB left >= 128 KiB full cap.
+	// If job 1's 128 KiB output reservation were still held, only 40 KiB would remain.
+	c.SetMaxCacheBytesForTest(424 << 10)
+	c.SetMaxInputBytesForTest(128 << 10)
+	c.SetMaxOutputBytesForTest(128 << 10)
+
+	streamed60 := bytes.Repeat([]byte("S"), 60<<10)
+	streamedPin, err := c.StoreLegacyRawPinned(HashBytesSHA256(streamed60), streamed60)
+	if err != nil || streamedPin == nil {
+		t.Fatalf("StoreLegacyRawPinned = (%v, %v)", streamedPin, err)
+	}
+	defer streamedPin.Close()
+	c.mu.RLock()
+	if c.reservedStagingBytes != 0 {
+		c.mu.RUnlock()
+		t.Fatalf("reservedStagingBytes after StoreLegacyRawPinned = %d, want 0", c.reservedStagingBytes)
+	}
+	c.mu.RUnlock()
+
+	streamed32 := bytes.Repeat([]byte("R"), 32<<10)
+	_, _, streamPin, err := c.StoreLegacyRawStreamPinned(context.Background(), streamed32[:1024], bytes.NewReader(streamed32[1024:]))
+	if err != nil || streamPin == nil {
+		t.Fatalf("StoreLegacyRawStreamPinned = (%v, %v)", streamPin, err)
+	}
+	c.mu.RLock()
+	if c.reservedStagingBytes != 0 {
+		c.mu.RUnlock()
+		t.Fatalf("reservedStagingBytes after StoreLegacyRawStreamPinned = %d, want 0", c.reservedStagingBytes)
+	}
+	c.mu.RUnlock()
+	_ = streamPin.Close()
+
+	job1Paused := make(chan struct{})
+	job1Resume := make(chan struct{})
+	var hookFired atomic.Bool
+	afterTranscodePublishHook = func() {
+		if hookFired.CompareAndSwap(false, true) {
+			close(job1Paused)
+			<-job1Resume
+		}
+	}
+	t.Cleanup(func() { afterTranscodePublishHook = nil })
+
+	in1 := make([]byte, 64<<10)
+	copy(in1, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	in1Hash := HashBytesSHA256(in1)
+
+	type resPair struct {
+		res VideoCompatResult
+		err error
+	}
+	job1Ch := make(chan resPair, 1)
+	go func() {
+		r, rErr := c.ResolveBytes(context.Background(), in1, in1Hash, "video/quicktime", VideoCompatH264)
+		job1Ch <- resPair{res: r, err: rErr}
+	}()
+
+	select {
+	case <-job1Paused:
+	case out := <-job1Ch:
+		t.Fatalf("job 1 returned before afterTranscodePublishHook: (%+v, %v)", out.res, out.err)
+	case <-time.After(5 * time.Second):
+		close(job1Resume)
+		t.Fatal("timed out waiting for job 1 to pause after publish")
+	}
+
+	// While job 1 is paused after publish, its input reservation (64 KiB) is still held
+	// and its output reservation (128 KiB) has already been released.
+	c.mu.RLock()
+	stagedWhilePaused := c.reservedStagingBytes
+	c.mu.RUnlock()
+	if stagedWhilePaused != int64(len(in1)) {
+		close(job1Resume)
+		t.Fatalf("reservedStagingBytes while job 1 paused after publish = %d, want %d (input only)", stagedWhilePaused, len(in1))
+	}
+
+	in2 := make([]byte, 32<<10)
+	copy(in2, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x01"))
+	in2Hash := HashBytesSHA256(in2)
+	res2, err := c.ResolveBytes(context.Background(), in2, in2Hash, "video/quicktime", VideoCompatH264)
+	if err != nil || res2.Passthrough || res2.File == nil {
+		close(job1Resume)
+		t.Fatalf("job 2 ResolveBytes while job 1 paused after publish = (%+v, %v), want converted pinned file", res2, err)
+	}
+	_ = res2.File.Close()
+
+	close(job1Resume)
+	out1 := <-job1Ch
+	if out1.err != nil || out1.res.Passthrough || out1.res.File == nil {
+		t.Fatalf("job 1 ResolveBytes = (%+v, %v)", out1.res, out1.err)
+	}
+	_ = out1.res.File.Close()
+
+	fsRaw, err := os.ReadFile(fsLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Fields(string(fsRaw))
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 ffmpeg runs in fs log, got %v", lines)
+	}
+	wantFullCap := fmt.Sprintf("%d", 128<<10)
+	if lines[0] != wantFullCap || lines[1] != wantFullCap {
+		t.Fatalf("expected both jobs to get full output cap %s, got %v", wantFullCap, lines)
+	}
+
+	// 2. P3: When server lowered outBudgetCap below maxOutputBytes and output exceeds
+	// outBudgetCap (while <= maxOutputBytes), strict mode returns ErrVideoTranscodeBusy (503).
+	busyDir := filepath.Join(t.TempDir(), "lowered-cap-busy")
+	bc := NewVideoCompatCache(busyDir)
+	bc.SetMaxCacheBytesForTest(256 << 10)
+	bc.SetMaxInputBytesForTest(64 << 10)
+	bc.SetMaxOutputBytesForTest(128 << 10)
+
+	pinned160 := bytes.Repeat([]byte("P"), 160<<10)
+	pin160, err := bc.StoreLegacyRawPinned(HashBytesSHA256(pinned160), pinned160)
+	if err != nil || pin160 == nil {
+		t.Fatalf("StoreLegacyRawPinned(160KiB) = (%v, %v)", pin160, err)
+	}
+	defer pin160.Close()
+
+	in16 := make([]byte, 16<<10)
+	copy(in16, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x02"))
+	// Remaining output cap = 256 - 160 - 16 = 80 KiB < 128 KiB; fake ffmpeg outputs ~100 KiB.
+	if resBusy, busyErr := bc.ResolveBytes(context.Background(), in16, HashBytesSHA256(in16), "video/quicktime", VideoCompatH264); !errors.Is(busyErr, ErrVideoTranscodeBusy) {
+		if resBusy.File != nil {
+			_ = resBusy.File.Close()
+		}
+		t.Fatalf("ResolveBytes when output exceeds lowered cap = (%+v, %v), want ErrVideoTranscodeBusy", resBusy, busyErr)
 	}
 }

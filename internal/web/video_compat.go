@@ -243,7 +243,7 @@ func resolveCompatPinnedWithRetry(
 ) (media.VideoCompatResult, error) {
 	res, err := compatCache.ResolveReader(ctx, openFn, sourceHash, resolvedMIME, sizeHint, compatMode)
 	if errors.Is(err, os.ErrNotExist) {
-		// Retry once if the cached file was evicted between DoChan publish and per-caller open.
+		// Retry once if the cached file was evicted between resolveFlight publish and per-caller open.
 		res, err = compatCache.ResolveReader(ctx, openFn, sourceHash, resolvedMIME, sizeHint, compatMode)
 	}
 	if err != nil {

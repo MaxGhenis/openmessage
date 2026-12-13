@@ -462,6 +462,8 @@ var (
 	beforeFreeSpaceWriteHook     func(pending int64)
 	afterFreeSpaceChunkWriteHook func()
 	beforeResolveCallerOpenHook  func()
+	afterTranscodePublishHook    func()
+	fileAllocatedBytesFn         = fileAllocatedBytes
 )
 
 type outputSpaceSnapshot struct {
@@ -1729,6 +1731,10 @@ func (c *VideoCompatCache) origFileName(sourceHash string) (string, error) {
 }
 
 func (c *VideoCompatCache) pinFileIfSameFile(cacheDir, baseName string, f *os.File, openInfo os.FileInfo) (*PinnedMediaFile, bool) {
+	return c.pinFileIfSameFileReleasing(cacheDir, baseName, f, openInfo, nil)
+}
+
+func (c *VideoCompatCache) pinFileIfSameFileReleasing(cacheDir, baseName string, f *os.File, openInfo os.FileInfo, releaseStaging *int64) (*PinnedMediaFile, bool) {
 	c.mu.Lock()
 	curInfo, err := os.Lstat(filepath.Join(cacheDir, baseName))
 	if err != nil || !os.SameFile(curInfo, openInfo) {
@@ -1745,6 +1751,10 @@ func (c *VideoCompatCache) pinFileIfSameFile(cacheDir, baseName string, f *os.Fi
 		c.linkedPins[baseName] = byName
 	}
 	byName[pinID] = pin
+	if releaseStaging != nil && *releaseStaging > 0 {
+		c.releaseReservationLocked(*releaseStaging)
+		*releaseStaging = 0
+	}
 	c.mu.Unlock()
 
 	shared := &sharedPinnedHandle{
@@ -2007,8 +2017,18 @@ func (c *VideoCompatCache) publishCacheTempFile(
 	expectedSize int64,
 	verifyExistingHash bool,
 ) (bool, error) {
-	reused, _, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, finalBase, expectedHash, expectedSize, verifyExistingHash, false)
+	reused, _, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, finalBase, expectedHash, expectedSize, verifyExistingHash, false, nil)
 	return reused, err
+}
+
+func (c *VideoCompatCache) releasePublishedStaging(releaseStaging *int64) {
+	if releaseStaging == nil || *releaseStaging <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.releaseReservationLocked(*releaseStaging)
+	*releaseStaging = 0
+	c.mu.Unlock()
 }
 
 func (c *VideoCompatCache) publishAndPinCacheTempFile(
@@ -2016,6 +2036,7 @@ func (c *VideoCompatCache) publishAndPinCacheTempFile(
 	expectedSize int64,
 	verifyExistingHash bool,
 	pinResult bool,
+	releaseStaging *int64,
 ) (reused bool, pinned *PinnedMediaFile, err error) {
 	var preInfo os.FileInfo
 	var prePinned *PinnedMediaFile
@@ -2046,6 +2067,7 @@ func (c *VideoCompatCache) publishAndPinCacheTempFile(
 							prePinned = nil
 						}
 					}
+					c.releasePublishedStaging(releaseStaging)
 					return true, pinned, nil
 				}
 			}
@@ -2054,13 +2076,14 @@ func (c *VideoCompatCache) publishAndPinCacheTempFile(
 		if info.Size() == expectedSize {
 			_ = os.Remove(tmpPath)
 			if pinResult {
-				if p, ok := c.pinFileIfSameFile(cacheDir, finalBase, f, info); ok {
+				if p, ok := c.pinFileIfSameFileReleasing(cacheDir, finalBase, f, info, releaseStaging); ok {
 					pinned = p
 					return true, pinned, nil
 				}
 			} else {
 				_ = f.Close()
 			}
+			c.releasePublishedStaging(releaseStaging)
 			return true, nil, nil
 		}
 		_ = f.Close()
@@ -2079,11 +2102,12 @@ func (c *VideoCompatCache) publishAndPinCacheTempFile(
 	}
 	if pinResult {
 		if f, info, openErr := openRegularNoSymlink(cacheDir, finalBase); openErr == nil {
-			if p, ok := c.pinFileIfSameFile(cacheDir, finalBase, f, info); ok {
+			if p, ok := c.pinFileIfSameFileReleasing(cacheDir, finalBase, f, info, releaseStaging); ok {
 				pinned = p
 			}
 		}
 	}
+	c.releasePublishedStaging(releaseStaging)
 	return false, pinned, nil
 }
 
@@ -2150,10 +2174,15 @@ func (c *VideoCompatCache) StoreLegacyRawPinned(sourceHash string, data []byte) 
 			c.releaseCacheFreeMargin(reservedSpace)
 		}
 	}()
-	if !c.reserveBudget(cacheDir, "", int64(len(data))) {
+	reservedBudget := int64(len(data))
+	if !c.reserveBudget(cacheDir, "", reservedBudget) {
 		return nil, ErrVideoTranscodeBusy
 	}
-	defer c.releaseReservation(int64(len(data)))
+	defer func() {
+		if reservedBudget > 0 {
+			c.releaseReservation(reservedBudget)
+		}
+	}()
 	if beforeFreeSpaceWriteHook != nil {
 		beforeFreeSpaceWriteHook(reservedSpace)
 	}
@@ -2177,7 +2206,7 @@ func (c *VideoCompatCache) StoreLegacyRawPinned(sourceHash string, data []byte) 
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	_, pinned, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), true, true)
+	_, pinned, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), true, true, &reservedBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -2336,12 +2365,10 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 	if err != nil {
 		return "", 0, nil, err
 	}
-	_, pinned, err = c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, totalSize, true, true)
+	_, pinned, err = c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, totalSize, true, true, &reserved)
 	if err != nil {
 		return "", 0, nil, err
 	}
-	c.releaseReservation(reserved)
-	reserved = 0
 	c.pruneCacheDir(cacheDir, baseName)
 	return sourceHash, totalSize, pinned, nil
 }
@@ -2945,11 +2972,17 @@ func (c *VideoCompatCache) resolveUncached(
 	if err == nil && outFileInfo != nil {
 		outSize = outFileInfo.Size()
 	}
-	if err != nil || outSize <= 0 || outSize > outBudgetCap || outSize > c.maxOutputBytes || outSize > c.maxBytes {
+	if err != nil || outSize <= 0 || outSize > c.maxOutputBytes || outSize > c.maxBytes {
 		if mode == VideoCompatAuto {
 			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 		}
 		return VideoCompatResult{}, fmt.Errorf("%w: invalid or oversized transcoded output", ErrVideoTranscodeFailed)
+	}
+	if outSize > outBudgetCap {
+		if mode == VideoCompatAuto {
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
+		}
+		return VideoCompatResult{}, ErrVideoTranscodeBusy
 	}
 
 	// Validate transcoded/remuxed container & output stream before publishing.
@@ -2979,9 +3012,12 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, err
 	}
 	finalPath := filepath.Join(cacheDir, finalBase)
-	_, pinnedOut, err := c.publishAndPinCacheTempFile(cacheDir, outPath, finalBase, outETag, outSize, true, true)
+	_, pinnedOut, err := c.publishAndPinCacheTempFile(cacheDir, outPath, finalBase, outETag, outSize, true, true, &outReserve)
 	if err != nil {
 		return VideoCompatResult{}, err
+	}
+	if afterTranscodePublishHook != nil {
+		afterTranscodePublishHook()
 	}
 
 	c.mu.Lock()
@@ -2999,8 +3035,6 @@ func (c *VideoCompatCache) resolveUncached(
 	_ = os.Remove(inPath)
 	c.releaseReservation(inReserve)
 	inReserve = 0
-	c.releaseReservation(outReserve)
-	outReserve = 0
 	c.pruneCacheDir(cacheDir, finalBase)
 	if pinnedOut == nil {
 		return VideoCompatResult{}, os.ErrNotExist
@@ -3104,7 +3138,7 @@ func (c *VideoCompatCache) scanDiskUsage(cacheDir string) (files []cacheDiskFile
 			continue
 		}
 		sz := info.Size()
-		allocSz := fileAllocatedBytes(info)
+		allocSz := fileAllocatedBytesFn(info)
 		if allocSz < sz {
 			allocSz = sz
 		}
@@ -3248,15 +3282,22 @@ func (c *VideoCompatCache) reserveBudget(cacheDir, keepBase string, bytesToReser
 	return true
 }
 
+func (c *VideoCompatCache) releaseReservationLocked(bytesReserved int64) {
+	if bytesReserved <= 0 {
+		return
+	}
+	c.reservedStagingBytes -= bytesReserved
+	if c.reservedStagingBytes < 0 {
+		c.reservedStagingBytes = 0
+	}
+}
+
 func (c *VideoCompatCache) releaseReservation(bytesReserved int64) {
 	if bytesReserved <= 0 {
 		return
 	}
 	c.mu.Lock()
-	c.reservedStagingBytes -= bytesReserved
-	if c.reservedStagingBytes < 0 {
-		c.reservedStagingBytes = 0
-	}
+	c.releaseReservationLocked(bytesReserved)
 	c.mu.Unlock()
 }
 

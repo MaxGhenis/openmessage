@@ -14135,6 +14135,346 @@ test('resets retry state when original HEAD rejects at network layer before comp
   expect(compatRequests.some(r => r.method === 'GET' && r.retry === '1')).toBe(true);
 });
 
+test('fullscreen viewer handles running compat conversion, pauses while hidden, and resizes on ready', async ({ page }) => {
+  let releaseOrigGet;
+  const origGetGate = new Promise(resolve => { releaseOrigGet = resolve; });
+  let markOrigGetSeen;
+  const origGetSeen = new Promise(resolve => { markOrigGetSeen = resolve; });
+  let releaseCompatHead;
+  const compatHeadGate = new Promise(resolve => { releaseCompatHead = resolve; });
+  let markCompatHeadSeen;
+  const compatHeadSeen = new Promise(resolve => { markCompatHeadSeen = resolve; });
+  let viewerOpened = false;
+
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-viewer-running', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      if (request.method() === 'HEAD') {
+        markCompatHeadSeen();
+        await compatHeadGate;
+      }
+      const body = tinyH264MP4;
+      if (request.method() === 'HEAD') {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(body.length),
+          },
+        });
+        return;
+      }
+      const byteRange = parseByteRange(request.headers()['range'], body.length);
+      if (byteRange) {
+        const slice = body.subarray(byteRange.start, byteRange.end + 1);
+        await route.fulfill({
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+            'Content-Length': String(slice.length),
+          },
+          body: slice,
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+        body,
+      });
+      return;
+    }
+
+    if (!viewerOpened) {
+      markOrigGetSeen();
+      await origGetGate;
+    }
+    const body = tinyAudioOnlyMP4;
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(request.headers()['range'], body.length);
+    if (byteRange) {
+      const slice = body.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(body.length),
+      },
+      body,
+    });
+  });
+
+  await origGetSeen;
+  await thread.message.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.locator('#context-menu .context-menu-item[data-action="view-fullscreen"]').click();
+  viewerOpened = true;
+  const overlay = page.locator('.msg-image-fullscreen');
+  await expect(overlay).toBeVisible();
+  releaseOrigGet();
+
+  await compatHeadSeen;
+  const fsVideo = overlay.locator('video');
+  await expect(overlay.locator('.msg-media-loading.show-label')).toContainText('Converting video...');
+  await expect(fsVideo).toBeHidden();
+  expect(await fsVideo.evaluate(el => el.paused)).toBe(true);
+
+  releaseCompatHead();
+  await expect(fsVideo).toBeVisible({ timeout: 20_000 });
+  await expect(fsVideo).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(fsVideo).toHaveAttribute('data-media-mime', 'video/mp4');
+  await expect
+    .poll(() => fsVideo.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  const fsBox = await fsVideo.boundingBox();
+  expect(fsBox.width).toBeGreaterThanOrEqual(320);
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+});
+
+test('fullscreen viewer opens converted video with compat state and preserves compat=h264 across 503 retries', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  let injectViewer503 = false;
+  let viewerCompatGets = 0;
+  const viewerCompatRequests = [];
+
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-viewer-retry', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    const retry = url.searchParams.get('retry') || '';
+    if (compat === 'h264' && injectViewer503) {
+      viewerCompatRequests.push({ method: request.method(), compat, retry });
+      if (request.method() === 'HEAD') {
+        await route.fulfill({
+          status: retry === '' && viewerCompatGets === 1 ? 503 : 200,
+          headers: retry === '' && viewerCompatGets === 1
+            ? { 'Content-Type': 'application/json', 'Retry-After': '1' }
+            : {
+                'Content-Type': 'video/mp4',
+                'Accept-Ranges': 'bytes',
+                'Content-Length': String(tinyH264MP4.length),
+              },
+        });
+        return;
+      }
+      viewerCompatGets += 1;
+      if (viewerCompatGets === 1) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'busy converting' }),
+        });
+        return;
+      }
+    }
+    const body = compat === 'h264' ? tinyH264MP4 : tinyAudioOnlyMP4;
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(request.headers()['range'], body.length);
+    if (byteRange) {
+      const slice = body.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(body.length),
+      },
+      body,
+    });
+  });
+
+  const inlineVideo = thread.message.locator('video');
+  await expect(inlineVideo).toBeVisible({ timeout: 20_000 });
+  await expect(inlineVideo).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect
+    .poll(() => inlineVideo.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+
+  await thread.message.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.locator('#context-menu .context-menu-item[data-action="view-fullscreen"]').click();
+  const overlay = page.locator('.msg-image-fullscreen');
+  await expect(overlay).toBeVisible();
+  const fsVideo = overlay.locator('video');
+  await expect(fsVideo).toBeVisible();
+  await expect(fsVideo).toHaveAttribute('data-media-mime', 'video/mp4');
+  await expect(fsVideo).toHaveAttribute('data-media-compat-tried', 'true');
+  await expect(fsVideo).toHaveAttribute('data-media-original-ok', 'true');
+  await expect(fsVideo).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect
+    .poll(() => fsVideo.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // Now open fullscreen again while compat=h264 initially returns 503 and verify retry preserves compat=h264.
+  injectViewer503 = true;
+  await thread.message.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.locator('#context-menu .context-menu-item[data-action="view-fullscreen"]').click();
+  await expect(overlay).toBeVisible();
+  await expect(fsVideo).toBeVisible({ timeout: 20_000 });
+  await expect(fsVideo).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(fsVideo).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  await expect
+    .poll(() => fsVideo.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  expect(viewerCompatRequests.some(r => r.method === 'HEAD' && r.compat === 'h264')).toBe(true);
+  expect(viewerCompatRequests.some(r => r.method === 'GET' && r.compat === 'h264' && r.retry === '1')).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+});
+
+test('fullscreen viewer handles missing FFmpeg and disables View fullscreen on failed video', async ({ page }) => {
+  let releaseOrigGet;
+  const origGetGate = new Promise(resolve => { releaseOrigGet = resolve; });
+  let markOrigGetSeen;
+  const origGetSeen = new Promise(resolve => { markOrigGetSeen = resolve; });
+  let viewerOpened = false;
+
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-viewer-501', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      await route.fulfill({
+        status: 501,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-OpenMessage-Video-Error': 'ffmpeg-unavailable',
+        },
+        body: JSON.stringify({ error: 'ffmpeg unavailable' }),
+      });
+      return;
+    }
+    if (!viewerOpened) {
+      markOrigGetSeen();
+      await origGetGate;
+    }
+    const body = tinyAudioOnlyMP4;
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(request.headers()['range'], body.length);
+    if (byteRange) {
+      const slice = body.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(body.length),
+      },
+      body,
+    });
+  });
+
+  await origGetSeen;
+  await thread.message.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.locator('#context-menu .context-menu-item[data-action="view-fullscreen"]').click();
+  viewerOpened = true;
+  const overlay = page.locator('.msg-image-fullscreen');
+  await expect(overlay).toBeVisible();
+  releaseOrigGet();
+
+  const fsLoader = overlay.locator('.msg-media-loading.is-error');
+  await expect(fsLoader).toContainText('Video codec not supported in this browser', { timeout: 20_000 });
+  const fsDownloadLink = fsLoader.locator('a.msg-media-download-link');
+  await expect(fsDownloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-viewer-501\?v=0123456789ab$/);
+  const fsVideo = overlay.locator('video');
+  await expect(fsVideo).toBeHidden();
+  expect(await fsVideo.evaluate(el => el.paused)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // Once the inline video fails with 501, View fullscreen must be disabled in its context menu.
+  const inlineLoader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(inlineLoader).toContainText('Video codec not supported in this browser', { timeout: 20_000 });
+  await thread.message.click({ button: 'right' });
+  const menu = page.locator('#context-menu');
+  await expect(menu).toBeVisible();
+  await expect(menu.locator('.context-menu-item[data-action="view-fullscreen"]')).toBeDisabled();
+  await expect(menu.locator('.context-menu-item[data-action="download-media"]')).toBeEnabled();
+});
+
 test('keyboard PageUp then End restores thread bottom-follow when compose box grows', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
   const messagesArea = page.locator('#messages-area');
