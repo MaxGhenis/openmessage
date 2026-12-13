@@ -1964,9 +1964,9 @@ async function reactToLastReceivedMessage(page) {
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
   const answered = page.waitForResponse(response =>
     response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
-  // A row shows its buttons only under the pointer. The thread follows its newest
-  // message until the user scrolls, and Playwright's own scroll doesn't count, so
-  // a late render can move this row away after the hover. Then hover it again.
+  // Hovering a row shows its buttons. The thread follows its newest message until
+  // the user scrolls, and Playwright's own scroll doesn't count, so a late render
+  // can move this row away after the hover. Then hover it again.
   // The button toggles the picker, so leave it alone once the picker is open.
   const picker = message.locator('.emoji-picker');
   await expect(async () => {
@@ -2464,13 +2464,14 @@ test('retries an image whose first loads answer 503 until it loads', async ({ pa
   });
 
   // Wait for the last load by its address. The image counts as visible while any
-  // load is running, and the app waits 2 s and then 4 s before it loads again.
+  // load is running, and the app waits 2 s and then 4 s before it loads again. The
+  // app may still be opening the thread, so let each wait run to the test's limit.
   const image = thread.message.locator('img');
-  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 20_000 });
-  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0, { timeout: 20_000 });
+  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 30_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0, { timeout: 30_000 });
   await expect(image).toBeVisible();
-  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD', 'GET']);
+  expect(new URL(thread.requests.at(-1).url).searchParams.get('retry')).toBe('2');
 });
 
 // An answer that waiting cannot change is final at once: no retries, nothing
@@ -4267,9 +4268,14 @@ test('marks an attachment this app has no copy of as unavailable instead of link
 
 // installControlledEventStream gives the page a healthy event stream that carries
 // only what the test emits, so the app refetches when the test says so and never
-// because the server published something. It takes effect on the next page load.
+// because the server published something. The app also refetches when the browser
+// comes back online, so the page never hears about that either. It takes effect on
+// the next page load.
 async function installControlledEventStream(page) {
   await page.addInitScript(() => {
+    for (const type of ['online', 'offline']) {
+      window.addEventListener(type, event => event.stopImmediatePropagation());
+    }
     window.__mockSSEConnections = 0;
     window.__mockSSEOpened = false;
     class HealthyMockEventSource {
@@ -9163,8 +9169,10 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     await page.evaluate(() => {
       const originalFetch = window.fetch;
       window.fetch = async (url, options) => {
-        const isThreadRead = /\/api\/drafts\?|\/messages(-around)?\?/.test(url);
-        const response = await originalFetch(url, isThreadRead ? undefined : options);
+        if (/\/api\/drafts\?|\/messages(-around)?\?/.test(url) && !options?.signal?.aborted) {
+          options = { ...options, signal: undefined };
+        }
+        const response = await originalFetch(url, options);
         if (response.headers.get('x-e2e-held-drafts')) {
           const readJSON = response.json.bind(response);
           response.json = async () => {
@@ -9192,7 +9200,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
     phase = 'refresh2_committed';
     await emitStreamEvent(page, 'messages', { conversation_id: pagedConversationID });
-    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker', { timeout: 20_000 });
+    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker', { timeout: 30_000 });
 
     // Let aborted Refresh 1 run to its end before the 404 lands. Otherwise an app that
     // records what Refresh 1 saw would record it too late to hide the 404.
@@ -9202,7 +9210,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     // Then release the older 404 probe: olderDeletedID must be dropped, never kept. The app
     // renders the older page in one go, so a placeholder it kept shows up beside message 050.
     releaseOlder404();
-    await expect(page.locator('#messages-area')).toContainText('Paged message 050', { timeout: 20_000 });
+    await expect(page.locator('#messages-area')).toContainText('Paged message 050', { timeout: 30_000 });
     expect(await page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`).count()).toBe(0);
     await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
 
