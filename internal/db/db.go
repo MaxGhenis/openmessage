@@ -70,6 +70,7 @@ type Conversation struct {
 	Participants         string // JSON array
 	LastMessageTS        int64
 	LastMessageUS        int64 `json:"-"` // microsecond-precision latest message timestamp when available
+	PhoneLastMessageUS   int64 `json:"-"` // phone-clock snapshot watermark used to order remote folder moves
 	UnreadCount          int
 	SourcePlatform       string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
 	DisplayProtocol      string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
@@ -582,6 +583,7 @@ func (s *Store) migrate() error {
 		participants TEXT NOT NULL DEFAULT '[]',
 		last_message_ts INTEGER NOT NULL DEFAULT 0,
 		last_message_us INTEGER NOT NULL DEFAULT 0,
+		phone_last_message_us INTEGER NOT NULL DEFAULT 0,
 		unread_count INTEGER NOT NULL DEFAULT 0,
 		notification_mode TEXT NOT NULL DEFAULT 'all',
 		tab TEXT NOT NULL DEFAULT '',
@@ -744,6 +746,7 @@ func (s *Store) migrate() error {
 		{"conversations", "folder_lock_us", "ALTER TABLE conversations ADD COLUMN folder_lock_us INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "folder_lock_wall_ts", "ALTER TABLE conversations ADD COLUMN folder_lock_wall_ts INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "last_message_us", "ALTER TABLE conversations ADD COLUMN last_message_us INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "phone_last_message_us", "ALTER TABLE conversations ADD COLUMN phone_last_message_us INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "archived_ts", "ALTER TABLE conversations ADD COLUMN archived_ts INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "qualifying_activity_ts", "ALTER TABLE conversations ADD COLUMN qualifying_activity_ts INTEGER NOT NULL DEFAULT 0"},
 		{"conversations", "archived_us", "ALTER TABLE conversations ADD COLUMN archived_us INTEGER NOT NULL DEFAULT 0"},

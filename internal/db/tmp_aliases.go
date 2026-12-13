@@ -317,7 +317,7 @@ func (s *Store) ReserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID 
 		}
 	}
 
-	if err := upsertRegisteredTmpAliasTx(tx, wireTmpID, localID, conversationID, afterSeq, time.Now().UnixMilli()); err != nil {
+	if err := upsertRegisteredTmpAliasTx(tx, wireTmpID, localID, conversationID, afterSeq, s.nowMS()); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -346,7 +346,7 @@ func (s *Store) RegisterOutgoingTmpAlias(wireTmpID, localMessageID string) error
 	if err != nil {
 		return err
 	}
-	if err := upsertRegisteredTmpAliasTx(tx, wireTmpID, localMessageID, "", afterSeq, time.Now().UnixMilli()); err != nil {
+	if err := upsertRegisteredTmpAliasTx(tx, wireTmpID, localMessageID, "", afterSeq, s.nowMS()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -365,7 +365,7 @@ func (s *Store) EnsureOutgoingTmpAlias(wireTmpID, localMessageID string) error {
 		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, provisional_msg_json, after_seq, created_at, matched_at)
 		VALUES (?, ?, '', COALESCE((SELECT conversation_id FROM messages WHERE message_id = ?), ''), '', '', -1, ?, 0)
 		ON CONFLICT(wire_tmp_id) DO NOTHING
-	`, wireTmpID, localMessageID, localMessageID, time.Now().UnixMilli())
+	`, wireTmpID, localMessageID, localMessageID, s.nowMS())
 	return err
 }
 
@@ -385,7 +385,7 @@ func (s *Store) EnsureOutgoingTmpAliasEchoed(wireTmpID, canonicalMessageID strin
 	}
 	defer tx.Rollback()
 
-	if _, _, err := s.claimExactTmpAliasTx(tx, wireTmpID, wireTmpID, canonicalMessageID, time.Now().UnixMilli(), true); err != nil {
+	if _, _, err := s.claimExactTmpAliasTx(tx, wireTmpID, wireTmpID, canonicalMessageID, s.nowMS(), true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1284,18 +1284,13 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 	bareRequestID = strings.TrimSpace(bareRequestID)
 	resultRemoteID = strings.TrimSpace(resultRemoteID)
 	prefixedID := m.MessageID
-	nowMS := time.Now().UnixMilli()
+	nowMS := s.nowMS()
 
 	tx, err := s.db.Begin()
 	if err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}
 	defer tx.Rollback()
-
-	unarchive, err := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID)
-	if err != nil {
-		return GoogleV2ProjectionResult{}, err
-	}
 
 	prefixedSlot, err := loadMessageSlotStateTx(tx, prefixedID)
 	if err != nil {
@@ -1366,6 +1361,10 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 			// if another send owns resultRemoteID, fall through and insert the
 			// V2 placeholder so the legacy thread does not lose the send.
 			if claimed {
+				unarchive, uerr := computeProjectedOutgoingUnarchiveForModeTx(tx, m, outboxID, sendWallTS, allowUnarchive, true, prefixedID, bareRequestID)
+				if uerr != nil {
+					return GoogleV2ProjectionResult{}, uerr
+				}
 				deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, m.ConversationID, resultRemoteID, false, candidateIDs...)
 				if derr != nil {
 					return GoogleV2ProjectionResult{}, derr
@@ -1407,6 +1406,10 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 			return GoogleV2ProjectionResult{}, rerr
 		}
 		if resolved {
+			unarchive, uerr := computeProjectedOutgoingUnarchiveForModeTx(tx, m, outboxID, sendWallTS, allowUnarchive, true, prefixedID, bareRequestID)
+			if uerr != nil {
+				return GoogleV2ProjectionResult{}, uerr
+			}
 			deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, m.ConversationID, echoedID, false, candidateIDs...)
 			if derr != nil {
 				return GoogleV2ProjectionResult{}, derr
@@ -1442,6 +1445,9 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 
 	if bareRequestID != "" && bareRequestID != prefixedID && bareSlot.ownedByGoogleConversation(m.ConversationID) &&
 		isConfirmedGoogleOutgoingStatus(bareSlot.status) && bareSlot.status != "OUTGOING_SENT" {
+		if _, uerr := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, false, prefixedID, bareRequestID); uerr != nil {
+			return GoogleV2ProjectionResult{}, uerr
+		}
 		if err := tx.Commit(); err != nil {
 			return GoogleV2ProjectionResult{}, err
 		}
@@ -1450,6 +1456,10 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 		}, nil
 	}
 
+	unarchive, err := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID)
+	if err != nil {
+		return GoogleV2ProjectionResult{}, err
+	}
 	var deletedIDs []string
 	if bareRequestID != "" && bareRequestID != prefixedID {
 		var derr error

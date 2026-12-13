@@ -963,14 +963,17 @@ func (s *MessageService) ObserveTransportEcho(
 			return "", fmt.Errorf("%w: %s is empty", ErrInvalidCommand, check.name)
 		}
 	}
-	if bridge.IsFailedSendStatus(echo.Status) {
-		return EchoNoop, nil
-	}
-
 	req := sqlite.ReconcileRequest{
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
+		Status:             echo.Status,
+	}
+	if bridge.IsFailedSendStatus(echo.Status) {
+		if err := s.outbox.ObserveFailedEcho(ctx, req); err != nil {
+			return "", fmt.Errorf("observe transport echo: %w", err)
+		}
+		return EchoNoop, nil
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {

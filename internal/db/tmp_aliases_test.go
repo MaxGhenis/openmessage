@@ -2572,6 +2572,8 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 		storeEcho      bool
 		resultRemoteID string
 		preClaimAlias  bool
+		snapLastTS     int64
+		snapLastUS     int64
 		snapWallTS     int64
 		sendWallTS     int64
 		projTS         int64
@@ -2604,8 +2606,20 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 			name:           "phone_clock_behind_host_projection_before_echo",
 			storeEcho:      false,
 			resultRemoteID: "canon-locked-phone-behind",
+			snapLastTS:     2000,
+			snapLastUS:     2_000_500,
 			snapWallTS:     2600,
 			sendWallTS:     2300,
+			projTS:         5000,
+		},
+		{
+			name:           "backward_host_clock_step_projection_before_echo",
+			storeEcho:      false,
+			resultRemoteID: "canon-locked-backward-host",
+			snapLastTS:     3500,
+			snapLastUS:     3_500_000,
+			snapWallTS:     3000,
+			sendWallTS:     3300,
 			projTS:         5000,
 		},
 		{
@@ -2656,11 +2670,17 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 				}
 			}
 
+			snapLastTS := tc.snapLastTS
+			snapLastUS := tc.snapLastUS
+			if snapLastTS == 0 {
+				snapLastTS = 2000
+				snapLastUS = 2_000_500
+			}
 			if err := store.ApplyConversationSnapshot(&Conversation{
 				ConversationID:    convID,
 				Name:              "Locked on phone",
-				LastMessageTS:     2000,
-				LastMessageUS:     2_000_500,
+				LastMessageTS:     snapLastTS,
+				LastMessageUS:     snapLastUS,
 				SourcePlatform:    "sms",
 				Tab:               TabArchive,
 				KeepArchived:      true,
@@ -2699,8 +2719,8 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 			if err != nil {
 				t.Fatalf("GetConversation: %v", err)
 			}
-			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 2_000_500 || conv.FolderLockWallTS != tc.snapWallTS {
-				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=2000500 FolderLockWallTS=%d", conv, tc.snapWallTS)
+			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != snapLastUS || conv.FolderLockWallTS != tc.snapWallTS {
+				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=%d FolderLockWallTS=%d", conv, snapLastUS, tc.snapWallTS)
 			}
 		})
 	}

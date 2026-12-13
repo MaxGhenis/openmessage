@@ -1948,7 +1948,7 @@ func (w *Worker) observeUncorrelatedEcho(
 	receivedAt time.Time,
 ) {
 	media := len(event.Attachments) > 0
-	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") || bridge.IsFailedSendStatus(event.Status) {
+	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") {
 		return
 	}
 	observer, ok := w.echoes.(UncorrelatedEchoObserver)
@@ -2194,7 +2194,7 @@ func (w *Worker) messageProjection(
 			legacySendStatus = &status
 		}
 	}
-	preserveFailedSendStatus := direction == sqlite.MessageDirectionOutgoing && bridge.IsUnknownSendStatus(event.Status)
+	preserveFailedSendStatus := bridge.IsUnknownSendStatus(event.Status)
 
 	return sqlite.MessageProjection{
 		InboxID: inboxID,

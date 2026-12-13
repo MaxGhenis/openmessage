@@ -59,9 +59,9 @@ type Message struct {
 	// failed legacy_send_status when this frame carries no status or unknown.
 	PreserveFailedSendStatus bool
 	State                    MessageState
-	OccurredAtMS     int64
-	CreatedAtMS      int64
-	UpdatedAtMS      int64
+	OccurredAtMS             int64
+	CreatedAtMS              int64
+	UpdatedAtMS              int64
 }
 
 // SearchQuery narrows a bounded message-body LIKE query. Zero values leave a
@@ -913,23 +913,29 @@ func preserveFailedSendStatus(ctx context.Context, tx *sql.Tx, message *Message)
 	if message == nil || !message.PreserveFailedSendStatus || nullableTrimmedString(message.LegacySendStatus) != nil {
 		return nil
 	}
-	var existing sql.NullString
+	var (
+		existingDirection MessageDirection
+		existingStatus    sql.NullString
+	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT legacy_send_status
+		SELECT direction, legacy_send_status
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
-	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&existing)
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&existingDirection, &existingStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read existing send status for %q: %w", message.RemoteMessageID, err)
 	}
-	if existing.Valid && bridge.IsFailedSendStatus(existing.String) {
-		status := existing.String
+	if existingStatus.Valid && bridge.IsFailedSendStatus(existingStatus.String) {
+		status := existingStatus.String
 		message.LegacySendStatus = &status
+		if existingDirection == MessageDirectionOutgoing && message.SenderIdentityID == nil {
+			message.Direction = MessageDirectionOutgoing
+		}
 	}
 	return nil
 }

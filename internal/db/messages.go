@@ -694,6 +694,10 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	defer tx.Rollback()
 
 	wireTmpID = strings.TrimSpace(wireTmpID)
+	sendWallTS, err := lookupAliasReservationTS(tx, wireTmpID, m.MessageID)
+	if err != nil {
+		return "", err
+	}
 	if !strings.HasPrefix(m.Status, "OUTGOING_FAILED") {
 		echoedID, resolved, rerr := s.resolveOutOfOrderGoogleEchoTx(tx, m, wireTmpID)
 		if rerr != nil {
@@ -705,7 +709,11 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 					return "", err
 				}
 			}
-			if _, err := applyOutgoingConversationActivityTx(tx, m, true); err != nil {
+			unarchive, uerr := computeLegacyOutgoingUnarchiveTx(tx, m, sendWallTS, echoedID)
+			if uerr != nil {
+				return "", uerr
+			}
+			if _, err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
 				return "", err
 			}
 			if deleteDraftID != "" {
@@ -726,7 +734,10 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		copied.PendingOutgoingSync = true
 		outgoing = &copied
 	}
-	unarchive := !strings.HasPrefix(strings.TrimSpace(outgoing.Status), "OUTGOING_FAILED")
+	unarchive, err := computeLegacyOutgoingUnarchiveTx(tx, outgoing, sendWallTS, "")
+	if err != nil {
+		return "", err
+	}
 	if err := s.recordOutgoingMessageTx(tx, outgoing, deleteDraftID, unarchive); err != nil {
 		return "", err
 	}
@@ -770,6 +781,10 @@ func (s *Store) RecordProjectedOutgoingMessageAt(m *Message, outboxID string, se
 }
 
 func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string, sendWallTS int64, allowUnarchive bool, candidateIDs ...string) (bool, error) {
+	return computeProjectedOutgoingUnarchiveForModeTx(tx, m, outboxID, sendWallTS, allowUnarchive, false, candidateIDs...)
+}
+
+func computeProjectedOutgoingUnarchiveForModeTx(tx *sql.Tx, m *Message, outboxID string, sendWallTS int64, allowUnarchive, hasStoredEcho bool, candidateIDs ...string) (bool, error) {
 	firstProjection := true
 	if trimmedID := strings.TrimSpace(outboxID); trimmedID != "" {
 		res, err := tx.Exec(`INSERT OR IGNORE INTO v2_projected_outbox (outbox_id) VALUES (?)`, trimmedID)
@@ -813,11 +828,89 @@ func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string
 	if m.TimestampUS <= 0 && m.TimestampMS > 0 {
 		beforeBaseline = m.TimestampMS < archivedUS/1000 || m.TimestampMS < qualifyingUS/1000
 	}
+	folderLockedBySendWall := lockedByFolderLockWall(conv, sendWallTS)
+	if hasStoredEcho {
+		folderLockedBySendWall = conv.FolderLockWallTS > 0 && sendWallTS > 0 && (conv.KeepArchived || conv.RestrictedFolder) && sendWallTS <= conv.FolderLockWallTS
+	}
 	if m.TimestampMS < conv.LastMessageTS ||
 		beforeBaseline ||
 		lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) ||
-		lockedByFolderLockWall(conv, sendWallTS) ||
+		folderLockedBySendWall ||
 		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func lookupAliasReservationTS(tx *sql.Tx, wireTmpID, localMessageID string) (int64, error) {
+	var createdAt int64
+	if wireTmpID != "" {
+		err := tx.QueryRow(`SELECT created_at FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, wireTmpID).Scan(&createdAt)
+		if err == nil {
+			return createdAt, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
+	if localID := strings.TrimSpace(localMessageID); localID != "" {
+		err := tx.QueryRow(`
+			SELECT created_at
+			FROM outgoing_tmp_aliases
+			WHERE local_message_id = ?
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT 1
+		`, localID).Scan(&createdAt)
+		if err == nil {
+			return createdAt, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
+	return 0, nil
+}
+
+func computeLegacyOutgoingUnarchiveTx(tx *sql.Tx, m *Message, sendWallTS int64, storedEchoID string) (bool, error) {
+	if m == nil || strings.HasPrefix(strings.TrimSpace(m.Status), "OUTGOING_FAILED") {
+		return false, nil
+	}
+	if storedEchoID != "" {
+		suppress, err := shouldSuppressUnarchiveForStoredEchoTx(tx, m, storedEchoID)
+		if err != nil {
+			return false, err
+		}
+		if suppress {
+			return false, nil
+		}
+	}
+	conv, err := getConversationTx(tx, m.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	if conv == nil {
+		return true, nil
+	}
+	if conv.RestrictedFolder {
+		return false, nil
+	}
+	if sendWallTS > 0 {
+		if conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS {
+			return false, nil
+		}
+		if storedEchoID != "" {
+			if conv.FolderLockWallTS > 0 {
+				if (conv.KeepArchived || conv.RestrictedFolder) && sendWallTS <= conv.FolderLockWallTS {
+					return false, nil
+				}
+			} else if lockedByFolderLock(conv, sendWallTS, 0) {
+				return false, nil
+			}
+		} else if lockedByFolderLockWall(conv, sendWallTS) {
+			return false, nil
+		}
+	}
+	if storedEchoID == "" && lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) {
 		return false, nil
 	}
 	return true, nil
@@ -837,8 +930,8 @@ func lockedByFolderLockWall(conv *Conversation, sendWallTS int64) bool {
 	if conv == nil || (!conv.KeepArchived && !conv.RestrictedFolder) || sendWallTS <= 0 {
 		return false
 	}
-	if conv.FolderLockWallTS > 0 {
-		return sendWallTS <= conv.FolderLockWallTS
+	if conv.FolderLockWallTS > 0 && sendWallTS <= conv.FolderLockWallTS {
+		return true
 	}
 	return lockedByFolderLock(conv, sendWallTS, 0)
 }

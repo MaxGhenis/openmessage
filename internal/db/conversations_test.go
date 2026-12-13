@@ -1513,3 +1513,58 @@ func TestApplyConversationSnapshotFolderLockTracksMoveOutOfSpam(t *testing.T) {
 		t.Fatalf("delayed T1 SPAM snapshot overrode T2 lock / moved Inbox to Archive: %+v", got)
 	}
 }
+
+func TestApplyConversationSnapshotSpamMoveAfterHostClockProjector(t *testing.T) {
+	store := newTestStore(t)
+
+	// 1) Initial conversation in Inbox on phone clock at 1000 ms.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-host-skew",
+		Name:              "Skew",
+		LastMessageTS:     1000,
+		LastMessageUS:     1_000_000,
+		Tab:               TabInbox,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed inbox snapshot: %v", err)
+	}
+
+	// 2) Projector sets conversation recency from host clock (5000 ms > phone clock).
+	if err := store.RecordProjectedOutgoingMessageAt(&Message{
+		MessageID:      "proj-host-5000",
+		ConversationID: "spam-host-skew",
+		Body:           "projected",
+		IsFromMe:       true,
+		TimestampMS:    5000,
+		Status:         "sent",
+		SourcePlatform: "whatsapp",
+	}, "outbox-host-skew", 4500, true); err != nil {
+		t.Fatalf("RecordProjectedOutgoingMessageAt: %v", err)
+	}
+
+	// 3) Phone moves thread to Spam with phone timestamp 4000 ms (< host 5000 ms).
+	// Folder ordering must use the phone-time watermark rather than host recency.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-host-skew",
+		Name:              "Skew",
+		LastMessageTS:     4000,
+		LastMessageUS:     4_000_000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("ApplyConversationSnapshot(SPAM): %v", err)
+	}
+
+	got, err := store.GetConversation("spam-host-skew")
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	if got.Tab != TabArchive || !got.KeepArchived || !got.RestrictedFolder || got.FolderLockUS != 4_000_000 {
+		t.Fatalf("Spam snapshot ignored after host-clock projection: %+v", got)
+	}
+	if got.LastMessageTS != 5000 || got.LastMessageUS != 5_000_000 {
+		t.Fatalf("LastMessageTS/US regressed = (%d, %d), want (5000, 5000000)", got.LastMessageTS, got.LastMessageUS)
+	}
+}

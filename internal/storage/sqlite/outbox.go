@@ -282,6 +282,8 @@ type ReconcileRequest struct {
 	AccountID          string
 	TransportRequestID string
 	ResultRemoteID     string
+	// Status is the transport message status on the echo frame when known.
+	Status string
 	// ConfirmedAtMS records the transport confirmation time when known (for
 	// example an echo timestamp on an uncertain send); zero falls back to now
 	// for uncertain rows or preserves any earlier confirmation/store_failed time.
@@ -2513,6 +2515,46 @@ func commitReconcile(tx *sql.Tx, outcome ReconcileOutcome, transportRequestID st
 	return nil
 }
 
+// ObserveFailedEcho records which outbox send (or caption) a failed tagged
+// transport echo belongs to without confirming or merging the send.
+func (r *OutboxRepository) ObserveFailedEcho(
+	ctx context.Context,
+	req ReconcileRequest,
+) error {
+	if strings.TrimSpace(req.AccountID) == "" ||
+		strings.TrimSpace(req.TransportRequestID) == "" ||
+		strings.TrimSpace(req.ResultRemoteID) == "" {
+		return nil
+	}
+	if parent, ok := bridge.CaptionParentRequestID(req.TransportRequestID); ok {
+		_, err := r.store.db.ExecContext(ctx, `
+			UPDATE outbox
+			SET failed_caption_remote_id = ?
+			WHERE account_id = ?
+			  AND transport_request_id = ?
+			  AND kind = 'media'
+			  AND caption_remote_id IS NULL
+			  AND state IN ('queued', 'dispatching', 'not_dispatched', 'uncertain', 'confirmed', 'store_failed')
+		`, req.ResultRemoteID, req.AccountID, parent)
+		if err != nil {
+			return fmt.Errorf("record failed caption echo %q for %q: %w", req.ResultRemoteID, parent, err)
+		}
+		return nil
+	}
+	_, err := r.store.db.ExecContext(ctx, `
+		UPDATE outbox
+		SET failed_echo_remote_id = ?
+		WHERE account_id = ?
+		  AND transport_request_id = ?
+		  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
+		  AND state IN ('queued', 'dispatching', 'not_dispatched', 'uncertain', 'confirmed', 'store_failed')
+	`, req.ResultRemoteID, req.AccountID, req.TransportRequestID)
+	if err != nil {
+		return fmt.Errorf("record failed echo %q for %q: %w", req.ResultRemoteID, req.TransportRequestID, err)
+	}
+	return nil
+}
+
 // reconcileConfirmTx is ReconcileConfirm inside the caller's transaction. It
 // never commits; the caller commits when the outcome changed durable state.
 func (r *OutboxRepository) reconcileConfirmTx(
@@ -2520,35 +2562,63 @@ func (r *OutboxRepository) reconcileConfirmTx(
 	tx *sql.Tx,
 	req ReconcileRequest,
 ) (ReconcileOutcome, error) {
+	if bridge.IsFailedSendStatus(req.Status) {
+		return ReconcileOutcomeNoop, nil
+	}
 	var (
 		outboxID                string
+		conversationID          string
 		state                   OutboxState
 		localMessageID          sql.NullString
+		localConversationID     sql.NullString
 		persistedResultRemoteID sql.NullString
 		localRemoteMessageID    sql.NullString
+		failedEchoRemoteID      sql.NullString
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT
 			o.outbox_id,
+			o.conversation_id,
 			o.state,
 			o.local_message_id,
+			m.conversation_id,
 			o.result_remote_id,
-			m.remote_message_id
+			m.remote_message_id,
+			o.failed_echo_remote_id
 		FROM outbox AS o
 		LEFT JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ? AND o.transport_request_id = ?
 	`, req.AccountID, req.TransportRequestID).Scan(
 		&outboxID,
+		&conversationID,
 		&state,
 		&localMessageID,
+		&localConversationID,
 		&persistedResultRemoteID,
 		&localRemoteMessageID,
+		&failedEchoRemoteID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("reconcile transport result: read correlated outbox item: %w", err)
+	}
+	if bridge.IsUnknownSendStatus(req.Status) {
+		if failedEchoRemoteID.Valid && failedEchoRemoteID.String == req.ResultRemoteID {
+			return ReconcileOutcomeNoop, nil
+		}
+		effectiveConvID := conversationID
+		if localConversationID.Valid && localConversationID.String != "" {
+			effectiveConvID = localConversationID.String
+		}
+		storedFailed, serr := hasStoredFailedEchoStatusTx(ctx, tx, req.AccountID, effectiveConvID, conversationID, req.ResultRemoteID)
+		if serr != nil {
+			return "", fmt.Errorf("reconcile transport result: check stored failure: %w", serr)
+		}
+		if storedFailed {
+			return ReconcileOutcomeNoop, nil
+		}
 	}
 
 	switch state {
@@ -2565,6 +2635,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			UPDATE outbox
 			SET state = 'confirmed',
 				result_remote_id = ?,
+				failed_echo_remote_id = NULL,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -2615,6 +2686,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
+				failed_echo_remote_id = NULL,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -2659,6 +2731,37 @@ func (r *OutboxRepository) reconcileConfirmTx(
 	default:
 		return ReconcileOutcomeNoop, nil
 	}
+}
+
+func hasStoredFailedEchoStatusTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	convID string,
+	fallbackConvID string,
+	remoteMessageID string,
+) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT legacy_send_status
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id IN (?, ?)
+		  AND remote_message_id = ?
+	`, accountID, convID, fallbackConvID, remoteMessageID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status sql.NullString
+		if err := rows.Scan(&status); err != nil {
+			return false, err
+		}
+		if status.Valid && bridge.IsFailedSendStatus(status.String) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func requireSingleReconcileMutation(result sql.Result, outboxID string) error {

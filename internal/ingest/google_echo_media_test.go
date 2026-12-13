@@ -1361,7 +1361,7 @@ func TestGoogleFailedEchoNotBoundToSendAgainSuccessor(t *testing.T) {
 				t.Fatalf("SendAgain(A): %v", err)
 			}
 
-			sent, release := make(chan struct{}), make(chan struct{})
+			sent, release := make(chan struct{}, 1), make(chan struct{})
 			h.sender.mediaSent, h.sender.releaseMedia = sent, release
 			h.clock.Set(googleEchoNow.Add(2 * time.Second))
 			dispatchedB := make(chan error, 1)
@@ -1432,5 +1432,199 @@ func TestGoogleFailedEchoNotBoundToSendAgainSuccessor(t *testing.T) {
 				t.Fatalf("RepairUncorrelatedEchoDuplicates() = %+v, %v; want Merged=0 Failed=0", report, err)
 			}
 		})
+	}
+}
+
+// P2 #1: When image A's first echo fails (tagged or untagged), a photo P sent
+// from the phone 2 s later must NOT be paired with A or lost in live,
+// deferred, or repair pairing.
+func TestGoogleFailedMediaEchoDoesNotStealPhonePhotoAtTwoSeconds(t *testing.T) {
+	const failedStatus = gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC
+	for _, tagged := range []bool{true, false} {
+		t.Run(fmt.Sprintf("tagged=%v", tagged), func(t *testing.T) {
+			h := newGoogleEchoHarness(t, nil)
+			h.sender.mediaErr = bridge.OpError{
+				Class:     bridge.FailureTransient,
+				Operation: "send_media",
+				Dispatch:  bridge.DispatchUncertain,
+				Cause:     errors.New("transport call timed out"),
+			}
+			send, finish := h.dispatchImageHeldAfterImage(t, "failed-a-phone-p", "")
+			tmpID := ""
+			if tagged {
+				tmpID = h.transportRequestID(t, send.OutboxID)
+			}
+			h.taggedImageEcho(t, "98101-failed-a", tmpID, failedStatus, googleEchoNow.Add(1400*time.Millisecond))
+			finish(googleEchoNow.Add(2 * time.Second))
+
+			// User sends photo P from the phone 2 s later (within echoMaxLagMS).
+			h.imageEcho(t, "98102-phone-p", complete, googleEchoNow.Add(4*time.Second))
+
+			delivery := h.delivery(t, send.OutboxID)
+			if delivery.State != messaging.OutboxUncertain || delivery.RemoteMessageID != "" {
+				t.Fatalf("send A after phone photo P = %+v, want uncertain and unbound", delivery)
+			}
+			if _, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "98102-phone-p"); err != nil {
+				t.Fatalf("phone photo P lost from v2 store: %v", err)
+			}
+			if got := h.countV2Messages(t); got != 3 {
+				t.Fatalf("messages = %d (%v), want send A + failed A echo + phone photo P", got, h.remoteIDs(t))
+			}
+			report, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background())
+			if err != nil || report.Merged != 0 || report.Failed != 0 {
+				t.Fatalf("RepairUncorrelatedEchoDuplicates() = %+v, %v; want Merged=0 Failed=0", report, err)
+			}
+			if _, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "98102-phone-p"); err != nil {
+				t.Fatalf("phone photo P lost after repair: %v", err)
+			}
+		})
+	}
+}
+
+// P2 #2: A tagged statusless replay (keeping TmpID, MessageStatus == nil) of
+// an already-stored failed echo must NOT confirm or merge the send.
+func TestGoogleTaggedStatuslessReplayDoesNotConfirmFailedSend(t *testing.T) {
+	const failedStatus = gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC
+	h := newGoogleEchoHarness(t, nil)
+	h.sender.mediaErr = bridge.OpError{
+		Class:     bridge.FailureTransient,
+		Operation: "send_media",
+		Dispatch:  bridge.DispatchUncertain,
+		Cause:     errors.New("transport call timed out"),
+	}
+	send, finish := h.dispatchImageHeldAfterImage(t, "tagged-statusless-replay", "")
+	tmpID := h.transportRequestID(t, send.OutboxID)
+	h.taggedImageEcho(t, "98201-failed", tmpID, failedStatus, googleEchoNow.Add(1400*time.Millisecond))
+	finish(googleEchoNow.Add(2 * time.Second))
+
+	// Replay keeping TmpID, with MessageStatus == nil.
+	h.clock.Set(googleEchoNow.Add(2500 * time.Millisecond))
+	replay := untaggedImageEcho("98201-failed", gmproto.MessageStatusType_STATUS_UNKNOWN, googleEchoNow.Add(2500*time.Millisecond).Add(phoneClockOffset))
+	replay.MessageStatus = nil
+	replay.TmpID = tmpID
+	h.appendMessage(t, replay)
+	h.waitDrained(t)
+	if errs := h.counters.Snapshot(googleEchoAccountID).EchoErrors; errs != 0 {
+		t.Fatalf("echo reconcile failed %d times", errs)
+	}
+
+	delivery := h.delivery(t, send.OutboxID)
+	if delivery.State != messaging.OutboxUncertain || delivery.RemoteMessageID != "" {
+		t.Fatalf("delivery after tagged statusless replay = %+v, want uncertain and unbound", delivery)
+	}
+	storedFailed, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "98201-failed")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(98201-failed): %v", err)
+	}
+	if storedFailed.LegacySendStatus == nil || *storedFailed.LegacySendStatus != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("98201-failed LegacySendStatus = %v, want OUTGOING_FAILED_GENERIC", storedFailed.LegacySendStatus)
+	}
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages = %d (%v), want send + failed echo", got, h.remoteIDs(t))
+	}
+}
+
+// P2 #3: Senderless, statusless replay (decoded as incoming) followed by a
+// self-marked, statusless replay must keep the failed status and direction, and
+// never let SendAgain successor B bind to A's echo.
+func TestGoogleSenderlessAndSelfMarkedStatuslessReplaysPreserveFailure(t *testing.T) {
+	const failedStatus = gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC
+	h := newGoogleEchoHarness(t, nil)
+	h.sender.mediaErr = bridge.OpError{
+		Class:     bridge.FailureTransient,
+		Operation: "send_media",
+		Dispatch:  bridge.DispatchUncertain,
+		Cause:     errors.New("transport call timed out"),
+	}
+	sendA := h.enqueueImage(t, "senderless-replay-a", "")
+	h.clock.Set(googleEchoNow.Add(time.Second))
+	if processed, err := h.service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue(A) = %d, %v; want 1, nil", processed, err)
+	}
+	h.taggedImageEcho(t, "98301-failed-a", "", failedStatus, googleEchoNow.Add(1400*time.Millisecond))
+
+	// Replay 1: senderless and statusless (decoded as incoming by GoogleDecoder).
+	h.clock.Set(googleEchoNow.Add(1600 * time.Millisecond))
+	senderless := untaggedImageEcho("98301-failed-a", gmproto.MessageStatusType_STATUS_UNKNOWN, googleEchoNow.Add(1600*time.Millisecond).Add(phoneClockOffset))
+	senderless.SenderParticipant = nil
+	senderless.MessageStatus = nil
+	senderless.TmpID = ""
+	h.appendMessage(t, senderless)
+	h.waitDrained(t)
+
+	storedAfter1, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "98301-failed-a")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote after senderless replay: %v", err)
+	}
+	if storedAfter1.Direction != sqlite.MessageDirectionOutgoing || storedAfter1.LegacySendStatus == nil || *storedAfter1.LegacySendStatus != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("after senderless replay = direction %q status %v, want outgoing / OUTGOING_FAILED_GENERIC", storedAfter1.Direction, storedAfter1.LegacySendStatus)
+	}
+
+	// Replay 2: self-marked and statusless.
+	h.replayImageEchoWithoutStatus(t, "98301-failed-a", googleEchoNow.Add(1800*time.Millisecond))
+	storedAfter2, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "98301-failed-a")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote after self-marked replay: %v", err)
+	}
+	if storedAfter2.Direction != sqlite.MessageDirectionOutgoing || storedAfter2.LegacySendStatus == nil || *storedAfter2.LegacySendStatus != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("after self-marked replay = direction %q status %v, want outgoing / OUTGOING_FAILED_GENERIC", storedAfter2.Direction, storedAfter2.LegacySendStatus)
+	}
+
+	// SendAgain successor B must not bind to 98301-failed-a.
+	h.sender.mediaErr = nil
+	sendB, err := h.service.SendAgain(context.Background(), sendA.OutboxID, "senderless-replay-b")
+	if err != nil {
+		t.Fatalf("SendAgain(A): %v", err)
+	}
+	h.clock.Set(googleEchoNow.Add(2200 * time.Millisecond))
+	if processed, err := h.service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue(B) = %d, %v; want 1, nil", processed, err)
+	}
+	reqB := h.transportRequestID(t, sendB.OutboxID)
+	if got := h.remoteIDs(t)[sendB.LocalMessageID]; got != reqB {
+		t.Fatalf("B remote_message_id = %q, want %q (must not bind 98301-failed-a)", got, reqB)
+	}
+	h.imageEcho(t, "98302-real-b", complete, googleEchoNow.Add(2600*time.Millisecond))
+	h.assertBound(t, sendB, "98302-real-b")
+}
+
+// P2 #4: When the phone retries a failed image and sends an untagged
+// OUTGOING_COMPLETE for the same remote ID (even long after echoMaxLagMS), the
+// matcher pairs on the new explicit status using the original receipt time.
+func TestGoogleUntaggedCompleteAfterFailedEchoPairsWithOriginalReceiptTime(t *testing.T) {
+	const failedStatus = gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC
+	h := newGoogleEchoHarness(t, nil)
+	h.sender.mediaErr = bridge.OpError{
+		Class:     bridge.FailureTransient,
+		Operation: "send_media",
+		Dispatch:  bridge.DispatchUncertain,
+		Cause:     errors.New("transport call timed out"),
+	}
+	send, finish := h.dispatchImageHeldAfterImage(t, "retry-complete", "")
+	h.taggedImageEcho(t, "98401-retried", "", failedStatus, googleEchoNow.Add(1400*time.Millisecond))
+	finish(googleEchoNow.Add(2 * time.Second))
+
+	// A phone photo arrives 2 s later; must not pair with send.
+	h.imageEcho(t, "98402-phone", complete, googleEchoNow.Add(4*time.Second))
+	if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxUncertain || delivery.RemoteMessageID != "" {
+		t.Fatalf("delivery after unrelated phone photo = %+v, want uncertain", delivery)
+	}
+
+	// Phone retries 98401-retried 90 s later (> echoMaxLagMS) and emits untagged OUTGOING_COMPLETE.
+	// Original receipt time (1400 ms) pairs cleanly with send.
+	h.imageEcho(t, "98401-retried", complete, googleEchoNow.Add(92*time.Second))
+	h.assertBound(t, send, "98401-retried")
+	if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxConfirmed || delivery.RemoteMessageID != "98401-retried" {
+		t.Fatalf("delivery after explicit OUTGOING_COMPLETE retry = %+v, want confirmed 98401-retried", delivery)
+	}
+	stored, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "98401-retried")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(98401-retried): %v", err)
+	}
+	if stored.LegacySendStatus != nil {
+		t.Fatalf("98401-retried LegacySendStatus = %v, want nil after OUTGOING_COMPLETE", stored.LegacySendStatus)
+	}
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages = %d (%v), want send + phone photo", got, h.remoteIDs(t))
 	}
 }

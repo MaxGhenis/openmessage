@@ -8,7 +8,7 @@ import (
 )
 
 // conversationColumns is the canonical column list for SELECT queries on conversations.
-const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, last_message_us, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab, keep_archived, restricted_folder, folder_lock_us, folder_lock_wall_ts, archived_ts, qualifying_activity_ts, archived_us, qualifying_activity_us, archived_wall_ts`
+const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, last_message_us, phone_last_message_us, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab, keep_archived, restricted_folder, folder_lock_us, folder_lock_wall_ts, archived_ts, qualifying_activity_ts, archived_us, qualifying_activity_us, archived_wall_ts`
 
 const (
 	NotificationModeAll      = "all"
@@ -92,8 +92,8 @@ func upsertConversationWith(exec sqlExecer, c *Conversation) error {
 		qualifyingUS = c.QualifyingActivityTS * 1000
 	}
 	_, err := exec.Exec(`
-			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, last_message_us, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab, keep_archived, restricted_folder, folder_lock_us, folder_lock_wall_ts, archived_ts, qualifying_activity_ts, archived_us, qualifying_activity_us, archived_wall_ts)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, last_message_us, phone_last_message_us, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab, keep_archived, restricted_folder, folder_lock_us, folder_lock_wall_ts, archived_ts, qualifying_activity_ts, archived_us, qualifying_activity_us, archived_wall_ts)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(conversation_id) DO UPDATE SET
 				name=excluded.name,
 				is_group=excluded.is_group,
@@ -108,7 +108,7 @@ func upsertConversationWith(exec sqlExecer, c *Conversation) error {
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
 				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, lastUS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, c.Tab, keepArchived, c.RestrictedFolder, folderLockUS, folderLockWallTS, archivedTS, c.QualifyingActivityTS, archivedUS, qualifyingUS, c.ArchivedWallTS, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, lastUS, c.PhoneLastMessageUS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, c.Tab, keepArchived, c.RestrictedFolder, folderLockUS, folderLockWallTS, archivedTS, c.QualifyingActivityTS, archivedUS, qualifyingUS, c.ArchivedWallTS, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
 	return err
 }
 
@@ -166,7 +166,7 @@ func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
 func scanConversation(row interface{ Scan(...any) error }, c *Conversation) error {
 	if err := row.Scan(
 		&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants,
-		&c.LastMessageTS, &c.LastMessageUS, &c.UnreadCount, &c.SourcePlatform,
+		&c.LastMessageTS, &c.LastMessageUS, &c.PhoneLastMessageUS, &c.UnreadCount, &c.SourcePlatform,
 		&c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab,
 		&c.KeepArchived, &c.RestrictedFolder, &c.FolderLockUS, &c.FolderLockWallTS, &c.ArchivedTS, &c.QualifyingActivityTS,
 		&c.ArchivedUS, &c.QualifyingActivityUS, &c.ArchivedWallTS,
@@ -336,8 +336,8 @@ func (s *Store) mergeConversationIDsTx(tx *sql.Tx, sourceID, targetID string) er
 	}
 	if target != nil {
 		if _, err := tx.Exec(
-			`UPDATE conversations SET tab = ?, keep_archived = ?, restricted_folder = ?, folder_lock_us = ?, folder_lock_wall_ts = ?, archived_ts = ?, qualifying_activity_ts = ?, archived_us = ?, qualifying_activity_us = ?, archived_wall_ts = ? WHERE conversation_id = ?`,
-			merged.Tab, merged.KeepArchived, merged.RestrictedFolder, merged.FolderLockUS, merged.FolderLockWallTS, merged.ArchivedTS, merged.QualifyingActivityTS, merged.ArchivedUS, merged.QualifyingActivityUS, merged.ArchivedWallTS, targetID,
+			`UPDATE conversations SET tab = ?, keep_archived = ?, restricted_folder = ?, folder_lock_us = ?, folder_lock_wall_ts = ?, archived_ts = ?, qualifying_activity_ts = ?, archived_us = ?, qualifying_activity_us = ?, archived_wall_ts = ?, phone_last_message_us = ? WHERE conversation_id = ?`,
+			merged.Tab, merged.KeepArchived, merged.RestrictedFolder, merged.FolderLockUS, merged.FolderLockWallTS, merged.ArchivedTS, merged.QualifyingActivityTS, merged.ArchivedUS, merged.QualifyingActivityUS, merged.ArchivedWallTS, merged.PhoneLastMessageUS, targetID,
 		); err != nil {
 			return err
 		}
@@ -650,6 +650,7 @@ func mergeConversationRecords(source, target *Conversation, targetID string) *Co
 	targetLastUS := effectiveTimestampUS(target.LastMessageTS, target.LastMessageUS)
 	sourceLastUS := effectiveTimestampUS(source.LastMessageTS, source.LastMessageUS)
 	merged.LastMessageUS = max(targetLastUS, sourceLastUS)
+	merged.PhoneLastMessageUS = max(target.PhoneLastMessageUS, source.PhoneLastMessageUS)
 	if source.UnreadCount > merged.UnreadCount {
 		merged.UnreadCount = source.UnreadCount
 	}
@@ -800,7 +801,9 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 		if hasLock && lockUS == 0 {
 			lockUS = existingLastUS
 		}
-		if snapshot.FolderStatusKnown && ((!hasLock && !isStale) || (hasLock && snapshotLastUS >= lockUS)) {
+		existingPhoneUS := existing.PhoneLastMessageUS
+		folderIsStale := existingPhoneUS > 0 && snapshotLastUS < existingPhoneUS
+		if snapshot.FolderStatusKnown && ((!hasLock && !folderIsStale) || (hasLock && snapshotLastUS >= lockUS)) {
 			nextKeep := targetKeepArchived
 			nextRestricted := targetRestricted
 			nextFolderLockUS := lockUS
@@ -837,6 +840,9 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 			}
 		}
 	} else {
+		if snapshot.PhoneLastMessageUS == 0 {
+			snapshot.PhoneLastMessageUS = snapshotLastUS
+		}
 		snapshot.KeepArchived = targetKeepArchived
 		snapshot.FolderLockUS = targetFolderLockUS
 		if targetKeepArchived && snapshot.FolderLockWallTS == 0 {
@@ -855,6 +861,14 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 	}
 	if err := upsertConversationTx(tx, &snapshot); err != nil {
 		return err
+	}
+	if existing != nil && snapshotLastUS > existing.PhoneLastMessageUS {
+		if _, err := tx.Exec(
+			`UPDATE conversations SET phone_last_message_us = MAX(phone_last_message_us, ?) WHERE conversation_id = ?`,
+			snapshotLastUS, snapshot.ConversationID,
+		); err != nil {
+			return err
+		}
 	}
 	if existing != nil && updateFolderFlags {
 		if _, err := tx.Exec(
