@@ -2008,15 +2008,130 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(narrowAfterWrap.panelHeight).toBeLessThan(narrowOpen.panelHeight);
   expectPickerBounds(narrowAfterWrap, { minHeight: 500 });
 
-  // Unmapped emoji in compose picker falls back to the emoji itself rather than 'emoji' or empty string.
+  // Unmapped emoji in compose picker falls back to the emoji itself rather than 'emoji' or empty string,
+  // and no two distinct emojis share an aria-label while ambiguous keywords still match both variants.
   const composeUnmapped = page.locator('#compose-emoji-grid button[data-emoji="🇵🇾"]');
   await expect(composeUnmapped).toHaveAttribute('title', '🇵🇾');
   await expect(composeUnmapped).toHaveAttribute('aria-label', '🇵🇾');
   await expect(composeUnmapped).toHaveAttribute('data-name', '🇵🇾');
+  const composeDupLabels = await page.evaluate(() => {
+    const byLabel = new Map();
+    for (const btn of document.querySelectorAll('#compose-emoji-grid button')) {
+      const label = btn.getAttribute('aria-label') || '';
+      if (!byLabel.has(label)) byLabel.set(label, new Set());
+      byLabel.get(label).add(btn.dataset.emoji || '');
+    }
+    return [...byLabel.entries()].filter(([, emojis]) => emojis.size > 1).map(([label, emojis]) => [label, [...emojis]]);
+  });
+  expect(composeDupLabels).toEqual([]);
+  await search.fill('turkey');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🦃"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🇹🇷"]')).toBeVisible();
+  await search.fill('');
 
   // Filtered search on narrow pane also avoids unnecessary scrollbars.
   await expectFilteredNoScrollbars();
   await page.keyboard.press('Escape');
+  await expect(panel).not.toHaveClass(/show/);
+
+  // Closing a visualViewport.height-only keyboard on a 360px grid drops the scrollbar (8 cols -> 9 cols) and refits wide glyphs without clipping.
+  await page.setViewportSize({ width: 390, height: 820 });
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  try {
+    await page.evaluate(() => {
+      const grid = document.getElementById('compose-emoji-grid');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      wideBtn.textContent = 'WW';
+      wideBtn.style.fontSize = '';
+      delete wideBtn.dataset.fittedWidth;
+      delete grid.dataset.fittedWidth;
+      // Headless Chromium uses overlay scrollbars (0px width); simulate an 8px classic scrollbar narrowing the 360px grid to 352px (8x40px cols).
+      grid.style.width = '352px';
+      window.__realVVHeightDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
+      Object.defineProperty(VisualViewport.prototype, 'height', { get: () => 320, configurable: true });
+      window.visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await search.fill('heart');
+    await expect.poll(async () => page.evaluate(() => {
+      const grid = document.getElementById('compose-emoji-grid');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      return {
+        hasScrollbar: grid.scrollHeight > grid.clientHeight,
+        gridWidth: grid.clientWidth,
+        wideFontSize: parseFloat(getComputedStyle(wideBtn).fontSize),
+        wideFits: wideBtn.scrollWidth <= wideBtn.clientWidth,
+        wideCellWidth: wideBtn.clientWidth,
+      };
+    })).toMatchObject({ hasScrollbar: true, gridWidth: 352, wideFits: true });
+    const withKeyboard = await page.evaluate(() => {
+      const grid = document.getElementById('compose-emoji-grid');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      return {
+        gridWidth: grid.clientWidth,
+        wideCellWidth: wideBtn.clientWidth,
+        wideFontSize: parseFloat(getComputedStyle(wideBtn).fontSize),
+      };
+    });
+    expect(withKeyboard.wideFontSize).toBeLessThan(24);
+    expect(withKeyboard.wideCellWidth).toBeGreaterThanOrEqual(39);
+
+    await page.evaluate(() => {
+      const grid = document.getElementById('compose-emoji-grid');
+      grid.style.width = '';
+      if (window.__realVVHeightDesc) {
+        Object.defineProperty(VisualViewport.prototype, 'height', window.__realVVHeightDesc);
+        delete window.__realVVHeightDesc;
+      }
+      window.visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await expect.poll(async () => page.evaluate(() => {
+      const grid = document.getElementById('compose-emoji-grid');
+      const buttons = Array.from(grid.querySelectorAll('button')).filter(b => b.style.display !== 'none');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      return {
+        hasScrollbar: grid.scrollHeight > grid.clientHeight,
+        gridWidth: grid.clientWidth,
+        wideCellWidth: wideBtn.clientWidth,
+        wideFontSize: parseFloat(getComputedStyle(wideBtn).fontSize),
+        overflowing: buttons.filter(b => b.clientWidth > 0 && b.scrollWidth > b.clientWidth).map(b => b.dataset.emoji),
+      };
+    })).toMatchObject({ hasScrollbar: false, gridWidth: 360, overflowing: [] });
+    const afterKeyboardClose = await page.evaluate(() => {
+      const grid = document.getElementById('compose-emoji-grid');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      return {
+        gridWidth: grid.clientWidth,
+        wideCellWidth: wideBtn.clientWidth,
+        wideFontSize: parseFloat(getComputedStyle(wideBtn).fontSize),
+      };
+    });
+    expect(afterKeyboardClose.gridWidth).toBeGreaterThan(withKeyboard.gridWidth);
+    expect(afterKeyboardClose.wideCellWidth).toBeLessThan(withKeyboard.wideCellWidth);
+    expect(afterKeyboardClose.wideFontSize).toBeLessThan(withKeyboard.wideFontSize);
+  } finally {
+    await page.evaluate(() => {
+      if (window.__realVVHeightDesc) {
+        Object.defineProperty(VisualViewport.prototype, 'height', window.__realVVHeightDesc);
+        delete window.__realVVHeightDesc;
+        window.visualViewport.dispatchEvent(new Event('resize'));
+      }
+      const grid = document.getElementById('compose-emoji-grid');
+      if (grid) {
+        grid.style.width = '';
+        delete grid.dataset.fittedWidth;
+      }
+      const wideBtn = grid && grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      if (wideBtn) {
+        wideBtn.textContent = '❤️‍🔥';
+        wideBtn.style.fontSize = '';
+        delete wideBtn.dataset.fittedWidth;
+      }
+    });
+    await search.fill('');
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 420, height: 820 });
+  }
   await expect(panel).not.toHaveClass(/show/);
 
   // Message reaction full emoji picker (.emoji-full-panel) fits wide glyphs without clipping, exposes accessible names, scrolls vertically without horizontal scrollbars, adapts below 352px, and sends reactions.
@@ -2049,6 +2164,15 @@ test('compose emoji picker fills available width and height without unnecessary 
       const name = b.dataset.name || '';
       return !title || !aria || !name || title === 'emoji' || aria === 'emoji' || name === 'emoji';
     }).map(b => b.dataset.emoji);
+    const byLabel = new Map();
+    for (const b of grid.querySelectorAll('button')) {
+      const aria = b.getAttribute('aria-label') || '';
+      if (!byLabel.has(aria)) byLabel.set(aria, new Set());
+      byLabel.get(aria).add(b.dataset.emoji || '');
+    }
+    const duplicateAriaLabels = [...byLabel.entries()]
+      .filter(([, emojis]) => emojis.size > 1)
+      .map(([aria, emojis]) => [aria, [...emojis]]);
     return {
       panelWidth: panelRect.width,
       panelHeight: panelRect.height,
@@ -2065,6 +2189,7 @@ test('compose emoji picker fills available width and height without unnecessary 
       zwjOverflowHidden,
       overflowingButtons,
       unlabeledButtons,
+      duplicateAriaLabels,
     };
   });
   const reactionUnfiltered = await reactionMetrics();
@@ -2074,10 +2199,44 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionUnfiltered.zwjOverflowHidden).toBe(true);
   expect(reactionUnfiltered.overflowingButtons).toEqual([]);
   expect(reactionUnfiltered.unlabeledButtons).toEqual([]);
+  expect(reactionUnfiltered.duplicateAriaLabels).toEqual([]);
   const reactionUnmapped = reactionPanel.locator('.emoji-grid button[data-emoji="🇵🇾"]');
   await expect(reactionUnmapped).toHaveAttribute('title', '🇵🇾');
   await expect(reactionUnmapped).toHaveAttribute('aria-label', '🇵🇾');
   await expect(reactionUnmapped).toHaveAttribute('data-name', '🇵🇾');
+
+  // Force one reaction glyph wider than its cell to verify fitEmojiGridButtons actually shrinks it to fit.
+  try {
+    await reactionPanel.evaluate((el) => {
+      const grid = el.querySelector('.emoji-grid');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      wideBtn.textContent = 'WW';
+      wideBtn.style.fontSize = '';
+      delete wideBtn.dataset.fittedWidth;
+      delete grid.dataset.fittedWidth;
+    });
+    await reactionPanel.locator('.emoji-search input').fill('heart');
+    const shrunk = await reactionPanel.evaluate((el) => {
+      const wideBtn = el.querySelector('.emoji-grid button[data-emoji="❤️‍🔥"]');
+      return {
+        fontSize: parseFloat(getComputedStyle(wideBtn).fontSize),
+        scrollWidth: wideBtn.scrollWidth,
+        clientWidth: wideBtn.clientWidth,
+      };
+    });
+    expect(shrunk.fontSize).toBeLessThan(24);
+    expect(shrunk.scrollWidth).toBeLessThanOrEqual(shrunk.clientWidth);
+  } finally {
+    await reactionPanel.evaluate((el) => {
+      const grid = el.querySelector('.emoji-grid');
+      const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
+      wideBtn.textContent = '❤️‍🔥';
+      wideBtn.style.fontSize = '';
+      delete wideBtn.dataset.fittedWidth;
+      delete grid.dataset.fittedWidth;
+    });
+    await reactionPanel.locator('.emoji-search input').fill('');
+  }
 
   // Unfiltered reaction grid scrolls vertically without horizontal overflow.
   await reactionPanel.locator('.emoji-grid').evaluate((grid) => {
@@ -2109,14 +2268,17 @@ test('compose emoji picker fills available width and height without unnecessary 
     if (query === 'party' || query === '🇵🇾') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
+    if (query === '🇵🇾') {
+      expect(reactionFiltered.visibleButtons).toBe(1);
+    }
   }
 
-  // Clicking a filtered reaction sends that emoji and closes the reaction picker.
+  // Clicking a filtered reaction sends 🇵🇾 and closes the reaction picker.
   const firstMatch = reactionPanel.locator('.emoji-grid button:visible').first();
-  const expectedEmoji = await firstMatch.getAttribute('data-emoji');
+  await expect(firstMatch).toHaveAttribute('data-emoji', '🇵🇾');
   await firstMatch.click();
   await expect(reactionPanel).not.toHaveClass(/show/);
-  await expect.poll(() => reactedEmoji).toBe(expectedEmoji);
+  await expect.poll(() => reactedEmoji).toBe('🇵🇾');
 });
 
 test('GIF picker keeps room for a full row of tiles in a short pane with a wrapped header', async ({ page }) => {
