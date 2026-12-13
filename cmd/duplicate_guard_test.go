@@ -356,13 +356,13 @@ const (
 	guardMatrixOtherFailure  guardMatrixOutcome = "failed for another reason"
 )
 
-// TestNearDuplicateGuardEntryPointScope is the Variant A scope matrix, each
-// row driven through its real client code against one real daemon: agent
-// entry points (MCP daemon mode, the CLI) are refused as near-duplicates with
-// force as the override; the web UI's request shape and media are accepted.
-// (MCP in-process sends are guarded too, and SendAgain is never guarded; the
-// tools, web, and messaging packages cover those paths, which need no
-// cross-package client.)
+// TestNearDuplicateGuardEntryPointScope is the Variant B scope matrix, each
+// row driven through its real client code against one real daemon: every
+// text entry point (MCP daemon mode, the CLI, and the web UI's request shape)
+// is refused as a near-duplicate with force as the override, and media is
+// accepted. (MCP in-process sends are guarded too, and SendAgain is never
+// guarded; the tools, web, and messaging packages cover those paths, which
+// need no cross-package client.)
 func TestNearDuplicateGuardEntryPointScope(t *testing.T) {
 	const prior = "Lunch tomorrow at noon at Sfoglina?"
 	const repeat = "Lunch today at noon at Sfoglina?"
@@ -401,23 +401,26 @@ func TestNearDuplicateGuardEntryPointScope(t *testing.T) {
 		},
 		{
 			name: "web ui request shape",
+			want: guardMatrixNearDuplicate,
+			send: func(t *testing.T, d *guardMatrixDaemon, priorOutboxID string) (guardMatrixOutcome, string) {
+				status, body := d.postJSON(t, guardMatrixUIPayload(repeat, "ui-key", false))
+				return httpMatrixOutcome(status, body, priorOutboxID), body
+			},
+		},
+		{
+			name: "web ui send anyway",
 			want: guardMatrixAccepted,
-			send: func(t *testing.T, d *guardMatrixDaemon, _ string) (guardMatrixOutcome, string) {
-				status, body := d.postJSON(t, map[string]any{
-					"conversation_id": guardMatrixConversationID,
-					"body":            repeat,
-					"reply_to_id":     "",
-					"idempotency_key": "ui-key",
-				})
-				return httpMatrixOutcome(status), body
+			send: func(t *testing.T, d *guardMatrixDaemon, priorOutboxID string) (guardMatrixOutcome, string) {
+				status, body := d.postJSON(t, guardMatrixUIPayload(repeat, "ui-key", true))
+				return httpMatrixOutcome(status, body, priorOutboxID), body
 			},
 		},
 		{
 			name: "media with a repeated caption",
 			want: guardMatrixAccepted,
-			send: func(t *testing.T, d *guardMatrixDaemon, _ string) (guardMatrixOutcome, string) {
+			send: func(t *testing.T, d *guardMatrixDaemon, priorOutboxID string) (guardMatrixOutcome, string) {
 				status := d.postMedia(t, "media-key", prior)
-				return httpMatrixOutcome(status), fmt.Sprint(status)
+				return httpMatrixOutcome(status, "", priorOutboxID), fmt.Sprint(status)
 			},
 		},
 	}
@@ -477,12 +480,38 @@ func cliMatrixOutcome(err error, priorOutboxID string) (guardMatrixOutcome, stri
 	}
 }
 
-func httpMatrixOutcome(status int) guardMatrixOutcome {
+// guardMatrixUIPayload is the web UI's text submission: submitV2Text posts no
+// guard_near_duplicates, and adds force only for "Send anyway".
+func guardMatrixUIPayload(body, key string, force bool) map[string]any {
+	payload := map[string]any{
+		"conversation_id": guardMatrixConversationID,
+		"body":            body,
+		"reply_to_id":     "",
+		"idempotency_key": key,
+	}
+	if force {
+		payload["force"] = true
+	}
+	return payload
+}
+
+// httpMatrixOutcome classifies a raw HTTP response: a 409 counts as a
+// near-duplicate refusal only when its structured body names the prior.
+func httpMatrixOutcome(status int, body, priorOutboxID string) guardMatrixOutcome {
 	switch status {
 	case http.StatusOK:
 		return guardMatrixAccepted
 	case http.StatusConflict:
-		return guardMatrixNearDuplicate
+		var refusal struct {
+			ErrorKind           string `json:"error_kind"`
+			DuplicateOfOutboxID string `json:"duplicate_of_outbox_id"`
+		}
+		if json.Unmarshal([]byte(body), &refusal) == nil &&
+			refusal.ErrorKind == web.NearDuplicateErrorKind &&
+			refusal.DuplicateOfOutboxID == priorOutboxID {
+			return guardMatrixNearDuplicate
+		}
+		return guardMatrixOtherFailure
 	default:
 		return guardMatrixOtherFailure
 	}
