@@ -1651,7 +1651,8 @@ html, body {
   display: none;
 }
 
-.msg-media-load-btn {
+.msg-media-loading a { color: var(--accent); }
+.msg-media-loading button {
   padding: 6px 12px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--border);
@@ -7873,6 +7874,7 @@ body::after {
   const MEDIA_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 60000];
   const MEDIA_RETRY_MAX_DELAY_MS = 60000;
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+  const VIDEO_CONVERSION_TIMEOUT_MS = (15 * 60 + 30) * 1000; // videoTimeout maximum plus 30 seconds
   const mediaRetriesInFlight = new WeakSet();
 
   function setMediaLoaderLabel(loader, text) {
@@ -7880,7 +7882,7 @@ body::after {
     if (label) label.textContent = text;
   }
 
-  function showMediaUnavailable(el, kind) {
+  function showMediaUnavailable(el, kind, convertSrc = '') {
     // Hide the browser's broken-image box; the loader says what happened.
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
@@ -7895,6 +7897,46 @@ body::after {
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    if (!convertSrc || state.v2Primary !== true) return;
+    loader.innerHTML = '<span class="msg-media-loading-text" role="status">Video unavailable</span><button type="button">Convert to play</button><a download>Download original</a>';
+    loader.onclick = event => event.stopPropagation();
+    const [label, button, link] = loader.children;
+    link.href = mediaDownloadURL(convertSrc);
+    const controller = new AbortController();
+    let objectURL;
+    const observer = new MutationObserver(() => {
+      if (el.isConnected || isFullscreenUsingBlobURL(objectURL)) return;
+      observer.disconnect();
+      controller.abort();
+      if (objectURL) URL.revokeObjectURL(objectURL);
+    });
+    const fail = () => {
+      observer.disconnect();
+      button.remove();
+      label.textContent = "Couldn't convert this video.";
+    };
+    if (el.src.startsWith('blob:')) return fail();
+    button.onclick = async () => {
+      button.disabled = true;
+      label.textContent = 'Converting…';
+      const url = convertSrc + (convertSrc.includes('?') ? '&' : '?') + 'compat=h264';
+      observer.observe(document.body, { childList: true, subtree: true });
+      const timer = setTimeout(() => controller.abort(), VIDEO_CONVERSION_TIMEOUT_MS);
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (response.status === 503) {
+          button.disabled = false;
+          return setMediaLoaderLabel(loader, 'Another video is converting. Try again in a moment.');
+        }
+        if (response.status !== 200) return fail();
+        const blob = await response.blob();
+        if (!el.isConnected) return;
+        el.src = objectURL = URL.createObjectURL(blob);
+        delete el.dataset.mediaFailed;
+        el.play().catch(() => {});
+      } catch { fail(); }
+      finally { clearTimeout(timer); }
+    };
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -7936,6 +7978,7 @@ body::after {
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
+    if (kind === 'video' && src.startsWith('/api/') && el.src.startsWith('blob:')) return showMediaUnavailable(el, kind, src);
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
       showMediaUnavailable(el, kind);
@@ -7951,10 +7994,11 @@ body::after {
       loader.classList.add('show-label');
       setMediaLoaderLabel(loader, kind === 'video' ? 'Waiting for video...' : 'Waiting for image...');
     }
+    const canConvert = kind === 'video' && state.v2Primary === true;
     const delay = await mediaRetryDelayMs(el, src, attempt);
     if (delay < 0) {
       mediaRetriesInFlight.delete(el);
-      showMediaUnavailable(el, kind);
+      showMediaUnavailable(el, kind, canConvert && el.dataset.mediaHeadOk === 'true' ? src : '');
       return;
     }
     setTimeout(() => {
