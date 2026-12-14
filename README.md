@@ -72,7 +72,7 @@ MCP transports require an explicit opt-in:
 
 #### Google cookie repair for Linux services
 
-For a headless server or container, use a dedicated Chrome or Chromium profile
+For a Linux systemd service, use a dedicated Chrome or Chromium profile
 on the OpenMessage host. Sign into the same Google account in that profile.
 The browser can stay signed into Google without an active Messages for Web
 tab. Google allows [one active Messages client](https://support.google.com/messages/answer/7611075)
@@ -96,9 +96,22 @@ directories. Keep the profile private and leave
 systemd configuration and restart OpenMessage after changing the drop-in.
 
 After a Google auth failure, look for `Refreshed Google session cookies from Chrome`
-in the service log and check that `google.connected` in `/api/status` returns
-to `true`. Repair preserves the existing phone pairing through ordinary cookie
-expiry. If the browser is signed out, sign in again in the same profile.
+in the service log. With the web UI enabled, check that `google.connected` in
+the authenticated `/api/status` response returns to `true`. MCP-only services
+can use the `get_status` tool instead.
+
+Repair preserves the existing phone pairing through ordinary cookie expiry.
+If the browser is signed out, sign in again in the same profile. Then check
+`google.supervisor.state`: repeated rejected cookies can leave it `blocked`,
+even after the browser signs back in. Press **Reconnect** in the web UI, or
+send an authenticated `POST /api/google/reconnect` with the control token
+when the web UI is enabled. An MCP-only service can be restarted instead.
+Re-pair only if repair and reconnect do not recover the session.
+
+These instructions cover a profile on the systemd host. A container also
+needs the profile directory mounted read-only and `OPENMESSAGE_CHROME_PROFILE`
+set to its path inside the container. The stock image has no keyring tools,
+so it can read only profiles using Chromium's basic password store.
 
 #### The control token
 
