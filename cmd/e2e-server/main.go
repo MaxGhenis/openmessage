@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -60,6 +61,7 @@ type e2eServer struct {
 type e2eAdapter struct {
 	*scripted.Adapter
 	reactions *e2eReactionScript
+	nextID    *atomic.Int64
 }
 
 type e2eEditableAdapter struct {
@@ -123,6 +125,30 @@ func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditReques
 		RemoteMessageID: req.Target.RemoteID,
 		AcceptedAt:      time.Now(),
 	}, nil
+}
+
+// SendText accepts each text unless a test queued a result for the next one.
+// The scripted adapter answers an unscripted text with a transient failure, and
+// the outbox retries those every few seconds for good. Each retry makes every
+// open page refetch its thread, so the first plain send in the suite would
+// leave every later test racing background refetches.
+func (a e2eAdapter) SendText(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+	result, err := a.Adapter.SendText(ctx, req)
+	var failure bridge.OpError
+	if errors.As(err, &failure) && failure.Fingerprint == "scripted_text_queue_empty" {
+		return a.acceptedText(), nil
+	}
+	return result, err
+}
+
+// acceptedText is a successful text result with a remote ID the platform could
+// have assigned. Signal's are send timestamps, so they must be numbers.
+func (a e2eAdapter) acceptedText() bridge.SendResult {
+	remoteID := strconv.FormatInt(a.nextID.Add(1), 10)
+	if a.Platform() != bridge.PlatformSignal {
+		remoteID = "e2e-remote-" + remoteID
+	}
+	return bridge.SendResult{RemoteMessageID: remoteID, AcceptedAt: time.Now()}
 }
 
 // SendReaction gives a scripted account the reaction sender the scripted
@@ -225,6 +251,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		return nil, nil, err
 	}
 
+	var nextID atomic.Int64
+	nextID.Store(time.Now().UnixNano())
 	events := web.NewEventBroker()
 	registry := bridge.NewRegistry()
 	adapters := map[string]*scripted.Adapter{
@@ -232,6 +260,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		"whatsapp-primary": scripted.New("whatsapp-primary", bridge.PlatformWhatsApp),
 		"signal-primary":   scripted.New("signal-primary", bridge.PlatformSignal),
 	}
+	accounts := map[string]e2eAdapter{}
 	reactionScripts := map[string]*e2eReactionScript{}
 	editScript := &e2eEditScript{}
 	for _, adapter := range adapters {
@@ -242,7 +271,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			})
 		}
 		reactionScripts[adapter.AccountID()] = &e2eReactionScript{}
-		baseAdapter := e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}
+		baseAdapter := e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()], nextID: &nextID}
+		accounts[adapter.AccountID()] = baseAdapter
 		var regAdapter bridge.Adapter = baseAdapter
 		if adapter.Platform() == bridge.PlatformWhatsApp || adapter.Platform() == bridge.PlatformSignal {
 			regAdapter = e2eEditableAdapter{e2eAdapter: baseAdapter, edits: editScript}
@@ -271,6 +301,16 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	e2eChanges := make(chan struct{}, 1)
+	// Every /_e2e route that writes a store must call signalE2EChange after the
+	// write. Otherwise the notifier finds the moved revision on its next
+	// five-second tick, and the app refetches the open thread at a random point
+	// in whichever test is running.
+	signalE2EChange := func() {
+		select {
+		case e2eChanges <- struct{}{}:
+		default:
+		}
+	}
 	var runWG sync.WaitGroup
 	runWG.Add(2)
 	go func() {
@@ -294,8 +334,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}, Events: events, Logger: logger}
 		_ = notifier.Run(runCtx)
 	}()
-	var nextID atomic.Int64
-	nextID.Store(time.Now().UnixNano())
 	type mediaBlob struct {
 		data []byte
 		mime string
@@ -501,10 +539,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		events.PublishMessages(v2ConversationID)
 		events.PublishConversations()
-		select {
-		case e2eChanges <- struct{}{}:
-		default:
-		}
+		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"message_id":      msg.MessageID,
 			"conversation_id": v2ConversationID,
@@ -543,6 +578,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return
 		}
 		events.PublishDrafts(v2ConversationIDForLegacy(store, req.ConversationID))
+		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"draft_id": req.DraftID,
 			"success":  true,
@@ -623,12 +659,13 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		signalE2EChange()
 		writeJSON(w, map[string]any{"success": true, "image_hash": imageHash})
 	})
 
 	mux.HandleFunc("POST /_e2e/bridges/{account}/next-result", func(w http.ResponseWriter, r *http.Request) {
-		adapter := adapters[r.PathValue("account")]
-		if adapter == nil {
+		adapter, ok := accounts[r.PathValue("account")]
+		if !ok {
 			http.Error(w, "unknown bridge account", http.StatusNotFound)
 			return
 		}
@@ -643,11 +680,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		case "uncertain":
 			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Fingerprint: "e2e_uncertain", Dispatch: bridge.DispatchUncertain, Cause: fmt.Errorf("scripted uncertain result")})
 		case "success":
-			remoteID := fmt.Sprintf("e2e-remote-%d", nextID.Add(1))
-			if adapter.Platform() == bridge.PlatformSignal {
-				remoteID = fmt.Sprintf("%d", nextID.Add(1))
-			}
-			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: remoteID, AcceptedAt: time.Now()})
+			adapter.EnqueueTextResult(adapter.acceptedText())
 		default:
 			http.Error(w, "next_result must be success or uncertain", http.StatusBadRequest)
 			return
@@ -1130,9 +1163,18 @@ func seedSyntheticConversation(store *db.Store, convo *db.Conversation, msgs []*
 }
 
 func upsertSyntheticMessage(store *db.Store, conversationID, body string, timestampMS int64, isFromMe, mentionsMe bool, senderName, senderNumber, status string, id int64) (*db.Message, error) {
-	platform := "sms"
-	if conv, err := store.GetConversation(conversationID); err == nil && conv != nil && conv.SourcePlatform != "" {
-		platform = conv.SourcePlatform
+	// Refuse an unknown conversation before writing anything. The v2 import would
+	// fail on it later, after the legacy store had already gained a stray row.
+	conv, err := store.GetConversation(conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("get synthetic conversation %q: %w", conversationID, err)
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("synthetic conversation %q not found", conversationID)
+	}
+	platform := conv.SourcePlatform
+	if platform == "" {
+		platform = "sms"
 	}
 	if strings.TrimSpace(status) == "" {
 		status = syntheticStatus(isFromMe)
@@ -1159,15 +1201,6 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 		return nil, err
 	}
 
-	conv, err := store.GetConversation(conversationID)
-	if err != nil {
-		conv = &db.Conversation{
-			ConversationID: conversationID,
-			Name:           senderName,
-			Participants:   "[]",
-			SourcePlatform: platform,
-		}
-	}
 	conv.LastMessageTS = timestampMS
 	if !isFromMe {
 		conv.UnreadCount++

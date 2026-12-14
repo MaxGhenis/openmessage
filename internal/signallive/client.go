@@ -156,41 +156,7 @@ var (
 		return cmd.CombinedOutput()
 	}
 
-	startSignalLink = func(ctx context.Context, configDir string) (io.ReadCloser, func() error, error) {
-		executable := signalCLIExecutable()
-		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
-		if tmpErr != nil {
-			tmpDir = ""
-		}
-		commandArgs := append([]string{"-q", "/dev/null", executable}, signalCLITmpDirArgs(executable, tmpDir)...)
-		commandArgs = append(commandArgs, "--config", configDir, "link", "-n", "OpenMessage")
-		cmd := exec.CommandContext(ctx, "script", commandArgs...)
-		if tmpErr == nil {
-			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
-		}
-		configureSignalCancel(cmd)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		wait := func() error {
-			err := cmd.Wait()
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return err
-		}
-		return stdout, wait, nil
-	}
+	startSignalLink = startSignalLinkDirect
 )
 
 // configureSignalCancel asks for a graceful stop before the hard kill so

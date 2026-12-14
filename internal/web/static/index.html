@@ -1443,19 +1443,16 @@ html, body {
   max-width: 100%;
   max-height: 300px;
   border-radius: var(--radius-md);
+  cursor: pointer;
   display: block;
   background: #000;
   object-fit: cover;
 }
 
-.msg-media video.msg-gif-video {
-  cursor: pointer;
-}
-
 .msg-media img:focus-visible,
-.msg-media video.msg-gif-video:focus-visible {
+.msg-media video:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .msg-media audio {
@@ -1694,13 +1691,44 @@ html, body {
   align-items: center;
   justify-content: center;
   cursor: zoom-out;
+  overflow: hidden;
+  user-select: none;
+}
+
+.msg-image-fullscreen:focus {
+  outline: none;
+}
+
+.msg-image-fullscreen .fullscreen-focus-sentinel {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .msg-image-fullscreen img {
   max-width: 90vw;
   max-height: 90vh;
+  flex-shrink: 0;
   object-fit: contain;
   border-radius: var(--radius-md);
+  cursor: zoom-out;
+  touch-action: none;
+}
+
+.msg-image-fullscreen.is-zoomed img {
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+  cursor: grab;
+}
+
+.msg-image-fullscreen.is-panning img {
+  cursor: grabbing;
 }
 
 .msg-image-fullscreen video {
@@ -1708,12 +1736,14 @@ html, body {
   max-height: 90vh;
   object-fit: contain;
   border-radius: var(--radius-md);
+  cursor: zoom-out;
 }
 
 .msg-image-fullscreen .fullscreen-close,
 .msg-image-fullscreen .fullscreen-download {
   position: absolute;
   top: 20px;
+  z-index: 2;
   width: 40px;
   height: 40px;
   display: flex;
@@ -1749,6 +1779,67 @@ html, body {
   background: rgba(0, 0, 0, 0.72);
 }
 
+.msg-image-fullscreen .fullscreen-zoom-controls {
+  position: absolute;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  backdrop-filter: blur(8px);
+  cursor: default;
+}
+
+.msg-image-fullscreen .fullscreen-zoom-controls[hidden] {
+  display: none;
+}
+
+.msg-image-fullscreen .fullscreen-zoom-controls button {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, opacity 0.15s;
+}
+
+.msg-image-fullscreen .fullscreen-zoom-controls .fullscreen-zoom-reset {
+  min-width: 54px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.msg-image-fullscreen .fullscreen-zoom-controls button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.msg-image-fullscreen .fullscreen-zoom-controls button:focus-visible,
+.msg-image-fullscreen .fullscreen-close:focus-visible,
+.msg-image-fullscreen .fullscreen-download:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.msg-image-fullscreen .fullscreen-zoom-controls button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* ─── Reactions ─── */
 .msg-reactions {
   display: flex;
@@ -1765,8 +1856,13 @@ html, body {
   right: 12px;
 }
 
-.msg:has(.msg-reactions) {
+/* Keep pending-only rows out of layout, including observed group rows. */
+.msg:has(.reaction-pill:not(.reaction-pill-pending)) {
   margin-bottom: 18px;
+}
+
+.reaction-pill-pending {
+  opacity: 0.45;
 }
 
 .reaction-pill {
@@ -1917,7 +2013,7 @@ html, body {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-soft);
   z-index: 31;
-  width: 320px;
+  width: min(320px, calc(100vw - 32px));
   max-height: 360px;
 }
 .emoji-full-panel.show { display: flex; }
@@ -1949,22 +2045,30 @@ html, body {
 }
 .emoji-full-panel .emoji-grid {
   display: grid;
-  grid-template-columns: repeat(8, 1fr);
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   gap: 2px;
   padding: 8px;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
-  flex: 1;
+  flex: 0 1 auto;
 }
 .emoji-full-panel .emoji-grid button {
   background: none;
   border: none;
   font-size: 24px;
-  padding: 4px;
+  width: 100%;
+  height: 36px;
+  min-width: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   border-radius: 6px;
   line-height: 1;
   text-align: center;
+  overflow: hidden;
 }
 .emoji-full-panel .emoji-grid button:hover {
   background: var(--accent-dim);
@@ -1974,6 +2078,7 @@ html, body {
   grid-column: 1 / -1;
   font-size: 11px;
   font-weight: 600;
+  line-height: 16px;
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.5px;
@@ -5303,25 +5408,18 @@ body::after {
 }
 
 .compose-emoji-panel {
-  left: 12px;
-  right: 12px;
+  left: 0;
+  right: 0;
   width: auto;
   bottom: calc(100% + var(--compose-popover-bottom-offset, 8px));
   z-index: 70;
   max-width: none;
-  max-height: min(360px, var(--compose-popover-max-height, calc(100vh - 260px)));
+  max-height: var(--compose-popover-max-height, calc(100vh - 260px));
   overflow: hidden;
 }
 
 .compose-emoji-panel .emoji-grid {
   grid-template-columns: repeat(auto-fill, minmax(36px, 1fr));
-  overflow-x: hidden;
-}
-
-.compose-emoji-panel .emoji-grid button {
-  width: 100%;
-  min-width: 0;
-  aspect-ratio: 1;
 }
 
 .gif-compose-panel {
@@ -5333,7 +5431,7 @@ body::after {
   display: none;
   width: min(720px, calc(100% - 70px));
   max-width: calc(100% - 16px);
-  max-height: min(520px, var(--compose-popover-max-height, calc(100vh - 260px)));
+  max-height: min(520px, var(--compose-gif-popover-max-height, calc(100vh - 260px)));
   overflow: hidden;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -6011,16 +6109,12 @@ body::after {
     order: 3;
   }
 
-  .compose-emoji-panel,
   .gif-compose-panel {
     left: 0;
     right: 0;
     width: auto;
     max-width: 100%;
-  }
-
-  .gif-compose-panel {
-    max-height: min(440px, var(--compose-popover-max-height, calc(100vh - 260px)));
+    max-height: min(440px, var(--compose-gif-popover-max-height, calc(100vh - 260px)));
   }
 
   .gif-favorites-grid,
@@ -6061,7 +6155,7 @@ body::after {
 
   .messages-area {
     padding-top: 4px;
-    padding-bottom: 4px;
+    padding-bottom: 12px;
   }
 
   .connection-banner {
@@ -6479,6 +6573,48 @@ body::after {
   // om_control cookie. When the app answers 401, show how to authorize this
   // browser instead of a page of failed loads.
   const authOverlay = document.getElementById('auth-overlay');
+  function isAuthOverlayOpen() {
+    return !!(authOverlay && authOverlay.classList.contains('show'));
+  }
+  function getAuthOverlayFocusables() {
+    if (!authOverlay) return [];
+    return Array.from(
+      authOverlay.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'),
+    ).filter((el) => {
+      if (!el.isConnected || el.disabled || el.hidden) return false;
+      const style = getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    });
+  }
+  function focusAuthOverlayControl(preferLast = false) {
+    const items = getAuthOverlayFocusables();
+    if (!items.length) return false;
+    const target = preferLast ? items[items.length - 1] : items[0];
+    target.focus({ preventScroll: true });
+    return true;
+  }
+  function handleAuthOverlayTabKey(e) {
+    const items = getAuthOverlayFocusables();
+    if (!items.length) {
+      e.preventDefault();
+      return;
+    }
+    const active = document.activeElement;
+    if (!authOverlay.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? items[items.length - 1] : items[0]).focus({ preventScroll: true });
+      return;
+    }
+    if (e.shiftKey && active === items[0]) {
+      e.preventDefault();
+      items[items.length - 1].focus({ preventScroll: true });
+      return;
+    }
+    if (!e.shiftKey && active === items[items.length - 1]) {
+      e.preventDefault();
+      items[0].focus({ preventScroll: true });
+    }
+  }
   function showAuthOverlay(invalidToken) {
     if (!authOverlay) return;
     authOverlay.classList.add('show');
@@ -6885,13 +7021,13 @@ body::after {
     '😀':'grinning happy','😃':'grinning big eyes happy','😄':'grinning squinting happy','😁':'beaming grin','😆':'squinting laughing','😅':'sweat grinning nervous','🤣':'rofl rolling floor laughing','😂':'joy crying laughing tears','🙂':'slightly smiling','😊':'smiling blush','😇':'angel innocent halo','🥰':'smiling hearts love','😍':'heart eyes love','🤩':'star struck excited','😘':'kiss blowing','😗':'kissing','😚':'kissing closed eyes','😙':'kissing smiling','🥲':'smiling tear sad happy','😋':'yummy delicious tongue','😛':'tongue out','😜':'winking tongue','🤪':'zany crazy wild','😝':'squinting tongue','🤑':'money face rich','🤗':'hugging hug','🤭':'hand over mouth giggle','🤫':'shushing quiet secret','🤔':'thinking hmm','🫡':'salute','🤐':'zipper mouth shut','🤨':'raised eyebrow skeptical','😐':'neutral face','😑':'expressionless','😶':'no mouth silent','🫥':'dotted line invisible','😏':'smirking smug','😒':'unamused','🙄':'eye roll','😬':'grimacing awkward','🤥':'lying pinocchio','😌':'relieved','😔':'pensive sad','😪':'sleepy tired','🤤':'drooling','😴':'sleeping zzz','😷':'mask sick','🤒':'thermometer sick fever','🤕':'bandage hurt injured','🤢':'nauseated green sick','🤮':'vomiting sick throw up','🥵':'hot sweating','🥶':'cold freezing','🥴':'woozy dizzy drunk','😵':'dizzy knocked out','🤯':'exploding head mind blown','🤠':'cowboy hat','🥳':'party celebration','🥸':'disguise glasses nose','😎':'sunglasses cool','🤓':'nerd glasses','🧐':'monocle','😕':'confused','🫤':'diagonal mouth','😟':'worried','🙁':'frowning sad','😮':'open mouth surprised','😯':'hushed','😲':'astonished shocked','😳':'flushed embarrassed','🥺':'pleading puppy eyes','🥹':'holding back tears','😦':'frowning open mouth','😧':'anguished','😨':'fearful scared','😰':'anxious sweat','😥':'sad relieved','😢':'crying tear','😭':'loudly crying sobbing','😱':'screaming fear','😖':'confounded','😣':'persevering','😞':'disappointed','😓':'downcast sweat','😩':'weary tired','😫':'tired exhausted','🥱':'yawning boring','😤':'huffing angry steam','😡':'pouting angry red','😠':'angry','🤬':'swearing cursing','😈':'smiling devil','👿':'angry devil','💀':'skull dead','☠️':'skull crossbones death','💩':'poop poo','🤡':'clown','👹':'ogre monster','👺':'goblin','👻':'ghost boo','👽':'alien','👾':'space invader game','🤖':'robot',
     '👋':'wave waving hello hi bye','🤚':'raised back hand','🖐️':'hand fingers splayed','✋':'raised hand stop high five','🖖':'vulcan spock','🫱':'rightward hand','🫲':'leftward hand','🫳':'palm down','🫴':'palm up','👌':'ok okay perfect','🤌':'pinched fingers italian','🤏':'pinching small tiny','✌️':'peace victory','🤞':'crossed fingers luck','🫰':'hand with index and thumb crossed','🤟':'love you sign','🤘':'rock on metal','🤙':'call me shaka hang loose','👈':'pointing left','👉':'pointing right','👆':'pointing up','🖕':'middle finger','👇':'pointing down','☝️':'index pointing up','🫵':'pointing at viewer','👍':'thumbs up like yes good','👎':'thumbs down dislike no bad','✊':'raised fist','👊':'fist bump punch','🤛':'left fist bump','🤜':'right fist bump','👏':'clapping clap applause','🙌':'raising hands celebration','🫶':'heart hands love','👐':'open hands','🤲':'palms up','🤝':'handshake deal','🙏':'pray please thank you folded hands namaste','✍️':'writing','💅':'nail polish','🤳':'selfie','💪':'muscle strong bicep flex','🦾':'mechanical arm prosthetic','🦿':'mechanical leg prosthetic',
     '❤️':'red heart love','🧡':'orange heart','💛':'yellow heart','💚':'green heart','💙':'blue heart','💜':'purple heart','🖤':'black heart','🤍':'white heart','🤎':'brown heart','💔':'broken heart','❤️‍🔥':'heart fire burning','❤️‍🩹':'mending heart bandage','❣️':'heart exclamation','💕':'two hearts','💞':'revolving hearts','💓':'beating heart','💗':'growing heart','💖':'sparkling heart','💘':'heart arrow cupid','💝':'heart ribbon gift','💟':'heart decoration',
-    '🐶':'dog puppy','🐱':'cat kitty','🐭':'mouse','🐹':'hamster','🐰':'rabbit bunny','🦊':'fox','🐻':'bear','🐼':'panda','🐻‍❄️':'polar bear','🐨':'koala','🐯':'tiger','🦁':'lion','🐮':'cow','🐷':'pig','🐸':'frog','🐵':'monkey','🙈':'see no evil monkey','🙉':'hear no evil monkey','🙊':'speak no evil monkey','🐒':'monkey','🐔':'chicken','🐧':'penguin','🐦':'bird','🐤':'baby chick','🐣':'hatching chick','🐥':'front facing chick','🦆':'duck','🦅':'eagle','🦉':'owl','🦇':'bat','🐺':'wolf','🐗':'boar','🐴':'horse','🦄':'unicorn','🐝':'bee honeybee','🐛':'bug caterpillar','🦋':'butterfly','🐌':'snail','🐞':'ladybug','🐜':'ant','🐢':'turtle tortoise','🐍':'snake','🦎':'lizard','🦖':'trex dinosaur','🦕':'dinosaur sauropod','🐙':'octopus','🦑':'squid','🦐':'shrimp','🦞':'lobster','🦀':'crab','🐡':'blowfish','🐠':'tropical fish','🐟':'fish','🐬':'dolphin','🐳':'whale spouting','🐋':'whale','🦈':'shark','🐊':'crocodile','🐅':'tiger','🐆':'leopard','🦓':'zebra','🦍':'gorilla','🦧':'orangutan','🐘':'elephant','🦛':'hippo','🦏':'rhino','🐪':'camel','🐫':'two hump camel','🦒':'giraffe','🦘':'kangaroo','🐃':'water buffalo','🐂':'ox','🐄':'cow','🐎':'horse racing','🐖':'pig','🐏':'ram','🐑':'sheep','🦙':'llama','🐐':'goat','🦌':'deer','🐕':'dog','🐩':'poodle','🐈':'cat','🐈‍⬛':'black cat','🐓':'rooster','🦃':'turkey','🦚':'peacock','🦜':'parrot','🦢':'swan','🦩':'flamingo','🕊️':'dove peace','🐇':'rabbit','🦝':'raccoon','🦨':'skunk','🦡':'badger','🦫':'beaver','🦦':'otter','🦥':'sloth','🐁':'mouse','🐀':'rat','🐿️':'chipmunk squirrel','🦔':'hedgehog',
+    '🐶':'dog puppy','🐱':'cat kitty','🐭':'mouse face','🐹':'hamster','🐰':'rabbit bunny','🦊':'fox','🐻':'bear','🐼':'panda','🐻‍❄️':'polar bear','🐨':'koala','🐯':'tiger face','🦁':'lion','🐮':'cow face','🐷':'pig face','🐸':'frog','🐵':'monkey face','🙈':'see no evil monkey','🙉':'hear no evil monkey','🙊':'speak no evil monkey','🐒':'monkey','🐔':'chicken','🐧':'penguin','🐦':'bird','🐤':'baby chick','🐣':'hatching chick','🐥':'front facing chick','🦆':'duck','🦅':'eagle','🦉':'owl','🦇':'bat','🐺':'wolf','🐗':'boar','🐴':'horse','🦄':'unicorn','🐝':'bee honeybee','🐛':'bug caterpillar','🦋':'butterfly','🐌':'snail','🐞':'ladybug','🐜':'ant','🐢':'turtle tortoise','🐍':'snake','🦎':'lizard','🦖':'trex dinosaur','🦕':'dinosaur sauropod','🐙':'octopus','🦑':'squid','🦐':'shrimp','🦞':'lobster','🦀':'crab','🐡':'blowfish','🐠':'tropical fish','🐟':'fish','🐬':'dolphin','🐳':'whale spouting','🐋':'whale','🦈':'shark','🐊':'crocodile','🐅':'tiger','🐆':'leopard','🦓':'zebra','🦍':'gorilla','🦧':'orangutan','🐘':'elephant','🦛':'hippo','🦏':'rhino','🐪':'camel','🐫':'two hump camel','🦒':'giraffe','🦘':'kangaroo','🐃':'water buffalo','🐂':'ox','🐄':'cow','🐎':'horse racing','🐖':'pig','🐏':'ram','🐑':'sheep','🦙':'llama','🐐':'goat','🦌':'deer','🐕':'dog','🐩':'poodle','🐈':'cat','🐈‍⬛':'black cat','🐓':'rooster','🦃':'turkey','🦚':'peacock','🦜':'parrot','🦢':'swan','🦩':'flamingo','🕊️':'dove peace','🐇':'rabbit','🦝':'raccoon','🦨':'skunk','🦡':'badger','🦫':'beaver','🦦':'otter','🦥':'sloth','🐁':'mouse','🐀':'rat','🐿️':'chipmunk squirrel','🦔':'hedgehog',
     '🍎':'red apple','🍐':'pear','🍊':'orange tangerine','🍋':'lemon','🍌':'banana','🍉':'watermelon','🍇':'grapes','🍓':'strawberry','🫐':'blueberries','🍈':'melon','🍒':'cherries','🍑':'peach','🥭':'mango','🍍':'pineapple','🥥':'coconut','🥝':'kiwi','🍅':'tomato','🍆':'eggplant aubergine','🥑':'avocado','🥦':'broccoli','🥬':'leafy green','🥒':'cucumber','🌶️':'hot pepper chili','🫑':'bell pepper','🌽':'corn','🥕':'carrot','🧄':'garlic','🧅':'onion','🥔':'potato','🍠':'sweet potato','🥐':'croissant','🥖':'baguette bread','🍞':'bread','🥨':'pretzel','🥯':'bagel','🧀':'cheese','🥚':'egg','🍳':'cooking fried egg','🥞':'pancakes','🧇':'waffle','🥓':'bacon','🥩':'steak meat','🍗':'poultry leg chicken','🍖':'meat bone','🌭':'hot dog','🍔':'hamburger burger','🍟':'french fries','🍕':'pizza','🥪':'sandwich','🥙':'pita falafel','🌮':'taco','🌯':'burrito','🥗':'salad','🥘':'stew','🍝':'spaghetti pasta','🍜':'noodles ramen','🍲':'pot food','🍛':'curry rice','🍣':'sushi','🍱':'bento box','🍤':'fried shrimp','🍙':'rice ball','🍚':'rice','🍘':'rice cracker','🍥':'fish cake','🍢':'oden','🍡':'dango','🍧':'shaved ice','🍨':'ice cream','🍦':'soft serve ice cream','🥧':'pie','🧁':'cupcake','🍰':'cake shortcake','🎂':'birthday cake','🍮':'custard pudding','🍭':'lollipop candy','🍬':'candy sweet','🍫':'chocolate bar','🍿':'popcorn','🍩':'donut doughnut','🍪':'cookie','🥜':'peanuts','🍯':'honey pot','🥛':'milk glass','🍼':'baby bottle','☕':'coffee hot','🍵':'tea','🧃':'juice box','🥤':'cup straw soda','🧋':'boba bubble tea','🍶':'sake','🍺':'beer mug','🍻':'clinking beers cheers','🥂':'champagne toast cheers','🍷':'wine glass','🥃':'whiskey tumbler','🍸':'cocktail martini','🍹':'tropical drink','🍾':'champagne bottle celebrate',
     '⚽':'soccer football','🏀':'basketball','🏈':'football american','⚾':'baseball','🎾':'tennis','🏐':'volleyball','🏉':'rugby','🎱':'pool billiards','🏓':'ping pong table tennis','🏸':'badminton','🏒':'ice hockey','🏑':'field hockey','🏏':'cricket','🥅':'goal net','⛳':'golf flag','🏹':'bow arrow archery','🎣':'fishing','🥊':'boxing glove','🥋':'martial arts','🛹':'skateboard','🛷':'sled','⛸️':'ice skate','🎿':'ski','🏂':'snowboard','🏄':'surfing surf','🏊':'swimming swim','🏆':'trophy winner champion','🥇':'gold medal first place','🥈':'silver medal second','🥉':'bronze medal third','🏅':'medal sports','🎪':'circus tent','🎭':'theater drama performing arts','🎨':'art painting palette','🎬':'movie film clapper','🎤':'microphone karaoke singing','🎧':'headphones music','🎼':'musical score','🎹':'piano keyboard','🥁':'drum','🎷':'saxophone','🎺':'trumpet','🎸':'guitar','🎻':'violin','🎲':'dice game','🎯':'target bullseye dart','🎳':'bowling','🎮':'video game controller','🕹️':'joystick arcade','🧩':'puzzle jigsaw',
     '🚗':'car automobile','🚕':'taxi cab','🚙':'suv','🚌':'bus','🏎️':'race car','🚓':'police car','🚑':'ambulance','🚒':'fire engine truck','🚐':'minibus','🛻':'pickup truck','🚚':'delivery truck','🚛':'semi truck','🚜':'tractor','🏍️':'motorcycle','🛵':'motor scooter','🚲':'bicycle bike','🛴':'kick scooter','🚃':'train railway','🚅':'bullet train','🚇':'metro subway','✈️':'airplane plane','🛫':'takeoff departure','🛬':'landing arrival','🚀':'rocket','🛸':'ufo flying saucer','🚁':'helicopter','⛵':'sailboat','🚤':'speedboat','🛳️':'cruise ship','🚢':'ship','🗼':'tower','🏰':'castle','🏟️':'stadium','🎡':'ferris wheel','🎢':'roller coaster','🏖️':'beach umbrella','🏝️':'island','🌋':'volcano','⛰️':'mountain','🏔️':'snow mountain','🏠':'house home','🏡':'garden house','🏢':'office building','🏥':'hospital','🏫':'school','🏛️':'classical building','⛪':'church','🕌':'mosque','🕍':'synagogue','🌅':'sunrise','🌄':'sunrise mountains','🌠':'shooting star','🎆':'fireworks','🎇':'sparkler','🌇':'sunset city','🌃':'night stars','🌌':'milky way galaxy','🌉':'bridge night',
     '⌚':'watch','📱':'phone mobile','💻':'laptop computer','⌨️':'keyboard','🖥️':'desktop computer monitor','🖨️':'printer','💾':'floppy disk save','📷':'camera','📸':'camera flash','📹':'video camera','🎥':'movie camera','📞':'telephone','📺':'television tv','📻':'radio','⏰':'alarm clock','⌛':'hourglass','📡':'satellite antenna','🔋':'battery','🔌':'plug electric','💡':'light bulb idea','🔦':'flashlight','🕯️':'candle','💸':'money wings flying','💵':'dollar bill','💴':'yen bill','💶':'euro bill','💷':'pound bill','💰':'money bag','💳':'credit card','💎':'gem diamond','🔧':'wrench','🔨':'hammer','🛠️':'hammer wrench tools','🔩':'nut bolt','⚙️':'gear settings','🔫':'water gun pistol','💣':'bomb','🔪':'knife','🗡️':'sword dagger','⚔️':'crossed swords','🛡️':'shield','🔮':'crystal ball','💈':'barber pole','🔭':'telescope','🔬':'microscope','💊':'pill medicine','💉':'syringe needle vaccine','🧬':'dna','🧹':'broom','🚽':'toilet','🚿':'shower','🛁':'bathtub bath','🧼':'soap','🔑':'key','🗝️':'old key','🚪':'door','🛋️':'couch sofa','🛏️':'bed','🧸':'teddy bear','🖼️':'picture frame','🛍️':'shopping bags','🛒':'shopping cart','🎁':'gift present wrapped','🎈':'balloon','🎀':'ribbon bow','🎊':'confetti ball','🎉':'party popper tada celebration','🎎':'dolls','✉️':'envelope mail email','📩':'envelope arrow incoming','📧':'email e-mail','💌':'love letter','📦':'package box','📪':'mailbox','📜':'scroll','📄':'document page','📊':'chart bar graph','📈':'chart up trending','📉':'chart down trending','📅':'calendar date','🗑️':'trash waste bin delete','📋':'clipboard','📁':'folder','📂':'open folder','📰':'newspaper','📓':'notebook','📕':'book red','📗':'book green','📘':'book blue','📚':'books stack','🔖':'bookmark','🔗':'link','📎':'paperclip','📌':'pushpin pin','📍':'pin location','✂️':'scissors cut','📝':'memo note writing','✏️':'pencil','🔍':'magnifying glass search','🔎':'magnifying glass search right','🔒':'lock locked','🔓':'unlock unlocked',
     '❤️':'red heart love','☮️':'peace','✝️':'cross christian','☪️':'star crescent islam','♈':'aries zodiac','♉':'taurus zodiac','♊':'gemini zodiac','♋':'cancer zodiac','♌':'leo zodiac','♍':'virgo zodiac','♎':'libra zodiac','♏':'scorpio zodiac','♐':'sagittarius zodiac','♑':'capricorn zodiac','♒':'aquarius zodiac','♓':'pisces zodiac','🆔':'id','☢️':'radioactive','☣️':'biohazard','🆚':'versus vs','💯':'hundred perfect score','💢':'anger','♨️':'hot springs','🚫':'prohibited no forbidden','❗':'exclamation','❓':'question','‼️':'double exclamation','⁉️':'exclamation question','⚠️':'warning','♻️':'recycling recycle','✅':'check mark yes done','❎':'cross mark no','❌':'cross mark no wrong','⭕':'circle','🔴':'red circle','🟠':'orange circle','🟡':'yellow circle','🟢':'green circle','🔵':'blue circle','🟣':'purple circle','⚫':'black circle','⚪':'white circle','🔺':'red triangle up','🔻':'red triangle down','▶️':'play','⏸️':'pause','⏹️':'stop','⏺️':'record','⏩':'fast forward','⏪':'rewind','➡️':'right arrow','⬅️':'left arrow','⬆️':'up arrow','⬇️':'down arrow','🔀':'shuffle','🔁':'repeat loop','🎵':'music note','🎶':'music notes','➕':'plus add','➖':'minus subtract','✖️':'multiply','➗':'divide','♾️':'infinity','💲':'dollar sign','™️':'trademark','©️':'copyright','®️':'registered','✔️':'check mark','🔘':'radio button','🔈':'speaker low','🔇':'mute','🔉':'speaker medium','🔊':'speaker loud','🔔':'bell notification','🔕':'bell slash mute','💬':'speech bubble chat','💭':'thought bubble','♠️':'spade','♣️':'club','♥️':'heart suit','♦️':'diamond suit','🃏':'joker','🎴':'flower playing card',
-    '🏁':'checkered flag race','🚩':'red flag','🎌':'crossed flags','🏴':'black flag','🏳️':'white flag','🏳️‍🌈':'rainbow pride flag','🏳️‍⚧️':'transgender flag','🏴‍☠️':'pirate flag','🇺🇸':'usa america united states','🇬🇧':'uk britain england','🇫🇷':'france','🇩🇪':'germany','🇯🇵':'japan','🇰🇷':'korea south','🇨🇳':'china','🇮🇳':'india','🇧🇷':'brazil','🇨🇦':'canada','🇦🇺':'australia','🇲🇽':'mexico','🇮🇹':'italy','🇪🇸':'spain','🇷🇺':'russia','🇿🇦':'south africa','🇳🇬':'nigeria','🇦🇷':'argentina','🇨🇴':'colombia','🇵🇪':'peru','🇨🇱':'chile','🇻🇪':'venezuela','🇪🇨':'ecuador','🇹🇷':'turkey','🇸🇦':'saudi arabia','🇦🇪':'uae emirates','🇮🇱':'israel','🇪🇬':'egypt','🇰🇪':'kenya','🇹🇿':'tanzania','🇪🇹':'ethiopia','🇬🇭':'ghana','🇹🇭':'thailand','🇻🇳':'vietnam','🇵🇭':'philippines','🇮🇩':'indonesia','🇲🇾':'malaysia','🇸🇬':'singapore','🇳🇿':'new zealand','🇫🇮':'finland','🇸🇪':'sweden','🇳🇴':'norway','🇩🇰':'denmark','🇳🇱':'netherlands','🇧🇪':'belgium','🇨🇭':'switzerland','🇦🇹':'austria','🇵🇱':'poland','🇨🇿':'czech','🇭🇺':'hungary','🇷🇴':'romania','🇬🇷':'greece','🇵🇹':'portugal','🇮🇪':'ireland','🇮🇸':'iceland','🇺🇦':'ukraine','🇵🇰':'pakistan','🇧🇩':'bangladesh','🇱🇰':'sri lanka','🇳🇵':'nepal','🇹🇼':'taiwan','🇭🇰':'hong kong','🇯🇲':'jamaica','🇨🇺':'cuba','🇵🇷':'puerto rico','🇵🇦':'panama','🇨🇷':'costa rica','🇮🇶':'iraq','🇮🇷':'iran','🇦🇫':'afghanistan','🇲🇦':'morocco',
+    '🏁':'checkered flag race','🚩':'red flag','🎌':'crossed flags','🏴':'black flag','🏳️':'white flag','🏳️‍🌈':'rainbow pride flag','🏳️‍⚧️':'transgender flag','🏴‍☠️':'pirate flag','🇺🇸':'usa america united states','🇬🇧':'uk britain england','🇫🇷':'france','🇩🇪':'germany','🇯🇵':'japan','🇰🇷':'korea south','🇨🇳':'china','🇮🇳':'india','🇧🇷':'brazil','🇨🇦':'canada','🇦🇺':'australia','🇲🇽':'mexico','🇮🇹':'italy','🇪🇸':'spain','🇷🇺':'russia','🇿🇦':'south africa','🇳🇬':'nigeria','🇦🇷':'argentina','🇨🇴':'colombia','🇵🇪':'peru','🇨🇱':'chile','🇻🇪':'venezuela','🇪🇨':'ecuador','🇹🇷':'turkey flag','🇸🇦':'saudi arabia','🇦🇪':'uae emirates','🇮🇱':'israel','🇪🇬':'egypt','🇰🇪':'kenya','🇹🇿':'tanzania','🇪🇹':'ethiopia','🇬🇭':'ghana','🇹🇭':'thailand','🇻🇳':'vietnam','🇵🇭':'philippines','🇮🇩':'indonesia','🇲🇾':'malaysia','🇸🇬':'singapore','🇳🇿':'new zealand','🇫🇮':'finland','🇸🇪':'sweden','🇳🇴':'norway','🇩🇰':'denmark','🇳🇱':'netherlands','🇧🇪':'belgium','🇨🇭':'switzerland','🇦🇹':'austria','🇵🇱':'poland','🇨🇿':'czech','🇭🇺':'hungary','🇷🇴':'romania','🇬🇷':'greece','🇵🇹':'portugal','🇮🇪':'ireland','🇮🇸':'iceland','🇺🇦':'ukraine','🇵🇰':'pakistan','🇧🇩':'bangladesh','🇱🇰':'sri lanka','🇳🇵':'nepal','🇹🇼':'taiwan','🇭🇰':'hong kong','🇯🇲':'jamaica','🇨🇺':'cuba','🇵🇷':'puerto rico','🇵🇦':'panama','🇨🇷':'costa rica','🇮🇶':'iraq','🇮🇷':'iran','🇦🇫':'afghanistan','🇲🇦':'morocco',
   };
 
   // ─── Avatar Colors ───
@@ -7127,6 +7263,55 @@ body::after {
     if (!raw) return '';
     const head = raw.split('@')[0].trim();
     return head || raw;
+  }
+
+  // A WhatsApp JID's user part, without its agent or device:
+  // "15551234567:7@s.whatsapp.net" -> "15551234567".
+  function whatsAppJIDUser(jid) {
+    return String(jid || '').trim().split('@')[0].split(':')[0].split('.')[0];
+  }
+
+  // The digits of a phone number or a WhatsApp phone JID, and '' for anything
+  // else: a WhatsApp LID or a Signal UUID can hold the same digits as a number.
+  function reactionActorPhoneDigits(value) {
+    const raw = String(value || '').trim();
+    let user = raw;
+    if (raw.includes('@')) {
+      if (raw.split('@')[1].trim().toLowerCase() !== 's.whatsapp.net') return '';
+      user = whatsAppJIDUser(raw);
+    }
+    if (!/^\+?[\d\s().-]+$/.test(user)) return '';
+    const digits = user.replace(/\D+/g, '');
+    return digits.length >= 7 ? digits : '';
+  }
+
+  // Whether a reaction actor is the current account, by identity alone. A
+  // display name can't say: a contact may be saved as "You". Only the account
+  // on the conversation's own platform counts.
+  function reactionActorIsSelf(actorId, convo) {
+    const raw = String(actorId || '').trim();
+    if (!raw) return false;
+    if (raw.toLowerCase() === 'me') return true;
+    const phone = reactionActorPhoneDigits(raw);
+    const platform = sourcePlatformOf(convo);
+    if (platform === 'whatsapp') {
+      const mine = reactionActorPhoneDigits(whatsAppStatus && whatsAppStatus.account_jid);
+      if (phone && phone === mine) return true;
+    } else if (platform === 'signal') {
+      const account = String((signalStatus && signalStatus.account) || '').trim();
+      if (account && account.toLowerCase() === raw.toLowerCase()) return true;
+      if (phone && phone === reactionActorPhoneDigits(account)) return true;
+    }
+    const participants = conversationParticipants(convo).filter(Boolean);
+    // An exact participant ID decides before any number match.
+    const byId = participants.find(p => p.id && String(p.id).trim() === raw);
+    if (byId) return !!byId.is_me;
+    const byNumber = phone && participants.find(p => reactionActorPhoneDigits(p.number || p.id || '') === phone);
+    return !!(byNumber && byNumber.is_me);
+  }
+
+  function reactionHasSelfActor(reaction, convo) {
+    return Array.isArray(reaction?.actors) && reaction.actors.some(actor => reactionActorIsSelf(actor, convo));
   }
 
   // Resolve a single reaction actor identifier to a display name.
@@ -7830,7 +8015,9 @@ body::after {
       mediaRetriesInFlight.delete(el);
       if (!el.isConnected) return;
       el.dataset.mediaRetries = String(attempt + 1);
-      if (el.tagName === 'IMG') el.style.display = '';
+      if (el.tagName === 'IMG' && !el.closest('.msg-image-fullscreen')) {
+        el.style.display = '';
+      }
       el.src = mediaRetrySrc(src, attempt + 1);
       if (el.tagName === 'VIDEO') el.load();
     }, delay);
@@ -7880,26 +8067,31 @@ body::after {
     el.load();
   }
 
+  function attachMediaLifecycleListeners(el, kind, hooks = {}) {
+    if (!el || el.dataset.mediaHydrated === 'true') return;
+    el.dataset.mediaHydrated = 'true';
+    const onReady = () => {
+      if (el.error) return;
+      handleMediaLoad(el);
+      if (hooks.onReady) hooks.onReady();
+    };
+    el.addEventListener('load', onReady);
+    el.addEventListener('loadedmetadata', () => {
+      if (el.tagName === 'VIDEO') onReady();
+    });
+    el.addEventListener('loadeddata', onReady);
+    el.addEventListener('error', () => {
+      handleMediaError(el, kind);
+      if (hooks.onError) hooks.onError();
+    });
+  }
+
   function hydrateMediaElements(root = document) {
     if (!root || !root.querySelectorAll) return;
     const videoObserver = getDeferredVideoObserver();
     root.querySelectorAll('.msg-media img, .msg-media video').forEach((el) => {
       const kind = el.tagName === 'VIDEO' ? 'video' : 'image';
-      if (el.dataset.mediaHydrated !== 'true') {
-        el.dataset.mediaHydrated = 'true';
-        el.addEventListener('load', () => {
-          if (!el.error) handleMediaLoad(el);
-        });
-        el.addEventListener('loadedmetadata', () => {
-          if (el.tagName === 'VIDEO' && !el.error) {
-            handleMediaLoad(el);
-          }
-        });
-        el.addEventListener('loadeddata', () => {
-          if (!el.error) handleMediaLoad(el);
-        });
-        el.addEventListener('error', () => handleMediaError(el, kind));
-      }
+      attachMediaLifecycleListeners(el, kind);
       if (el.tagName === 'VIDEO' && !el.getAttribute('src') && el.dataset.mediaSrc && el.dataset.mediaFailed !== 'true') {
         const container = el.parentElement;
         const loader = mediaLoaderFor(el);
@@ -11468,6 +11660,7 @@ body::after {
         entry.item.conversation_id !== conversationID
         || entry.minFetchGeneration <= fetchGeneration
         || (fetchedIDs && entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID))
+        || (fetchedIDs && fetchedIDs.has(id))
       ) {
         deleteSettlingQueuedSend(id);
       }
@@ -11753,6 +11946,10 @@ body::after {
           settledIDs.push(item.id);
           sentAny = true;
         } catch (err) {
+          const openFs = document.querySelector('.msg-image-fullscreen');
+          if (openFs && openFs._triggerMsgID === item.id) {
+            delete openFs._pendingTmpMedia;
+          }
           const attempts = Number(item.attempts || 0) + 1;
           const retryable = queuedSendErrorIsRetryable(err);
           const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(item.platform));
@@ -12218,6 +12415,8 @@ body::after {
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
+      const activeFullscreen = document.querySelector('.msg-image-fullscreen');
+      if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
     }
     activeConvoId = convo.ConversationID;
@@ -12317,6 +12516,9 @@ body::after {
   let lastRenderedWindowEnd = 0;
 
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
+    for (const pending of pendingReactions.values()) {
+      if (pending.conversationId !== activeConvoId) removePendingReaction(pending, false);
+    }
     activeThreadToken += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
@@ -12685,11 +12887,12 @@ body::after {
   }
 
   function updateLoadedMessageBounds() {
-    const timeline = loadedMessages.filter(m => !m.acknowledged_pending);
-    oldestLoadedTS = timeline.length ? timeline[0].TimestampMS : 0;
+    const timeline = loadedMessages.filter(m => m && !m.acknowledged_pending);
+    const oldestServer = timeline.find(m => !m._pendingSend) || null;
+    oldestLoadedTS = oldestServer ? oldestServer.TimestampMS : 0;
+    oldestLoadedID = oldestServer ? messageIDString(oldestServer) : '';
     newestLoadedTS = timeline.length ? timeline[timeline.length - 1].TimestampMS : 0;
-    oldestLoadedID = timeline.length ? String(timeline[0].MessageID || '') : '';
-    newestLoadedID = timeline.length ? String(timeline[timeline.length - 1].MessageID || '') : '';
+    newestLoadedID = timeline.length ? messageIDString(timeline[timeline.length - 1]) : '';
   }
 
   function threadRenderItemsSignature(renderItems, renderWindow, totalCount) {
@@ -12791,10 +12994,13 @@ body::after {
       label.textContent = cat.name;
       grid.appendChild(label);
       cat.emojis.forEach(emoji => {
+        const name = EN[emoji] || emoji;
         const button = document.createElement('button');
         button.type = 'button';
         button.dataset.emoji = emoji;
-        button.dataset.name = EN[emoji] || '';
+        button.dataset.name = name;
+        button.setAttribute('aria-label', name);
+        button.title = name;
         button.textContent = emoji;
         grid.appendChild(button);
       });
@@ -13019,20 +13225,85 @@ body::after {
     return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
   }
 
-  function messageReactionsInnerHTML(message) {
-    if (!message || !message.Reactions) return '';
+  const pendingReactions = new Map();
+
+  function storedReactions(message) {
+    if (!message?.Reactions) return [];
     try {
       const reactions = JSON.parse(message.Reactions);
-      if (!Array.isArray(reactions) || reactions.length === 0) return '';
-      return reactions.map(r => {
-        const count = Number(r.count) || 0;
+      return Array.isArray(reactions) ? reactions : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function reactionCount(reaction) {
+    return Number(reaction?.count) || 0;
+  }
+
+  function showPendingReaction(conversationId, messageId, emoji) {
+    const el = messageElementByID(messageId);
+    if (!el?._renderedMessage) return;
+    const reaction = storedReactions(el._renderedMessage).find(r => r?.emoji === emoji);
+    if (reactionHasSelfActor(reaction, activeConversation)) {
+      removePendingReaction(pendingReactions.get(messageId));
+      return;
+    }
+    const baseline = reactionCount(reaction);
+    const pending = { conversationId, messageId, emoji, baseline, expiresAt: Date.now() + 20_000 };
+    clearTimeout(pendingReactions.get(messageId)?.timer);
+    pendingReactions.set(messageId, pending);
+    pending.timer = setTimeout(() => removePendingReaction(pending), pending.expiresAt - Date.now());
+    patchMessageReactions(el);
+    return pending;
+  }
+
+  function removePendingReaction(pending, patch = true) {
+    if (!pending || pendingReactions.get(pending.messageId) !== pending) return;
+    clearTimeout(pending.timer);
+    pendingReactions.delete(pending.messageId);
+    if (patch) patchMessageReactions(messageElementByID(pending.messageId));
+  }
+
+  // A suspended page can resume with a timer whose countdown paused. Drop what
+  // has expired and re-arm the rest from their deadline.
+  function expirePendingReactions() {
+    for (const pending of [...pendingReactions.values()]) {
+      const left = pending.expiresAt - Date.now();
+      if (left <= 0) {
+        removePendingReaction(pending);
+      } else {
+        clearTimeout(pending.timer);
+        pending.timer = setTimeout(() => removePendingReaction(pending), left);
+      }
+    }
+  }
+  window.addEventListener('pageshow', expirePendingReactions);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') expirePendingReactions();
+  });
+
+  function messageReactionsInnerHTML(message) {
+    const reactions = storedReactions(message);
+    let html = '';
+    try {
+      html = reactions.map(r => {
+        const count = reactionCount(r);
         const emoji = escapeHtml(r.emoji || '');
         const tip = escapeHtml(reactionTooltip(r, activeConversation));
         return `<span class="reaction-pill" title="${tip}">${emoji}<span class="reaction-count">${count > 1 ? count : ''}</span></span>`;
       }).join('');
-    } catch (e) {
-      return '';
+    } catch {}
+    const pending = pendingReactions.get(messageIDString(message));
+    if (pending) {
+      const reaction = reactions.find(r => r?.emoji === pending.emoji);
+      if (reactionCount(reaction) > pending.baseline || reactionHasSelfActor(reaction, activeConversation) || Date.now() >= pending.expiresAt) {
+        removePendingReaction(pending, false);
+      } else {
+        html += `<span class="reaction-pill reaction-pill-pending" title="Sending…">${escapeHtml(pending.emoji)}</span>`;
+      }
     }
+    return html;
   }
 
   function messageTimeInnerHTML(message) {
@@ -13100,23 +13371,7 @@ body::after {
       }
     }
 
-    const reactionsHTML = messageReactionsInnerHTML(message);
-    if (reactionsHTML !== (msgEl.dataset.lastReactionsHtml || '')) {
-      const existingReactionsEl = msgEl.querySelector(':scope > .msg-reactions');
-      if (reactionsHTML) {
-        if (existingReactionsEl) {
-          existingReactionsEl.innerHTML = reactionsHTML;
-        } else {
-          const reactionsEl = document.createElement('div');
-          reactionsEl.className = 'msg-reactions';
-          reactionsEl.innerHTML = reactionsHTML;
-          msgEl.insertBefore(reactionsEl, timeEl);
-        }
-      } else if (existingReactionsEl) {
-        existingReactionsEl.remove();
-      }
-      msgEl.dataset.lastReactionsHtml = reactionsHTML;
-    }
+    patchMessageReactions(msgEl);
 
     const nextTimeHTML = messageTimeInnerHTML(message);
     if (nextTimeHTML !== (timeEl.dataset.lastTimeHtml || '')) {
@@ -13147,6 +13402,24 @@ body::after {
     syncMessageDownloadActionState(msgEl, message);
 
     return existing;
+  }
+
+  function patchMessageReactions(msgEl) {
+    if (!msgEl) return;
+    const html = messageReactionsInnerHTML(msgEl._renderedMessage);
+    if (html === (msgEl.dataset.lastReactionsHtml || '')) return;
+    let row = msgEl.querySelector(':scope > .msg-reactions');
+    if (html) {
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'msg-reactions';
+        msgEl.insertBefore(row, msgEl.querySelector(':scope > .msg-time'));
+      }
+      row.innerHTML = html;
+    } else {
+      row?.remove();
+    }
+    msgEl.dataset.lastReactionsHtml = html;
   }
 
   function buildThreadMessageNode(message, context, model = threadMessageRenderModel(message, context)) {
@@ -13207,7 +13480,7 @@ body::after {
         if (isGifVideo) {
           html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" preload="auto" autoplay loop muted playsinline tabindex="0" role="button" aria-label="View GIF fullscreen" style="display:none"></video>`;
         } else {
-          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none"></video>`;
+          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" preload="metadata" controls playsinline tabindex="0" aria-label="Video attachment" style="display:none"></video>`;
         }
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
@@ -13272,9 +13545,6 @@ body::after {
     el.dataset.lastReactionsHtml = reactionsHTML;
     const timeEl = el.querySelector(':scope > .msg-time');
     if (timeEl) timeEl.dataset.lastTimeHtml = timeHTML;
-    el.querySelectorAll('.msg-media video:not(.msg-gif-video)').forEach(video => {
-      video.addEventListener('click', (e) => e.stopPropagation());
-    });
 
     const replyPreviewEl = el.querySelector(':scope > .msg-reply-preview');
     if (replyPreviewEl) {
@@ -13336,29 +13606,9 @@ body::after {
       e.stopPropagation();
       openForwardDialog(el._renderedMessage || message);
     });
-    const fullscreenTriggerEl = el.querySelector('.msg-media img, .msg-media video.msg-gif-video');
-    if (fullscreenTriggerEl) {
-      const fsKind = fullscreenTriggerEl.tagName === 'VIDEO' ? 'video' : 'image';
-      const openTriggeredFullscreen = (e) => {
-        e.stopPropagation();
-        const activeSrc = fullscreenTriggerEl.currentSrc || fullscreenTriggerEl.src || fullscreenTriggerEl.dataset.mediaSrc || '';
-        if (!activeSrc) return;
-        const currentMsg = el._renderedMessage || message;
-        const currentInfo = messageMediaDownloadInfo(currentMsg, el);
-        showFullscreen(activeSrc, fsKind, {
-          downloadSrc: currentInfo.canDownload ? currentInfo.src : (fullscreenTriggerEl.dataset.downloadSrc || ''),
-          filename: currentInfo.filename || fullscreenTriggerEl.dataset.downloadFilename || '',
-          loop: fsKind === 'video' && fullscreenTriggerEl.classList.contains('msg-gif-video'),
-        });
-      };
-      fullscreenTriggerEl.addEventListener('click', openTriggeredFullscreen);
-      fullscreenTriggerEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openTriggeredFullscreen(e);
-        }
-      });
-    }
+    el.querySelectorAll('.msg-media img, .msg-media video').forEach((mediaEl) => {
+      bindInlineMediaFullscreenTrigger(mediaEl);
+    });
     const downloadActionBtn = el.querySelector('.action-download');
     if (downloadActionBtn) {
       downloadActionBtn.addEventListener('click', (e) => {
@@ -13581,6 +13831,14 @@ body::after {
       }
 
       acceptedTempMessageIDs.delete(tmpID);
+      const openFullscreen = document.querySelector('.msg-image-fullscreen');
+      if (
+        openFullscreen
+        && openFullscreen._triggerMsgID === tmpID
+        && (!openFullscreen._triggerConvoID || openFullscreen._triggerConvoID === activeConvoId)
+      ) {
+        openFullscreen._triggerMsgID = explicitID;
+      }
       const targetKey = `msg:${explicitID}`;
       const targetItem = renderItemsByKey.get(targetKey);
       if (!targetItem || claimedRealKeys.has(targetKey) || !targetItem.message || !targetItem.message.IsFromMe) {
@@ -13607,9 +13865,81 @@ body::after {
       }
     });
 
-    // Pass 2: Restrict legacy fallback (no explicit ID, e.g., Google legacy /api/send)
-    // to unambiguous 1:1 text matches and skip promotion whenever any other
-    // mounted DOM node or loaded outgoing message shares the same content.
+    // Pass 2: Restrict legacy fallback DOM promotion (no explicit ID, e.g.,
+    // Google legacy /api/send) to unambiguous 1:1 text matches, while transferring
+    // open fullscreen trigger IDs only on explicit server IDs or exact MediaID matches.
+    const openFullscreen = document.querySelector('.msg-image-fullscreen');
+    if (
+      openFullscreen
+      && openFullscreen._triggerMsgID
+      && openFullscreen._triggerMsgID.startsWith('tmp_')
+      && (!openFullscreen._triggerConvoID || openFullscreen._triggerConvoID === activeConvoId)
+    ) {
+      const triggerTmpID = openFullscreen._triggerMsgID;
+      const triggerItem = renderItemsByKey.get(`msg:${triggerTmpID}`);
+      const triggerLoadedMsg = messagesByID.get(triggerTmpID) || null;
+      const departingEntry = unhandledDeparting.find(
+        entry => entry.childHasMedia && entry.child && entry.child.dataset && entry.child.dataset.renderKey === `msg:${triggerTmpID}`,
+      );
+      const rawQueuedItem = findQueuedSend(triggerTmpID);
+      const rawSettlingEntry = settlingQueuedSends.get(triggerTmpID) || null;
+      const wrongConversation = !!(
+        (rawQueuedItem && rawQueuedItem.conversation_id !== activeConvoId)
+        || (rawSettlingEntry && rawSettlingEntry.item && rawSettlingEntry.item.conversation_id !== activeConvoId)
+      );
+      if (!wrongConversation) {
+        const queuedItem = rawQueuedItem;
+        const settlingEntry = rawSettlingEntry;
+        const triggerStillInLoadedMessages = !!(triggerItem || triggerLoadedMsg || queuedItem || settlingEntry);
+        const explicitID = acceptedTempMessageIDs.get(triggerTmpID)
+          || (settlingEntry && settlingEntry.acceptedMessageID ? String(settlingEntry.acceptedMessageID) : '');
+        if (explicitID && explicitID !== triggerTmpID) {
+          openFullscreen._triggerMsgID = explicitID;
+          delete openFullscreen._pendingTmpMedia;
+          if (!triggerItem) {
+            acceptedTempMessageIDs.delete(triggerTmpID);
+          }
+        } else {
+          const tmpIsSending = !!(queuedItem && queuedItem.status === 'sending');
+          const tmpIsAccepted = !!(settlingEntry || !queuedItem);
+          if (!tmpIsSending && !tmpIsAccepted) {
+            delete openFullscreen._pendingTmpMedia;
+          } else {
+            const pendingSpec = openFullscreen._pendingTmpMedia || null;
+            const triggerMsg = (triggerItem && triggerItem.message) || triggerLoadedMsg;
+            const tmpMediaID = String(
+              (departingEntry && departingEntry.rendered && departingEntry.rendered.MediaID)
+              || (triggerMsg && triggerMsg.MediaID)
+              || (pendingSpec && pendingSpec.mediaID)
+              || ''
+            );
+            if (tmpMediaID && !tmpMediaID.startsWith('pending:')) {
+              if (tmpIsAccepted && !triggerStillInLoadedMessages) {
+                const exact = [];
+                allMsgs.forEach((message, index) => {
+                  if (!message || (message.Status || '').startsWith('TOMBSTONE_') || !message.IsFromMe) return;
+                  if (message._pendingSend || !message.MediaID || message.MediaID !== tmpMediaID) return;
+                  const key = threadMessageRenderKey(message, index);
+                  if (!key.startsWith('msg:') || key.startsWith('msg:tmp_') || claimedRealKeys.has(key)) return;
+                  exact.push(message);
+                });
+                if (exact.length === 1 && exact[0].MessageID) {
+                  openFullscreen._triggerMsgID = String(exact[0].MessageID);
+                  delete openFullscreen._pendingTmpMedia;
+                } else if (!triggerItem) {
+                  openFullscreen._pendingTmpMedia = { mediaID: tmpMediaID };
+                }
+              } else if (!triggerItem) {
+                openFullscreen._pendingTmpMedia = { mediaID: tmpMediaID };
+              }
+            } else {
+              delete openFullscreen._pendingTmpMedia;
+            }
+          }
+        }
+      }
+    }
+
     const realTextItems = renderItems.filter(item =>
       item.key.startsWith('msg:')
       && !item.key.startsWith('msg:tmp_')
@@ -14380,15 +14710,10 @@ body::after {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      requestAnimationFrame(() => {
-        const el = messageElementByID(messageID);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.style.outline = '2px solid var(--accent)';
-          setTimeout(() => { el.style.outline = ''; }, 1500);
-        }
-      });
       showThreadFeedback('Showing thread search result.');
+      requestAnimationFrame(() => {
+        if (threadToken === activeThreadToken) scrollToMessage(messageID);
+      });
     } catch (err) {
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
@@ -14861,23 +15186,45 @@ body::after {
     return sameConversation;
   }
 
+  const MIN_HEADER_CLEAR_POPOVER_HEIGHT = 140;
+
   function syncComposePopoverBounds() {
     if (!$composeBar || !$chatPane) return;
     const barRect = $composeBar.getBoundingClientRect();
     const paneRect = $chatPane.getBoundingClientRect();
     if (!barRect.height || !paneRect.height) return;
+    const vv = window.visualViewport;
+    const vvOffsetTop = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+    const visibleTop = vv ? Math.max(paneRect.top, vvOffsetTop) : paneRect.top;
+    const visibleBottom = (vv && Number.isFinite(vv.height) && vv.height > 0)
+      ? Math.min(paneRect.bottom, vvOffsetTop + vv.height)
+      : paneRect.bottom;
+    const barInnerTop = barRect.top + ($composeBar.clientTop || 0);
     const accRect = $composeAccessories ? $composeAccessories.getBoundingClientRect() : null;
     const anchorTop = (accRect && accRect.height > 0) ? Math.min(barRect.top, accRect.top) : barRect.top;
-    const bottomOffset = Math.max(8, Math.ceil(barRect.top - anchorTop) + 8);
-    const availableAbove = Math.max(0, Math.floor((barRect.top - bottomOffset) - paneRect.top - 4));
+    const minBottomOffset = Math.max(8, Math.ceil(barInnerTop - anchorTop) + 8);
+    const rawPopoverBottom = barInnerTop - minBottomOffset;
+    const popoverBottom = Math.min(rawPopoverBottom, visibleBottom - 8);
+    const bottomOffset = Math.max(minBottomOffset, Math.ceil(barInnerTop - popoverBottom));
+    const maxPaneSpace = Math.max(0, Math.floor(popoverBottom - visibleTop - 4));
+    let availableAbove = maxPaneSpace;
+    const headerRect = $chatHeader ? $chatHeader.getBoundingClientRect() : null;
+    if (headerRect && headerRect.height > 0 && headerRect.bottom > visibleTop) {
+      const belowHeaderSpace = Math.max(0, Math.floor(popoverBottom - headerRect.bottom - 8));
+      availableAbove = belowHeaderSpace >= MIN_HEADER_CLEAR_POPOVER_HEIGHT
+        ? belowHeaderSpace
+        : Math.min(maxPaneSpace, MIN_HEADER_CLEAR_POPOVER_HEIGHT);
+    }
     $composeBar.style.setProperty('--compose-popover-bottom-offset', `${bottomOffset}px`);
     $composeBar.style.setProperty('--compose-popover-max-height', `${availableAbove}px`);
+    $composeBar.style.setProperty('--compose-gif-popover-max-height', `${maxPaneSpace}px`);
   }
 
   function refreshOpenComposePopoverBounds() {
     if (($composeEmojiPanel && $composeEmojiPanel.classList.contains('show'))
         || ($composeGifPanel && $composeGifPanel.classList.contains('show'))) {
       syncComposePopoverBounds();
+      fitOpenEmojiGrids();
     }
   }
 
@@ -14986,17 +15333,24 @@ body::after {
     document.fonts.ready.then(() => {
       if ($composeInput && $composeInput.value) autoResize();
       autosizeMountedDrafts();
+      refreshOpenComposePopoverBounds();
     });
+  }
+
+  function borderBoxHeight(entry) {
+    return Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height);
   }
 
   if (typeof ResizeObserver === 'function' && $chatPane) {
     let lastPaneWidth = 0;
     let lastPaneHeight = 0;
+    let lastHeaderHeight = 0;
     let lastBarHeight = 0;
     let lastAccessoriesHeight = 0;
     const chatPaneResizeObserver = new ResizeObserver((entries) => {
       let widthChanged = false;
       let heightChanged = false;
+      let headerHeightChanged = false;
       let barHeightChanged = false;
       let accessoriesHeightChanged = false;
       for (const entry of entries) {
@@ -15011,14 +15365,20 @@ body::after {
             lastPaneHeight = nextHeight;
             heightChanged = true;
           }
+        } else if (entry.target === $chatHeader) {
+          const nextHeaderHeight = borderBoxHeight(entry);
+          if (nextHeaderHeight !== lastHeaderHeight) {
+            lastHeaderHeight = nextHeaderHeight;
+            headerHeightChanged = true;
+          }
         } else if (entry.target === $composeBar) {
-          const nextBarHeight = Math.round(entry.contentRect.height);
+          const nextBarHeight = borderBoxHeight(entry);
           if (nextBarHeight > 0 && nextBarHeight !== lastBarHeight) {
             lastBarHeight = nextBarHeight;
             barHeightChanged = true;
           }
         } else if (entry.target === $composeAccessories) {
-          const nextAccHeight = Math.round(entry.contentRect.height);
+          const nextAccHeight = borderBoxHeight(entry);
           if (nextAccHeight !== lastAccessoriesHeight) {
             lastAccessoriesHeight = nextAccHeight;
             accessoriesHeightChanged = true;
@@ -15034,17 +15394,26 @@ body::after {
       if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
         $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
       }
-      if (widthChanged || heightChanged || barHeightChanged || accessoriesHeightChanged) {
+      if (widthChanged || heightChanged || headerHeightChanged || barHeightChanged || accessoriesHeightChanged) {
         refreshOpenComposePopoverBounds();
+      }
+      if (widthChanged) {
+        fitOpenEmojiGrids();
       }
     });
     chatPaneResizeObserver.observe($chatPane);
-    if ($composeBar) chatPaneResizeObserver.observe($composeBar);
-    if ($composeAccessories) chatPaneResizeObserver.observe($composeAccessories);
+    if ($chatHeader) chatPaneResizeObserver.observe($chatHeader, { box: 'border-box' });
+    if ($composeBar) chatPaneResizeObserver.observe($composeBar, { box: 'border-box' });
+    if ($composeAccessories) chatPaneResizeObserver.observe($composeAccessories, { box: 'border-box' });
   }
   if ($chatPane) {
     $chatPane.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
   }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', refreshOpenComposePopoverBounds, { passive: true });
+    window.visualViewport.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
+  }
+  window.addEventListener('resize', fitOpenEmojiGrids, { passive: true });
 
   let composeEmojiPointerActive = false;
   let composeEmojiPointerClearTimer = 0;
@@ -15821,7 +16190,7 @@ body::after {
     EMOJI_CATEGORIES.forEach(cat => {
       html += `<div class="emoji-cat-label">${escapeHtml(cat.name)}</div>`;
       cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || 'emoji';
+        const name = EN[emoji] || emoji;
         html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(name)}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
       });
     });
@@ -15866,6 +16235,53 @@ body::after {
     });
   }
 
+  function fitEmojiGridButtons(grid) {
+    if (!grid || grid.clientWidth <= 0) return;
+    const gridWidthKey = String(grid.clientWidth);
+    const widthChanged = grid.dataset.fittedWidth !== gridWidthKey;
+    const buttons = Array.from(grid.querySelectorAll('button'));
+    if (!buttons.length) return;
+    if (widthChanged) {
+      buttons.forEach((btn) => {
+        if (btn.style.fontSize) btn.style.fontSize = '';
+        delete btn.dataset.fittedWidth;
+      });
+      grid.dataset.fittedWidth = gridWidthKey;
+    }
+    const candidates = buttons.filter(
+      (btn) => btn.style.display !== 'none' && btn.dataset.fittedWidth !== gridWidthKey
+    );
+    if (!candidates.length) return;
+    const overflowing = [];
+    for (const btn of candidates) {
+      const cw = btn.clientWidth;
+      const sw = btn.scrollWidth;
+      if (cw > 0 && sw > cw) {
+        overflowing.push([btn, cw, sw]);
+      } else if (cw > 0) {
+        btn.dataset.fittedWidth = gridWidthKey;
+      }
+    }
+    if (!overflowing.length) return;
+    const baseFontSize = parseFloat(getComputedStyle(overflowing[0][0]).fontSize) || 24;
+    for (const [btn, cw, sw] of overflowing) {
+      const scaled = Math.max(10, Math.floor((baseFontSize * cw) / sw));
+      btn.style.fontSize = `${scaled}px`;
+    }
+    for (const [btn] of overflowing) {
+      let size = parseFloat(btn.style.fontSize) || baseFontSize;
+      while (size > 10 && btn.clientWidth > 0 && btn.scrollWidth > btn.clientWidth) {
+        size -= 1;
+        btn.style.fontSize = `${size}px`;
+      }
+      btn.dataset.fittedWidth = gridWidthKey;
+    }
+  }
+
+  function fitOpenEmojiGrids() {
+    document.querySelectorAll('.emoji-full-panel.show .emoji-grid').forEach(fitEmojiGridButtons);
+  }
+
   function filterEmojiGrid(grid, value) {
     if (!grid) return;
     const query = String(value || '').toLowerCase().trim();
@@ -15883,6 +16299,7 @@ body::after {
       }
       label.style.display = anyVisible ? '' : 'none';
     });
+    fitEmojiGridButtons(grid);
   }
 
   function filterComposeEmojis(value) {
@@ -17427,6 +17844,8 @@ body::after {
   // ─── Contacts / CRM view ───
   function openContacts() {
     if (!$contactsOverlay) return;
+    const activeFullscreen = document.querySelector('.msg-image-fullscreen');
+    if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     $contactsOverlay.classList.add('show');
     loadPeople('');
     if ($contactsSearchInput) { $contactsSearchInput.value = ''; setTimeout(() => $contactsSearchInput.focus(), 80); }
@@ -18162,6 +18581,7 @@ body::after {
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
     unresolvedReactionKeys.set(intent, key);
+    const pending = showPendingReaction(conversationId, messageId, emoji);
     let response;
     try {
       response = await fetch(API + '/api/react', {
@@ -18176,6 +18596,7 @@ body::after {
         }),
       });
     } catch (err) {
+      removePendingReaction(pending);
       // The request may have reached the app and been stored: don't call it
       // unsent. The key stays, so another tap replays this reaction.
       showThreadFeedback("Couldn't confirm the reaction reached the app. Check the outbox; tapping it again won't send it twice.", 'send');
@@ -18187,15 +18608,19 @@ body::after {
     // tap is a new reaction.
     unresolvedReactionKeys.delete(intent);
     try {
+      if (!response.ok) removePendingReaction(pending);
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
       if (response.status === 202 || (result && result.queued)) {
         showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         scheduleOutboxRefresh(0);
+      } else if (result === null || result.success === false) {
+        removePendingReaction(pending);
       }
       // Reload to see updated reactions
       if (conversationId) await loadMessages(conversationId, {poll: true});
     } catch (err) {
+      removePendingReaction(pending);
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
     }
@@ -18330,12 +18755,19 @@ body::after {
             const msgEl = context.msgEl || null;
             const info = messageMediaDownloadInfo(message, msgEl);
             const activeMediaEl = msgEl ? msgEl.querySelector('.msg-media img, .msg-media video') : null;
+            if (info.isVisualMedia && activeMediaEl && openMediaElementFullscreen(activeMediaEl, {
+              downloadSrc: info.canDownload ? info.src : '',
+              filename: info.filename,
+            })) {
+              return;
+            }
             const previewSrc = (activeMediaEl && (activeMediaEl.currentSrc || activeMediaEl.src || activeMediaEl.dataset.mediaSrc)) || info.src || (message._pendingSend ? message._pendingFileURL : '');
             if (previewSrc && info.isVisualMedia) {
               showFullscreen(previewSrc, info.kind, {
                 downloadSrc: info.canDownload ? info.src : '',
                 filename: info.filename,
                 loop: !!(activeMediaEl && activeMediaEl.classList.contains('msg-gif-video')),
+                triggerEl: activeMediaEl || null,
               });
             }
             return;
@@ -18510,38 +18942,886 @@ body::after {
 
   window.scrollToMessage = function(msgId) {
     const el = messageElementByID(msgId);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.style.outline = '2px solid var(--accent)';
-      setTimeout(() => { el.style.outline = ''; }, 1500);
+    if (!el) return false;
+    // Jump at once. A smooth scroll's early events near the top start an
+    // older-page load whose anchor then pulls the view back to the top.
+    el.classList.add('no-anim');
+    el.closest('.msg-row')?.classList.add('no-anim');
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    // Cancel any queued bottom-follow frame and settle follow from the jump's
+    // landing position (the instant scroll event can land inside a 180 ms hold
+    // or fire without pointer scroll intent).
+    if (pendingBottomScrollFrame) {
+      cancelAnimationFrame(pendingBottomScrollFrame);
+      pendingBottomScrollFrame = 0;
     }
+    if (threadSearchMode === 'centered') {
+      threadShouldFollowBottom = false;
+    } else {
+      syncThreadBottomFollowState();
+    }
+    el.style.outline = '2px solid var(--accent)';
+    setTimeout(() => { el.style.outline = ''; }, 1500);
+    return true;
   };
 
   // ─── Fullscreen Media Viewer ───
-  function closeFullscreenOverlay(overlay) {
-    if (!overlay) return;
-    const vid = overlay.querySelector('video');
-    if (vid) vid.pause();
-    const sourceBlob = overlay.dataset.sourceBlobUrl || '';
-    const downloadBlob = overlay.dataset.downloadBlobUrl || '';
-    overlay.remove();
-    [sourceBlob, downloadBlob].forEach(url => {
-      if (url && deferredRevokedFullscreenBlobURLs.has(url)) {
-        deferredRevokedFullscreenBlobURLs.delete(url);
-        if (!isFullscreenUsingBlobURL(url) && window.URL?.revokeObjectURL) {
-          URL.revokeObjectURL(url);
+  const VIDEO_CONTROLS_HIT_MAX_PX = 52;
+  const VIDEO_CONTROLS_HIT_RATIO = 0.35;
+  const VIDEO_DRAG_THRESHOLD_PX = 8;
+
+  function isPointInVideoControls(videoEl, clientX, clientY) {
+    if (!videoEl || videoEl.tagName !== 'VIDEO' || !videoEl.controls) return false;
+    const rect = videoEl.getBoundingClientRect();
+    if (!rect || rect.height <= 0) return false;
+    const controlsHeight = Math.min(VIDEO_CONTROLS_HIT_MAX_PX, Math.floor(rect.height * VIDEO_CONTROLS_HIT_RATIO));
+    return (rect.bottom - clientY) <= controlsHeight;
+  }
+
+  function attachVideoToggleClickFilter(videoEl, overlayEl = null) {
+    let activePress = null;
+    let releasedPress = null;
+    let windowListening = false;
+    let sawLightPointerDown = false;
+    let sawVideoControlDrag = false;
+    let lastControlKeyAt = 0;
+
+    const detachWindowListeners = () => {
+      if (overlayEl || !windowListening) return;
+      windowListening = false;
+      window.removeEventListener('pointermove', onWindowPointerMove, true);
+      window.removeEventListener('pointerup', onWindowPointerEnd, true);
+      window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+
+    const onWindowPointerDown = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      sawLightPointerDown = true;
+      sawVideoControlDrag = false;
+      if (e.target === videoEl) {
+        startActivePress(e);
+      }
+    };
+
+    const onWindowPointerMove = (e) => {
+      if (activePress && e.pointerId === activePress.pointerId) {
+        if (Math.hypot(e.clientX - activePress.x, e.clientY - activePress.y) > VIDEO_DRAG_THRESHOLD_PX) {
+          activePress.moved = true;
+        }
+        return;
+      }
+      if (!activePress && (e.buttons & 1) !== 0 && e.target === videoEl) {
+        sawVideoControlDrag = true;
+      }
+    };
+
+    const onWindowPointerEnd = (e) => {
+      const buttonsRemaining = typeof e.buttons === 'number' ? e.buttons : 0;
+      if (activePress) {
+        const samePointer = e.pointerId === undefined || e.pointerId === activePress.pointerId;
+        if (!samePointer) {
+          return;
+        }
+        if (e.button !== undefined && e.button !== 0 && buttonsRemaining !== 0) {
+          return;
+        }
+        const moved = activePress.moved || Math.hypot(e.clientX - activePress.x, e.clientY - activePress.y) > VIDEO_DRAG_THRESHOLD_PX;
+        releasedPress = {
+          inControls: activePress.inControls,
+          moved,
+          at: Date.now(),
+        };
+        activePress = null;
+      } else if (overlayEl && e.isTrusted && (e.button === undefined || e.button === 0) && (!sawLightPointerDown || sawVideoControlDrag)) {
+        releasedPress = {
+          inControls: true,
+          moved: true,
+          at: Date.now(),
+        };
+      } else if (e.button !== undefined && e.button !== 0) {
+        return;
+      }
+      sawLightPointerDown = false;
+      sawVideoControlDrag = false;
+      detachWindowListeners();
+    };
+
+    const onWindowPointerCancel = (e) => {
+      if (activePress && e && e.pointerId !== undefined && e.pointerId !== activePress.pointerId) return;
+      sawLightPointerDown = false;
+      sawVideoControlDrag = false;
+      if (!activePress) return;
+      activePress = null;
+      releasedPress = null;
+      detachWindowListeners();
+    };
+
+    const onWindowBlur = () => {
+      activePress = null;
+      releasedPress = null;
+      sawLightPointerDown = false;
+      sawVideoControlDrag = false;
+      detachWindowListeners();
+    };
+
+    const ensureWindowListeners = () => {
+      if (windowListening) return;
+      windowListening = true;
+      if (overlayEl) {
+        window.addEventListener('pointerdown', onWindowPointerDown, true);
+      }
+      window.addEventListener('pointermove', onWindowPointerMove, true);
+      window.addEventListener('pointerup', onWindowPointerEnd, true);
+      window.addEventListener('pointercancel', onWindowPointerCancel, true);
+      window.addEventListener('blur', onWindowBlur);
+    };
+
+    const startActivePress = (e, { moved = false } = {}) => {
+      lastControlKeyAt = 0;
+      detachWindowListeners();
+      releasedPress = null;
+      activePress = {
+        pointerId: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        inControls: isPointInVideoControls(videoEl, e.clientX, e.clientY),
+        moved,
+      };
+      ensureWindowListeners();
+    };
+
+    if (overlayEl) {
+      ensureWindowListeners();
+    }
+
+    const markControlKey = (e) => {
+      if (videoEl.controls && (e.key === ' ' || e.key === 'Enter')) {
+        lastControlKeyAt = Date.now();
+      }
+    };
+    videoEl.addEventListener('keydown', markControlKey);
+    videoEl.addEventListener('keyup', markControlKey);
+
+    videoEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      startActivePress(e);
+    }, true);
+
+    videoEl.addEventListener('pointermove', (e) => {
+      if (!activePress && (e.buttons & 1) !== 0 && isPointInVideoControls(videoEl, e.clientX, e.clientY)) {
+        startActivePress(e, { moved: true });
+      }
+    }, true);
+
+    function shouldSkipVideoToggle(e) {
+      const currentActive = activePress;
+      const press = (releasedPress && (Date.now() - releasedPress.at <= 400)) ? releasedPress : currentActive;
+      activePress = null;
+      releasedPress = null;
+      sawLightPointerDown = false;
+      sawVideoControlDrag = false;
+      detachWindowListeners();
+      if (!videoEl.controls || !e || e.type === 'keydown') return false;
+      if (e.target === videoEl && e.clientX === 0 && e.clientY === 0 && e.detail === 0) {
+        return Date.now() - lastControlKeyAt <= 400 || !!videoEl.closest('.msg-image-fullscreen');
+      }
+      if (press) {
+        if (press.inControls || press.moved) return true;
+        if (currentActive && Math.hypot(e.clientX - currentActive.x, e.clientY - currentActive.y) > VIDEO_DRAG_THRESHOLD_PX) {
+          return true;
         }
       }
+      if (e.target !== videoEl) return false;
+      return isPointInVideoControls(videoEl, e.clientX, e.clientY);
+    }
+
+    shouldSkipVideoToggle.cleanup = () => {
+      activePress = null;
+      releasedPress = null;
+      sawLightPointerDown = false;
+      sawVideoControlDrag = false;
+      if (!windowListening) return;
+      windowListening = false;
+      if (overlayEl) {
+        window.removeEventListener('pointerdown', onWindowPointerDown, true);
+      }
+      window.removeEventListener('pointermove', onWindowPointerMove, true);
+      window.removeEventListener('pointerup', onWindowPointerEnd, true);
+      window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+
+    return shouldSkipVideoToggle;
+  }
+
+  function mediaTriggerSelector(mediaEl) {
+    if (!mediaEl) return '';
+    if (mediaEl.tagName === 'IMG') return '.msg-media img';
+    if (mediaEl.tagName === 'VIDEO') {
+      return mediaEl.classList.contains('msg-gif-video')
+        ? '.msg-media video.msg-gif-video'
+        : '.msg-media video:not(.msg-gif-video)';
+    }
+    return '';
+  }
+
+  function resolveFullscreenTriggerEl(overlay) {
+    if (!overlay) return null;
+    const direct = overlay._triggerEl || null;
+    if (direct && direct.isConnected) return direct;
+    if (!overlay._triggerMsgID || !overlay._triggerSelector || !$messagesArea) return direct;
+    const liveMsg = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
+      .find((node) => node.dataset.msgId === overlay._triggerMsgID);
+    if (!liveMsg) return direct;
+    return liveMsg.querySelector(overlay._triggerSelector) || direct;
+  }
+
+  function openMediaElementFullscreen(mediaEl, extraOptions = {}) {
+    if (!mediaEl || mediaEl.dataset.mediaFailed === 'true') return false;
+    const isVideo = mediaEl.tagName === 'VIDEO';
+    const isGif = isVideo && mediaEl.classList.contains('msg-gif-video');
+    const isRegularVideo = isVideo && !isGif;
+    const baseSrc = mediaEl.dataset.mediaSrc || '';
+    const activeSrc = mediaEl.currentSrc || mediaEl.src || baseSrc;
+    if (!activeSrc) return false;
+    const msgEl = mediaEl.closest ? mediaEl.closest('.msg[data-msg-id]') : null;
+    const currentMsg = msgEl ? (msgEl._renderedMessage || null) : null;
+    const currentInfo = messageMediaDownloadInfo(currentMsg, msgEl);
+    const hasExplicitDownloadSrc = Object.prototype.hasOwnProperty.call(extraOptions, 'downloadSrc');
+    const downloadSrc = hasExplicitDownloadSrc
+      ? (extraOptions.downloadSrc || '')
+      : (currentMsg ? (currentInfo.canDownload ? currentInfo.src : '') : (mediaEl.dataset.downloadSrc || ''));
+    const filename = extraOptions.filename || currentInfo.filename || mediaEl.dataset.downloadFilename || '';
+    const resumeTime = isVideo && Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : 0;
+    if (isVideo) {
+      delete mediaEl.dataset.autoplayOnLoad;
+    }
+    if (isRegularVideo && !mediaEl.paused) {
+      mediaEl.pause();
+    }
+    showFullscreen(activeSrc, isVideo ? 'video' : 'image', {
+      ...extraOptions,
+      baseSrc: extraOptions.baseSrc || baseSrc || activeSrc,
+      downloadSrc,
+      filename,
+      loop: extraOptions.loop !== undefined ? extraOptions.loop : isGif,
+      currentTime: resumeTime,
+      triggerEl: extraOptions.triggerEl || mediaEl,
+    });
+    return true;
+  }
+
+  function bindInlineMediaFullscreenTrigger(mediaEl) {
+    if (!mediaEl || mediaEl.dataset.fullscreenBound === '1') return;
+    mediaEl.dataset.fullscreenBound = '1';
+    const isVideo = mediaEl.tagName === 'VIDEO';
+    const isGif = isVideo && mediaEl.classList.contains('msg-gif-video');
+    const isRegularVideo = isVideo && !isGif;
+    const shouldSkipVideoToggle = isVideo ? attachVideoToggleClickFilter(mediaEl) : null;
+    let suppressInlinePlayUntil = 0;
+
+    if (isRegularVideo) {
+      mediaEl.addEventListener('play', () => {
+        if (Date.now() < suppressInlinePlayUntil) {
+          mediaEl.pause();
+        }
+      });
+    }
+
+    const openTriggeredFullscreen = (e, fromKeyboard = false) => {
+      if (isVideo && !fromKeyboard && shouldSkipVideoToggle && shouldSkipVideoToggle(e)) {
+        return;
+      }
+      if (mediaEl.dataset.mediaFailed === 'true') return;
+      const activeSrc = mediaEl.currentSrc || mediaEl.src || mediaEl.dataset.mediaSrc || '';
+      if (!activeSrc) return;
+      if (isRegularVideo) {
+        e.preventDefault();
+        suppressInlinePlayUntil = Date.now() + 250;
+      }
+      openMediaElementFullscreen(mediaEl, { fromKeyboard });
+    };
+
+    mediaEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openTriggeredFullscreen(e, false);
+    });
+    if (!isRegularVideo) {
+      mediaEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openTriggeredFullscreen(e, true);
+        }
+      });
+    }
+  }
+
+  function fitFullscreenMediaSize(mediaEl) {
+    if (!mediaEl || !mediaEl.isConnected) return;
+    const isVideo = mediaEl.tagName === 'VIDEO';
+    const intrinsicW = isVideo ? mediaEl.videoWidth : mediaEl.naturalWidth;
+    const intrinsicH = isVideo ? mediaEl.videoHeight : mediaEl.naturalHeight;
+    const maxW = Math.max(160, Math.floor(window.innerWidth * 0.9));
+    const maxH = Math.max(160, Math.floor(window.innerHeight * 0.9));
+    if (intrinsicW > 0 && intrinsicH > 0) {
+      const scale = Math.min(maxW / intrinsicW, maxH / intrinsicH);
+      let width = Math.max(1, Math.round(intrinsicW * scale));
+      const height = Math.max(1, Math.round(intrinsicH * scale));
+      if (isVideo && mediaEl.controls) {
+        width = Math.max(width, Math.min(320, maxW));
+      }
+      mediaEl._baseWidth = width;
+      mediaEl._baseHeight = height;
+      const zoomScale = !isVideo && Number.isFinite(mediaEl._zoomScale) ? mediaEl._zoomScale : 1;
+      mediaEl.style.width = `${Math.max(1, Math.round(width * zoomScale))}px`;
+      mediaEl.style.height = `${Math.max(1, Math.round(height * zoomScale))}px`;
+      return;
+    }
+    delete mediaEl._baseWidth;
+    delete mediaEl._baseHeight;
+    mediaEl.style.removeProperty('width');
+    mediaEl.style.removeProperty('height');
+  }
+
+  function getFullscreenFocusables(overlay) {
+    if (!overlay) return [];
+    return Array.from(
+      overlay.querySelectorAll('button, video[controls], [href], [tabindex]:not([tabindex="-1"]):not(.fullscreen-focus-sentinel)'),
+    ).filter((el) => {
+      if (!el.isConnected || el.disabled || el.hidden) return false;
+      const style = getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden';
     });
   }
 
+  function handleFullscreenTabKey(overlay, e) {
+    const items = getFullscreenFocusables(overlay);
+    if (!items.length) {
+      e.preventDefault();
+      overlay.focus({ preventScroll: true });
+      return;
+    }
+    const active = document.activeElement;
+    if (!overlay.contains(active) || active === overlay) {
+      e.preventDefault();
+      (e.shiftKey ? items[items.length - 1] : items[0]).focus({ preventScroll: true });
+      return;
+    }
+    if (e.shiftKey && active === items[0] && active.tagName !== 'VIDEO') {
+      e.preventDefault();
+      items[items.length - 1].focus({ preventScroll: true });
+      return;
+    }
+    if (!e.shiftKey && active === items[items.length - 1] && active.tagName !== 'VIDEO') {
+      e.preventDefault();
+      items[0].focus({ preventScroll: true });
+    }
+  }
+
+  function closeFullscreenOverlay(overlay, { restoreFocus = true, nextSrc = '', nextDownloadSrc = '' } = {}) {
+    if (!overlay) return;
+    const vid = overlay.querySelector('video');
+    const triggerEl = resolveFullscreenTriggerEl(overlay);
+    if (vid) {
+      const syncTime = (vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
+      const applyInlineVideoSync = (targetVideo) => {
+        if (!targetVideo || !targetVideo.isConnected || syncTime === null) return;
+        try {
+          targetVideo.currentTime = syncTime;
+        } catch (_) {}
+      };
+      const isInlineRegularVideo = !!(triggerEl && triggerEl.tagName === 'VIDEO' && !triggerEl.classList.contains('msg-gif-video'));
+      const needsDeferredFocus = restoreFocus && overlay._restoreFocusOnClose
+        && triggerEl && triggerEl.tagName === 'VIDEO' && getComputedStyle(triggerEl).display === 'none';
+      if (
+        triggerEl
+        && triggerEl.tagName === 'VIDEO'
+        && triggerEl.isConnected
+        && ((isInlineRegularVideo && syncTime !== null) || needsDeferredFocus)
+      ) {
+        if (triggerEl.readyState >= 1) {
+          if (isInlineRegularVideo) applyInlineVideoSync(triggerEl);
+        } else if (triggerEl.dataset.mediaFailed !== 'true') {
+          if (!triggerEl.getAttribute('src') && triggerEl.dataset.mediaSrc) {
+            const container = triggerEl.parentElement;
+            if (container && deferredVideoObserver) {
+              deferredVideoObserver.unobserve(container);
+            }
+            activateDeferredVideo(triggerEl);
+          }
+          triggerEl.addEventListener('loadedmetadata', () => {
+            if (isInlineRegularVideo) applyInlineVideoSync(triggerEl);
+            if (
+              restoreFocus
+              && overlay._restoreFocusOnClose
+              && triggerEl.isConnected
+              && (!document.activeElement || document.activeElement === document.body)
+              && typeof triggerEl.focus === 'function'
+            ) {
+              triggerEl.focus();
+            }
+          }, { once: true });
+        }
+      }
+      if (!vid.paused) vid.pause();
+    }
+    const loader = overlay.querySelector('.msg-media-loading');
+    if (loader) clearMediaLoaderTimer(loader);
+    const sourceBlob = overlay.dataset.sourceBlobUrl || '';
+    const downloadBlob = overlay.dataset.downloadBlobUrl || '';
+    if (typeof overlay._cleanupFullscreen === 'function') {
+      overlay._cleanupFullscreen();
+      overlay._cleanupFullscreen = null;
+    }
+    overlay.remove();
+    if (vid) {
+      vid.autoplay = false;
+      vid.removeAttribute('src');
+      vid.load();
+    }
+    new Set([sourceBlob, downloadBlob].filter(Boolean)).forEach((url) => {
+      if (deferredRevokedFullscreenBlobURLs.has(url)) {
+        if ((!nextSrc || url !== nextSrc) && (!nextDownloadSrc || url !== nextDownloadSrc) && !isFullscreenUsingBlobURL(url)) {
+          deferredRevokedFullscreenBlobURLs.delete(url);
+          if (window.URL?.revokeObjectURL) {
+            URL.revokeObjectURL(url);
+          }
+        }
+      }
+    });
+    if (restoreFocus) {
+      if (overlay._restoreFocusOnClose && triggerEl && triggerEl.isConnected && typeof triggerEl.focus === 'function') {
+        triggerEl.focus();
+      } else if (
+        overlay._previousFocus
+        && overlay._previousFocus !== overlay._triggerEl
+        && overlay._previousFocus !== triggerEl
+        && overlay._previousFocus.isConnected
+        && typeof overlay._previousFocus.focus === 'function'
+      ) {
+        overlay._previousFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function isFullscreenMediaPendingOrFailed(mediaEl) {
+    return !mediaEl
+      || mediaEl.dataset.mediaFailed === 'true'
+      || mediaEl.style.display === 'none'
+      || !!mediaLoaderFor(mediaEl)
+      || mediaRetriesInFlight.has(mediaEl);
+  }
+
+  function setupFullscreenImageZoom(overlay, mediaEl) {
+    const MIN_ZOOM = 1;
+    const DEFAULT_MAX_ZOOM = 6;
+    const ZOOM_STEP = 0.5;
+    const PAN_KEY_STEP = 60;
+    const DRAG_THRESHOLD_PX = 5;
+
+    let zoomScale = 1;
+    let panX = 0;
+    let panY = 0;
+    let panState = null;
+    let suppressNextClick = false;
+    let suppressClickTimer = 0;
+
+    mediaEl.draggable = false;
+    mediaEl._zoomScale = 1;
+
+    const controlsEl = document.createElement('div');
+    controlsEl.className = 'fullscreen-zoom-controls';
+    controlsEl.setAttribute('role', 'group');
+    controlsEl.setAttribute('aria-label', 'Image zoom controls');
+
+    const zoomOutBtn = document.createElement('button');
+    zoomOutBtn.type = 'button';
+    zoomOutBtn.className = 'fullscreen-zoom-out';
+    zoomOutBtn.setAttribute('aria-label', 'Zoom out');
+    zoomOutBtn.title = 'Zoom out (-)';
+    zoomOutBtn.textContent = '−';
+
+    const zoomResetBtn = document.createElement('button');
+    zoomResetBtn.type = 'button';
+    zoomResetBtn.className = 'fullscreen-zoom-reset';
+    zoomResetBtn.setAttribute('aria-label', 'Reset zoom');
+    zoomResetBtn.title = 'Reset zoom (0)';
+    zoomResetBtn.textContent = '100%';
+
+    const zoomInBtn = document.createElement('button');
+    zoomInBtn.type = 'button';
+    zoomInBtn.className = 'fullscreen-zoom-in';
+    zoomInBtn.setAttribute('aria-label', 'Zoom in');
+    zoomInBtn.title = 'Zoom in (+)';
+    zoomInBtn.textContent = '+';
+
+    controlsEl.appendChild(zoomOutBtn);
+    controlsEl.appendChild(zoomResetBtn);
+    controlsEl.appendChild(zoomInBtn);
+    overlay.appendChild(controlsEl);
+
+    function hasMeasuredBaseSize() {
+      return mediaEl._baseWidth > 0 && mediaEl._baseHeight > 0;
+    }
+
+    function currentMaxZoom() {
+      const baseW = mediaEl._baseWidth || 0;
+      const natW = mediaEl.naturalWidth || 0;
+      if (baseW > 0 && natW > baseW) {
+        return Math.min(8, Math.max(DEFAULT_MAX_ZOOM, Math.ceil((natW / baseW) * 2)));
+      }
+      return DEFAULT_MAX_ZOOM;
+    }
+
+    function scaledDimensions(scale = zoomScale) {
+      if (!hasMeasuredBaseSize()) return { width: 0, height: 0 };
+      return {
+        width: Math.max(1, Math.round(mediaEl._baseWidth * scale)),
+        height: Math.max(1, Math.round(mediaEl._baseHeight * scale)),
+      };
+    }
+
+    function maxPanBounds() {
+      const { width, height } = scaledDimensions(zoomScale);
+      return {
+        maxX: Math.max(0, (width - window.innerWidth * 0.9) / 2),
+        maxY: Math.max(0, (height - window.innerHeight * 0.9) / 2),
+      };
+    }
+
+    function clampPanCoords(nextX, nextY) {
+      if (zoomScale <= 1 || !hasMeasuredBaseSize()) return { x: 0, y: 0 };
+      const { maxX, maxY } = maxPanBounds();
+      return {
+        x: Math.max(-maxX, Math.min(maxX, nextX)),
+        y: Math.max(-maxY, Math.min(maxY, nextY)),
+      };
+    }
+
+    function clearPanState() {
+      panState = null;
+      overlay.classList.remove('is-panning');
+    }
+
+    function syncControls() {
+      const failedOrHidden = isFullscreenMediaPendingOrFailed(mediaEl);
+      const ready = !failedOrHidden && hasMeasuredBaseSize();
+      const pct = zoomScale > 1 ? Math.max(101, Math.round(zoomScale * 100)) : 100;
+      const maxZoom = currentMaxZoom();
+      const activeBeforeSync = controlsEl.contains(document.activeElement) ? document.activeElement : null;
+      controlsEl.hidden = failedOrHidden;
+      zoomResetBtn.textContent = `${pct}%`;
+      zoomResetBtn.title = mediaEl.naturalWidth > 0 && mediaEl.naturalHeight > 0
+        ? `Reset zoom (0) · Source ${mediaEl.naturalWidth}×${mediaEl.naturalHeight}`
+        : 'Reset zoom (0)';
+      zoomOutBtn.disabled = !ready || zoomScale <= MIN_ZOOM;
+      zoomInBtn.disabled = !ready || zoomScale >= maxZoom;
+      zoomResetBtn.disabled = !ready || (zoomScale <= MIN_ZOOM && panX === 0 && panY === 0);
+      overlay.classList.toggle('is-zoomed', ready && zoomScale > 1);
+      if (activeBeforeSync && (activeBeforeSync.disabled || controlsEl.hidden)) {
+        const fallback = (!controlsEl.hidden && !zoomOutBtn.disabled && zoomOutBtn)
+          || (!controlsEl.hidden && !zoomInBtn.disabled && zoomInBtn)
+          || overlay.querySelector('.fullscreen-close')
+          || overlay;
+        fallback.focus({ preventScroll: true });
+      }
+    }
+
+    // Resize layout width/height directly rather than CSS transform: scale() so
+    // the browser rasterizes from full native image pixels instead of stretching
+    // a 1x composited bitmap.
+    function applyZoomLayout() {
+      mediaEl._zoomScale = zoomScale;
+      const { width, height } = scaledDimensions(zoomScale);
+      if (width > 0 && height > 0) {
+        mediaEl.style.width = `${width}px`;
+        mediaEl.style.height = `${height}px`;
+      }
+      const roundedX = Math.round(panX);
+      const roundedY = Math.round(panY);
+      mediaEl.style.transform = (roundedX === 0 && roundedY === 0)
+        ? ''
+        : `translate3d(${roundedX}px, ${roundedY}px, 0)`;
+      syncControls();
+    }
+
+    function zoomTo(rawScale, anchorX = window.innerWidth / 2, anchorY = window.innerHeight / 2) {
+      const ready = hasMeasuredBaseSize();
+      if (!ready && rawScale > MIN_ZOOM) return;
+      const prevScale = zoomScale;
+      const maxZoom = currentMaxZoom();
+      let nextScale = Math.min(maxZoom, Math.max(MIN_ZOOM, rawScale));
+      if (nextScale < prevScale && nextScale <= 1.04) {
+        nextScale = 1;
+      }
+      if (nextScale === prevScale) return;
+
+      if (nextScale <= 1) {
+        zoomScale = 1;
+        panX = 0;
+        panY = 0;
+        clearPanState();
+      } else {
+        const cx = window.innerWidth / 2;
+        const cy = window.innerHeight / 2;
+        const offsetX = anchorX - cx;
+        const offsetY = anchorY - cy;
+        const localX = (offsetX - panX) / prevScale;
+        const localY = (offsetY - panY) / prevScale;
+        zoomScale = nextScale;
+        const clamped = clampPanCoords(offsetX - localX * zoomScale, offsetY - localY * zoomScale);
+        panX = clamped.x;
+        panY = clamped.y;
+      }
+      applyZoomLayout();
+    }
+
+    function panBy(dx, dy) {
+      if (zoomScale <= 1 || !hasMeasuredBaseSize()) return;
+      const clamped = clampPanCoords(panX + dx, panY + dy);
+      panX = clamped.x;
+      panY = clamped.y;
+      applyZoomLayout();
+    }
+
+    function resetZoom() {
+      zoomTo(1);
+    }
+
+    zoomInBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      zoomTo(zoomScale + ZOOM_STEP);
+    });
+    zoomOutBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      zoomTo(zoomScale - ZOOM_STEP);
+    });
+    zoomResetBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      resetZoom();
+    });
+
+    const onWheel = (e) => {
+      e.preventDefault();
+      if (!e.deltaY) return;
+      const normalized = Math.max(-120, Math.min(120, e.deltaY));
+      const factor = Math.exp(-normalized * (e.ctrlKey ? 0.01 : 0.0025));
+      zoomTo(zoomScale * factor, e.clientX, e.clientY);
+    };
+
+    const onPointerDown = (e) => {
+      if (e.button !== 0 || zoomScale <= 1 || !hasMeasuredBaseSize()) return;
+      e.preventDefault();
+      panState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        basePanX: panX,
+        basePanY: panY,
+        moved: false,
+      };
+      try {
+        mediaEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    };
+
+    const onPointerMove = (e) => {
+      if (!panState || e.pointerId !== panState.pointerId) return;
+      const dx = e.clientX - panState.startX;
+      const dy = e.clientY - panState.startY;
+      if (!panState.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+        panState.moved = true;
+        overlay.classList.add('is-panning');
+      }
+      if (panState.moved) {
+        const clamped = clampPanCoords(panState.basePanX + dx, panState.basePanY + dy);
+        panX = clamped.x;
+        panY = clamped.y;
+        applyZoomLayout();
+      }
+    };
+
+    const finishPan = (e) => {
+      if (!panState || (e && e.pointerId !== undefined && e.pointerId !== panState.pointerId)) return;
+      const capturedPointerId = panState.pointerId;
+      if (panState.moved) {
+        suppressNextClick = true;
+        clearTimeout(suppressClickTimer);
+        suppressClickTimer = setTimeout(() => {
+          suppressNextClick = false;
+        }, 100);
+      }
+      clearPanState();
+      try {
+        if (mediaEl.hasPointerCapture && mediaEl.hasPointerCapture(capturedPointerId)) {
+          mediaEl.releasePointerCapture(capturedPointerId);
+        }
+      } catch (_) {}
+    };
+
+    const onWindowBlur = () => {
+      clearPanState();
+    };
+
+    overlay.addEventListener('wheel', onWheel, { passive: false });
+    mediaEl.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', finishPan);
+    window.addEventListener('pointercancel', finishPan);
+    window.addEventListener('blur', onWindowBlur);
+
+    syncControls();
+
+    return {
+      handleOverlayClick(e) {
+        if (suppressNextClick) {
+          suppressNextClick = false;
+          clearTimeout(suppressClickTimer);
+          return true;
+        }
+        if (e.target === mediaEl && zoomScale > 1) {
+          resetZoom();
+          return true;
+        }
+        return false;
+      },
+      handleKeydown(e) {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          zoomTo(zoomScale + ZOOM_STEP);
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          zoomTo(zoomScale - ZOOM_STEP);
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          resetZoom();
+          return;
+        }
+        if (zoomScale > 1) {
+          if (e.key === 'ArrowLeft') { e.preventDefault(); panBy(PAN_KEY_STEP, 0); return; }
+          if (e.key === 'ArrowRight') { e.preventDefault(); panBy(-PAN_KEY_STEP, 0); return; }
+          if (e.key === 'ArrowUp') { e.preventDefault(); panBy(0, PAN_KEY_STEP); return; }
+          if (e.key === 'ArrowDown') { e.preventDefault(); panBy(0, -PAN_KEY_STEP); return; }
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+        }
+      },
+      syncAfterResizeOrLoad() {
+        const maxZoom = currentMaxZoom();
+        if (zoomScale > maxZoom) {
+          zoomScale = maxZoom;
+        }
+        if (zoomScale <= 1 || !hasMeasuredBaseSize()) {
+          zoomScale = 1;
+          panX = 0;
+          panY = 0;
+          clearPanState();
+        } else {
+          const clamped = clampPanCoords(panX, panY);
+          panX = clamped.x;
+          panY = clamped.y;
+        }
+        applyZoomLayout();
+      },
+      cleanup() {
+        clearTimeout(suppressClickTimer);
+        clearPanState();
+        overlay.removeEventListener('wheel', onWheel);
+        mediaEl.removeEventListener('pointerdown', onPointerDown);
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', finishPan);
+        window.removeEventListener('pointercancel', finishPan);
+        window.removeEventListener('blur', onWindowBlur);
+      },
+    };
+  }
+
   window.showFullscreen = function(src, type, options = {}) {
+    if ($contextMenu && !$contextMenu.hidden) closeContextMenu();
     closeMessageAndComposePopovers();
+    if ($threadSearchResults && !$threadSearchResults.hidden) clearThreadSearchResults();
+    if ($contactPopover && !$contactPopover.hidden) closeContactPopover();
+
+    const existing = document.querySelector('.msg-image-fullscreen');
+    const activeElBeforeOpen = document.activeElement;
+    const previousFocus = existing
+      ? (existing._previousFocus || null)
+      : (activeElBeforeOpen
+        && activeElBeforeOpen !== document.body
+        && activeElBeforeOpen !== document.documentElement
+        && (!$contextMenu || !$contextMenu.contains(activeElBeforeOpen))
+        ? activeElBeforeOpen
+        : null);
+    const hasExplicitDownloadSrc = !!(options && Object.prototype.hasOwnProperty.call(options, 'downloadSrc'));
+    const downloadSrc = hasExplicitDownloadSrc ? (options.downloadSrc || '') : src;
+    const downloadFilename = (options && options.filename) ? options.filename : '';
+    if (existing) {
+      closeFullscreenOverlay(existing, { restoreFocus: false, nextSrc: src, nextDownloadSrc: downloadSrc });
+    }
     const overlay = document.createElement('div');
     overlay.className = 'msg-image-fullscreen';
+    overlay.tabIndex = -1;
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    const triggerEl = options && options.triggerEl ? options.triggerEl : null;
+    const triggerMsgEl = triggerEl && triggerEl.closest ? triggerEl.closest('.msg[data-msg-id]') : null;
+    const triggerMsg = triggerMsgEl && triggerMsgEl._renderedMessage ? triggerMsgEl._renderedMessage : null;
+    overlay._triggerEl = triggerEl;
+    overlay._triggerMsgID = triggerMsgEl && triggerMsgEl.dataset ? (triggerMsgEl.dataset.msgId || '') : '';
+    overlay._triggerConvoID = String((triggerMsg && triggerMsg.ConversationID) || activeConvoId || '');
+    overlay._triggerSelector = mediaTriggerSelector(triggerEl);
+    overlay._restoreFocusOnClose = !!(options && options.fromKeyboard);
+    overlay._previousFocus = previousFocus;
+    if (typeof src === 'string' && src.startsWith('blob:')) {
+      overlay.dataset.sourceBlobUrl = src;
+    }
+    if (typeof downloadSrc === 'string' && downloadSrc.startsWith('blob:')) {
+      overlay.dataset.downloadBlobUrl = downloadSrc;
+    }
+
     const isVideo = type === 'video';
+    overlay.setAttribute('aria-label', isVideo ? 'Video preview' : 'Image preview');
+
+    const focusStartSentinel = document.createElement('span');
+    focusStartSentinel.className = 'fullscreen-focus-sentinel';
+    focusStartSentinel.tabIndex = 0;
+    focusStartSentinel.setAttribute('aria-hidden', 'true');
+    focusStartSentinel.addEventListener('focus', () => {
+      if (isAuthOverlayOpen()) {
+        focusAuthOverlayControl(false);
+        return;
+      }
+      const items = getFullscreenFocusables(overlay);
+      if (items.length) {
+        items[items.length - 1].focus({ preventScroll: true });
+      } else {
+        overlay.focus({ preventScroll: true });
+      }
+    });
+
     const mediaEl = document.createElement(isVideo ? 'video' : 'img');
-    mediaEl.src = src;
+    const baseSrc = (options && options.baseSrc) || src;
+    if (baseSrc) mediaEl.dataset.mediaSrc = baseSrc;
+
+    let imageZoom = null;
+    const syncFullscreenMedia = () => {
+      if (isFullscreenMediaPendingOrFailed(mediaEl)) {
+        delete mediaEl._baseWidth;
+        delete mediaEl._baseHeight;
+        mediaEl.style.removeProperty('width');
+        mediaEl.style.removeProperty('height');
+      } else {
+        fitFullscreenMediaSize(mediaEl);
+      }
+      if (imageZoom) imageZoom.syncAfterResizeOrLoad();
+    };
+
     if (isVideo) {
       mediaEl.controls = true;
       mediaEl.autoplay = true;
@@ -18550,19 +19830,33 @@ body::after {
         mediaEl.loop = true;
         mediaEl.muted = true;
       }
+      const resumeTime = options && Number.isFinite(options.currentTime) ? options.currentTime : 0;
+      const onVideoMetadata = () => {
+        if (resumeTime > 0 && mediaEl.dataset.resumeApplied !== '1') {
+          mediaEl.dataset.resumeApplied = '1';
+          try {
+            mediaEl.currentTime = resumeTime;
+          } catch (_) {}
+        }
+        syncFullscreenMedia();
+      };
+      mediaEl.addEventListener('loadedmetadata', onVideoMetadata);
+      mediaEl.addEventListener('resize', syncFullscreenMedia);
     } else {
       mediaEl.alt = 'Full size';
     }
 
-    const hasExplicitDownloadSrc = !!(options && Object.prototype.hasOwnProperty.call(options, 'downloadSrc'));
-    const downloadSrc = hasExplicitDownloadSrc ? (options.downloadSrc || '') : src;
-    const downloadFilename = (options && options.filename) ? options.filename : '';
-    if (String(src || '').startsWith('blob:')) {
-      overlay.dataset.sourceBlobUrl = src;
-    }
-    if (String(downloadSrc || '').startsWith('blob:')) {
-      overlay.dataset.downloadBlobUrl = downloadSrc;
-    }
+    attachMediaLifecycleListeners(mediaEl, isVideo ? 'video' : 'image', {
+      onReady: syncFullscreenMedia,
+      onError: syncFullscreenMedia,
+    });
+    mediaEl.src = src;
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'fullscreen-close';
+    closeBtn.setAttribute('aria-label', 'Close fullscreen preview');
+    closeBtn.innerHTML = '&times;';
 
     const downloadBtn = document.createElement('button');
     downloadBtn.type = 'button';
@@ -18581,26 +19875,80 @@ body::after {
       downloadBtn.setAttribute('aria-label', 'Download unavailable');
     }
 
-    const closeButton = document.createElement('button');
-    closeButton.type = 'button';
-    closeButton.className = 'fullscreen-close';
-    closeButton.setAttribute('aria-label', 'Close fullscreen preview');
-    closeButton.textContent = '×';
-
-    overlay.append(mediaEl, downloadBtn, closeButton);
-    overlay.addEventListener('click', (e) => {
-      if (isVideo) {
-        if (e.target === overlay || e.target === closeButton) {
-          closeFullscreenOverlay(overlay);
-        }
+    const focusEndSentinel = document.createElement('span');
+    focusEndSentinel.className = 'fullscreen-focus-sentinel';
+    focusEndSentinel.tabIndex = 0;
+    focusEndSentinel.setAttribute('aria-hidden', 'true');
+    focusEndSentinel.addEventListener('focus', () => {
+      if (isAuthOverlayOpen()) {
+        focusAuthOverlayControl(true);
         return;
       }
-      if (e.target !== downloadBtn && !downloadBtn.contains(e.target)) {
-        closeFullscreenOverlay(overlay);
+      const items = getFullscreenFocusables(overlay);
+      if (items.length) {
+        items[0].focus({ preventScroll: true });
+      } else {
+        overlay.focus({ preventScroll: true });
       }
     });
 
+    overlay.appendChild(focusStartSentinel);
+    overlay.appendChild(mediaEl);
+    overlay.appendChild(closeBtn);
+    overlay.appendChild(downloadBtn);
+    imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
+    overlay.appendChild(focusEndSentinel);
+
+    const shouldSkipVideoToggle = isVideo ? attachVideoToggleClickFilter(mediaEl, overlay) : null;
+    overlay.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.fullscreen-close')) {
+        closeFullscreenOverlay(overlay);
+        return;
+      }
+      if (e.target && e.target.closest && e.target.closest('.fullscreen-download, .fullscreen-zoom-controls')) {
+        return;
+      }
+      if (isVideo && shouldSkipVideoToggle && shouldSkipVideoToggle(e)) {
+        return;
+      }
+      if (isVideo && e.target === mediaEl) {
+        e.preventDefault();
+      }
+      if (imageZoom && imageZoom.handleOverlayClick(e)) {
+        return;
+      }
+      closeFullscreenOverlay(overlay);
+    });
+
+    if (imageZoom) {
+      overlay._handleKeydown = (e) => imageZoom.handleKeydown(e);
+    } else {
+      overlay._handleKeydown = (e) => {
+        if (document.activeElement !== mediaEl && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          e.preventDefault();
+        }
+      };
+    }
+
+    const onWindowResize = () => syncFullscreenMedia();
+    window.addEventListener('resize', onWindowResize);
+    overlay._cleanupFullscreen = () => {
+      window.removeEventListener('resize', onWindowResize);
+      if (shouldSkipVideoToggle && typeof shouldSkipVideoToggle.cleanup === 'function') {
+        shouldSkipVideoToggle.cleanup();
+      }
+      if (imageZoom) imageZoom.cleanup();
+    };
     document.body.appendChild(overlay);
+    syncFullscreenMedia();
+    if (isVideo) {
+      mediaEl.play().catch(() => {});
+    }
+    if (overlay._restoreFocusOnClose) {
+      closeBtn.focus({ preventScroll: true });
+    } else {
+      overlay.focus({ preventScroll: true });
+    }
   };
 
   // ─── Keyboard Shortcuts ───
@@ -18626,6 +19974,8 @@ body::after {
 
   // Helper: deselect current conversation and return to empty state
   function deselectConversation() {
+    const activeFullscreen = document.querySelector('.msg-image-fullscreen');
+    if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
     rememberEditedComposeText(previousConvoId);
     for (const [id, entry] of settlingQueuedSends.entries()) {
@@ -18691,9 +20041,40 @@ body::after {
     const tag = (e.target.tagName || '').toLowerCase();
     const isInput = (tag === 'input' || tag === 'textarea' || e.target.isContentEditable);
     const mod = e.metaKey || e.ctrlKey;
+    const activeFullscreen = document.querySelector('.msg-image-fullscreen');
+    const authOpen = isAuthOverlayOpen();
+    const blockedByTopOverlays = ($contextMenu && !$contextMenu.hidden)
+      || ($forwardOverlay && !$forwardOverlay.hidden);
+    const blockedByHigherOverlay = blockedByTopOverlays
+      || ($contactsOverlay && $contactsOverlay.classList.contains('show'));
+    if (e.key !== 'Escape' && authOpen && activeFullscreen && !blockedByTopOverlays) {
+      if (e.key === 'Tab') {
+        handleAuthOverlayTabKey(e);
+        return;
+      }
+      if (mod && (e.key === 'k' || e.key === 'n' || e.key === ',' || (e.shiftKey && (e.key === ']' || e.key === '[')))) {
+        e.preventDefault();
+      }
+      return;
+    }
+    if (e.key !== 'Escape' && activeFullscreen && !authOpen && !blockedByHigherOverlay) {
+      if (e.key === 'Tab') {
+        handleFullscreenTabKey(activeFullscreen, e);
+        return;
+      }
+      if (mod && (e.key === 'k' || e.key === 'n' || e.key === ',' || (e.shiftKey && (e.key === ']' || e.key === '[')))) {
+        e.preventDefault();
+        return;
+      }
+      if (typeof activeFullscreen._handleKeydown === 'function') {
+        activeFullscreen._handleKeydown(e);
+      }
+      return;
+    }
 
     // ── Cmd/Ctrl+K: Focus search (works everywhere) ──
     if (mod && e.key === 'k') {
+      if (authOpen) return;
       e.preventDefault();
       closeMessageAndComposePopovers();
       $searchInput.focus();
@@ -18708,19 +20089,17 @@ body::after {
       e.preventDefault();
       // Close the context menu if open
       if ($contextMenu && !$contextMenu.hidden) { closeContextMenu(); return; }
-      if ($outboxTray && !$outboxTray.hidden) { closeOutboxTray(true); return; }
       // Close the forward dialog if open
       if ($forwardOverlay && !$forwardOverlay.hidden) {
         if (!forwarding) closeForwardDialog();
         return;
       }
+      if (authOpen) return;
       if ($contactsOverlay && $contactsOverlay.classList.contains('show')) { closeContacts(); return; }
-      // Close fullscreen image viewer if open
+      // Close fullscreen media viewer if open
       const fullscreen = document.querySelector('.msg-image-fullscreen');
-      if (fullscreen) {
-        closeFullscreenOverlay(fullscreen);
-        return;
-      }
+      if (fullscreen) { closeFullscreenOverlay(fullscreen); return; }
+      if ($outboxTray && !$outboxTray.hidden) { closeOutboxTray(true); return; }
       if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(true); return; }
       // Close any open emoji pickers or full panels
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');

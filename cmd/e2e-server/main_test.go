@@ -204,6 +204,44 @@ func TestUncertainSubmitIsDurableAndIdempotent(t *testing.T) {
 	}
 }
 
+// A text no test scripted must be sent, not retried: each retry publishes a
+// change, and every open page refetches its thread for it.
+func TestUnscriptedTextsAreSentOnce(t *testing.T) {
+	server, cleanup := newAuthorizedE2EServer(t)
+	defer cleanup()
+	repository, err := sqlite.NewOutboxRepository(server.v2Store, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for account, legacyID := range map[string]string{
+		"google-primary":   "conv1",
+		"whatsapp-primary": "wa1",
+		"signal-primary":   "signal:+14155550115",
+	} {
+		t.Run(account, func(t *testing.T) {
+			submitted := submitRequest(t, server, []byte(fmt.Sprintf(
+				`{"conversation_id":%q,"body":"unscripted","idempotency_key":"e2e-unscripted-%s"}`,
+				v2keys.DeriveID("conversation", account, legacyID), account,
+			)))
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				row, findErr := repository.FindByID(context.Background(), submitted.OutboxID)
+				if findErr == nil && row.State == sqlite.OutboxConfirmed {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("outbox row was not confirmed: row=%+v err=%v", row, findErr)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := len(server.adapters[account].TextRequests()); got != 1 {
+				t.Fatalf("text dispatch count = %d, want 1", got)
+			}
+		})
+	}
+}
+
 type submissionResponse struct {
 	OutboxID     string `json:"outbox_id"`
 	Deduplicated bool   `json:"deduplicated"`
