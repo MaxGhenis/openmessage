@@ -156,13 +156,48 @@ func DispatchGoogleWithTmpAlias(
 	localOrKey string,
 	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
 ) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	return dispatchGoogleWithTmpAlias(store, logger, conversationID, localOrKey, "", false, send)
+}
+
+// DispatchGoogleWithTmpAliasForClaim behaves like DispatchGoogleWithTmpAlias
+// while atomically binding the reserved placeholder onto an active
+// outgoing_send_keys claim fenced by idempotencyKey + claimToken. If the claim
+// is lost before dispatch, ErrGooglePreDispatch is returned without calling send.
+func DispatchGoogleWithTmpAliasForClaim(
+	store *db.Store,
+	logger zerolog.Logger,
+	conversationID string,
+	idempotencyKey string,
+	claimToken string,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	return dispatchGoogleWithTmpAlias(store, logger, conversationID, idempotencyKey, claimToken, true, send)
+}
+
+func dispatchGoogleWithTmpAlias(
+	store *db.Store,
+	logger zerolog.Logger,
+	conversationID string,
+	localOrKey string,
+	claimToken string,
+	requireClaim bool,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
 	const maxReserveAttempts = 3
 	var dispatch GoogleSendDispatch
 	if store != nil {
 		var reserveErr error
 		for attempt := 0; attempt < maxReserveAttempts; attempt++ {
 			wireTmpID := NewGoogleWireTmpID()
-			localID, err := store.ReserveGoogleTmpAlias(wireTmpID, localOrKey, conversationID)
+			var (
+				localID string
+				err     error
+			)
+			if requireClaim && localOrKey != "" {
+				localID, err = store.ReserveGoogleTmpAliasForClaim(wireTmpID, localOrKey, conversationID, localOrKey, claimToken)
+			} else {
+				localID, err = store.ReserveGoogleTmpAlias(wireTmpID, localOrKey, conversationID)
+			}
 			if err == nil {
 				dispatch = GoogleSendDispatch{
 					LocalMessageID: localID,
@@ -172,9 +207,17 @@ func DispatchGoogleWithTmpAlias(
 				break
 			}
 			reserveErr = err
+			if errors.Is(err, db.ErrSendClaimLost) {
+				break
+			}
 		}
 		if reserveErr != nil {
 			return GoogleSendDispatch{}, nil, fmt.Errorf("%w: reserve google tmp alias: %w", ErrGooglePreDispatch, reserveErr)
+		}
+		if !requireClaim && localOrKey != "" {
+			if berr := store.BindOutgoingSendMessageID(localOrKey, "", dispatch.LocalMessageID); berr != nil {
+				logger.Warn().Err(berr).Str("idempotency_key", localOrKey).Msg("Failed to bind outgoing send placeholder")
+			}
 		}
 	} else {
 		localID, wireTmpID := ResolveGoogleSendTmpIDs(localOrKey)

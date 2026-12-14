@@ -230,6 +230,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 	defer a.Close()
 
+	if recovered, err := a.Store.RecoverPriorInstanceOutgoingSendKeys(); err != nil {
+		logger.Warn().Err(err).Msg("Failed to recover stale outgoing send claims on startup")
+	} else if recovered > 0 {
+		logger.Info().Int("recovered", recovered).Msg("Recovered stale outgoing send claims on startup")
+	}
+
 	interactiveTerminal := term.IsTerminal(int(os.Stdin.Fd()))
 	port := os.Getenv("OPENMESSAGES_PORT")
 	if port == "" {

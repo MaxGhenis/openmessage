@@ -242,6 +242,13 @@ func APIHandler(store *db.Store, cli *client.Client, logger zerolog.Logger, mcpH
 
 func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.Logger, mcpHandler http.Handler, opts APIOptions) http.Handler {
 	mux := http.NewServeMux()
+	if store != nil {
+		if recovered, err := store.RecoverStaleOutgoingSendKeys(); err != nil {
+			logger.Warn().Err(err).Msg("Failed to recover stale outgoing send claims")
+		} else if recovered > 0 {
+			logger.Info().Int("recovered", recovered).Msg("Recovered stale outgoing send claims from prior instance")
+		}
+	}
 	reads := opts.Reads
 	if reads == nil {
 		reads = store
@@ -565,8 +572,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		payload["latest_message_ts"] = latestByPlatform
 		return payload
 	}
-	recordOutgoingMessageResolved := func(message *db.Message, wireTmpID, deleteDraftID string) (string, error) {
-		resolvedID, err := store.RecordOutgoingMessageForWireTmpID(message, wireTmpID, deleteDraftID)
+	type sendClaimGuard struct {
+		key           string
+		token         string
+		stopHeartbeat func()
+	}
+	recordOutgoingMessageResolved := func(message *db.Message, wireTmpID, deleteDraftID string, claim sendClaimGuard) (string, error) {
+		resolvedID, err := store.RecordOutgoingMessageForWireTmpIDAndKey(message, wireTmpID, deleteDraftID, claim.key, claim.token)
 		if err != nil {
 			logger.Error().
 				Err(err).
@@ -577,8 +589,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return resolvedID, nil
 	}
-	recordOutgoingMessage := func(message *db.Message, deleteDraftID string) error {
-		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID)
+	recordOutgoingMessage := func(message *db.Message, deleteDraftID string, claim sendClaimGuard) error {
+		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID, claim)
 		return err
 	}
 	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey) {
@@ -610,35 +622,83 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		writeJSON(w, payload)
 	}
-	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string) (bool, bool) {
-		if key == "" {
-			return true, true
+	startSendClaimHeartbeat := func(key, claimToken string) func() {
+		if store == nil || key == "" {
+			return func() {}
+		}
+		interval := store.SendClaimHeartbeatInterval()
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		var once sync.Once
+		go func() {
+			defer close(doneCh)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					renewed, err := store.RenewOutgoingSendKeyLease(key, claimToken)
+					if err == nil && !renewed {
+						return
+					}
+					if err != nil && (errors.Is(err, sql.ErrConnDone) || strings.Contains(err.Error(), "database is closed")) {
+						return
+					}
+				}
+			}
+		}()
+		return func() {
+			once.Do(func() {
+				close(stopCh)
+				<-doneCh
+			})
+		}
+	}
+	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string) (sendClaimGuard, bool) {
+		if key == "" || store == nil {
+			return sendClaimGuard{stopHeartbeat: func() {}}, true
 		}
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
 		if err != nil {
 			httpError(w, "claim idempotency key: "+err.Error(), 500)
-			return false, false
+			return sendClaimGuard{}, false
 		}
 		if !claimed {
 			writeIdempotentSendResponse(w, existing)
-			return false, true
+			return sendClaimGuard{}, false
 		}
-		return true, true
+		claimToken := ""
+		if existing != nil {
+			claimToken = existing.ClaimToken
+		}
+		return sendClaimGuard{
+			key:           key,
+			token:         claimToken,
+			stopHeartbeat: startSendClaimHeartbeat(key, claimToken),
+		}, true
 	}
-	completeIdempotentSend := func(key, messageID, status string) {
-		if key == "" {
+	completeIdempotentSend := func(claim *sendClaimGuard, messageID, status string) {
+		if claim != nil && claim.stopHeartbeat != nil {
+			claim.stopHeartbeat()
+		}
+		if claim == nil || claim.key == "" || store == nil {
 			return
 		}
-		if err := store.CompleteOutgoingSendKey(key, messageID, status); err != nil {
-			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to complete idempotent send")
+		if err := store.CompleteOutgoingSendKeyForClaim(claim.key, claim.token, messageID, status); err != nil {
+			logger.Warn().Err(err).Str("idempotency_key", claim.key).Msg("Failed to complete idempotent send")
 		}
 	}
-	releaseIdempotentSend := func(key string) {
-		if key == "" {
+	releaseIdempotentSend := func(claim *sendClaimGuard) {
+		if claim != nil && claim.stopHeartbeat != nil {
+			claim.stopHeartbeat()
+		}
+		if claim == nil || claim.key == "" || store == nil {
 			return
 		}
-		if err := store.ReleaseOutgoingSendKey(key); err != nil {
-			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release idempotent send")
+		if err := store.ReleaseOutgoingSendKeyForClaim(claim.key, claim.token); err != nil {
+			logger.Warn().Err(err).Str("idempotency_key", claim.key).Msg("Failed to release idempotent send")
 		}
 	}
 	writeLocalStoreFailedSend := func(w http.ResponseWriter, messageID string, err error) {
@@ -673,7 +733,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		errSignalMediaUnavailable   = errors.New("Signal media sending is not available")
 		errSignalLocalStore         = errors.New("signal local store update failed")
 	)
-	sendWhatsAppText := func(conversationID, body, replyToID, deleteDraftID string) (*db.Message, error) {
+	sendWhatsAppText := func(claim sendClaimGuard, conversationID, body, replyToID, deleteDraftID string) (*db.Message, error) {
 		if opts.SendWhatsAppText == nil {
 			return nil, errWhatsAppTextUnavailable
 		}
@@ -681,12 +741,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err != nil {
 			return nil, err
 		}
-		if err := recordOutgoingMessage(msg, deleteDraftID); err != nil {
+		if err := recordOutgoingMessage(msg, deleteDraftID, claim); err != nil {
 			return msg, fmt.Errorf("%w: %v", errWhatsAppLocalStore, err)
 		}
 		return msg, nil
 	}
-	sendWhatsAppMedia := func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	sendWhatsAppMedia := func(ctx context.Context, claim sendClaimGuard, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 		var (
 			msg *db.Message
 			err error
@@ -702,12 +762,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err != nil {
 			return nil, err
 		}
-		if err := recordOutgoingMessage(msg, ""); err != nil {
+		if err := recordOutgoingMessage(msg, "", claim); err != nil {
 			return msg, fmt.Errorf("%w: %v", errWhatsAppLocalStore, err)
 		}
 		return msg, nil
 	}
-	sendSignalText := func(conversationID, body, replyToID, deleteDraftID string) (*db.Message, error) {
+	sendSignalText := func(claim sendClaimGuard, conversationID, body, replyToID, deleteDraftID string) (*db.Message, error) {
 		if opts.SendSignalText == nil {
 			return nil, errSignalTextUnavailable
 		}
@@ -715,12 +775,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err != nil {
 			return nil, err
 		}
-		if err := recordOutgoingMessage(msg, deleteDraftID); err != nil {
+		if err := recordOutgoingMessage(msg, deleteDraftID, claim); err != nil {
 			return msg, fmt.Errorf("%w: %v", errSignalLocalStore, err)
 		}
 		return msg, nil
 	}
-	sendSignalMedia := func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	sendSignalMedia := func(claim sendClaimGuard, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 		if opts.SendSignalMedia == nil {
 			return nil, errSignalMediaUnavailable
 		}
@@ -728,10 +788,64 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err != nil {
 			return nil, err
 		}
-		if err := recordOutgoingMessage(msg, ""); err != nil {
+		if err := recordOutgoingMessage(msg, "", claim); err != nil {
 			return msg, fmt.Errorf("%w: %v", errSignalLocalStore, err)
 		}
 		return msg, nil
+	}
+	dispatchNonGoogleTextSend := func(w http.ResponseWriter, claim *sendClaimGuard, convID, body, replyToID, deleteDraftID string) bool {
+		var (
+			sendFn         func(sendClaimGuard, string, string, string, string) (*db.Message, error)
+			unavailableErr error
+			localStoreErr  error
+		)
+		switch {
+		case isWhatsAppConversation(convID):
+			sendFn = sendWhatsAppText
+			unavailableErr = errWhatsAppTextUnavailable
+			localStoreErr = errWhatsAppLocalStore
+		case isSignalConversation(convID):
+			sendFn = sendSignalText
+			unavailableErr = errSignalTextUnavailable
+			localStoreErr = errSignalLocalStore
+		default:
+			return false
+		}
+		msg, err := sendFn(*claim, convID, body, replyToID, deleteDraftID)
+		switch {
+		case errors.Is(err, unavailableErr):
+			releaseIdempotentSend(claim)
+			httpError(w, err.Error(), 501)
+			return true
+		case errors.Is(err, localStoreErr):
+			messageID := ""
+			if msg != nil {
+				messageID = msg.MessageID
+			}
+			completeIdempotentSend(claim, messageID, db.OutgoingSendStatusLocalStoreFailed)
+			if deleteDraftID != "" {
+				_ = store.DeleteDraft(deleteDraftID)
+				publishDrafts(convID)
+			}
+			writeLocalStoreFailedSend(w, messageID, err)
+			return true
+		case err != nil:
+			completeIdempotentSend(claim, "", db.OutgoingSendStatusFailed)
+			httpError(w, err.Error(), 502)
+			return true
+		}
+		claim.stopHeartbeat()
+		publishMessages(convID)
+		if deleteDraftID != "" {
+			publishDrafts(convID)
+		}
+		publishConversations()
+		writeJSON(w, map[string]any{
+			"message_id": msg.MessageID,
+			"status":     "SUCCESS",
+			"success":    true,
+		})
+		return true
 	}
 	linkPreviewService := NewLinkPreviewService(logger)
 	fetchLinkPreview := opts.FetchLinkPreview
@@ -743,20 +857,21 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
 	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
-		if !handled || !proceed {
+		claim, proceed := claimIdempotentSend(w, idempotencyKey, convID)
+		if !proceed {
 			return
 		}
+		defer claim.stopHeartbeat()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, "request canceled", http.StatusRequestTimeout)
 			return
 		}
 		if isSignalConversation(convID) {
-			msg, err := sendSignalMedia(convID, data, filename, mimeType, caption, replyToID)
+			msg, err := sendSignalMedia(claim, convID, data, filename, mimeType, caption, replyToID)
 			switch {
 			case errors.Is(err, errSignalMediaUnavailable):
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, err.Error(), 501)
 				return
 			case errors.Is(err, errSignalLocalStore):
@@ -764,15 +879,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				if msg != nil {
 					messageID = msg.MessageID
 				}
-				completeIdempotentSend(idempotencyKey, messageID, db.OutgoingSendStatusLocalStoreFailed)
+				completeIdempotentSend(&claim, messageID, db.OutgoingSendStatusLocalStoreFailed)
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				completeIdempotentSend(&claim, "", db.OutgoingSendStatusFailed)
 				httpError(w, err.Error(), 502)
 				return
 			}
-			completeIdempotentSend(idempotencyKey, msg.MessageID, db.OutgoingSendStatusSent)
+			claim.stopHeartbeat()
 			publishMessages(convID)
 			publishConversations()
 			writeJSON(w, map[string]any{
@@ -783,26 +898,26 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		if isWhatsAppConversation(convID) {
-			msg, err := sendWhatsAppMedia(ctx, convID, data, filename, mimeType, caption, replyToID)
+			msg, err := sendWhatsAppMedia(ctx, claim, convID, data, filename, mimeType, caption, replyToID)
 			switch {
 			case errors.Is(err, errWhatsAppMediaUnavailable):
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, err.Error(), 501)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaTranscoderUnavailable):
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, err.Error(), 501)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaTranscodeTransient):
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, err.Error(), http.StatusServiceUnavailable)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaCanceledPreDispatch):
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, err.Error(), http.StatusRequestTimeout)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaUnsupported):
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				completeIdempotentSend(&claim, "", db.OutgoingSendStatusFailed)
 				httpError(w, err.Error(), http.StatusUnprocessableEntity)
 				return
 			case errors.Is(err, errWhatsAppLocalStore):
@@ -810,15 +925,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				if msg != nil {
 					messageID = msg.MessageID
 				}
-				completeIdempotentSend(idempotencyKey, messageID, db.OutgoingSendStatusLocalStoreFailed)
+				completeIdempotentSend(&claim, messageID, db.OutgoingSendStatusLocalStoreFailed)
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				completeIdempotentSend(&claim, "", db.OutgoingSendStatusFailed)
 				httpError(w, err.Error(), 502)
 				return
 			}
-			completeIdempotentSend(idempotencyKey, msg.MessageID, db.OutgoingSendStatusSent)
+			claim.stopHeartbeat()
 			publishMessages(convID)
 			publishConversations()
 			writeJSON(w, map[string]any{
@@ -830,7 +945,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		cli := getClient()
 		if cli == nil {
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
@@ -840,7 +955,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
 			}
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, googleAPIErrorMessage("upload media", err), 502)
 			return
 		}
@@ -850,7 +965,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
 			}
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
@@ -865,14 +980,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Msg("Sending media message")
 
 		if err := ctx.Err(); err != nil {
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, "request canceled before send", 499)
 			return
 		}
 		// Finish a committed send under a bounded detached context so a client
 		// disconnect after Google's relay accepts the POST does not abort
 		// recording the outgoing message or finalizing the idempotency claim.
-		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, convID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		dispatch, resp, err := app.DispatchGoogleWithTmpAliasForClaim(store, logger, convID, claim.key, claim.token, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := app.BuildSendMediaPayloadWithTmpID(convID, media, myParticipantID, simPayload, wireTmpID)
 			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
 			defer cancelSend()
@@ -880,7 +995,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		})
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
@@ -894,9 +1009,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			// message may have reached Google, so keep the claim and let a retry hit
 			// the dedup (409) instead of delivering a duplicate text.
 			if authExpired {
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 			} else {
-				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -914,19 +1029,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				MediaID:        media.MediaID,
 				MimeType:       media.MimeType,
 				DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
-			}, "")
+			}, "", sendClaimGuard{})
 			publishMessages(convID)
 			publishConversations()
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		now := time.Now().UnixMilli()
-		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+		_, err = recordOutgoingMessageResolved(&db.Message{
 			MessageID:      dispatch.LocalMessageID,
 			ConversationID: convID,
 			Body:           "",
@@ -936,13 +1051,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			MediaID:        media.MediaID,
 			MimeType:       media.MimeType,
 			DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
-		}, dispatch.WireTmpID, "")
+		}, dispatch.WireTmpID, "", claim)
 		if err != nil {
-			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
 			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
-		completeIdempotentSend(idempotencyKey, resolvedMsgID, db.OutgoingSendStatusSent)
+		claim.stopHeartbeat()
 		publishMessages(convID)
 		publishConversations()
 		writeJSON(w, map[string]any{
@@ -1864,73 +1979,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID)
-		if !handled || !proceed {
+		claim, proceed := claimIdempotentSend(w, idempotencyKey, req.ConversationID)
+		if !proceed {
 			return
 		}
-		if isWhatsAppConversation(req.ConversationID) {
-			msg, err := sendWhatsAppText(req.ConversationID, req.Message, req.ReplyToID, "")
-			switch {
-			case errors.Is(err, errWhatsAppTextUnavailable):
-				releaseIdempotentSend(idempotencyKey)
-				httpError(w, err.Error(), 501)
-				return
-			case errors.Is(err, errWhatsAppLocalStore):
-				messageID := ""
-				if msg != nil {
-					messageID = msg.MessageID
-				}
-				completeIdempotentSend(idempotencyKey, messageID, db.OutgoingSendStatusLocalStoreFailed)
-				writeLocalStoreFailedSend(w, messageID, err)
-				return
-			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
-				httpError(w, err.Error(), 502)
-				return
-			}
-			completeIdempotentSend(idempotencyKey, msg.MessageID, db.OutgoingSendStatusSent)
-			publishMessages(req.ConversationID)
-			publishConversations()
-			writeJSON(w, map[string]any{
-				"message_id": msg.MessageID,
-				"status":     "SUCCESS",
-				"success":    true,
-			})
-			return
-		}
-		if isSignalConversation(req.ConversationID) {
-			msg, err := sendSignalText(req.ConversationID, req.Message, req.ReplyToID, "")
-			switch {
-			case errors.Is(err, errSignalTextUnavailable):
-				releaseIdempotentSend(idempotencyKey)
-				httpError(w, err.Error(), 501)
-				return
-			case errors.Is(err, errSignalLocalStore):
-				messageID := ""
-				if msg != nil {
-					messageID = msg.MessageID
-				}
-				completeIdempotentSend(idempotencyKey, messageID, db.OutgoingSendStatusLocalStoreFailed)
-				writeLocalStoreFailedSend(w, messageID, err)
-				return
-			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
-				httpError(w, err.Error(), 502)
-				return
-			}
-			completeIdempotentSend(idempotencyKey, msg.MessageID, db.OutgoingSendStatusSent)
-			publishMessages(req.ConversationID)
-			publishConversations()
-			writeJSON(w, map[string]any{
-				"message_id": msg.MessageID,
-				"status":     "SUCCESS",
-				"success":    true,
-			})
+		defer claim.stopHeartbeat()
+		if dispatchNonGoogleTextSend(w, &claim, req.ConversationID, req.Message, req.ReplyToID, "") {
 			return
 		}
 		cli := getClient()
 		if cli == nil {
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
@@ -1940,7 +1999,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
 			}
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
@@ -1954,11 +2013,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Msg("Sending message")
 
 		if err := r.Context().Err(); err != nil {
-			releaseIdempotentSend(idempotencyKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, "request canceled before send", 499)
 			return
 		}
-		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, req.ConversationID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		dispatch, resp, err := app.DispatchGoogleWithTmpAliasForClaim(store, logger, req.ConversationID, claim.key, claim.token, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, wireTmpID)
 			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
 			defer cancelSend()
@@ -1966,7 +2025,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		})
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
@@ -1980,9 +2039,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			// message may have reached Google, so keep the claim and let a retry hit
 			// the dedup (409) instead of delivering a duplicate text.
 			if authExpired {
-				releaseIdempotentSend(idempotencyKey)
+				releaseIdempotentSend(&claim)
 			} else {
-				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -2003,20 +2062,20 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				TimestampMS:    now,
 				Status:         "OUTGOING_FAILED:" + resp.GetStatus().String(),
 				ReplyToID:      req.ReplyToID,
-			}, "")
+			}, "", sendClaimGuard{})
 			publishMessages(req.ConversationID)
 			publishConversations()
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		// Store sent message in DB immediately so UI shows it
 		now := time.Now().UnixMilli()
-		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+		_, err = recordOutgoingMessageResolved(&db.Message{
 			MessageID:      dispatch.LocalMessageID,
 			ConversationID: req.ConversationID,
 			Body:           req.Message,
@@ -2024,13 +2083,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			TimestampMS:    now,
 			Status:         "OUTGOING_SENDING",
 			ReplyToID:      req.ReplyToID,
-		}, dispatch.WireTmpID, "")
+		}, dispatch.WireTmpID, "", claim)
 		if err != nil {
-			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
 			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
-		completeIdempotentSend(idempotencyKey, resolvedMsgID, db.OutgoingSendStatusSent)
+		claim.stopHeartbeat()
 		publishMessages(req.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
@@ -2936,114 +2995,80 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
+		req.DraftID = strings.TrimSpace(req.DraftID)
 		if req.DraftID == "" || req.Body == "" {
 			httpError(w, "draft_id and body are required", 400)
 			return
 		}
 
-		// Look up the draft to get conversation_id
+		// Look up the draft to get conversation_id.
+		// Use a stable tmp_-prefixed message ID independent of the internal
+		// claim namespace ("internal/draft/...", which caller-supplied
+		// /api/send idempotency keys cannot enter because '/' is rejected by
+		// normalizeSendIdempotencyKey) so incremental polling prunes the
+		// placeholder once Google's canonical echo arrives.
+		draftSendKey := "internal/draft/" + req.DraftID
 		draft, err := store.GetDraft(req.DraftID)
 		if err != nil {
 			httpError(w, "get draft: "+err.Error(), 500)
 			return
 		}
 		if draft == nil {
+			if existing, gerr := store.GetOutgoingSendKey(draftSendKey); gerr == nil && existing != nil &&
+				(existing.Status == db.OutgoingSendStatusSent || existing.Status == db.OutgoingSendStatusLocalStoreFailed || existing.Status == db.OutgoingSendStatusSending) {
+				if existing.Status == db.OutgoingSendStatusSent || existing.Status == db.OutgoingSendStatusLocalStoreFailed {
+					publishDrafts(existing.ConversationID)
+				}
+				writeIdempotentSendResponse(w, existing)
+				return
+			}
 			httpError(w, "draft not found", 404)
 			return
 		}
-		if isWhatsAppConversation(draft.ConversationID) {
-			msg, err := sendWhatsAppText(draft.ConversationID, req.Body, "", req.DraftID)
-			switch {
-			case errors.Is(err, errWhatsAppTextUnavailable):
-				httpError(w, err.Error(), 501)
-				return
-			case errors.Is(err, errWhatsAppLocalStore):
-				httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
-				return
-			case err != nil:
-				httpError(w, err.Error(), 502)
-				return
+		claim, proceed := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		if !proceed {
+			if updatedDraft, derr := store.GetDraft(req.DraftID); derr == nil && updatedDraft == nil {
+				publishDrafts(draft.ConversationID)
 			}
-			publishMessages(draft.ConversationID)
-			publishDrafts(draft.ConversationID)
-			publishConversations()
-			writeJSON(w, map[string]any{
-				"message_id": msg.MessageID,
-				"status":     "SUCCESS",
-				"success":    true,
-			})
 			return
 		}
-		if isSignalConversation(draft.ConversationID) {
-			msg, err := sendSignalText(draft.ConversationID, req.Body, "", req.DraftID)
-			switch {
-			case errors.Is(err, errSignalTextUnavailable):
-				httpError(w, err.Error(), 501)
-				return
-			case errors.Is(err, errSignalLocalStore):
-				httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
-				return
-			case err != nil:
-				httpError(w, err.Error(), 502)
-				return
-			}
-			publishMessages(draft.ConversationID)
-			publishDrafts(draft.ConversationID)
-			publishConversations()
-			writeJSON(w, map[string]any{
-				"message_id": msg.MessageID,
-				"status":     "SUCCESS",
-				"success":    true,
-			})
+		defer claim.stopHeartbeat()
+		if dispatchNonGoogleTextSend(w, &claim, draft.ConversationID, req.Body, "", req.DraftID) {
 			return
 		}
 		cli := getClient()
 		if cli == nil {
+			releaseIdempotentSend(&claim)
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
 
-		// Perform read-only SIM lookup before taking the durable draft claim so
-		// a daemon exit during lookup cannot leave a stranded "sending" claim
-		// returning 409 indefinitely.
 		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
 			}
+			releaseIdempotentSend(&claim)
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		// Use a stable tmp_-prefixed message ID independent of the internal
-		// claim namespace ("internal/draft/...", which caller-supplied
-		// /api/send idempotency keys cannot enter because '/' is rejected by
-		// normalizeSendIdempotencyKey) so incremental polling prunes the
-		// placeholder once Google's canonical echo arrives.
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
 			Msg("Sending draft message")
 
 		if err := r.Context().Err(); err != nil {
+			releaseIdempotentSend(&claim)
 			httpError(w, "request canceled before send", 499)
-			return
-		}
-
-		// Claim the draft immediately before dispatch so a retry while a
-		// detached send is in flight (or after an ambiguous timeout) gets
-		// 409 Conflict instead of sending twice.
-		draftSendKey := "internal/draft/" + req.DraftID
-		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
-		if !handled || !proceed {
 			return
 		}
 		// Finish a committed draft send under a bounded detached context so a
 		// browser disconnect after relay acceptance still deletes the draft and
 		// records the outgoing message instead of leaving the draft retryable.
-		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, draft.ConversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		dispatch, resp, err := app.DispatchGoogleWithTmpAliasForClaim(store, logger, draft.ConversationID, claim.key, claim.token, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, wireTmpID)
 			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
 			defer cancelSend()
@@ -3051,7 +3076,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		})
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
-				releaseIdempotentSend(draftSendKey)
+				releaseIdempotentSend(&claim)
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
@@ -3060,9 +3085,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				recordGoogleSendError(err)
 			}
 			if authExpired {
-				releaseIdempotentSend(draftSendKey)
+				releaseIdempotentSend(&claim)
 			} else {
-				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -3077,7 +3102,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				IsFromMe:       true,
 				TimestampMS:    now,
 				Status:         "OUTGOING_FAILED:" + resp.GetStatus().String(),
-			}, "")
+			}, "", sendClaimGuard{})
 			publishMessages(draft.ConversationID)
 			publishConversations()
 			if googlePhoneResponding() {
@@ -3085,26 +3110,28 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			// Confirmed phone rejection means non-delivery is certain: release
 			// the claim so the user can retry after resolving the rejection.
-			releaseIdempotentSend(draftSendKey)
+			releaseIdempotentSend(&claim)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		now := time.Now().UnixMilli()
-		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+		_, err = recordOutgoingMessageResolved(&db.Message{
 			MessageID:      dispatch.LocalMessageID,
 			ConversationID: draft.ConversationID,
 			Body:           req.Body,
 			IsFromMe:       true,
 			TimestampMS:    now,
 			Status:         "OUTGOING_SENDING",
-		}, dispatch.WireTmpID, req.DraftID)
+		}, dispatch.WireTmpID, req.DraftID, claim)
 		if err != nil {
-			completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
-			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
+			completeIdempotentSend(&claim, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			_ = store.DeleteDraft(req.DraftID)
+			publishDrafts(draft.ConversationID)
+			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
-		completeIdempotentSend(draftSendKey, resolvedMsgID, db.OutgoingSendStatusSent)
+		claim.stopHeartbeat()
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		publishConversations()
