@@ -365,10 +365,19 @@ func TestLoggedOutOutranksCredentialRepairDuringProbeRetirement(t *testing.T) {
 	}
 
 	logoutInHandler := make(chan struct{})
+	releaseLogout := make(chan struct{})
+	var releaseLogoutOnce sync.Once
+	releaseLogoutFn := func() {
+		releaseLogoutOnce.Do(func() { close(releaseLogout) })
+	}
+	defer releaseLogoutFn()
 	var logoutOnce sync.Once
 	origSessionInvalid := h.host.EventHandler.OnSessionInvalid
 	h.host.EventHandler.OnSessionInvalid = func() {
-		logoutOnce.Do(func() { close(logoutInHandler) })
+		logoutOnce.Do(func() {
+			close(logoutInHandler)
+			<-releaseLogout
+		})
 		if origSessionInvalid != nil {
 			origSessionInvalid()
 		}
@@ -386,9 +395,13 @@ func TestLoggedOutOutranksCredentialRepairDuringProbeRetirement(t *testing.T) {
 		t.Fatal("timed out waiting for auth observer to enter OnStatusChange(false)")
 	}
 
-	// 2. GaiaLoggedOut enters handleEvent (admitted!) and waits inside
-	// GoogleGeneration.SessionInvalid on the shared authOnce before classifying.
-	go h.transport(0).emit(&events.GaiaLoggedOut{})
+	// 2. GaiaLoggedOut enters handleEvent (admitted!) and blocks inside
+	// OnSessionInvalid on its own release gate before classifying.
+	logoutDone := make(chan struct{})
+	go func() {
+		defer close(logoutDone)
+		h.transport(0).emit(&events.GaiaLoggedOut{})
+	}()
 	select {
 	case <-logoutInHandler:
 	case <-time.After(repairHealTimeout):
@@ -426,9 +439,21 @@ func TestLoggedOutOutranksCredentialRepairDuringProbeRetirement(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// 4. Release the observer so GaiaLoggedOut deletes the session, classifies
+	// 4. Confirm GaiaLoggedOut remained blocked during probe retirement, then
+	// release both gates so GaiaLoggedOut deletes the session, classifies
 	// FailureReauthRequired, and overrides the earlier FailureCredentialsExpired.
+	select {
+	case <-logoutDone:
+		t.Fatal("GaiaLoggedOut finished before probe retirement was established")
+	default:
+	}
 	releaseStatus()
+	releaseLogoutFn()
+	select {
+	case <-logoutDone:
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for GaiaLoggedOut handler to finish")
+	}
 	select {
 	case err := <-rpcDone:
 		if err == nil {
@@ -454,6 +479,64 @@ func TestLoggedOutOutranksCredentialRepairDuringProbeRetirement(t *testing.T) {
 	}
 	if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
 		t.Fatalf("session file stat error = %v, want not exist after GaiaLoggedOut", err)
+	}
+	if st := h.host.GoogleStatus(); st.AuthExpired || st.LastError != "Google Messages session invalidated; pair again" {
+		t.Fatalf("status after GaiaLoggedOut = %+v, want AuthExpired=false and pair-again error", st)
+	}
+}
+
+func TestProbe401RespectsLogoutAdmittedDuringRetirement(t *testing.T) {
+	clock := newRepairHealManualClock(time.Now())
+	h := newRepairHealHarnessWithClockAndPolicy(t, clock, bridge.Policy{
+		ConnectTimeout:     repairHealTimeout,
+		ProbeEvery:         15 * time.Millisecond,
+		ProbeTimeout:       25 * time.Millisecond,
+		LivenessTimeout:    30 * time.Millisecond,
+		MinBackoff:         time.Millisecond,
+		MaxBackoff:         20 * time.Millisecond,
+		MaxSameFingerprint: 5,
+		RepairRetryFloor:   5 * time.Millisecond,
+	})
+	if err := client.SaveSession(h.host.SessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	install401TransportClient(t, h)
+	h.start(t)
+
+	ft0 := h.transport(0)
+	ft0.mu.Lock()
+	ft0.probeErr = errors.New("HTTP 401 Unauthorized")
+	ft0.onDisconnect = func() {
+		ft0.emit(&events.GaiaLoggedOut{})
+	}
+	ft0.mu.Unlock()
+
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), repairHealTimeout)
+	defer syncCancel()
+	if err := h.supervisor.Sync(syncCtx); err != nil {
+		t.Fatalf("Sync() before probe advance error = %v", err)
+	}
+	clock.Advance(30 * time.Millisecond)
+
+	blocked := h.awaitState(t, "blocked on logout admitted during probe retirement", func(snapshot bridge.Snapshot) bool {
+		return snapshot.State == bridge.StateBlocked
+	})
+	if blocked.ErrorClass != bridge.FailureReauthRequired || blocked.ErrorFingerprint != "google_gaia_logged_out" {
+		t.Fatalf("blocked = %+v, want reauth_required/google_gaia_logged_out", blocked)
+	}
+	select {
+	case unexpected := <-h.repairStarted:
+		t.Fatalf("unexpected credential repair after explicit logout: %+v", unexpected)
+	default:
+	}
+	if got := h.transportCount(); got != 1 {
+		t.Fatalf("generations started = %d, want 1", got)
+	}
+	if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
+		t.Fatalf("session file stat error = %v, want not exist after GaiaLoggedOut", err)
+	}
+	if st := h.host.GoogleStatus(); st.AuthExpired || st.LastError != "Google Messages session invalidated; pair again" {
+		t.Fatalf("status after GaiaLoggedOut = %+v, want AuthExpired=false and pair-again error", st)
 	}
 }
 

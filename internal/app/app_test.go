@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/client"
@@ -643,161 +645,161 @@ func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
 
 	// Deterministically block inside OnStatusChange so Unpair() must wait for the running callback.
 	t.Run("Unpair waits for running callback", func(t *testing.T) {
-		a := &App{Logger: zerolog.Nop(), SessionPath: filepath.Join(dir, "unpair-wait.json")}
-		cli := newTest401Client(t)
-		a.setClient(cli)
-		a.Connected.Store(true)
+		synctest.Test(t, func(t *testing.T) {
+			a := &App{Logger: zerolog.Nop(), SessionPath: filepath.Join(dir, "unpair-wait.json")}
+			cli := newTest401Client(t)
+			a.setClient(cli)
+			a.Connected.Store(true)
 
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var statusCalls int
-		var statusMu sync.Mutex
-		a.OnStatusChange = func(bool) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var statusCalls int
+			var statusMu sync.Mutex
+			a.OnStatusChange = func(bool) {
+				statusMu.Lock()
+				statusCalls++
+				call := statusCalls
+				statusMu.Unlock()
+				if call == 1 {
+					close(started)
+					<-release
+				}
+			}
+			a.bindClientAuthObserver(cli)
+
+			if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+				t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+			}
+			<-started
+
+			drainWaiting := make(chan struct{})
+			var drainOnce sync.Once
+			cli.SetOnAuthExpiredDrainHook(func() {
+				drainOnce.Do(func() { close(drainWaiting) })
+			})
+
+			unpaired := make(chan error, 1)
+			go func() {
+				unpaired <- a.Unpair()
+			}()
+
+			<-drainWaiting
+			synctest.Wait()
+			select {
+			case err := <-unpaired:
+				t.Fatalf("Unpair() returned (%v) while OnAuthExpired callback was still running", err)
+			default:
+			}
+
+			close(release)
+			synctest.Wait()
+			select {
+			case err := <-unpaired:
+				if err != nil {
+					t.Fatalf("Unpair() error = %v", err)
+				}
+			default:
+				t.Fatal("Unpair() did not return after callback finished")
+			}
+			st := a.GoogleStatus()
+			if st.AuthExpired || st.LastError != "" || st.ClientLoaded {
+				t.Fatalf("post-Unpair status corrupted: %+v", st)
+			}
 			statusMu.Lock()
-			statusCalls++
-			call := statusCalls
+			beforeSecond := statusCalls
 			statusMu.Unlock()
-			if call == 1 {
-				close(started)
-				<-release
+			if beforeSecond != 2 {
+				t.Fatalf("statusCalls = %d, want 2 (auth callback + Unpair)", beforeSecond)
 			}
-		}
-		a.bindClientAuthObserver(cli)
-
-		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
-			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
-		}
-		<-started
-
-		drainWaiting := make(chan struct{})
-		var drainOnce sync.Once
-		cli.SetOnAuthExpiredDrainHook(func() {
-			drainOnce.Do(func() { close(drainWaiting) })
+			if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+				t.Fatal("expected post-Unpair SetActiveSession() to fail with HTTP 401")
+			}
+			cli.SetOnAuthExpired(nil)
+			statusMu.Lock()
+			afterSecond := statusCalls
+			statusMu.Unlock()
+			if afterSecond != 2 {
+				t.Fatalf("post-Unpair 401 triggered extra status calls: got %d, want 2", afterSecond)
+			}
 		})
-
-		unpaired := make(chan error, 1)
-		go func() {
-			unpaired <- a.Unpair()
-		}()
-
-		select {
-		case <-drainWaiting:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for Unpair() to reach auth observer drain wait")
-		}
-		select {
-		case err := <-unpaired:
-			t.Fatalf("Unpair() returned (%v) while OnAuthExpired callback was still running", err)
-		default:
-		}
-
-		close(release)
-		select {
-		case err := <-unpaired:
-			if err != nil {
-				t.Fatalf("Unpair() error = %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for Unpair() after releasing callback")
-		}
-		st := a.GoogleStatus()
-		if st.AuthExpired || st.LastError != "" || st.ClientLoaded {
-			t.Fatalf("post-Unpair status corrupted: %+v", st)
-		}
-		statusMu.Lock()
-		beforeSecond := statusCalls
-		statusMu.Unlock()
-		if beforeSecond != 2 {
-			t.Fatalf("statusCalls = %d, want 2 (auth callback + Unpair)", beforeSecond)
-		}
-		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
-			t.Fatal("expected post-Unpair SetActiveSession() to fail with HTTP 401")
-		}
-		cli.SetOnAuthExpired(nil)
-		statusMu.Lock()
-		afterSecond := statusCalls
-		statusMu.Unlock()
-		if afterSecond != 2 {
-			t.Fatalf("post-Unpair 401 triggered extra status calls: got %d, want 2", afterSecond)
-		}
 	})
 
 	// Deterministically block inside OnStatusChange so Close() must wait for the running callback.
 	t.Run("Close waits for running callback", func(t *testing.T) {
-		a := &App{Logger: zerolog.Nop()}
-		cli := newTest401Client(t)
-		a.setClient(cli)
-		a.Connected.Store(true)
+		synctest.Test(t, func(t *testing.T) {
+			a := &App{Logger: zerolog.Nop()}
+			cli := newTest401Client(t)
+			a.setClient(cli)
+			a.Connected.Store(true)
 
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var statusCalls int
-		var statusMu sync.Mutex
-		a.OnStatusChange = func(bool) {
-			statusMu.Lock()
-			statusCalls++
-			call := statusCalls
-			statusMu.Unlock()
-			if call == 1 {
-				close(started)
-				<-release
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var statusCalls int
+			var statusMu sync.Mutex
+			a.OnStatusChange = func(bool) {
+				statusMu.Lock()
+				statusCalls++
+				call := statusCalls
+				statusMu.Unlock()
+				if call == 1 {
+					close(started)
+					<-release
+				}
 			}
-		}
-		a.bindClientAuthObserver(cli)
+			a.bindClientAuthObserver(cli)
 
-		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
-			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
-		}
-		<-started
+			if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+				t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+			}
+			<-started
 
-		drainWaiting := make(chan struct{})
-		var drainOnce sync.Once
-		cli.SetOnAuthExpiredDrainHook(func() {
-			drainOnce.Do(func() { close(drainWaiting) })
+			drainWaiting := make(chan struct{})
+			var drainOnce sync.Once
+			cli.SetOnAuthExpiredDrainHook(func() {
+				drainOnce.Do(func() { close(drainWaiting) })
+			})
+
+			closed := make(chan struct{})
+			go func() {
+				a.Close()
+				close(closed)
+			}()
+
+			<-drainWaiting
+			synctest.Wait()
+			select {
+			case <-closed:
+				t.Fatal("Close() returned while OnAuthExpired callback was still running")
+			default:
+			}
+
+			close(release)
+			synctest.Wait()
+			select {
+			case <-closed:
+			default:
+				t.Fatal("Close() did not return after callback finished")
+			}
+			if a.GetClient() != nil {
+				t.Fatal("expected Close() to clear App.Client")
+			}
+			statusMu.Lock()
+			beforeSecond := statusCalls
+			statusMu.Unlock()
+			if beforeSecond != 1 {
+				t.Fatalf("statusCalls = %d, want 1", beforeSecond)
+			}
+			if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+				t.Fatal("expected post-Close SetActiveSession() to fail with HTTP 401")
+			}
+			cli.SetOnAuthExpired(nil)
+			statusMu.Lock()
+			afterSecond := statusCalls
+			statusMu.Unlock()
+			if afterSecond != 1 {
+				t.Fatalf("post-Close 401 triggered extra status calls: got %d, want 1", afterSecond)
+			}
 		})
-
-		closed := make(chan struct{})
-		go func() {
-			a.Close()
-			close(closed)
-		}()
-
-		select {
-		case <-drainWaiting:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for Close() to reach auth observer drain wait")
-		}
-		select {
-		case <-closed:
-			t.Fatal("Close() returned while OnAuthExpired callback was still running")
-		default:
-		}
-
-		close(release)
-		select {
-		case <-closed:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for Close() after releasing callback")
-		}
-		if a.GetClient() != nil {
-			t.Fatal("expected Close() to clear App.Client")
-		}
-		statusMu.Lock()
-		beforeSecond := statusCalls
-		statusMu.Unlock()
-		if beforeSecond != 1 {
-			t.Fatalf("statusCalls = %d, want 1", beforeSecond)
-		}
-		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
-			t.Fatal("expected post-Close SetActiveSession() to fail with HTTP 401")
-		}
-		cli.SetOnAuthExpired(nil)
-		statusMu.Lock()
-		afterSecond := statusCalls
-		statusMu.Unlock()
-		if afterSecond != 1 {
-			t.Fatalf("post-Close 401 triggered extra status calls: got %d, want 1", afterSecond)
-		}
 	})
 
 	// Race stress loop for concurrent Unpair() vs SetActiveSession() 401.
@@ -829,104 +831,164 @@ func TestOnSessionInvalidWaitsForAuthObserverBeforeClearingClient(t *testing.T) 
 	if err := client.SaveSession(sessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
 		t.Fatalf("SaveSession(): %v", err)
 	}
-	cli := newTest401Client(t)
-	a := &App{Logger: zerolog.Nop(), SessionPath: sessionPath}
-	a.setClient(cli)
-	a.Connected.Store(true)
+	synctest.Test(t, func(t *testing.T) {
+		cli := newTest401Client(t)
+		a := &App{Logger: zerolog.Nop(), SessionPath: sessionPath}
+		a.setClient(cli)
+		a.Connected.Store(true)
 
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var statusMu sync.Mutex
-	var statusCalls int
-	a.OnStatusChange = func(bool) {
-		statusMu.Lock()
-		statusCalls++
-		call := statusCalls
-		statusMu.Unlock()
-		if call == 1 {
-			close(started)
-			<-release
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var statusMu sync.Mutex
+		var statusCalls int
+		a.OnStatusChange = func(bool) {
+			statusMu.Lock()
+			statusCalls++
+			call := statusCalls
+			statusMu.Unlock()
+			if call == 1 {
+				close(started)
+				<-release
+			}
 		}
-	}
-	a.EventHandler = &client.EventHandler{
-		SessionPath: sessionPath,
-		Client:      cli,
-		OnSessionInvalid: func() {
-			a.handleSessionInvalid(cli)
-		},
-	}
-	a.bindClientAuthObserver(cli)
+		a.EventHandler = &client.EventHandler{
+			SessionPath: sessionPath,
+			Client:      cli,
+			OnSessionInvalid: func() {
+				a.handleSessionInvalid(cli)
+			},
+		}
+		a.bindClientAuthObserver(cli)
 
-	if err := cli.GM.SetActiveSession(context.Background()); err == nil {
-		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
-	}
-	<-started
+		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		<-started
 
-	drainWaiting := make(chan struct{})
-	var drainOnce sync.Once
-	cli.SetOnAuthExpiredDrainHook(func() {
-		drainOnce.Do(func() { close(drainWaiting) })
+		drainWaiting := make(chan struct{})
+		var drainOnce sync.Once
+		cli.SetOnAuthExpiredDrainHook(func() {
+			drainOnce.Do(func() { close(drainWaiting) })
+		})
+
+		invalidDone := make(chan struct{})
+		go func() {
+			a.EventHandler.OnSessionInvalid()
+			close(invalidDone)
+		}()
+
+		// While OnSessionInvalid waits on SetOnAuthExpired(nil), a.GetClient() must
+		// still be non-nil so a concurrent Unpair() also waits on disconnectClient().
+		<-drainWaiting
+		synctest.Wait()
+		select {
+		case <-invalidDone:
+			t.Fatal("OnSessionInvalid returned while OnAuthExpired callback was still running")
+		default:
+		}
+		if a.GetClient() != cli {
+			t.Fatal("OnSessionInvalid cleared App.Client before draining OnAuthExpired callback")
+		}
+
+		unpairWaiting := make(chan struct{})
+		var unpairWaitOnce sync.Once
+		a.onDisconnectWait = func() {
+			unpairWaitOnce.Do(func() { close(unpairWaiting) })
+		}
+
+		unpairDone := make(chan error, 1)
+		go func() {
+			unpairDone <- a.Unpair()
+		}()
+		<-unpairWaiting
+		select {
+		case err := <-unpairDone:
+			t.Fatalf("Unpair() returned (%v) while OnSessionInvalid was still draining callback", err)
+		default:
+		}
+
+		close(release)
+		synctest.Wait()
+		select {
+		case <-invalidDone:
+		default:
+			t.Fatal("OnSessionInvalid did not return after callback finished")
+		}
+		select {
+		case err := <-unpairDone:
+			if err != nil {
+				t.Fatalf("Unpair() error = %v", err)
+			}
+		default:
+			t.Fatal("Unpair() did not return after OnSessionInvalid finished")
+		}
+		if st := a.GoogleStatus(); st.AuthExpired || st.ClientLoaded {
+			t.Fatalf("post-teardown status = %+v, want auth_expired=false and client_loaded=false", st)
+		}
 	})
+}
 
-	invalidDone := make(chan struct{})
-	go func() {
-		a.EventHandler.OnSessionInvalid()
-		close(invalidDone)
-	}()
+func TestGoogleGenerationSessionInvalidOutranksAuthExpired(t *testing.T) {
+	dir := t.TempDir()
+	authErr := errors.New("HTTP 401 Unauthorized")
 
-	// While OnSessionInvalid waits on SetOnAuthExpired(nil), a.GetClient() must
-	// still be non-nil so a concurrent Unpair() also waits on disconnectClient().
-	select {
-	case <-drainWaiting:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for OnSessionInvalid to reach auth observer drain wait")
+	// Sequential: AuthExpired after SessionInvalid must be ignored.
+	sessionPath := filepath.Join(dir, "seq.json")
+	if err := client.SaveSession(sessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession(): %v", err)
 	}
-	select {
-	case <-invalidDone:
-		t.Fatal("OnSessionInvalid returned while OnAuthExpired callback was still running")
-	default:
-	}
-	if a.GetClient() != cli {
-		t.Fatal("OnSessionInvalid cleared App.Client before draining OnAuthExpired callback")
+	a := &App{Logger: zerolog.Nop(), SessionPath: sessionPath}
+	cli := newTest401Client(t)
+	gen := a.BeginGoogleGeneration(cli)
+	gen.SessionInvalid()
+	gen.AuthExpired(authErr)
+	if st := a.GoogleStatus(); st.AuthExpired || st.LastError != "Google Messages session invalidated; pair again" {
+		t.Fatalf("AuthExpired overwrote SessionInvalid: %+v", st)
 	}
 
-	unpairWaiting := make(chan struct{})
-	var unpairWaitOnce sync.Once
-	a.onDisconnectWait = func() {
-		unpairWaitOnce.Do(func() { close(unpairWaiting) })
-	}
-
-	unpairDone := make(chan error, 1)
-	go func() {
-		unpairDone <- a.Unpair()
-	}()
-	select {
-	case <-unpairWaiting:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for Unpair() to block on disconnectMu")
-	}
-	select {
-	case err := <-unpairDone:
-		t.Fatalf("Unpair() returned (%v) while OnSessionInvalid was still draining callback", err)
-	default:
-	}
-
-	close(release)
-	select {
-	case <-invalidDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for OnSessionInvalid")
-	}
-	select {
-	case err := <-unpairDone:
-		if err != nil {
-			t.Fatalf("Unpair() error = %v", err)
+	// Concurrent: racing AuthExpired and SessionInvalid must never leave
+	// googleAuthExpired=true or the auth-expired error message after logout.
+	for i := 0; i < 50; i++ {
+		iterPath := filepath.Join(dir, fmt.Sprintf("race-%d.json", i))
+		if err := client.SaveSession(iterPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+			t.Fatalf("SaveSession(%d): %v", i, err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for Unpair()")
+		ra := &App{Logger: zerolog.Nop(), SessionPath: iterPath}
+		rcli := newTest401Client(t)
+		rgen := ra.BeginGoogleGeneration(rcli)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			rgen.AuthExpired(authErr)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			rgen.SessionInvalid()
+		}()
+		close(start)
+		wg.Wait()
+
+		if st := ra.GoogleStatus(); st.AuthExpired || st.LastError != "Google Messages session invalidated; pair again" {
+			t.Fatalf("iter %d: AuthExpired overwrote SessionInvalid: %+v", i, st)
+		}
 	}
-	if st := a.GoogleStatus(); st.AuthExpired || st.ClientLoaded {
-		t.Fatalf("post-teardown status = %+v, want auth_expired=false and client_loaded=false", st)
+}
+
+func TestLockDisconnectWithHookDoesNotDeadlockWhenUncontended(t *testing.T) {
+	a := &App{Logger: zerolog.Nop()}
+	hookCalled := false
+	a.onDisconnectWait = func() {
+		hookCalled = true
+	}
+	a.lockDisconnect()
+	a.disconnectMu.Unlock()
+	if hookCalled {
+		t.Fatal("onDisconnectWait called when disconnectMu was uncontended")
 	}
 }
 

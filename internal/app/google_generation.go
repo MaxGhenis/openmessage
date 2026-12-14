@@ -2,6 +2,7 @@ package app
 
 import (
 	"os"
+	"sync"
 
 	"github.com/maxghenis/openmessage/internal/client"
 )
@@ -15,6 +16,9 @@ type GoogleGeneration struct {
 	Handler *client.EventHandler
 	// history is fixed at birth (BeginGoogleGenerationWithHistory).
 	history GoogleHistoryIngress
+
+	mu          sync.Mutex
+	invalidated bool
 }
 
 // BeginGoogleGeneration installs a fresh legacy client for the unchanged
@@ -75,19 +79,32 @@ func (g *GoogleGeneration) current() bool {
 	return current
 }
 
+func (g *GoogleGeneration) lockIfActive() (*App, bool) {
+	if g == nil || g.app == nil {
+		return nil, false
+	}
+	g.mu.Lock()
+	if g.invalidated || !g.current() {
+		g.mu.Unlock()
+		return nil, false
+	}
+	return g.app, true
+}
+
 // Ready publishes compatibility status only after the adapter has observed a
 // real long-poll event. The Connected bit remains a UI/send-path projection;
 // it is never used by the supervisor as liveness evidence.
 func (g *GoogleGeneration) Ready() bool {
-	if !g.current() {
+	a, ok := g.lockIfActive()
+	if !ok {
 		return false
 	}
-	a := g.app
 	a.ClearGoogleRepairFlag()
 	a.googleAuthExpired.Store(false)
 	a.RecordGooglePhoneResponding(true)
 	a.Connected.Store(true)
 	a.setGoogleLastError("")
+	g.mu.Unlock()
 	a.emitStatusChange(true)
 	a.Logger.Info().Msg("Connected to Google Messages")
 	a.StartGoogleContactSync()
@@ -95,47 +112,55 @@ func (g *GoogleGeneration) Ready() bool {
 }
 
 func (g *GoogleGeneration) PhoneResponding(responding bool) {
-	if !g.current() {
+	a, ok := g.lockIfActive()
+	if !ok {
 		return
 	}
-	a := g.app
 	a.RecordGooglePhoneResponding(responding)
 	if !responding {
 		a.setGoogleLastError("Your phone isn't responding to OpenMessage right now; make sure it's on and online.")
 	} else {
 		a.clearGoogleLastErrorIf("Your phone isn't responding to OpenMessage right now; make sure it's on and online.")
 	}
-	a.emitStatusChange(a.Connected.Load())
+	connected := a.Connected.Load()
+	g.mu.Unlock()
+	a.emitStatusChange(connected)
 }
 
 func (g *GoogleGeneration) ConnectionLost() {
-	if !g.current() {
+	a, ok := g.lockIfActive()
+	if !ok {
 		return
 	}
-	a := g.app
 	a.Connected.Store(false)
 	a.setGoogleLastError("Google Messages connection lost; reconnecting…")
+	g.mu.Unlock()
 	a.emitStatusChange(false)
 	a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
 }
 
 func (g *GoogleGeneration) AuthExpired(err error) {
-	if !g.current() || !IsGoogleAuthExpiredError(err) {
+	if !IsGoogleAuthExpiredError(err) {
 		return
 	}
-	a := g.app
+	a, ok := g.lockIfActive()
+	if !ok {
+		return
+	}
 	a.Connected.Store(false)
 	a.googleAuthExpired.Store(true)
 	a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	g.mu.Unlock()
 	a.emitStatusChange(false)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
 }
 
 func (g *GoogleGeneration) SessionInvalid() {
-	if !g.current() {
+	a, ok := g.lockIfActive()
+	if !ok {
 		return
 	}
-	a := g.app
+	g.invalidated = true
 	a.Connected.Store(false)
 	a.googleAuthExpired.Store(false)
 	a.clientMu.Lock()
@@ -148,17 +173,19 @@ func (g *GoogleGeneration) SessionInvalid() {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}
 	a.setGoogleLastError("Google Messages session invalidated; pair again")
+	g.mu.Unlock()
 	a.emitStatusChange(false)
 	a.Logger.Warn().Msg("Disconnected from Google Messages")
 }
 
 func (g *GoogleGeneration) SyncInterrupted() {
-	if !g.current() {
+	a, ok := g.lockIfActive()
+	if !ok {
 		return
 	}
-	a := g.app
 	a.Connected.Store(false)
 	a.setGoogleLastError("Google Messages sync interrupted; reconnecting…")
+	g.mu.Unlock()
 	a.emitStatusChange(false)
 }
 

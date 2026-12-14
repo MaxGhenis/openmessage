@@ -912,13 +912,43 @@ func (l *supervisorLoop) beginProbe() {
 	l.publish()
 }
 
-func isClassifiedProbeFailure(failure OpError) bool {
+func classifiedProbeFailureRank(failure OpError) int {
 	switch failure.Class {
-	case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
-		return true
+	case FailureReauthRequired, FailureUnpaired:
+		return 3
+	case FailureUpgradeRequired, FailureMisconfigured, FailureUnsupported:
+		return 2
+	case FailureCredentialsExpired:
+		return 1
 	default:
-		return false
+		return 0
 	}
+}
+
+func isClassifiedProbeFailure(failure OpError) bool {
+	return classifiedProbeFailureRank(failure) > 0
+}
+
+// retireClassifiedProbeFailure retires the active run and still lets a
+// higher-precedence terminal completion (such as GaiaLoggedOut admitted before
+// or during Disconnect) outrank the probe failure.
+func (l *supervisorLoop) retireClassifiedProbeFailure(failure OpError) {
+	done := l.done
+	l.retireCurrent()
+	if done != nil {
+		select {
+		case err, ok := <-done:
+			if ok && err != nil {
+				doneFailure := classifyFailure(err, "run", "run_completed")
+				if classifiedProbeFailureRank(doneFailure) > classifiedProbeFailureRank(failure) {
+					l.routeFailure(doneFailure)
+					return
+				}
+			}
+		default:
+		}
+	}
+	l.routeFailure(failure)
 }
 
 func (l *supervisorLoop) handleProbeResult(result probeResult) {
@@ -941,8 +971,7 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 		if result.err != nil {
 			failure := classifyFailure(result.err, "probe", "probe_failed")
 			if isClassifiedProbeFailure(failure) {
-				l.retireCurrent()
-				l.routeFailure(failure)
+				l.retireClassifiedProbeFailure(failure)
 				return
 			}
 		}
@@ -956,8 +985,7 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	} else if result.err != nil {
 		failure := classifyFailure(result.err, "probe", "probe_failed")
 		if isClassifiedProbeFailure(failure) {
-			l.retireCurrent()
-			l.routeFailure(failure)
+			l.retireClassifiedProbeFailure(failure)
 			return
 		}
 		probeFailure = &failure

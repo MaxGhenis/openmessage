@@ -277,8 +277,7 @@ func (a *Adapter) Start(
 		failure := a.classifyTransportError(err, "connect", "connect_failed")
 		r.closeAdmission()
 		legacy.SetOnAuthExpired(nil)
-		transport.Disconnect()
-		r.closeLogoutAdmission()
+		r.disconnectAndCloseLogoutAdmission()
 		r.callbacks.Wait()
 		sticky := r.collectStickyTerminal()
 		if sticky != nil && stickyTerminalRank(*sticky) > stickyTerminalRank(failure) {
@@ -659,8 +658,7 @@ func (r *run) coordinate(ctx context.Context) {
 	if r.legacy != nil {
 		r.legacy.SetOnAuthExpired(nil)
 	}
-	r.transport.Disconnect()
-	r.closeLogoutAdmission()
+	r.disconnectAndCloseLogoutAdmission()
 	r.callbacks.Wait()
 	sticky := r.collectStickyTerminal()
 	if sticky != nil {
@@ -750,6 +748,11 @@ func (r *run) closeLogoutAdmission() {
 	r.admitting = false
 	r.admittingLogout = false
 	r.admissionMu.Unlock()
+}
+
+func (r *run) disconnectAndCloseLogoutAdmission() {
+	defer r.closeLogoutAdmission()
+	r.transport.Disconnect()
 }
 
 func (r *run) admitCallback() bool {

@@ -634,11 +634,14 @@ func (a *App) bindClientAuthObserver(cli *client.Client) {
 }
 
 func (a *App) lockDisconnect() {
-	if a.onDisconnectWait != nil && !a.disconnectMu.TryLock() {
-		a.onDisconnectWait()
+	if a.onDisconnectWait == nil {
 		a.disconnectMu.Lock()
 		return
 	}
+	if a.disconnectMu.TryLock() {
+		return
+	}
+	a.onDisconnectWait()
 	a.disconnectMu.Lock()
 }
 
@@ -663,12 +666,12 @@ func (a *App) handleSessionInvalid(cli *client.Client) {
 	a.lockDisconnect()
 	defer a.disconnectMu.Unlock()
 
-	a.Connected.Store(false)
-	a.googleAuthExpired.Store(false)
 	if cli != nil {
 		cli.SetOnAuthExpired(nil)
 		a.clearClient(cli)
 	}
+	a.Connected.Store(false)
+	a.googleAuthExpired.Store(false)
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}

@@ -4539,7 +4539,6 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		releaseFn := func() {
 			releaseOnce.Do(func() { close(release) })
 		}
-		t.Cleanup(releaseFn)
 		cli, err := client.NewFromSessionWithOptions(
 			&client.SessionData{AuthDataJSON: authDataJSON},
 			zerolog.Nop(),
@@ -4584,6 +4583,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
 		}))
 		defer ts.Close()
+		defer release()
 
 		respCh := make(chan *http.Response, 1)
 		errCh := make(chan error, 1)
@@ -4641,6 +4641,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
 		}))
 		defer ts.Close()
+		defer release()
 
 		var body bytes.Buffer
 		mw := multipart.NewWriter(&body)
@@ -4703,6 +4704,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 			BackfillPhone:         a.BackfillConversationByPhone,
 		}))
 		defer ts.Close()
+		defer release()
 
 		respCh := make(chan *http.Response, 1)
 		errCh := make(chan error, 1)

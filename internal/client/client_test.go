@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -373,69 +374,69 @@ func TestLibgmRequest401NotifiesSessionAuthObserver(t *testing.T) {
 }
 
 func TestSetOnAuthExpiredNilWaitsForInFlightCallback(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	cli, err := NewFromSessionWithOptions(
-		&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
-		zerolog.Nop(),
-		ClientOptions{
-			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
-				return &closeTrackingRoundTripper{
-					fn: func(req *http.Request) (*http.Response, error) {
-						return &http.Response{
-							StatusCode: http.StatusUnauthorized,
-							Status:     "401 Unauthorized",
-							Header:     http.Header{},
-							Body:       io.NopCloser(strings.NewReader("")),
-							Request:    req,
-						}, nil
-					},
-				}
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cli, err := NewFromSessionWithOptions(
+			&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+			zerolog.Nop(),
+			ClientOptions{
+				TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+					return &closeTrackingRoundTripper{
+						fn: func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusUnauthorized,
+								Status:     "401 Unauthorized",
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						},
+					}
+				},
+				OnAuthExpired: func(error) {
+					close(started)
+					<-release
+				},
 			},
-			OnAuthExpired: func(error) {
-				close(started)
-				<-release
-			},
-		},
-	)
-	if err != nil {
-		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
-	}
+		)
+		if err != nil {
+			t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+		}
 
-	if err := cli.GM.SetActiveSession(context.Background()); err == nil {
-		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
-	}
-	<-started
+		if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		<-started
 
-	drainWaiting := make(chan struct{})
-	var drainOnce sync.Once
-	cli.SetOnAuthExpiredDrainHook(func() {
-		drainOnce.Do(func() { close(drainWaiting) })
+		drainWaiting := make(chan struct{})
+		var drainOnce sync.Once
+		cli.SetOnAuthExpiredDrainHook(func() {
+			drainOnce.Do(func() { close(drainWaiting) })
+		})
+
+		cleared := make(chan struct{})
+		go func() {
+			cli.SetOnAuthExpired(nil)
+			close(cleared)
+		}()
+
+		<-drainWaiting
+		synctest.Wait()
+		select {
+		case <-cleared:
+			t.Fatal("SetOnAuthExpired(nil) returned while callback was still running")
+		default:
+		}
+
+		close(release)
+		synctest.Wait()
+		select {
+		case <-cleared:
+		default:
+			t.Fatal("SetOnAuthExpired(nil) did not return after callback finished")
+		}
 	})
-
-	cleared := make(chan struct{})
-	go func() {
-		cli.SetOnAuthExpired(nil)
-		close(cleared)
-	}()
-
-	select {
-	case <-drainWaiting:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for SetOnAuthExpired(nil) to reach drain wait")
-	}
-	select {
-	case <-cleared:
-		t.Fatal("SetOnAuthExpired(nil) returned while callback was still running")
-	default:
-	}
-
-	close(release)
-	select {
-	case <-cleared:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for SetOnAuthExpired(nil) after callback finished")
-	}
 }
 
 func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T) {
