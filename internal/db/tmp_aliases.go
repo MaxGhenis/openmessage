@@ -59,9 +59,16 @@ const (
 	pruneableExpiredTmpAliasPredicate = `(` + expiredTmpAliasPredicate + `)
 		AND NOT (
 			echoed_message_id = ''
-			AND EXISTS (
-				SELECT 1 FROM messages m
-				WHERE m.message_id = outgoing_tmp_aliases.local_message_id
+			AND (
+				EXISTS (
+					SELECT 1 FROM messages m
+					WHERE m.message_id = outgoing_tmp_aliases.local_message_id
+				)
+				OR EXISTS (
+					SELECT 1 FROM google_pending_texts p
+					WHERE p.tmp_id = outgoing_tmp_aliases.local_message_id
+						AND p.canonical_id = ''
+				)
 			)
 		)
 		AND NOT (
@@ -1403,6 +1410,10 @@ func (s *Store) resolveOutOfOrderGoogleEchoTx(tx *sql.Tx, m *Message, wireTmpID 
 				WHERE a.echoed_message_id = m.message_id
 					OR (a.echoed_message_id = '' AND a.local_message_id = m.message_id)
 			)
+			AND NOT EXISTS (
+				SELECT 1 FROM google_pending_texts p
+				WHERE p.canonical_id = m.message_id
+			)
 		ORDER BY m.timestamp_ms ASC, m.message_id ASC
 	`, m.ConversationID, m.MessageID, afterSeq, m.TimestampMS-tmpEchoLookbackMS, m.TimestampMS+tmpEchoLookaheadMS)
 	if qerr != nil {
@@ -1905,6 +1916,10 @@ func loadRepairTmpCandidateTx(tx *sql.Tx, messageID, conversationID string, isPl
 				WHERE a.echoed_message_id = m.message_id
 					OR (a.echoed_message_id = '' AND a.local_message_id = m.message_id)
 			)
+			AND NOT EXISTS (
+				SELECT 1 FROM google_pending_texts p
+				WHERE p.canonical_id = m.message_id
+			)
 		`
 	}
 	rows, err := tx.Query(`
@@ -1943,6 +1958,10 @@ func loadRepairCanonicalCandidatesByConvTx(tx *sql.Tx, convIDs []string) (map[st
 					SELECT 1 FROM outgoing_tmp_aliases a
 					WHERE a.echoed_message_id = m.message_id
 						OR (a.echoed_message_id = '' AND a.local_message_id = m.message_id)
+				)
+				AND NOT EXISTS (
+					SELECT 1 FROM google_pending_texts p
+					WHERE p.canonical_id = m.message_id
 				)
 			ORDER BY m.timestamp_ms ASC, m.message_id ASC
 		`, args...)

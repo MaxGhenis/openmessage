@@ -212,21 +212,47 @@ func (s *Store) storeGoogleMessageReconciled(m *Message, wireTmpID string, advan
 			if m.Body != "" && m.MediaID == "" && m.MimeType == "" {
 				match = pendingTmpID
 			}
-		} else if storedBody == "" && m.Body != "" && m.MediaID == "" && m.MimeType == "" {
-			at := m.TimestampMS
-			if at > 0 {
-				upper := at
-				if !exists {
-					upper = at + googlePendingTrailingClockMS
+		} else {
+			wasConfirmedText := exists && storedBody != "" && beforeMsg.MediaID == "" && beforeMsg.MimeType == "" &&
+				isConfirmedGoogleOutgoingStatus(beforeMsg.Status)
+			effBody := firstNonEmptyString(m.Body, storedBody)
+			effMediaID := m.MediaID
+			effMimeType := m.MimeType
+			effReplyTo := m.ReplyToID
+			effTS := m.TimestampMS
+			effStatus := m.Status
+			if exists {
+				effMediaID = firstNonEmptyString(m.MediaID, beforeMsg.MediaID)
+				effMimeType = firstNonEmptyString(m.MimeType, beforeMsg.MimeType)
+				effReplyTo = firstNonEmptyString(m.ReplyToID, beforeMsg.ReplyToID)
+				if effTS <= 0 {
+					effTS = beforeMsg.TimestampMS
 				}
-				// A replay of a content-bearing row is not a new echo. Pair
-				// identical, otherwise indistinguishable sends one-to-one in
-				// submission order, and never match a pre-staging history row.
+				effStatus = firstNonEmptyString(m.Status, beforeMsg.Status)
+			}
+			if !wasConfirmedText && effBody != "" && effMediaID == "" && effMimeType == "" &&
+				isConfirmedGoogleOutgoingStatus(effStatus) && effTS > 0 {
+				body = effBody
+				lower := effTS - tmpEchoLookaheadMS
+				upper := effTS
+				if !exists {
+					upper = effTS + GooglePendingTrailingClockMS
+				}
+				// A replay of an already-confirmed content-bearing row is not a
+				// new echo. Pair identical, otherwise indistinguishable sends
+				// one-to-one in submission order. Unseen rows allow up to five
+				// minutes of fast phone clock skew and two minutes of slow phone
+				// clock skew; existing rows reaching a confirmed status keep
+				// upper bounded at effTS so pre-staging rows cannot match.
 				err := tx.QueryRow(`SELECT tmp_id FROM google_pending_texts
 					WHERE conversation_id = ? AND body = ? AND reply_to_id = ? AND canonical_id = ''
 					AND started_at BETWEEN ? AND ?
-					ORDER BY started_at, rowid LIMIT 1`, m.ConversationID, m.Body, m.ReplyToID,
-					at-30000, upper).Scan(&match)
+					AND NOT EXISTS (
+						SELECT 1 FROM outgoing_tmp_aliases a
+						WHERE a.echoed_message_id = ?
+					)
+					ORDER BY started_at, rowid LIMIT 1`, m.ConversationID, effBody, effReplyTo,
+					lower, upper, m.MessageID).Scan(&match)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return nil, err
 				}
@@ -416,12 +442,21 @@ func reconcileTaggedGoogleEcho(tx *sql.Tx, m *Message, tmpID string) error {
 	var displaced string
 	err = tx.QueryRow(`SELECT p.tmp_id FROM google_pending_texts p
 		JOIN google_pending_inferred_echoes i ON i.canonical_id = p.canonical_id
-		WHERE p.canonical_id = ? AND p.conversation_id = ? AND p.reply_to_id = ?`,
-		m.MessageID, m.ConversationID, m.ReplyToID).Scan(&displaced)
+		WHERE p.canonical_id = ? AND p.tmp_id != ?`,
+		m.MessageID, tmpID).Scan(&displaced)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if displaced == "" {
+		// After a phone ID reset, an older exact receipt can own m.MessageID.
+		// Delete that settled receipt first so the new tagged receipt can claim it.
+		if _, err := tx.Exec(`DELETE FROM google_pending_texts
+			WHERE canonical_id = ? AND tmp_id != ?
+			AND NOT EXISTS (
+				SELECT 1 FROM google_pending_inferred_echoes i WHERE i.canonical_id = google_pending_texts.canonical_id
+			)`, m.MessageID, tmpID); err != nil {
+			return err
+		}
 		var claimed bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM google_pending_texts WHERE canonical_id = ?)`, m.MessageID).Scan(&claimed); err != nil || claimed {
 			return err
@@ -445,14 +480,33 @@ func reconcileTaggedGoogleEcho(tx *sql.Tx, m *Message, tmpID string) error {
 	if previous == "" {
 		return nil
 	}
-	_, err = tx.Exec(`UPDATE google_pending_texts AS p SET canonical_id = ?,
+	res, err := tx.Exec(`UPDATE google_pending_texts AS p SET canonical_id = ?,
 		body = CASE WHEN acknowledged = 1 THEN '' ELSE body END
-		WHERE tmp_id = (SELECT r.tmp_id FROM google_pending_texts r JOIN messages old ON old.message_id = ?
+		WHERE tmp_id = (SELECT r.tmp_id FROM google_pending_texts r
+			JOIN messages old ON old.message_id = ?
+			LEFT JOIN message_ingest_seq s ON s.message_id = old.message_id
 			WHERE r.tmp_id != ? AND r.conversation_id = old.conversation_id AND r.body = old.body
 			AND r.reply_to_id = old.reply_to_id AND r.canonical_id = ''
-			AND r.started_at BETWEEN old.timestamp_ms - 30000 AND old.timestamp_ms + ?
-			ORDER BY r.started_at, r.rowid LIMIT 1)`, previous, previous, tmpID, googlePendingTrailingClockMS)
-	return err
+			AND old.status IN `+confirmedGoogleOutgoingStatusSQL+`
+			AND r.started_at BETWEEN old.timestamp_ms - ? AND old.timestamp_ms + ?
+			AND NOT EXISTS (
+				SELECT 1 FROM outgoing_tmp_aliases a
+				WHERE a.local_message_id = r.tmp_id
+				AND (a.after_seq < 0 OR COALESCE(s.ingest_seq, 0) <= a.after_seq)
+			)
+			ORDER BY r.started_at, r.rowid LIMIT 1)`,
+		previous, previous, tmpID, tmpEchoLookaheadMS, GooglePendingTrailingClockMS)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		if _, err := tx.Exec(`DELETE FROM google_pending_inferred_echoes WHERE canonical_id = ?`, previous); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GoogleHistoryBoundary excludes echoes stored ahead of a gap so a later
@@ -478,8 +532,29 @@ func (s *Store) ClearGoogleHistoryGap(messageID string) error {
 const (
 	googleAckPendingStatus       = "GOOGLE_ACK_PENDING"
 	googlePendingCleanupAge      = 24 * time.Hour
-	googlePendingTrailingClockMS = int64(2 * 60 * 1000)
+	GooglePendingTrailingClockMS = int64(2 * 60 * 1000)
 )
+
+// ResolveGoogleTmpAlias maps a wire tmp_id to its local receipt/message ID when
+// an alias exists for the thread, or returns the trimmed wireTmpID unchanged.
+func (s *Store) ResolveGoogleTmpAlias(thread, wireTmpID string) (string, error) {
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	if wireTmpID == "" {
+		return "", nil
+	}
+	var localID, aliasConv string
+	err := s.db.QueryRow(`SELECT local_message_id, conversation_id FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, wireTmpID).Scan(&localID, &aliasConv)
+	if errors.Is(err, sql.ErrNoRows) {
+		return wireTmpID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(localID) != "" && (aliasConv == "" || aliasConv == thread) {
+		return strings.TrimSpace(localID), nil
+	}
+	return wireTmpID, nil
+}
 
 // LatestWebMessages reads the history page and acknowledged overlay in one
 // SQLite snapshot, so an echo racing a refresh cannot produce a gap or a
