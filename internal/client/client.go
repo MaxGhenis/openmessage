@@ -60,6 +60,7 @@ type authObserver struct {
 	triggered     bool
 	inFlight      int
 	idleCh        chan struct{}
+	onDrainWait   func()
 }
 
 func (o *authObserver) setOnAuthExpired(fn func(error)) {
@@ -69,14 +70,19 @@ func (o *authObserver) setOnAuthExpired(fn func(error)) {
 	o.mu.Lock()
 	o.onAuthExpired = fn
 	var waitCh chan struct{}
+	var onDrainWait func()
 	if fn == nil && o.inFlight > 0 {
 		if o.idleCh == nil {
 			o.idleCh = make(chan struct{})
 		}
 		waitCh = o.idleCh
+		onDrainWait = o.onDrainWait
 	}
 	o.mu.Unlock()
 	if waitCh != nil {
+		if onDrainWait != nil {
+			onDrainWait()
+		}
 		<-waitCh
 	}
 }
@@ -179,6 +185,17 @@ func (c *Client) SetOnAuthExpired(fn func(error)) {
 		return
 	}
 	c.authObserver.setOnAuthExpired(fn)
+}
+
+// SetOnAuthExpiredDrainHook installs an optional hook invoked right before
+// SetOnAuthExpired(nil) blocks waiting for an in-flight callback to return.
+func (c *Client) SetOnAuthExpiredDrainHook(fn func()) {
+	if c == nil || c.authObserver == nil {
+		return
+	}
+	c.authObserver.mu.Lock()
+	c.authObserver.onDrainWait = fn
+	c.authObserver.mu.Unlock()
 }
 
 func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, error) {

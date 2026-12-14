@@ -387,7 +387,7 @@ func TestLoggedOutOutranksCredentialRepairDuringProbeRetirement(t *testing.T) {
 	}
 
 	// 2. GaiaLoggedOut enters handleEvent (admitted!) and waits inside
-	// handleSessionInvalid on SetOnAuthExpired(nil) before classifying.
+	// GoogleGeneration.SessionInvalid on the shared authOnce before classifying.
 	go h.transport(0).emit(&events.GaiaLoggedOut{})
 	select {
 	case <-logoutInHandler:
@@ -454,6 +454,175 @@ func TestLoggedOutOutranksCredentialRepairDuringProbeRetirement(t *testing.T) {
 	}
 	if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
 		t.Fatalf("session file stat error = %v, want not exist after GaiaLoggedOut", err)
+	}
+}
+
+func TestLoggedOutOutranksCredentialRepairAfterObserverFinishes(t *testing.T) {
+	h := newRepairHealHarness(t)
+	if err := client.SaveSession(h.host.SessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	install401TransportClient(t, h)
+	h.start(t)
+
+	logoutEntered := make(chan struct{})
+	releaseLogout := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLogoutFn := func() {
+		releaseOnce.Do(func() { close(releaseLogout) })
+	}
+	defer releaseLogoutFn()
+
+	var logoutHookOnce sync.Once
+	origSessionInvalid := h.host.EventHandler.OnSessionInvalid
+	h.host.EventHandler.OnSessionInvalid = func() {
+		logoutHookOnce.Do(func() {
+			close(logoutEntered)
+			<-releaseLogout
+		})
+		if origSessionInvalid != nil {
+			origSessionInvalid()
+		}
+	}
+
+	ft0 := h.transport(0)
+	disconnectEntered := make(chan struct{})
+	var disconnectOnce sync.Once
+	ft0.mu.Lock()
+	ft0.onDisconnect = func() {
+		disconnectOnce.Do(func() { close(disconnectEntered) })
+	}
+	ft0.mu.Unlock()
+
+	// 1. Logout enters handleEvent (admitted) and pauses in OnSessionInvalid.
+	logoutDone := make(chan struct{})
+	go func() {
+		defer close(logoutDone)
+		ft0.emit(&events.GaiaLoggedOut{})
+	}()
+	select {
+	case <-logoutEntered:
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for GaiaLoggedOut to enter OnSessionInvalid")
+	}
+
+	// 2. Observer sees 401 and finishes completely: coordinate() chooses
+	// FailureCredentialsExpired from r.finish, drains SetOnAuthExpired(nil),
+	// and reaches Disconnect() / callbacks.Wait().
+	if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+	select {
+	case <-disconnectEntered:
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for coordinate() to choose expiry and reach Disconnect()")
+	}
+
+	// 3. Release logout so it deletes the session and records FailureReauthRequired.
+	releaseLogoutFn()
+	select {
+	case <-logoutDone:
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for GaiaLoggedOut handler to finish")
+	}
+
+	// 4. Result must be reauthentication with no credential repair.
+	blocked := h.awaitState(t, "blocked on explicit logout", func(snapshot bridge.Snapshot) bool {
+		return snapshot.State == bridge.StateBlocked
+	})
+	if blocked.ErrorClass != bridge.FailureReauthRequired || blocked.ErrorFingerprint != "google_gaia_logged_out" {
+		t.Fatalf("blocked = %+v, want reauth_required/google_gaia_logged_out", blocked)
+	}
+	select {
+	case unexpected := <-h.repairStarted:
+		t.Fatalf("unexpected credential repair after explicit logout: %+v", unexpected)
+	default:
+	}
+	if got := h.transportCount(); got != 1 {
+		t.Fatalf("generations started = %d, want 1", got)
+	}
+	if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
+		t.Fatalf("session file stat error = %v, want not exist after GaiaLoggedOut", err)
+	}
+	if h.host.GoogleStatus().AuthExpired {
+		t.Fatalf("status after GaiaLoggedOut = %+v, want AuthExpired=false", h.host.GoogleStatus())
+	}
+}
+
+func TestCurrentLogoutDeletesSessionAfterObserverClosesAdmission(t *testing.T) {
+	h := newRepairHealHarness(t)
+	if err := client.SaveSession(h.host.SessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	install401TransportClient(t, h)
+	h.start(t)
+
+	r := h.adapter.currentRun()
+	if r == nil {
+		t.Fatal("expected active generation 1 run")
+	}
+
+	disconnectEntered := make(chan struct{})
+	releaseDisconnect := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseDisconnectFn := func() {
+		releaseOnce.Do(func() { close(releaseDisconnect) })
+	}
+	defer releaseDisconnectFn()
+
+	ft0 := h.transport(0)
+	var disconnectOnce sync.Once
+	ft0.mu.Lock()
+	ft0.onDisconnect = func() {
+		disconnectOnce.Do(func() {
+			close(disconnectEntered)
+			<-releaseDisconnect
+		})
+	}
+	ft0.mu.Unlock()
+
+	// Background 401 observer fires first, closes normal admission via
+	// requestFinish, and coordinate() pauses in Disconnect().
+	if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+	select {
+	case <-disconnectEntered:
+	case <-time.After(repairHealTimeout):
+		t.Fatal("timed out waiting for coordinate() to enter Disconnect()")
+	}
+
+	r.admissionMu.Lock()
+	admitting := r.admitting
+	r.admissionMu.Unlock()
+	if admitting {
+		t.Fatal("expected normal callback admission to be closed after observer 401")
+	}
+
+	// An already-received GaiaLoggedOut entering handleEvent before Disconnect()
+	// finishes must still be admitted, delete the session, and block repair.
+	ft0.emit(&events.GaiaLoggedOut{})
+	releaseDisconnectFn()
+
+	blocked := h.awaitState(t, "blocked on explicit logout after background 401", func(snapshot bridge.Snapshot) bool {
+		return snapshot.State == bridge.StateBlocked
+	})
+	if blocked.ErrorClass != bridge.FailureReauthRequired || blocked.ErrorFingerprint != "google_gaia_logged_out" {
+		t.Fatalf("blocked = %+v, want reauth_required/google_gaia_logged_out", blocked)
+	}
+	select {
+	case unexpected := <-h.repairStarted:
+		t.Fatalf("unexpected credential repair after explicit logout: %+v", unexpected)
+	default:
+	}
+	if got := h.transportCount(); got != 1 {
+		t.Fatalf("generations started = %d, want 1", got)
+	}
+	if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
+		t.Fatalf("session file stat error = %v, want not exist after GaiaLoggedOut", err)
+	}
+	if h.host.GoogleStatus().AuthExpired {
+		t.Fatalf("status after GaiaLoggedOut = %+v, want AuthExpired=false", h.host.GoogleStatus())
 	}
 }
 
@@ -813,6 +982,55 @@ func TestStartRegistersAuthObserverBeforeConnectAndClearsOnError(t *testing.T) {
 			t.Fatalf("callbackCount = %d, want 1", got)
 		}
 	})
+
+	t.Run("Connect error after observer 401 publishes failure status once", func(t *testing.T) {
+		host := newTestApp(t)
+		var statusCalls atomic.Int32
+		host.OnStatusChange = func(connected bool) {
+			if !connected {
+				statusCalls.Add(1)
+			}
+		}
+		a := New("google-primary", host, func() bool { return true })
+		ft := &fakeTransport{}
+		a.newClient = func() (*client.Client, transportClient, error) {
+			legacy, err := client.NewFromSessionWithOptions(
+				&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+				zerolog.Nop(),
+				client.ClientOptions{
+					TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+						return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusUnauthorized,
+								Status:     "401 Unauthorized",
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						})
+					},
+				},
+			)
+			if err != nil {
+				t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+			}
+			return legacy, &connectHookTransport{
+				fakeTransport: ft,
+				onConnect: func(ctx context.Context) error {
+					_ = legacy.GM.SetActiveSession(ctx)
+					return errors.New("HTTP 401 Unauthorized")
+				},
+			}, nil
+		}
+
+		_, err := a.Start(context.Background(), bridge.StartRequest{AccountID: "google-primary", Generation: 1}, nil)
+		if err == nil {
+			t.Fatal("expected Start() error")
+		}
+		if got := statusCalls.Load(); got != 1 {
+			t.Fatalf("OnStatusChange(false) count = %d, want 1", got)
+		}
+	})
 }
 
 func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
@@ -853,7 +1071,7 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 			_ = startedRun.Stop(stopCtx)
 		}()
 
-		go ft.emit(&events.ListenRecovered{})
+		go ft.emit(&events.NoDataReceived{})
 		select {
 		case <-readyStarted:
 		case <-time.After(repairHealTimeout):
@@ -979,12 +1197,12 @@ func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
 		emitDone := make(chan struct{})
 		go func() {
 			defer close(emitDone)
-			ft.emit(&events.ListenRecovered{})
+			ft.emit(&events.NoDataReceived{})
 		}()
 		select {
 		case <-emitDone:
 		case <-time.After(repairHealTimeout):
-			t.Fatal("ListenRecovered blocked while OnStatusChange(false) paused (readyOnce not consumed before publishing)")
+			t.Fatal("NoDataReceived blocked while OnStatusChange(false) paused (readyOnce not consumed before publishing)")
 		}
 
 		statusMu.Lock()

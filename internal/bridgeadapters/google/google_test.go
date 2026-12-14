@@ -859,6 +859,7 @@ type fakeTransport struct {
 	handler       libgm.EventHandler
 	connectErr    error
 	disconnects   int
+	onDisconnect  func()
 	probeResponse chan *libgm.IncomingRPCMessage
 	probeErr      error
 	probes        int
@@ -875,7 +876,11 @@ func (f *fakeTransport) Connect(_ context.Context) error { return f.connectErr }
 func (f *fakeTransport) Disconnect() {
 	f.mu.Lock()
 	f.disconnects++
+	onDisconnect := f.onDisconnect
 	f.mu.Unlock()
+	if onDisconnect != nil {
+		onDisconnect()
+	}
 }
 
 func (f *fakeTransport) Probe(ctx context.Context) error {

@@ -407,6 +407,12 @@ func TestSetOnAuthExpiredNilWaitsForInFlightCallback(t *testing.T) {
 	}
 	<-started
 
+	drainWaiting := make(chan struct{})
+	var drainOnce sync.Once
+	cli.SetOnAuthExpiredDrainHook(func() {
+		drainOnce.Do(func() { close(drainWaiting) })
+	})
+
 	cleared := make(chan struct{})
 	go func() {
 		cli.SetOnAuthExpired(nil)
@@ -414,9 +420,14 @@ func TestSetOnAuthExpiredNilWaitsForInFlightCallback(t *testing.T) {
 	}()
 
 	select {
+	case <-drainWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SetOnAuthExpired(nil) to reach drain wait")
+	}
+	select {
 	case <-cleared:
 		t.Fatal("SetOnAuthExpired(nil) returned while callback was still running")
-	case <-time.After(25 * time.Millisecond):
+	default:
 	}
 
 	close(release)

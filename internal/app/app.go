@@ -131,6 +131,7 @@ func (p *BackfillProgress) snapshot() BackfillSnapshot {
 type App struct {
 	clientMu            sync.RWMutex
 	disconnectMu        sync.Mutex
+	onDisconnectWait    func() // test seam called only when disconnectMu is contended
 	Client              *client.Client
 	googleGeneration    *GoogleGeneration
 	Store               *db.Store
@@ -632,11 +633,20 @@ func (a *App) bindClientAuthObserver(cli *client.Client) {
 	})
 }
 
+func (a *App) lockDisconnect() {
+	if a.onDisconnectWait != nil && !a.disconnectMu.TryLock() {
+		a.onDisconnectWait()
+		a.disconnectMu.Lock()
+		return
+	}
+	a.disconnectMu.Lock()
+}
+
 // disconnectClient clears the active Google client, waits for any in-flight
 // auth-expiry callback on that client to finish, and disconnects its transport
 // so late callbacks cannot mutate post-teardown or next-client state.
 func (a *App) disconnectClient() {
-	a.disconnectMu.Lock()
+	a.lockDisconnect()
 	defer a.disconnectMu.Unlock()
 
 	a.clientMu.Lock()
@@ -650,10 +660,11 @@ func (a *App) disconnectClient() {
 }
 
 func (a *App) handleSessionInvalid(cli *client.Client) {
-	a.disconnectMu.Lock()
+	a.lockDisconnect()
 	defer a.disconnectMu.Unlock()
 
 	a.Connected.Store(false)
+	a.googleAuthExpired.Store(false)
 	if cli != nil {
 		cli.SetOnAuthExpired(nil)
 		a.clearClient(cli)

@@ -233,17 +233,18 @@ func (a *Adapter) Start(
 		}
 	}
 	r := &run{
-		adapter:   a,
-		request:   req,
-		sink:      sink,
-		legacy:    legacy,
-		transport: transport,
-		ready:     make(chan struct{}),
-		done:      make(chan error, 1),
-		stopped:   make(chan struct{}),
-		finish:    make(chan error, 1),
-		activity:  make(chan struct{}),
-		admitting: true,
+		adapter:         a,
+		request:         req,
+		sink:            sink,
+		legacy:          legacy,
+		transport:       transport,
+		ready:           make(chan struct{}),
+		done:            make(chan error, 1),
+		stopped:         make(chan struct{}),
+		finish:          make(chan error, 1),
+		activity:        make(chan struct{}),
+		admitting:       true,
+		admittingLogout: true,
 	}
 	// Catch-ups that fetch with this generation's client hand their history to
 	// this run, which commits it under this generation's fence.
@@ -277,12 +278,15 @@ func (a *Adapter) Start(
 		r.closeAdmission()
 		legacy.SetOnAuthExpired(nil)
 		transport.Disconnect()
+		r.closeLogoutAdmission()
 		r.callbacks.Wait()
 		sticky := r.collectStickyTerminal()
 		if sticky != nil && stickyTerminalRank(*sticky) > stickyTerminalRank(failure) {
 			failure = *sticky
 		}
-		r.applyFailureStatus(failure)
+		if !r.alreadyPublishedStatus(failure) {
+			r.applyFailureStatus(failure)
+		}
 		generation.Release()
 		a.clearCurrent(r)
 		return nil, failure
@@ -500,11 +504,14 @@ type run struct {
 	terminalMu               sync.Mutex
 	terminalFailure          *bridge.OpError
 	terminalCollected        bool
+	publishedStatus          bool
+	publishedStatusRank      int
 	beforeApplyFailureStatus func()
 
-	admissionMu sync.Mutex
-	admitting   bool
-	callbacks   sync.WaitGroup
+	admissionMu     sync.Mutex
+	admitting       bool
+	admittingLogout bool
+	callbacks       sync.WaitGroup
 
 	activityMu         sync.Mutex
 	activity           chan struct{}
@@ -653,6 +660,7 @@ func (r *run) coordinate(ctx context.Context) {
 		r.legacy.SetOnAuthExpired(nil)
 	}
 	r.transport.Disconnect()
+	r.closeLogoutAdmission()
 	r.callbacks.Wait()
 	sticky := r.collectStickyTerminal()
 	if sticky != nil {
@@ -737,6 +745,13 @@ func (r *run) closeAdmission() {
 	r.admissionMu.Unlock()
 }
 
+func (r *run) closeLogoutAdmission() {
+	r.admissionMu.Lock()
+	r.admitting = false
+	r.admittingLogout = false
+	r.admissionMu.Unlock()
+}
+
 func (r *run) admitCallback() bool {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
@@ -747,8 +762,23 @@ func (r *run) admitCallback() bool {
 	return true
 }
 
+// admitEvent admits regular transport events while the run is admitting, and
+// still lets a current-generation GaiaLoggedOut through after normal admission
+// closes (e.g. from an unrelated background 401 observer) until Disconnect
+// returns and logout admission closes before callbacks.Wait().
+func (r *run) admitEvent(evt any) bool {
+	_, isLogout := evt.(*events.GaiaLoggedOut)
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+	if !r.admitting && !(isLogout && r.admittingLogout) {
+		return false
+	}
+	r.callbacks.Add(1)
+	return true
+}
+
 func (r *run) handleEvent(evt any) {
-	if !r.admitCallback() {
+	if !r.admitEvent(evt) {
 		return
 	}
 	defer r.callbacks.Done()
@@ -972,11 +1002,25 @@ func (r *run) classifyEvent(evt any) (bridge.OpError, bool) {
 	return bridge.OpError{}, false
 }
 
+func (r *run) alreadyPublishedStatus(failure bridge.OpError) bool {
+	rank := stickyTerminalRank(failure)
+	r.terminalMu.Lock()
+	defer r.terminalMu.Unlock()
+	return r.publishedStatus && r.publishedStatusRank >= rank
+}
+
 func (r *run) applyFailureStatus(failure bridge.OpError) {
 	// Consume readyOnce before publishing terminal auth/failure status so a
 	// readiness event admitted concurrently cannot run Ready() afterward (and
 	// any Ready() already running finishes before AuthExpired takes effect).
 	r.readyOnce.Do(func() {})
+	rank := stickyTerminalRank(failure)
+	r.terminalMu.Lock()
+	r.publishedStatus = true
+	if rank > r.publishedStatusRank {
+		r.publishedStatusRank = rank
+	}
+	r.terminalMu.Unlock()
 	switch failure.Class {
 	case bridge.FailureCredentialsExpired:
 		r.generation.AuthExpired(failure.Cause)

@@ -669,15 +669,26 @@ func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
 		}
 		<-started
 
+		drainWaiting := make(chan struct{})
+		var drainOnce sync.Once
+		cli.SetOnAuthExpiredDrainHook(func() {
+			drainOnce.Do(func() { close(drainWaiting) })
+		})
+
 		unpaired := make(chan error, 1)
 		go func() {
 			unpaired <- a.Unpair()
 		}()
 
 		select {
+		case <-drainWaiting:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for Unpair() to reach auth observer drain wait")
+		}
+		select {
 		case err := <-unpaired:
 			t.Fatalf("Unpair() returned (%v) while OnAuthExpired callback was still running", err)
-		case <-time.After(25 * time.Millisecond):
+		default:
 		}
 
 		close(release)
@@ -739,6 +750,12 @@ func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
 		}
 		<-started
 
+		drainWaiting := make(chan struct{})
+		var drainOnce sync.Once
+		cli.SetOnAuthExpiredDrainHook(func() {
+			drainOnce.Do(func() { close(drainWaiting) })
+		})
+
 		closed := make(chan struct{})
 		go func() {
 			a.Close()
@@ -746,9 +763,14 @@ func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
 		}()
 
 		select {
+		case <-drainWaiting:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for Close() to reach auth observer drain wait")
+		}
+		select {
 		case <-closed:
 			t.Fatal("Close() returned while OnAuthExpired callback was still running")
-		case <-time.After(25 * time.Millisecond):
+		default:
 		}
 
 		close(release)
@@ -840,6 +862,12 @@ func TestOnSessionInvalidWaitsForAuthObserverBeforeClearingClient(t *testing.T) 
 	}
 	<-started
 
+	drainWaiting := make(chan struct{})
+	var drainOnce sync.Once
+	cli.SetOnAuthExpiredDrainHook(func() {
+		drainOnce.Do(func() { close(drainWaiting) })
+	})
+
 	invalidDone := make(chan struct{})
 	go func() {
 		a.EventHandler.OnSessionInvalid()
@@ -849,12 +877,23 @@ func TestOnSessionInvalidWaitsForAuthObserverBeforeClearingClient(t *testing.T) 
 	// While OnSessionInvalid waits on SetOnAuthExpired(nil), a.GetClient() must
 	// still be non-nil so a concurrent Unpair() also waits on disconnectClient().
 	select {
+	case <-drainWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnSessionInvalid to reach auth observer drain wait")
+	}
+	select {
 	case <-invalidDone:
 		t.Fatal("OnSessionInvalid returned while OnAuthExpired callback was still running")
-	case <-time.After(25 * time.Millisecond):
+	default:
 	}
 	if a.GetClient() != cli {
 		t.Fatal("OnSessionInvalid cleared App.Client before draining OnAuthExpired callback")
+	}
+
+	unpairWaiting := make(chan struct{})
+	var unpairWaitOnce sync.Once
+	a.onDisconnectWait = func() {
+		unpairWaitOnce.Do(func() { close(unpairWaiting) })
 	}
 
 	unpairDone := make(chan error, 1)
@@ -862,9 +901,14 @@ func TestOnSessionInvalidWaitsForAuthObserverBeforeClearingClient(t *testing.T) 
 		unpairDone <- a.Unpair()
 	}()
 	select {
+	case <-unpairWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Unpair() to block on disconnectMu")
+	}
+	select {
 	case err := <-unpairDone:
 		t.Fatalf("Unpair() returned (%v) while OnSessionInvalid was still draining callback", err)
-	case <-time.After(25 * time.Millisecond):
+	default:
 	}
 
 	close(release)
@@ -1175,6 +1219,12 @@ func TestConcurrentDisconnectClientWaitsForFirstObserverDrain(t *testing.T) {
 	}
 	<-started
 
+	drainWaiting := make(chan struct{})
+	var drainOnce sync.Once
+	cli.SetOnAuthExpiredDrainHook(func() {
+		drainOnce.Do(func() { close(drainWaiting) })
+	})
+
 	firstDone := make(chan struct{})
 	go func() {
 		a.disconnectClient()
@@ -1190,6 +1240,17 @@ func TestConcurrentDisconnectClientWaitsForFirstObserverDrain(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	select {
+	case <-drainWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first disconnectClient() to reach auth observer drain wait")
+	}
+
+	secondWaiting := make(chan struct{})
+	var secondWaitOnce sync.Once
+	a.onDisconnectWait = func() {
+		secondWaitOnce.Do(func() { close(secondWaiting) })
+	}
 
 	secondDone := make(chan struct{})
 	go func() {
@@ -1198,9 +1259,14 @@ func TestConcurrentDisconnectClientWaitsForFirstObserverDrain(t *testing.T) {
 	}()
 
 	select {
+	case <-secondWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second teardown (Close) to block on disconnectMu")
+	}
+	select {
 	case <-secondDone:
 		t.Fatal("second teardown (Close) returned before first disconnectClient() finished draining observer")
-	case <-time.After(30 * time.Millisecond):
+	default:
 	}
 
 	close(release)

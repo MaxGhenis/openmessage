@@ -4530,11 +4530,16 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		t.Fatalf("json.Marshal(NewAuthData): %v", err)
 	}
 
-	newStaleBlockingClient := func(t *testing.T) (*client.Client, <-chan struct{}, chan struct{}) {
+	newStaleBlockingClient := func(t *testing.T) (*client.Client, <-chan struct{}, func()) {
 		t.Helper()
 		started := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
+		var releaseOnce sync.Once
+		releaseFn := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		t.Cleanup(releaseFn)
 		cli, err := client.NewFromSessionWithOptions(
 			&client.SessionData{AuthDataJSON: authDataJSON},
 			zerolog.Nop(),
@@ -4557,7 +4562,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFromSessionWithOptions(): %v", err)
 		}
-		return cli, started, release
+		return cli, started, releaseFn
 	}
 
 	t.Run("new-conversation stale lookup 401 does not expire current client", func(t *testing.T) {
@@ -4595,7 +4600,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		}
 		a.BeginGoogleGeneration(currentCli)
 		a.Connected.Store(true)
-		close(release)
+		release()
 
 		if err := <-errCh; err != nil {
 			t.Fatalf("POST /api/new-conversation error: %v", err)
@@ -4662,7 +4667,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		}
 		a.BeginGoogleGeneration(currentCli)
 		a.Connected.Store(true)
-		close(release)
+		release()
 
 		if err := <-errCh; err != nil {
 			t.Fatalf("POST /api/send-media error: %v", err)
@@ -4714,7 +4719,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		}
 		a.BeginGoogleGeneration(currentCli)
 		a.Connected.Store(true)
-		close(release)
+		release()
 
 		if err := <-errCh; err != nil {
 			t.Fatalf("POST /api/backfill/phone error: %v", err)

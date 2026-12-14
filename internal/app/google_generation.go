@@ -137,6 +137,7 @@ func (g *GoogleGeneration) SessionInvalid() {
 	}
 	a := g.app
 	a.Connected.Store(false)
+	a.googleAuthExpired.Store(false)
 	a.clientMu.Lock()
 	if a.googleGeneration == g && a.Client == g.Client {
 		a.Client = nil
