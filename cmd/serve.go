@@ -759,6 +759,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 
 	httpEnabled := opts.web || opts.mcpSSE
+	var shutdown <-chan struct{}
 	if httpEnabled {
 		controlAuth, err := web.NewControlAuth(a.DataDir, logger)
 		if err != nil {
@@ -813,15 +814,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,
 				DownloadWhatsAppMedia:               a.DownloadWhatsAppMedia,
-				DownloadWhatsAppMediaContext:        a.DownloadWhatsAppMediaContext,
 				DownloadSignalMedia:                 a.DownloadSignalMedia,
-				DownloadSignalMediaContext:          a.DownloadSignalMediaContext,
 				StartDeepBackfill:                   a.StartDeepBackfill,
 				StartWindowBackfill:                 a.StartGoogleWindowBackfill,
 				BackfillStatus:                      func() any { return a.GetBackfillProgress() },
 				BackfillPhone:                       a.BackfillConversationByPhone,
 				SyncGoogleContacts:                  a.SyncGoogleContacts,
-				MediaCompatCacheDir:                 filepath.Join(a.DataDir, "video-compat"),
 			})
 		} else {
 			httpHandler = web.ProtectLocalControl(controlAuth.Handler(mcpHTTPHandler))
@@ -840,6 +838,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			IdleTimeout:       120 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 		}
+		var stop func()
+		shutdown, stop = bindHTTPShutdown(srv)
+		defer stop()
 		go func() {
 			if opts.web {
 				logger.Info().Str("addr", listenAddr).Msg("Web UI available at " + baseURL)
@@ -848,7 +849,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			if opts.mcpSSE {
 				logger.Info().Str("addr", listenAddr).Msg("MCP SSE available at " + baseURL + "/mcp/sse")
 			}
-			if err := srv.Serve(ln); err != nil {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error().Err(err).Msg("HTTP server error")
 			}
 		}()
@@ -882,11 +883,19 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 
 	// Block until signal
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	<-shutdown
 	logger.Info().Msg("Shutting down")
 	return nil
+}
+
+func bindHTTPShutdown(srv *http.Server) (<-chan struct{}, func()) {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
+	return ctx.Done(), func() {
+		stop()
+		srv.Close() // Unblock stalled writes before waiting for the encoder.
+		web.WaitForVideoConversion()
+	}
 }
 
 // clientProbeTimeout bounds the startup daemon probe in MCP client mode so a

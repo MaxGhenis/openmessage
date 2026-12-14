@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
@@ -162,9 +164,7 @@ type APIOptions struct {
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
-	DownloadWhatsAppMediaContext        func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error)
 	DownloadSignalMedia                 func(msg *db.Message) ([]byte, string, error)
-	DownloadSignalMediaContext          func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error)
 	StartDeepBackfill                   func() bool
 	// StartWindowBackfill re-fetches every Google message from the given time
 	// onward (POST /api/backfill with {"since": ...}); false means busy.
@@ -181,10 +181,6 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
-
-	// MediaCompatCacheDir overrides where video compatibility transcodes are
-	// cached on disk. Empty uses a private temporary directory created lazily.
-	MediaCompatCacheDir string
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -253,8 +249,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		reads = store
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
-	videoCompat := media.NewVideoCompatCache(opts.MediaCompatCacheDir)
-	v1.videoCompat = videoCompat
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -2250,6 +2244,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(logger.WithContext(r.Context()))
 		msgID := strings.TrimPrefix(r.URL.Path, "/api/media/")
 		if msgID == "" {
 			httpError(w, "message_id required", 400)
@@ -2261,7 +2256,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return
 			}
 			messageID, ordinal := parseV2MediaID(msgID)
-			if err := writeV2MessageMediaResponse(r, w, opts.V2, videoCompat, messageID, ordinal); err != nil {
+			if err := writeV2MessageMediaResponse(r, w, opts.V2, messageID, ordinal); err != nil {
 				writeMediaError(w, err)
 			}
 			return
@@ -2280,151 +2275,66 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 media not available", 404)
 				return
 			}
-			if err := serveV2BlobWithCompat(w, r, videoCompat, opts.V2.Blobs, msg); err != nil {
+			if err := writeV2BlobMediaResponse(w, r, opts.V2.Blobs, msg); err != nil {
 				httpError(w, "v2 media not available", 404)
 			}
 			return
 		}
 		if msg.SourcePlatform == "whatsapp" || strings.HasPrefix(msg.MessageID, "whatsapp:") || strings.HasPrefix(msg.MediaID, "wa:") {
-			if opts.DownloadWhatsAppMediaContext == nil && opts.DownloadWhatsAppMedia == nil {
+			if opts.DownloadWhatsAppMedia == nil {
 				httpError(w, "whatsapp media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, _ bool) (legacyMediaFetchResult, error) {
-				if err := fetchCtx.Err(); err != nil {
-					return legacyMediaFetchResult{}, err
-				}
-				var (
-					data     []byte
-					mimeType string
-					err      error
-				)
-				if opts.DownloadWhatsAppMediaContext != nil {
-					data, mimeType, err = opts.DownloadWhatsAppMediaContext(fetchCtx, msg, maxBytes)
-				} else {
-					data, mimeType, err = opts.DownloadWhatsAppMedia(msg)
-				}
-				if err != nil {
-					if errors.Is(err, media.ErrTooLarge) {
-						return legacyMediaFetchResult{}, media.ErrTooLarge
-					}
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-						return legacyMediaFetchResult{}, err
-					}
-					return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
-				}
-				if err := fetchCtx.Err(); err != nil {
-					return legacyMediaFetchResult{}, err
-				}
-				if maxBytes > 0 && int64(len(data)) > maxBytes {
-					return legacyMediaFetchResult{}, media.ErrTooLarge
-				}
-				return legacyMediaFetchResult{data: data, mimeType: mimeType}, nil
-			}, nil)
+			data, mimeType, err := opts.DownloadWhatsAppMedia(msg)
+			if err != nil {
+				httpError(w, err.Error(), 502)
+				return
+			}
+			if mimeType == "" {
+				mimeType = msg.MimeType
+			}
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
-			if opts.DownloadSignalMediaContext == nil && opts.DownloadSignalMedia == nil {
+			if opts.DownloadSignalMedia == nil {
 				httpError(w, "signal media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
-				if err := fetchCtx.Err(); err != nil {
-					return legacyMediaFetchResult{}, err
-				}
-				// Signal JSON-RPC getAttachment transfers the full reply regardless of
-				// maxBytes, so in compat=auto bypass the input cap to avoid repeating the RPC.
-				effectiveMax := maxBytes
-				if allowOversize {
-					effectiveMax = -1
-				}
-				var (
-					data     []byte
-					mimeType string
-					err      error
-				)
-				if opts.DownloadSignalMediaContext != nil {
-					data, mimeType, err = opts.DownloadSignalMediaContext(fetchCtx, msg, effectiveMax)
-				} else {
-					data, mimeType, err = opts.DownloadSignalMedia(msg)
-				}
-				if err != nil {
-					if errors.Is(err, media.ErrTooLarge) {
-						return legacyMediaFetchResult{}, media.ErrTooLarge
-					}
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-						return legacyMediaFetchResult{}, err
-					}
-					return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
-				}
-				if err := fetchCtx.Err(); err != nil {
-					return legacyMediaFetchResult{}, err
-				}
-				if effectiveMax > 0 && int64(len(data)) > effectiveMax {
-					return legacyMediaFetchResult{}, media.ErrTooLarge
-				}
-				return legacyMediaFetchResult{data: data, mimeType: mimeType}, nil
-			}, nil)
-			return
-		}
-		openGMStream := func(streamCtx context.Context) (io.ReadCloser, int, string) {
-			cli := getClient()
-			if cli == nil {
-				return nil, 503, app.ErrNotConnected
-			}
-			key, err := hex.DecodeString(msg.DecryptionKey)
+			data, mimeType, err := opts.DownloadSignalMedia(msg)
 			if err != nil {
-				return nil, 500, "invalid decryption key"
-			}
-			rc, err := cli.GM.DownloadMedia(streamCtx, msg.MediaID, key)
-			if err != nil {
-				markGoogleAuthExpired(err)
-				return nil, 502, googleAPIErrorMessage("download media", err)
-			}
-			return rc, 0, ""
-		}
-		serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, allowOversizeStream bool) (legacyMediaFetchResult, error) {
-			rc, status, msgErr := openGMStream(fetchCtx)
-			if status != 0 {
-				return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: status, msg: msgErr}
-			}
-			var reader io.Reader = rc
-			if maxBytes > 0 {
-				reader = io.LimitReader(rc, maxBytes+1)
-			}
-			data, err := io.ReadAll(reader)
-			if err != nil {
-				_ = rc.Close()
-				markGoogleAuthExpired(err)
-				return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: 502, msg: googleAPIErrorMessage("download media", err)}
-			}
-			if maxBytes > 0 && int64(len(data)) > maxBytes {
-				if allowOversizeStream {
-					// Return prefix + already-open stream without discarding read bytes
-					// or reopening cli.GM.DownloadMedia.
-					return legacyMediaFetchResult{
-						data:           data,
-						oversizeStream: rc,
-						mimeType:       msg.MimeType,
-					}, nil
-				}
-				_ = rc.Close()
-				return legacyMediaFetchResult{}, media.ErrTooLarge
-			}
-			_ = rc.Close()
-			return legacyMediaFetchResult{data: data, mimeType: msg.MimeType}, nil
-		}, func(w http.ResponseWriter, r *http.Request, onSpoolDone func()) {
-			rc, status, msgErr := openGMStream(r.Context())
-			if status != 0 {
-				if onSpoolDone != nil {
-					onSpoolDone()
-				}
-				httpError(w, msgErr, status)
+				httpError(w, err.Error(), 502)
 				return
 			}
-			defer rc.Close()
-			serveSeekableOversizeStream(w, r, nil, rc, msg.MimeType, onSpoolDone)
-		})
+			if mimeType == "" {
+				mimeType = msg.MimeType
+			}
+			writeMediaResponse(w, r, data, "", mimeType)
+			return
+		}
+		cli := getClient()
+		if cli == nil {
+			httpError(w, app.ErrNotConnected, 503)
+			return
+		}
+		// Decode hex decryption key
+		key, err := hex.DecodeString(msg.DecryptionKey)
+		if err != nil {
+			httpError(w, "invalid decryption key", 500)
+			return
+		}
+		rc, err := cli.GM.DownloadMedia(r.Context(), msg.MediaID, key)
+		var data []byte
+		if err == nil {
+			data, err = io.ReadAll(rc)
+			rc.Close()
+		}
+		if err != nil {
+			markGoogleAuthExpired(err)
+			httpError(w, googleAPIErrorMessage("download media", err), 502)
+			return
+		}
+		writeMediaResponse(w, r, data, "", msg.MimeType)
 	})
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
@@ -4178,7 +4088,6 @@ func writeV2MessageMediaResponse(
 	r *http.Request,
 	w http.ResponseWriter,
 	v2 *V2Options,
-	compatCache *media.VideoCompatCache,
 	messageID string,
 	ordinal int64,
 ) error {
@@ -4199,9 +4108,13 @@ func writeV2MessageMediaResponse(
 	if err != nil {
 		return err
 	}
-	return serveV2DescriptorWithCompat(w, r, compatCache, func() (io.ReadCloser, error) {
-		return v2.Media.Open(descriptor.Ref)
-	}, descriptor)
+	reader, err := v2.Media.Open(descriptor.Ref)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	writeDescriptorMediaResponse(w, r, reader, descriptor)
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -4261,6 +4174,79 @@ func setMediaSecurityHeaders(
 	)
 }
 
+var videoSlot sync.Mutex
+var maxConvertedVideoBytes int64 = 400 << 20
+var videoTimeout = func(size int64) time.Duration {
+	return min(15*time.Minute, max(2*time.Minute, time.Duration(size>>20)*5*time.Second))
+}
+
+// WaitForVideoConversion joins the request after serve cancels its base context.
+func WaitForVideoConversion() {
+	videoSlot.Lock()
+	videoSlot.Unlock()
+}
+
+func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) error {
+	w.Header().Del("ETag")
+	w.Header().Del(importSHA256Header)
+	w.Header().Del("Content-Disposition")
+	w.Header().Set("Cache-Control", "no-store")
+	if !videoSlot.TryLock() {
+		httpError(w, "another video is converting", 503)
+		return nil
+	}
+	defer videoSlot.Unlock()
+	size, endErr := src.Seek(0, io.SeekEnd)
+	_, rewindErr := src.Seek(0, io.SeekStart)
+	if err := errors.Join(r.Context().Err(), endErr, rewindErr); err != nil {
+		return err
+	}
+	if size > 200<<20 {
+		httpError(w, "video exceeds 200 MiB", 413)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), videoTimeout(size))
+	defer cancel()
+	dir, err := os.MkdirTemp("", "openmessage-video-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	input, err := os.CreateTemp(dir, "input-*")
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyN(input, src, size)
+	if err = errors.Join(err, input.Close()); err != nil {
+		return err
+	}
+	output, err := os.CreateTemp(dir, "output-*")
+	if err != nil {
+		return err
+	}
+	defer output.Close()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+		"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav",
+		"-i", input.Name(), "-map", "0:V:0", "-map", "0:a:0?",
+		"-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-movflags", "+faststart", "-fs", strconv.FormatInt(maxConvertedVideoBytes, 10), "-f", "mp4", output.Name())
+	runErr := cmd.Run()
+	info, statErr := output.Stat()
+	if statErr == nil && info.Size() >= maxConvertedVideoBytes {
+		httpError(w, "converted video too large", 413)
+		return nil
+	}
+	if err := errors.Join(runErr, statErr); err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
+	http.ServeContent(w, prepareMediaRangeRequest(r, output, info.Size()), "", time.Time{}, output)
+	return nil
+}
+
 func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
 	if r == nil {
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -4268,6 +4254,16 @@ func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeek
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
 		_, _ = io.Copy(w, rs)
+		return
+	}
+	if r.Pattern == "/api/media/" && r.Method == http.MethodGet && strings.HasPrefix(w.Header().Get("Content-Type"), "video/") &&
+		r.URL.Query().Get("compat") == "h264" && !requestForcesDownload(r) {
+		if err := convertVideo(w, r, rs); errors.Is(err, exec.ErrNotFound) {
+			httpError(w, "ffmpeg unavailable", 501)
+		} else if err != nil {
+			zerolog.Ctx(r.Context()).Error().Err(err).Msg("Video conversion failed")
+			httpError(w, "video conversion failed", 500)
+		}
 		return
 	}
 	req := prepareMediaRangeRequest(r, rs, size)
@@ -4447,13 +4443,9 @@ func resolveDownloadDisposition(
 // nosniff, a sandbox CSP, and same-origin CORP apply to every media response as
 // defense in depth. This is the single choke point for /api/media/ serving.
 func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
-	writeMediaResponseWithCacheControl(w, r, "private, max-age=86400", data, filename, declaredMIME)
-}
-
-func writeMediaResponseWithCacheControl(w http.ResponseWriter, r *http.Request, cacheControl string, data []byte, filename, declaredMIME string) {
 	contentType, disposition := media.ResolveServing(declaredMIME, data)
 	disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
-	setMediaSecurityHeaders(w, cacheControl, contentType, disposition, filename)
+	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
 	serveMediaReadSeeker(w, r, bytes.NewReader(data), int64(len(data)))
 }
 

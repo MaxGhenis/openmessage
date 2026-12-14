@@ -43,11 +43,10 @@ type V2Options struct {
 }
 
 type v1API struct {
-	legacy      *db.Store
-	logger      zerolog.Logger
-	v2          *V2Options
-	primary     bool
-	videoCompat *media.VideoCompatCache
+	legacy  *db.Store
+	logger  zerolog.Logger
+	v2      *V2Options
+	primary bool
 	// reactSettle bounds how long POST /api/react waits for a reaction to
 	// settle on a v2-primary daemon.
 	reactSettle time.Duration
@@ -639,7 +638,13 @@ func (a *v1API) outboxMedia(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, err)
 		return
 	}
-	if err := serveBlobWithCompat(w, r, a.videoCompat, a.v2.Blobs, attachment.BlobHash, attachment.Filename, attachment.MIME); err != nil {
+	reader, err := a.v2.Blobs.Open(blob.BlobRef{Hash: attachment.BlobHash})
+	if err != nil {
+		a.writeError(w, err)
+		return
+	}
+	defer reader.Close()
+	if err := writeBlobMediaReaderResponse(w, r, reader, attachment.Filename, attachment.MIME, attachment.BlobHash); err != nil {
 		a.writeError(w, err)
 	}
 }
@@ -676,12 +681,13 @@ func (a *v1API) messageAttachment(w http.ResponseWriter, r *http.Request) {
 		a.writeMediaError(w, err)
 		return
 	}
-	if err := serveV2DescriptorWithCompat(w, r, a.videoCompat, func() (io.ReadCloser, error) {
-		return a.v2.Media.Open(descriptor.Ref)
-	}, descriptor); err != nil {
+	reader, err := a.v2.Media.Open(descriptor.Ref)
+	if err != nil {
 		a.writeError(w, err)
 		return
 	}
+	defer reader.Close()
+	writeDescriptorMediaResponse(w, r, reader, descriptor)
 }
 
 // importSHA256Header carries a hex SHA-256: on an attachment import, the
@@ -1018,16 +1024,6 @@ func writeBlobMediaReaderResponse(
 	reader io.Reader,
 	filename, declaredMIME, blobHash string,
 ) error {
-	return writeBlobMediaReaderResponseWithCacheControl(w, r, "private, max-age=86400", reader, filename, declaredMIME, blobHash)
-}
-
-func writeBlobMediaReaderResponseWithCacheControl(
-	w http.ResponseWriter,
-	r *http.Request,
-	cacheControl string,
-	reader io.Reader,
-	filename, declaredMIME, blobHash string,
-) error {
 	if reader == nil {
 		return fmt.Errorf("media reader is nil")
 	}
@@ -1048,7 +1044,7 @@ func writeBlobMediaReaderResponseWithCacheControl(
 		}
 		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
 		disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
-		setMediaSecurityHeaders(w, cacheControl, contentType, disposition, filename)
+		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
 		setBlobValidators(w, blobHash)
 		serveMediaReadSeeker(w, r, rs, size)
 		return nil
@@ -1058,7 +1054,7 @@ func writeBlobMediaReaderResponseWithCacheControl(
 		return err
 	}
 	setBlobValidators(w, blobHash)
-	writeMediaResponseWithCacheControl(w, r, cacheControl, data, filename, declaredMIME)
+	writeMediaResponse(w, r, data, filename, declaredMIME)
 	return nil
 }
 
@@ -1076,15 +1072,11 @@ func mirrorV2ReadCursor(
 }
 
 func writeDescriptorMediaResponse(w http.ResponseWriter, r *http.Request, reader io.Reader, descriptor media.Descriptor) {
-	writeDescriptorMediaResponseWithCacheControl(w, r, "private, no-cache", reader, descriptor)
-}
-
-func writeDescriptorMediaResponseWithCacheControl(w http.ResponseWriter, r *http.Request, cacheControl string, reader io.Reader, descriptor media.Descriptor) {
 	// The URL names a message's attachment, not particular bytes (an import
 	// with replace can change them), so caches revalidate against the blob
 	// hash instead of keeping a copy for a day.
 	disposition, filename := resolveDownloadDisposition(r, descriptor.MIME, descriptor.Disposition, descriptor.Filename)
-	setMediaSecurityHeaders(w, cacheControl, descriptor.MIME, disposition, filename)
+	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, disposition, filename)
 	etag := setBlobValidators(w, descriptor.Ref.Hash)
 	if reader == nil {
 		return
