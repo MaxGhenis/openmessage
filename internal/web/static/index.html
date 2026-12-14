@@ -14266,12 +14266,27 @@ body::after {
     let trackedPendingLoadCleared = false;
     const threadSnapshot = { version: 0, epoch: '' };
     const epochSeqAtStart = threadSnapshotEpochSeq;
+    const isAmbiguousEpochConflict = () => {
+      const { epoch } = threadSnapshot;
+      return Boolean(
+        epoch
+        && !retiredThreadSnapshotEpochs.has(epoch)
+        && epoch !== lastThreadSnapshotEpoch
+        && threadSnapshotEpochSeq !== epochSeqAtStart
+      );
+    };
+    const maybeRefreshAfterEpochConflict = () => {
+      if (threadToken === activeThreadToken && activeConvoId === convoId && isAmbiguousEpochConflict()) {
+        scheduleThreadRefresh(convoId, 0);
+      }
+    };
     const canCommitSnapshot = () => {
       const { epoch, version } = threadSnapshot;
       if (epoch && retiredThreadSnapshotEpochs.has(epoch)) return false;
       // Another daemon's epoch was recorded after this request started, so a
-      // different epoch here is a delayed response from the older daemon.
-      if (epoch && epoch !== lastThreadSnapshotEpoch && threadSnapshotEpochSeq !== epochSeqAtStart) return false;
+      // different epoch here could be a delayed response from the older daemon
+      // or a fresh response from the new daemon arriving after the old one.
+      if (isAmbiguousEpochConflict()) return false;
       return !version || (epoch && epoch !== lastThreadSnapshotEpoch) || version >= lastThreadSnapshotVersion;
     };
     const recordSnapshot = () => {
@@ -14308,9 +14323,15 @@ body::after {
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS, threadSnapshot }
         );
         msgs.reverse();
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        if (!canCommitThreadFetch(fetchGeneration)) {
+          maybeRefreshAfterEpochConflict();
+          return;
+        }
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        if (!canCommitThreadFetch(fetchGeneration)) {
+          maybeRefreshAfterEpochConflict();
+          return;
+        }
         msgs.forEach(m => {
           const id = messageIDString(m);
           if (id) {
@@ -14425,7 +14446,10 @@ body::after {
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS, threadSnapshot }
         );
         latestMsgs.reverse();
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        if (!canCommitThreadFetch(fetchGeneration)) {
+          maybeRefreshAfterEpochConflict();
+          return;
+        }
 
         const latestPageChanged = latestMessagesPageChanged(lastLatestThreadMessages, latestMsgs);
         if (wasThreadInvalidated || latestPageChanged) {
@@ -14449,10 +14473,14 @@ body::after {
           deletedIDs: deletedBoundaryIDs,
           stale: boundaryCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, threadToken, missingCandidates, isStaleRequest);
-        if (boundaryCheckStale) return;
+        if (boundaryCheckStale) {
+          maybeRefreshAfterEpochConflict();
+          return;
+        }
 
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
+          maybeRefreshAfterEpochConflict();
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
             const stillDeletedBoundaryIDs = new Set(
               Array.from(deletedBoundaryIDs).filter(id => confirmedDeletedTempMessageIDs.has(id))
@@ -14792,7 +14820,22 @@ body::after {
     btn.disabled = true;
     clearThreadFeedback();
     try {
-      await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
+      const resp = await fetch(API + '/api/drafts/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({draft_id: draftId, body: msgText}),
+      });
+      if (!resp.ok) throw new Error(await responseError(resp));
+      const text = await resp.text();
+      const data = text ? JSON.parse(text) : null;
+      if (resp.status === 202) {
+        draftEdits.set(String(draftId), msgText);
+        btn.disabled = false;
+        const baseMsg = 'Google accepted this draft, but saving it locally failed.';
+        const warning = data && typeof data.warning === 'string' ? data.warning.trim() : '';
+        showThreadFeedback(warning ? `${baseMsg} ${warning}` : baseMsg, 'send');
+        return;
+      }
       draftEdits.delete(String(draftId));
       banner.remove();
       await loadMessages(activeConvoId, {poll: true});

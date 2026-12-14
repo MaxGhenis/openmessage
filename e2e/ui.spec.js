@@ -5758,6 +5758,120 @@ test('renders the first completed refresh while newer fallback polls are in flig
   }
 });
 
+test('keeps edited draft and explains local save failure when draft send returns 202', async ({ page }) => {
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  const draftID = 'draft-202-fixture';
+  const editedBody = 'Edited draft text that must survive 202';
+  await page.route(`**/api/drafts?*`, async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      json: [{ DraftID: draftID, ConversationID: thread, Body: 'Original draft text', CreatedAt: Date.now() }],
+    });
+  });
+  await page.route('**/api/drafts/send', async route => {
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      json: {
+        message_id: 'tmp_om_202',
+        status: 'SENT_LOCAL_STORE_FAILED',
+        success: true,
+        warning: 'message sent remotely but failed to update local store: disk full',
+      },
+    });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const banner = page.locator(`.draft-banner[data-draft-id="${draftID}"]`);
+  await expect(banner).toBeVisible();
+  const textarea = banner.locator('.draft-text');
+  await textarea.fill(editedBody);
+  await banner.locator('button').filter({ hasText: /^Send$/ }).click();
+  await expect(banner).toBeVisible();
+  await expect(textarea).toHaveValue(editedBody);
+  const feedback = page.locator('#thread-feedback');
+  await expect(feedback).toBeVisible();
+  await expect(feedback).toContainText(/Google accepted/i);
+  await expect(feedback).toContainText(/saving it locally failed/i);
+  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  await expect(textarea).toHaveValue(editedBody);
+});
+
+test('schedules another read when overlapping old-daemon response commits before new daemon', async ({ page }) => {
+  await installControlledEventStream(page);
+  await page.goto('/');
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  let phase = 'baseline';
+  let callCount = 0;
+  let releaseOld;
+  let releaseNew;
+  let bothStarted;
+  const waitBoth = new Promise(resolve => { bothStarted = resolve; });
+  const holdOld = new Promise(resolve => { releaseOld = resolve; });
+  const holdNew = new Promise(resolve => { releaseNew = resolve; });
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (phase === 'baseline') {
+      await route.fulfill({
+        status: 200,
+        headers: { ...response.headers(), 'x-openmessage-thread-epoch': 'epoch-0', 'x-openmessage-thread-snapshot': '1' },
+        json: rows,
+      });
+      return;
+    }
+    const n = ++callCount;
+    if (n === 1) {
+      await holdOld;
+      rows.unshift({
+        MessageID: 'old-daemon-msg', ConversationID: thread, Body: 'Old daemon stale body',
+        IsFromMe: true, TimestampMS: Date.now(), Status: 'OUTGOING_SENDING',
+      });
+      await route.fulfill({
+        status: 200,
+        headers: { ...response.headers(), 'x-openmessage-thread-epoch': 'epoch-old', 'x-openmessage-thread-snapshot': '5' },
+        json: rows,
+      });
+      return;
+    }
+    if (n === 2) {
+      bothStarted();
+      await holdNew;
+    }
+    rows.unshift({
+      MessageID: 'new-daemon-msg', ConversationID: thread, Body: 'New daemon fresh body',
+      IsFromMe: true, TimestampMS: Date.now() + 1000, Status: 'OUTGOING_DELIVERED',
+    });
+    await route.fulfill({
+      status: 200,
+      headers: { ...response.headers(), 'x-openmessage-thread-epoch': 'epoch-new', 'x-openmessage-thread-snapshot': '1' },
+      json: rows,
+    });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg').first().waitFor();
+  phase = 'restart';
+  const reqOld = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  const reqNew = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  try {
+    await waitBoth;
+    // Commit old daemon's overlapping response first, then let new daemon's response arrive.
+    releaseOld();
+    await reqOld;
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Old daemon stale body' })).toBeVisible();
+    releaseNew();
+    await reqNew;
+    // The rejected new-daemon response must schedule a follow-up read that commits the fresh body.
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'New daemon fresh body' })).toBeVisible({ timeout: 10000 });
+    expect(callCount).toBeGreaterThanOrEqual(3);
+  } finally {
+    releaseOld();
+    releaseNew();
+    await Promise.all([reqOld, reqNew]);
+  }
+});
+
 // installControlledEventStream gives the page a healthy event stream that carries
 // only what the test emits, so the app refetches when the test says so and never
 // because the server published something. The app also refetches when the browser
