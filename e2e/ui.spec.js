@@ -12349,7 +12349,108 @@ test('downloads images from hover actions, keyboard focus, and fullscreen viewer
   await expect(overlay).toHaveCount(0);
 });
 
-test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm, and disables unavailable/queued-GIF downloads', async ({ page }) => {
+async function installCarouselPhotos(page, request, { retryLast = false } = {}) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const ids = ['carousel-first', 'carousel-middle', 'carousel-last', 'carousel-unavailable'];
+  const now = Date.now();
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), route => route.fulfill({ json:
+    ids.map((id, index) => ({ MessageID: id, ConversationID: threadID, Body: `Photo caption ${index + 1}`,
+      IsFromMe: false, TimestampMS: now + index, Status: 'RECEIVED', SourcePlatform: 'sms',
+      MimeType: 'image/png', MediaID: id,
+      ...(id === 'carousel-unavailable' ? { media_unavailable: 'Image unavailable' } : {}),
+    })).reverse(),
+  }));
+  let lastReady = !retryLast;
+  await page.route(/\/api\/media\/carousel-(first|middle|last)(\?|$)/, route => {
+    if (!lastReady && route.request().url().includes('carousel-last')) return route.fulfill({ status: 503, body: 'Not ready' });
+    return route.fulfill({ contentType: 'image/png', body: makeSolidPNG(1600, 1200) });
+  });
+  return { threadID, allowLast: () => { lastReady = true; } };
+}
+
+test('browses conversation photos while preserving zoom, real touch swipes and selected downloads', async ({ page, request }) => {
+  await installCarouselPhotos(page, request);
+  await openConversation(page, 'Sarah Chen');
+  const opener = page.locator('[data-msg-id="carousel-middle"] .msg-media img');
+  await expect.poll(() => opener.evaluate(el => el.naturalWidth)).toBe(1600);
+  await opener.click();
+  const viewer = page.getByRole('dialog', { name: 'Photo viewer', exact: true });
+  const counter = viewer.locator('.fullscreen-counter');
+  const photo = viewer.locator('img');
+  await expect(counter).toHaveText('2 / 3');
+  await expect(viewer.locator('.fullscreen-caption')).toHaveText('Photo caption 2');
+  await viewer.getByRole('button', { name: 'Next photo' }).click();
+  await expect(counter).toHaveText('3 / 3');
+  await expect(viewer.getByRole('button', { name: 'Next photo' })).toBeDisabled();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'), viewer.getByRole('button', { name: 'Download media' }).click(),
+  ]);
+  expect(download.url()).toContain('carousel-last');
+  expect(download.url()).toContain('download=1');
+  await page.keyboard.press('ArrowLeft');
+  await expect(counter).toHaveText('2 / 3');
+  await expect.poll(() => photo.evaluate(el => el.naturalWidth)).toBe(1600);
+  await page.keyboard.press('+');
+  await expect(viewer).toHaveClass(/is-zoomed/);
+  await page.keyboard.press('ArrowLeft');
+  await expect(counter).toHaveText('2 / 3');
+  expect(await photo.evaluate(el => el.style.transform)).not.toBe('');
+  await viewer.getByRole('button', { name: 'Next photo' }).click();
+  await expect(counter).toHaveText('3 / 3');
+  await expect(viewer.locator('.fullscreen-zoom-reset')).toHaveText('100%');
+  await viewer.getByRole('button', { name: 'Previous photo' }).click();
+  await expect(counter).toHaveText('2 / 3');
+  const box = await photo.boundingBox();
+  const x = Math.round(box.x + box.width / 2);
+  const y = Math.round(box.y + box.height / 2);
+  const touch = await page.context().newCDPSession(page);
+  try {
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 90, y }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } finally { await touch.detach(); }
+  await expect(counter).toHaveText('1 / 3');
+  await expect(viewer).toBeVisible();
+  await expect(viewer.getByRole('button', { name: 'Previous photo' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
+test('carousel retries a photo that answers 503 without changing slides', async ({ page, request }) => {
+  const fixture = await installCarouselPhotos(page, request, { retryLast: true });
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('[data-msg-id="carousel-middle"] .msg-media img').click();
+  const viewer = page.getByRole('dialog', { name: 'Photo viewer', exact: true });
+  await viewer.getByRole('button', { name: 'Next photo' }).click();
+  await expect(viewer.locator('.fullscreen-counter')).toHaveText('3 / 3');
+  await expect(viewer.locator('.msg-media-loading')).toBeVisible();
+  fixture.allowLast();
+  await expect.poll(() => viewer.locator('img').evaluate(el => el.naturalWidth), { timeout: 10_000 }).toBe(1600);
+  await expect(viewer.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(viewer.locator('.fullscreen-counter')).toHaveText('3 / 3');
+});
+
+test('a 401 leaves the authorization prompt usable above the carousel', async ({ page, request }) => {
+  await installCarouselPhotos(page, request);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('[data-msg-id="carousel-middle"] .msg-media img').click();
+  const viewer = page.getByRole('dialog', { name: 'Photo viewer', exact: true });
+  await page.route('**/api/conversations?limit=200', route => route.fulfill({ status: 401, body: 'Unauthorized' }));
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh());
+  const auth = page.locator('#auth-overlay');
+  await expect(auth).toBeVisible();
+  const input = auth.locator('input[name="token"]');
+  await input.fill('replacement-control-token');
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('replacement-control-token');
+  await auth.locator('button[type="submit"]').click({ trial: true });
+  await page.keyboard.press('ArrowRight');
+  await expect(viewer.locator('.fullscreen-counter')).toHaveText('2 / 3');
+});
+
+test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm, and disables unavailable/queued-GIF downloads', async ({ page, request }) => {
   // 1. Upload a real video so e2e-server stores it, then reload with IntersectionObserver
   // stubbed so the video stays deferred (no src hydrated) before download.
   await openConversation(page, 'Taylor Price');
@@ -12530,43 +12631,78 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
   await page.keyboard.press('Escape');
   await page.unrouteAll({ behavior: 'ignoreErrors' });
 
-  // 3. Queued file send (blob URL) downloads directly and stays downloadable in fullscreen even if send confirms & prunes while open.
+  // 3. Keep a queued photo alive while another slide is selected through
+  // confirmation and actual replacement of the temporary row.
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const sarahID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const earlierTimestamp = Date.now() - 1000;
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(sarahID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    messages.push({ MessageID: 'earlier-carousel-photo', ConversationID: sarahID,
+      Body: 'Earlier carousel photo', MimeType: 'image/png', MediaID: 'earlier-carousel-photo',
+      IsFromMe: false, SourcePlatform: 'sms', Status: 'RECEIVED', TimestampMS: earlierTimestamp });
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/earlier-carousel-photo(?:\?|$)/, route => route.fulfill({
+    contentType: 'image/png', body: makeSolidPNG(2, 2),
+  }));
   await openConversation(page, 'Sarah Chen');
+  await refreshOpenThread(page);
+  await expect.poll(() => page.locator('[data-msg-id="earlier-carousel-photo"] .msg-media img').evaluate(el => el.naturalWidth)).toBe(2);
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  const queuedPNG = makeSolidPNG(4, 3);
   try {
     await page.locator('#file-input').setInputFiles({
       name: 'queued-pic.png',
       mimeType: 'image/png',
-      buffer: onePixelPNG,
+      buffer: queuedPNG,
     });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await expect(page.locator('#attach-name')).toHaveText('queued-pic.png');
     await page.locator('#send-btn').click();
-    const pendingMsg = page.locator('#messages-area .msg').last();
+    const pendingMsg = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-status[title="Sending"]') }).last();
     const pendingImg = pendingMsg.locator('img[src^="blob:"]');
-    await expect(pendingImg).toBeVisible();
-    await pendingMsg.hover();
+    await expect.poll(() => pendingImg.evaluate(el => el.naturalWidth)).toBe(4);
+    const temporaryID = await pendingMsg.getAttribute('data-msg-id');
+    const queuedRow = page.locator(`[data-msg-id="${temporaryID}"]`);
+    await queuedRow.hover();
     const [blobDownload] = await Promise.all([
       page.waitForEvent('download'),
-      pendingMsg.locator('.action-download').click(),
+      queuedRow.locator('.action-download').click(),
     ]);
     expect(blobDownload.suggestedFilename()).toBe('queued-pic.png');
-    expect(fs.readFileSync(await blobDownload.path())).toEqual(onePixelPNG);
+    expect(fs.readFileSync(await blobDownload.path())).toEqual(queuedPNG);
 
     await pendingImg.click();
     const blobOverlay = page.locator('.msg-image-fullscreen');
     await expect(blobOverlay).toBeVisible();
+    const queuedSrc = await blobOverlay.locator('img').getAttribute('src');
+    await blobOverlay.getByRole('button', { name: 'Previous photo' }).click();
+    await expect(blobOverlay.locator('img')).not.toHaveAttribute('src', queuedSrc);
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await expect.poll(async () => page.evaluate(() => localStorage.getItem('openmessage.pending_sends.v1') || '[]')).not.toContain('queued-pic.png');
+    await expect(page.locator(`[data-msg-id="${temporaryID}"]`)).toHaveCount(0);
+    const confirmedID = await blobOverlay.evaluate(el => el._triggerMsgID);
+    const confirmedPhoto = page.locator(`[data-msg-id="${confirmedID}"] .msg-media img`);
+    await expect(page.locator(`[data-msg-id="${confirmedID}"] .msg-status`)).toHaveAttribute('title', 'Sent');
+    await expect(confirmedPhoto).toBeVisible();
+    await blobOverlay.getByRole('button', { name: 'Next photo' }).click();
+    await expect(blobOverlay.locator('img')).toHaveAttribute('src', queuedSrc);
 
     const [postConfirmFsDownload] = await Promise.all([
       page.waitForEvent('download'),
       blobOverlay.locator('.fullscreen-download').click(),
     ]);
     expect(postConfirmFsDownload.suggestedFilename()).toBe('queued-pic.png');
-    expect(fs.readFileSync(await postConfirmFsDownload.path())).toEqual(onePixelPNG);
+    expect(fs.readFileSync(await postConfirmFsDownload.path())).toEqual(queuedPNG);
     await page.keyboard.press('Escape');
     await expect(blobOverlay).toHaveCount(0);
+    await expect(confirmedPhoto).toBeFocused();
+    expect(await page.evaluate(async url => {
+      try { await fetch(url); return false; } catch (_) { return true; }
+    }, postConfirmFsDownload.url())).toBe(true);
   } finally {
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await page.evaluate(() => window.dispatchEvent(new Event('online'))).catch(() => {});
   }
 
   // 4. Queued GIF-picker preview (non-v2Primary legacy compose path) disables download until confirmed.

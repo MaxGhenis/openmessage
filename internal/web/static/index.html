@@ -1779,6 +1779,46 @@ html, body {
   background: rgba(0, 0, 0, 0.72);
 }
 
+.msg-image-fullscreen .fullscreen-prev,
+.msg-image-fullscreen .fullscreen-next {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(255,255,255,0.3);
+  border-radius: 50%;
+  background: rgba(0,0,0,0.65);
+  color: #fff;
+  font-size: 28px;
+  cursor: pointer;
+}
+.msg-image-fullscreen .fullscreen-prev { left: 16px; }
+.msg-image-fullscreen .fullscreen-next { right: 16px; }
+.msg-image-fullscreen .fullscreen-prev:disabled,
+.msg-image-fullscreen .fullscreen-next:disabled { opacity: 0.35; cursor: default; }
+.msg-image-fullscreen .fullscreen-counter,
+.msg-image-fullscreen .fullscreen-caption {
+  position: absolute;
+  z-index: 2;
+  color: #fff;
+  background: rgba(0,0,0,0.65);
+  border-radius: 8px;
+  padding: 8px 12px;
+  pointer-events: none;
+}
+.msg-image-fullscreen .fullscreen-counter { top: 20px; left: 24px; }
+.msg-image-fullscreen .fullscreen-caption {
+  bottom: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 80vw;
+  max-height: 20vh;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
 .msg-image-fullscreen .fullscreen-zoom-controls {
   position: absolute;
   bottom: 24px;
@@ -11469,7 +11509,8 @@ body::after {
     if (!url) return false;
     const overlay = document.querySelector('.msg-image-fullscreen');
     if (!overlay) return false;
-    return overlay.dataset.sourceBlobUrl === url || overlay.dataset.downloadBlobUrl === url;
+    return overlay.dataset.sourceBlobUrl === url || overlay.dataset.downloadBlobUrl === url
+      || !!overlay._gallery?.blobURLs.has(url);
   }
 
   function rememberPendingSendObjectURL(id, blob) {
@@ -19272,7 +19313,7 @@ body::after {
     }
   }
 
-  function closeFullscreenOverlay(overlay, { restoreFocus = true, nextSrc = '', nextDownloadSrc = '' } = {}) {
+  function closeFullscreenOverlay(overlay, { restoreFocus = true, nextSrc = '', nextDownloadSrc = '', nextGallery = null } = {}) {
     if (!overlay) return;
     const vid = overlay.querySelector('video');
     const triggerEl = resolveFullscreenTriggerEl(overlay);
@@ -19333,9 +19374,10 @@ body::after {
       vid.removeAttribute('src');
       vid.load();
     }
-    new Set([sourceBlob, downloadBlob].filter(Boolean)).forEach((url) => {
+    new Set([sourceBlob, downloadBlob, ...(overlay._gallery?.blobURLs || [])].filter(Boolean)).forEach((url) => {
       if (deferredRevokedFullscreenBlobURLs.has(url)) {
-        if ((!nextSrc || url !== nextSrc) && (!nextDownloadSrc || url !== nextDownloadSrc) && !isFullscreenUsingBlobURL(url)) {
+        if ((!nextSrc || url !== nextSrc) && (!nextDownloadSrc || url !== nextDownloadSrc)
+            && !nextGallery?.blobURLs.has(url) && !isFullscreenUsingBlobURL(url)) {
           deferredRevokedFullscreenBlobURLs.delete(url);
           if (window.URL?.revokeObjectURL) {
             URL.revokeObjectURL(url);
@@ -19354,6 +19396,8 @@ body::after {
         && typeof overlay._previousFocus.focus === 'function'
       ) {
         overlay._previousFocus.focus({ preventScroll: true });
+      } else if (overlay._gallery && overlay._triggerConvoID === activeConvoId) {
+        $composeInput.focus({ preventScroll: true });
       }
     }
   }
@@ -19695,12 +19739,47 @@ body::after {
     };
   }
 
+  function fullscreenConversationPhotos(src, options) {
+    const trigger = options.triggerEl;
+    const row = trigger?.closest('.msg[data-msg-id]');
+    const selected = row?._renderedMessage;
+    if (!selected) return null;
+    const rendered = new Map(Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'), node => [node.dataset.msgId, node]));
+    const slides = [];
+    for (const message of loadedMessages) {
+      if (message.ConversationID !== selected.ConversationID) continue;
+      const id = messageIDString(message);
+      const node = rendered.get(id);
+      const info = messageMediaDownloadInfo(message, node);
+      if (info.kind !== 'image' || !info.src) continue;
+      const inline = node?.querySelector('.msg-media img');
+      const inlineSrc = inline?.complete && inline.naturalWidth > 0 ? (inline.currentSrc || inline.src) : '';
+      // A confirmed row may still display its old, already revoked blob.
+      // New viewer images must use the durable source in that case.
+      const loadedSrc = inlineSrc.startsWith('blob:') && !info.src.startsWith('blob:') ? '' : inlineSrc;
+      const isSelected = id === messageIDString(selected);
+      slides.push({
+        src: isSelected ? src : (loadedSrc || info.src),
+        baseSrc: isSelected ? (options.baseSrc || src) : info.src,
+        downloadSrc: isSelected && Object.prototype.hasOwnProperty.call(options, 'downloadSrc') ? options.downloadSrc : info.src,
+        filename: isSelected ? (options.filename || info.filename) : info.filename,
+        caption: forwardableBody(message),
+        messageID: id,
+      });
+    }
+    const index = slides.findIndex(slide => slide.messageID === messageIDString(selected));
+    if (index < 0 || slides.length < 2) return null;
+    return { slides, index, suppressClickUntil: 0,
+      blobURLs: new Set(slides.flatMap(slide => [slide.src, slide.downloadSrc]).filter(url => url?.startsWith('blob:'))) };
+  }
+
   window.showFullscreen = function(src, type, options = {}) {
     if ($contextMenu && !$contextMenu.hidden) closeContextMenu();
     closeMessageAndComposePopovers();
     if ($threadSearchResults && !$threadSearchResults.hidden) clearThreadSearchResults();
     if ($contactPopover && !$contactPopover.hidden) closeContactPopover();
 
+    const gallery = options.gallery || (type === 'image' ? fullscreenConversationPhotos(src, options) : null);
     const existing = document.querySelector('.msg-image-fullscreen');
     const activeElBeforeOpen = document.activeElement;
     const previousFocus = existing
@@ -19715,7 +19794,7 @@ body::after {
     const downloadSrc = hasExplicitDownloadSrc ? (options.downloadSrc || '') : src;
     const downloadFilename = (options && options.filename) ? options.filename : '';
     if (existing) {
-      closeFullscreenOverlay(existing, { restoreFocus: false, nextSrc: src, nextDownloadSrc: downloadSrc });
+      closeFullscreenOverlay(existing, { restoreFocus: false, nextSrc: src, nextDownloadSrc: downloadSrc, nextGallery: gallery });
     }
     const overlay = document.createElement('div');
     overlay.className = 'msg-image-fullscreen';
@@ -19731,6 +19810,16 @@ body::after {
     overlay._triggerSelector = mediaTriggerSelector(triggerEl);
     overlay._restoreFocusOnClose = !!(options && options.fromKeyboard);
     overlay._previousFocus = previousFocus;
+    overlay._gallery = gallery;
+    if (gallery) {
+      overlay._restoreFocusOnClose = true;
+      if (existing?._gallery === gallery) {
+        overlay._triggerEl = existing._triggerEl;
+        overlay._triggerMsgID = existing._triggerMsgID;
+        overlay._triggerConvoID = existing._triggerConvoID;
+        overlay._triggerSelector = existing._triggerSelector;
+      }
+    }
     if (typeof src === 'string' && src.startsWith('blob:')) {
       overlay.dataset.sourceBlobUrl = src;
     }
@@ -19739,7 +19828,7 @@ body::after {
     }
 
     const isVideo = type === 'video';
-    overlay.setAttribute('aria-label', isVideo ? 'Video preview' : 'Image preview');
+    overlay.setAttribute('aria-label', gallery ? 'Photo viewer' : (isVideo ? 'Video preview' : 'Image preview'));
 
     const focusStartSentinel = document.createElement('span');
     focusStartSentinel.className = 'fullscreen-focus-sentinel';
@@ -19852,15 +19941,68 @@ body::after {
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
     overlay.appendChild(focusEndSentinel);
 
+    function movePhoto(offset, focusControl = '') {
+      if (!gallery) return;
+      const target = gallery.index + offset;
+      if (target < 0 || target >= gallery.slides.length) return;
+      gallery.index = target;
+      const slide = gallery.slides[target];
+      showFullscreen(slide.src, 'image', { ...options, ...slide, gallery, galleryFocus: focusControl });
+    }
+
+    if (gallery) {
+      const counter = document.createElement('span');
+      counter.className = 'fullscreen-counter';
+      counter.setAttribute('aria-live', 'polite');
+      counter.textContent = `${gallery.index + 1} / ${gallery.slides.length}`;
+      const caption = document.createElement('p');
+      caption.className = 'fullscreen-caption';
+      caption.textContent = gallery.slides[gallery.index].caption;
+      caption.hidden = !caption.textContent;
+      for (const [offset, name, text] of [[-1, 'Previous photo', '‹'], [1, 'Next photo', '›']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = offset < 0 ? 'fullscreen-prev' : 'fullscreen-next';
+        button.setAttribute('aria-label', name);
+        button.textContent = text;
+        button.disabled = gallery.index + offset < 0 || gallery.index + offset >= gallery.slides.length;
+        button.addEventListener('click', e => {
+          e.stopPropagation();
+          movePhoto(offset, button.className);
+        });
+        overlay.insertBefore(button, focusEndSentinel);
+      }
+      overlay.append(counter, caption);
+      let swipe = null;
+      mediaEl.addEventListener('pointerdown', e => {
+        if (e.pointerType !== 'touch' || Number(mediaEl._zoomScale || 1) > 1) return;
+        if (swipe) { swipe = null; return; }
+        swipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
+        mediaEl.setPointerCapture(e.pointerId);
+      });
+      mediaEl.addEventListener('pointercancel', () => { swipe = null; });
+      mediaEl.addEventListener('pointerup', e => {
+        if (!swipe || e.pointerId !== swipe.id) return;
+        const x = e.clientX - swipe.x;
+        const y = e.clientY - swipe.y;
+        swipe = null;
+        if (Math.abs(x) >= 48 && Math.abs(x) > Math.abs(y)) {
+          gallery.suppressClickUntil = Date.now() + 400;
+          movePhoto(x < 0 ? 1 : -1);
+        }
+      });
+    }
+
     const shouldSkipVideoToggle = isVideo ? attachVideoToggleClickFilter(mediaEl, overlay) : null;
     overlay.addEventListener('click', (e) => {
       if (e.target && e.target.closest && e.target.closest('.fullscreen-close')) {
         closeFullscreenOverlay(overlay);
         return;
       }
-      if (e.target && e.target.closest && e.target.closest('.fullscreen-download, .fullscreen-zoom-controls')) {
+      if (e.target && e.target.closest && e.target.closest('.fullscreen-download, .fullscreen-zoom-controls, .fullscreen-prev, .fullscreen-next')) {
         return;
       }
+      if (gallery && Date.now() < gallery.suppressClickUntil) return;
       if (isVideo && shouldSkipVideoToggle && shouldSkipVideoToggle(e)) {
         return;
       }
@@ -19874,7 +20016,15 @@ body::after {
     });
 
     if (imageZoom) {
-      overlay._handleKeydown = (e) => imageZoom.handleKeydown(e);
+      overlay._handleKeydown = (e) => {
+        if (gallery && !e.altKey && !e.ctrlKey && !e.metaKey && Number(mediaEl._zoomScale || 1) <= 1
+            && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+          e.preventDefault();
+          movePhoto(e.key === 'ArrowLeft' ? -1 : 1);
+          return;
+        }
+        imageZoom.handleKeydown(e);
+      };
     } else {
       overlay._handleKeydown = (e) => {
         if (document.activeElement !== mediaEl && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -19898,7 +20048,8 @@ body::after {
       mediaEl.play().catch(() => {});
     }
     if (overlay._restoreFocusOnClose) {
-      closeBtn.focus({ preventScroll: true });
+      const control = options.galleryFocus ? overlay.querySelector(`.${options.galleryFocus}`) : null;
+      (control && !control.disabled ? control : closeBtn).focus({ preventScroll: true });
     } else {
       overlay.focus({ preventScroll: true });
     }
