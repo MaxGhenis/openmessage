@@ -2939,40 +2939,6 @@ async function seedOtherQueuedTexts(page, count) {
   })));
 }
 
-test('counts another tab\'s queued texts toward the queue limit', async ({ page }) => {
-  await openDisconnectedQueue(page);
-  // Another tab's 49 entries, written after this tab loaded its queue.
-  await seedOtherQueuedTexts(page, 49);
-  const fits = `Fiftieth ${Date.now()}`;
-  await queueText(page, fits);
-
-  const over = `Fifty-first ${Date.now()}`;
-  await page.locator('#compose-input').fill(over);
-  await page.locator('#send-btn').click();
-  await expect(page.locator('#thread-feedback')).toContainText('Too many queued messages.');
-  await expect(page.locator('#compose-input')).toHaveValue(over);
-  const stored = await storedQueuedTexts(page);
-  expect(stored).toHaveLength(50);
-  expect(stored.at(-1)).toBe(fits);
-});
-
-test('offers reload when a closed tab leaves the entire queue full', async ({ page }) => {
-  const tab = await openDisconnectedQueue(page);
-  const other = await page.context().newPage();
-  await seedOtherQueuedTexts(page, 49);
-  await openDisconnectedQueue(other);
-  // The 49 entries in both memory and storage count only once.
-  await queueText(other, 'Last slot before closing');
-  await other.close();
-  await tab.reconnect();
-  await page.locator('#compose-input').fill('Wait for space');
-  await page.locator('#send-btn').click();
-  await expect(page.locator('#thread-feedback')).toContainText('reload to pick up messages from other tabs');
-  await expect(page.locator('#compose-input')).toHaveValue('Wait for space');
-  expect(tab.sent).toEqual([]);
-  expect(await storedQueuedSends(page)).toHaveLength(50);
-});
-
 test('keeps the new draft when another tab fills the queue during an attachment save', async ({ page }) => {
   const other = await page.context().newPage();
   await openDisconnectedQueue(page);

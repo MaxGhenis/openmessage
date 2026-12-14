@@ -6866,7 +6866,7 @@ body::after {
   const PENDING_SENDS_DB_STORE = 'files';
   const PENDING_SEND_MAX_ITEMS = 50;
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-  const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send or reload to pick up messages from other tabs.';
+  const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
   let pendingSendQueue = [];
   const savedQueuedSends = new Map();
   let pendingSendFlushInProgress = false;
@@ -11736,12 +11736,7 @@ body::after {
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
     const count = Math.max(0, Number(additionalItems || 0));
-    // Check other tabs once per action, never halfway through a media + text send.
-    const ids = new Set(pendingSendQueue.map(item => item.id));
-    try {
-      queuedSendKeys().forEach(key => ids.add(key.slice(PENDING_SEND_PREFIX.length)));
-    } catch (_) {}
-    return ids.size + count <= PENDING_SEND_MAX_ITEMS;
+    return pendingSendQueue.length + count <= PENDING_SEND_MAX_ITEMS;
   }
 
   function platformReadyForQueuedSend(platform) {
