@@ -327,6 +327,16 @@ func (s *Store) SetConversationTab(id, tab string) error {
 	return err
 }
 
+// UnarchiveConversation reports whether the thread moved from Archive to Recent.
+func (s *Store) UnarchiveConversation(id string) (bool, error) {
+	result, err := s.db.Exec(`UPDATE conversations SET tab = ? WHERE conversation_id = ? AND tab = ?`, TabInbox, id, TabArchive)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
 // SetConversationsTab moves multiple conversations into the given tab in one transaction.
 func (s *Store) SetConversationsTab(ids []string, tab string) error {
 	if len(ids) == 0 {
