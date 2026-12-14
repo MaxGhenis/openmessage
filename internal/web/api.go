@@ -4246,6 +4246,7 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 	deadline, _ := ctx.Deadline()
 	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
+	w.Header().Set("X-Media-Converted", "h264")
 	http.ServeContent(w, prepareMediaRangeRequest(r, output, info.Size()), "", time.Time{}, output)
 	return nil
 }

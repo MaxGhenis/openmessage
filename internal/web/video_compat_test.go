@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -102,14 +103,14 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	})
 	const path = "/api/media/" + mediaGoneMessageID + "?v=1"
 	original := serveMediaRequest(h, "GET", path, nil, nil)
-	if original.Code != 200 || original.Body.String() != src || original.Header().Get("ETag") == "" {
+	if original.Code != 200 || original.Body.String() != src || original.Header().Get("ETag") == "" || original.Header().Get("X-Media-Compat") != "h264" || original.Header().Get("X-Media-Converted") != "" {
 		t.Fatalf("original = %d %q %v", original.Code, original.Body, original.Header())
 	}
 	assertMediaSecurityHeaders(t, original.Header(), "private, no-cache", "video/quicktime", "inline;")
 	w := &videoDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 	start := time.Now()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1"+path+"&compat=h264", nil))
-	if w.Code != 200 || w.Body.String() != src+":h264" || w.Header().Get("ETag") != "" || w.Header().Get(importSHA256Header) != "" {
+	if w.Code != 200 || w.Body.String() != src+":h264" || w.Header().Get("ETag") != "" || w.Header().Get(importSHA256Header) != "" || w.Header().Get("X-Media-Converted") != "h264" || w.Header().Get("X-Media-Compat") != "" {
 		t.Fatalf("converted = %d %q %v", w.Code, w.Body, w.Header())
 	}
 	if w.deadline.Before(start.Add(2*time.Minute)) || w.deadline.After(time.Now().Add(2*time.Minute)) {
@@ -129,7 +130,7 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	}
 	const size = len(src + ":h264")
 	wantRange := fmt.Sprintf("bytes %d-%d/%d", size-5, size-1, size)
-	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange {
+	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange || part.Header().Get("X-Media-Converted") != "h264" {
 		t.Fatalf("range = %d %q %v, want converted tail at %s", part.Code, part.Body, part.Header(), wantRange)
 	}
 	assertNoVideoTemps(t, dir)
@@ -147,15 +148,18 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 func TestVideoCompatLegacyAndOriginals(t *testing.T) {
 	dir := fakeVideoEncoder(t, encodeVideo)
 	h := legacyVideoHandler(t, nil).handler
-	for _, tc := range []struct{ path, body, mime, disposition string }{
-		{"/api/media/clip", "original-clip", "video/quicktime", "inline;"},
-		{videoPath + "&download=1", "original-clip", "video/quicktime", "attachment;"},
-		{"/api/media/photo?compat=h264", "original-photo", "image/png", "inline;"},
-		{videoPath, "original-clip:h264", "video/mp4", "inline;"},
+	for _, tc := range []struct{ path, body, mime, disposition, converted string }{
+		{"/api/media/clip", "original-clip", "video/quicktime", "inline;", ""},
+		{videoPath + "&download=1", "original-clip", "video/quicktime", "attachment;", ""},
+		{"/api/media/photo?compat=h264", "original-photo", "image/png", "inline;", ""},
+		{videoPath, "original-clip:h264", "video/mp4", "inline;", "h264"},
 	} {
 		got := serveMediaRequest(h, "GET", tc.path, nil, nil)
 		if got.Code != 200 || got.Body.String() != tc.body {
 			t.Fatalf("%s = %d %q", tc.path, got.Code, got.Body)
+		}
+		if converted := got.Header().Get("X-Media-Converted"); converted != tc.converted {
+			t.Fatalf("%s X-Media-Converted = %q, want %q", tc.path, converted, tc.converted)
 		}
 		assertMediaSecurityHeaders(t, got.Header(), "", tc.mime, tc.disposition)
 	}
@@ -228,8 +232,8 @@ func TestVideoCompatFailures(t *testing.T) {
 	} {
 		dir := fakeVideoEncoder(t, tc.script)
 		got := serveMediaRequest(legacyVideoHandler(t, nil).handler, "GET", videoPath, nil, nil)
-		if got.Code != tc.status || strings.Contains(got.Body.String(), "partial") {
-			t.Fatalf("expected %d, got %d %q", tc.status, got.Code, got.Body)
+		if got.Code != tc.status || strings.Contains(got.Body.String(), "partial") || got.Header().Get("X-Media-Converted") != "" {
+			t.Fatalf("expected %d, got %d %q %v", tc.status, got.Code, got.Body, got.Header())
 		}
 		assertNoVideoTemps(t, dir)
 	}
@@ -318,22 +322,31 @@ func TestVideoCompatLifetime(t *testing.T) {
 func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
 	dir := fakeVideoEncoder(t, encodeVideo)
 	h := legacyVideoHandler(t, nil)
-	if err := h.store.UpsertMessage(&db.Message{
-		MessageID: "malformed", ConversationID: "thread", TimestampMS: 3, MediaID: "wa:malformed", MimeType: "not-a-mime",
-	}); err != nil {
-		t.Fatal(err)
+	for id, mime := range map[string]string{
+		"malformed": "not-a-mime",
+		"badparam":  "video/mp4 not-a-param",
+	} {
+		if err := h.store.UpsertMessage(&db.Message{
+			MessageID: id, ConversationID: "thread", TimestampMS: 3, MediaID: "wa:" + id, MimeType: mime,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tc := range []struct {
-		method     string
-		path       string
-		wantMIME   string
-		wantCompat string
+		method        string
+		path          string
+		wantMIME      string
+		wantCompat    string
+		wantConverted string
 	}{
-		{"HEAD", "/api/media/clip", "video/quicktime", "h264"},
-		{"HEAD", "/api/media/clip?download=1", "video/quicktime", ""},
-		{"HEAD", "/api/media/photo", "image/png", ""},
-		{"HEAD", "/api/media/malformed", "application/octet-stream", ""},
-		{"GET", "/api/media/malformed?compat=h264", "application/octet-stream", ""},
+		{"HEAD", "/api/media/clip", "video/quicktime", "h264", ""},
+		{"GET", "/api/media/clip", "video/quicktime", "h264", ""},
+		{"HEAD", "/api/media/clip?download=1", "video/quicktime", "", ""},
+		{"HEAD", "/api/media/photo", "image/png", "", ""},
+		{"HEAD", "/api/media/malformed", "application/octet-stream", "", ""},
+		{"GET", "/api/media/malformed?compat=h264", "application/octet-stream", "", ""},
+		{"HEAD", "/api/media/badparam", "application/octet-stream", "", ""},
+		{"GET", "/api/media/badparam?compat=h264", "application/octet-stream", "", ""},
 	} {
 		got := serveMediaRequest(h.handler, tc.method, tc.path, nil, nil)
 		if got.Code != 200 {
@@ -345,9 +358,51 @@ func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
 		if compat := got.Header().Get("X-Media-Compat"); compat != tc.wantCompat {
 			t.Fatalf("%s %s X-Media-Compat = %q, want %q", tc.method, tc.path, compat, tc.wantCompat)
 		}
+		if converted := got.Header().Get("X-Media-Converted"); converted != tc.wantConverted {
+			t.Fatalf("%s %s X-Media-Converted = %q, want %q", tc.method, tc.path, converted, tc.wantConverted)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(os.Getenv("PATH"), "calls")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ffmpeg not to be called, stat err = %v", err)
+	}
+
+	v2Clip := newMediaGoneHandler(t, int64(len("v2-video")), func(context.Context, string, bridge.MediaRef) (bridge.MediaStream, error) {
+		return bridge.MediaStream{ReadCloser: io.NopCloser(strings.NewReader("v2-video")), MIME: "video/quicktime"}, nil
+	})
+	v2BadParam := newMediaGoneHandler(t, int64(len("v2-badparam")), func(context.Context, string, bridge.MediaRef) (bridge.MediaStream, error) {
+		return bridge.MediaStream{ReadCloser: io.NopCloser(strings.NewReader("v2-badparam")), MIME: "video/mp4 not-a-param"}, nil
+	})
+	const v2Path = "/api/media/" + mediaGoneMessageID + "?v=1"
+	for _, tc := range []struct {
+		handler       http.Handler
+		method        string
+		path          string
+		wantMIME      string
+		wantCompat    string
+		wantConverted string
+	}{
+		{v2Clip, "HEAD", v2Path, "video/quicktime", "h264", ""},
+		{v2Clip, "GET", v2Path, "video/quicktime", "h264", ""},
+		{v2Clip, "HEAD", v2Path + "&download=1", "video/quicktime", "", ""},
+		{v2BadParam, "HEAD", v2Path, "application/octet-stream", "", ""},
+		{v2BadParam, "GET", v2Path + "&compat=h264", "application/octet-stream", "", ""},
+	} {
+		got := serveMediaRequest(tc.handler, tc.method, tc.path, nil, nil)
+		if got.Code != 200 {
+			t.Fatalf("v2 %s %s = %d, want 200", tc.method, tc.path, got.Code)
+		}
+		if mime := got.Header().Get("Content-Type"); mime != tc.wantMIME {
+			t.Fatalf("v2 %s %s Content-Type = %q, want %q", tc.method, tc.path, mime, tc.wantMIME)
+		}
+		if compat := got.Header().Get("X-Media-Compat"); compat != tc.wantCompat {
+			t.Fatalf("v2 %s %s X-Media-Compat = %q, want %q", tc.method, tc.path, compat, tc.wantCompat)
+		}
+		if converted := got.Header().Get("X-Media-Converted"); converted != tc.wantConverted {
+			t.Fatalf("v2 %s %s X-Media-Converted = %q, want %q", tc.method, tc.path, converted, tc.wantConverted)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("PATH"), "calls")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected v2 probe checks not to call ffmpeg, stat err = %v", err)
 	}
 	assertNoVideoTemps(t, dir)
 }
@@ -384,69 +439,86 @@ func (b *blockingReadSeeker) Read(p []byte) (int, error) {
 }
 
 func TestVideoCompatStagingCancellation(t *testing.T) {
-	dir := fakeVideoEncoder(t, encodeVideo)
-	rs := &blockingReadSeeker{
-		size:    64,
-		started: make(chan struct{}),
-		unblock: make(chan struct{}),
-	}
-	t.Cleanup(func() {
-		select {
-		case <-rs.unblock:
-		default:
+	for _, mode := range []string{"cancel", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := fakeVideoEncoder(t, encodeVideo)
+			if mode == "deadline" {
+				original := videoTimeout
+				t.Cleanup(func() { videoTimeout = original })
+				videoTimeout = func(int64) time.Duration { return 50 * time.Millisecond }
+			}
+			rs := &blockingReadSeeker{
+				size:    64,
+				started: make(chan struct{}),
+				unblock: make(chan struct{}),
+			}
+			t.Cleanup(func() {
+				select {
+				case <-rs.unblock:
+				default:
+					close(rs.unblock)
+				}
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, "GET", "http://127.0.0.1/api/media/clip?compat=h264", nil)
+			req.Pattern = "/api/media/"
+			w := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				writeDescriptorMediaResponse(w, req, rs, media.Descriptor{
+					MIME:        "video/quicktime",
+					Disposition: media.DispositionInline,
+					Filename:    "clip.mov",
+					Size:        rs.size,
+				})
+				close(done)
+			}()
+			select {
+			case <-rs.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("staging copy never started")
+			}
+			joined := make(chan struct{})
+			go func() {
+				WaitForVideoConversion()
+				close(joined)
+			}()
+			select {
+			case <-joined:
+				t.Fatal("WaitForVideoConversion returned while staging was still blocked")
+			case <-time.After(30 * time.Millisecond):
+			}
+			if mode == "cancel" {
+				cancel()
+			} else {
+				// Let videoTimeout expire while the request's own context stays live.
+				time.Sleep(100 * time.Millisecond)
+			}
 			close(rs.unblock)
-		}
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, "GET", "http://127.0.0.1/api/media/clip?compat=h264", nil)
-	req.Pattern = "/api/media/"
-	w := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		writeDescriptorMediaResponse(w, req, rs, media.Descriptor{
-			MIME:        "video/quicktime",
-			Disposition: media.DispositionInline,
-			Filename:    "clip.mov",
-			Size:        rs.size,
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("staging copy did not stop on context cancellation")
+			}
+			if rs.reads != 1 {
+				t.Fatalf("staging read %d chunks after %s, want 1", rs.reads, mode)
+			}
+			if mode == "deadline" && req.Context().Err() != nil {
+				t.Fatalf("live request context unexpectedly cancelled: %v", req.Context().Err())
+			}
+			select {
+			case <-joined:
+			case <-time.After(5 * time.Second):
+				t.Fatal("WaitForVideoConversion did not return after staging cancelled")
+			}
+			if w.Code != 500 {
+				t.Fatalf("cancelled staging status = %d, want 500", w.Code)
+			}
+			if _, err := os.Stat(filepath.Join(os.Getenv("PATH"), "calls")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected ffmpeg not to run during cancelled staging, err = %v", err)
+			}
+			assertNoVideoTemps(t, dir)
 		})
-		close(done)
-	}()
-	select {
-	case <-rs.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("staging copy never started")
 	}
-	joined := make(chan struct{})
-	go func() {
-		WaitForVideoConversion()
-		close(joined)
-	}()
-	select {
-	case <-joined:
-		t.Fatal("WaitForVideoConversion returned while staging was still blocked")
-	case <-time.After(30 * time.Millisecond):
-	}
-	cancel()
-	close(rs.unblock)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("staging copy did not stop on context cancellation")
-	}
-	if rs.reads != 1 {
-		t.Fatalf("staging read %d chunks after cancel, want 1", rs.reads)
-	}
-	select {
-	case <-joined:
-	case <-time.After(5 * time.Second):
-		t.Fatal("WaitForVideoConversion did not return after staging cancelled")
-	}
-	if w.Code != 500 {
-		t.Fatalf("cancelled staging status = %d, want 500", w.Code)
-	}
-	if _, err := os.Stat(filepath.Join(os.Getenv("PATH"), "calls")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected ffmpeg not to run during cancelled staging, err = %v", err)
-	}
-	assertNoVideoTemps(t, dir)
 }
