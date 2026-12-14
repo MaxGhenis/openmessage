@@ -10525,6 +10525,99 @@ body::after {
     ta.remove();
   }
 
+  async function imageBlobToPng(blob) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          const width = bitmap.width || 0;
+          const height = bitmap.height || 0;
+          if (!width || !height) {
+            throw new Error('Could not decode image.');
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Could not prepare image canvas.');
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise((resolve, reject) => {
+            canvas.toBlob((result) => {
+              if (result) resolve(result);
+              else reject(new Error('Could not encode image for clipboard.'));
+            }, 'image/png');
+          });
+        } finally {
+          if (typeof bitmap.close === 'function') bitmap.close();
+        }
+      } catch (err) {
+        if (err && err.message && (err.message.includes('Could not encode') || err.message.includes('Could not prepare'))) {
+          throw err;
+        }
+        // Fall through to <img> decoding for formats createImageBitmap cannot decode (e.g. SVG).
+      }
+    }
+
+    const objectURL = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = 'sync';
+      await new Promise((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Could not decode image.'));
+        img.src = objectURL;
+      });
+      const width = img.naturalWidth || img.width || 0;
+      const height = img.naturalHeight || img.height || 0;
+      if (!width || !height) {
+        throw new Error('Could not decode image.');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Could not prepare image canvas.');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error('Could not encode image for clipboard.'));
+        }, 'image/png');
+      });
+    } finally {
+      URL.revokeObjectURL(objectURL);
+    }
+  }
+
+  async function copyImageToClipboard(src, fallbackMimeType = '') {
+    const imageSrc = String(src || '').trim();
+    if (!imageSrc) {
+      throw new Error('Image unavailable.');
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem !== 'function') {
+      throw new Error('Copying images to the clipboard is not supported in this browser.');
+    }
+    // Pass a Promise<Blob> to ClipboardItem so clipboard.write() is invoked
+    // synchronously inside the user's click gesture (required by WebKit/Safari).
+    const pngBlobPromise = (async () => {
+      const response = await fetch(imageSrc);
+      if (!response.ok) {
+        throw new Error(await responseError(response));
+      }
+      const blob = await response.blob();
+      const mime = String(blob.type || fallbackMimeType || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/png' && blob.size > 0) {
+        return blob;
+      }
+      return await imageBlobToPng(blob);
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlobPromise })]);
+  }
+
   async function launchGooglePairing() {
     const nativeBridge = nativeAppBridge();
     if (nativeBridge && typeof nativeBridge.startGooglePairing === 'function') {
@@ -10738,6 +10831,11 @@ body::after {
         label: `Download ${downloadInfo.kind}`,
         action: 'download-media',
         disabled: !downloadInfo.canDownload,
+      } : null,
+      downloadInfo.isVisualMedia && downloadInfo.kind === 'image' ? {
+        label: 'Copy image',
+        action: 'copy-image',
+        disabled: !canViewFullscreen,
       } : null,
       {
         label: 'Copy text',
@@ -18602,6 +18700,18 @@ body::after {
           }
           if (action === 'download-media') {
             triggerMessageMediaDownload(message, context.msgEl || null);
+            return;
+          }
+          if (action === 'copy-image') {
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
+            const activeMediaEl = msgEl ? msgEl.querySelector('.msg-media img') : null;
+            const imageSrc = info.src
+              || (message._pendingSend ? (message._pendingFileURL || '') : '')
+              || (activeMediaEl && (activeMediaEl.dataset.mediaSrc || activeMediaEl.currentSrc || activeMediaEl.src))
+              || '';
+            await copyImageToClipboard(imageSrc, message.MimeType || '');
+            showThreadFeedback('Image copied.');
             return;
           }
           if (action === 'copy-message') {
