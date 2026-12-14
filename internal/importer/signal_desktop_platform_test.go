@@ -83,7 +83,7 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 		"snap/signal-desktop_work/current/.config/Signal",
 	} {
 		t.Run(profile, func(t *testing.T) {
-			home := linuxSignalHome(t)
+			home := resolvedLinuxSignalHome(t)
 			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
 			want := filepath.Join(home, profile, "sql", "db.sqlite")
 			writeSignalTestFile(t, want, "stub", 0o600)
@@ -95,7 +95,7 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 
 	for _, second := range []string{".config/Signal Work", "snap/signal-desktop_work/current/.config/Signal", ".var/app/org.signal.Signal/config/Signal"} {
 		t.Run("personal and "+second, func(t *testing.T) {
-			home := linuxSignalHome(t)
+			home := resolvedLinuxSignalHome(t)
 			personal, work := filepath.Join(home, ".config/Signal"), filepath.Join(home, second)
 			for _, dir := range []string{personal, work} {
 				writeSignalTestFile(t, filepath.Join(dir, "sql", "db.sqlite"), "stub", 0o600)
@@ -115,7 +115,7 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 
 	for _, broken := range []string{"xdg/Signal/sql/db.sqlite", "snap"} {
 		t.Run("unavailable "+broken, func(t *testing.T) {
-			home := linuxSignalHome(t)
+			home := resolvedLinuxSignalHome(t)
 			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
 			writeSignalTestFile(t, filepath.Join(home, ".var/app/org.signal.Signal/config/Signal/sql/db.sqlite"), "old", 0o600)
 			// A symlink loop fails even for root and is distinct from a missing file.
@@ -133,7 +133,7 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 	}
 
 	t.Run("deduplicates symlinked XDG_CONFIG_HOME", func(t *testing.T) {
-		home := linuxSignalHome(t)
+		home := resolvedLinuxSignalHome(t)
 		want := filepath.Join(home, ".config/Signal/sql/db.sqlite")
 		writeSignalTestFile(t, want, "stub", 0o600)
 		xdgLink := filepath.Join(home, "xdg-link")
@@ -146,9 +146,31 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 		}
 	})
 
-	t.Run("continues past a regular file at snap", func(t *testing.T) {
-		home := linuxSignalHome(t)
+	t.Run("resolves XDG_CONFIG_HOME with dot-dot after symlink", func(t *testing.T) {
+		home := resolvedLinuxSignalHome(t)
+		archive := filepath.Join(home, "archive")
+		if err := os.MkdirAll(filepath.Join(archive, "work"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(archive, "work"), filepath.Join(home, "link")); err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(archive, "cfg/Signal/sql/db.sqlite")
+		writeSignalTestFile(t, want, "stub", 0o600)
+		// A decoy under the lexically cleaned path must not be chosen over the
+		// OS-resolved directory that os.ReadDir listed.
+		writeSignalTestFile(t, filepath.Join(home, "cfg/Signal/sql/db.sqlite"), "decoy", 0o600)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "link")+"/../cfg")
+		if got, err := run(t); err != nil || got != want {
+			t.Fatalf("import opened %q, %v; want %q", got, err, want)
+		}
+	})
+
+	t.Run("continues past a regular file at snap or XDG_CONFIG_HOME", func(t *testing.T) {
+		home := resolvedLinuxSignalHome(t)
 		writeSignalTestFile(t, filepath.Join(home, "snap"), "not a directory", 0o600)
+		writeSignalTestFile(t, filepath.Join(home, "file"), "not a directory", 0o600)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "file", "cfg"))
 		want := filepath.Join(home, ".config/Signal/sql/db.sqlite")
 		writeSignalTestFile(t, want, "stub", 0o600)
 		if got, err := run(t); err != nil || got != want {
@@ -830,33 +852,77 @@ func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
 		PRAGMA wal_checkpoint(TRUNCATE);
 		INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
 			('2', 'ann', 'outgoing', 'only in target wal', 2000, '{}');`
-	dbPath, store := newSignalDesktopLinuxProfile(t, "interrupted", initial)
 
-	archiveDir := filepath.Join(t.TempDir(), "archive")
-	if err := os.MkdirAll(archiveDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	archiveDB := filepath.Join(archiveDir, "db.sqlite")
-	for _, suffix := range []string{"", "-wal"} {
-		if err := os.Rename(dbPath+suffix, archiveDB+suffix); err != nil {
-			t.Fatal(err)
+	moveWithWAL := func(t *testing.T, src, dst string) {
+		t.Helper()
+		for _, suffix := range []string{"", "-wal"} {
+			if err := os.Rename(src+suffix, dst+suffix); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if err := os.Symlink(archiveDB, dbPath); err != nil {
-		t.Fatal(err)
+	assertWALImported := func(t *testing.T, store *db.Store) {
+		t.Helper()
+		result, err := (&SignalDesktop{}).ImportFromDB(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.MessagesImported != 2 {
+			t.Fatalf("MessagesImported = %d, want 2 (must include message in symlink target's -wal)", result.MessagesImported)
+		}
+		messages, err := store.GetMessagesByConversation("signal:+15551230001", 10)
+		if err != nil || len(messages) != 2 || messages[0].Body != "only in target wal" {
+			t.Fatalf("stored messages = %+v, %v; want newest message from target -wal", messages, err)
+		}
 	}
 
-	result, err := (&SignalDesktop{}).ImportFromDB(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.MessagesImported != 2 {
-		t.Fatalf("MessagesImported = %d, want 2 (must include message in symlink target's -wal)", result.MessagesImported)
-	}
-	messages, err := store.GetMessagesByConversation("signal:+15551230001", 10)
-	if err != nil || len(messages) != 2 || messages[0].Body != "only in target wal" {
-		t.Fatalf("stored messages = %+v, %v; want newest message from target -wal", messages, err)
-	}
+	t.Run("direct symlink", func(t *testing.T) {
+		dbPath, store := newSignalDesktopLinuxProfile(t, "interrupted", initial)
+
+		archiveDir := filepath.Join(t.TempDir(), "archive")
+		if err := os.MkdirAll(archiveDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		archiveDB := filepath.Join(archiveDir, "db.sqlite")
+		moveWithWAL(t, dbPath, archiveDB)
+		if err := os.Symlink(archiveDB, dbPath); err != nil {
+			t.Fatal(err)
+		}
+		assertWALImported(t, store)
+	})
+
+	t.Run("dot-dot after symlinked directory", func(t *testing.T) {
+		dbPath, store := newSignalDesktopLinuxProfile(t, "interrupted", initial)
+
+		archiveDir := filepath.Join(t.TempDir(), "archive")
+		if err := os.MkdirAll(filepath.Join(archiveDir, "subdir"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		moveWithWAL(t, dbPath, filepath.Join(archiveDir, "history.sqlite"))
+		// Put a decoy database beside db.sqlite; JS realpathSync drops "via/.."
+		// lexically and would snapshot this stale copy instead of archive/history.sqlite.
+		decoyDB, err := sql.Open("sqlite", filepath.Join(filepath.Dir(dbPath), "history.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decoyDB.Exec(signalTestSchema + `
+			CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at INTEGER, received_at INTEGER,
+				source TEXT, sourceServiceId TEXT, json TEXT);
+			INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
+				('decoy', 'ann', 'incoming', 'stale decoy', 500, '{}');`); err != nil {
+			decoyDB.Close()
+			t.Fatal(err)
+		}
+		decoyDB.Close()
+
+		if err := os.Symlink(filepath.Join(archiveDir, "subdir"), filepath.Join(filepath.Dir(dbPath), "via")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("via/../history.sqlite", dbPath); err != nil {
+			t.Fatal(err)
+		}
+		assertWALImported(t, store)
+	})
 }
 
 // macOS polls a running Signal Desktop every 30 seconds and reads its

@@ -166,9 +166,9 @@ class Database {
 // the helper's private directory. SQLite rebuilds -shm from the WAL. macOS
 // reads the running app's database in place every poll, as before.
 function snapshot(source) {
-  // Resolve symlinks first so -wal/-journal are read beside the real database
-  // file, matching SQLite's Unix VFS.
-  const realSource = fs.realpathSync(source);
+  // Resolve symlinks first via realpath(3) so relative links with ".." after a
+  // symlinked directory match SQLite's Unix VFS when locating -wal/-journal.
+  const realSource = fs.realpathSync.native(source);
   const destination = __filename + '.sqlite';
   const suffixes = ['', '-wal', '-journal'];
   function state(suffix) {
