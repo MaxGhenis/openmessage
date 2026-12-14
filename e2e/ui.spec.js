@@ -3129,6 +3129,8 @@ test('gives an image the server has but the browser cannot decode one more load'
   });
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Image unavailable', { timeout: 20_000 });
+  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
+  await expect(thread.message.getByRole('link', { name: 'Download original' })).toHaveCount(0);
   await page.waitForTimeout(3_000);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD']);
   expect(new URL(thread.requests[2].url).searchParams.get('retry')).toBe('1');
@@ -3230,16 +3232,20 @@ async function lateVideoThread(page, state) {
   await page.route(/\/api\/media\/e2e-late-video/, async route => {
     const request = route.request();
     requests.push({ method: request.method(), url: request.url(), range: request.headers()['range'] || null });
-    const answer = state.answer(request);
+    const answer = await state.answer(request);
+    // The E2E server flushes a 200 and leaves this response body open.
+    if (answer.stream) return route.continue({ url: new URL('/api/events', request.url()).href });
     if (answer.status === 200) {
       const body = answer.body || tinyWebM;
+      const contentType = answer.contentType || 'video/webm';
       if (request.method() === 'HEAD') {
         await route.fulfill({
           status: 200,
           headers: {
-            'Content-Type': 'video/webm',
+            'Content-Type': contentType,
             'Accept-Ranges': 'bytes',
             'Content-Length': String(body.length),
+            ...(answer.headers || {}),
           },
         });
         return;
@@ -3250,7 +3256,7 @@ async function lateVideoThread(page, state) {
         await route.fulfill({
           status: 206,
           headers: {
-            'Content-Type': 'video/webm',
+            'Content-Type': contentType,
             'Accept-Ranges': 'bytes',
             'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
             'Content-Length': String(slice.length),
@@ -3262,7 +3268,7 @@ async function lateVideoThread(page, state) {
       await route.fulfill({
         status: 200,
         headers: {
-          'Content-Type': 'video/webm',
+          'Content-Type': contentType,
           'Accept-Ranges': 'bytes',
           'Content-Length': String(body.length),
         },
@@ -3369,6 +3375,8 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
   const thread = await lateVideoThread(page, state);
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
+  await expect(thread.message.getByRole('link', { name: 'Download original' })).toHaveCount(0);
   await expect(thread.message.locator('video')).toBeHidden();
   const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
@@ -3493,6 +3501,351 @@ test('stops retrying and shows Video unavailable on post-metadata decode error w
   expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(2);
   expect(thread.requests.some(request => request.method === 'GET' && new URL(request.url).searchParams.get('retry') === '1')).toBe(true);
   expect(thread.requests.some(request => new URL(request.url).searchParams.get('retry') === '2')).toBe(false);
+});
+
+async function undecodableVideoThread(page, convert, {
+  secondHead = 200,
+  headHeaders = { 'X-Media-Compat': 'h264' },
+  headContentType,
+  waitForV2 = true,
+  onSecondHead,
+} = {}) {
+  if (waitForV2) await expect(page.locator('#outbox-toggle-btn')).toHaveJSProperty('hidden', false);
+  let heads = 0;
+  const conversions = [];
+  const { message, requests } = await lateVideoThread(page, {
+    version: '0123456789ab',
+    async answer(request) {
+      const url = new URL(request.url());
+      if (url.searchParams.has('compat')) {
+        conversions.push(request);
+        return convert(conversions.length);
+      }
+      if (request.method() === 'HEAD') {
+        const n = ++heads;
+        if (n === 2 && onSecondHead) await onSecondHead();
+        const status = n === 2 ? secondHead : 200;
+        return {
+          status,
+          headers: status === 200 ? headHeaders : {},
+          ...(headContentType ? { contentType: headContentType } : {}),
+          body: Buffer.from('undecodable video'),
+        };
+      }
+      return { status: 200, body: Buffer.from('undecodable video') };
+    },
+  });
+  const button = message.getByRole('button', { name: 'Convert to play' });
+  const link = message.getByRole('link', { name: 'Download original' });
+  await expect(message.locator('.msg-media-loading.is-error')).toBeVisible({ timeout: 10_000 });
+  expect(heads).toBe(2);
+  const retry = requests.findIndex(r => r.method === 'GET' && new URL(r.url).searchParams.get('retry') === '1');
+  expect(retry).toBeGreaterThan(requests.findIndex(r => r.method === 'HEAD'));
+  expect(requests.slice(retry + 1).some(r => r.method === 'HEAD')).toBe(true);
+  expect(conversions).toHaveLength(0);
+  return { message, button, link, conversions, requests };
+}
+
+test('a failed second HEAD leaves the video unavailable without conversion or download', async ({ page }) => {
+  const { message, button, link } = await undecodableVideoThread(page, () => ({ status: 500 }), { secondHead: 404 });
+  await expect(message.getByText('Video unavailable')).toBeVisible();
+  await expect(message.locator('.action-download')).toBeDisabled();
+  await expect(button).toHaveCount(0);
+  await expect(link).toHaveCount(0);
+});
+
+test('a delayed legacy status never offers conversion even after two successful HEADs', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await useLegacyPrimaryMode(page, held);
+  // The GIF button is hidden until checkStatus confirms legacy mode.
+  const gif = page.locator('#compose-gif-btn');
+  let thread;
+  try {
+    thread = await undecodableVideoThread(page, () => ({ status: 500 }), { waitForV2: false });
+    await expect(gif).toHaveJSProperty('hidden', true);
+    await expect(thread.button).toHaveCount(0);
+    await expect(thread.link).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(gif).toHaveJSProperty('hidden', false);
+  await expect(thread.message.getByText('Video unavailable')).toBeVisible();
+  await expect(thread.button).toHaveCount(0);
+  await expect(thread.link).toHaveCount(0);
+});
+
+test('clicking Convert to play starts the MP4 and reuses it in fullscreen until the thread changes', async ({ page }) => {
+  const { message, button, link, conversions } = await undecodableVideoThread(page, () => ({
+    status: 200, body: tinyMP4, contentType: 'video/mp4',
+  }));
+  await expect(link).toBeVisible();
+  await button.click();
+  const video = message.locator('video');
+  await expect(video).toBeVisible();
+  await expect.poll(() => video.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+  expect(await video.evaluate(el => el.videoWidth)).toBe(16);
+  const src = await video.getAttribute('src');
+  expect(src).toMatch(/^blob:/);
+  await video.evaluate(el => { el.pause(); el.currentTime = 0; });
+  await message.click({ button: 'right' });
+  await page.locator('#context-menu [data-action="view-fullscreen"]').click();
+  const viewer = page.locator('.msg-image-fullscreen video');
+  await expect(viewer).toHaveAttribute('src', src);
+  await expect.poll(() => viewer.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  expect(conversions).toHaveLength(1);
+  expect(conversions[0].method()).toBe('GET');
+  expect(new URL(conversions[0].url()).search).toBe('?v=0123456789ab&compat=h264');
+  const canReadBlob = () => page.evaluate(url => new Promise(resolve => {
+    const probe = document.createElement('video');
+    probe.onloadedmetadata = () => resolve(true);
+    probe.onerror = () => resolve(false);
+    probe.src = url;
+  }), src);
+  expect(await canReadBlob()).toBe(true);
+  await openConversation(page, 'Marcus Johnson');
+  await expect.poll(canReadBlob).toBe(false);
+});
+
+test('a busy conversion can be retried and a 500 keeps the original download', async ({ page }) => {
+  const { message, button, link, conversions } = await undecodableVideoThread(page, attempt => ({
+    status: attempt === 1 ? 503 : 500,
+  }));
+  await button.click();
+  await expect(message.getByText('Another video is converting. Try again in a moment.')).toBeVisible();
+  await expect(button).toBeEnabled();
+  expect(conversions).toHaveLength(1);
+  await button.click();
+  await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
+  expect(conversions).toHaveLength(2);
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute('download', '');
+  await expect(link).toHaveAttribute('href', '/api/media/e2e-late-video?v=0123456789ab&download=1');
+  const downloaded = await page.evaluate(async href => {
+    const res = await fetch(href);
+    return { status: res.status, text: await res.text() };
+  }, await link.getAttribute('href'));
+  expect(downloaded).toEqual({ status: 200, text: 'undecodable video' });
+});
+
+test('a converted body that still cannot play keeps the original without restarting retries', async ({ page }) => {
+  const { message, button, link, conversions, requests } = await undecodableVideoThread(page, () => ({
+    status: 200, body: Buffer.from('invalid conversion'), contentType: 'video/mp4',
+  }));
+  const nativeRequests = requests.slice();
+  await button.click();
+  await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
+  await expect(link).toHaveAttribute('href', '/api/media/e2e-late-video?v=0123456789ab&download=1');
+  await expect(message.locator('video')).toBeHidden();
+  await page.waitForTimeout(4_500); // The next native retry would fire after 4 s.
+  expect(requests.filter(r => !new URL(r.url).searchParams.has('compat'))).toEqual(nativeRequests);
+  expect(conversions).toHaveLength(1);
+});
+
+test('switching threads aborts the in-flight conversion fetch', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { message, button, conversions } = await undecodableVideoThread(page, () => held);
+  // Observe the browser fetch rejecting while the route is still held.
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (input, init) => {
+      try {
+        return await fetch(input, init);
+      } catch (error) {
+        if (String(input).includes('compat=h264')) window.conversionFailure = error.name;
+        throw error;
+      }
+    };
+  });
+  try {
+    await button.click();
+    await expect(message.getByText('Converting…')).toBeVisible();
+    await expect.poll(() => conversions.length).toBe(1);
+    await openConversation(page, 'Marcus Johnson');
+    await expect.poll(() => page.evaluate(() => window.conversionFailure)).toBe('AbortError');
+  } finally {
+    release({ status: 500 });
+  }
+});
+
+async function observeConversionBody(page) {
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      if (String(input).includes('compat=h264')) {
+        const read = response.blob.bind(response);
+        response.blob = async () => {
+          window.conversionBody = 'reading';
+          try {
+            return await read();
+          } catch (error) {
+            window.conversionBody = error.name;
+            throw error;
+          }
+        };
+      }
+      return response;
+    };
+  });
+}
+
+test('switching threads aborts a conversion while response.blob() is pending', async ({ page }) => {
+  const { button } = await undecodableVideoThread(page, () => ({ stream: true }));
+  await observeConversionBody(page);
+  await button.click();
+  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('reading');
+  await openConversation(page, 'Marcus Johnson');
+  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('AbortError');
+});
+
+test('retrying a busy conversion gets a fresh deadline covering headers and body together', async ({ page }) => {
+  let sendHeaders;
+  const held = new Promise(resolve => { sendHeaders = resolve; });
+  const { message, button, link, conversions } = await undecodableVideoThread(page, attempt =>
+    attempt === 1 ? { status: 503 } : held);
+  await observeConversionBody(page);
+  await page.clock.install();
+  await button.click();
+  await expect(message.getByText('Another video is converting. Try again in a moment.')).toBeVisible();
+  await page.clock.fastForward(60_000);
+  try {
+    await button.click();
+    await expect.poll(() => conversions.length).toBe(2);
+    await page.clock.fastForward(60_000); // One minute of the retry budget goes to headers.
+  } finally {
+    sendHeaders({ stream: true });
+  }
+  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('reading');
+  await page.clock.fastForward(14 * 60_000); // Past the first deadline, still within the retry's grace period.
+  await expect(message.getByText('Converting…')).toBeVisible();
+  await page.clock.fastForward(30_000);
+  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('AbortError');
+  await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
+  await expect(link).toBeVisible();
+});
+
+test('mode confirmed after both probes offers conversion when v2_primary is true', async ({ page }) => {
+  let releaseStatus;
+  const statusHeld = new Promise(resolve => { releaseStatus = resolve; });
+  await page.route('**/api/status', async route => {
+    try {
+      await statusHeld;
+      const response = await route.fetch();
+      const status = await response.json();
+      await route.fulfill({ response, json: { ...status, v2_primary: true } });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+  await page.reload();
+  let thread;
+  try {
+    thread = await undecodableVideoThread(page, () => ({
+      status: 200, body: tinyMP4, contentType: 'video/mp4',
+    }), { waitForV2: false });
+    await expect(thread.button).toHaveCount(0);
+    await expect(thread.link).toHaveCount(0);
+  } finally {
+    releaseStatus();
+  }
+  await expect(thread.button).toBeVisible();
+  await expect(thread.link).toBeVisible();
+  await thread.button.click();
+  await expect(thread.message.locator('video')).toBeVisible();
+});
+
+test('switching to legacy mode while a probe is pending or after render hides conversion', async ({ page }) => {
+  let v2Primary = true;
+  await page.route('**/api/status', async route => {
+    try {
+      const response = await route.fetch();
+      const status = await response.json();
+      await route.fulfill({ response, json: { ...status, v2_primary: v2Primary } });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+  await page.reload();
+  let releaseSecondHead;
+  const secondHeadHeld = new Promise(resolve => { releaseSecondHead = resolve; });
+  let secondHeadSeen;
+  const seenPromise = new Promise(resolve => { secondHeadSeen = resolve; });
+  const threadPromise = undecodableVideoThread(page, () => ({ status: 500 }), {
+    onSecondHead: async () => {
+      secondHeadSeen();
+      await secondHeadHeld;
+    },
+  });
+  await seenPromise;
+  v2Primary = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#compose-gif-btn')).toHaveJSProperty('hidden', false);
+  releaseSecondHead();
+  const thread = await threadPromise;
+  await expect(thread.message.getByText('Video unavailable')).toBeVisible();
+  await expect(thread.button).toHaveCount(0);
+  await expect(thread.link).toHaveCount(0);
+
+  // Also verify switching to legacy mode after Convert to play is rendered removes the button.
+  v2Primary = true;
+  await page.reload();
+  const rendered = await undecodableVideoThread(page, () => ({ status: 500 }));
+  await expect(rendered.button).toBeVisible();
+  v2Primary = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(rendered.button).toHaveCount(0);
+  await expect(rendered.link).toHaveCount(0);
+  await expect(rendered.message.getByText('Video unavailable')).toBeVisible();
+});
+
+test('a HEAD probe answering 200 with application/octet-stream never offers conversion', async ({ page }) => {
+  const { message, button, link } = await undecodableVideoThread(page, () => ({ status: 500 }), {
+    headHeaders: {},
+    headContentType: 'application/octet-stream',
+  });
+  await expect(message.getByText('Video unavailable')).toBeVisible();
+  await expect(button).toHaveCount(0);
+  await expect(link).toHaveCount(0);
+});
+
+test('error replies cancel response bodies and stalled conversion headers time out', async ({ page }) => {
+  let sendHeaders;
+  const heldHeaders = new Promise(resolve => { sendHeaders = resolve; });
+  const { message, button, link, conversions } = await undecodableVideoThread(page, attempt =>
+    attempt === 1 ? { status: 503 } : heldHeaders);
+  await page.evaluate(() => {
+    window.cancelledErrorBodies = 0;
+    const origFetch = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await origFetch(input, init);
+      if (String(input).includes('compat=h264') && response.status === 503) {
+        const stream = new ReadableStream({
+          cancel() {
+            window.cancelledErrorBodies += 1;
+          },
+        });
+        return new Response(stream, { status: 503, headers: response.headers });
+      }
+      return response;
+    };
+  });
+  await page.clock.install();
+  await button.click();
+  await expect(message.getByText('Another video is converting. Try again in a moment.')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.cancelledErrorBodies)).toBe(1);
+  await button.click();
+  await expect.poll(() => conversions.length).toBe(2);
+  await page.clock.fastForward((15 * 60 + 30) * 1000);
+  try {
+    await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
+    await expect(link).toBeVisible();
+  } finally {
+    sendHeaders({ status: 500 });
+  }
 });
 
 test('hydrates a queued pending video preview after page reload', async ({ page }) => {
@@ -4954,9 +5307,10 @@ async function emitStreamEvent(page, type, payload = {}) {
   }, { type, payload });
 }
 
-async function useLegacyPrimaryMode(page) {
+async function useLegacyPrimaryMode(page, statusReady) {
   await page.route('**/api/status', async route => {
     try {
+      if (statusReady) await statusReady;
       const response = await route.fetch();
       const status = await response.json();
       await route.fulfill({
