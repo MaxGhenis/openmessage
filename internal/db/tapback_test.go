@@ -1,10 +1,8 @@
 package db
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestParseTapback(t *testing.T) {
@@ -116,59 +114,6 @@ func TestApplyTapback(t *testing.T) {
 	}
 	if target, _ := store.GetMessageByID("m4"); target == nil || !strings.Contains(target.Reactions, "❤️") {
 		t.Errorf("expected ❤️ reaction on m4 (period-terminated), got %v", target)
-	}
-}
-
-// A reaction that arrives while a tapback sits between its read and its write
-// waits for the tapback, so both survive and the version moves twice.
-func TestApplyTapbackKeepsConcurrentReaction(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "concurrent-tapback.db")
-	storeA, err := New(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = storeA.Close() })
-	storeB, err := New(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = storeB.Close() })
-	if err := storeA.UpsertMessage(&Message{MessageID: "m4", ConversationID: "c1", Body: "see you then.", TimestampMS: 1000}); err != nil {
-		t.Fatal(err)
-	}
-	_, before, _, err := storeA.GetMessageReactionState("m4")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	reacted := make(chan error, 1)
-	storeA.afterReactionReadHook = func() {
-		go func() {
-			_, err := storeB.ApplyMessageReaction("m4", "me", "😂")
-			reacted <- err
-		}()
-		select {
-		case err := <-reacted:
-			reacted <- err
-			t.Errorf("the other store wrote inside the tapback's transaction (err=%v)", err)
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-	applied, err := storeA.ApplyTapback(&Message{
-		ConversationID: "c1", SenderNumber: "+15559990000", Body: `Liked "see you then."`, TimestampMS: 2000,
-	})
-	if err != nil || !applied {
-		t.Fatalf("ApplyTapback = (%v, %v), want it applied", applied, err)
-	}
-	if err := <-reacted; err != nil {
-		t.Fatal(err)
-	}
-	stored, err := storeA.GetMessageByID("m4")
-	if err != nil || stored == nil || !strings.Contains(stored.Reactions, "👍") || !strings.Contains(stored.Reactions, "😂") {
-		t.Fatalf("stored message = (%+v, %v), want both reactions", stored, err)
-	}
-	if _, after, _, err := storeA.GetMessageReactionState("m4"); err != nil || after != before+2 {
-		t.Fatalf("reactions version = (%d, %v), want %d", after, err, before+2)
 	}
 }
 

@@ -1,9 +1,6 @@
 package db
 
 import (
-	"database/sql"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -588,52 +585,5 @@ func TestGetMessagesNoFilters(t *testing.T) {
 	}
 	if len(msgs) != 3 {
 		t.Errorf("expected 3, got %d", len(msgs))
-	}
-}
-
-func TestMigrateFailsWhenWriteLockBlocksAlterColumn(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "legacy-locked.db")
-
-	legacyDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=journal_mode(WAL)")
-	if err != nil {
-		t.Fatalf("open legacy db: %v", err)
-	}
-	seedStore := &Store{db: legacyDB}
-	if err := seedStore.migrate(); err != nil {
-		legacyDB.Close()
-		t.Fatalf("seed schema: %v", err)
-	}
-	if _, err := legacyDB.Exec(`ALTER TABLE messages DROP COLUMN reactions_version`); err != nil {
-		legacyDB.Close()
-		t.Fatalf("drop reactions_version to simulate legacy schema: %v", err)
-	}
-	tx, err := legacyDB.Begin()
-	if err != nil {
-		legacyDB.Close()
-		t.Fatalf("begin writer tx: %v", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO messages (message_id, body) VALUES ('seed', 'locked')`); err != nil {
-		_ = tx.Rollback()
-		legacyDB.Close()
-		t.Fatalf("insert seed row: %v", err)
-	}
-	defer func() {
-		_ = tx.Rollback()
-		_ = legacyDB.Close()
-	}()
-
-	migratingDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(1)")
-	if err != nil {
-		t.Fatalf("open migrating db: %v", err)
-	}
-	defer migratingDB.Close()
-
-	s := &Store{db: migratingDB}
-	err = s.migrate()
-	if err == nil {
-		t.Fatal("migrate() succeeded while another connection held write lock; expected error so reactions_version cannot be skipped")
-	}
-	if !strings.Contains(err.Error(), "ALTER TABLE messages ADD COLUMN reactions_version") {
-		t.Fatalf("migrate() error = %v, want failure on ALTER TABLE messages ADD COLUMN reactions_version", err)
 	}
 }

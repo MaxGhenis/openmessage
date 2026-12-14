@@ -215,7 +215,6 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			mime_type=CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
 			decryption_key=CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,
 			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
-			reactions_version=CASE WHEN excluded.reactions != '' AND excluded.reactions != messages.reactions THEN messages.reactions_version + 1 ELSE messages.reactions_version END,
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
@@ -254,7 +253,7 @@ func DisplayProtocolFromStatus(status string) string {
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
 func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
-	_, err := s.db.Exec(`UPDATE messages SET reactions = ?, reactions_version = CASE WHEN reactions != ? THEN reactions_version + 1 ELSE reactions_version END WHERE message_id = ?`, reactions, reactions, messageID)
+	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
 	return err
 }
 
