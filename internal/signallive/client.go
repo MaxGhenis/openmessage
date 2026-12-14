@@ -613,6 +613,7 @@ type signalQuotedMessage struct {
 
 type signalTypingMessage struct {
 	Action    string           `json:"action"`
+	GroupID   string           `json:"groupId"`
 	GroupInfo *signalGroupInfo `json:"groupInfo"`
 }
 
@@ -2805,6 +2806,7 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 	if env.TypingMessage.GroupInfo != nil {
 		groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
 	}
+	groupID = firstNonEmpty(groupID, env.TypingMessage.GroupID)
 	conversationID := signalConversationID(source, groupID)
 	typing := strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started")
 	b.callbacks.OnTypingChange(conversationID, firstNonEmpty(strings.TrimSpace(env.SourceName), source), source, typing)

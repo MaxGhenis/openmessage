@@ -4146,6 +4146,17 @@ body::after {
   color: var(--accent-strong);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .chat-header-status.typing {
+    animation: typing-pulse 1.8s ease-in-out infinite;
+  }
+  /* Pulse the color, not opacity: an opacity animation creates a stacking
+     context that paints a long status over the header buttons. */
+  @keyframes typing-pulse {
+    50% { color: color-mix(in srgb, var(--accent-strong) 90%, transparent); }
+  }
+}
+
 .chat-header-source {
   display: flex;
   align-items: center;
@@ -10187,6 +10198,10 @@ body::after {
     }
   }
 
+  function clearAllTyping() {
+    for (const id of typingStateByConversation.keys()) clearTypingState(id);
+  }
+
   function setTypingState(conversationID, typing, senderName, senderNumber) {
     if (!conversationID) return;
     clearTypingTimer(conversationID);
@@ -12082,6 +12097,7 @@ body::after {
   // delivers an event again (noteStreamHealthy).
   let streamBackoffAttempts = 0;
   function scheduleStreamReconnect(reason, delay) {
+    clearAllTyping();
     if (streamReconnectTimer) return;
     if (delay === undefined) {
       const backoff = STREAM_RECONNECT_DELAY_MS * Math.pow(2, Math.min(streamBackoffAttempts, 4));
@@ -18374,6 +18390,7 @@ body::after {
     };
 
     source.onopen = () => {
+      clearAllTyping();
       markHealthy();
       refreshFromStreamReconnect();
     };
