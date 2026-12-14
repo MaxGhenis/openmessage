@@ -16,6 +16,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 )
 
@@ -312,4 +313,140 @@ func TestVideoCompatLifetime(t *testing.T) {
 			assertNoVideoTemps(t, dir)
 		})
 	}
+}
+
+func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
+	dir := fakeVideoEncoder(t, encodeVideo)
+	h := legacyVideoHandler(t, nil)
+	if err := h.store.UpsertMessage(&db.Message{
+		MessageID: "malformed", ConversationID: "thread", TimestampMS: 3, MediaID: "wa:malformed", MimeType: "not-a-mime",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method     string
+		path       string
+		wantMIME   string
+		wantCompat string
+	}{
+		{"HEAD", "/api/media/clip", "video/quicktime", "h264"},
+		{"HEAD", "/api/media/clip?download=1", "video/quicktime", ""},
+		{"HEAD", "/api/media/photo", "image/png", ""},
+		{"HEAD", "/api/media/malformed", "application/octet-stream", ""},
+		{"GET", "/api/media/malformed?compat=h264", "application/octet-stream", ""},
+	} {
+		got := serveMediaRequest(h.handler, tc.method, tc.path, nil, nil)
+		if got.Code != 200 {
+			t.Fatalf("%s %s = %d, want 200", tc.method, tc.path, got.Code)
+		}
+		if mime := got.Header().Get("Content-Type"); mime != tc.wantMIME {
+			t.Fatalf("%s %s Content-Type = %q, want %q", tc.method, tc.path, mime, tc.wantMIME)
+		}
+		if compat := got.Header().Get("X-Media-Compat"); compat != tc.wantCompat {
+			t.Fatalf("%s %s X-Media-Compat = %q, want %q", tc.method, tc.path, compat, tc.wantCompat)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("PATH"), "calls")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ffmpeg not to be called, stat err = %v", err)
+	}
+	assertNoVideoTemps(t, dir)
+}
+
+type blockingReadSeeker struct {
+	size    int64
+	reads   int
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekEnd:
+		return b.size, nil
+	case io.SeekStart:
+		return offset, nil
+	default:
+		return 0, nil
+	}
+}
+
+func (b *blockingReadSeeker) Read(p []byte) (int, error) {
+	b.reads++
+	if b.reads == 1 {
+		close(b.started)
+		<-b.unblock
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+
+func TestVideoCompatStagingCancellation(t *testing.T) {
+	dir := fakeVideoEncoder(t, encodeVideo)
+	rs := &blockingReadSeeker{
+		size:    64,
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-rs.unblock:
+		default:
+			close(rs.unblock)
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "GET", "http://127.0.0.1/api/media/clip?compat=h264", nil)
+	req.Pattern = "/api/media/"
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		writeDescriptorMediaResponse(w, req, rs, media.Descriptor{
+			MIME:        "video/quicktime",
+			Disposition: media.DispositionInline,
+			Filename:    "clip.mov",
+			Size:        rs.size,
+		})
+		close(done)
+	}()
+	select {
+	case <-rs.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("staging copy never started")
+	}
+	joined := make(chan struct{})
+	go func() {
+		WaitForVideoConversion()
+		close(joined)
+	}()
+	select {
+	case <-joined:
+		t.Fatal("WaitForVideoConversion returned while staging was still blocked")
+	case <-time.After(30 * time.Millisecond):
+	}
+	cancel()
+	close(rs.unblock)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("staging copy did not stop on context cancellation")
+	}
+	if rs.reads != 1 {
+		t.Fatalf("staging read %d chunks after cancel, want 1", rs.reads)
+	}
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForVideoConversion did not return after staging cancelled")
+	}
+	if w.Code != 500 {
+		t.Fatalf("cancelled staging status = %d, want 500", w.Code)
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("PATH"), "calls")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ffmpeg not to run during cancelled staging, err = %v", err)
+	}
+	assertNoVideoTemps(t, dir)
 }

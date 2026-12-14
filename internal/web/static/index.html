@@ -7852,6 +7852,7 @@ body::after {
       // resetting and looping every 2s.
       delete el.dataset.mediaRetries;
       delete el.dataset.mediaHeadOk;
+      delete el.dataset.mediaCompat;
     }
     el.style.display = '';
     const loader = mediaLoaderFor(el);
@@ -7876,6 +7877,7 @@ body::after {
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
   const VIDEO_CONVERSION_TIMEOUT_MS = (15 * 60 + 30) * 1000; // videoTimeout maximum plus 30 seconds
   const mediaRetriesInFlight = new WeakSet();
+  const mediaConvertControllers = new WeakMap();
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
@@ -7894,29 +7896,47 @@ body::after {
     const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
+    const prevController = mediaConvertControllers.get(loader);
+    if (prevController) {
+      prevController.abort();
+      mediaConvertControllers.delete(loader);
+    }
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
-    setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
-    if (!convertSrc || state.v2Primary !== true) return;
+    if (!convertSrc || state.v2Primary !== true) {
+      if (loader.querySelector('button') || loader.querySelector('a')) {
+        loader.innerHTML = '<span class="msg-media-loading-text" role="status"></span>';
+        loader.onclick = null;
+      }
+      setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+      return;
+    }
     loader.innerHTML = '<span class="msg-media-loading-text" role="status">Video unavailable</span><button type="button">Convert to play</button><a download>Download original</a>';
     loader.onclick = event => event.stopPropagation();
     const [label, button, link] = loader.children;
     link.href = mediaDownloadURL(convertSrc);
     const controller = new AbortController();
+    mediaConvertControllers.set(loader, controller);
     let objectURL;
     const observer = new MutationObserver(() => {
       if (el.isConnected || isFullscreenUsingBlobURL(objectURL)) return;
       observer.disconnect();
       controller.abort();
+      mediaConvertControllers.delete(loader);
       if (objectURL) URL.revokeObjectURL(objectURL);
     });
     const fail = () => {
       observer.disconnect();
+      mediaConvertControllers.delete(loader);
       button.remove();
       label.textContent = "Couldn't convert this video.";
     };
     if (el.src.startsWith('blob:')) return fail();
     button.onclick = async () => {
+      if (state.v2Primary !== true) {
+        showMediaUnavailable(el, kind);
+        return;
+      }
       button.disabled = true;
       label.textContent = 'Converting…';
       const url = convertSrc + (convertSrc.includes('?') ? '&' : '?') + 'compat=h264';
@@ -7925,18 +7945,39 @@ body::after {
       try {
         const response = await fetch(url, { signal: controller.signal });
         if (response.status === 503) {
+          if (response.body && typeof response.body.cancel === 'function') {
+            response.body.cancel().catch(() => {});
+          }
           button.disabled = false;
           return setMediaLoaderLabel(loader, 'Another video is converting. Try again in a moment.');
         }
-        if (response.status !== 200) return fail();
+        if (response.status !== 200) {
+          if (response.body && typeof response.body.cancel === 'function') {
+            response.body.cancel().catch(() => {});
+          }
+          return fail();
+        }
         const blob = await response.blob();
-        if (!el.isConnected) return;
+        if (!el.isConnected || state.v2Primary !== true) return;
         el.src = objectURL = URL.createObjectURL(blob);
         delete el.dataset.mediaFailed;
         el.play().catch(() => {});
       } catch { fail(); }
       finally { clearTimeout(timer); }
     };
+  }
+
+  function syncMediaConversionAvailability() {
+    if (!$messagesArea) return;
+    $messagesArea.querySelectorAll('.msg-media video[data-media-failed="true"]').forEach((el) => {
+      const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
+      const canConvert = state.v2Primary === true
+        && src.startsWith('/api/')
+        && el.dataset.mediaHeadOk === 'true'
+        && el.dataset.mediaCompat === 'h264'
+        && !el.src.startsWith('blob:');
+      showMediaUnavailable(el, 'video', canConvert ? src : '');
+    });
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -7951,14 +7992,21 @@ body::after {
       response = await fetch(src, { method: 'HEAD', cache: 'no-store' });
     } catch (_) {
       delete el.dataset.mediaHeadOk;
+      delete el.dataset.mediaCompat;
       return backoff;
     }
     if (response.ok) {
+      if (response.headers.get('X-Media-Compat') === 'h264') {
+        el.dataset.mediaCompat = 'h264';
+      } else {
+        delete el.dataset.mediaCompat;
+      }
       if (el.dataset.mediaHeadOk === 'true') return -1;
       el.dataset.mediaHeadOk = 'true';
       return backoff;
     }
     delete el.dataset.mediaHeadOk;
+    delete el.dataset.mediaCompat;
     if (!MEDIA_RETRYABLE_STATUSES.has(response.status)) return -1;
     const retryAfterSeconds = Number(response.headers.get('Retry-After'));
     if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
@@ -7994,11 +8042,14 @@ body::after {
       loader.classList.add('show-label');
       setMediaLoaderLabel(loader, kind === 'video' ? 'Waiting for video...' : 'Waiting for image...');
     }
-    const canConvert = kind === 'video' && state.v2Primary === true;
     const delay = await mediaRetryDelayMs(el, src, attempt);
     if (delay < 0) {
       mediaRetriesInFlight.delete(el);
-      showMediaUnavailable(el, kind, canConvert && el.dataset.mediaHeadOk === 'true' ? src : '');
+      const canConvert = kind === 'video'
+        && state.v2Primary === true
+        && el.dataset.mediaHeadOk === 'true'
+        && el.dataset.mediaCompat === 'h264';
+      showMediaUnavailable(el, kind, canConvert ? src : '');
       return;
     }
     setTimeout(() => {
@@ -18184,7 +18235,10 @@ body::after {
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
-        if (v2PrimaryChanged) syncOutboxMode();
+        if (v2PrimaryChanged) {
+          syncOutboxMode();
+          syncMediaConversionAvailability();
+        }
         refreshActiveThreadForStatusChange();
       }
     } catch {
