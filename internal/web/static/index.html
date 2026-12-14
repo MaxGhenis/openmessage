@@ -6867,6 +6867,8 @@ body::after {
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
   let pendingSendQueue = [];
+  // Remember removed IDs too, so a save can't restore them from shared storage.
+  const heldQueuedSendIDs = new Set();
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
   let pendingSendsDBPromise = null;
@@ -11368,6 +11370,7 @@ body::after {
       pendingSendQueue = Array.isArray(parsed)
         ? parsed.map(normalizeQueuedSend).filter(Boolean)
         : [];
+      pendingSendQueue.forEach(item => heldQueuedSendIDs.add(item.id));
     } catch (err) {
       console.warn('Failed to load pending sends:', err);
       pendingSendQueue = [];
@@ -11376,8 +11379,17 @@ body::after {
   }
 
   function saveQueuedSends() {
+    let foreignSends = [];
     try {
-      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(pendingSendQueue));
+      const stored = JSON.parse(localStorage.getItem(PENDING_SENDS_STORAGE_KEY) || '[]');
+      if (Array.isArray(stored)) {
+        foreignSends = stored.filter(item => item?.id && !heldQueuedSendIDs.has(String(item.id).trim()));
+      }
+    } catch (_) {
+      // Overwrite unreadable storage with this tab's queue as before.
+    }
+    try {
+      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify([...foreignSends, ...pendingSendQueue]));
     } catch (err) {
       console.warn('Failed to save pending sends:', err);
     }
@@ -11684,6 +11696,7 @@ body::after {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
     pendingSendQueue.push(normalized);
+    heldQueuedSendIDs.add(normalized.id);
     saveQueuedSends();
     if (file) {
       await storePendingSendFile(normalized.id, file);
