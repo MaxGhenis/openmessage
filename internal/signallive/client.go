@@ -647,25 +647,8 @@ type signalQuotedMessage struct {
 
 type signalTypingMessage struct {
 	Action    string           `json:"action"`
-	Timestamp int64            `json:"timestamp,omitempty"`
 	GroupID   string           `json:"groupId"`
 	GroupInfo *signalGroupInfo `json:"groupInfo"`
-}
-
-// SignalTypingGroupID returns the group ID carried on a Signal typing message,
-// supporting both signal-cli's direct typingMessage.groupId field and nested
-// groupInfo.groupId payloads.
-func SignalTypingGroupID(env *Envelope) string {
-	if env == nil || env.TypingMessage == nil {
-		return ""
-	}
-	if groupID := strings.TrimSpace(env.TypingMessage.GroupID); groupID != "" {
-		return groupID
-	}
-	if env.TypingMessage.GroupInfo != nil {
-		return strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
-	}
-	return ""
 }
 
 // Envelope is the pure signal-cli receive envelope shared by the retained
@@ -2853,58 +2836,14 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 	if source == "" || addressesMatch(source, account) {
 		return
 	}
-	groupID := SignalTypingGroupID(env)
+	groupID := ""
+	if env.TypingMessage.GroupInfo != nil {
+		groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
+	}
+	groupID = firstNonEmpty(groupID, env.TypingMessage.GroupID)
 	conversationID := signalConversationID(source, groupID)
 	typing := strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started")
-	senderName := b.typingSenderName(conversationID, source, env.SourceName)
-	b.callbacks.OnTypingChange(conversationID, senderName, source, typing)
-}
-
-func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) string {
-	if trimmed := strings.TrimSpace(envSourceName); trimmed != "" {
-		return trimmed
-	}
-	if b.store == nil {
-		return ""
-	}
-	lookupInConversation := func(conv *db.Conversation) string {
-		if conv == nil {
-			return ""
-		}
-		var participants []participantJSON
-		if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
-			for _, participant := range participants {
-				if participant.IsMe {
-					continue
-				}
-				if addressesMatch(participant.Number, source) {
-					if name := strings.TrimSpace(participant.Name); name != "" {
-						return name
-					}
-				}
-			}
-		}
-		if !conv.IsGroup {
-			if name := strings.TrimSpace(conv.Name); name != "" {
-				return name
-			}
-		}
-		return ""
-	}
-	if conv, err := b.store.GetConversation(conversationID); err == nil {
-		if name := lookupInConversation(conv); name != "" {
-			return name
-		}
-	}
-	dmID := signalConversationID(source, "")
-	if dmID != "" && dmID != conversationID {
-		if dm, err := b.store.GetConversation(dmID); err == nil {
-			if name := lookupInConversation(dm); name != "" {
-				return name
-			}
-		}
-	}
-	return ""
+	b.callbacks.OnTypingChange(conversationID, firstNonEmpty(strings.TrimSpace(env.SourceName), source), source, typing)
 }
 
 func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
@@ -3020,13 +2959,8 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
-	if existingMsg == nil {
-		if !msg.IsFromMe && b.callbacks.OnTypingChange != nil {
-			b.callbacks.OnTypingChange(conversationID, msg.SenderName, msg.SenderNumber, false)
-		}
-		if b.callbacks.OnIncomingMessage != nil {
-			b.callbacks.OnIncomingMessage(msg)
-		}
+	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
+		b.callbacks.OnIncomingMessage(msg)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)

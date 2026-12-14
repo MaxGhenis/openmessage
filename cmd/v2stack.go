@@ -32,11 +32,9 @@ type v2StackDeps struct {
 
 	// These concrete adapter pointer types are a compile-time fence: metadata-only
 	// adapters from bridgeadapters/legacy.go cannot be registered for dispatch.
-	Google              *googleadapter.Adapter
-	WhatsApp            *whatsappadapter.Adapter
-	Signal              *signaladapter.Adapter
-	OnEphemeral         func(bridge.EphemeralEvent)
-	OnIncomingProjected func(conversationID, senderName, senderNumber string, receivedAt time.Time)
+	Google   *googleadapter.Adapter
+	WhatsApp *whatsappadapter.Adapter
+	Signal   *signaladapter.Adapter
 }
 
 type v2Stack struct {
@@ -282,13 +280,12 @@ func newV2Stack(deps v2StackDeps) (_ *v2Stack, resultErr error) {
 	}
 	counters := &ingest.Counters{}
 	worker, err := ingest.NewWorker(ingest.WorkerConfig{
-		Store:               store,
-		Messages:            messages,
-		Reactions:           reactions,
-		EchoObserver:        service,
-		Counters:            counters,
-		Logger:              deps.Logger,
-		OnIncomingProjected: deps.OnIncomingProjected,
+		Store:        store,
+		Messages:     messages,
+		Reactions:    reactions,
+		EchoObserver: service,
+		Counters:     counters,
+		Logger:       deps.Logger,
 		Decoders: []ingest.DecoderRegistration{
 			{
 				Codec:    ingest.GoogleCodec,
@@ -315,10 +312,9 @@ func newV2Stack(deps v2StackDeps) (_ *v2Stack, resultErr error) {
 		return nil, fmt.Errorf("configure v2 stack: create ingest worker: %w", err)
 	}
 	sink, err := ingest.NewSink(ingest.SinkConfig{
-		Messages:    messages,
-		Worker:      worker,
-		Counters:    counters,
-		OnEphemeral: deps.OnEphemeral,
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure v2 stack: create ingest sink: %w", err)

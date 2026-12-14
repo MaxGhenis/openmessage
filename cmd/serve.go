@@ -255,10 +255,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	a.OnConversationsChange = events.PublishConversations
 	a.OnMessagesChange = events.PublishMessages
 	a.OnStatusChange = func(bool) { publishOverallStatus() }
-	if !v2Primary {
-		a.OnTypingState = events.PublishTypingWithMedia
-		a.OnTypingChange = events.PublishTyping
-	}
+	a.OnTypingChange = events.PublishTyping
 	a.OnWhatsAppStatusChange = func() {
 		publishOverallStatus()
 	}
@@ -282,7 +279,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	var signalControl *signalSupervisorControl
 	var stack *v2Stack
 	var stopV2Stack func()
-	var typingPublisher *asyncV2TypingPublisher
 
 	// Google has one lifecycle owner. Transient retry, liveness probes,
 	// credential repair, and terminal parking all flow through this supervisor;
@@ -295,18 +291,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				Logger:  logger,
 				DataDir: a.DataDir,
 				Google:  googleLifecycle,
-				OnEphemeral: func(event bridge.EphemeralEvent) {
-					if !v2Primary || typingPublisher == nil {
-						return
-					}
-					typingPublisher.Enqueue(event)
-				},
-				OnIncomingProjected: func(conversationID, senderName, senderNumber string, receivedAt time.Time) {
-					if !v2Primary {
-						return
-					}
-					publishV2IncomingTypingStop(events.PublishTypingState, conversationID, senderName, senderNumber, receivedAt)
-				},
 			})
 			if err != nil {
 				return fmt.Errorf("init v2 stack: %w", err)
@@ -317,10 +301,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				}
 			}
 			defer func() { stopV2Stack() }()
-			if v2Primary {
-				typingPublisher = newAsyncV2TypingPublisher(context.Background(), stack.Store, events.PublishTypingState)
-				defer typingPublisher.Close()
-			}
 		} else {
 			logger.Info().Msg("V2 stack disabled (flags off)")
 		}

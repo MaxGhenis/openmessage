@@ -46,11 +46,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange: func(conversationID, senderName, senderNumber string, typing bool) {
-			if generation.current() {
-				a.emitLegacyTypingChange(conversationID, senderName, senderNumber, typing)
-			}
-		},
+		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)

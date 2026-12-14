@@ -670,8 +670,7 @@ func (r *run) teeIngress(evt any, receivedAt time.Time) {
 			err = r.sink.AppendIngress(context.Background(), record)
 		}
 	case *gmproto.TypingData:
-		number := strings.TrimSpace(event.GetUser().GetNumber())
-		canonical := client.NormalizeTypingParticipant(number)
+		number := event.GetUser().GetNumber()
 		err = r.sink.EmitEphemeral(context.Background(), bridge.EphemeralEvent{
 			AccountID:  r.request.AccountID,
 			Generation: r.request.Generation,
@@ -679,11 +678,9 @@ func (r *run) teeIngress(evt any, receivedAt time.Time) {
 				RemoteConversationID: event.GetConversationID(),
 				Actor: bridge.IdentityRef{
 					Raw:       number,
-					Canonical: canonical,
+					Canonical: number,
 				},
-				Typing:     event.GetType() == gmproto.TypingTypes_STARTED_TYPING,
-				OccurredAt: receivedAt,
-				ExpiresAt:  receivedAt.Add(12 * time.Second),
+				Typing: event.GetType() == gmproto.TypingTypes_STARTED_TYPING,
 			},
 		})
 	default:

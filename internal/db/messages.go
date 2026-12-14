@@ -919,14 +919,7 @@ func (s *Store) LatestReceivedTimestamp(sourcePlatform string) (int64, error) {
 	return ts.Int64, nil
 }
 
-// ConversationSummary holds the formatted sidebar preview and direction of
-// a conversation's latest message.
-type ConversationSummary struct {
-	Preview  string
-	IsFromMe bool
-}
-
-func (s *Store) LatestConversationSummaries(conversationIDs []string) (map[string]ConversationSummary, error) {
+func (s *Store) LatestConversationPreviews(conversationIDs []string) (map[string]string, error) {
 	ids := make([]string, 0, len(conversationIDs))
 	seen := map[string]struct{}{}
 	for _, id := range conversationIDs {
@@ -940,9 +933,9 @@ func (s *Store) LatestConversationSummaries(conversationIDs []string) (map[strin
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
-	summaries := make(map[string]ConversationSummary, len(ids))
+	previews := make(map[string]string, len(ids))
 	if len(ids) == 0 {
-		return summaries, nil
+		return previews, nil
 	}
 
 	stmt, err := s.db.Prepare(`
@@ -967,22 +960,7 @@ func (s *Store) LatestConversationSummaries(conversationIDs []string) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		summaries[conversationID] = ConversationSummary{
-			Preview:  formatLastMessagePreview(body, mediaID, mimeType, isFromMe),
-			IsFromMe: isFromMe,
-		}
-	}
-	return summaries, nil
-}
-
-func (s *Store) LatestConversationPreviews(conversationIDs []string) (map[string]string, error) {
-	summaries, err := s.LatestConversationSummaries(conversationIDs)
-	if err != nil {
-		return nil, err
-	}
-	previews := make(map[string]string, len(summaries))
-	for id, summary := range summaries {
-		previews[id] = summary.Preview
+		previews[conversationID] = formatLastMessagePreview(body, mediaID, mimeType, isFromMe)
 	}
 	return previews, nil
 }

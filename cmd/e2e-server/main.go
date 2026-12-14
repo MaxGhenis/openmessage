@@ -354,7 +354,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		},
 		mime: "image/png",
 	})
-
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
 		Auth:      controlAuth,
 		Reads:     v2read.New(v2Store),
@@ -539,9 +538,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
 		events.PublishMessages(v2ConversationID)
-		if !req.IsFromMe {
-			events.PublishTypingState(v2ConversationID, req.SenderName, req.SenderNumber, false, "", req.TimestampMS, 0)
-		}
 		events.PublishConversations()
 		signalE2EChange()
 		writeJSON(w, map[string]any{
@@ -599,27 +595,16 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderName     string `json:"sender_name"`
 			SenderNumber   string `json:"sender_number"`
 			Typing         bool   `json:"typing"`
-			Media          string `json:"media"`
-			Timestamp      int64  `json:"timestamp"`
-			ExpiresAt      int64  `json:"expires_at"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.ConversationID == "" && req.Typing {
-			http.Error(w, "conversation_id is required when typing=true", http.StatusBadRequest)
+		if req.ConversationID == "" {
+			http.Error(w, "conversation_id is required", http.StatusBadRequest)
 			return
 		}
-		convID := ""
-		if req.ConversationID != "" {
-			convID = v2ConversationIDForLegacy(store, req.ConversationID)
-		}
-		if req.Timestamp != 0 || req.ExpiresAt != 0 {
-			events.PublishTypingState(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media, req.Timestamp, req.ExpiresAt)
-		} else {
-			events.PublishTypingWithMedia(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media)
-		}
+		events.PublishTyping(v2ConversationIDForLegacy(store, req.ConversationID), req.SenderName, req.SenderNumber, req.Typing)
 		writeJSON(w, map[string]any{"success": true})
 	})
 

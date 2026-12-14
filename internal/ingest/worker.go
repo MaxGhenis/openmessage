@@ -62,10 +62,6 @@ type WorkerConfig struct {
 	Logger        zerolog.Logger
 	Now           func() time.Time
 	QueueCapacity int
-	// OnIncomingProjected runs after a live (non-history, non-duplicate)
-	// incoming message is projected into sqlite so callers can clear stale
-	// typing state over SSE immediately even when v2 UnreadCount stays 0.
-	OnIncomingProjected func(conversationID, senderName, senderNumber string, receivedAt time.Time)
 	// Decoders explicitly defines the codecs this worker can project.
 	Decoders []DecoderRegistration
 }
@@ -106,16 +102,15 @@ type googleReactionSnapshot struct {
 // Worker drains durable inbox records and applies normalized events without
 // touching the legacy store.
 type Worker struct {
-	store               *sqlite.Store
-	messages            *sqlite.MessageRepository
-	reactions           *sqlite.ReactionRepository
-	echoes              EchoObserver
-	counters            *Counters
-	logger              zerolog.Logger
-	now                 func() time.Time
-	decoders            map[string]registeredDecoder
-	work                chan workItem
-	onIncomingProjected func(conversationID, senderName, senderNumber string, receivedAt time.Time)
+	store     *sqlite.Store
+	messages  *sqlite.MessageRepository
+	reactions *sqlite.ReactionRepository
+	echoes    EchoObserver
+	counters  *Counters
+	logger    zerolog.Logger
+	now       func() time.Time
+	decoders  map[string]registeredDecoder
+	work      chan workItem
 
 	runMu     sync.Mutex
 	runActive bool
@@ -195,17 +190,16 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 	}
 
 	return &Worker{
-		store:               config.Store,
-		messages:            config.Messages,
-		reactions:           config.Reactions,
-		echoes:              config.EchoObserver,
-		counters:            config.Counters,
-		logger:              config.Logger,
-		now:                 config.Now,
-		decoders:            decoders,
-		work:                make(chan workItem, config.QueueCapacity),
-		changed:             make(chan struct{}),
-		onIncomingProjected: config.OnIncomingProjected,
+		store:     config.Store,
+		messages:  config.Messages,
+		reactions: config.Reactions,
+		echoes:    config.EchoObserver,
+		counters:  config.Counters,
+		logger:    config.Logger,
+		now:       config.Now,
+		decoders:  decoders,
+		work:      make(chan workItem, config.QueueCapacity),
+		changed:   make(chan struct{}),
 	}, nil
 }
 
@@ -774,35 +768,11 @@ func (w *Worker) applyEvents(
 				continue
 			}
 			if messageCount == 0 {
-				isHistoryMessage := history || event.Message.History
-				alreadyStored := false
-				if !isHistoryMessage && w.onIncomingProjected != nil && projection.Message.Direction == sqlite.MessageDirectionIncoming {
-					if _, lookupErr := w.messages.GetMessageByRemote(
-						ctx,
-						projection.Message.AccountID,
-						projection.Message.ConversationID,
-						projection.Message.RemoteMessageID,
-					); lookupErr == nil {
-						alreadyStored = true
-					}
-				}
 				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
 					return false, err
 				}
 				projected = true
 				w.counters.account(accountID).projected.Add(1)
-				if !isHistoryMessage && !alreadyStored && w.onIncomingProjected != nil && projection.Message.Direction == sqlite.MessageDirectionIncoming {
-					senderNum := strings.TrimSpace(event.Message.Sender.Canonical)
-					if senderNum == "" {
-						senderNum = strings.TrimSpace(event.Message.Sender.Raw)
-					}
-					w.onIncomingProjected(
-						projection.Message.ConversationID,
-						strings.TrimSpace(event.Message.Sender.Name),
-						senderNum,
-						record.ReceivedAt,
-					)
-				}
 			} else {
 				if err := w.messages.ImportMessage(ctx, projection); err != nil {
 					return false, err

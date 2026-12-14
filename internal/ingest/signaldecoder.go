@@ -100,10 +100,10 @@ func BuildSignalIngressWithAttachmentErrors(
 	}
 	if signalTypingOnly(&env) {
 		source := resolvedSignalAddress(resolvedSource, signallive.EnvelopeSource(&env))
-		if source == "" || signallive.AddressesMatch(source, resolvedAccount) {
-			return nil, nil, nil
+		groupID := ""
+		if env.TypingMessage.GroupInfo != nil {
+			groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
 		}
-		groupID := signallive.SignalTypingGroupID(&env)
 		return nil, &bridge.EphemeralEvent{
 			AccountID:  accountID,
 			Generation: generation,
@@ -113,9 +113,8 @@ func BuildSignalIngressWithAttachmentErrors(
 					Raw:  source,
 					Name: strings.TrimSpace(env.SourceName),
 				},
-				Typing:     strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started"),
-				OccurredAt: receivedAt,
-				ExpiresAt:  receivedAt.Add(signalTypingLifetime),
+				Typing:    strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started"),
+				ExpiresAt: receivedAt.Add(signalTypingLifetime),
 			},
 		}, nil
 	}

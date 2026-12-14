@@ -26,7 +26,7 @@ func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 				a.OnWhatsAppStatusChange()
 			}
 		},
-		OnTypingState: a.emitTypingState,
+		OnTypingChange: a.OnTypingChange,
 	})
 	if err != nil {
 		return nil, err

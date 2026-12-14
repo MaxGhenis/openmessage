@@ -199,13 +199,6 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	alreadyStored := false
-	if !dbMsg.IsFromMe && !evt.IsOld && h.OnTypingChange != nil {
-		if existingMsg, lookupErr := h.Store.GetMessageByID(dbMsg.MessageID); lookupErr == nil && existingMsg != nil {
-			alreadyStored = true
-		}
-	}
-
 	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
@@ -217,13 +210,8 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
-	if !dbMsg.IsFromMe && !evt.IsOld {
-		if !alreadyStored && h.OnTypingChange != nil {
-			h.OnTypingChange(dbMsg.ConversationID, dbMsg.SenderName, dbMsg.SenderNumber, false)
-		}
-		if h.OnIncomingMessage != nil {
-			h.OnIncomingMessage(dbMsg)
-		}
+	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil {
+		h.OnIncomingMessage(dbMsg)
 	}
 	if !dbMsg.IsFromMe && !evt.IsOld && h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
@@ -347,11 +335,12 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	if conversationID == "" {
 		return
 	}
-	senderNumber := strings.TrimSpace(evt.GetUser().GetNumber())
-	senderName, isSelf := h.typingParticipantInfo(conversationID, senderNumber)
-	if isSelf {
+	senderNumber := evt.GetUser().GetNumber()
+	senderName, isMe := h.typingSender(conversationID, senderNumber)
+	if isMe {
 		return
 	}
+	senderNumber = strings.TrimSpace(senderNumber)
 	typing := evt.GetType() == gmproto.TypingTypes_STARTED_TYPING
 	h.Logger.Debug().
 		Str("conv_id", conversationID).
@@ -361,7 +350,7 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	h.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
-func (h *EventHandler) typingParticipantInfo(conversationID, senderNumber string) (string, bool) {
+func (h *EventHandler) typingSender(conversationID, senderNumber string) (name string, isMe bool) {
 	conv, err := h.Store.GetConversation(conversationID)
 	if err != nil || conv == nil {
 		return "", false
@@ -373,21 +362,13 @@ func (h *EventHandler) typingParticipantInfo(conversationID, senderNumber string
 		IsMe   bool   `json:"is_me,omitempty"`
 	}
 	var participants []participant
-	matchedSelf := false
 	if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
-		normalizedSender := NormalizeTypingParticipant(senderNumber)
+		normalizedSender := normalizeTypingParticipant(senderNumber)
 		for _, participant := range participants {
-			if normalizedSender != "" && NormalizeTypingParticipant(participant.Number) == normalizedSender {
-				if participant.IsMe {
-					matchedSelf = true
-					continue
-				}
-				return strings.TrimSpace(participant.Name), false
+			if normalizedSender != "" && normalizeTypingParticipant(participant.Number) == normalizedSender {
+				return strings.TrimSpace(participant.Name), participant.IsMe
 			}
 		}
-	}
-	if matchedSelf {
-		return "", true
 	}
 
 	if !conv.IsGroup {
@@ -410,15 +391,11 @@ func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bo
 	return body != "" && strings.HasSuffix(body, "from phone")
 }
 
-// NormalizeTypingParticipant canonicalizes a typing actor identifier (phone
-// number or raw ID) by stripping common phone punctuation.
-func NormalizeTypingParticipant(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	replacer := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "")
-	return replacer.Replace(value)
+// Keep the international prefix distinct from a national number with the same digits.
+var typingNumberFormat = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "")
+
+func normalizeTypingParticipant(value string) string {
+	return typingNumberFormat.Replace(strings.TrimSpace(value))
 }
 
 func (h *EventHandler) handleAuthRefresh() {

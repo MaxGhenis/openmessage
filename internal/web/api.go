@@ -993,11 +993,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		for {
 			select {
 			case evt := <-ch:
-				prepared, keep := prepareTypingSSEEvent(evt, time.Now().UnixMilli())
-				if !keep {
-					continue
-				}
-				if err := writeSSEEvent(w, prepared); err != nil {
+				if err := writeSSEEvent(w, evt); err != nil {
 					return
 				}
 				flusher.Flush()
@@ -3840,10 +3836,6 @@ type conversationParticipant struct {
 	IsMeCamel bool   `json:"isMe"`
 }
 
-type conversationSummarySource interface {
-	LatestConversationSummaries(ids []string) (map[string]db.ConversationSummary, error)
-}
-
 func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conversation) error {
 	ids := make([]string, 0, len(convos))
 	for _, conv := range convos {
@@ -3851,25 +3843,6 @@ func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conver
 			continue
 		}
 		ids = append(ids, conv.ConversationID)
-	}
-	if summarySource, ok := reads.(conversationSummarySource); ok {
-		summaries, err := summarySource.LatestConversationSummaries(ids)
-		if err != nil {
-			return err
-		}
-		for _, conv := range convos {
-			if conv == nil {
-				continue
-			}
-			if summary, exists := summaries[conv.ConversationID]; exists {
-				conv.LastMessagePreview = summary.Preview
-				flag := summary.IsFromMe
-				conv.LastMessageIsFromMe = &flag
-			} else {
-				conv.LastMessagePreview = ""
-			}
-		}
-		return nil
 	}
 	previews, err := reads.LatestConversationPreviews(ids)
 	if err != nil {

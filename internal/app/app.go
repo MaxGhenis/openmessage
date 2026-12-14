@@ -149,7 +149,6 @@ type App struct {
 	OnMessagesChange       func(string)
 	OnStatusChange         func(bool)
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
-	OnTypingState          func(conversationID, senderName, senderNumber string, typing bool, media string)
 	OnWhatsAppStatusChange func()
 	OnSignalStatusChange   func()
 
@@ -644,7 +643,7 @@ func (a *App) LoadAndConnect() error {
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange:           a.emitLegacyTypingChange,
+		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)

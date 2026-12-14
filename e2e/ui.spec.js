@@ -4336,6 +4336,101 @@ test('shows and clears a typing indicator from live typing events', async ({ pag
   await expect(page.locator('#chat-header-status')).not.toHaveText('Typing...');
 });
 
+async function startPicnicTyping(page, request, senderName = 'Mia') {
+  // Keep real SSE delivery and capture the live source for the error test.
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args);
+        window.__typingStream = this;
+      }
+    };
+  });
+  await page.reload();
+  await openConversation(page, 'Dolores Park Picnic');
+  await page.waitForFunction(() => window.__typingStream?.readyState === EventSource.OPEN);
+
+  const status = page.locator('#chat-header-status');
+  await expect(status).toHaveText('12 members');
+  const fontFamily = await status.evaluate(el => getComputedStyle(el).fontFamily);
+  const startedAt = Date.now();
+  await expect(await request.post('/_e2e/typing', {
+    data: { conversation_id: 'wa4', sender_name: senderName, sender_number: '+12025550112', typing: true },
+  })).toBeOK();
+  await expect(status).toHaveText(`${senderName} is typing...`);
+  return { status, startedAt, fontFamily };
+}
+
+test('pulses the typing indicator without resizing or clipping the header status', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status, fontFamily } = await startPicnicTyping(page, request, 'a1a98e48-12ae-4d75-8b0c-30440f199cb3');
+  await expect(status).toBeVisible();
+  await expect(status).toHaveCSS('font-size', '10px');
+  await expect(status).toHaveCSS('font-family', fontFamily);
+  await expect(status).toHaveCSS('max-width', 'none');
+  await expect(status).toHaveCSS('clip-path', 'none');
+  await expect(status).not.toHaveCSS('animation-name', 'none');
+  // The typing state may only recolor and pulse: the same text without the class lays out identically.
+  const box = () => status.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {
+      width: r.width, height: r.height,
+      scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+      scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+    };
+  });
+  const typingBox = await box();
+  // The whole "is typing..." text fits on one visible line: nothing is clipped at desktop width.
+  expect(typingBox.scrollWidth).toBeLessThanOrEqual(typingBox.clientWidth);
+  expect(typingBox.scrollHeight).toBeLessThanOrEqual(typingBox.clientHeight);
+  // No ancestor clips it, and the text is a single line.
+  await expect(status).toBeInViewport({ ratio: 1 });
+  const lineTops = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return new Set(Array.from(range.getClientRects(), r => Math.round(r.top))).size;
+  });
+  expect(lineTops).toBe(1);
+  await status.evaluate(el => el.classList.remove('typing'));
+  expect(typingBox).toEqual(await box());
+  await status.evaluate(el => el.classList.add('typing'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(status).toHaveCSS('animation-name', 'none');
+  await expect(status).toHaveClass(/\btyping\b/);
+});
+
+test('keeps header buttons clickable while a long typing status pulses over them', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status } = await startPicnicTyping(page, request, 'W'.repeat(160));
+  await expect(status).not.toHaveCSS('animation-name', 'none');
+  // The overflowing status must stay under every header control it crosses, as on main.
+  const hits = await page.evaluate(() => {
+    const s = document.getElementById('chat-header-status').getBoundingClientRect();
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, #thread-search-input')).flatMap(el => {
+      const r = el.getBoundingClientRect();
+      const left = Math.max(r.left, s.left), right = Math.min(r.right, s.right);
+      const top = Math.max(r.top, s.top), bottom = Math.min(r.bottom, s.bottom);
+      if (right - left < 2 || bottom - top < 2) return [];
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      return [{ id: el.id || el.className, actionButton: el.matches('.chat-header-action-btn'), onTop: el === hit || el.contains(hit) }];
+    });
+  });
+  expect(hits.filter(h => h.actionButton).length).toBeGreaterThan(0);
+  expect(hits.filter(h => !h.onTop)).toEqual([]);
+});
+
+test('clears typing immediately when the event stream errors', async ({ page, request }) => {
+  const { status, startedAt } = await startPicnicTyping(page, request);
+  // A real EventSource error arrives with the stream no longer open.
+  await page.evaluate(() => {
+    window.__typingStream.close();
+    window.__typingStream.dispatchEvent(new Event('error'));
+  });
+  await expect(status).toHaveText('12 members', { timeout: 1000 });
+  // An idle timeout at six seconds must never pass as a live clear.
+  expect(Date.now() - startedAt).toBeLessThan(5000);
+});
+
 test('shows a desktop notification for an unseen inbound message when enabled', async ({ page, request }) => {
   const inbound = `Notification inbound ${Date.now()}`;
 
@@ -12003,734 +12098,6 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(convoFetches).toBe(3);
   expect(draftFetches).toBe(2);
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
-});
-
-test('shows animated typing bubble, audio indicator, sidebar preview, and clears on incoming message', async ({ page, request }) => {
-  await openConversation(page, 'Sarah Chen');
-
-  const sarahRow = page.locator('#conversation-list > .convo-item').filter({
-    has: page.locator('.convo-name').getByText('Sarah Chen', { exact: true }),
-  }).first();
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-    },
-  });
-
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-  await expect(page.locator('#chat-header-status')).toHaveClass(/typing/);
-  await expect(page.locator('#chat-header-status')).toHaveCSS('text-transform', 'none');
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#thread-typing-indicator .typing-dots span')).toHaveCount(3);
-  await expect(sarahRow.locator('.convo-preview.is-typing')).toContainText('Typing...');
-
-  // Audio recording typing presence switches to audio UI in header, thread bubble, and sidebar.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      media: 'audio',
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Recording audio...');
-  await expect(page.locator('#thread-typing-indicator .typing-audio-indicator')).toContainText('Recording audio...');
-  await expect(sarahRow.locator('.convo-preview.is-typing')).toContainText('Recording audio...');
-
-  // An incoming message from that sender clears typing immediately without waiting for timeout.
-  const inbound = `Typing clear inbound ${Date.now()}`;
-  await request.post('/_e2e/messages', {
-    data: {
-      body: inbound,
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-    },
-  });
-
-  await expect(page.locator('#messages-area .msg').filter({ hasText: inbound })).toBeVisible();
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-  await expect(page.locator('#chat-header-status')).not.toHaveClass(/typing/);
-  await expect(sarahRow.locator('.convo-preview.is-typing')).toHaveCount(0);
-});
-
-test('shows typing on merged contact rows and cross-route header tabs', async ({ page, request }) => {
-  const jordanRows = page.locator('#conversation-list > .convo-item').filter({
-    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
-  });
-  const mergedJordan = jordanRows.first();
-  await mergedJordan.click();
-  await expect(page.locator('#chat-header-source .chat-route-tab')).toHaveCount(2);
-
-  // Switch to SMS route first, then fire typing on sibling WhatsApp route.
-  await page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'SMS' }).click();
-  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('SMS');
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'wa1',
-      sender_name: 'Jordan Rivera',
-      sender_number: '+14695550142',
-      typing: true,
-    },
-  });
-
-  await expect(mergedJordan.locator('.convo-preview.is-typing')).toContainText('Typing on WhatsApp...');
-  await expect(page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'WhatsApp' })).toHaveClass(/is-typing/);
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing on WhatsApp...');
-  await expect(page.locator('#chat-header-status')).toHaveClass(/cross-route/);
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // An incoming message on the sibling WhatsApp route clears its cross-route typing badge immediately.
-  const waInbound = `Sibling route clear ${Date.now()}`;
-  await request.post('/_e2e/messages', {
-    data: {
-      body: waInbound,
-      conversation_id: 'wa1',
-      sender_name: 'Jordan Rivera',
-      sender_number: '+14695550142',
-    },
-  });
-  await expect(mergedJordan.locator('.convo-preview.is-typing')).toHaveCount(0);
-  await expect(page.locator('#chat-header-status')).not.toHaveClass(/typing/);
-  await expect(page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'WhatsApp' })).not.toHaveClass(/is-typing/);
-
-  // Re-trigger sibling typing and click badge to switch straight to the active WhatsApp thread.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'wa1',
-      sender_name: 'Jordan Rivera',
-      sender_number: '+14695550142',
-      typing: true,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing on WhatsApp...');
-
-  // Clicking the cross-route typing badge switches straight to the active WhatsApp thread.
-  await page.locator('#chat-header-status').click();
-  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('WhatsApp');
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'wa1',
-      sender_name: 'Jordan Rivera',
-      sender_number: '+14695550142',
-      typing: false,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-});
-
-test('keeps typing indicator visible without overflow at narrow and desktop widths', async ({ page, request }) => {
-  for (const viewport of [
-    { width: 800, height: 720 },
-    { width: 1280, height: 800 },
-    { width: 390, height: 844 },
-  ]) {
-    await page.setViewportSize(viewport);
-    await page.goto('/');
-
-    const headerOverflow = await page.locator('.sidebar-header').evaluate((el) => {
-      const btn = document.getElementById('new-msg-btn');
-      const headerRect = el.getBoundingClientRect();
-      const btnRect = btn ? btn.getBoundingClientRect() : null;
-      return {
-        scrollWidth: el.scrollWidth,
-        clientWidth: el.clientWidth,
-        newMsgRight: btnRect ? btnRect.right : 0,
-        headerRight: headerRect.right,
-      };
-    });
-    expect(headerOverflow.scrollWidth).toBeLessThanOrEqual(headerOverflow.clientWidth + 1);
-    expect(headerOverflow.newMsgRight).toBeLessThanOrEqual(headerOverflow.headerRight + 1);
-
-    await openConversation(page, 'Sarah Chen');
-    await request.post('/_e2e/typing', {
-      data: {
-        conversation_id: 'conv1',
-        sender_name: 'Sarah Chen',
-        sender_number: '+14155550105',
-        typing: true,
-      },
-    });
-
-    await expect(page.locator('#chat-header-status')).toBeVisible();
-    await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-    await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-
-    const headerStatusBox = await page.locator('#chat-header-status').boundingBox();
-    expect(headerStatusBox).not.toBeNull();
-    expect(headerStatusBox.x).toBeGreaterThanOrEqual(0);
-    expect(headerStatusBox.x + headerStatusBox.width).toBeLessThanOrEqual(viewport.width);
-
-    const bubbleBox = await page.locator('#thread-typing-indicator').boundingBox();
-    expect(bubbleBox).not.toBeNull();
-    expect(bubbleBox.x).toBeGreaterThanOrEqual(0);
-    expect(bubbleBox.x + bubbleBox.width).toBeLessThanOrEqual(viewport.width);
-  }
-});
-
-test('resolves group typing names from participant numbers and handles multi-typer clears', async ({ page, request }) => {
-  const pageErrors = [];
-  page.on('pageerror', err => pageErrors.push(err.message));
-
-  await openConversation(page, 'Weekend Hiking Group');
-
-  // Empty sender_name + punctuated phone number must resolve participant name cleanly.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: '',
-      sender_number: '(310) 555-0107',
-      typing: true,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park is typing...');
-  await expect(page.locator('#thread-typing-indicator .msg-sender')).toHaveText('Emily Park');
-
-  // Re-sending the same group participant in JID/E.164 format must coalesce rather than duplicating.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'Emily Park',
-      sender_number: '13105550107@s.whatsapp.net',
-      typing: true,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park is typing...');
-  await expect(page.locator('#thread-typing-indicator .msg-sender')).toHaveText('Emily Park');
-
-  // Add second group typer and verify partial clear via differently formatted number.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'David Kim',
-      sender_number: '+14085550108',
-      typing: true,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park & David Kim typing...');
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: '',
-      sender_number: '310-555-0107',
-      typing: false,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('David Kim is typing...');
-  await expect(page.locator('#thread-typing-indicator .msg-sender')).toHaveText('David Kim');
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'David Kim',
-      sender_number: '+14085550108',
-      typing: false,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // Two distinct group members sharing a display name (or @hosted.lid vs phone, or colon IDs) must not collide or clear each other.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'Alex',
-      sender_number: '+15550190001',
-      typing: true,
-    },
-  });
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'Alex',
-      sender_number: '15550190001@hosted.lid',
-      typing: true,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Alex & Alex typing...');
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'Alex',
-      sender_number: 'scheme:bob',
-      typing: true,
-    },
-  });
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'Alex',
-      sender_number: 'scheme:alice',
-      typing: true,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Alex, Alex + 2 typing...');
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv3',
-      sender_name: 'Alex',
-      sender_number: '+15550190001',
-      typing: false,
-    },
-  });
-  await expect(page.locator('#chat-header-status')).toHaveText('Alex, Alex + 1 typing...');
-  for (const num of ['15550190001@hosted.lid', 'scheme:bob', 'scheme:alice']) {
-    await request.post('/_e2e/typing', {
-      data: {
-        conversation_id: 'conv3',
-        sender_name: 'Alex',
-        sender_number: num,
-        typing: false,
-      },
-    });
-  }
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-  expect(pageErrors).toEqual([]);
-});
-
-test('ignores expired and superseded delayed typing events over SSE', async ({ page, request }) => {
-  await openConversation(page, 'Sarah Chen');
-  const now = Date.now();
-
-  // Expired typing event must never surface.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: now - 15_000,
-      expires_at: now - 1000,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // Stop at t = now - 500 supersedes a delayed start stamped at t = now - 2000.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: false,
-      timestamp: now - 500,
-    },
-  });
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: now - 2000,
-      expires_at: now + 8000,
-    },
-  });
-  await page.waitForTimeout(200);
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // A fresher typing start after the clear does render, and respects a short remaining TTL.
-  const freshNow = Date.now();
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: freshNow,
-      expires_at: freshNow + 650,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0, { timeout: 2500 });
-
-  // Same-millisecond tie between stop and start prefers the stop in both arrival orders (actor, conversation, global).
-  const tieActor1 = Date.now() + 100;
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: false,
-      timestamp: tieActor1,
-    },
-  });
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: tieActor1,
-      expires_at: tieActor1 + 8000,
-    },
-  });
-  await page.waitForTimeout(150);
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  const tieActor2 = tieActor1 + 50;
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: tieActor2,
-      expires_at: tieActor2 + 8000,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: false,
-      timestamp: tieActor2,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // Conversation-level and global same-millisecond ties also reject the equal start.
-  const tieConv = tieActor2 + 50;
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      typing: false,
-      timestamp: tieConv,
-    },
-  });
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: tieConv,
-      expires_at: tieConv + 8000,
-    },
-  });
-  await page.waitForTimeout(150);
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  const tieGlobal = tieConv + 50;
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: '',
-      typing: false,
-      timestamp: tieGlobal,
-    },
-  });
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: tieGlobal,
-      expires_at: tieGlobal + 8000,
-    },
-  });
-  await page.waitForTimeout(150);
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-});
-
-test('keeps typing bubble started while an incoming message is loading', async ({ page, request }) => {
-  const initialThreadLoad = page.waitForResponse(
-    resp => /\/api\/conversations\/[^/]+\/messages(?:\?|$)/.test(resp.url()) && resp.request().method() === 'GET'
-  );
-  await openConversation(page, 'Sarah Chen');
-  await initialThreadLoad;
-
-  let releaseMessagesFetch;
-  let notifyMessagesFetchStarted;
-  const messagesFetchStarted = new Promise(resolve => {
-    notifyMessagesFetchStarted = resolve;
-  });
-  let intercepted = false;
-
-  await page.route('**/api/conversations/*/messages*', async (route) => {
-    if (!intercepted) {
-      intercepted = true;
-      notifyMessagesFetchStarted();
-      await new Promise(resolve => {
-        releaseMessagesFetch = resolve;
-      });
-    }
-    await route.continue();
-  });
-
-  const now = Date.now();
-  const inbound = `Incoming before newer typing ${now}`;
-  await request.post('/_e2e/messages', {
-    data: {
-      body: inbound,
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      timestamp_ms: now - 500,
-    },
-  });
-
-  await messagesFetchStarted;
-
-  // Contact starts typing a follow-up message while the thread messages fetch is still in flight.
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: now + 500,
-      expires_at: now + 10_000,
-    },
-  });
-
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-
-  // Finishing the thread fetch for the older incoming message must not clear the newer typing bubble.
-  releaseMessagesFetch();
-  await expect(page.locator('#messages-area .msg').filter({ hasText: inbound })).toBeVisible();
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: false,
-      timestamp: now + 1000,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-});
-
-test('clears typing on stream drop, delivers gap message on reconnect, and keeps newer group typer across late conversation list', async ({ page, request }) => {
-  await installControlledEventStream(page);
-  await page.goto('/');
-  await page.waitForFunction(() => window.__mockSSEOpened === true);
-  await openConversation(page, 'Weekend Hiking Group');
-  const convosResp = await request.get('/api/conversations?limit=50');
-  const convosList = await convosResp.json();
-  const conv3ID = convosList.find(c => c.Name === 'Weekend Hiking Group').ConversationID;
-
-  const now = Date.now();
-  await emitStreamEvent(page, 'typing', {
-    conversation_id: conv3ID,
-    sender_name: 'Emily Park',
-    sender_number: '+13105550107',
-    typing: true,
-    timestamp: now,
-    expires_at: now + 10_000,
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park is typing...');
-
-  // Hold the next /api/conversations refresh in flight across stream drop -> reconnect -> newer group start.
-  let releaseLateConvosFetch;
-  let notifyLateConvosStarted;
-  const lateConvosStarted = new Promise(resolve => {
-    notifyLateConvosStarted = resolve;
-  });
-  let interceptedConvos = false;
-  await page.route('**/api/conversations?limit=*', async (route) => {
-    if (!interceptedConvos) {
-      interceptedConvos = true;
-      notifyLateConvosStarted();
-      await new Promise(resolve => {
-        releaseLateConvosFetch = resolve;
-      });
-    }
-    await route.continue();
-  });
-
-  // Start a conversation list refresh right before the SSE stream drops.
-  await emitStreamEvent(page, 'conversations', {});
-  await lateConvosStarted;
-
-  // Drop the current stream: onerror must clear stale typing before fallback polling starts.
-  await page.evaluate(() => {
-    const src = window.__mockSSESource;
-    src.readyState = 0;
-    if (src._hb) clearInterval(src._hb);
-    src.onerror(new Event('error'));
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-  await expect(page.locator('#chat-header-status')).not.toHaveText(/typing/i);
-
-  // Deliver Emily's message while the stream is down (client misses any SSE typing stop).
-  const gapBody = `Gap delivery ${Date.now()}`;
-  await request.post('/_e2e/messages', {
-    data: {
-      body: gapBody,
-      conversation_id: 'conv3',
-      sender_name: 'Emily Park',
-      sender_number: '+13105550107',
-      timestamp_ms: Date.now(),
-    },
-  });
-
-  // Reconnect the stream: delivered message loads and stale Emily typing remains cleared.
-  await page.evaluate(() => {
-    const src = window.__mockSSESource;
-    src.readyState = 1;
-    src.onopen(new Event('open'));
-  });
-  await expect(page.locator('#messages-area .msg').filter({ hasText: gapBody })).toBeVisible();
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // Another group participant starts typing after reconnect, before the earlier late /api/conversations fetch resolves.
-  const newerNow = Date.now();
-  await emitStreamEvent(page, 'typing', {
-    conversation_id: conv3ID,
-    sender_name: 'David Kim',
-    sender_number: '+14085550108',
-    typing: true,
-    timestamp: newerNow,
-    expires_at: newerNow + 10_000,
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('David Kim is typing...');
-
-  // Releasing the late /api/conversations fetch (with newer LastMessageTS) must not drop David Kim's typing state.
-  releaseLateConvosFetch();
-  await page.waitForTimeout(200);
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('David Kim is typing...');
-});
-
-test('removes typing bubble when delayed timer fires after list refresh prunes expired entry', async ({ page, request }) => {
-  await page.addInitScript(() => {
-    const origSetTimeout = window.setTimeout.bind(window);
-    const origClearTimeout = window.clearTimeout.bind(window);
-    let nextDeferredID = 900000;
-    window.__deferredTypingTimers = new Map();
-    window.__flushDeferredTypingTimers = () => {
-      const pending = Array.from(window.__deferredTypingTimers.entries());
-      window.__deferredTypingTimers.clear();
-      for (const [, fn] of pending) {
-        fn();
-      }
-    };
-    window.setTimeout = (fn, delay, ...args) => {
-      if (typeof fn === 'function' && Number(delay) >= 400 && Number(delay) <= 700) {
-        const id = ++nextDeferredID;
-        window.__deferredTypingTimers.set(id, () => fn(...args));
-        return id;
-      }
-      return origSetTimeout(fn, delay, ...args);
-    };
-    window.clearTimeout = (id) => {
-      if (window.__deferredTypingTimers.delete(id)) {
-        return;
-      }
-      return origClearTimeout(id);
-    };
-  });
-
-  await page.goto('/');
-  await openConversation(page, 'Sarah Chen');
-
-  const now = Date.now();
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: now,
-      expires_at: now + 500,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-  await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).locator('.convo-preview')).toHaveClass(/is-typing/);
-
-  // Wait past expiry while the typing timer is still delayed (simulating a throttled background tab).
-  await page.waitForTimeout(550);
-
-  // Trigger a conversation list refresh so renderConversations prunes the expired entry before its timer fires.
-  await request.post('/_e2e/messages', {
-    data: {
-      body: `Refresh trigger ${Date.now()}`,
-      conversation_id: 'conv2',
-      sender_name: 'Marcus Johnson',
-      sender_number: '+14155550106',
-      timestamp_ms: Date.now(),
-    },
-  });
-  await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).locator('.convo-preview')).not.toHaveClass(/is-typing/);
-
-  // The stale bubble must still be present before the delayed timer fires (proving pruning didn't cancel it).
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-
-  // Releasing the delayed timer must still clear the bubble and header state.
-  await page.evaluate(() => window.__flushDeferredTypingTimers());
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-  await expect(page.locator('#chat-header-status')).not.toHaveText('Typing...');
-});
-
-test('shows typing when browser clock runs ahead of server', async ({ page, request }) => {
-  await page.addInitScript(() => {
-    const skewMS = 30_000;
-    const origNow = Date.now.bind(Date);
-    Date.now = () => origNow() + skewMS;
-  });
-
-  await page.goto('/');
-  await openConversation(page, 'Sarah Chen');
-
-  // Server stamps timestamp and expires_at 10s ahead of server time, which is 20s behind the page's skewed clock.
-  const serverNow = Date.now();
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: serverNow,
-      expires_at: serverNow + 10_000,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
-
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: false,
-      timestamp: serverNow + 100,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // Short server TTL still renders and expires based on ttl_ms while the browser clock is skewed ahead.
-  const shortNow = Math.max(Date.now(), serverNow + 200);
-  await request.post('/_e2e/typing', {
-    data: {
-      conversation_id: 'conv1',
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      typing: true,
-      timestamp: shortNow,
-      expires_at: shortNow + 550,
-    },
-  });
-  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
-  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0, { timeout: 2500 });
 });
 
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {

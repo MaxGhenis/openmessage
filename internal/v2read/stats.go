@@ -161,9 +161,9 @@ func (s *Source) platformStats(withCounts bool) ([]db.PlatformStat, error) {
 	return stats, nil
 }
 
-// LatestConversationSummaries returns each requested conversation's latest
-// formatted preview and message direction in a single pass.
-func (s *Source) LatestConversationSummaries(ids []string) (map[string]db.ConversationSummary, error) {
+// LatestConversationPreviews formats each requested conversation's latest v2
+// message exactly like the legacy store's preview formatter.
+func (s *Source) LatestConversationPreviews(ids []string) (map[string]string, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
@@ -180,7 +180,7 @@ func (s *Source) LatestConversationSummaries(ids []string) (map[string]db.Conver
 		seen[id] = struct{}{}
 		unique = append(unique, id)
 	}
-	summaries := make(map[string]db.ConversationSummary, len(unique))
+	previews := make(map[string]string, len(unique))
 	for _, conversationID := range unique {
 		messages, err := s.messages.ListMessagesByConversation(
 			context.Background(), conversationID, 0, "", 1,
@@ -204,30 +204,12 @@ func (s *Source) LatestConversationSummaries(ids []string) (map[string]db.Conver
 			mediaID = "v2msg:" + message.MessageID + ":0"
 			mimeType = attachment.MIME
 		}
-		isFromMe := message.Direction == sqlite.MessageDirectionOutgoing
-		summaries[conversationID] = db.ConversationSummary{
-			Preview: formatLastMessagePreview(
-				message.Body,
-				mediaID,
-				mimeType,
-				isFromMe,
-			),
-			IsFromMe: isFromMe,
-		}
-	}
-	return summaries, nil
-}
-
-// LatestConversationPreviews formats each requested conversation's latest v2
-// message exactly like the legacy store's preview formatter.
-func (s *Source) LatestConversationPreviews(ids []string) (map[string]string, error) {
-	summaries, err := s.LatestConversationSummaries(ids)
-	if err != nil {
-		return nil, err
-	}
-	previews := make(map[string]string, len(summaries))
-	for id, summary := range summaries {
-		previews[id] = summary.Preview
+		previews[conversationID] = formatLastMessagePreview(
+			message.Body,
+			mediaID,
+			mimeType,
+			message.Direction == sqlite.MessageDirectionOutgoing,
+		)
 	}
 	return previews, nil
 }

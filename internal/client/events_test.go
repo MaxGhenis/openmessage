@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -504,6 +505,66 @@ func TestHandleMessage_SchedulesPendingMediaRefreshForUndownloadedMMS(t *testing
 	}
 }
 
+func TestHandleTyping_SkipsSelfByNormalizedNumber(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Weekend Hiking Group",
+		IsGroup:        true,
+		// Eve shares self's normalized number after the self entry: self still wins.
+		Participants: `[
+			{"name":"Me","number":"(479) 345-6789","is_me":true},
+			{"name":"Eve","number":"4793456789"},
+			{"name":"Alice","number":"+4793456789"},
+			{"name":"Bob","number":"\u00a0+15550100"},
+			{"name":"Carol","number":"+1 555-0100"},
+			{"name":"Dana","number":"+1 (479) 345-6789"},
+			{"name":"Me","number":"+14793456789","is_me":true}
+		]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, number string
+		wantNames    []string
+	}{
+		{"self", "479.345.6789", nil},
+		{"Norwegian peer with same digits as US self", "+4793456789", []string{"Alice"}},
+		{"first match wins over a padded stored number", "+15550100", []string{"Bob"}},
+		{"padded sender", " +15550100\t", []string{"Bob"}},
+		// An exact raw match on the later self entry must not win over Dana's earlier normalized match.
+		{"later self does not hide peer", "+14793456789", []string{"Dana"}},
+		{"unknown group sender", "+15559999", []string{""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var names []string
+			handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+			handler.OnTypingChange = func(conversationID, name, number string, typing bool) {
+				if conversationID != "c1" || !typing {
+					t.Errorf("typing callback = %q typing=%v, want c1 typing=true", conversationID, typing)
+				}
+				if want := strings.TrimSpace(tc.number); number != want {
+					t.Errorf("sender number = %q, want %q", number, want)
+				}
+				names = append(names, name)
+			}
+			handler.Handle(&gmproto.TypingData{
+				ConversationID: "c1",
+				User:           &gmproto.User{Number: tc.number},
+				Type:           gmproto.TypingTypes_STARTED_TYPING,
+			})
+			if !slices.Equal(names, tc.wantNames) {
+				t.Fatalf("typing senders = %q, want %q", names, tc.wantNames)
+			}
+		})
+	}
+}
+
 func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
@@ -556,17 +617,6 @@ func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 	}
 	if !got.typing {
 		t.Fatal("typing = false, want true")
-	}
-
-	// Self-typing events for an IsMe participant must be suppressed.
-	got.conversationID = ""
-	handler.Handle(&gmproto.TypingData{
-		ConversationID: "c1",
-		User:           &gmproto.User{Number: "+15550001111"},
-		Type:           gmproto.TypingTypes_STARTED_TYPING,
-	})
-	if got.conversationID != "" {
-		t.Fatalf("expected self typing event to be ignored, got %+v", got)
 	}
 }
 
