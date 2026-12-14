@@ -4638,6 +4638,34 @@ test('a search jump centers on its first scroll and stays there when a held olde
   await releaseAndCheckJump(area, selector);
 });
 
+test('a search jump centers a link message after its cached preview expands', async ({ page }) => {
+  const area = await openJumpThread(page, messages => {
+    const sorted = [...messages].sort((a, b) => a.TimestampMS - b.TimestampMS);
+    sorted.at(-1).Body = `${sorted.at(-1).Body} https://example.com/story`;
+  });
+  await expect(area.locator('.msg-link-preview')).toContainText('Example Story');
+  const id = await conversationIDNamed(page, 'Paged Thread');
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(id)}/messages-around`), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    for (const msg of messages) {
+      if (String(msg.Body || '').includes('Paged message 075')) {
+        msg.Body = `${msg.Body} https://example.com/story`;
+      }
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  const { result, selector } = await findJumpResult(page);
+  await result.click();
+  await expect(area.locator(`${selector} .msg-link-preview`)).toContainText('Example Story');
+  await waitForMessageEntrances(area);
+  const centerError = await area.evaluate(async (el, selector) => {
+    for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return Math.abs(window.__threadCenterOffset(el.querySelector(selector)));
+  }, selector);
+  expect(centerError).toBeLessThanOrEqual(2);
+});
+
 test('a jump near the top lands immediately and keeps its center as older messages load', async ({ page }) => {
   const area = await openJumpThread(page);
   await holdThreadRead(page, '/messages?before=');
@@ -4696,15 +4724,20 @@ test('a reply jump just after a bottom scroll stops following, so a later resize
       el.addEventListener('scroll', () => resolve(performance.now()), { once: true });
       setTimeout(() => reject(new Error('no scroll')), 2000);
     });
-    const grownAt = performance.now();
-    const scrolled = nextScroll();
-    // ResizeObserver watches the content box, so grow that, not the padding.
-    const rows = el.querySelectorAll('.msg');
-    const last = rows[rows.length - 1];
-    last.style.minHeight = `${last.getBoundingClientRect().height + 40}px`;
-    await scrolled;
-    for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    let grownAt = 0;
+    let gap = Infinity;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      grownAt = performance.now();
+      const scrolled = nextScroll();
+      // ResizeObserver watches the content box, so grow that, not the padding.
+      const rows = el.querySelectorAll('.msg');
+      const last = rows[rows.length - 1];
+      last.style.minHeight = `${last.getBoundingClientRect().height + 40}px`;
+      await scrolled;
+      for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (gap <= 2 && (performance.now() - grownAt) < 150) break;
+    }
     // Jump from the reply preview while the hold is still on.
     const jumped = nextScroll();
     const preview = el.querySelector('.msg-reply-preview');

@@ -14540,7 +14540,9 @@ body::after {
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
       showThreadFeedback('Showing thread search result.');
-      scrollToMessage(messageID);
+      requestAnimationFrame(() => {
+        if (threadToken === activeThreadToken) scrollToMessage(messageID);
+      });
     } catch (err) {
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
