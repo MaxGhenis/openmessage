@@ -389,16 +389,17 @@ type ingressObservation struct {
 var ErrIngressNotObserved = errors.New("whatsapp ingress: no lifecycle generation is accepting frames")
 
 type whatsappMessageIngressEnvelope struct {
-	Kind        string            `json:"kind"`
-	ChatJID     string            `json:"chat_jid"`
-	SenderJID   string            `json:"sender_jid"`
-	MessageID   string            `json:"message_id"`
-	TimestampMS int64             `json:"timestamp_ms"`
-	IsFromMe    bool              `json:"is_from_me"`
-	IsGroup     bool              `json:"is_group"`
-	PushName    string            `json:"push_name"`
-	Mentions    map[string]string `json:"mentions"`
-	ProtoB64    []byte            `json:"proto_b64"`
+	Kind             string            `json:"kind"`
+	ChatJID          string            `json:"chat_jid"`
+	SenderJID        string            `json:"sender_jid"`
+	MessageID        string            `json:"message_id"`
+	TimestampMS      int64             `json:"timestamp_ms"`
+	IsFromMe         bool              `json:"is_from_me"`
+	IsGroup          bool              `json:"is_group"`
+	PushName         string            `json:"push_name"`
+	ReceivingAccount string            `json:"receiving_account,omitempty"`
+	Mentions         map[string]string `json:"mentions"`
+	ProtoB64         []byte            `json:"proto_b64"`
 }
 
 type whatsappReceiptIngressEnvelope struct {
@@ -411,8 +412,9 @@ type whatsappReceiptIngressEnvelope struct {
 }
 
 type whatsappHistorySyncIngressEnvelope struct {
-	Kind     string `json:"kind"`
-	ProtoB64 []byte `json:"proto_b64"`
+	Kind             string `json:"kind"`
+	ReceivingAccount string `json:"receiving_account,omitempty"`
+	ProtoB64         []byte `json:"proto_b64"`
 }
 
 type whatsappConversationParticipant struct {
@@ -1217,6 +1219,22 @@ func (b *Bridge) PairedAccount() AccountInfo {
 	}
 }
 
+// CanonicalReceivingAccount returns the non-AD canonical WhatsApp JID of the
+// currently paired account, or "" if unpaired.
+func (b *Bridge) CanonicalReceivingAccount() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.canonicalReceivingAccountLocked()
+}
+
+func (b *Bridge) canonicalReceivingAccountLocked() string {
+	deviceStore := b.pairedDeviceStoreLocked()
+	if deviceStore == nil || deviceStore.ID == nil {
+		return ""
+	}
+	return strings.ToLower(deviceStore.ID.ToNonAD().String())
+}
+
 // pairPhoneDisplayName is the linked-device name sent during phone pairing.
 // WhatsApp's server validates this against a `Browser (OS)` allowlist and
 // returns "400 bad-request" for anything it doesn't recognize (e.g. a product
@@ -1980,6 +1998,18 @@ var readReceiptAddressingTimeout = 10 * time.Second
 // participant in a 1:1 chat either way; in other chats an unparseable sender
 // is left out, as a missing one is.
 func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	return b.MarkReadRequestContext(context.Background(), conversationID, messageIDs, senderID, readAt)
+}
+
+// MarkReadRequestContext is MarkReadRequest bound to caller ctx so opt-out or
+// request cancellation aborts in-flight group addressing and transport calls.
+func (b *Bridge) MarkReadRequestContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return markSendNotDispatched(err, true)
+	}
 	if len(messageIDs) == 0 {
 		return markSendNotDispatched(errors.New("at least one WhatsApp message ID is required"), true)
 	}
@@ -2003,13 +2033,16 @@ func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, sen
 	if err != nil {
 		return markSendNotDispatched(err, true)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, readReceiptAddressingTimeout)
+	lookupCtx, cancelLookup := context.WithTimeout(opCtx, readReceiptAddressingTimeout)
 	senderJID = b.groupSenderParticipant(cli, lookupCtx, chatJID, senderJID)
 	cancelLookup()
-	if err := markReadMessages(cli, ctx, ids, readAt, chatJID, senderJID); err != nil {
+	if err := opCtx.Err(); err != nil {
+		return markSendNotDispatched(err, true)
+	}
+	if err := markReadMessages(cli, opCtx, ids, readAt, chatJID, senderJID); err != nil {
 		b.reportConnectionError(err)
 		return fmt.Errorf("mark WhatsApp messages read: %w", err)
 	}
@@ -2699,16 +2732,17 @@ func (b *Bridge) captureMessageIngress(evt *waevents.Message, chatJID watypes.JI
 	}
 	mentions := b.captureMentionLabels(mentionMessage, chatJID)
 	payload, err := json.Marshal(whatsappMessageIngressEnvelope{
-		Kind:        "message",
-		ChatJID:     chatJID.String(),
-		SenderJID:   senderJID,
-		MessageID:   string(evt.Info.ID),
-		TimestampMS: evt.Info.Timestamp.UnixMilli(),
-		IsFromMe:    evt.Info.IsFromMe,
-		IsGroup:     evt.Info.IsGroup,
-		PushName:    evt.Info.PushName,
-		Mentions:    mentions,
-		ProtoB64:    protoBytes,
+		Kind:             "message",
+		ChatJID:          chatJID.String(),
+		SenderJID:        senderJID,
+		MessageID:        string(evt.Info.ID),
+		TimestampMS:      evt.Info.Timestamp.UnixMilli(),
+		IsFromMe:         evt.Info.IsFromMe,
+		IsGroup:          evt.Info.IsGroup,
+		PushName:         evt.Info.PushName,
+		ReceivingAccount: b.CanonicalReceivingAccount(),
+		Mentions:         mentions,
+		ProtoB64:         protoBytes,
 	})
 	if err != nil {
 		b.logIngressCaptureError("message", err)
@@ -2784,8 +2818,9 @@ func (b *Bridge) captureHistorySyncIngress(evt *waevents.HistorySync) {
 		return
 	}
 	payload, err := json.Marshal(whatsappHistorySyncIngressEnvelope{
-		Kind:     "history_sync",
-		ProtoB64: protoBytes,
+		Kind:             "history_sync",
+		ReceivingAccount: b.CanonicalReceivingAccount(),
+		ProtoB64:         protoBytes,
 	})
 	if err != nil {
 		b.logIngressCaptureError("history_sync", err)
@@ -3191,18 +3226,19 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 	body = b.formatMentionedBody(body, evt.Message, conv)
 	senderName, senderNumber := b.resolveSender(evt, conv)
 	msg := &db.Message{
-		MessageID:      "whatsapp:" + string(evt.Info.ID),
-		ConversationID: waConversationID(chatJID),
-		SenderName:     senderName,
-		SenderNumber:   senderNumber,
-		Body:           body,
-		TimestampMS:    evt.Info.Timestamp.UnixMilli(),
-		Status:         "delivered",
-		IsFromMe:       evt.Info.IsFromMe,
-		MentionsMe:     b.messageMentionsOwnAccount(evt.Message),
-		ReplyToID:      extractReplyToID(evt.Message),
-		SourcePlatform: "whatsapp",
-		SourceID:       string(evt.Info.ID),
+		MessageID:        "whatsapp:" + string(evt.Info.ID),
+		ConversationID:   waConversationID(chatJID),
+		SenderName:       senderName,
+		SenderNumber:     senderNumber,
+		Body:             body,
+		TimestampMS:      evt.Info.Timestamp.UnixMilli(),
+		Status:           "delivered",
+		IsFromMe:         evt.Info.IsFromMe,
+		MentionsMe:       b.messageMentionsOwnAccount(evt.Message),
+		ReplyToID:        extractReplyToID(evt.Message),
+		SourcePlatform:   "whatsapp",
+		SourceID:         string(evt.Info.ID),
+		ReceivingAccount: b.CanonicalReceivingAccount(),
 	}
 	if mediaRef, mediaKey, mimeType, ok := extractStoredMediaRef(evt.Message); ok {
 		msg.MediaID = encodeStoredMediaRef(mediaRef)

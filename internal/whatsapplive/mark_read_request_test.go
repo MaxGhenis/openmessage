@@ -793,3 +793,30 @@ func TestMarkReadRequestLeavesAnUnparseableBroadcastSenderOut(t *testing.T) {
 		t.Fatalf("receipts = %+v, want one with no participant", transport.receipts)
 	}
 }
+
+func TestMarkReadRequestContextCancelsBeforeTransportDispatch(t *testing.T) {
+	transport := newReadReceiptTestTransport(t)
+	originalMode := groupAddressingMode
+	t.Cleanup(func() { groupAddressingMode = originalMode })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	groupAddressingMode = func(_ *whatsmeow.Client, lookupCtx context.Context, _ watypes.JID) (watypes.AddressingMode, error) {
+		cancel()
+		<-lookupCtx.Done()
+		return "", lookupCtx.Err()
+	}
+
+	err := senderTestBridge(senderTestLIDs{senderTestLID: senderTestPhone}).MarkReadRequestContext(
+		ctx,
+		senderTestGroup,
+		[]string{"message-one"},
+		"+"+senderTestPhone,
+		time.Now(),
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("MarkReadRequestContext() error = %v, want context.Canceled", err)
+	}
+	if len(transport.receipts) != 0 {
+		t.Fatalf("receipts sent = %d, want 0 after cancellation", len(transport.receipts))
+	}
+}

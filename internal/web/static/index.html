@@ -3216,8 +3216,8 @@ body::after {
 
 .sidebar-header {
   align-items: center;
-  gap: 12px;
-  padding: 12px 20px 10px;
+  gap: 8px;
+  padding: 12px 16px 10px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3235,7 +3235,8 @@ body::after {
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .sidebar-brand-copy {
@@ -3272,9 +3273,9 @@ body::after {
 }
 
 .new-msg-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
@@ -3288,9 +3289,9 @@ body::after {
 }
 
 .notif-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -6262,6 +6263,9 @@ body::after {
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
+          <button class="new-msg-btn notif-btn" id="read-receipts-btn" type="button" title="Send read receipts (paused)" aria-label="Send read receipts (paused)" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+          </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
           </button>
@@ -6746,13 +6750,29 @@ body::after {
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
-  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
+  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '', send_read_receipts: false };
   const state = {
     v2Primary: null,
+    sendReadReceipts: false,
     whatsappGifSend: true,
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
+  const READ_RECEIPTS_BROADCAST_CHANNEL = 'openmessage-read-receipt-settings';
+  let readReceiptsChannel = null;
+  if (typeof window.BroadcastChannel === 'function') {
+    try {
+      readReceiptsChannel = new BroadcastChannel(READ_RECEIPTS_BROADCAST_CHANNEL);
+    } catch {}
+  }
+  const MAX_SENT_READ_RECEIPT_KEYS = 5000;
+  const sentReadReceiptKeys = new Set();
+  let readReceiptTimer = null;
+  let activeReadReceiptController = null;
+  let activeReadReceiptConvoId = '';
+  let pendingReadReceiptRecheck = false;
+  let readReceiptsSyncEpoch = 0;
+  let toggleReadReceiptsInFlight = false;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -6906,6 +6926,7 @@ body::after {
   const $replyToName = document.getElementById('reply-to-name');
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
+  const $readReceiptsBtn = document.getElementById('read-receipts-btn');
   const $editIndicator = document.getElementById('edit-indicator');
   const $editPreviewText = document.getElementById('edit-preview-text');
   const $editClose = document.getElementById('edit-close');
@@ -8180,7 +8201,9 @@ body::after {
           }
           const objectURL = URL.createObjectURL(blob);
           pdfPreviewObjectURLs.set(frame, objectURL);
+          frame.addEventListener('load', () => scheduleVisibleReadReceiptCheck(40), { once: true });
           frame.src = `${objectURL}#toolbar=0&navpanes=0&view=FitH`;
+          scheduleVisibleReadReceiptCheck(120);
         })
         .catch(err => {
           console.warn('Failed to hydrate PDF preview:', err);
@@ -10293,6 +10316,117 @@ body::after {
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
   }
 
+  function syncReadReceiptsButton() {
+    if (!$readReceiptsBtn) return;
+    const enabled = state.sendReadReceipts === true;
+    $readReceiptsBtn.classList.toggle('active', enabled);
+    $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    const label = enabled
+      ? 'Send read receipts (enabled — click to pause)'
+      : 'Send read receipts (paused — click to enable)';
+    $readReceiptsBtn.title = label;
+    $readReceiptsBtn.setAttribute('aria-label', label);
+  }
+
+  function rememberSentReadReceiptKey(key) {
+    if (!key) return;
+    if (sentReadReceiptKeys.has(key)) {
+      sentReadReceiptKeys.delete(key);
+    } else if (sentReadReceiptKeys.size >= MAX_SENT_READ_RECEIPT_KEYS) {
+      const oldest = sentReadReceiptKeys.values().next().value;
+      if (oldest !== undefined) sentReadReceiptKeys.delete(oldest);
+    }
+    sentReadReceiptKeys.add(key);
+  }
+
+  function applyReadReceiptsEnabled(enabled, { recheck = false } = {}) {
+    const wasEnabled = state.sendReadReceipts === true;
+    const next = enabled === true;
+    state.sendReadReceipts = next;
+    if (appStatus && typeof appStatus === 'object') {
+      appStatus.send_read_receipts = next;
+    }
+    syncReadReceiptsButton();
+    if (!next) {
+      clearTimeout(readReceiptTimer);
+      readReceiptTimer = null;
+      pendingReadReceiptRecheck = false;
+      if (activeReadReceiptController) {
+        activeReadReceiptController.abort();
+        activeReadReceiptController = null;
+        activeReadReceiptConvoId = '';
+      }
+    } else if (recheck && !wasEnabled) {
+      scheduleVisibleReadReceiptCheck(80);
+    }
+  }
+
+  function broadcastReadReceiptsSetting(enabled) {
+    if (!readReceiptsChannel) return;
+    try {
+      readReceiptsChannel.postMessage({ send_read_receipts: enabled === true });
+    } catch {}
+  }
+
+  if (readReceiptsChannel) {
+    readReceiptsChannel.onmessage = (evt) => {
+      if (evt && evt.data && Object.prototype.hasOwnProperty.call(evt.data, 'send_read_receipts')) {
+        readReceiptsSyncEpoch += 1;
+        applyReadReceiptsEnabled(evt.data.send_read_receipts === true);
+      }
+    };
+  }
+
+  async function toggleReadReceipts() {
+    if (toggleReadReceiptsInFlight) return;
+    toggleReadReceiptsInFlight = true;
+    if ($readReceiptsBtn) $readReceiptsBtn.disabled = true;
+    const myEpoch = ++readReceiptsSyncEpoch;
+    const nextEnabled = state.sendReadReceipts !== true;
+    if (!nextEnabled) {
+      applyReadReceiptsEnabled(false);
+    }
+    let data;
+    try {
+      const res = await fetch(API + '/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ send_read_receipts: nextEnabled }),
+      });
+      if (!res.ok) {
+        throw new Error(await responseError(res));
+      }
+      data = await res.json();
+    } catch (err) {
+      // Fail closed if turning receipts off (or updating preference) fails to persist.
+      if (!nextEnabled || readReceiptsSyncEpoch === myEpoch) {
+        readReceiptsSyncEpoch += 1;
+        applyReadReceiptsEnabled(false);
+        broadcastReadReceiptsSetting(false);
+      }
+      showThreadFeedback(
+        nextEnabled
+          ? (err && err.message ? err.message : 'Failed to update read-receipt setting.')
+          : 'Failed to save read-receipt opt-out; read receipts paused.',
+      );
+      return;
+    } finally {
+      toggleReadReceiptsInFlight = false;
+      if ($readReceiptsBtn) $readReceiptsBtn.disabled = false;
+    }
+    const saved = data && data.send_read_receipts === true;
+    if (readReceiptsSyncEpoch === myEpoch || !saved) {
+      readReceiptsSyncEpoch += 1;
+      applyReadReceiptsEnabled(saved, { recheck: saved });
+      broadcastReadReceiptsSetting(saved);
+    } else if (saved && state.sendReadReceipts === true) {
+      // Self-SSE settings=true landed before res.json(); still trigger a visibility check.
+      broadcastReadReceiptsSetting(true);
+      scheduleVisibleReadReceiptCheck(80);
+    }
+    showThreadFeedback(saved ? 'Read receipts enabled.' : 'Read receipts paused.');
+  }
+
   function syncNotificationButton() {
     if (!$notifBtn) return;
     const usingNativeNotifications = !!nativeNotificationBridge();
@@ -10950,6 +11084,7 @@ body::after {
       $forwardStatus.textContent = '';
       $forwardStatus.classList.remove('error');
     }
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   function forwardTargetSearchText(convo) {
@@ -12525,11 +12660,264 @@ body::after {
 
   function syncActiveClusterState() {}
 
+  const READ_RECEIPT_PLACEHOLDER_BODIES = new Set([
+    '[photo]', '[video]', '[gif]', '[audio]', '[voice note]', '[sticker]',
+    '[sticker pack]', '[attachment]', '[document]', '[media]', '[contact]',
+    '[payment]', '[poll]', '[poll vote]', '[poll closed]', '[deleted message]',
+    '[deleted by admin]', '[pinned message]', '[unpinned message]', '[group updated]',
+    '[story reply]', '[disappearing messages updated]', '[view-once message]',
+    '[link preview]', '[album]', '[location]', '[live location]', '[event]',
+    '[event invite]', '[group invite]', '[video call]', '[voice call]', '[comment]',
+    '[interactive message]', '[interactive response]', '[buttons message]',
+    '[buttons response]', '[list message]', '[list response]', '[template message]',
+    '[template reply]', '[structured message]', '[kept message]', '[product]',
+    '[order]', '[invoice]', '[phone number request]', '[newsletter admin invite]',
+    '[scheduled call]', '[scheduled call update]', '[unsupported message]',
+    '[unsupported signal message]',
+  ]);
+
+  const READ_RECEIPT_PLACEHOLDER_PREFIXES = [
+    '[sticker pack:', '[location:', '[poll:', '[event:', '[event canceled:',
+    '[group invite:', '[newsletter admin invite:', '[scheduled call:',
+  ];
+
+  function isReadReceiptPlaceholderBody(body) {
+    const lower = String(body || '').trim().toLowerCase();
+    if (!lower) return true;
+    if (READ_RECEIPT_PLACEHOLDER_BODIES.has(lower)) return true;
+    return READ_RECEIPT_PLACEHOLDER_PREFIXES.some(prefix => lower.startsWith(prefix) && lower.endsWith(']'));
+  }
+
+  function isElementVisibleInLayout(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function rectIntersectsViewport(r, viewRect) {
+    const overlapW = Math.min(r.right, viewRect.right) - Math.max(r.left, viewRect.left);
+    const overlapH = Math.min(r.bottom, viewRect.bottom) - Math.max(r.top, viewRect.top);
+    return overlapW > 1 && overlapH > 1;
+  }
+
+  function hasVisibleNonWhitespaceText(el, viewRect) {
+    if (!el || !isElementVisibleInLayout(el)) return false;
+    if (!rectIntersectsViewport(el.getBoundingClientRect(), viewRect)) return false;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let node;
+    while ((node = walker.nextNode())) {
+      const text = node.nodeValue || '';
+      if (!/\S/.test(text)) continue;
+      let lineStart = 0;
+      while (lineStart < text.length) {
+        let nl = text.indexOf('\n', lineStart);
+        if (nl === -1) nl = text.length;
+        const line = text.slice(lineStart, nl);
+        const firstNonWS = line.search(/\S/);
+        if (firstNonWS !== -1) {
+          const trimmedEnd = line.replace(/\s+$/, '').length;
+          range.setStart(node, lineStart + firstNonWS);
+          range.setEnd(node, lineStart + trimmedEnd);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length; i++) {
+            if (rects[i].width > 0 && rects[i].height > 0 && rectIntersectsViewport(rects[i], viewRect)) {
+              return true;
+            }
+          }
+        }
+        lineStart = nl + 1;
+      }
+    }
+    return false;
+  }
+
+  function hasVisibleRenderedMedia(msgEl, msg, viewRect) {
+    const mediaUnavailable = String(msg && msg.media_unavailable || '').trim();
+    if (!msgEl || !msg || mediaUnavailable) return false;
+    const mediaBoxes = msgEl.querySelectorAll(':scope > .msg-media');
+    for (const box of mediaBoxes) {
+      if (!isElementVisibleInLayout(box) || !rectIntersectsViewport(box.getBoundingClientRect(), viewRect)) {
+        continue;
+      }
+      const img = box.querySelector('img');
+      if (img && img.complete && img.naturalWidth > 0 && isElementVisibleInLayout(img) && rectIntersectsViewport(img.getBoundingClientRect(), viewRect)) {
+        return true;
+      }
+      const video = box.querySelector('video');
+      if (video && isElementVisibleInLayout(video) && video.readyState >= 1 && video.videoWidth > 0 && rectIntersectsViewport(video.getBoundingClientRect(), viewRect)) {
+        return true;
+      }
+      const audio = box.querySelector('audio');
+      if (audio && isElementVisibleInLayout(audio) && !audio.error && audio.readyState >= 1 && rectIntersectsViewport(audio.getBoundingClientRect(), viewRect)) {
+        return true;
+      }
+      const transcript = box.querySelector('.msg-transcript');
+      if (transcript && hasVisibleNonWhitespaceText(transcript, viewRect)) {
+        return true;
+      }
+      if (msg.MediaID) {
+        const pdfIframe = box.querySelector('iframe.msg-pdf-preview');
+        const pdfErr = box.querySelector('.msg-pdf-preview-error');
+        if (pdfIframe) {
+          if (
+            Boolean(pdfIframe.getAttribute('src'))
+            && !pdfIframe.hidden
+            && isElementVisibleInLayout(pdfIframe)
+            && (!pdfErr || pdfErr.hidden)
+            && rectIntersectsViewport(pdfIframe.getBoundingClientRect(), viewRect)
+          ) {
+            return true;
+          }
+          continue;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasBlockingOverlayForReadReceipts() {
+    return !!document.querySelector(
+      '#wa-overlay.show, #new-msg-overlay.show, #contacts-overlay.show, #auth-overlay.show, #forward-overlay:not([hidden]), .msg-image-fullscreen'
+    );
+  }
+
+  function canSendVisibleReadReceipts() {
+    if (state.sendReadReceipts !== true) return false;
+    if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+    if (hasBlockingOverlayForReadReceipts()) return false;
+    const platform = sourcePlatformOf(activeConversation);
+    return platform === 'whatsapp' || platform === 'signal';
+  }
+
+  function scheduleVisibleReadReceiptCheck(delay = 80) {
+    clearTimeout(readReceiptTimer);
+    readReceiptTimer = setTimeout(() => {
+      readReceiptTimer = null;
+      sendVisibleReadReceipts();
+    }, delay);
+  }
+
+  function sendVisibleReadReceipts() {
+    if (!canSendVisibleReadReceipts() || !$messagesArea) return;
+    const convoId = activeConvoId;
+    const platform = sourcePlatformOf(activeConversation);
+    if (platform !== 'whatsapp' && platform !== 'signal') return;
+
+    const areaRect = $messagesArea.getBoundingClientRect();
+    const viewRect = {
+      top: Math.max(areaRect.top, 0),
+      bottom: Math.min(areaRect.bottom, window.innerHeight || document.documentElement.clientHeight),
+      left: Math.max(areaRect.left, 0),
+      right: Math.min(areaRect.right, window.innerWidth || document.documentElement.clientWidth),
+    };
+    if (viewRect.bottom <= viewRect.top || viewRect.right <= viewRect.left) return;
+
+    const claims = [];
+    const nodes = $messagesArea.querySelectorAll('.msg.received[data-msg-id]');
+    for (const msgEl of nodes) {
+      const msg = msgEl._renderedMessage;
+      if (!msg || msg.IsFromMe) continue;
+      const msgID = messageIDString(msg);
+      const sourceID = String(msg.SourceID || '');
+      const ts = Number(msg.TimestampMS || 0);
+      if (!msgID || ts <= 0) continue;
+      const sessionKey = `${convoId}\x1f${msgID}\x1f${sourceID}\x1f${ts}`;
+      if (sentReadReceiptKeys.has(sessionKey)) continue;
+      if (!isElementVisibleInLayout(msgEl) || !rectIntersectsViewport(msgEl.getBoundingClientRect(), viewRect)) {
+        continue;
+      }
+      const renderedMedia = hasVisibleRenderedMedia(msgEl, msg, viewRect);
+      const bodyEl = msgEl.querySelector(':scope > .msg-body');
+      const bodyVisible = !isReadReceiptPlaceholderBody(msg.Body) && hasVisibleNonWhitespaceText(bodyEl, viewRect);
+      if (!renderedMedia && !bodyVisible) continue;
+
+      claims.push({
+        sessionKey,
+        payload: {
+          message_id: msgID,
+          source_id: sourceID,
+          timestamp_ms: ts,
+          rendered_media: renderedMedia,
+        },
+      });
+    }
+
+    if (!claims.length) return;
+    if (activeReadReceiptController) {
+      if (activeReadReceiptConvoId === convoId) {
+        pendingReadReceiptRecheck = true;
+        return;
+      }
+      activeReadReceiptController.abort();
+      activeReadReceiptController = null;
+      activeReadReceiptConvoId = '';
+    }
+    const batch = claims.slice(0, 100);
+    const hasMoreBatches = claims.length > 100;
+    const controller = new AbortController();
+    activeReadReceiptController = controller;
+    activeReadReceiptConvoId = convoId;
+    fetch(API + '/api/read-receipts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        conversation_id: convoId,
+        messages: batch.map(c => c.payload),
+      }),
+    })
+      .then(async res => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (data && data.disabled) {
+          readReceiptsSyncEpoch += 1;
+          applyReadReceiptsEnabled(false);
+          return;
+        }
+        if (data && !data.not_connected && state.sendReadReceipts === true && Array.isArray(data.done_ids)) {
+          const doneSet = new Set(data.done_ids);
+          batch.forEach(c => {
+            if (doneSet.has(c.payload.message_id)) {
+              rememberSentReadReceiptKey(c.sessionKey);
+            }
+          });
+          if (hasMoreBatches && data.done_ids.length > 0) {
+            pendingReadReceiptRecheck = true;
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (activeReadReceiptController === controller) {
+          activeReadReceiptController = null;
+          activeReadReceiptConvoId = '';
+          if (pendingReadReceiptRecheck) {
+            pendingReadReceiptRecheck = false;
+            scheduleVisibleReadReceiptCheck(20);
+          }
+        }
+      });
+  }
+
   // ─── Select Conversation ───
   async function selectConversation(convo) {
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
+      clearTimeout(readReceiptTimer);
+      readReceiptTimer = null;
+      pendingReadReceiptRecheck = false;
+      if (activeReadReceiptController) {
+        activeReadReceiptController.abort();
+        activeReadReceiptController = null;
+        activeReadReceiptConvoId = '';
+      }
       const activeFullscreen = document.querySelector('.msg-image-fullscreen');
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
@@ -12772,6 +13160,7 @@ body::after {
       requestAnimationFrame(() => {
         if (!threadShouldFollowBottom || !$messagesArea) return;
         scrollThreadToBottom();
+        scheduleVisibleReadReceiptCheck(40);
       });
     });
   }
@@ -13385,7 +13774,13 @@ body::after {
   }
   window.addEventListener('pageshow', expirePendingReactions);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') expirePendingReactions();
+    if (document.visibilityState === 'visible') {
+      expirePendingReactions();
+      scheduleVisibleReadReceiptCheck(60);
+    }
+  });
+  window.addEventListener('focus', () => {
+    scheduleVisibleReadReceiptCheck(60);
   });
 
   function messageReactionsInnerHTML(message) {
@@ -14150,6 +14545,7 @@ body::after {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    scheduleVisibleReadReceiptCheck(60);
   }
 
   function olderMessagesURL(convoId, beforeTS, beforeID) {
@@ -14807,6 +15203,7 @@ body::after {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    scheduleVisibleReadReceiptCheck(100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -14840,6 +15237,7 @@ body::after {
   $messagesArea.addEventListener('load', (event) => {
     if (event.target instanceof HTMLImageElement) {
       scheduleThreadBottomScroll();
+      scheduleVisibleReadReceiptCheck(40);
     }
   }, true);
 
@@ -14847,11 +15245,15 @@ body::after {
     if (event.target instanceof HTMLVideoElement) {
       scheduleThreadBottomScroll();
     }
+    if (event.target instanceof HTMLAudioElement) {
+      scheduleVisibleReadReceiptCheck(40);
+    }
   }, true);
 
   $messagesArea.addEventListener('loadeddata', (event) => {
     if (event.target instanceof HTMLVideoElement) {
       scheduleThreadBottomScroll();
+      scheduleVisibleReadReceiptCheck(40);
     }
   }, true);
 
@@ -17487,8 +17889,11 @@ body::after {
     return `History sync running${parts.length ? ' • ' + parts.join(' • ') : '…'}`;
   }
 
-  function applyAppStatus(status = {}) {
+  function applyAppStatus(status = {}, { allowReadReceipts = false } = {}) {
     appStatus = status || {};
+    if (allowReadReceipts && Object.prototype.hasOwnProperty.call(appStatus, 'send_read_receipts')) {
+      applyReadReceiptsEnabled(appStatus.send_read_receipts === true, { recheck: true });
+    }
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
@@ -17918,6 +18323,7 @@ body::after {
     stopWhatsAppPolling();
     clearWhatsAppError();
     clearSignalError();
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   // ─── Contacts / CRM view ───
@@ -17931,6 +18337,7 @@ body::after {
   }
   function closeContacts() {
     if ($contactsOverlay) $contactsOverlay.classList.remove('show');
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   function formatLastContacted(ts) {
@@ -18351,6 +18758,7 @@ body::after {
   async function checkStatus() {
     const wasWAConnected = !!whatsAppStatus.connected;
     const wasSignalConnected = !!signalStatus.connected;
+    const settingsEpochBefore = readReceiptsSyncEpoch;
     const refreshActiveThreadForStatusChange = () => {
       refreshComposeRouteUI();
       if (activeConvoId && loadedMessages.length) {
@@ -18380,7 +18788,7 @@ body::after {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
-      applyAppStatus(status);
+      applyAppStatus(status, { allowReadReceipts: settingsEpochBefore === readReceiptsSyncEpoch });
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
@@ -18390,7 +18798,10 @@ body::after {
       }
     } catch {
       browserOnline = browserReportsOnline();
-      applyAppStatus({ connected: false });
+      if (settingsEpochBefore === readReceiptsSyncEpoch) {
+        applyReadReceiptsEnabled(false);
+      }
+      applyAppStatus({ connected: false }, { allowReadReceipts: settingsEpochBefore === readReceiptsSyncEpoch });
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
         refreshActiveThreadForStatusChange();
@@ -18508,6 +18919,14 @@ body::after {
       markHealthy();
       parseStreamEvent(evt.data);
       checkStatus();
+    });
+    source.addEventListener('settings', (evt) => {
+      markHealthy();
+      const payload = parseStreamEvent(evt.data);
+      if (Object.prototype.hasOwnProperty.call(payload, 'send_read_receipts')) {
+        readReceiptsSyncEpoch += 1;
+        applyReadReceiptsEnabled(payload.send_read_receipts === true);
+      }
     });
     source.addEventListener('conversations', () => {
       markHealthy();
@@ -19498,6 +19917,9 @@ body::after {
         overlay._previousFocus.focus({ preventScroll: true });
       }
     }
+    if (!nextSrc) {
+      scheduleVisibleReadReceiptCheck(80);
+    }
   }
 
   function isFullscreenMediaPendingOrFailed(mediaEl) {
@@ -20386,6 +20808,7 @@ body::after {
   function closeNewMsg() {
     $newMsgOverlay.classList.remove('show');
     hideSuggestions();
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   // ── Contact autocomplete ──
@@ -20605,6 +21028,7 @@ body::after {
   if ($copyDiagnosticsBtn) $copyDiagnosticsBtn.addEventListener('click', () => { copyDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to copy diagnostics')); });
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
+  if ($readReceiptsBtn) $readReceiptsBtn.addEventListener('click', () => { toggleReadReceipts().catch(err => console.error('Failed to toggle read receipts:', err)); });
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));
@@ -20738,6 +21162,7 @@ body::after {
 
   // ─── Init ───
   registerServiceWorker();
+  syncReadReceiptsButton();
   syncNotificationButton();
   refreshNativeNotificationState()
     .then(() => syncNotificationButton())

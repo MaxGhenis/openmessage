@@ -52,6 +52,7 @@ type whatsAppFrameEnvelope struct {
 	IsFromMe                bool                              `json:"is_from_me"`
 	IsGroup                 bool                              `json:"is_group"`
 	PushName                string                            `json:"push_name"`
+	ReceivingAccount        string                            `json:"receiving_account,omitempty"`
 	Mentions                map[string]string                 `json:"mentions"`
 	ProtoB64                []byte                            `json:"proto_b64"`
 	ReceiptType             string                            `json:"receipt_type"`
@@ -183,7 +184,7 @@ func (d *WhatsAppDecoder) Decode(
 	case whatsAppFrameReceipt:
 		return d.decodeReceipt(record.AccountID, envelope)
 	case whatsAppFrameHistorySync:
-		return d.decodeHistorySync(record.AccountID, envelope.ProtoB64)
+		return d.decodeHistorySync(record.AccountID, envelope.ReceivingAccount, envelope.ProtoB64)
 	case whatsAppFrameConversation:
 		return d.decodeConversation(envelope)
 	default:
@@ -335,6 +336,7 @@ func (d *WhatsAppDecoder) decodeMessageProto(
 			RemoteMessageID:      strings.TrimSpace(envelope.MessageID),
 			ClientRequestID:      "",
 			Sender:               sender,
+			ReceivingAccount:     strings.ToLower(strings.TrimSpace(envelope.ReceivingAccount)),
 			Direction:            direction,
 			Body:                 body,
 			Attachments:          attachments,
@@ -462,6 +464,7 @@ func whatsAppHistoryParticipantRole(rank waHistorySync.GroupParticipant_Rank) st
 
 func (d *WhatsAppDecoder) decodeHistorySync(
 	accountID string,
+	receivingAccount string,
 	protoBytes []byte,
 ) ([]bridge.Event, error) {
 	var history waHistorySync.HistorySync
@@ -514,15 +517,16 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			}
 			mentions := whatsAppHistoryMentions(webMessage.GetMessage(), aliases, pushNames)
 			envelope := whatsAppFrameEnvelope{
-				Kind:        whatsAppFrameMessage,
-				ChatJID:     messageChatJID,
-				SenderJID:   senderJID,
-				MessageID:   messageID,
-				TimestampMS: timestamp * 1000,
-				IsFromMe:    key.GetFromMe(),
-				IsGroup:     whatsAppJIDServer(messageChatJID) == types.GroupServer,
-				PushName:    pushName,
-				Mentions:    mentions,
+				Kind:             whatsAppFrameMessage,
+				ChatJID:          messageChatJID,
+				SenderJID:        senderJID,
+				MessageID:        messageID,
+				TimestampMS:      timestamp * 1000,
+				IsFromMe:         key.GetFromMe(),
+				IsGroup:          whatsAppJIDServer(messageChatJID) == types.GroupServer,
+				PushName:         pushName,
+				ReceivingAccount: receivingAccount,
+				Mentions:         mentions,
 			}
 			decoded, err := d.decodeMessageProto(
 				accountID,

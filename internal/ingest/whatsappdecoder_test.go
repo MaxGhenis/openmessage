@@ -444,7 +444,8 @@ func TestWhatsAppDecoderHistorySyncTwoMessages(t *testing.T) {
 		message := event.Message
 		if message.RemoteConversationID != "whatsapp:"+waCanonicalChatJID ||
 			message.RemoteMessageID != wantIDs[index] || message.Body != wantBodies[index] ||
-			message.Direction != wantDirections[index] || message.ClientRequestID != "" {
+			message.Direction != wantDirections[index] || message.ClientRequestID != "" ||
+			message.ReceivingAccount != "15550000001@s.whatsapp.net" {
 			t.Fatalf("history message %d = %+v", index, message)
 		}
 		wantTime := time.UnixMilli(int64(1_700_000_001+index) * 1000)
@@ -956,8 +957,9 @@ func waMessageRecord(
 func waHistoryRecord(t *testing.T, history *waHistorySync.HistorySync) bridge.RawIngressRecord {
 	t.Helper()
 	return waRecord(waJSON(t, whatsAppFrameEnvelope{
-		Kind:     whatsAppFrameHistorySync,
-		ProtoB64: waProto(t, history),
+		Kind:             whatsAppFrameHistorySync,
+		ReceivingAccount: "15550000001@s.whatsapp.net",
+		ProtoB64:         waProto(t, history),
 	}))
 }
 

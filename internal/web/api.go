@@ -34,6 +34,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/ingest"
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/readreceipts"
 	"github.com/maxghenis/openmessage/internal/readsource"
 	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -179,6 +180,14 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
+
+	// Outbound read receipts (Stage 1: WhatsApp + Signal) use a dedicated
+	// sidecar store outside the data_version-watched main SQLite DBs.
+	ReadReceiptsStore        *readreceipts.Store
+	WhatsAppReceivingAccount func() string
+	SignalReceivingAccount   func() string
+	MarkWhatsAppReadContext  func(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
+	MarkSignalReadContext    func(ctx context.Context, conversationID string, targets []signallive.ReadReceiptTarget) error
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -247,6 +256,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		reads = store
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
+	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -406,9 +416,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		}
 		payload := map[string]any{
-			"connected":  connected,
-			"v2_send":    opts.V2 != nil,
-			"v2_primary": opts.V2Primary,
+			"connected":          connected,
+			"send_read_receipts": receiptDispatcher.currentSendEnabled(),
+			"v2_send":            opts.V2 != nil,
+			"v2_primary":         opts.V2Primary,
 			"v2_ingest": map[string]any{
 				"enabled":     opts.V2IngestCounters != nil,
 				"per_account": v2IngestPerAccount,
@@ -2901,6 +2912,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishConversations()
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
+
+	mux.HandleFunc("/api/settings", receiptDispatcher.handleSettings)
+	mux.HandleFunc("/api/read-receipts", receiptDispatcher.handleReadReceipts)
 
 	mux.HandleFunc("/api/drafts", func(w http.ResponseWriter, r *http.Request) {
 		conversationID := r.URL.Query().Get("conversation_id")

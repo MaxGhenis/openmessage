@@ -1195,7 +1195,11 @@ func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration
 }
 
 func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
-	_, errData, err, _ := b.callDaemon(sendTimeout, method, params)
+	return b.callDaemonCommandContext(context.Background(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContext(ctx context.Context, op, method string, params map[string]any) error {
+	_, errData, err, _ := b.callDaemonContext(ctx, sendTimeout, method, params)
 	if err == nil {
 		return nil
 	}
@@ -2909,18 +2913,19 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 	}
 
 	msg := &db.Message{
-		MessageID:      messageID,
-		ConversationID: conversationID,
-		SenderName:     firstNonEmpty(name, convo.Name, source),
-		SenderNumber:   source,
-		Body:           body,
-		TimestampMS:    timestamp,
-		Status:         "received",
-		IsFromMe:       false,
-		MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
-		ReplyToID:      signalQuoteReplyID(conversationID, env.DataMessage.Quote),
-		SourcePlatform: "signal",
-		SourceID:       sourceID,
+		MessageID:        messageID,
+		ConversationID:   conversationID,
+		SenderName:       firstNonEmpty(name, convo.Name, source),
+		SenderNumber:     source,
+		Body:             body,
+		TimestampMS:      timestamp,
+		Status:           "received",
+		IsFromMe:         false,
+		MentionsMe:       signalMentionsMe(env.DataMessage.Mentions, account),
+		ReplyToID:        signalQuoteReplyID(conversationID, env.DataMessage.Quote),
+		SourcePlatform:   "signal",
+		SourceID:         sourceID,
+		ReceivingAccount: normalizeSignalAddress(account),
 	}
 	if len(env.DataMessage.Attachments) > 0 {
 		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
@@ -3270,19 +3275,20 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 	}
 	sourceID := signalMissingEditSourceID(args.ConversationID, args.SenderNumber, timestamp)
 	msg := &db.Message{
-		MessageID:      "signal:" + sourceID,
-		ConversationID: args.ConversationID,
-		SenderName:     firstNonEmpty(strings.TrimSpace(args.SenderName), strings.TrimSpace(args.SenderNumber)),
-		SenderNumber:   strings.TrimSpace(args.SenderNumber),
-		Body:           strings.TrimSpace(args.Body),
-		TimestampMS:    timestamp,
-		Status:         firstNonEmpty(strings.TrimSpace(args.Status), "received"),
-		IsFromMe:       args.IsFromMe,
-		Edited:         true,
-		MentionsMe:     signalMentionsMe(args.DataMessage.Mentions, args.Account),
-		ReplyToID:      strings.TrimSpace(args.ReplyToID),
-		SourcePlatform: "signal",
-		SourceID:       sourceID,
+		MessageID:        "signal:" + sourceID,
+		ConversationID:   args.ConversationID,
+		SenderName:       firstNonEmpty(strings.TrimSpace(args.SenderName), strings.TrimSpace(args.SenderNumber)),
+		SenderNumber:     strings.TrimSpace(args.SenderNumber),
+		Body:             strings.TrimSpace(args.Body),
+		TimestampMS:      timestamp,
+		Status:           firstNonEmpty(strings.TrimSpace(args.Status), "received"),
+		IsFromMe:         args.IsFromMe,
+		Edited:           true,
+		MentionsMe:       signalMentionsMe(args.DataMessage.Mentions, args.Account),
+		ReplyToID:        strings.TrimSpace(args.ReplyToID),
+		SourcePlatform:   "signal",
+		SourceID:         sourceID,
+		ReceivingAccount: receivingAccountIfIncoming(args.IsFromMe, args.Account),
 	}
 	if msg.Body == "" {
 		msg.Body = args.DataMessage.displayBody()

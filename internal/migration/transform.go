@@ -791,10 +791,14 @@ func writeHistory(
 				legacySendStatus = &status
 			}
 		}
+		var receivingAccount *string
+		if acct := strings.TrimSpace(legacy.ReceivingAccount); acct != "" {
+			receivingAccount = &acct
+		}
 		projection := sqlite.MessageProjection{Message: sqlite.Message{
 			MessageID: messageID, ConversationID: conversation.V2ID,
 			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
-			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
+			SenderIdentityID: senderID, ReceivingAccount: receivingAccount, Direction: direction, Body: legacy.Body,
 			ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus, State: msgState,
 			OccurredAtMS: legacy.TimestampMS,
 		}}

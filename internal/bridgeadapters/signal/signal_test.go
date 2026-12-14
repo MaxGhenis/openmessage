@@ -29,14 +29,11 @@ func TestAdapterImplementsReactionSender(t *testing.T) {
 	var _ bridge.ReactionSender = (*Adapter)(nil)
 }
 
-func TestAdapterDoesNotImplementReadReceiptSender(t *testing.T) {
-	var adapter bridge.Adapter = (*Adapter)(nil)
-	if _, ok := adapter.(bridge.ReadReceiptSender); ok {
-		t.Fatal("Signal adapter unexpectedly implements bridge.ReadReceiptSender")
-	}
+func TestAdapterImplementsReadReceiptSender(t *testing.T) {
+	var _ bridge.ReadReceiptSender = (*Adapter)(nil)
 }
 
-func TestRegistryKeepsSignalReadReceiptsUndeclared(t *testing.T) {
+func TestRegistryDeclaresSignalReadReceipts(t *testing.T) {
 	const accountID = "signal-primary"
 
 	registry := bridge.NewRegistry()
@@ -46,8 +43,8 @@ func TestRegistryKeepsSignalReadReceiptsUndeclared(t *testing.T) {
 	if _, ok := registry.Snapshot(accountID); !ok {
 		t.Fatal("registered Signal account was not discovered")
 	}
-	if got := registry.Capabilities(accountID).ReadReceipts; got {
-		t.Fatal("Signal ReadReceipts capability = true, want false")
+	if got := registry.Capabilities(accountID).ReadReceipts; !got {
+		t.Fatal("Signal ReadReceipts capability = false, want true")
 	}
 }
 

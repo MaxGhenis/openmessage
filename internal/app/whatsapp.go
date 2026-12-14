@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
@@ -176,4 +177,25 @@ func (a *App) WhatsAppAvatar(conversationID string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
 	return bridge.ProfilePhoto(conversationID)
+}
+
+func (a *App) WhatsAppReceivingAccount() string {
+	bridge := a.GetWhatsApp()
+	if bridge == nil || !bridge.Status().Connected {
+		return ""
+	}
+	return bridge.CanonicalReceivingAccount()
+}
+
+func (a *App) MarkWhatsAppReadContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	bridge, err := a.ensureWhatsApp()
+	if err != nil {
+		return fmt.Errorf("init WhatsApp bridge: %w", err)
+	}
+	return bridge.MarkReadRequestContext(ctx, conversationID, messageIDs, senderID, readAt)
 }

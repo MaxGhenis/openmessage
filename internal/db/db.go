@@ -95,6 +95,11 @@ type Message struct {
 	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
 	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
 	SentAtMS int64 `json:"sent_at_ms,omitempty"`
+
+	// ReceivingAccount records the canonical platform account that received an
+	// incoming message (e.g. WhatsApp JID or Signal account address) so
+	// re-pairing a different account never sends receipts for old-account rows.
+	ReceivingAccount string `json:"-"`
 }
 
 type Contact struct {
@@ -572,6 +577,7 @@ func (s *Store) migrate() error {
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
 		reply_to_id TEXT NOT NULL DEFAULT '',
+		receiving_account TEXT NOT NULL DEFAULT '',
 		edited INTEGER NOT NULL DEFAULT 0
 	);
 
@@ -659,6 +665,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN receiving_account TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",

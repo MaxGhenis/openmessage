@@ -336,10 +336,11 @@ func decodeSignalData(
 				Raw:  source,
 				Name: strings.TrimSpace(env.SourceName),
 			},
-			Direction:   "incoming",
-			Body:        message.DisplayBody(),
-			Attachments: attachments,
-			OccurredAt:  time.UnixMilli(timestamp),
+			ReceivingAccount: strings.TrimSpace(account),
+			Direction:        "incoming",
+			Body:             message.DisplayBody(),
+			Attachments:      attachments,
+			OccurredAt:       time.UnixMilli(timestamp),
 		},
 	}, nil
 }

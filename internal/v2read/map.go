@@ -30,7 +30,8 @@ type reactionDTO struct {
 	Actors []string `json:"actors,omitempty"`
 }
 
-func platformForBridgeKey(bridgeKey string) string {
+// PlatformForBridgeKey maps a v2 bridge key to the legacy source_platform label.
+func PlatformForBridgeKey(bridgeKey string) string {
 	bridgeKey = strings.TrimSpace(bridgeKey)
 	switch bridgeKey {
 	case "google_messages":
@@ -44,6 +45,10 @@ func platformForBridgeKey(bridgeKey string) string {
 	default:
 		return bridgeKey
 	}
+}
+
+func platformForBridgeKey(bridgeKey string) string {
+	return PlatformForBridgeKey(bridgeKey)
 }
 
 func (s *Source) accountIndex() (map[string]sqlite.Account, error) {
@@ -92,7 +97,7 @@ func (s *Source) mapConversation(
 		Participants:     participants,
 		LastMessageTS:    conversation.LastMessageAtMS,
 		UnreadCount:      0,
-		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
+		SourcePlatform:   PlatformForBridgeKey(account.BridgeKey),
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
 	}, nil
@@ -231,6 +236,9 @@ func (s *Source) mapMessage(
 		}
 		dto.SenderNumber = identity.CanonicalValue
 		dto.SenderName = identity.DisplayName
+	}
+	if message.ReceivingAccount != nil {
+		dto.ReceivingAccount = *message.ReceivingAccount
 	}
 	if message.ReplyToRemoteID != nil {
 		dto.ReplyToID = *message.ReplyToRemoteID

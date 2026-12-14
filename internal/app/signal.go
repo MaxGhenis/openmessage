@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"strings"
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
@@ -129,4 +131,28 @@ func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init Signal bridge: %w", err)
 	}
 	return bridge.DownloadMedia(msg)
+}
+
+func (a *App) SignalReceivingAccount() string {
+	bridge := a.GetSignal()
+	if bridge == nil {
+		return ""
+	}
+	status := bridge.Status()
+	if !status.Connected {
+		return ""
+	}
+	return strings.TrimSpace(status.Account)
+}
+
+func (a *App) MarkSignalReadContext(ctx context.Context, conversationID string, targets []signallive.ReadReceiptTarget) error {
+	bridge, err := a.ensureSignal()
+	if err != nil {
+		return fmt.Errorf("init Signal bridge: %w", err)
+	}
+	err = bridge.SendReadReceiptRequestContext(ctx, conversationID, targets)
+	if err != nil {
+		a.reportSignalLifecycleError(err)
+	}
+	return err
 }
