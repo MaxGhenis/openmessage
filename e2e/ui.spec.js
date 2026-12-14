@@ -4657,7 +4657,7 @@ test('a jump near the top lands immediately and keeps its center as older messag
   await releaseAndCheckJump(area, `.msg[data-msg-id="${landing.id}"]`, { prepend: true });
 });
 
-test('a reply jump just after a bottom scroll stops following, so a later resize keeps the destination', async ({ page }) => {
+async function openReplyJumpThread(page) {
   let targetID = '';
   const area = await openJumpThread(page, messages => {
     const sorted = [...messages].sort((a, b) => a.TimestampMS - b.TimestampMS);
@@ -4666,6 +4666,29 @@ test('a reply jump just after a bottom scroll stops following, so a later resize
   });
   await expect(area.locator('.msg-reply-preview')).toHaveCount(1);
   await expectThreadNearBottom(page);
+  return { area, targetID };
+}
+
+async function expectMessageStaysVisibleAfterResize(page, area, targetID) {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: size.height - 30 });
+  await area.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }));
+  const placed = await area.evaluate((el, id) => {
+    const viewport = el.getBoundingClientRect();
+    const box = el.querySelector(`.msg[data-msg-id="${id}"]`).getBoundingClientRect();
+    return {
+      visible: box.top >= viewport.top && box.bottom <= viewport.bottom,
+      fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    };
+  }, targetID);
+  expect(placed.visible).toBe(true);
+  expect(placed.fromBottom).toBeGreaterThan(200);
+}
+
+test('a reply jump just after a bottom scroll stops following, so a later resize keeps the destination', async ({ page }) => {
+  const { area, targetID } = await openReplyJumpThread(page);
   const timing = await area.evaluate(async el => {
     // Grow the last row so the app scrolls to the bottom. Each of its bottom
     // scrolls holds follow for 180 ms, and all of them come after the growth.
@@ -4695,21 +4718,20 @@ test('a reply jump just after a bottom scroll stops following, so a later resize
   // The jump landed inside that hold, the case this test is about.
   expect(timing.jumpAfterGrowthMs).toBeLessThan(180);
   await page.waitForTimeout(1000);
-  const size = page.viewportSize();
-  await page.setViewportSize({ width: size.width, height: size.height - 30 });
-  await area.evaluate(() => new Promise(resolve => {
-    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  }));
-  const placed = await area.evaluate((el, id) => {
-    const viewport = el.getBoundingClientRect();
-    const box = el.querySelector(`.msg[data-msg-id="${id}"]`).getBoundingClientRect();
-    return {
-      visible: box.top >= viewport.top && box.bottom <= viewport.bottom,
-      fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    };
-  }, targetID);
-  expect(placed.visible).toBe(true);
-  expect(placed.fromBottom).toBeGreaterThan(200);
+  await expectMessageStaysVisibleAfterResize(page, area, targetID);
+});
+
+test('a reply jump without pointer scroll intent stops following, so a later resize keeps the destination', async ({ page }) => {
+  const { area, targetID } = await openReplyJumpThread(page);
+  await area.evaluate(el => {
+    // Trigger ResizeObserver growth right before a click without pointerdown so
+    // hasThreadUserScrollIntent() stays false.
+    const rows = el.querySelectorAll('.msg');
+    const last = rows[rows.length - 1];
+    last.style.minHeight = `${last.getBoundingClientRect().height + 40}px`;
+    el.querySelector('.msg-reply-preview').click();
+  });
+  await expectMessageStaysVisibleAfterResize(page, area, targetID);
 });
 
 test('sends an AI draft from the thread banner', async ({ page }) => {

@@ -13404,11 +13404,7 @@ body::after {
     if (replyPreviewEl) {
       replyPreviewEl.addEventListener('click', () => {
         const replyID = replyPreviewEl.dataset.replyId || '';
-        // The jump's one scroll event can land inside a bottom-follow hold.
-        // Main's smooth scroll outlasted the hold; settle follow here instead.
-        if (replyID && scrollToMessage(replyID) && hasThreadUserScrollIntent()) {
-          syncThreadBottomFollowState();
-        }
+        if (replyID) scrollToMessage(replyID);
       });
     }
     el.querySelectorAll('.msg-retry-send, .action-retry-send').forEach(button => {
@@ -14543,8 +14539,8 @@ body::after {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      requestAnimationFrame(() => scrollToMessage(messageID));
       showThreadFeedback('Showing thread search result.');
+      scrollToMessage(messageID);
     } catch (err) {
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
@@ -18773,6 +18769,18 @@ body::after {
     el.classList.add('no-anim');
     el.closest('.msg-row')?.classList.add('no-anim');
     el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    // Cancel any queued bottom-follow frame and settle follow from the jump's
+    // landing position (the instant scroll event can land inside a 180 ms hold
+    // or fire without pointer scroll intent).
+    if (pendingBottomScrollFrame) {
+      cancelAnimationFrame(pendingBottomScrollFrame);
+      pendingBottomScrollFrame = 0;
+    }
+    if (threadSearchMode === 'centered') {
+      threadShouldFollowBottom = false;
+    } else {
+      syncThreadBottomFollowState();
+    }
     el.style.outline = '2px solid var(--accent)';
     setTimeout(() => { el.style.outline = ''; }, 1500);
     return true;
