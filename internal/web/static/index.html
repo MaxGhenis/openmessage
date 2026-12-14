@@ -1651,7 +1651,8 @@ html, body {
   display: none;
 }
 
-.msg-media-load-btn {
+.msg-media-loading a { color: var(--accent); }
+.msg-media-loading button {
   padding: 6px 12px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--border);
@@ -6682,6 +6683,8 @@ body::after {
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
   let conversationsCommittedGeneration = 0;
+  let statusFetchGeneration = 0;
+  let statusCommittedGeneration = 0;
   let conversationsRefreshFailures = 0;
   let conversationsRetryUntil = 0;
   let outboxRefreshTimer = null;
@@ -7905,6 +7908,7 @@ body::after {
       // resetting and looping every 2s.
       delete el.dataset.mediaRetries;
       delete el.dataset.mediaHeadOk;
+      delete el.dataset.mediaCompat;
     }
     el.style.display = '';
     const loader = mediaLoaderFor(el);
@@ -7927,14 +7931,17 @@ body::after {
   const MEDIA_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 60000];
   const MEDIA_RETRY_MAX_DELAY_MS = 60000;
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+  const VIDEO_CONVERSION_TIMEOUT_MS = (15 * 60 + 30) * 1000; // videoTimeout maximum plus 30 seconds
   const mediaRetriesInFlight = new WeakSet();
+  const mediaConvertControllers = new WeakMap();
+  const mediaConvertObservers = new WeakMap();
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
     if (label) label.textContent = text;
   }
 
-  function showMediaUnavailable(el, kind) {
+  function showMediaUnavailable(el, kind, convertSrc = '') {
     // Hide the browser's broken-image box; the loader says what happened.
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
@@ -7946,9 +7953,128 @@ body::after {
     const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
+    const prevObserver = mediaConvertObservers.get(loader);
+    if (prevObserver) {
+      prevObserver.disconnect();
+      mediaConvertObservers.delete(loader);
+    }
+    const prevController = mediaConvertControllers.get(loader);
+    if (prevController) {
+      prevController.abort();
+      mediaConvertControllers.delete(loader);
+    }
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
-    setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    const isFullscreen = !!(el.closest && el.closest('.msg-image-fullscreen'));
+    if (isFullscreen || !convertSrc || state.v2Primary !== true) {
+      if (loader.querySelector('button') || loader.querySelector('a')) {
+        loader.innerHTML = '<span class="msg-media-loading-text" role="status"></span>';
+        loader.onclick = null;
+      }
+      const message = isFullscreen && kind === 'video' && convertSrc && state.v2Primary === true
+        ? 'Close full screen to convert'
+        : (kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+      setMediaLoaderLabel(loader, message);
+      return;
+    }
+    loader.innerHTML = '<span class="msg-media-loading-text" role="status">Video unavailable</span><button type="button">Convert to play</button><a download>Download original</a>';
+    loader.onclick = event => event.stopPropagation();
+    const [label, button, link] = loader.children;
+    link.href = mediaDownloadURL(convertSrc);
+    const controller = new AbortController();
+    mediaConvertControllers.set(loader, controller);
+    let objectURL;
+    let observer;
+    const clearConversion = () => {
+      if (observer) observer.disconnect();
+      if (mediaConvertObservers.get(loader) === observer) mediaConvertObservers.delete(loader);
+      if (mediaConvertControllers.get(loader) === controller) mediaConvertControllers.delete(loader);
+    };
+    observer = new MutationObserver(() => {
+      if (el.isConnected || isFullscreenUsingBlobURL(objectURL)) return;
+      clearConversion();
+      controller.abort();
+      if (objectURL) URL.revokeObjectURL(objectURL);
+    });
+    mediaConvertObservers.set(loader, observer);
+    const fail = () => {
+      clearConversion();
+      button.remove();
+      label.textContent = "Couldn't convert this video.";
+    };
+    if (el.src.startsWith('blob:')) return fail();
+    button.onclick = async () => {
+      if (state.v2Primary !== true) {
+        clearConversion();
+        showMediaUnavailable(el, kind);
+        return;
+      }
+      button.disabled = true;
+      label.textContent = 'Converting…';
+      const url = convertSrc + (convertSrc.includes('?') ? '&' : '?') + 'compat=h264';
+      observer.observe(document.body, { childList: true, subtree: true });
+      const timer = setTimeout(() => controller.abort(), VIDEO_CONVERSION_TIMEOUT_MS);
+      try {
+        const probe = await fetch(convertSrc, { method: 'HEAD', cache: 'no-store', signal: controller.signal });
+        if (probe.body && typeof probe.body.cancel === 'function') {
+          probe.body.cancel().catch(() => {});
+        }
+        if (state.v2Primary !== true) {
+          clearConversion();
+          showMediaUnavailable(el, kind);
+          return;
+        }
+        if (!probe.ok || probe.headers.get('X-Media-Compat') !== 'h264') {
+          if (!probe.ok) delete el.dataset.mediaHeadOk;
+          delete el.dataset.mediaCompat;
+          clearConversion();
+          showMediaUnavailable(el, kind);
+          return;
+        }
+        el.dataset.mediaHeadOk = 'true';
+        el.dataset.mediaCompat = 'h264';
+        const response = await fetch(url, { signal: controller.signal });
+        if (response.status === 503) {
+          if (response.body && typeof response.body.cancel === 'function') {
+            response.body.cancel().catch(() => {});
+          }
+          button.disabled = false;
+          return setMediaLoaderLabel(loader, 'Another video is converting. Try again in a moment.');
+        }
+        if (response.status !== 200 || response.headers.get('X-Media-Converted') !== 'h264') {
+          if (response.body && typeof response.body.cancel === 'function') {
+            response.body.cancel().catch(() => {});
+          }
+          return fail();
+        }
+        const blob = await response.blob();
+        if (!el.isConnected || state.v2Primary !== true) return;
+        el.src = objectURL = URL.createObjectURL(blob);
+        delete el.dataset.mediaFailed;
+        el.play().catch(() => {});
+      } catch {
+        if (mediaConvertControllers.get(loader) === controller) fail();
+        else observer.disconnect();
+      }
+      finally { clearTimeout(timer); }
+    };
+  }
+
+  function syncMediaConversionAvailability() {
+    const videos = [];
+    if ($messagesArea) {
+      videos.push(...$messagesArea.querySelectorAll('.msg-media video[data-media-failed="true"]'));
+    }
+    videos.push(...document.querySelectorAll('.msg-image-fullscreen video[data-media-failed="true"]'));
+    videos.forEach((el) => {
+      const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
+      const canConvert = state.v2Primary === true
+        && src.startsWith('/api/')
+        && el.dataset.mediaHeadOk === 'true'
+        && el.dataset.mediaCompat === 'h264'
+        && !el.src.startsWith('blob:');
+      showMediaUnavailable(el, 'video', canConvert ? src : '');
+    });
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -7963,14 +8089,21 @@ body::after {
       response = await fetch(src, { method: 'HEAD', cache: 'no-store' });
     } catch (_) {
       delete el.dataset.mediaHeadOk;
+      delete el.dataset.mediaCompat;
       return backoff;
     }
     if (response.ok) {
+      if (response.headers.get('X-Media-Compat') === 'h264') {
+        el.dataset.mediaCompat = 'h264';
+      } else {
+        delete el.dataset.mediaCompat;
+      }
       if (el.dataset.mediaHeadOk === 'true') return -1;
       el.dataset.mediaHeadOk = 'true';
       return backoff;
     }
     delete el.dataset.mediaHeadOk;
+    delete el.dataset.mediaCompat;
     if (!MEDIA_RETRYABLE_STATUSES.has(response.status)) return -1;
     const retryAfterSeconds = Number(response.headers.get('Retry-After'));
     if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
@@ -7990,6 +8123,7 @@ body::after {
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
+    if (kind === 'video' && src.startsWith('/api/') && el.src.startsWith('blob:')) return showMediaUnavailable(el, kind, src);
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
       showMediaUnavailable(el, kind);
@@ -8008,7 +8142,11 @@ body::after {
     const delay = await mediaRetryDelayMs(el, src, attempt);
     if (delay < 0) {
       mediaRetriesInFlight.delete(el);
-      showMediaUnavailable(el, kind);
+      const canConvert = kind === 'video'
+        && state.v2Primary === true
+        && el.dataset.mediaHeadOk === 'true'
+        && el.dataset.mediaCompat === 'h264';
+      showMediaUnavailable(el, kind, canConvert ? src : '');
       return;
     }
     setTimeout(() => {
@@ -13189,6 +13327,21 @@ body::after {
       failedQueuedSend: isFailedQueuedSend(message),
     };
 
+    const { isLastFromSender: _omitLastFromSender, senderAvatarSig: _omitSenderAvatarSig, ...nonAvatarContent } = content;
+    const nonAvatarStructural = {
+      ...structural,
+      content: nonAvatarContent,
+    };
+    const attachmentSignature = JSON.stringify({
+      hasAttachment,
+      mediaID: structural.mediaID,
+      mimeType: structural.mimeType,
+      mediaVersion: structural.mediaVersion,
+      mediaUnavailable: structural.mediaUnavailable,
+      mediaSrc: structural.mediaSrc,
+      pendingAttachment: structural.pendingAttachment,
+    });
+
     return {
       content,
       structural,
@@ -13196,6 +13349,8 @@ body::after {
       senderAvatarProps,
       contentSignature: JSON.stringify(content),
       structureSignature: JSON.stringify(structural),
+      nonAvatarStructureSignature: JSON.stringify(nonAvatarStructural),
+      attachmentSignature,
       renderSignature: JSON.stringify([structural, patchable]),
     };
   }
@@ -13318,10 +13473,61 @@ body::after {
     return button;
   }
 
+  function hasPreservableCompatVideo(existing, model) {
+    if (!existing || !model || model.structural.pendingAttachment) return false;
+    if ((existing.dataset.msgAttachmentSignature || '') !== model.attachmentSignature) return false;
+    const video = existing.querySelector('.msg-media video');
+    if (!video) return false;
+    const loader = mediaLoaderFor(video);
+    return video.dataset.mediaFailed === 'true'
+      || video.src.startsWith('blob:')
+      || mediaRetriesInFlight.has(video)
+      || (!!loader && mediaConvertControllers.has(loader));
+  }
+
+  function rebuildThreadMessagePreservingCompatVideo(existing, message, context, model) {
+    const nextNode = buildThreadMessageNode(message, context, model);
+    if (!hasPreservableCompatVideo(existing, model)) {
+      return nextNode;
+    }
+    const oldMsg = existing.classList.contains('msg') ? existing : existing.querySelector(':scope > .msg');
+    const newMsg = nextNode.classList.contains('msg') ? nextNode : nextNode.querySelector(':scope > .msg');
+    const oldMedia = oldMsg ? oldMsg.querySelector(':scope > .msg-media') : null;
+    const newMedia = newMsg ? newMsg.querySelector(':scope > .msg-media') : null;
+    if (!oldMedia || !newMedia) {
+      return nextNode;
+    }
+    const oldVideo = oldMedia.querySelector(':scope > video');
+    const newVideo = newMedia.querySelector(':scope > video');
+    if (oldVideo && newVideo && newVideo.dataset.downloadFilename) {
+      oldVideo.dataset.downloadFilename = newVideo.dataset.downloadFilename;
+    }
+    newMedia.replaceWith(oldMedia);
+    syncMessageDownloadActionState(newMsg, message);
+    return nextNode;
+  }
+
   function updateThreadMessageNode(existing, message, context, model = threadMessageRenderModel(message, context)) {
     const structureSig = model.structureSignature;
-    if (!existing || existing.dataset.msgStructureSignature !== structureSig) {
+    const canPatchAvatarOnly = !!(existing
+      && existing.classList.contains('msg-row')
+      && model.content.showGroupRow
+      && (existing.dataset.msgNonAvatarStructureSignature || '') === model.nonAvatarStructureSignature
+      && hasPreservableCompatVideo(existing, model));
+    if (!existing || (existing.dataset.msgStructureSignature !== structureSig && !canPatchAvatarOnly)) {
       return null;
+    }
+    if (canPatchAvatarOnly && existing.dataset.msgStructureSignature !== structureSig) {
+      const avatarDiv = existing.querySelector(':scope > .msg-avatar');
+      if (avatarDiv) {
+        avatarDiv.classList.toggle('avatar-hidden', !model.content.isLastFromSender);
+        if ((existing.dataset.msgSenderAvatarSig || '') !== model.content.senderAvatarSig) {
+          renderAvatarElement(avatarDiv, model.senderAvatarProps);
+        }
+      }
+      existing.dataset.msgStructureSignature = structureSig;
+      existing.dataset.msgContentSignature = model.contentSignature;
+      existing.dataset.msgSenderAvatarSig = model.content.senderAvatarSig;
     }
     const msgEl = existing.classList.contains('msg') ? existing : existing.querySelector(':scope > .msg');
     if (!msgEl) return null;
@@ -13610,11 +13816,14 @@ body::after {
       });
     });
 
-    const { contentSignature: contentSig, structureSignature: structureSig } = model;
+    const { contentSignature: contentSig, structureSignature: structureSig, nonAvatarStructureSignature: nonAvatarStructureSig, attachmentSignature: attachmentSig } = model;
     if (content.showGroupRow) {
       const row = document.createElement('div');
       row.className = 'msg-row received';
       row.dataset.msgStructureSignature = structureSig;
+      row.dataset.msgNonAvatarStructureSignature = nonAvatarStructureSig;
+      row.dataset.msgAttachmentSignature = attachmentSig;
+      row.dataset.msgSenderAvatarSig = content.senderAvatarSig;
       row.dataset.msgContentSignature = contentSig;
       const avatarDiv = document.createElement('div');
       avatarDiv.className = 'msg-avatar' + (content.isLastFromSender ? '' : ' avatar-hidden');
@@ -13624,6 +13833,8 @@ body::after {
       return row;
     }
     el.dataset.msgStructureSignature = structureSig;
+    el.dataset.msgNonAvatarStructureSignature = nonAvatarStructureSig;
+    el.dataset.msgAttachmentSignature = attachmentSig;
     el.dataset.msgContentSignature = contentSig;
     return el;
   }
@@ -13685,7 +13896,8 @@ body::after {
         structureSignature: model.structureSignature,
         contentSignature: model.contentSignature,
         create: () => buildThreadMessageNode(message, context, model),
-        update: (existing) => updateThreadMessageNode(existing, message, context, model),
+        update: (existing) => updateThreadMessageNode(existing, message, context, model)
+          || rebuildThreadMessagePreservingCompatVideo(existing, message, context, model),
       });
     });
 
@@ -18223,8 +18435,7 @@ body::after {
   }
 
   async function checkStatus() {
-    const wasWAConnected = !!whatsAppStatus.connected;
-    const wasSignalConnected = !!signalStatus.connected;
+    const fetchGeneration = ++statusFetchGeneration;
     const refreshActiveThreadForStatusChange = () => {
       refreshComposeRouteUI();
       if (activeConvoId && loadedMessages.length) {
@@ -18233,6 +18444,12 @@ body::after {
     };
     try {
       const status = await fetchJSON('/api/status');
+      if (fetchGeneration <= statusCommittedGeneration) {
+        return;
+      }
+      statusCommittedGeneration = fetchGeneration;
+      const wasWAConnected = !!whatsAppStatus.connected;
+      const wasSignalConnected = !!signalStatus.connected;
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
       const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
       const signalCaps = status.capabilities && status.capabilities.signal ? status.capabilities.signal : null;
@@ -18259,10 +18476,18 @@ body::after {
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
-        if (v2PrimaryChanged) syncOutboxMode();
+        if (v2PrimaryChanged) {
+          syncOutboxMode();
+          syncMediaConversionAvailability();
+        }
         refreshActiveThreadForStatusChange();
       }
     } catch {
+      if (fetchGeneration < statusFetchGeneration || fetchGeneration <= statusCommittedGeneration) {
+        return;
+      }
+      const wasWAConnected = !!whatsAppStatus.connected;
+      const wasSignalConnected = !!signalStatus.connected;
       browserOnline = browserReportsOnline();
       applyAppStatus({ connected: false });
       const activePlatform = sourcePlatformOf(activeConversation);
