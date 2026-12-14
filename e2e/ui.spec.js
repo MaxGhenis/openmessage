@@ -3111,6 +3111,88 @@ test('keeps existing thread nodes mounted after sending', async ({ page }) => {
   await expectStableThreadNodeStillMounted(page);
 });
 
+async function runV2QueueDB(page, op, payload = null) {
+  return page.evaluate(async ({ op, payload }) => {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends-v2', 1);
+      req.onupgradeneeded = () => {
+        const d = req.result;
+        if (!d.objectStoreNames.contains('items')) d.createObjectStore('items', { keyPath: 'id' });
+        if (!d.objectStoreNames.contains('files')) d.createObjectStore('files');
+        if (!d.objectStoreNames.contains('imported_v1')) d.createObjectStore('imported_v1', { keyPath: 'id' });
+        if (!d.objectStoreNames.contains('settled')) d.createObjectStore('settled', { keyPath: 'id' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      if (op === 'getAllItems') {
+        const items = await new Promise((resolve, reject) => {
+          const tx = db.transaction('items', 'readonly');
+          const req = tx.objectStore('items').getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => reject(req.error);
+        });
+        return items.sort((a, b) => a.timestamp_ms - b.timestamp_ms || a.id.localeCompare(b.id));
+      }
+      if (op === 'getFileKeys') {
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction('files', 'readonly');
+          const req = tx.objectStore('files').getAllKeys();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => reject(req.error);
+        });
+      }
+      if (op === 'seedItems') {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('items', 'readwrite');
+          const store = tx.objectStore('items');
+          for (const item of payload) store.put(item);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+        return null;
+      }
+      if (op === 'updateItem') {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('items', 'readwrite');
+          const store = tx.objectStore('items');
+          const getReq = store.get(payload.id);
+          getReq.onsuccess = () => {
+            if (getReq.result) {
+              store.put({ ...getReq.result, ...payload.patch });
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+        return null;
+      }
+      throw new Error(`Unknown v2 queue DB op: ${op}`);
+    } finally {
+      db.close();
+    }
+  }, { op, payload });
+}
+
+async function storedQueuedSends(page) {
+  return runV2QueueDB(page, 'getAllItems');
+}
+
+async function storedQueuedFileKeys(page) {
+  return runV2QueueDB(page, 'getFileKeys');
+}
+
+async function seedQueuedSends(page, entries) {
+  return runV2QueueDB(page, 'seedItems', entries);
+}
+
+async function updateQueuedSendInStore(page, id, patch) {
+  return runV2QueueDB(page, 'updateItem', { id, patch });
+}
+
 test('queues a text message while Google Messages is disconnected', async ({ page }) => {
   const outbound = `Queued outbound ${Date.now()}`;
   let sendRequests = 0;
@@ -3216,7 +3298,7 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
 
   await expect.poll(() => sendRequests).toBe(2);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(0);
 });
 
@@ -3357,19 +3439,16 @@ test('preserves text and attachment when the send queue is full', async ({ page 
     }
   });
 
-  await page.evaluate(() => {
-    const now = Date.now();
-    const queued = Array.from({ length: 49 }, (_, i) => ({
-      id: `tmp_seed_${i}`,
-      conversation_id: `seed-conversation-${i}`,
-      platform: 'sms',
-      type: 'text',
-      body: `seed ${i}`,
-      timestamp_ms: now + i,
-      status: 'pending',
-    }));
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(queued));
-  });
+  const now = Date.now();
+  await seedQueuedSends(page, Array.from({ length: 49 }, (_, i) => ({
+    id: `tmp_seed_${i}`,
+    conversation_id: `seed-conversation-${i}`,
+    platform: 'sms',
+    type: 'text',
+    body: `seed ${i}`,
+    timestamp_ms: now + i,
+    status: 'pending',
+  })));
   await page.reload();
   await openConversation(page, 'Sarah Chen');
   await page.locator('#file-input').setInputFiles({
@@ -3389,7 +3468,7 @@ test('preserves text and attachment when the send queue is full', async ({ page 
   await expect(page.locator('#attach-preview')).toHaveClass(/active/);
   await expect(page.locator('#messages-area')).not.toContainText(outbound);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(49);
   expect(sendRequests).toBe(0);
   expect(sendMediaRequests).toBe(0);
@@ -4008,7 +4087,7 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     backfill: { running: false },
   });
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(0);
   await expect(page.locator('#messages-area .msg').last().locator('video[src^="/api/media/"]')).toBeVisible({ timeout: 20_000 });
   await expect(page.locator('#messages-area .msg .msg-media-loading.is-error')).toHaveCount(0);
@@ -4576,7 +4655,7 @@ test('retries a failed queued message from the bubble', async ({ page }) => {
   await latestMessage.locator('.msg-retry-send').click();
 
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(0);
   await expect(page.locator('#messages-area .msg').filter({ hasText: outbound })).toHaveCount(1);
   const retriedMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
@@ -4604,18 +4683,16 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
     const conversations = await response.json();
     return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
   });
-  await page.evaluate(({ body, timestamp, conversationID }) => {
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-      id: `tmp_stale_${timestamp}`,
-      conversation_id: conversationID,
-      platform: 'sms',
-      type: 'text',
-      body,
-      timestamp_ms: timestamp - 1000,
-      status: 'failed',
-      last_error: 'local persistence failed',
-    }]));
-  }, { body: outbound, timestamp: now, conversationID: sarahConversationID });
+  await seedQueuedSends(page, [{
+    id: `tmp_stale_${now}`,
+    conversation_id: sarahConversationID,
+    platform: 'sms',
+    type: 'text',
+    body: outbound,
+    timestamp_ms: now - 1000,
+    status: 'failed',
+    last_error: 'local persistence failed',
+  }]);
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');
@@ -4625,7 +4702,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
   await expect(recoveredMessage.locator('.msg-status.status-failed')).toHaveCount(0);
   await expect(recoveredMessage.locator('.msg-retry-send')).toHaveCount(0);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(0);
 });
 
@@ -6328,18 +6405,16 @@ test('keeps durable v2 sending rows shifted below newest 100 and updates them on
 
   try {
     const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
-    await page.evaluate(({ id, convoID }) => {
-      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-        id,
-        conversation_id: convoID,
-        platform: 'sms',
-        type: 'text',
-        body: 'Failed queued send kept across older load',
-        timestamp_ms: Date.now() + 2000,
-        status: 'failed',
-        last_error: 'Send failed',
-      }]));
-    }, { id: failedQueuedID, convoID: pagedConversationID });
+    await seedQueuedSends(page, [{
+      id: failedQueuedID,
+      conversation_id: pagedConversationID,
+      platform: 'sms',
+      type: 'text',
+      body: 'Failed queued send kept across older load',
+      timestamp_ms: Date.now() + 2000,
+      status: 'failed',
+      last_error: 'Send failed',
+    }]);
     await page.reload();
 
     let durableOldTS = 0;
@@ -6663,13 +6738,13 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
   const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
   await expect(msg).toHaveCount(1);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(1);
   await expect(msg).toHaveAttribute('data-msg-id', /^tmp_/);
   await expect(msg.locator('.msg-status')).toHaveClass(/status-sending/);
   await expect(msg.locator('.msg-status')).toHaveText('⏳');
 
-  // Snapshot optimistic DOM node and dimensions while POST is still held in pendingSends.v1.
+  // Snapshot optimistic DOM node and dimensions while POST is still held in queued storage.
   const tmpMetrics = await page.evaluate((text) => {
     const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
     window.__promoNode = node;
@@ -6683,7 +6758,7 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
 
   releaseOutbox();
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(0);
 
   // Open full emoji panel while still tmp_ and type/focus search input before promoting to realID.
@@ -6842,7 +6917,7 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
   await staleFetchStarted;
   await msg.locator('.msg-retry-send').click();
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(() => storedQueuedSends(page).then(items => items.length))
     .toBe(0);
   await expect(msg).toHaveAttribute('data-msg-id', realID);
   await expect(msg.locator('.msg-status')).toHaveClass(/status-sent/);
@@ -7393,40 +7468,11 @@ test('deletes accepted attachment blob from IndexedDB on settlement and preserve
 
   await messagesStarted;
   // While still in settlingQueuedSends (pre-fetch completion), preview img stays mounted on blob: URL while IndexedDB record is already pruned.
-  const settlingCheck = await page.evaluate(async () => {
-    const imgs = Array.from(document.querySelectorAll('#messages-area .msg img'));
-    const hasBlobImg = imgs.some(img => String(img.getAttribute('src') || '').startsWith('blob:'));
-    const db = await new Promise((resolve, reject) => {
-      const req = indexedDB.open('openmessage-pending-sends', 1);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    const keys = await new Promise((resolve, reject) => {
-      const tx = db.transaction('files', 'readonly');
-      const req = tx.objectStore('files').getAllKeys();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    return { hasBlobImg, idbKeyCount: keys.length };
-  });
+  const hasBlobImg = await page.evaluate(() => Array.from(document.querySelectorAll('#messages-area .msg img')).some(img => String(img.getAttribute('src') || '').startsWith('blob:')));
+  const settlingCheck = { hasBlobImg, idbKeyCount: (await storedQueuedFileKeys(page)).length };
   expect(settlingCheck.hasBlobImg).toBe(true);
   await expect
-    .poll(async () => page.evaluate(async () => {
-      const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('openmessage-pending-sends', 1);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      const keys = await new Promise((resolve, reject) => {
-        const tx = db.transaction('files', 'readonly');
-        const req = tx.objectStore('files').getAllKeys();
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => reject(req.error);
-      });
-      db.close();
-      return keys.length;
-    }))
+    .poll(() => storedQueuedFileKeys(page).then(keys => keys.length))
     .toBe(0);
   releaseMessages();
 
@@ -7453,7 +7499,8 @@ test('deletes accepted attachment blob from IndexedDB on settlement and preserve
               file_name: 'tab2.png',
               mime_type: 'image/png',
               timestamp_ms: Date.now(),
-              status: 'pending',
+              status: 'failed',
+              last_error: 'Send failed',
             });
             localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(current));
             const tx = db.transaction('files', 'readwrite');
@@ -8953,12 +9000,7 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     expect(legacyTmpID).toMatch(/^tmp_/);
 
     // Backdate the queued item >120s and reload while offline so only acceptance time can match the real echo.
-    await page.evaluate(({ tmpID, backdatedTS }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === tmpID ? { ...item, timestamp_ms: backdatedTS } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { tmpID: legacyTmpID, backdatedTS: backdatedEnqueueTS });
+    await updateQueuedSendInStore(page, legacyTmpID, { timestamp_ms: backdatedEnqueueTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -9471,12 +9513,7 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
     const tmpID = await initialTmpMsg.getAttribute('data-msg-id');
     expect(tmpID).toMatch(/^tmp_/);
 
-    await page.evaluate(({ id, ts }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { id: tmpID, ts: backdatedTmpTS });
+    await updateQueuedSendInStore(page, tmpID, { timestamp_ms: backdatedTmpTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -9533,11 +9570,10 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
 
     // POST fails; Pass 2 must keep tmp_A unbound and clear stale tracking.
     releaseRetrySend();
-    await expect.poll(() => page.evaluate((id) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      return queue.find(item => item.id === id)?.status || '';
-    }, tmpID)).toBe('failed');
+    await expect.poll(async () => {
+      const items = await storedQueuedSends(page);
+      return items.find(item => item.id === tmpID)?.status || '';
+    }).toBe('failed');
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
@@ -10032,12 +10068,7 @@ test('off-window queued video uses acceptedTempMessageIDs before legacy echo mat
     const tmpID = await initialTmpMsg.getAttribute('data-msg-id');
     expect(tmpID).toMatch(/^tmp_/);
 
-    await page.evaluate(({ id, ts }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { id: tmpID, ts: backdatedTmpTS });
+    await updateQueuedSendInStore(page, tmpID, { timestamp_ms: backdatedTmpTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -10085,11 +10116,10 @@ test('off-window queued video uses acceptedTempMessageIDs before legacy echo mat
     // Server returns A's real ID while only competing video B is in the thread so far.
     includeOtherVideoB = true;
     releaseRetrySend();
-    await expect.poll(() => page.evaluate((id) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      return queue.some(item => item.id === id);
-    }, tmpID)).toBe(false);
+    await expect.poll(async () => {
+      const items = await storedQueuedSends(page);
+      return items.some(item => item.id === tmpID);
+    }).toBe(false);
 
     const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-competing-video-b"] .msg-media video');
     await expect(videoB).toBeVisible({ timeout: 10_000 });
@@ -10321,12 +10351,7 @@ test('Pass 2 leaves off-window settling video unbound without seeking competing 
     await page.locator('#send-btn').click();
     await expect(page.locator('#messages-area .msg[data-msg-id^="tmp_"]')).toHaveCount(2);
 
-    await page.evaluate(({ id, ts }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { id: tmpID, ts: backdatedTmpTS });
+    await updateQueuedSendInStore(page, tmpID, { timestamp_ms: backdatedTmpTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -10395,11 +10420,7 @@ test('Pass 2 leaves off-window settling video unbound without seeking competing 
     // Post-flush poll delivers A's echo outside the 140-row window alongside in-window video B.
     includeOffWindowEchoA = true;
     releaseTextSend();
-    await expect.poll(() => page.evaluate(() => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      return queue.length;
-    })).toBe(0);
+    await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(0);
     // Wait until the post-echo fetch (carrying off-window echo A) commits and renders the bottom marker.
     // Without a returned message_id or exact MediaID match, Pass 2 leaves the viewer unbound without seeking B.
     await expect(page.locator('#messages-area .msg[data-msg-id="e2e-echo-arrived-marker"]')).toBeVisible({ timeout: 10_000 });
@@ -11109,10 +11130,7 @@ test('switching conversations closes fullscreen viewer so another thread cannot 
     await expect(overlay).toHaveCount(0);
 
     releaseSlowSend();
-    await expect.poll(() => page.evaluate(() => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      return raw ? JSON.parse(raw).length : 0;
-    })).toBe(0);
+    await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(0);
     await expect(overlay).toHaveCount(0);
   } finally {
     if (releaseSlowSend) releaseSlowSend();
@@ -11703,14 +11721,14 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     ),
   });
   await page.locator('#compose-input').fill('Media + text rollback');
-  const queueBeforeTextFail = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+  const queueBeforeTextFail = (await storedQueuedSends(page)).length;
   await failSecondQueuedSendID('Injected second-item enqueue failure');
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await expect(page.locator('#attach-preview')).toHaveClass(/active/);
   await expect(page.locator('#compose-input')).toHaveValue('Media + text rollback');
   await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(queueBeforeTextFail);
+  expect((await storedQueuedSends(page)).length).toBe(queueBeforeTextFail);
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
 
@@ -11732,7 +11750,8 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     const origTx = IDBDatabase.prototype.transaction;
     IDBDatabase.prototype.transaction = function(stores, mode) {
       const tx = origTx.apply(this, arguments);
-      if (stores === 'files' && mode === 'readwrite') {
+      const hasFiles = stores === 'files' || (Array.isArray(stores) && stores.includes('files'));
+      if (hasFiles && mode === 'readwrite') {
         IDBDatabase.prototype.transaction = origTx;
         const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
         let storedCb = null;
@@ -11769,14 +11788,14 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-gif-btn').click();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
-  const queueBeforeGifFail = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+  const queueBeforeGifFail = (await storedQueuedSends(page)).length;
   await failSecondQueuedSendID('Injected GIF second-item enqueue failure');
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
   await expect(page.locator('#compose-input')).toHaveValue('GIF schedule check');
   await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(queueBeforeGifFail);
+  expect((await storedQueuedSends(page)).length).toBe(queueBeforeGifFail);
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
@@ -11953,7 +11972,8 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
     const origTx = IDBDatabase.prototype.transaction;
     IDBDatabase.prototype.transaction = function(stores, mode) {
       const tx = origTx.apply(this, arguments);
-      if (stores === 'files' && mode === 'readwrite') {
+      const hasFiles = stores === 'files' || (Array.isArray(stores) && stores.includes('files'));
+      if (hasFiles && mode === 'readwrite') {
         IDBDatabase.prototype.transaction = origTx;
         const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
         let storedCb = null;
@@ -14709,4 +14729,720 @@ test('copies full-fidelity image from message context menu', async ({ page, cont
   await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
   const queuedPhotoBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
   expect(Buffer.from(queuedPhotoBytes)).toEqual(pngBytes);
+});
+
+test('keeps upgraded tab and closed upgraded tab queued messages across reload and reconnect', async ({ page, context }) => {
+  const status = {
+    v2_primary: true,
+    connected: false,
+    google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  const sentBodies = [];
+  await context.route('**/api/status', route => route.fulfill({ json: status }));
+  await context.route('**/api/v1/outbox/messages', route => {
+    const payload = route.request().postDataJSON();
+    sentBodies.push(payload.body);
+    return route.fulfill({
+      json: { outbox_id: `ob-${sentBodies.length}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+
+  const tabA = page;
+  await tabA.reload();
+  await openConversation(tabA, 'Sarah Chen');
+
+  const tabB = await context.newPage();
+  await tabB.goto('/');
+  await openConversation(tabB, 'Sarah Chen');
+
+  const msgA = `Upgraded tab A ${Date.now()}`;
+  const msgB = `Upgraded tab B ${Date.now()}`;
+
+  await tabB.locator('#compose-input').fill(msgB);
+  await tabB.locator('#send-btn').click();
+  await expect(tabB.locator('#messages-area .msg').filter({ hasText: msgB }).locator('.msg-status.status-sending')).toBeVisible();
+  await tabB.close();
+
+  await tabA.locator('#compose-input').fill(msgA);
+  await tabA.locator('#send-btn').click();
+  await expect(tabA.locator('#messages-area .msg').filter({ hasText: msgA }).locator('.msg-status.status-sending')).toBeVisible();
+  expect(sentBodies).toEqual([]);
+
+  // Both items are durably stored in per-item IndexedDB and survive reload.
+  await expect.poll(async () => (await storedQueuedSends(tabA)).map(item => item.body)).toEqual([msgB, msgA]);
+
+  await tabA.reload();
+  await expect(tabA.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(tabA, 'Sarah Chen');
+  await expect(tabA.locator('#messages-area .msg').filter({ hasText: msgA })).toHaveCount(1);
+  await expect(tabA.locator('#messages-area .msg').filter({ hasText: msgB })).toHaveCount(1);
+
+  status.connected = true;
+  status.google.connected = true;
+  await tabA.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+
+  await expect.poll(() => [...sentBodies].sort()).toEqual([msgA, msgB].sort());
+  await expect.poll(() => storedQueuedSends(tabA).then(items => items.length)).toBe(0);
+});
+
+test('keeps old-page v1 tab and upgraded tab queued messages across close, overwrite, and reload', async ({ page, context }) => {
+  const status = {
+    v2_primary: true,
+    connected: false,
+    google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  const sentTexts = [];
+  const sentMedia = [];
+  await context.route('**/api/status', route => route.fulfill({ json: status }));
+  await context.route('**/api/v1/outbox/messages', route => {
+    const payload = route.request().postDataJSON();
+    sentTexts.push({ body: payload.body, key: payload.idempotency_key });
+    return route.fulfill({
+      json: { outbox_id: `ob-txt-${sentTexts.length}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+  await context.route('**/api/v1/outbox/media', route => {
+    const body = route.request().postData() || '';
+    sentMedia.push(body);
+    return route.fulfill({
+      json: { outbox_id: `ob-med-${sentMedia.length}`, local_message_id: `srv-med-${sentMedia.length}`, state: 'queued', deduplicated: false },
+    });
+  });
+
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+  const sarahID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+
+  // Simulate an un-reloaded old-page tab running main's exact v1 localStorage writer + legacy IDB attachment store.
+  const oldTab = await context.newPage();
+  await oldTab.goto('/');
+  const ts = Date.now();
+  const oldMsg1ID = `tmp_${ts.toString(36)}_oldtxt1`;
+  const oldMsg2ID = `tmp_${(ts + 5).toString(36)}_oldtxt2`;
+  const oldMediaID = `tmp_${(ts + 10).toString(36)}_oldmed1`;
+  const oldText1 = `Old tab text 1 ${ts}`;
+  const oldText2 = `Old tab text 2 ${ts}`;
+
+  await oldTab.evaluate(async ({ convoID, oldMsg1ID, oldMediaID, oldText1, ts }) => {
+    const v1Queue = [
+      {
+        id: oldMsg1ID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'text',
+        body: oldText1,
+        timestamp_ms: ts,
+        status: 'pending',
+      },
+      {
+        id: oldMediaID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'media',
+        body: '',
+        file_name: 'old-tab-photo.png',
+        mime_type: 'image/png',
+        file_size: 4,
+        timestamp_ms: ts + 1,
+        status: 'pending',
+      },
+    ];
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(v1Queue));
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('files')) req.result.createObjectStore('files');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('files', 'readwrite');
+      tx.objectStore('files').put(new Blob([1, 2, 3, 4], { type: 'image/png' }), oldMediaID);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }, { convoID: sarahID, oldMsg1ID, oldMediaID, oldText1, ts });
+
+  // Upgraded tab queues its own message while disconnected, then closes.
+  const upgradedText = `Upgraded tab text ${ts}`;
+  await page.locator('#compose-input').fill(upgradedText);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: upgradedText })).toHaveCount(1);
+  await page.close();
+
+  // Old-page tab (still open!) overwrites openmessage.pendingSends.v1 with its in-memory list + a second message.
+  await oldTab.evaluate(({ convoID, oldMsg1ID, oldMediaID, oldMsg2ID, oldText1, oldText2, ts }) => {
+    const v1Queue = [
+      {
+        id: oldMsg1ID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'text',
+        body: oldText1,
+        timestamp_ms: ts,
+        status: 'pending',
+      },
+      {
+        id: oldMediaID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'media',
+        body: '',
+        file_name: 'old-tab-photo.png',
+        mime_type: 'image/png',
+        file_size: 4,
+        timestamp_ms: ts + 1,
+        status: 'pending',
+      },
+      {
+        id: oldMsg2ID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'text',
+        body: oldText2,
+        timestamp_ms: ts + 5,
+        status: 'pending',
+      },
+    ];
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(v1Queue));
+  }, { convoID: sarahID, oldMsg1ID, oldMediaID, oldMsg2ID, oldText1, oldText2, ts });
+
+  // Now old-page tab reloads (becoming an upgraded tab) and reconnects: ALL messages send once.
+  await oldTab.reload();
+  await expect(oldTab.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(oldTab, 'Sarah Chen');
+  await expect.poll(() => storedQueuedSends(oldTab).then(items => items.length)).toBe(4);
+
+  status.connected = true;
+  status.google.connected = true;
+  await oldTab.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+
+  await expect.poll(() => sentTexts.map(s => s.body).sort()).toEqual([oldText1, oldText2, upgradedText].sort());
+  await expect.poll(() => sentMedia.length).toBe(1);
+  await expect.poll(() => storedQueuedSends(oldTab).then(items => items.length)).toBe(0);
+
+  // Subsequent reload must not re-import or re-send already settled v1 entries even though v1 was never deleted.
+  await oldTab.reload();
+  await expect(oldTab.locator('#outbox-toggle-btn')).toBeVisible();
+  await oldTab.evaluate(() => window.__openMessageTestHooks.ensureQueuedSendsLoaded());
+  await openConversation(oldTab, 'Sarah Chen');
+  await expect.poll(() => storedQueuedSends(oldTab).then(items => items.length)).toBe(0);
+  expect(sentTexts).toHaveLength(3);
+  expect(sentMedia).toHaveLength(1);
+});
+
+test('rejects enqueue visibly without losing draft and preserves existing queued message when storage write fails', async ({ page }) => {
+  const status = {
+    v2_primary: true,
+    connected: false,
+    google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  let sendRequests = 0;
+  let status502Hits = 0;
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/v1/outbox/messages', route => {
+    sendRequests += 1;
+    const payload = route.request().postDataJSON();
+    return route.fulfill({
+      json: { outbox_id: `ob-${sendRequests}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+
+  // Seed one already-persisted queued message before storage begins failing.
+  const existingBody = `Existing durable send ${Date.now()}`;
+  await page.locator('#compose-input').fill(existingBody);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: existingBody })).toHaveCount(1);
+  await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(1);
+
+  // Fail IndexedDB puts: new enqueue MUST fail closed and keep draft + attachment intact.
+  await page.evaluate(() => {
+    window.__origIDBPut = IDBObjectStore.prototype.put;
+    window.__failIDBPuts = true;
+    window.__failMidBatchPutCount = 0;
+    IDBObjectStore.prototype.put = function(...args) {
+      if (window.__failIDBPuts) {
+        throw new DOMException('Simulated quota exceeded', 'QuotaExceededError');
+      }
+      if (window.__failMidBatchPut) {
+        window.__failMidBatchPutCount += 1;
+        if (window.__failMidBatchPutCount === 3) {
+          throw new DOMException('Simulated mid-batch quota exceeded', 'QuotaExceededError');
+        }
+      }
+      return window.__origIDBPut.apply(this, args);
+    };
+  });
+
+  const failedDraftText = `Fail-closed draft ${Date.now()}`;
+  await page.locator('#file-input').setInputFiles({
+    name: 'fail-closed.png',
+    mimeType: 'image/png',
+    buffer: onePixelPNG,
+  });
+  await page.locator('#compose-input').fill(failedDraftText);
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
+  await expect(page.locator('#thread-feedback')).toContainText('Could not save message to send queue');
+  await expect(page.locator('#compose-input')).toHaveValue(failedDraftText);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#messages-area')).not.toContainText(failedDraftText);
+  expect((await storedQueuedSends(page)).map(i => i.body)).toEqual([existingBody]);
+  expect((await storedQueuedFileKeys(page))).toEqual([]);
+  expect(sendRequests).toBe(0);
+
+  // Mid-batch failure after files + item 1 put() succeed must abort the transaction atomically.
+  await page.evaluate(() => {
+    window.__failMidBatchPutCount = 0;
+    window.__failIDBPuts = false;
+    window.__failMidBatchPut = true;
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
+  await expect(page.locator('#thread-feedback')).toContainText('Could not save message to send queue');
+  await expect(page.locator('#compose-input')).toHaveValue(failedDraftText);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  expect((await storedQueuedSends(page)).map(i => i.body)).toEqual([existingBody]);
+  expect((await storedQueuedFileKeys(page))).toEqual([]);
+  await page.evaluate(() => {
+    window.__failMidBatchPut = false;
+    window.__failIDBPuts = true;
+  });
+
+  // Even when storage fails during flush claim/update of an existing queued message,
+  // the existing message copy in IndexedDB MUST NOT be removed.
+  await page.unroute('**/api/v1/outbox/messages');
+  await page.route('**/api/v1/outbox/messages', route => {
+    status502Hits += 1;
+    return route.fulfill({
+      status: 502,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'Google Messages is offline.' }),
+    });
+  }, { times: 1 });
+  status.connected = true;
+  status.google.connected = true;
+  await page.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+  await page.waitForTimeout(250);
+  expect((await storedQueuedSends(page)).map(i => i.body)).toEqual([existingBody]);
+  expect(status502Hits).toBe(0); // claim failed closed before sending unclaimable update
+
+  // Recover storage and network: existing message still sends and the kept draft sends cleanly.
+  await page.unroute('**/api/v1/outbox/messages');
+  await page.route('**/api/v1/outbox/messages', route => {
+    sendRequests += 1;
+    const payload = route.request().postDataJSON();
+    return route.fulfill({
+      json: { outbox_id: `ob-${sendRequests}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+  await page.evaluate(() => {
+    window.__failIDBPuts = false;
+  });
+
+  status.connected = false;
+  status.google.connected = false;
+  await page.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+  status.connected = true;
+  status.google.connected = true;
+  await page.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+
+  await expect.poll(() => sendRequests).toBe(1);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(0);
+  await expect(page.locator('#compose-input')).toHaveValue('');
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+});
+
+test('never sends a message twice when another tab holds a stale copy after settlement', async ({ page, context }) => {
+  const status = {
+    v2_primary: true,
+    connected: false,
+    google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  const outboxPayloads = [];
+  await context.route('**/api/status', route => route.fulfill({ json: status }));
+  await context.route('**/api/v1/outbox/messages', route => {
+    const payload = route.request().postDataJSON();
+    outboxPayloads.push(payload);
+    return route.fulfill({
+      json: { outbox_id: `ob-${outboxPayloads.length}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+
+  const tabA = page;
+  await tabA.reload();
+  await expect(tabA.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(tabA, 'Sarah Chen');
+
+  const body = `Dedupe across tabs ${Date.now()}`;
+  await tabA.locator('#compose-input').fill(body);
+  await tabA.locator('#send-btn').click();
+  await expect(tabA.locator('#messages-area .msg').filter({ hasText: body })).toHaveCount(1);
+
+  // Open Tab B with BroadcastChannel neutralized so Tab B keeps a stale in-memory copy even after Tab A settles it.
+  const tabB = await context.newPage();
+  await tabB.addInitScript(() => {
+    window.BroadcastChannel = undefined;
+  });
+  await tabB.goto('/');
+  await expect(tabB.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(tabB, 'Sarah Chen');
+  await expect(tabB.locator('#messages-area .msg').filter({ hasText: body })).toHaveCount(1);
+
+  // Keep Tab B offline while Tab A reconnects and sends the message.
+  await tabB.evaluate(() => {
+    localStorage.setItem('e2e_offline', '1');
+    window.dispatchEvent(new Event('offline'));
+  });
+
+  status.connected = true;
+  status.google.connected = true;
+  await tabA.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+
+  await expect.poll(() => outboxPayloads.length).toBe(1);
+  await expect.poll(() => storedQueuedSends(tabA).then(items => items.length)).toBe(0);
+
+  // Now Tab B comes back online with its stale in-memory queue copy: it must NOT send a second POST.
+  await tabB.evaluate(() => {
+    localStorage.removeItem('e2e_offline');
+    window.dispatchEvent(new Event('online'));
+  });
+  await tabB.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+  await expect(tabB.locator('#messages-area .msg').filter({ hasText: body }).locator('.msg-status.status-sending')).toHaveCount(0);
+  await tabB.waitForTimeout(300);
+
+  expect(outboxPayloads).toHaveLength(1);
+  expect(outboxPayloads[0].body).toBe(body);
+});
+
+test('keeps upgraded queued attachments intact when old-page pruner runs past 60s threshold', async ({ page }) => {
+  let needsRepair = true;
+  let mediaRequests = 0;
+  await page.route('**/api/status', route => route.fulfill({
+    json: {
+      v2_primary: true,
+      connected: !needsRepair,
+      google: { connected: !needsRepair, paired: true, needs_pairing: false, needs_repair: needsRepair },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    },
+  }));
+  await page.route('**/api/v1/outbox/media', route => {
+    mediaRequests += 1;
+    return route.fulfill({
+      json: { outbox_id: 'ob-surviving-media', local_message_id: 'srv-surviving-media', state: 'queued', deduplicated: false },
+    });
+  });
+
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#file-input').setInputFiles({
+    name: 'survives-old-pruner.png',
+    mimeType: 'image/png',
+    buffer: onePixelPNG,
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg').last().locator('img[src^="blob:"]')).toBeVisible();
+  await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(1);
+
+  // Run main's exact pruneOrphanedPendingSendFiles() (>60s age threshold) against openmessage-pending-sends/files
+  // alongside an old-format >60s orphan key to prove the orphan is deleted while the upgraded blob survives.
+  const pruneOutcome = await page.evaluate(async () => {
+    const orphanKey = 'tmp_0_oldorphan';
+    const legacyDB = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('files')) req.result.createObjectStore('files');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = legacyDB.transaction('files', 'readwrite');
+      tx.objectStore('files').put(new Blob(['orphan'], { type: 'image/png' }), orphanKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    // Simulate main's exact pruneOrphanedPendingSendFiles 90s in the future.
+    const fakeNow = Date.now() + 90_000;
+    await new Promise((resolve, reject) => {
+      const tx = legacyDB.transaction('files', 'readwrite');
+      const store = tx.objectStore('files');
+      const req = store.getAllKeys();
+      req.onsuccess = () => {
+        const raw = localStorage.getItem('openmessage.pendingSends.v1');
+        const parsed = raw ? JSON.parse(raw) : [];
+        const liveIDs = new Set((Array.isArray(parsed) ? parsed : []).map(i => i && i.id).filter(Boolean));
+        (req.result || []).forEach(key => {
+          if (typeof key !== 'string' || liveIDs.has(key)) return;
+          const m = /^tmp_([0-9a-z]+)_/i.exec(key);
+          const createdAtMS = m ? parseInt(m[1], 36) : 0;
+          if (createdAtMS > 0 && fakeNow - createdAtMS < 60_000) return;
+          store.delete(key);
+        });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    const legacyKeysAfter = await new Promise((resolve, reject) => {
+      const tx = legacyDB.transaction('files', 'readonly');
+      const req = tx.objectStore('files').getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    legacyDB.close();
+    return { legacyKeysAfter };
+  });
+
+  const v2FileKeys = await storedQueuedFileKeys(page);
+  expect(pruneOutcome.legacyKeysAfter).toEqual([]);
+  expect(v2FileKeys).toHaveLength(1);
+
+  // Reload and reconnect: upgraded attachment hydrates and uploads cleanly.
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#messages-area .msg').last().locator('img[src^="blob:"]')).toBeVisible();
+
+  needsRepair = false;
+  await page.evaluate(() => window.__openMessageTestHooks.applyAppStatus({
+    v2_primary: true,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  }));
+  await expect.poll(() => mediaRequests).toBe(1);
+  await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(0);
+});
+
+test('retries an expired (>24h) failed queued message and clears forced retry state', async ({ page }) => {
+  const status = {
+    v2_primary: true,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  const sentBodies = [];
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/v1/outbox/messages', route => {
+    const payload = route.request().postDataJSON();
+    sentBodies.push(payload.body);
+    return route.fulfill({
+      json: { outbox_id: `ob-exp-${sentBodies.length}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+  const sarahID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const expiredBody = `Expired retry ${Date.now()}`;
+  const expiredTS = Date.now() - (25 * 60 * 60 * 1000);
+  await seedQueuedSends(page, [{
+    id: `tmp_expired_${Date.now()}`,
+    conversation_id: sarahID,
+    platform: 'sms',
+    type: 'text',
+    body: expiredBody,
+    timestamp_ms: expiredTS,
+    status: 'failed',
+    last_error: 'Send expired before sending.',
+  }]);
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  const msg = page.locator('#messages-area .msg').filter({ hasText: expiredBody });
+  await expect(msg).toHaveCount(1);
+  await expect(msg.locator('.msg-retry-send')).toBeVisible();
+
+  await msg.locator('.msg-retry-send').click();
+  await expect.poll(() => sentBodies).toEqual([expiredBody]);
+  await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(0);
+});
+
+test('flushes waiting queued item when platform reconnects mid-flush of another platform', async ({ page }) => {
+  const status = {
+    v2_primary: true,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: false, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  let releaseSMS;
+  const smsInFlight = new Promise(resolve => { releaseSMS = resolve; });
+  const sentBodies = [];
+  let smsStartedResolve;
+  const smsStarted = new Promise(resolve => { smsStartedResolve = resolve; });
+
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    if (payload.body.startsWith('SMS in-flight')) {
+      smsStartedResolve();
+      await smsInFlight;
+    }
+    sentBodies.push(payload.body);
+    return route.fulfill({
+      json: { outbox_id: `ob-race-${sentBodies.length}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+  const sarahID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const now = Date.now();
+  const smsBody = `SMS in-flight ${now}`;
+  const waBody = `WA waiting ${now}`;
+  await seedQueuedSends(page, [
+    {
+      id: `tmp_sms_${now}`,
+      conversation_id: sarahID,
+      platform: 'sms',
+      type: 'text',
+      body: smsBody,
+      timestamp_ms: now,
+      status: 'pending',
+    },
+    {
+      id: `tmp_wa_${now}`,
+      conversation_id: sarahID,
+      platform: 'whatsapp',
+      type: 'text',
+      body: waBody,
+      timestamp_ms: now + 1,
+      status: 'pending',
+      wait_for_reconnect: true,
+    },
+  ]);
+
+  await page.reload();
+  await smsStarted;
+
+  // Delay getAll in resetStoredQueuedSendsWaitingForReconnect so flushQueuedSends
+  // finishes SMS and tries claiming WA while WA's IDB reset is still in flight.
+  await page.evaluate(() => {
+    const origGetAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function(...args) {
+      const req = origGetAll.apply(this, args);
+      if (!window.__slowedGetAllOnce) {
+        window.__slowedGetAllOnce = true;
+        const origOnSuccessDesc = Object.getOwnPropertyDescriptor(IDBRequest.prototype, 'onsuccess');
+        let userCb = null;
+        Object.defineProperty(req, 'onsuccess', {
+          configurable: true,
+          set(fn) { userCb = fn; },
+          get() { return userCb; },
+        });
+        req.addEventListener('success', (ev) => {
+          setTimeout(() => { if (userCb) userCb.call(req, ev); }, 150);
+        });
+      }
+      return req;
+    };
+  });
+
+  status.whatsapp.connected = true;
+  await page.evaluate(s => window.__openMessageTestHooks.applyAppStatus(s), status);
+  // Immediately release SMS before the 150ms delayed getAll in resetStoredQueuedSendsWaitingForReconnect finishes.
+  releaseSMS();
+
+  await expect.poll(() => sentBodies, { timeout: 5_000 }).toEqual([smsBody, waBody]);
+  await expect.poll(() => storedQueuedSends(page).then(items => items.length)).toBe(0);
+});
+
+test('defers in-flight v1 sending entry across flushQueuedSends without phantom failed bubble', async ({ page }) => {
+  const status = {
+    v2_primary: true,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  const sentTexts = [];
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/v1/outbox/messages', route => {
+    const payload = route.request().postDataJSON();
+    sentTexts.push(payload.body);
+    return route.fulfill({
+      json: { outbox_id: `ob-v1-defer-${sentTexts.length}`, local_message_id: payload.idempotency_key, state: 'queued', deduplicated: false },
+    });
+  });
+
+  await page.reload();
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Sarah Chen');
+  const sarahID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const ts = Date.now();
+  const sendingID = `tmp_${ts.toString(36)}_v1inflight`;
+  const pendingID = `tmp_${(ts + 1).toString(36)}_v1pending`;
+  const pendingBody = `Companion v1 pending ${ts}`;
+
+  // Simulate an open pre-upgrade v1 tab actively uploading a media item (status: 'sending')
+  // alongside a pending text item in openmessage.pendingSends.v1.
+  await page.evaluate(({ convoID, sendingID, pendingID, pendingBody, ts }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+      {
+        id: sendingID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'media',
+        body: '',
+        file_name: 'v1-in-flight.png',
+        mime_type: 'image/png',
+        file_size: 4,
+        timestamp_ms: ts,
+        status: 'sending',
+      },
+      {
+        id: pendingID,
+        conversation_id: convoID,
+        platform: 'sms',
+        type: 'text',
+        body: pendingBody,
+        timestamp_ms: ts + 1,
+        status: 'pending',
+      },
+    ]));
+  }, { convoID: sarahID, sendingID, pendingID, pendingBody, ts });
+
+  // Force a real flushQueuedSends() pass via 'online' (no storage event fired in the same tab):
+  // the pending text item must import and send, proving flushQueuedSends() ran importLegacyV1Queue,
+  // while the in-flight 'sending' media item must remain deferred without a phantom failed bubble.
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  await expect.poll(() => sentTexts).toEqual([pendingBody]);
+  await expect.poll(() => storedQueuedSends(page)).toEqual([]);
+  await expect(page.locator('#messages-area .msg[data-msg-id="' + sendingID + '"]')).toHaveCount(0);
 });
