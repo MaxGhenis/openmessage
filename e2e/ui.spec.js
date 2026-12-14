@@ -3990,7 +3990,7 @@ test('a brief Google reconnect keeps the inbox stable and a sustained outage sho
   await page.keyboard.press('Escape');
   await expect(page.locator('#empty-state-title')).toBeVisible();
   const now = new Date('2026-12-01T12:00:00Z');
-  await page.clock.install({ time: now });
+  await page.clock.install({ time: new Date(now.getTime() - 1000) });
   await page.clock.pauseAt(now);
   const healthy = { connected: true, paired: true };
   const disconnected = { connected: false, paired: true };
