@@ -12468,6 +12468,7 @@ body::after {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        scheduleThreadHistoryFill();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -12475,25 +12476,31 @@ body::after {
     threadViewportResizeObserver.observe($messagesArea);
   }
 
+  function threadMessageVisibility(messages) {
+    return messages.map(() => true);
+  }
+
+  function threadVisibleMessageIndices() {
+    return threadMessageVisibility(loadedMessages).flatMap((visible, index) => visible ? [index] : []);
+  }
+
   function maxThreadRenderWindowStart() {
-    return Math.max(0, loadedMessages.length - THREAD_RENDER_WINDOW_SIZE);
+    const indices = threadVisibleMessageIndices();
+    return indices.length > THREAD_RENDER_WINDOW_SIZE ? indices[indices.length - THREAD_RENDER_WINDOW_SIZE] : 0;
   }
 
   function clampThreadRenderWindowStart(start) {
     const numericStart = Number.isFinite(Number(start)) ? Number(start) : 0;
-    return Math.min(Math.max(0, Math.round(numericStart)), maxThreadRenderWindowStart());
+    const start = Math.min(Math.max(0, Math.round(numericStart)), maxThreadRenderWindowStart());
+    if (!start) return 0;
+    return threadVisibleMessageIndices().find(index => index >= start) ?? 0;
   }
 
   function currentThreadRenderWindow() {
-    if (loadedMessages.length <= THREAD_RENDER_WINDOW_SIZE) {
-      threadRenderWindowStart = 0;
-    } else {
-      threadRenderWindowStart = clampThreadRenderWindowStart(threadRenderWindowStart);
-    }
+    threadRenderWindowStart = clampThreadRenderWindowStart(threadRenderWindowStart);
     const start = threadRenderWindowStart;
-    const end = loadedMessages.length <= THREAD_RENDER_WINDOW_SIZE
-      ? loadedMessages.length
-      : Math.min(loadedMessages.length, start + THREAD_RENDER_WINDOW_SIZE);
+    const indices = threadVisibleMessageIndices().filter(index => index >= start);
+    const end = indices[THREAD_RENDER_WINDOW_SIZE] ?? loadedMessages.length;
     return {
       start,
       end,
@@ -12534,9 +12541,11 @@ body::after {
   }
 
   function shiftThreadRenderWindow(delta) {
-    if (loadedMessages.length <= THREAD_RENDER_WINDOW_SIZE) return false;
+    const indices = threadVisibleMessageIndices();
+    if (indices.length <= THREAD_RENDER_WINDOW_SIZE) return false;
     const previousStart = threadRenderWindowStart;
-    const nextStart = clampThreadRenderWindowStart(previousStart + delta);
+    const position = Math.max(0, indices.findIndex(index => index >= previousStart));
+    const nextStart = clampThreadRenderWindowStart(indices[Math.max(0, Math.min(indices.length - 1, position + delta))]);
     if (nextStart === previousStart) return false;
     const anchor = captureThreadViewportAnchor();
     const previousScrollTop = $messagesArea.scrollTop;
@@ -12548,6 +12557,22 @@ body::after {
       preserveAnchor: anchor,
     });
     return true;
+  }
+
+  let threadHistoryFillFrame = null;
+  function scheduleThreadHistoryFill() {
+    if (threadHistoryFillFrame !== null) return;
+    threadHistoryFillFrame = requestAnimationFrame(() => {
+      threadHistoryFillFrame = null;
+      if (!activeConvoId || !activeThreadHasCommitted || activeThreadPendingLoads
+          || loadingOlderMessages || threadSearchMode !== 'latest'
+          || $messagesArea.clientHeight <= 0
+          || $messagesArea.scrollHeight > $messagesArea.clientHeight + 1) return;
+      if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
+      if (hasOlderMessages && oldestLoadedTS) {
+        loadMessages(activeConvoId, { older: true });
+      }
+    });
   }
 
   function sortMessagesChronologically(msgs) {
@@ -13702,6 +13727,7 @@ body::after {
     scheduleMediaLoaderLabels($messagesArea);
     observeThreadContentResize();
     observeThreadViewportResize();
+    scheduleThreadHistoryFill();
 
     if (preserveAnchor && restoreThreadViewportAnchor(preserveAnchor)) {
       syncThreadBottomFollowState();
@@ -14055,12 +14081,20 @@ body::after {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
         loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
+        const previousOldestTS = oldestLoadedTS;
+        const previousOldestID = oldestLoadedID;
         if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
             previousWindowStart + Math.max(0, olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)
           );
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
+        // A server returning the same page must not create an automatic
+        // pagination loop when every row is hidden.
+        const first = loadedMessages[0];
+        if (first && first.TimestampMS === previousOldestTS && messageIDString(first) === previousOldestID) {
+          hasOlderMessages = false;
+        }
       } else {
         const latestRequestSeq = ++threadTimelineSeq;
         const startInvalidationSeq = threadInvalidationSeq;
