@@ -11368,7 +11368,7 @@ body::after {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
       pendingSendQueue = Array.isArray(parsed)
-        ? parsed.map(normalizeQueuedSend).filter(Boolean)
+        ? parsed.map(normalizeStoredQueuedSend).filter(Boolean)
         : [];
       pendingSendQueue.forEach(item => heldQueuedSendIDs.add(item.id));
     } catch (err) {
@@ -11378,22 +11378,58 @@ body::after {
     pruneOrphanedPendingSendFiles().catch(() => {});
   }
 
-  function saveQueuedSends() {
-    let foreignSends = [];
+  // One unreadable stored entry shouldn't cost the others.
+  function normalizeStoredQueuedSend(raw) {
     try {
-      const stored = JSON.parse(localStorage.getItem(PENDING_SENDS_STORAGE_KEY) || '[]');
-      if (Array.isArray(stored)) {
-        foreignSends = stored.filter(item => item?.id && !heldQueuedSendIDs.has(String(item.id).trim()));
-      }
+      return normalizeQueuedSend(raw);
     } catch (_) {
-      // Overwrite unreadable storage with this tab's queue as before.
-    }
-    try {
-      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify([...foreignSends, ...pendingSendQueue]));
-    } catch (err) {
-      console.warn('Failed to save pending sends:', err);
+      return null;
     }
   }
+
+  // Stored entries another tab queued: ones this tab never held. Entries this
+  // tab can't read are dropped, as main's next save drops them.
+  function foreignQueuedSends() {
+    try {
+      const stored = JSON.parse(localStorage.getItem(PENDING_SENDS_STORAGE_KEY) || '[]');
+      if (!Array.isArray(stored)) return [];
+      return stored.filter(raw => {
+        const item = normalizeStoredQueuedSend(raw);
+        return !!item && !heldQueuedSendIDs.has(item.id);
+      });
+    } catch (_) {
+      // Overwrite unreadable storage with this tab's queue as before.
+      return [];
+    }
+  }
+
+  function saveQueuedSends() {
+    try {
+      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify([...foreignQueuedSends(), ...pendingSendQueue]));
+    } catch (err) {
+      // With the other tabs' entries the write may not fit. Save this tab's
+      // queue on its own, as before, so its newest message isn't lost.
+      try {
+        localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(pendingSendQueue));
+      } catch (_) {
+        console.warn('Failed to save pending sends:', err);
+      }
+    }
+  }
+
+  // Tabs share the stored queue with no lock, so another tab's save can bring
+  // back an entry this tab already sent or dropped. Save again to drop it.
+  window.addEventListener('storage', event => {
+    if (event.key !== PENDING_SENDS_STORAGE_KEY || !event.newValue) return;
+    try {
+      const stored = JSON.parse(event.newValue);
+      const returned = Array.isArray(stored) && stored.some(raw => {
+        const item = normalizeStoredQueuedSend(raw);
+        return !!item && heldQueuedSendIDs.has(item.id) && !findQueuedSend(item.id);
+      });
+      if (returned) saveQueuedSends();
+    } catch (_) {}
+  });
 
   function pendingSendsDB() {
     if (pendingSendsDBPromise) return pendingSendsDBPromise;
@@ -11692,7 +11728,7 @@ body::after {
   async function enqueueQueuedSend(item, file = null) {
     const normalized = normalizeQueuedSend(item);
     if (!normalized) throw new Error('Invalid queued message.');
-    if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
+    if (pendingSendQueue.length + foreignQueuedSends().length >= PENDING_SEND_MAX_ITEMS) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
     pendingSendQueue.push(normalized);
@@ -11710,7 +11746,7 @@ body::after {
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
     const count = Math.max(0, Number(additionalItems || 0));
-    return pendingSendQueue.length + count <= PENDING_SEND_MAX_ITEMS;
+    return pendingSendQueue.length + foreignQueuedSends().length + count <= PENDING_SEND_MAX_ITEMS;
   }
 
   function platformReadyForQueuedSend(platform) {

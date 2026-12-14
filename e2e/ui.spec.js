@@ -2740,21 +2740,24 @@ test('keeps queued text from a closed tab when another tab saves and reloads', a
   const a = await openDisconnectedQueue(page);
   const b = await openDisconnectedQueue(other);
   const fromB = `Closed tab ${Date.now()}`;
+  const fromB2 = `Closed tab second ${Date.now()}`;
   const fromA = `Open tab ${Date.now()}`;
 
   await queueText(other, fromB);
+  await queueText(other, fromB2);
   expect(b.sent).toEqual([]);
   await other.close();
   await queueText(page, fromA);
   await expect(page.locator('#messages-area')).not.toContainText(fromB);
+  expect(await storedQueuedTexts(page)).toEqual([fromB, fromB2, fromA]);
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');
-  await expect(page.locator('#messages-area .msg:has(.msg-status.status-sending)')).toContainText([fromB, fromA]);
+  await expect(page.locator('#messages-area .msg:has(.msg-status.status-sending)')).toContainText([fromB, fromB2, fromA]);
   expect(a.sent).toEqual([]);
   await a.reconnect();
   await expect.poll(() => storedQueuedTexts(page)).toEqual([]);
-  expect(a.sent).toEqual([fromB, fromA]);
+  expect(a.sent).toEqual([fromB, fromB2, fromA]);
 });
 
 test('does not restore a sent text when another tab saves its queue again', async ({ page }) => {
@@ -2776,6 +2779,100 @@ test('does not restore a sent text when another tab saves its queue again', asyn
   await b.reconnect();
   await expect.poll(() => storedQueuedTexts(other)).toEqual([]);
   expect(b.sent).toEqual([fromB, later]);
+  await other.close();
+});
+
+test('drops a sent text that another tab writes back from an old read', async ({ page }) => {
+  const other = await page.context().newPage();
+  const a = await openDisconnectedQueue(page);
+  await openDisconnectedQueue(other);
+  const fromA = `Sent then written back ${Date.now()}`;
+  const fromB = `Other tab keeps ${Date.now()}`;
+
+  await queueText(page, fromA);
+  await queueText(other, fromB);
+  // What a tab that read storage before this tab's send would write back.
+  const stale = await other.evaluate(() => localStorage.getItem('openmessage.pendingSends.v1'));
+  expect(JSON.parse(stale).map(item => item.body)).toEqual([fromA, fromB]);
+  await a.reconnect();
+  await expect.poll(() => a.sent).toEqual([fromA]);
+  await expect.poll(() => storedQueuedTexts(page)).toEqual([fromB]);
+
+  await other.evaluate(value => localStorage.setItem('openmessage.pendingSends.v1', value), stale);
+  await expect.poll(() => storedQueuedTexts(other)).toEqual([fromB]);
+  expect(a.sent).toEqual([fromA]);
+  await other.close();
+});
+
+test('loads the readable queued texts when one stored entry is unreadable', async ({ page }) => {
+  await openDisconnectedQueue(page);
+  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const seeded = `Seeded beside a bad entry ${Date.now()}`;
+  await page.evaluate(({ conversationID, seeded }) => {
+    const now = Date.now();
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+      { id: 'tmp_bad_entry', conversation_id: { toString: null }, type: 'text', body: 'bad' },
+      { id: `tmp_${now.toString(36)}_seeded`, conversation_id: conversationID, platform: 'sms', type: 'text', body: seeded, timestamp_ms: now, status: 'pending' },
+    ]));
+  }, { conversationID, seeded });
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#messages-area .msg:has(.msg-status.status-sending)')).toContainText([seeded]);
+
+  const later = `Queued after the bad entry ${Date.now()}`;
+  await queueText(page, later);
+  expect(await storedQueuedTexts(page)).toEqual([seeded, later]);
+});
+
+test('counts another tab\'s queued texts toward the queue limit', async ({ page }) => {
+  await openDisconnectedQueue(page);
+  // Another tab's 49 entries, written after this tab loaded its queue.
+  await page.evaluate(() => {
+    const now = Date.now();
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(Array.from({ length: 49 }, (_, i) => ({
+      id: `tmp_${now.toString(36)}_other${i}`,
+      conversation_id: `other-conversation-${i}`,
+      platform: 'sms',
+      type: 'text',
+      body: `other ${i}`,
+      timestamp_ms: now,
+      status: 'pending',
+    }))));
+  });
+  const fits = `Fiftieth ${Date.now()}`;
+  await queueText(page, fits);
+
+  const over = `Fifty-first ${Date.now()}`;
+  await page.locator('#compose-input').fill(over);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Too many queued messages.');
+  await expect(page.locator('#compose-input')).toHaveValue(over);
+  const stored = await storedQueuedTexts(page);
+  expect(stored).toHaveLength(50);
+  expect(stored.at(-1)).toBe(fits);
+});
+
+test('saves this tab\'s new text alone when the shared queue no longer fits', async ({ page }) => {
+  const other = await page.context().newPage();
+  await openDisconnectedQueue(page);
+  await openDisconnectedQueue(other);
+  const fromB = `Other tab first ${Date.now()}`;
+  await queueText(other, fromB);
+  await expect.poll(() => storedQueuedTexts(page)).toEqual([fromB]);
+  // Storage with room for one tab's queue but not both.
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'openmessage.pendingSends.v1' && JSON.parse(value).length > 1) {
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      }
+      return setItem.call(this, key, value);
+    };
+  });
+
+  const fromA = `Fits alone ${Date.now()}`;
+  await queueText(page, fromA);
+  expect(await storedQueuedTexts(page)).toEqual([fromA]);
   await other.close();
 });
 
