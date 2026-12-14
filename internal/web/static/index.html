@@ -12313,6 +12313,8 @@ body::after {
     scheduledMessagesRetryTimer = null;
     clearTimeout(threadDateDividerTimer);
     threadDateDividerTimer = null;
+    clearTimeout(googleDownloadPlaceholderTimer);
+    googleDownloadPlaceholderTimer = null;
     clearTimeout(placeholderVerifyRetryTimer);
     placeholderVerifyRetryTimer = null;
     placeholderVerifyRetryFailures = 0;
@@ -12477,7 +12479,7 @@ body::after {
   }
 
   function threadMessageVisibility(messages) {
-    return messages.map(() => true);
+    return messages.map(message => !isRecentGoogleDownloadPlaceholder(message));
   }
 
   function threadVisibleMessageIndices() {
@@ -12491,9 +12493,9 @@ body::after {
 
   function clampThreadRenderWindowStart(start) {
     const numericStart = Number.isFinite(Number(start)) ? Number(start) : 0;
-    const start = Math.min(Math.max(0, Math.round(numericStart)), maxThreadRenderWindowStart());
-    if (!start) return 0;
-    return threadVisibleMessageIndices().find(index => index >= start) ?? 0;
+    const clamped = Math.min(Math.max(0, Math.round(numericStart)), maxThreadRenderWindowStart());
+    if (!clamped) return 0;
+    return threadVisibleMessageIndices().find(index => index >= clamped) ?? 0;
   }
 
   function currentThreadRenderWindow() {
@@ -13444,15 +13446,48 @@ body::after {
       && !messageReactionsInnerHTML(message);
   }
 
+  const GOOGLE_DOWNLOAD_PLACEHOLDER_GRACE_MS = 10 * 60 * 1000;
+  let googleDownloadPlaceholderTimer = null;
+
+  function isRecentGoogleDownloadPlaceholder(message) {
+    const timestamp = Number(message.TimestampMS);
+    return isEmptyGoogleDownloadPlaceholder(message) && timestamp > 0
+      && Date.now() < timestamp + GOOGLE_DOWNLOAD_PLACEHOLDER_GRACE_MS;
+  }
+
+  function scheduleGoogleDownloadPlaceholderExpiry() {
+    clearTimeout(googleDownloadPlaceholderTimer);
+    googleDownloadPlaceholderTimer = null;
+    const deadlines = loadedMessages.filter(isRecentGoogleDownloadPlaceholder)
+      .map(message => Number(message.TimestampMS) + GOOGLE_DOWNLOAD_PLACEHOLDER_GRACE_MS);
+    if (!deadlines.length) return;
+    const token = activeThreadToken;
+    googleDownloadPlaceholderTimer = setTimeout(() => {
+      googleDownloadPlaceholderTimer = null;
+      if (token !== activeThreadToken) return;
+      renderLoadedMessages({
+        previousScrollTop: $messagesArea.scrollTop,
+        previousScrollHeight: $messagesArea.scrollHeight,
+        preserveAnchor: captureThreadViewportAnchor(),
+        stickToBottom: threadShouldFollowBottom,
+      });
+    }, Math.max(1, Math.min(...deadlines) - Date.now()));
+  }
+
   function buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize) {
     const items = [];
     let lastDate = 0;
     renderWindow.messages.forEach((message, index) => {
-      if (isEmptyGoogleDownloadPlaceholder(message)) return;
+      if (isRecentGoogleDownloadPlaceholder(message)) return;
       const absoluteMessageIndex = renderWindow.start + index;
       if (!isSameDay(message.TimestampMS, lastDate)) {
         items.push(threadDateDividerRenderItem(message.TimestampMS));
         lastDate = message.TimestampMS;
+      }
+      if (isEmptyGoogleDownloadPlaceholder(message)) {
+        items.push(threadSystemRenderItem({ ...message,
+          Body: 'This message hasn’t downloaded. Check your phone.' }, absoluteMessageIndex));
+        return;
       }
       if ((message.Status || '').startsWith('TOMBSTONE_')) {
         items.push(threadSystemRenderItem(message, absoluteMessageIndex));
@@ -13721,6 +13756,7 @@ body::after {
     observeThreadContentResize();
     observeThreadViewportResize();
     scheduleThreadHistoryFill();
+    scheduleGoogleDownloadPlaceholderExpiry();
 
     if (preserveAnchor && restoreThreadViewportAnchor(preserveAnchor)) {
       syncThreadBottomFollowState();

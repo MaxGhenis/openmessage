@@ -549,7 +549,7 @@ test('hides empty Google download placeholders until content arrives in a direct
       SourcePlatform: 'sms',
       IsFromMe: false,
       TimestampMS: Date.now(),
-      Status: body ? 'INCOMING_COMPLETE' : 'INCOMING_AUTO_DOWNLOADING',
+      Status: 'INCOMING_AUTO_DOWNLOADING',
     });
     await route.fulfill({ response, json: messages });
   });
@@ -561,9 +561,63 @@ test('hides empty Google download placeholders until content arrives in a direct
   await expect(row).toHaveCount(0);
 
   body = 'The download finished';
-  await page.reload();
-  await openConversation(page, 'Sarah Chen');
+  await page.evaluate(id => window.__openMessageTestHooks.scheduleThreadRefresh(id), threadID);
   await expect(row).toContainText(body);
+});
+
+test('stale Google download placeholders remain visible and recent ones expire without a reload', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const now = new Date('2026-12-01T12:00:00Z');
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now);
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), route => route.fulfill({ json: [
+    { MessageID: 'recent-download', ConversationID: threadID, Body: '', SourcePlatform: 'sms',
+      IsFromMe: false, Status: 'INCOMING_AUTO_DOWNLOADING', TimestampMS: now.getTime() - 599_000 },
+    { MessageID: 'stale-download', ConversationID: threadID, Body: '', SourcePlatform: 'sms',
+      IsFromMe: false, Status: 'INCOMING_AUTO_DOWNLOADING', TimestampMS: now.getTime() - 700_000 },
+  ] }));
+  await openConversation(page, 'Sarah Chen');
+  const notices = page.locator('#messages-area .system-msg');
+  await expect(notices).toHaveCount(1);
+  await expect(notices).toHaveText('This message hasn’t downloaded. Check your phone.');
+  await page.clock.runFor(999);
+  expect(await notices.count()).toBe(1);
+  await page.clock.runFor(1);
+  expect(await notices.count()).toBe(2);
+});
+
+test('loads older text behind full pages of hidden Google placeholders and keeps it scrollable', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const now = Date.now();
+  const messages = Array.from({ length: 360 }, (_, index) => ({
+    MessageID: `placeholder-page-${index}`, ConversationID: threadID,
+    Body: index < 160 ? `Older text ${index}` : '', SourcePlatform: 'sms', IsFromMe: false,
+    Status: index < 160 ? 'INCOMING_COMPLETE' : 'INCOMING_AUTO_DOWNLOADING',
+    TimestampMS: now - 360_000 + index * 1000,
+  }));
+  let olderRequests = 0;
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), route => {
+    const url = new URL(route.request().url());
+    const before = Number(url.searchParams.get('before') || Infinity);
+    if (Number.isFinite(before)) olderRequests++;
+    const rows = messages.filter(message => message.TimestampMS < before).slice(-100).reverse();
+    return route.fulfill({ json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const pane = page.locator('#messages-area');
+  await expect(pane.locator('.msg')).not.toHaveCount(0);
+  await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => pane.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  await pane.hover();
+  await page.mouse.wheel(0, -10_000);
+  await expect.poll(() => olderRequests).toBe(3);
+  await expect.poll(() => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages)).toBe(360);
+  await page.mouse.wheel(0, -10_000);
+  await expect(pane.getByText('Older text 0', { exact: true })).toBeVisible();
+  await page.mouse.wheel(0, 10_000);
+  await expect(pane.getByText('Older text 159', { exact: true })).toBeVisible();
 });
 
 test('opens the platforms screen from the empty-state onboarding CTA', async ({ page }) => {
