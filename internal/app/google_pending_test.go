@@ -37,6 +37,7 @@ func TestRecoverGooglePendingTextAcrossDisconnectAndReopen(t *testing.T) {
 	t.Cleanup(func() { store.Close() })
 	now := time.Now().UnixMilli()
 	echo := makeMsg("123", "thread", "queued", now)
+	echo.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE}
 	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
 	first := makeMsg("124", "thread", "another message", now+1)
 	mock := &mockGMClient{
@@ -362,5 +363,207 @@ func TestGooglePendingRecoveryRetriesThreadAfterWriteFailure(t *testing.T) {
 	}
 	if due, _ := s.DueGooglePendingThreads(time.Now().Add(24*time.Hour), 10); len(due) != 0 {
 		t.Fatalf("retry row not cleared after clean recovery: %v", due)
+	}
+}
+
+func TestGooglePendingRecoveryPagesPastTwoMinuteSlowPhoneClock(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread-slow-clock"
+	// Local boundary is 5s before staging (<= oldestReceiptTS, but within the 2m skew window).
+	if err := s.UpsertMessage(&db.Message{MessageID: "200", ConversationID: thread, Body: "recent", TimestampMS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("150", thread, "queued", now-90_000)
+	echo.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE}
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	mock := &mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {
+			{makeMsg("200", thread, "recent", now-5000)},
+			{echo},
+		}},
+		fetchCalls: make(map[string]int),
+	}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: &pendingSnapshotClient{mock}, gmHistory: &hcdIngress{}}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if mock.fetchCalls[thread] != 2 {
+		t.Fatalf("expected recovery to fetch page 2 past 2m skew window, fetchCalls=%v", mock.fetchCalls)
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("slow-clock echo on page 2 left receipt open: %+v, err=%v", rows, err)
+	}
+	if row, err := s.GetMessageByID("150"); err != nil || row == nil {
+		t.Fatalf("slow-clock echo not stored: %+v, err=%v", row, err)
+	}
+}
+
+func TestGooglePendingRecoveryStopsWhenPageOneHasAllTaggedEchoes(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread-tagged-p1"
+	if err := s.UpsertMessage(&db.Message{MessageID: "200", ConversationID: thread, Body: "live", TimestampMS: now + 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	// Every message on page 1 postdates staging, but page 1 holds the tagged echo for the only open receipt.
+	echo := makeMsg("201", thread, "queued", now+10_000)
+	echo.TmpID = "tmp_" + thread
+	echo.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE}
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &pendingSecondPageErrorClient{pendingSnapshotClient: pendingSnapshotClient{&mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {
+			{echo, makeMsg("200", thread, "live", now+5000)},
+			{makeMsg("199", thread, "older", now-5000)},
+		}},
+	}}}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: &hcdIngress{}}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if client.extraCalls != 0 {
+		t.Fatalf("fetched page 2 even though page 1 held every open receipt's tagged echo: extraCalls=%d", client.extraCalls)
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("page-one tagged echo did not settle receipt: %+v, err=%v", rows, err)
+	}
+}
+
+func TestGooglePendingRecoveryProcessesPageOneEchoWhenPageTwoFails(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread-p2-fail"
+	if err := s.UpsertMessage(&db.Message{MessageID: "100", ConversationID: thread, Body: "old", TimestampMS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("201", thread, "queued", now+10_000)
+	echo.TmpID = "tmp_" + thread
+	echo.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE}
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &pendingSecondPageErrorClient{pendingSnapshotClient: pendingSnapshotClient{&mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {
+			{echo},
+			{makeMsg("100", thread, "old", now-5000)},
+		}},
+	}}}
+	v2 := hcdNewV2(t)
+	defer v2.stop()
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: &hcdIngress{sink: v2.sink}}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	v2.drain(t)
+	if client.extraCalls != 1 {
+		t.Fatalf("expected page 2 fetch attempt that failed, extraCalls=%d", client.extraCalls)
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("page-one echo discarded after page-two failure: %+v, err=%v", rows, err)
+	}
+	if rows := hcdV2Messages(t, v2.inspect); len(rows) != 1 || rows["201"].Body != "queued" {
+		t.Fatalf("page-one echo not written to v2 using pre-page-two snapshot: %+v", rows)
+	}
+	if row, err := s.GetMessageByID("201"); err != nil || row == nil || row.Body != "queued" {
+		t.Fatalf("page-one echo missing from legacy store: %+v, err=%v", row, err)
+	}
+}
+
+type disabledHistoryIngress struct {
+	hcdIngress
+}
+
+func (*disabledHistoryIngress) HistoryIngressEnabled() bool { return false }
+
+type failingSnapshotClient struct {
+	*mockGMClient
+	lookupCalls int
+}
+
+func (c *failingSnapshotClient) getHistoryConversation(string) (*gmproto.Conversation, error) {
+	c.lookupCalls++
+	return nil, errors.New("fixture: lookup must not be called when v2 is off")
+}
+
+func TestGooglePendingRecoverySkipsConversationLookupWhenV2Disabled(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread-v2-off"
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("301", thread, "queued", now+1000)
+	echo.TmpID = "tmp_" + thread
+	echo.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE}
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &failingSnapshotClient{mockGMClient: &mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {{echo}}},
+	}}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: &disabledHistoryIngress{}}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if client.lookupCalls != 0 {
+		t.Fatalf("called getHistoryConversation %d times when v2 is off", client.lookupCalls)
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("receipt left open when v2 is off: %+v, err=%v", rows, err)
+	}
+	if row, err := s.GetMessageByID("301"); err != nil || row == nil || row.Body != "queued" {
+		t.Fatalf("echo not stored when v2 is off: %+v, err=%v", row, err)
+	}
+}
+
+func TestGooglePendingRecoveryReportsReactionChangeAndIgnoresEmptyStub(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread-reaction-stub"
+	if err := s.UpsertMessage(&db.Message{MessageID: "100", ConversationID: thread, Body: "hello", TimestampMS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ScheduleGooglePendingRetry(thread, time.Now(), time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reacted := makeMsg("100", thread, "hello", now-5000)
+	reacted.Reactions = []*gmproto.ReactionEntry{{
+		Data:           &gmproto.ReactionData{Unicode: "👍"},
+		ParticipantIDs: []string{"p1"},
+	}}
+	emptyStub := &gmproto.Message{
+		MessageID:      "101",
+		ConversationID: thread,
+		Timestamp:      (now - 1000) * 1000,
+	}
+	var notified []string
+	a := &App{
+		Store:    s,
+		Logger:   zerolog.Nop(),
+		gmClient: &mockGMClient{messages: map[string][][]*gmproto.Message{thread: {{emptyStub, reacted}}}},
+		OnMessagesChange: func(convID string) {
+			notified = append(notified, convID)
+		},
+	}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if row, err := s.GetMessageByID("101"); err != nil || row != nil {
+		t.Fatalf("empty stub should not be stored: %+v, err=%v", row, err)
+	}
+	if len(notified) != 1 || notified[0] != thread {
+		t.Fatalf("expected reaction change to trigger OnMessagesChange, got %v", notified)
 	}
 }

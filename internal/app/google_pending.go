@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 const (
@@ -47,24 +49,48 @@ func (a *App) RecoverGooglePendingTexts() {
 		}
 		var cursor *gmproto.Cursor
 		var messages []*gmproto.Message
+		var snapshot *gmproto.Conversation
 		didFetch := true
 		coveredLocalBoundary := false
 		// Stop early only once the pages reach BOTH the local boundary and the
-		// oldest unresolved receipt: a newer live row sitting at the boundary
-		// must not strand an echo that is still on the next page.
+		// oldest unresolved receipt (past the trailing phone-clock skew window,
+		// or once every open receipt's tagged echo has been fetched).
 		oldestReceiptTS := int64(0)
 		receiptsKnown := true
+		receiptsBefore := 0
+		openReceipts := map[string]string{}
 		if receipts, rerr := a.Store.GooglePendingTexts(thread); rerr != nil {
 			receiptsKnown = false
 			a.Logger.Warn().Err(rerr).Str("conv_id", thread).Msg("Could not read pending Google receipts")
 		} else if len(receipts) != 0 {
+			receiptsBefore = len(receipts)
 			oldestReceiptTS = receipts[len(receipts)-1].TimestampMS
+			for _, r := range receipts {
+				openReceipts[r.MessageID] = r.Body
+			}
 		}
-		reachedReceipt := false
-		receiptsBefore := 0
-		if rs, rerr := a.Store.GooglePendingTexts(thread); rerr == nil {
-			receiptsBefore = len(rs)
+		reachedReceipt := receiptsKnown && oldestReceiptTS == 0
+		ensureSnapshot := func() (ok bool, abort bool) {
+			if !pull.historyEnabled() || snapshot != nil || len(messages) == 0 {
+				return true, false
+			}
+			var lookupErr error
+			if lookup, hasLookup := pull.gm.(historyConversationClient); hasLookup {
+				snapshot, lookupErr = lookup.getHistoryConversation(thread)
+			}
+			if lookupErr != nil || snapshot.GetConversationID() != thread {
+				a.deferPendingGoogleThread(thread, now, time.Minute)
+				if lookupErr != nil {
+					a.HandleGoogleAuthExpiredError(lookupErr)
+					a.Logger.Debug().Err(lookupErr).Str("conv_id", thread).Msg("Pending Google conversation lookup failed")
+					return false, true
+				}
+				return false, false
+			}
+			return true, false
 		}
+		snapshotAborted := false
+		snapshotFailed := false
 		for page := 0; page < googlePendingPageLimit; page++ {
 			if !a.Connected.Load() || !pull.stillCurrent() {
 				return
@@ -91,15 +117,24 @@ func (a *App) RecoverGooglePendingTexts() {
 				coveredLocalBoundary = true
 			}
 			if !reachedReceipt && receiptsKnown {
-				if oldestReceiptTS == 0 {
-					reachedReceipt = true
-				} else {
-					for _, msg := range pageMessages {
-						if msg.GetTimestamp()/1000 <= oldestReceiptTS {
-							reachedReceipt = true
-							break
+				for _, msg := range pageMessages {
+					if len(openReceipts) > 0 && msg.GetTmpID() != "" {
+						dbMsg := legacyGoogleMessage(msg)
+						if dbMsg.IsFromMe && dbMsg.Body != "" && dbMsg.MediaID == "" && dbMsg.MimeType == "" {
+							if pendingID, rerr := a.Store.ResolveGoogleTmpAlias(thread, msg.GetTmpID()); rerr == nil {
+								if wantBody, exists := openReceipts[pendingID]; exists && wantBody == dbMsg.Body {
+									delete(openReceipts, pendingID)
+								}
+							}
 						}
 					}
+					if msg.GetTimestamp()/1000 <= oldestReceiptTS-db.GooglePendingTrailingClockMS {
+						reachedReceipt = true
+						break
+					}
+				}
+				if len(openReceipts) == 0 {
+					reachedReceipt = true
 				}
 			}
 			if exhausted {
@@ -109,32 +144,32 @@ func (a *App) RecoverGooglePendingTexts() {
 			if coveredLocalBoundary && reachedReceipt {
 				break
 			}
+			// Look up the v2 conversation snapshot before fetching page two so
+			// a page-two failure can still process and settle page one's echo.
+			if page+1 < googlePendingPageLimit && len(messages) != 0 {
+				ok, abort := ensureSnapshot()
+				if abort {
+					snapshotAborted = true
+					break
+				}
+				if !ok {
+					snapshotFailed = true
+					break
+				}
+			}
 		}
-		if !a.Connected.Load() || !pull.stillCurrent() {
+		if snapshotAborted || !a.Connected.Load() || !pull.stillCurrent() {
 			return
 		}
-		var snapshot *gmproto.Conversation
-		if pull.history != nil && len(messages) != 0 {
-			// Pending recovery can get here before v2 knows this thread. A
-			// message-only frame can be acknowledged by raw ingest without
-			// ever being placed in v2 history. Do not settle without context.
-			if !didFetch {
+		if snapshotFailed {
+			continue
+		}
+		if len(messages) != 0 {
+			ok, abort := ensureSnapshot()
+			if abort {
 				return
 			}
-			if lookup, ok := pull.gm.(historyConversationClient); ok {
-				snapshot, err = lookup.getHistoryConversation(thread)
-			}
-			if err != nil || snapshot.GetConversationID() != thread {
-				// Round 6 (c) asked to continue without a snapshot when v2 is off,
-				// but the ingress cannot report "disabled" without being offered a
-				// row, and a snapshot-less offer to an enabled v2 could place the
-				// message unbound. Keep the conservative defer-and-retry.
-				a.deferPendingGoogleThread(thread, now, time.Minute)
-				if err != nil {
-					a.HandleGoogleAuthExpiredError(err)
-					a.Logger.Debug().Err(err).Str("conv_id", thread).Msg("Pending Google conversation lookup failed")
-					return
-				}
+			if !ok {
 				continue
 			}
 		}
@@ -146,27 +181,27 @@ func (a *App) RecoverGooglePendingTexts() {
 			}
 			dbMsg := legacyGoogleMessage(msg)
 			if coveredLocalBoundary {
-				before, _ := a.Store.GetMessageByID(dbMsg.MessageID)
 				// Commit oldest to newest. Never checkpoint rows above a failed write.
 				if err := offerPendingGoogleHistory(pull, thread, snapshot, msg); err != nil {
 					writeFailed = true
 					break
 				}
-				if err := a.storeMessage(msg); err != nil {
+				if db.IsEmptyStubMessage(dbMsg) {
+					continue
+				}
+				res, err := a.Store.StoreGoogleMessageAndReconcile(dbMsg, msg.GetTmpID(), true)
+				if err != nil {
+					a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store recovered Google message")
 					writeFailed = true
 					break
 				}
 				if !pull.stillCurrent() {
 					return
 				}
-				if err := a.Store.AdvanceConversationRecency(dbMsg); err != nil {
-					a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not advance recovered Google conversation")
-				}
 				if err := a.Store.ClearGoogleHistoryGap(dbMsg.MessageID); err != nil {
 					a.Logger.Warn().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Could not clear recovered Google history gap")
 				}
-				if before == nil || before.Body != dbMsg.Body || before.TimestampMS != dbMsg.TimestampMS ||
-					before.Status != dbMsg.Status || before.IsFromMe != dbMsg.IsFromMe {
+				if res.MessageChanged || res.MatchedPending {
 					changed = true
 				}
 			} else {
@@ -214,7 +249,7 @@ func offerPendingGoogleHistory(pull *googleCatchUp, thread string, snapshot *gmp
 	if !pull.stillCurrent() {
 		return ErrGoogleHistoryClosed
 	}
-	if pull.history == nil {
+	if !pull.historyEnabled() {
 		return nil
 	}
 	err := pull.history.AppendHistoryMessage(context.Background(), thread, snapshot, msg)

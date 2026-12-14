@@ -1025,3 +1025,19 @@ func TestHistoryPropertyHistoryKeyIsDisjointFromLiveKey(t *testing.T) {
 		t.Fatalf("history/live key property: %v", err)
 	}
 }
+
+func TestHistoryIngressEnabledReflectsSinkPresence(t *testing.T) {
+	type enabledChecker interface {
+		HistoryIngressEnabled() bool
+	}
+
+	_, enabledHist, _ := startHistoryTeeRun(t, &historyTeeSink{}, 1)
+	if checker, ok := enabledHist.(enabledChecker); !ok || !checker.HistoryIngressEnabled() {
+		t.Fatalf("expected HistoryIngressEnabled() = true with history sink, ok=%v", ok)
+	}
+
+	_, disabledHist, _ := startHistoryTeeRun(t, nil, 2)
+	if checker, ok := disabledHist.(enabledChecker); !ok || checker.HistoryIngressEnabled() {
+		t.Fatalf("expected HistoryIngressEnabled() = false with nil sink, ok=%v", ok)
+	}
+}

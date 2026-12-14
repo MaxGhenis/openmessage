@@ -705,6 +705,20 @@ func (r *run) recordIngressError(evt any, err error) {
 		Msg("Google ingest tee failed; continuing legacy event handling")
 }
 
+// HistoryIngressEnabled reports whether this generation's bridge sink has v2
+// history ingest enabled. Catch-ups use this to skip v2-only conversation
+// lookups when v2 is off.
+func (r *run) HistoryIngressEnabled() bool {
+	if r == nil || r.sink == nil {
+		return false
+	}
+	if checker, ok := r.sink.(interface{ HistoryIngressEnabled() bool }); ok {
+		return checker.HistoryIngressEnabled()
+	}
+	_, ok := r.sink.(bridge.HistoryIngressSink)
+	return ok
+}
+
 // AppendHistoryConversation commits one conversation a catch-up listed with
 // this generation's client, as a history frame (app.GoogleHistoryIngress).
 func (r *run) AppendHistoryConversation(ctx context.Context, conversation *gmproto.Conversation) error {

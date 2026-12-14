@@ -92,6 +92,20 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 	}
 }
 
+type googleHistoryEnabledChecker interface {
+	HistoryIngressEnabled() bool
+}
+
+func (c *googleCatchUp) historyEnabled() bool {
+	if c == nil || c.history == nil {
+		return false
+	}
+	if checker, ok := c.history.(googleHistoryEnabledChecker); ok {
+		return checker.HistoryIngressEnabled()
+	}
+	return true
+}
+
 func (c *googleCatchUp) stillCurrent() bool {
 	return !c.closed && c.app.backfillClientStillCurrent(c.token)
 }
