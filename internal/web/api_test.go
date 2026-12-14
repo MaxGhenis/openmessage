@@ -4833,7 +4833,12 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
 			BackfillPhone:         a.BackfillConversationByPhone,
 		}))
+		var releaseFetchOnce sync.Once
+		releaseFetch := func() {
+			releaseFetchOnce.Do(func() { close(fetchRelease) })
+		}
 		defer ts.Close()
+		defer releaseFetch()
 
 		respCh := make(chan *http.Response, 1)
 		errCh := make(chan error, 1)
@@ -4850,7 +4855,7 @@ func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
 		}
 		a.BeginGoogleGeneration(currentCli)
 		a.Connected.Store(true)
-		close(fetchRelease)
+		releaseFetch()
 
 		if err := <-errCh; err != nil {
 			t.Fatalf("POST /api/backfill/phone error: %v", err)

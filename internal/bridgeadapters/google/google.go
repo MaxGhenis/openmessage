@@ -59,6 +59,8 @@ type Adapter struct {
 
 	// Test seam for deterministic whole-call deadline tests without sleeping.
 	lookupTimeoutOverride time.Duration
+	// Test seam to pause the auth-expired observer before run admission.
+	beforeObservedAuthExpired func()
 }
 
 func (a *Adapter) lookupTimeout() time.Duration {
@@ -254,8 +256,11 @@ func (a *Adapter) Start(
 	// immediately instead of stalling until a ping or user send fails. Register
 	// before Connect so 401s on initial RPCs during Connect are not missed.
 	legacy.SetOnAuthExpired(func(err error) {
+		if a.beforeObservedAuthExpired != nil {
+			a.beforeObservedAuthExpired()
+		}
 		if app.IsGoogleAuthExpiredError(err) {
-			r.reportError(err)
+			r.reportObservedAuthExpired(err)
 		}
 	})
 	a.mu.Lock()
@@ -269,11 +274,15 @@ func (a *Adapter) Start(
 
 	if err := transport.Connect(ctx); err != nil {
 		failure := a.classifyTransportError(err, "connect", "connect_failed")
-		r.applyFailureStatus(failure)
 		r.closeAdmission()
 		legacy.SetOnAuthExpired(nil)
 		transport.Disconnect()
 		r.callbacks.Wait()
+		sticky := r.collectStickyTerminal()
+		if sticky != nil && stickyTerminalRank(*sticky) > stickyTerminalRank(failure) {
+			failure = *sticky
+		}
+		r.applyFailureStatus(failure)
 		generation.Release()
 		a.clearCurrent(r)
 		return nil, failure
@@ -333,9 +342,37 @@ func (r *run) reportError(err error) bool {
 		return false
 	}
 	defer r.callbacks.Done()
+	return r.applyClassifiedError(err, true)
+}
+
+// reportObservedAuthExpired records an HTTP 401 observed on the transport
+// even if a concurrent probe retirement already closed callback admission before
+// the observer goroutine ran. coordinate() drains SetOnAuthExpired(nil) before
+// setting terminalCollected, so any already-triggered observer still lands its
+// classification on this run while retiring.
+func (r *run) reportObservedAuthExpired(err error) bool {
+	if r == nil || err == nil {
+		return false
+	}
+	admitted := r.admitCallback()
+	if admitted {
+		defer r.callbacks.Done()
+	}
+	return r.applyClassifiedError(err, admitted)
+}
+
+func (r *run) applyClassifiedError(err error, admitted bool) bool {
 	failure := r.adapter.classifyTransportError(err, "operation", "operation_failed")
-	r.recordTerminalFailure(failure)
-	r.applyFailureStatus(failure)
+	if r.beforeApplyFailureStatus != nil {
+		r.beforeApplyFailureStatus()
+	}
+	recorded := r.recordTerminalFailure(failure)
+	if !admitted && !recorded {
+		return false
+	}
+	if !r.outrankedTerminalFailure(failure) {
+		r.applyFailureStatus(failure)
+	}
 	r.requestFinish(failure)
 	return true
 }
@@ -460,8 +497,10 @@ type run struct {
 	readyOnce  sync.Once
 	finishOnce sync.Once
 
-	terminalMu      sync.Mutex
-	terminalFailure *bridge.OpError
+	terminalMu               sync.Mutex
+	terminalFailure          *bridge.OpError
+	terminalCollected        bool
+	beforeApplyFailureStatus func()
 
 	admissionMu sync.Mutex
 	admitting   bool
@@ -615,12 +654,10 @@ func (r *run) coordinate(ctx context.Context) {
 	}
 	r.transport.Disconnect()
 	r.callbacks.Wait()
-	r.terminalMu.Lock()
-	sticky := r.terminalFailure
-	r.terminalMu.Unlock()
+	sticky := r.collectStickyTerminal()
 	if sticky != nil {
 		var current bridge.OpError
-		if !errors.As(terminal, &current) || !isStickyTerminalFailure(current) {
+		if !errors.As(terminal, &current) || stickyTerminalRank(*sticky) > stickyTerminalRank(current) {
 			terminal = *sticky
 		}
 	}
@@ -634,30 +671,54 @@ func (r *run) coordinate(ctx context.Context) {
 	close(r.stopped)
 }
 
-func isStickyTerminalFailure(failure bridge.OpError) bool {
+func stickyTerminalRank(failure bridge.OpError) int {
 	switch failure.Class {
-	case bridge.FailureCredentialsExpired,
-		bridge.FailureUpgradeRequired,
-		bridge.FailureMisconfigured,
-		bridge.FailureReauthRequired,
-		bridge.FailureUnpaired,
-		bridge.FailureUnsupported:
-		return true
+	case bridge.FailureReauthRequired, bridge.FailureUnpaired:
+		return 3
+	case bridge.FailureUpgradeRequired, bridge.FailureMisconfigured, bridge.FailureUnsupported:
+		return 2
+	case bridge.FailureCredentialsExpired:
+		return 1
 	default:
-		return false
+		return 0
 	}
 }
 
-func (r *run) recordTerminalFailure(failure bridge.OpError) {
-	if !isStickyTerminalFailure(failure) {
-		return
+func isStickyTerminalFailure(failure bridge.OpError) bool {
+	return stickyTerminalRank(failure) > 0
+}
+
+func (r *run) recordTerminalFailure(failure bridge.OpError) bool {
+	rank := stickyTerminalRank(failure)
+	if rank == 0 {
+		return false
 	}
 	r.terminalMu.Lock()
-	if r.terminalFailure == nil {
+	defer r.terminalMu.Unlock()
+	if r.terminalCollected {
+		return false
+	}
+	if r.terminalFailure == nil || rank > stickyTerminalRank(*r.terminalFailure) {
 		copyFailure := failure
 		r.terminalFailure = &copyFailure
+		return true
 	}
+	return false
+}
+
+func (r *run) outrankedTerminalFailure(failure bridge.OpError) bool {
+	rank := stickyTerminalRank(failure)
+	r.terminalMu.Lock()
+	defer r.terminalMu.Unlock()
+	return r.terminalFailure != nil && stickyTerminalRank(*r.terminalFailure) > rank
+}
+
+func (r *run) collectStickyTerminal() *bridge.OpError {
+	r.terminalMu.Lock()
+	r.terminalCollected = true
+	sticky := r.terminalFailure
 	r.terminalMu.Unlock()
+	return sticky
 }
 
 func (r *run) requestFinish(err error) {
@@ -727,8 +788,9 @@ func (r *run) handleEvent(evt any) {
 	r.generation.Handler.Handle(evt)
 	if failure, terminal := r.classifyEvent(evt); terminal {
 		r.recordTerminalFailure(failure)
-		if failure.Class == bridge.FailureCredentialsExpired ||
-			failure.Class == bridge.FailureUpgradeRequired {
+		if (failure.Class == bridge.FailureCredentialsExpired ||
+			failure.Class == bridge.FailureUpgradeRequired) &&
+			!r.outrankedTerminalFailure(failure) {
 			r.applyFailureStatus(failure)
 		}
 		r.requestFinish(failure)
