@@ -849,3 +849,107 @@ func assertPrivateDirectory(t *testing.T, path string) {
 		t.Fatalf("mode for %q = %#o, want 0700", path, got)
 	}
 }
+
+func TestV2StackRegisterAdapterWiresSignalAccount(t *testing.T) {
+	dataDir := t.TempDir()
+	legacy, err := db.New(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer func() { _ = legacy.Close() }()
+
+	stack, err := newV2Stack(v2StackDeps{
+		Logger:  zerolog.Nop(),
+		DataDir: dataDir,
+	})
+	if err != nil {
+		t.Fatalf("newV2Stack(): %v", err)
+	}
+	defer func() { _ = stack.Store.Close() }()
+
+	if stack.signalAccount != nil {
+		t.Fatalf("signalAccount before RegisterAdapter = non-nil, want nil")
+	}
+	adapter := &v2StackTestSignalAdapter{
+		Adapter: signaladapter.New(signalAccountID, nil),
+		account: "+15550001111",
+	}
+	if err := stack.RegisterAdapter(adapter); err != nil {
+		t.Fatalf("RegisterAdapter(signal): %v", err)
+	}
+	if stack.signalAccount == nil {
+		t.Fatal("signalAccount after RegisterAdapter(signal) = nil, want wired account")
+	}
+	if got := stack.signalAccount(); got != "+15550001111" {
+		t.Fatalf("signalAccount() = %q, want +15550001111", got)
+	}
+
+	const convID = "signal:+15551234567"
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Friend", SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if _, _, err := v2wire.MirrorConversation(legacy, stack.Store, convID); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	confirmedClock := time.UnixMilli(time.Now().UnixMilli() + 5_000)
+	outbox, err := sqlite.NewOutboxRepository(stack.Store, func() time.Time { return confirmedClock })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	leases, err := func() ([]sqlite.Lease, error) {
+		if _, _, err := outbox.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+			OutboxID: "outbox-sig-1", AccountID: signalAccountID, ConversationID: convID,
+			Kind: sqlite.OutboxKindText, IdempotencyKey: "sig-key-1", PayloadHash: "sig-hash-1",
+			Operation: "send_text", LocalMessageID: "local-sig-1", TransportRequestID: "req-sig-1",
+			ScheduledFor: confirmedClock,
+		}, sqlite.Message{
+			MessageID: "local-sig-1", ConversationID: convID, AccountID: signalAccountID,
+			RemoteMessageID: "req-sig-1", Direction: sqlite.MessageDirectionOutgoing,
+			Body: "projected via stack.Start", State: sqlite.MessageStateActive,
+			OccurredAtMS: confirmedClock.UnixMilli(),
+		}); err != nil {
+			return nil, err
+		}
+		return outbox.LeaseDue(context.Background(), sqlite.LeaseRequest{
+			Owner: "test", Now: confirmedClock, Duration: time.Minute, Limit: 1,
+		})
+	}()
+	if err != nil || len(leases) != 1 || leases[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue() = %+v, %v", leases, err)
+	}
+	if err := outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID: "outbox-sig-1", LeaseToken: *leases[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(): %v", err)
+	}
+	if err := outbox.Confirm(context.Background(), sqlite.Confirmation{
+		OutboxID: "outbox-sig-1", LeaseToken: *leases[0].LeaseToken, ResultRemoteID: "1700000000123",
+	}); err != nil {
+		t.Fatalf("Confirm(): %v", err)
+	}
+
+	stop := stack.Start(context.Background(), legacy, web.NewEventBroker(), false)
+	defer stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		got, err := legacy.GetMessageByID("signal:1700000000123")
+		if err == nil && got != nil {
+			if got.SenderNumber != "+15550001111" || got.SenderName != "Me" || got.TimestampMS != 1700000000123 {
+				t.Fatalf("projected Signal row = %+v, want SenderNumber=+15550001111 SenderName=Me TimestampMS=1700000000123", got)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for v2Stack.Start projector to project signal:1700000000123")
+}
+
+type v2StackTestSignalAdapter struct {
+	*signaladapter.Adapter
+	account string
+}
+
+func (a *v2StackTestSignalAdapter) Account() string { return a.account }

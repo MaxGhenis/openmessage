@@ -1125,11 +1125,21 @@ func (s *Store) IncomingMessageTimestampsBetween(ctx context.Context, platforms 
 	return timestamps, rows.Err()
 }
 
+func messageScanTargets(m *Message) []any {
+	return []any{
+		&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body,
+		&m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID,
+		&m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID,
+		&m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS,
+		&m.TranscriptModel, &m.Edited,
+	}
+}
+
 func scanMessageRow(row interface {
 	Scan(...any) error
 }) (*Message, error) {
 	m := &Message{}
-	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited); err != nil {
+	if err := row.Scan(messageScanTargets(m)...); err != nil {
 		return nil, err
 	}
 	return m, nil

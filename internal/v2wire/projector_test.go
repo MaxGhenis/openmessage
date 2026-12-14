@@ -81,6 +81,9 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				Status: test.status, IsFromMe: true, ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
 			}
+			if test.accountID == signalAccountID {
+				want.TimestampMS = 1700000000123
+			}
 			if test.preinsertEcho {
 				echo := *want
 				if test.accountID == googleAccountID {
@@ -196,6 +199,9 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 				Status: test.status, IsFromMe: true,
 				MediaID: "v2blob:" + blobHash, MimeType: "image/jpeg", ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
+			}
+			if test.accountID == signalAccountID {
+				want.TimestampMS = 1700000000456
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("projected media row =\n%+v\nwant =\n%+v", got, want)
@@ -770,5 +776,55 @@ func TestProjectorRound2BareUpgradeAndEarlyExpectedRemote(t *testing.T) {
 	convAfter, err := legacy.GetConversation(convPrimary)
 	if err != nil || convAfter.LastMessageTS < now.UnixMilli() {
 		t.Fatalf("conversation LastMessageTS rewound unexpectedly: %+v, err=%v", convAfter, err)
+	}
+}
+
+func TestProjectorSignalStoresSendTimestampAndSenderAccount(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convID = "signal:+15551234567"
+	seedLegacyConversation(t, legacy, convID, "signal", false)
+	if _, _, err := MirrorConversation(legacy, v2, convID); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	const signalSendTimeMS = int64(1_700_000_000_123)
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_000_500)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-signal-ts", AccountID: signalAccountID,
+			ConversationID: convID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-signal-ts", RequestID: "req-signal-ts",
+			RemoteID: "1700000000123", Body: "sent from v2",
+		},
+	)
+	if confirmedAtMS <= signalSendTimeMS {
+		t.Fatalf("confirmedAtMS = %d must follow Signal send time %d", confirmedAtMS, signalSendTimeMS)
+	}
+
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		SignalAccount: func() string { return "+15550001111" },
+		Logger:        zerolog.Nop(), Now: clock.Now,
+	}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+
+	got, err := legacy.GetMessageByID("signal:1700000000123")
+	if err != nil || got == nil {
+		t.Fatalf("GetMessageByID(signal:1700000000123) = %+v, %v", got, err)
+	}
+	if got.TimestampMS != signalSendTimeMS {
+		t.Fatalf("projected TimestampMS = %d, want Signal send time %d (not confirmation %d)", got.TimestampMS, signalSendTimeMS, confirmedAtMS)
+	}
+	if got.SenderNumber != "+15550001111" {
+		t.Fatalf("projected SenderNumber = %q, want +15550001111", got.SenderNumber)
+	}
+	if got.SenderName != "Me" {
+		t.Fatalf("projected SenderName = %q, want Me", got.SenderName)
 	}
 }

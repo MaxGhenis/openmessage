@@ -165,20 +165,44 @@ func (b *Bridge) holdsLegacyReplyTarget(remoteID string) (bool, error) {
 	return target != nil && target.SourcePlatform == "signal" && target.TimestampMS != 0, nil
 }
 
-// legacyReplyTarget describes a legacy Signal row for QuoteArgs exactly as the
-// legacy lookup always read it: its own timestamp, and this account as author
-// of a message it sent. RemoteID stays empty so the timestamp is the row's.
+// legacySignalOutgoingTimestamp extracts Signal's real send timestamp T (and
+// its decimal string form) when target is an outgoing row keyed as "signal:<T>".
+func legacySignalOutgoingTimestamp(target *db.Message) (int64, string, bool) {
+	if target == nil || !target.IsFromMe {
+		return 0, "", false
+	}
+	rawID, ok := strings.CutPrefix(strings.TrimSpace(target.MessageID), "signal:")
+	if !ok {
+		return 0, "", false
+	}
+	ts, ok := signalTimestampID(rawID)
+	if !ok {
+		return 0, "", false
+	}
+	return ts, rawID, true
+}
+
+// legacyReplyTarget describes a legacy Signal row for QuoteArgs. An outgoing
+// row whose ID is "signal:<T>" carries the numeric Signal send timestamp T in
+// RemoteID so quotes target T even if the row stored a later confirmation time;
+// all other rows leave RemoteID empty so the timestamp comes from the row.
 func legacyReplyTarget(target *db.Message) ReplyTarget {
 	authorID := target.SenderNumber
+	remoteID := ""
 	if target.IsFromMe {
 		authorID = ""
+		if _, rawID, ok := legacySignalOutgoingTimestamp(target); ok {
+			remoteID = rawID
+		}
 	}
 	var sentAt time.Time
 	if target.TimestampMS != 0 {
 		sentAt = time.UnixMilli(target.TimestampMS)
 	}
 	return ReplyTarget{
+		RemoteID:       remoteID,
 		AuthorID:       authorID,
+		Outgoing:       target.IsFromMe,
 		SentAt:         sentAt,
 		Text:           target.Body,
 		HasAttachment:  target.MediaID != "",

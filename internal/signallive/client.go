@@ -1654,15 +1654,25 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 	targetAuthor := b.resolveContactAddress(target.SenderNumber)
+	if target.IsFromMe {
+		targetAuthor = account
+	}
 	if targetAuthor == "" {
 		return errors.New("signal reaction target author is unavailable")
+	}
+	targetTimestamp := target.TimestampMS
+	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
+		targetTimestamp = ts
+	}
+	if targetTimestamp <= 0 {
+		return errors.New("signal reaction target timestamp is unavailable")
 	}
 
 	params := map[string]any{
 		"account":         account,
 		"emoji":           emoji,
 		"targetAuthor":    targetAuthor,
-		"targetTimestamp": target.TimestampMS,
+		"targetTimestamp": targetTimestamp,
 	}
 	if action == "remove" {
 		params["remove"] = true
@@ -4703,10 +4713,11 @@ func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, er
 	if target == nil || target.SourcePlatform != "signal" {
 		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
-	if target.TimestampMS == 0 {
+	replyTarget := legacyReplyTarget(target)
+	if _, ok := signalTimestampID(replyTarget.RemoteID); !ok && target.TimestampMS == 0 {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
-	return resolveQuoteSpec(legacyReplyTarget(target), account, b.resolveContactAddress)
+	return resolveQuoteSpec(replyTarget, account, b.resolveContactAddress)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {

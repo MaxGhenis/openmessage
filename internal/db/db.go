@@ -700,6 +700,7 @@ func (s *Store) migrate() error {
 	// so its check on every open scans this index instead of sorting every
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_outgoing_identity ON messages(conversation_id, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0 AND is_from_me != 0`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 	if hadAliasesTable {
 		var echoedIdxSQL string

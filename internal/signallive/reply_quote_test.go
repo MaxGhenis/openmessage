@@ -510,3 +510,54 @@ func TestReplyQuoteArgsFailsWhenTheLegacyLookupFails(t *testing.T) {
 		t.Fatalf("error = %v, want the lookup failure named", err)
 	}
 }
+
+func TestLegacyQuoteTargetsNumericSignalIDTimestamp(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	// Outgoing row with mismatched confirmation time U (1700000005999) and numeric ID T (1700000000123).
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: "signal:+15551234567",
+		Body:           "v2 outgoing",
+		TimestampMS:    1_700_000_005_999,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000000123",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(outgoing): %v", err)
+	}
+	// Incoming row with numeric ID must still use its stored TimestampMS and SenderNumber.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000001000",
+		ConversationID: "signal:+15551234567",
+		SenderNumber:   "+15551234567",
+		Body:           "incoming",
+		TimestampMS:    1_700_000_000_456,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(incoming): %v", err)
+	}
+
+	bridge := &Bridge{account: replyQuoteTestAccount, connected: true, store: store, logger: zerolog.Nop()}
+	gotOut, err := bridge.signalQuoteArgs("signal:1700000000123", replyQuoteTestAccount)
+	if want := quoteArgs("1700000000123", replyQuoteTestAccount, "v2 outgoing"); err != nil || !slices.Equal(gotOut, want) {
+		t.Fatalf("signalQuoteArgs(outgoing signal:<T>) = %q, %v; want %q", gotOut, err, want)
+	}
+	gotDescribed, err := bridge.replyQuoteArgs(ReplyTarget{
+		RemoteID: "signal:1700000000123",
+		SentAt:   time.UnixMilli(1_700_000_005_999),
+	}, replyQuoteTestAccount)
+	if want := quoteArgs("1700000000123", replyQuoteTestAccount, "v2 outgoing"); err != nil || !slices.Equal(gotDescribed, want) {
+		t.Fatalf("replyQuoteArgs(outgoing signal:<T>) = %q, %v; want %q", gotDescribed, err, want)
+	}
+
+	gotIn, err := bridge.signalQuoteArgs("signal:1700000001000", replyQuoteTestAccount)
+	if want := quoteArgs("1700000000456", "+15551234567", "incoming"); err != nil || !slices.Equal(gotIn, want) {
+		t.Fatalf("signalQuoteArgs(incoming) = %q, %v; want %q", gotIn, err, want)
+	}
+}

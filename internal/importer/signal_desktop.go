@@ -231,10 +231,27 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
 				canon.ConversationID == msg.ConversationID &&
 				canon.SourcePlatform == "signal" &&
-				canon.IsFromMe {
+				canon.IsFromMe &&
+				(canon.Edited || db.SignalDedupeBody(canon.Body) == db.SignalDedupeBody(msg.Body)) {
 				existing = canon
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
+				if canon.ReplyToID != "" {
+					if target, _ := store.GetMessageByID(canon.ReplyToID); target != nil {
+						msg.ReplyToID = canon.ReplyToID
+					}
+				}
+			}
+		}
+		if existing != nil {
+			if existing.Reactions != "" && msg.Reactions != "" {
+				msg.Reactions = db.MergeSignalReactionsJSON(existing.Reactions, msg.Reactions)
+			}
+			if strings.HasPrefix(existing.MediaID, "v2blob:") {
+				msg.MediaID = existing.MediaID
+				if existing.MimeType != "" {
+					msg.MimeType = existing.MimeType
+				}
 			}
 		}
 		if existing == nil {

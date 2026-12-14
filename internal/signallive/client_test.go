@@ -2780,6 +2780,70 @@ func TestBridgeSendReactionResolvesGroupTargetAuthorACIToNumber(t *testing.T) {
 	}
 }
 
+func TestBridgeSendReactionTargetsNumericSignalIDTimestampAndAccount(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := db.New(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const conversationID = "signal:+15551234567"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Friend",
+		LastMessageTS:  1700000005999,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Simulate a legacy-projected v2 row whose TimestampMS recorded confirmation
+	// time U rather than Signal send time T and whose SenderNumber is empty.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: conversationID,
+		SenderNumber:   "",
+		Body:           "v2 outgoing",
+		TimestampMS:    1700000005999,
+		IsFromMe:       true,
+		Status:         "sent",
+		SourcePlatform: "signal",
+		SourceID:       "1700000000123",
+	}); err != nil {
+		t.Fatalf("seed target message: %v", err)
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage("{}"), nil
+	})
+
+	if err := bridge.SendReaction(conversationID, "signal:1700000000123", "❤️", "add"); err != nil {
+		t.Fatalf("SendReaction(): %v", err)
+	}
+	wantParams := map[string]any{
+		"account":         "+15551230000",
+		"emoji":           "❤️",
+		"targetAuthor":    "+15551230000",
+		"targetTimestamp": int64(1700000000123),
+		"recipients":      []string{"+15551234567"},
+	}
+	if capturedMethod != "sendReaction" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (sendReaction, %#v)", capturedMethod, capturedParams, wantParams)
+	}
+}
+
 func TestBridgeSendTextIncludesSignalQuoteArguments(t *testing.T) {
 	dataDir := t.TempDir()
 	store, err := db.New(filepath.Join(dataDir, "messages.db"))

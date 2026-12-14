@@ -79,6 +79,14 @@ func New(accountID string, live *signallive.Bridge) *Adapter {
 
 func (a *Adapter) AccountID() string { return a.accountID }
 
+// Account returns the paired Signal account address when known.
+func (a *Adapter) Account() string {
+	if a == nil || a.poller == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.poller.Status().Account)
+}
+
 func (a *Adapter) Platform() bridge.Platform { return bridge.PlatformSignal }
 
 func (a *Adapter) DeclaredCapabilities() bridge.CapabilitySet {
