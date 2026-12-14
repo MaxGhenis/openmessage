@@ -260,7 +260,10 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	}
 }
 
-func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+// ConversationFromProto converts a Google Messages conversation proto into a
+// legacy db.Conversation snapshot and optional avatar candidates when
+// avatarSource is non-empty.
+func ConversationFromProto(conv *gmproto.Conversation, avatarSource string) (*db.Conversation, []db.ContactAvatarCandidate) {
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -271,7 +274,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 			ID        string `json:"id,omitempty"` // participant ID, used to resolve reaction actors to names
 			ContactID string `json:"contact_id,omitempty"`
 		}
-		var infos []pInfo
+		infos := make([]pInfo, 0, len(ps))
 		for _, p := range ps {
 			info := pInfo{
 				Name:      p.GetFullName(),
@@ -285,14 +288,14 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 			if info.Number == "" {
 				info.Number = p.GetFormattedNumber()
 			}
-			if !info.IsMe {
+			if avatarSource != "" && !info.IsMe {
 				avatarCandidates = append(avatarCandidates, db.ContactAvatarCandidate{
 					SourcePlatform: "sms",
 					ParticipantID:  info.ID,
 					ContactID:      info.ContactID,
 					PhoneNumber:    info.Number,
 					DisplayName:    info.Name,
-					Source:         "live",
+					Source:         avatarSource,
 				})
 			}
 			infos = append(infos, info)
@@ -307,15 +310,20 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 		unread = 1
 	}
 
-	dbConv := &db.Conversation{
+	return &db.Conversation{
 		ConversationID: conv.GetConversationID(),
 		Name:           conv.GetName(),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,
 		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000, // microseconds to milliseconds
 		UnreadCount:    unread,
-	}
+		SourcePlatform: "sms",
+		PhoneProtocol:  ConversationDisplayProtocol(conv),
+	}, avatarCandidates
+}
 
+func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	dbConv, avatarCandidates := ConversationFromProto(conv, "live")
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")
 		return false
@@ -325,6 +333,22 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 	}
 	h.Logger.Debug().Str("conv_id", dbConv.ConversationID).Str("name", dbConv.Name).Msg("Stored conversation")
 	return true
+}
+
+// ConversationDisplayProtocol maps Google Messages' conversation type into a
+// normalized display protocol label ("RCS" or "Text", or "" if unknown).
+func ConversationDisplayProtocol(conv *gmproto.Conversation) string {
+	if conv == nil {
+		return ""
+	}
+	switch conv.GetType() {
+	case gmproto.ConversationType_RCS:
+		return "RCS"
+	case gmproto.ConversationType_SMS:
+		return "Text"
+	default:
+		return ""
+	}
 }
 
 func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {

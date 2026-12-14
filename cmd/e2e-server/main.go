@@ -818,7 +818,7 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Hand
 			}
 			row["ConversationID"] = v2ConversationIDForLegacy(legacy, legacyID)
 			row["Participants"] = conversation.Participants
-			row["DisplayProtocol"] = conversation.DisplayProtocol
+			row["DisplayProtocol"] = conversation.EffectiveDisplayProtocol()
 			row["source_platform"] = conversation.SourcePlatform
 		}
 		for key, values := range recorder.header {
@@ -836,7 +836,7 @@ func fixtureConversationMap(conversation *db.Conversation) map[string]any {
 		"Name":           conversation.Name, "IsGroup": conversation.IsGroup,
 		"Participants": conversation.Participants, "LastMessageTS": conversation.LastMessageTS,
 		"UnreadCount": conversation.UnreadCount, "source_platform": conversation.SourcePlatform,
-		"DisplayProtocol": conversation.DisplayProtocol, "IsFavorite": conversation.IsFavorite,
+		"DisplayProtocol": conversation.EffectiveDisplayProtocol(), "IsFavorite": conversation.IsFavorite,
 	}
 }
 

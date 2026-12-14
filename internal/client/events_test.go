@@ -149,6 +149,201 @@ func TestHandleMessage_BumpsConversationTimestamp(t *testing.T) {
 	}
 }
 
+func protocolHandler(t *testing.T, path string) *EventHandler {
+	t.Helper()
+	store, err := db.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return &EventHandler{Store: store, Logger: zerolog.Nop()}
+}
+
+func reportedConversation(t *testing.T, store *db.Store, id string) *db.Conversation {
+	t.Helper()
+	conv, err := store.GetConversation(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conv
+}
+
+func checkPhoneProtocol(t *testing.T, conv *db.Conversation, want string) {
+	t.Helper()
+	if conv.PhoneProtocol != want {
+		t.Fatalf("%s phone protocol = %q, want %q", conv.ConversationID, conv.PhoneProtocol, want)
+	}
+}
+
+func TestLiveConversationProtocolSwitches(t *testing.T) {
+	h := protocolHandler(t, ":memory:")
+	conv := &gmproto.Conversation{
+		ConversationID: "c1",
+		Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}},
+	}
+	for _, step := range []struct {
+		kind gmproto.ConversationType
+		want string
+	}{
+		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, ""},
+		{gmproto.ConversationType_RCS, "RCS"},
+		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, "RCS"},
+		{gmproto.ConversationType_SMS, "Text"},
+		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, "Text"},
+		{gmproto.ConversationType_RCS, "RCS"},
+	} {
+		conv.Type = step.kind
+		h.Handle(conv)
+		checkPhoneProtocol(t, reportedConversation(t, h.Store, "c1"), step.want)
+	}
+}
+
+func TestClientReadyConversationProtocols(t *testing.T) {
+	h := protocolHandler(t, ":memory:")
+	alice := []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}}
+	group := []*gmproto.Participant{
+		{ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+		{ID: &gmproto.SmallInfo{Number: "+15555550102"}},
+	}
+	h.Handle(&gmproto.Conversation{ConversationID: "c1", Type: gmproto.ConversationType_RCS, Participants: alice})
+	changes := 0
+	h.OnConversationsChange = func() { changes++ }
+	h.Handle(&events.ClientReady{Conversations: []*gmproto.Conversation{
+		{ConversationID: "c1", Type: gmproto.ConversationType_SMS, Participants: alice},
+		{ConversationID: "c2", Type: gmproto.ConversationType_RCS, IsGroupChat: true, Participants: group},
+		{ConversationID: "c3", Type: gmproto.ConversationType_RCS}, // unidentifiable peerless roster
+	}})
+	rows, err := h.Store.ListConversations(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || changes != 1 {
+		t.Fatalf("got %d rows and %d changes, want 3 rows and one change", len(rows), changes)
+	}
+	want := map[string]string{"c1": "Text", "c2": "RCS", "c3": ""}
+	for _, row := range rows {
+		checkPhoneProtocol(t, row, want[row.ConversationID])
+	}
+}
+
+func TestMessageStatusesNeverSetPhoneProtocol(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "protocol.db")
+	h := protocolHandler(t, path)
+	if err := h.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1",
+		Participants:   `[{"number":"+15555550101"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status := func(id, value, fallback, phone string) {
+		t.Helper()
+		if err := h.Store.UpsertMessage(&db.Message{MessageID: id, ConversationID: "c1", Status: value}); err != nil {
+			t.Fatal(err)
+		}
+		conv := reportedConversation(t, h.Store, "c1")
+		checkPhoneProtocol(t, conv, phone)
+		if conv.DisplayProtocol != fallback {
+			t.Fatalf("fallback after %s = %q, want %q", value, conv.DisplayProtocol, fallback)
+		}
+	}
+	status("m1", "TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "RCS", "")
+	status("m2", "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT", "Text", "")
+	h.Handle(&gmproto.Conversation{
+		ConversationID: "c1",
+		Type:           gmproto.ConversationType_RCS,
+		Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}},
+	})
+	status("m3", "TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "RCS", "RCS")
+	status("m4", "TOMBSTONE_ONE_ON_ONE_SMS_CREATED", "Text", "RCS")
+	other := protocolHandler(t, path)
+	checkPhoneProtocol(t, reportedConversation(t, other.Store, "c1"), "RCS")
+}
+
+func TestPhoneProtocolSwitchPreservesUnread(t *testing.T) {
+	h := protocolHandler(t, ":memory:")
+	conv := &gmproto.Conversation{
+		ConversationID: "c1", Name: "Alice", Unread: true, LastMessageTimestamp: 200000,
+		Type:         gmproto.ConversationType_RCS,
+		Participants: []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}},
+	}
+	h.Handle(conv)
+	conv.Type = gmproto.ConversationType_SMS
+	conv.LastMessageTimestamp = 100000
+	h.Handle(conv)
+	got := reportedConversation(t, h.Store, "c1")
+	if got.UnreadCount != 1 || got.LastMessageTS != 200 || got.Name != "Alice" {
+		t.Fatalf("unexpected snapshot after switch: %+v", got)
+	}
+	checkPhoneProtocol(t, got, "Text")
+}
+
+func TestPhoneProtocolDoesNotFollowReusedID(t *testing.T) {
+	h := protocolHandler(t, ":memory:")
+	reportRCS := func(conv *gmproto.Conversation, want string) {
+		t.Helper()
+		h.Handle(conv)
+		checkPhoneProtocol(t, reportedConversation(t, h.Store, "7"), want)
+	}
+	alice := &gmproto.Conversation{
+		ConversationID: "7", Name: "Alice", Type: gmproto.ConversationType_RCS,
+		Participants: []*gmproto.Participant{
+			{ID: &gmproto.SmallInfo{Number: "+15555550100"}, IsMe: true},
+			{ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+		},
+	}
+	snapshot := func(name, participants string, group bool, want string) {
+		t.Helper()
+		if err := h.Store.ApplyConversationSnapshot(&db.Conversation{
+			ConversationID: "7", Name: name, Participants: participants, IsGroup: group,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := reportedConversation(t, h.Store, "7")
+		if got.Name != name || got.Participants != participants || got.IsGroup != group {
+			t.Fatalf("snapshot did not replace the old participants: %+v", got)
+		}
+		checkPhoneProtocol(t, got, want)
+	}
+
+	const bob = `[{"name":"Bob","number":"+15555550102"}]`
+	reportRCS(alice, "RCS")
+	snapshot("Alice Smith", `[{"name":"Alice Smith","number":"+15555550101"}]`, false, "RCS")
+	snapshot("Bob", bob, false, "")
+
+	reportRCS(alice, "RCS")
+	snapshot("Unknown", "[]", false, "")
+	snapshot("Bob", bob, false, "")
+
+	// Unidentifiable rosters never store a report or transfer one to another
+	// unidentifiable roster.
+	reportRCS(&gmproto.Conversation{ConversationID: "7", Type: gmproto.ConversationType_RCS}, "")
+	snapshot("Still unknown", `[{"name":"Someone Else"}]`, false, "")
+	reportRCS(&gmproto.Conversation{
+		ConversationID: "7", Type: gmproto.ConversationType_RCS,
+		Participants: []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550100"}, IsMe: true}},
+	}, "")
+	snapshot("Other self-only", `[{"number":"+15555550199","is_me":true}]`, false, "")
+
+	reportRCS(alice, "RCS")
+	snapshot("Missing number", `[{"name":"Bob"}]`, false, "")
+
+	reportRCS(alice, "RCS")
+	snapshot("Malformed", `[{`, false, "")
+
+	group := &gmproto.Conversation{
+		ConversationID: "7", IsGroupChat: true, Type: gmproto.ConversationType_RCS,
+		Participants: []*gmproto.Participant{
+			{ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+			{ID: &gmproto.SmallInfo{Number: "+15555550102"}},
+		},
+	}
+	reportRCS(group, "RCS")
+	snapshot("Same members", `[{"number":"+15555550102"},{"number":"+15555550101"}]`, true, "RCS")
+	snapshot("Partial overlap", `[{"number":"+15555550101"},{"number":"+15555550103"}]`, true, "")
+	reportRCS(group, "RCS")
+	snapshot("New members", `[{"number":"+15555550103"},{"number":"+15555550104"}]`, true, "")
+}
+
 func TestHandlePingFailed_EndsGenerationAfterThreeConsecutiveFailures(t *testing.T) {
 	var connectionLost, sessionInvalid int
 	handler := &EventHandler{

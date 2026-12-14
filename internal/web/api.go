@@ -3908,7 +3908,7 @@ func searchResultForConversation(conv *db.Conversation, timestamp int64, preview
 		LastMessageTS:   timestamp,
 		UnreadCount:     conv.UnreadCount,
 		SourcePlatform:  conv.SourcePlatform,
-		DisplayProtocol: conv.DisplayProtocol,
+		DisplayProtocol: conv.EffectiveDisplayProtocol(),
 		IsFavorite:      conv.IsFavorite,
 		Preview:         preview,
 	}

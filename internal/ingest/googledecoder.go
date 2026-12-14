@@ -474,6 +474,7 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 			Kind:                 kind,
 			Title:                conversation.GetName(),
 			Participants:         participants,
+			PhoneProtocol:        client.ConversationDisplayProtocol(conversation),
 		},
 	}
 }
