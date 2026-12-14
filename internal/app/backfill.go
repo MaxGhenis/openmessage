@@ -985,6 +985,11 @@ func reconcileBatchReachedLocalBoundary(msgs []*gmproto.Message, localLatestTS i
 }
 
 func (a *App) storeConversation(conv *gmproto.Conversation) error {
+	convID := client.ExtractConversationID(conv)
+	if convID == "" {
+		a.Logger.Warn().Str("name", conv.GetName()).Msg("Skipped backfill conversation with empty ID")
+		return nil
+	}
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -1032,7 +1037,7 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	}
 
 	if err := a.Store.ApplyConversationSnapshot(&db.Conversation{
-		ConversationID: conv.GetConversationID(),
+		ConversationID: convID,
 		Name:           conv.GetName(),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,
@@ -1046,12 +1051,21 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 }
 
 func (a *App) storeMessage(msg *gmproto.Message) {
+	msgID := client.ExtractMessageID(msg)
+	convID := client.ExtractMessageConversationID(msg)
+	if msgID == "" || convID == "" {
+		a.Logger.Warn().
+			Str("msg_id", msgID).
+			Str("conv_id", convID).
+			Msg("Skipped backfill message with empty ID")
+		return
+	}
 	body := client.ExtractMessageBody(msg)
 	senderName, senderNumber := client.ExtractSenderInfo(msg)
 
 	dbMsg := &db.Message{
-		MessageID:      msg.GetMessageID(),
-		ConversationID: msg.GetConversationID(),
+		MessageID:      msgID,
+		ConversationID: convID,
 		SenderName:     senderName,
 		SenderNumber:   senderNumber,
 		Body:           body,

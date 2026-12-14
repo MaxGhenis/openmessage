@@ -146,14 +146,62 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	}
 }
 
+// ExtractConversationID returns the canonical Google conversation ID, falling
+// back to SomeKindOfGroupID when the primary ConversationID field is blank.
+func ExtractConversationID(conv *gmproto.Conversation) string {
+	if conv == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(conv.GetConversationID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(conv.GetSomeKindOfGroupID().GetConversationID())
+}
+
+// ExtractMessageID returns the canonical Google message ID, falling back to
+// AnotherMessageID when the primary MessageID field is blank.
+func ExtractMessageID(msg *gmproto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(msg.GetMessageID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(msg.GetAnotherMessageID().GetMessageID())
+}
+
+// ExtractMessageConversationID returns the canonical Google conversation ID for
+// a message, falling back to SomeKindOfGroupID when ConversationID is blank.
+func ExtractMessageConversationID(msg *gmproto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(msg.GetConversationID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(msg.GetSomeKindOfGroupID().GetConversationID())
+}
+
 func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
+	if evt == nil || evt.Message == nil {
+		return
+	}
 	msg := evt.Message
+	msgID := ExtractMessageID(msg)
+	convID := ExtractMessageConversationID(msg)
+	if msgID == "" || convID == "" {
+		h.Logger.Warn().
+			Str("msg_id", msgID).
+			Str("conv_id", convID).
+			Msg("Skipped Google message with empty ID")
+		return
+	}
 	body := ExtractMessageBody(msg)
 	senderName, senderNumber := ExtractSenderInfo(msg)
 
 	dbMsg := &db.Message{
-		MessageID:      msg.GetMessageID(),
-		ConversationID: msg.GetConversationID(),
+		MessageID:      msgID,
+		ConversationID: convID,
 		SenderName:     senderName,
 		SenderNumber:   senderNumber,
 		Body:           body,
@@ -261,6 +309,11 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	convID := ExtractConversationID(conv)
+	if convID == "" {
+		h.Logger.Warn().Str("name", conv.GetName()).Msg("Skipped Google conversation with empty ID")
+		return false
+	}
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -308,7 +361,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 	}
 
 	dbConv := &db.Conversation{
-		ConversationID: conv.GetConversationID(),
+		ConversationID: convID,
 		Name:           conv.GetName(),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,

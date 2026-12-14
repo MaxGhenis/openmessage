@@ -1725,8 +1725,8 @@ func TestDeepBackfillAndPhoneBackfillTerminateWithoutLooping(t *testing.T) {
 		if want := []string{"", "explicit_1@0", "m2@200", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
 			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
 		}
-		if got := legacyIDs(t, a, "c1"); got != ",m1,m2,m3" {
-			t.Fatalf("stored IDs = %q, want ,m1,m2,m3", got)
+		if got := legacyIDs(t, a, "c1"); got != "m1,m2,m3" {
+			t.Fatalf("stored IDs = %q, want m1,m2,m3", got)
 		}
 		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 4 {
 			t.Fatalf("progress = %+v, want 4 messages and 0 errors", progress)
@@ -1762,8 +1762,8 @@ func TestDeepBackfillAndPhoneBackfillTerminateWithoutLooping(t *testing.T) {
 		if want := []string{"", "m2@200", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
 			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
 		}
-		if got := legacyIDs(t, a, "c1"); got != ",m1,m2" {
-			t.Fatalf("stored IDs = %q, want ,m1,m2", got)
+		if got := legacyIDs(t, a, "c1"); got != "m1,m2" {
+			t.Fatalf("stored IDs = %q, want m1,m2", got)
 		}
 		m2, err := a.Store.GetMessageByID("m2")
 		if err != nil || m2 == nil || m2.Body != "2" {

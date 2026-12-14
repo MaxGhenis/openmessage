@@ -52,7 +52,22 @@ func parseNotificationMode(mode string) (string, error) {
 	}
 }
 
+var ErrEmptyConversationID = errors.New("conversation_id is required")
+
+func validateConversationID(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return ErrEmptyConversationID
+	}
+	return nil
+}
+
 func (s *Store) UpsertConversation(c *Conversation) error {
+	if c == nil {
+		return ErrEmptyConversationID
+	}
+	if err := validateConversationID(c.ConversationID); err != nil {
+		return err
+	}
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
@@ -79,6 +94,12 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 // with the same conversation_id exists, preserving existing participants,
 // unread counts, and recency untouched. Reports whether a row was inserted.
 func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
+	if c == nil {
+		return false, ErrEmptyConversationID
+	}
+	if err := validateConversationID(c.ConversationID); err != nil {
+		return false, err
+	}
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
@@ -487,6 +508,12 @@ func getConversationTx(tx *sql.Tx, id string) (*Conversation, error) {
 }
 
 func upsertConversationTx(tx *sql.Tx, c *Conversation) error {
+	if c == nil {
+		return ErrEmptyConversationID
+	}
+	if err := validateConversationID(c.ConversationID); err != nil {
+		return err
+	}
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
@@ -571,6 +598,12 @@ func maybeNotificationModeArg(hasMode bool, mode string) string {
 // Live-transport handlers that compute unread deltas themselves (WhatsApp,
 // Signal) should keep using UpsertConversation directly.
 func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
+	if c == nil {
+		return ErrEmptyConversationID
+	}
+	if err := validateConversationID(c.ConversationID); err != nil {
+		return err
+	}
 	existing, err := s.GetConversation(c.ConversationID)
 	if err == nil && existing != nil {
 		snapshotTS := c.LastMessageTS

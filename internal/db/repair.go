@@ -9,6 +9,8 @@ type LegacyRepairReport struct {
 	FixedSignalBlankMessages            int
 	RemainingWhatsAppMediaPlaceholders  int
 	FixedGoogleOutgoingAttributionRows  int
+	DeletedEmptyIDConversations         int
+	DeletedEmptyIDMessages              int
 }
 
 const legacyWhatsAppReactionPlaceholderWhere = `
@@ -162,6 +164,33 @@ func (s *Store) RepairLegacyArtifacts() (LegacyRepairReport, error) {
 		report.FixedGoogleOutgoingAttributionRows = int(repaired)
 	}
 
+	emptyMsgResult, err := tx.Exec(`
+		DELETE FROM messages
+		WHERE TRIM(IFNULL(message_id, '')) = ''
+			OR TRIM(IFNULL(conversation_id, '')) = ''
+	`)
+	if err != nil {
+		return report, err
+	}
+	if deleted, err := emptyMsgResult.RowsAffected(); err == nil {
+		report.DeletedEmptyIDMessages = int(deleted)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM drafts WHERE TRIM(IFNULL(conversation_id, '')) = ''`); err != nil {
+		return report, err
+	}
+
+	emptyConvResult, err := tx.Exec(`
+		DELETE FROM conversations
+		WHERE TRIM(IFNULL(conversation_id, '')) = ''
+	`)
+	if err != nil {
+		return report, err
+	}
+	if deleted, err := emptyConvResult.RowsAffected(); err == nil {
+		report.DeletedEmptyIDConversations = int(deleted)
+	}
+
 	for _, conversationID := range affectedConversationIDs {
 		if _, err := tx.Exec(`
 			UPDATE conversations
@@ -179,7 +208,8 @@ func (s *Store) RepairLegacyArtifacts() (LegacyRepairReport, error) {
 	if (report.DeletedWhatsAppReactionPlaceholders > 0 ||
 		report.DeletedWhatsAppUnsupportedRows > 0 ||
 		report.DeletedSignalReactionPlaceholders > 0 ||
-		report.FixedSignalBlankMessages > 0) && s.ftsEnabled {
+		report.FixedSignalBlankMessages > 0 ||
+		report.DeletedEmptyIDMessages > 0) && s.ftsEnabled {
 		// Repair rewrites message bodies in place (blank → placeholder), which
 		// doesn't change the row count, so the count-guarded rebuildFTS would
 		// skip it. Repopulate the index in the same transaction, so the new

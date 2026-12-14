@@ -1855,6 +1855,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
+		req.ConversationID = strings.TrimSpace(req.ConversationID)
 		if req.ConversationID == "" || req.Message == "" {
 			httpError(w, "conversation_id and message are required", 400)
 			return
@@ -2217,7 +2218,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convID := r.FormValue("conversation_id")
+		convID := strings.TrimSpace(r.FormValue("conversation_id"))
 		caption := strings.TrimSpace(r.FormValue("caption"))
 		replyToID := strings.TrimSpace(r.FormValue("reply_to_id"))
 		idempotencyKey, err := normalizeSendIdempotencyKey(r.FormValue("idempotency_key"))

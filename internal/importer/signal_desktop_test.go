@@ -265,8 +265,8 @@ func TestSignalDesktopDarwinDefaultCutoff(t *testing.T) {
 	// Darwin polling overlaps the last incoming message by five minutes,
 	// even when a newer outgoing message is already in the store.
 	for _, msg := range []db.Message{
-		{MessageID: "signal:in", SourcePlatform: "signal", TimestampMS: 1_700_000_300_123},
-		{MessageID: "signal:out", SourcePlatform: "signal", TimestampMS: 1_700_000_900_000, IsFromMe: true},
+		{MessageID: "signal:in", ConversationID: "signal:peer", SourcePlatform: "signal", TimestampMS: 1_700_000_300_123},
+		{MessageID: "signal:out", ConversationID: "signal:peer", SourcePlatform: "signal", TimestampMS: 1_700_000_900_000, IsFromMe: true},
 	} {
 		if err := store.UpsertMessage(&msg); err != nil {
 			t.Fatal(err)
