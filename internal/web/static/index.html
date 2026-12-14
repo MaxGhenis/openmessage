@@ -13404,7 +13404,11 @@ body::after {
     if (replyPreviewEl) {
       replyPreviewEl.addEventListener('click', () => {
         const replyID = replyPreviewEl.dataset.replyId || '';
-        if (replyID) scrollToMessage(replyID);
+        // The jump's one scroll event can land inside a bottom-follow hold.
+        // Main's smooth scroll outlasted the hold; settle follow here instead.
+        if (replyID && scrollToMessage(replyID) && hasThreadUserScrollIntent()) {
+          syncThreadBottomFollowState();
+        }
       });
     }
     el.querySelectorAll('.msg-retry-send, .action-retry-send').forEach(button => {
@@ -14539,14 +14543,7 @@ body::after {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      requestAnimationFrame(() => {
-        const el = messageElementByID(messageID);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.style.outline = '2px solid var(--accent)';
-          setTimeout(() => { el.style.outline = ''; }, 1500);
-        }
-      });
+      requestAnimationFrame(() => scrollToMessage(messageID));
       showThreadFeedback('Showing thread search result.');
     } catch (err) {
       console.error('Failed to center thread search result:', err);
@@ -18770,11 +18767,15 @@ body::after {
 
   window.scrollToMessage = function(msgId) {
     const el = messageElementByID(msgId);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.style.outline = '2px solid var(--accent)';
-      setTimeout(() => { el.style.outline = ''; }, 1500);
-    }
+    if (!el) return false;
+    // Jump at once. A smooth scroll's early events near the top start an
+    // older-page load whose anchor then pulls the view back to the top.
+    el.classList.add('no-anim');
+    el.closest('.msg-row')?.classList.add('no-anim');
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    el.style.outline = '2px solid var(--accent)';
+    setTimeout(() => { el.style.outline = ''; }, 1500);
+    return true;
   };
 
   // ─── Fullscreen Media Viewer ───

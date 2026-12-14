@@ -4514,6 +4514,204 @@ test('loads older pages when scrolling up in a long thread', async ({ page }) =>
     .toBe(true);
 });
 
+async function waitForMessageEntrances(area) {
+  await area.evaluate(async el => {
+    const entrances = el.getAnimations({ subtree: true }).filter(a => a.animationName === 'msgIn');
+    await Promise.all(entrances.map(a => a.finished));
+  });
+}
+
+async function openJumpThread(page, editPage) {
+  await installControlledEventStream(page);
+  await page.reload();
+  await page.waitForFunction(() => window.__mockSSEOpened);
+  await openConversation(page, 'Marcus Johnson');
+  if (editPage) {
+    const id = await conversationIDNamed(page, 'Paged Thread');
+    await interceptConversationMessages(page, id, async ({ route }) => {
+      const response = await route.fetch();
+      const messages = await response.json();
+      editPage(messages);
+      return { response, payload: messages, messages };
+    });
+  }
+  await openConversation(page, 'Paged Thread');
+  const area = page.locator('#messages-area');
+  await expect(area.locator('.msg')).toHaveCount(100);
+  await expectThreadNearBottom(page);
+  await waitForMessageEntrances(area);
+  await area.evaluate(el => {
+    window.__threadCenterOffset = message => {
+      const viewport = el.getBoundingClientRect();
+      const box = message.getBoundingClientRect();
+      return (box.top + box.bottom - viewport.top - viewport.bottom) / 2;
+    };
+  });
+  return area;
+}
+
+// Pause delivery of the parsed JSON. Network completion alone doesn't tell us
+// when the app has consumed the response and run its render or stale check.
+async function holdThreadRead(page, path) {
+  await page.evaluate(path => {
+    const fetch = window.fetch.bind(window);
+    window.__threadReads = 0;
+    window.fetch = async (url, options) => {
+      if (!String(url).includes(path) || ++window.__threadReads !== 1) return fetch(url, options);
+      const response = await fetch(url, options);
+      const readJSON = response.json.bind(response);
+      response.json = async () => {
+        const data = await readJSON();
+        await new Promise(resolve => { window.__releaseThreadRead = resolve; });
+        return data;
+      };
+      return response;
+    };
+  }, path);
+}
+
+async function releaseAndCheckJump(area, selector, { prepend = false } = {}) {
+  const state = await area.evaluate(async (el, selector) => {
+    const stats = window.__openMessageTestHooks.threadRenderStats;
+    const before = stats();
+    window.__releaseThreadRead();
+    // These seeded pages have no placeholders to verify. The response's
+    // promise chain finishes before this first frame, ahead of resize callbacks.
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const after = stats();
+    const reads = window.__threadReads;
+    const busy = el.hasAttribute('aria-busy');
+    const error = Math.abs(window.__threadCenterOffset(el.querySelector(selector)));
+    // Resize observers attached by the render run after that frame. Measure
+    // again once entrances finish, so a late bottom scroll can't slip past.
+    const entrances = el.getAnimations({ subtree: true }).filter(a => a.animationName === 'msgIn');
+    await Promise.all(entrances.map(a => a.finished));
+    for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return {
+      error,
+      settledError: Math.abs(window.__threadCenterOffset(el.querySelector(selector))),
+      loaded: after.loadedMessages - before.loadedMessages,
+      rendered: after.renderedMessages - before.renderedMessages,
+      reads,
+      busy,
+    };
+  }, selector);
+  expect(state.busy).toBe(false);
+  expect(state.reads).toBe(1);
+  expect(state.error).toBeLessThanOrEqual(2);
+  expect(state.settledError).toBeLessThanOrEqual(2);
+  if (prepend) {
+    expect(state.loaded).toBeGreaterThan(0);
+    expect(state.rendered).toBeGreaterThan(0);
+  } else {
+    expect(state.loaded).toBe(0);
+    expect(state.rendered).toBe(0);
+  }
+}
+
+async function findJumpResult(page) {
+  await page.locator('#thread-search-input').fill('Paged message 075');
+  const result = page.locator('#thread-search-results .thread-search-result').first();
+  await expect(result).toContainText('Paged message 075');
+  const selector = `.msg[data-msg-id="${await result.getAttribute('data-message-id')}"]`;
+  return { result, selector };
+}
+
+test('a search jump centers on its first scroll and stays there when a held older page returns', async ({ page }) => {
+  const area = await openJumpThread(page);
+  await holdThreadRead(page, '/messages?before=');
+  await area.evaluate(el => { el.scrollTop = 40; });
+  await page.waitForFunction(() => !!window.__releaseThreadRead);
+  const { result, selector } = await findJumpResult(page);
+  await area.evaluate((el, selector) => {
+    el.addEventListener('scroll', function firstResultScroll() {
+      const message = el.querySelector(selector);
+      if (!message || !document.querySelector('#thread-feedback.active')) return;
+      el.dataset.firstCenterError = Math.abs(window.__threadCenterOffset(message));
+      el.removeEventListener('scroll', firstResultScroll);
+    });
+  }, selector);
+  await result.click();
+  await expect(area).toHaveAttribute('data-first-center-error', /\d+/);
+  expect(Number(await area.getAttribute('data-first-center-error'))).toBeLessThanOrEqual(2);
+  await waitForMessageEntrances(area);
+  await releaseAndCheckJump(area, selector);
+});
+
+test('a jump near the top lands immediately and keeps its center as older messages load', async ({ page }) => {
+  const area = await openJumpThread(page);
+  await holdThreadRead(page, '/messages?before=');
+  // Pick a centered destination inside the 120px paging threshold without
+  // clamping to zero, regardless of viewport height or date dividers.
+  const landing = await area.evaluate(el => {
+    for (const row of el.querySelectorAll('.msg')) {
+      const top = el.scrollTop + window.__threadCenterOffset(row);
+      if (top <= 2 || top >= 118) continue;
+      window.scrollToMessage(row.dataset.msgId);
+      return { id: row.dataset.msgId, error: Math.abs(el.scrollTop - top) };
+    }
+    throw new Error('No message can be centered in the paging range');
+  });
+  expect(landing.error).toBeLessThanOrEqual(2);
+  await page.waitForFunction(() => !!window.__releaseThreadRead);
+  await releaseAndCheckJump(area, `.msg[data-msg-id="${landing.id}"]`, { prepend: true });
+});
+
+test('a reply jump just after a bottom scroll stops following, so a later resize keeps the destination', async ({ page }) => {
+  let targetID = '';
+  const area = await openJumpThread(page, messages => {
+    const sorted = [...messages].sort((a, b) => a.TimestampMS - b.TimestampMS);
+    targetID = sorted.at(-41).MessageID;
+    sorted.at(-1).ReplyToID = targetID;
+  });
+  await expect(area.locator('.msg-reply-preview')).toHaveCount(1);
+  await expectThreadNearBottom(page);
+  const timing = await area.evaluate(async el => {
+    // Grow the last row so the app scrolls to the bottom. Each of its bottom
+    // scrolls holds follow for 180 ms, and all of them come after the growth.
+    const nextScroll = () => new Promise((resolve, reject) => {
+      el.addEventListener('scroll', () => resolve(performance.now()), { once: true });
+      setTimeout(() => reject(new Error('no scroll')), 2000);
+    });
+    const grownAt = performance.now();
+    const scrolled = nextScroll();
+    // ResizeObserver watches the content box, so grow that, not the padding.
+    const rows = el.querySelectorAll('.msg');
+    const last = rows[rows.length - 1];
+    last.style.minHeight = `${last.getBoundingClientRect().height + 40}px`;
+    await scrolled;
+    for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    // Jump from the reply preview while the hold is still on.
+    const jumped = nextScroll();
+    const preview = el.querySelector('.msg-reply-preview');
+    preview.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    preview.click();
+    window.dispatchEvent(new PointerEvent('pointerup'));
+    return { gap, jumpAfterGrowthMs: (await jumped) - grownAt };
+  });
+  // The app reached the bottom, so its hold was set after the growth.
+  expect(timing.gap).toBeLessThanOrEqual(2);
+  // The jump landed inside that hold, the case this test is about.
+  expect(timing.jumpAfterGrowthMs).toBeLessThan(180);
+  await page.waitForTimeout(1000);
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: size.height - 30 });
+  await area.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }));
+  const placed = await area.evaluate((el, id) => {
+    const viewport = el.getBoundingClientRect();
+    const box = el.querySelector(`.msg[data-msg-id="${id}"]`).getBoundingClientRect();
+    return {
+      visible: box.top >= viewport.top && box.bottom <= viewport.bottom,
+      fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    };
+  }, targetID);
+  expect(placed.visible).toBe(true);
+  expect(placed.fromBottom).toBeGreaterThan(200);
+});
+
 test('sends an AI draft from the thread banner', async ({ page }) => {
   const draftReply = `Draft sent ${Date.now()}`;
 
