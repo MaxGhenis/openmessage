@@ -2648,6 +2648,457 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   }
 });
 
+// Use Alex's seeded conv8 message. Only this page sees the test's stored counts.
+async function openReactionThread(page, stored = []) {
+  const name = 'Alex Thompson';
+  const id = await conversationIDNamed(page, name);
+  let reload;
+  await page.route(conversationMessagesURLPredicate(id), async route => {
+    if (reload) {
+      reload.started.resolve();
+      await reload.release.promise;
+    }
+    const response = await route.fetch();
+    const messages = await response.json();
+    messages.find(m => m.Body.includes('Nopa')).Reactions = JSON.stringify(stored);
+    await route.fulfill({ response, json: messages });
+  });
+  await openConversation(page, name);
+  const message = page.locator('#messages-area .msg.received').filter({ hasText: 'Nopa' });
+  await expect(message).toBeVisible();
+  const pending = message.locator('.reaction-pill-pending');
+
+  async function withHeldReload(pick, reply, check) {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    // A poll that began before the POST answered can't stand in for its reload.
+    const onResponse = response => {
+      if (response.request() === pick.request) reload = { started, release };
+    };
+    page.on('response', onResponse);
+    const done = pick.finish({ status: 200, ...reply });
+    try {
+      await started.promise;
+      await check();
+    } finally {
+      page.off('response', onResponse);
+      release.resolve();
+      reload = null;
+      // Wait for the app to process the unchanged snapshot, including drafts.
+      await done;
+    }
+  }
+
+  async function expectPendingThroughReload(pick, json = { success: true }) {
+    const solidPills = () => message.locator('.reaction-pill:not(.reaction-pill-pending)')
+      .evaluateAll(pills => pills.map(pill => [pill.textContent, pill.title]));
+    const before = await solidPills();
+    await withHeldReload(pick, { json }, async () => {
+      expect(await solidPills()).toEqual(before);
+      await expect(pending).toHaveCount(1);
+      await expect(pending).toBeVisible();
+      await expect(pending).toHaveCSS('opacity', '0.45');
+    });
+    await expect(pending).toHaveCount(1);
+    await expect(pending).toBeVisible();
+  }
+
+  return { message, pending, withHeldReload, expectPendingThroughReload };
+}
+
+const heldReactions = new WeakMap();
+
+// Hold every /api/react request for the rest of the test, in arrival order.
+// A route registered with { times: 1 } expires when its request arrives, and
+// once a page has no routes left Playwright stops intercepting: the browser
+// then sends any request still held on to the e2e server.
+async function holdReactions(page) {
+  let hold = heldReactions.get(page);
+  if (!hold) {
+    hold = { routes: [], waiters: [] };
+    heldReactions.set(page, hold);
+    await page.route('**/api/react', route => {
+      const waiter = hold.waiters.shift();
+      if (waiter) waiter(route);
+      else hold.routes.push(route);
+    });
+  }
+  return hold;
+}
+
+async function nextHeldReaction(page) {
+  const hold = await holdReactions(page);
+  if (hold.routes.length) return hold.routes.shift();
+  return new Promise(resolve => hold.waiters.push(resolve));
+}
+
+async function pickReaction(page, message, emoji) {
+  await holdReactions(page);
+  // Keep the page's promise so each reply waits for the app, including its reload.
+  const send = await message.evaluateHandle((el, emoji) => ({
+    done: window.sendReaction(el.dataset.msgId, emoji),
+  }), emoji);
+  const pick = await heldReactionReply(page, send);
+  await expect(message.locator('.reaction-pill-pending')).toHaveText([emoji]);
+  return pick;
+}
+
+async function clickThumbsUp(page, message) {
+  await holdReactions(page);
+  // Capture the same promise for a real click, whose handler discards it.
+  const send = await page.evaluateHandle(() => {
+    const original = window.sendReaction;
+    const pick = {};
+    window.sendReaction = (...args) => {
+      window.sendReaction = original;
+      pick.done = original(...args);
+      return pick.done;
+    };
+    return pick;
+  });
+  await message.hover();
+  await message.locator('.action-react').click();
+  await message.locator('.emoji-picker [data-emoji="👍"]').click();
+  return heldReactionReply(page, send);
+}
+
+async function heldReactionReply(page, send) {
+  const route = await nextHeldReaction(page);
+  return {
+    request: route.request(),
+    key: route.request().postDataJSON().idempotency_key,
+    async finish(reply) {
+      if (reply) await route.fulfill(reply);
+      else await route.abort('failed');
+      await send.evaluate(({ done }) => done);
+    },
+  };
+}
+
+test('adds one translucent reaction beside the stored count through a poll and replaces it on reload', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 2 }];
+  const { message, pending, expectPendingThroughReload } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  await expect(pills).toHaveText(['👍2']);
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toBeVisible();
+  await expect(pending).toHaveCSS('opacity', '0.45');
+  await expect(pending).toHaveAttribute('title', 'Sending…');
+  await expect(pending.locator('.reaction-count')).toHaveCount(0);
+  await expect(pills).toHaveText(['👍2', '👍']);
+  await expect(pills.first()).toHaveCSS('opacity', '1');
+
+  // The new stored emoji proves the poll was rendered before we release the POST.
+  stored.push({ emoji: '🔥', count: 1 });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍2', '🔥', '👍']);
+  await expect(pending).toHaveText(['👍']);
+
+  await expectPendingThroughReload(pick, { success: true, state: 'confirmed', outbox_id: 'reaction-1' });
+  await expect(pills).toHaveText(['👍2', '🔥', '👍']);
+  stored[0].count = 3;
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍3', '🔥']);
+  await expect(pending).toHaveCount(0);
+});
+
+test('removes a pending reaction on refusal and shows the platform error', async ({ page }) => {
+  const { message, pending } = await openReactionThread(page);
+  const pick = await pickReaction(page, message, '👍');
+  await pick.finish({ status: 502, json: { error: 'The platform refused the reaction.' } });
+  await expect(pending).toHaveCount(0);
+  await expect(message.locator('.msg-reactions')).toHaveCount(0);
+  await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
+});
+
+for (const [reason, reply] of [
+  ['a phone refusal', { json: { success: false } }],
+  ['an unreadable body', { contentType: 'application/json', body: '{"success":' }],
+]) {
+  test(`removes a pending reaction on a 200 with ${reason}`, async ({ page }) => {
+    const { message, pending, withHeldReload } = await openReactionThread(page);
+    const pick = await pickReaction(page, message, '👍');
+    await withHeldReload(pick, reply, async () => {
+      await expect(message).toBeVisible();
+      await expect(pending).toHaveCount(0);
+    });
+    await expect(message).toBeVisible();
+    await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  });
+}
+
+test('retapping your stored emoji adds no pending pill', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 2, actors: ['224', 'me'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  await expect(pills).toHaveAttribute('title', /You/);
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveCount(0);
+  await expect(pills).toHaveText(['👍2']);
+  await pick.finish({ status: 200, json: { success: true } });
+  await expect(pills).toHaveText(['👍2']);
+});
+
+test('keeps the last pending pill inside the messages area in a short viewport', async ({ page }) => {
+  await page.addStyleTag({ content: '#messages-area .date-divider { min-height: 1600px }' });
+  await openReactionThread(page);
+  await page.setViewportSize({ width: 375, height: 480 });
+  const area = page.locator('#messages-area');
+  const last = area.locator('.msg').last();
+  await expect(last.locator('.reaction-pill')).toHaveCount(0);
+  // Let the opening animation and bottom-follow frames settle before the pick.
+  await expect(last).toHaveCSS('transform', 'none');
+  await area.evaluate(async el => {
+    for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    el.scrollTop = el.scrollHeight;
+  });
+  expect(await area.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await expectThreadNearBottom(page);
+  const pick = await pickReaction(page, last, '👍');
+  const box = await area.boundingBox();
+  const pill = await last.locator('.reaction-pill-pending').boundingBox();
+  expect(pill.x).toBeGreaterThanOrEqual(box.x);
+  expect(pill.y).toBeGreaterThanOrEqual(box.y);
+  expect(pill.x + pill.width).toBeLessThanOrEqual(box.x + box.width);
+  expect(pill.y + pill.height).toBeLessThanOrEqual(box.y + box.height);
+  await pick.finish();
+});
+
+test('a stored count increase clears the pending reaction even before the reply', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 1, actors: ['224'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  const pick = await pickReaction(page, message, '👍');
+  await expect(pills).toHaveText(['👍', '👍']);
+  stored[0] = { emoji: '👍', count: 2, actors: ['224', '225'] };
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍2']);
+  await expect(pending).toHaveCount(0);
+  await pick.finish({ status: 502, json: { error: 'Pick refused.' } });
+  await expect(pills).toHaveText(['👍2']);
+});
+
+test('removes a pending reaction on response loss and reuses its key on retap', async ({ page }) => {
+  const stored = [];
+  const { message, pending, expectPendingThroughReload } = await openReactionThread(page, stored);
+  const first = await pickReaction(page, message, '👍');
+  await first.finish();
+  await expect(message).toBeVisible();
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  await expect(pending).toHaveCount(0);
+  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
+  const retry = await pickReaction(page, message, '👍');
+  expect(first.key).toBeTruthy();
+  expect(retry.key).toBe(first.key);
+  await expectPendingThroughReload(retry, { success: true, state: 'confirmed', outbox_id: 'reaction-1' });
+  // A confirmation without a stored increase cannot make the pill solid.
+  await expect(pending).toHaveText(['👍']);
+  await expect(message.locator('.reaction-pill')).toHaveCount(1);
+  stored.push({ emoji: '👍', count: 1 });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pending).toHaveCount(0);
+  await expect(message.locator('.reaction-pill')).toHaveText(['👍']);
+});
+
+test('expires a pending reaction at 20 seconds with the request still held', async ({ page }) => {
+  const { message, pending } = await openReactionThread(page);
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const pick = await pickReaction(page, message, '👍');
+  await page.clock.fastForward(19_999);
+  await expect(pending).toHaveText(['👍']);
+  await page.clock.fastForward(1);
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  await pick.finish();
+});
+
+for (const event of ['pageshow', 'visibilitychange']) {
+  test(`expires a suspended page's pending reaction on ${event}`, async ({ page }) => {
+    const { message, pending } = await openReactionThread(page);
+    await page.clock.install();
+    const paused = new Date(Date.now() + 1000);
+    await page.clock.pauseAt(paused);
+    const pick = await pickReaction(page, message, '👍');
+    // Only wall time advances during suspension. The timeout cannot fire.
+    await page.clock.setSystemTime(new Date(paused.getTime() + 20_001));
+    await expect(pending).toHaveText(['👍']);
+    const remaining = await message.evaluate((el, event) => {
+      if (event === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      else document.dispatchEvent(new Event('visibilitychange'));
+      return el.querySelectorAll('.reaction-pill-pending').length;
+    }, event);
+    expect(remaining).toBe(0);
+    await pick.finish();
+  });
+}
+
+for (const event of ['pageshow', 'visibilitychange']) {
+  test(`keeps a live pending reaction to its 20-second deadline after ${event}`, async ({ page }) => {
+    const { message, pending } = await openReactionThread(page);
+    await page.clock.install();
+    const paused = new Date(Date.now() + 1000);
+    await page.clock.pauseAt(paused);
+    const pick = await pickReaction(page, message, '👍');
+    // 19 s of wall time pass while suspended. The timeout's own countdown doesn't move.
+    await page.clock.setSystemTime(new Date(paused.getTime() + 19_000));
+    await page.evaluate((event) => {
+      if (event === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      else document.dispatchEvent(new Event('visibilitychange'));
+    }, event);
+    await expect(pending).toHaveText(['👍']);
+    await page.clock.fastForward(999);
+    await expect(pending).toHaveText(['👍']);
+    await page.clock.fastForward(1);
+    await expect(pending).toHaveCount(0);
+    await pick.finish();
+  });
+}
+
+test('a stored reaction from you clears the pending pill even when the count holds', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 1, actors: ['224'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveText(['👍']);
+  // 224 moved to 🔥 as your 👍 was stored, so the 👍 count holds at one.
+  stored.splice(0, 1, { emoji: '👍', count: 1, actors: ['me'] }, { emoji: '🔥', count: 1, actors: ['224'] });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍', '🔥']);
+  await expect(pending).toHaveCount(0);
+  await pick.finish({ status: 200, json: { success: true } });
+});
+
+test('shows a pending reaction when a contact saved as "You" already used that emoji', async ({ page }) => {
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    const alex = conversations.find(conversation => conversation.Name === 'Alex Thompson');
+    if (alex) alex.Participants = JSON.stringify([{ id: '224', name: 'You', number: '+15550100224' }]);
+    await route.fulfill({ response, json: conversations });
+  });
+  await page.reload();
+  const { message, pending } = await openReactionThread(page, [{ emoji: '👍', count: 1, actors: ['224'] }]);
+  // The contact's name resolves to "You", so only identity can tell the reactions apart.
+  await expect(message.locator('.reaction-pill')).toHaveAttribute('title', /You/);
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveText(['👍']);
+  await pick.finish({ status: 200, json: { success: true } });
+});
+
+// Move Alex's thread to another platform, with the given account status.
+// Neither production roster carries a participant ID.
+async function routeAlexOn(page, platform, status) {
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    await route.fulfill({ response, json: { ...json, ...status } });
+  });
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    const alex = conversations.find(conversation => conversation.Name === 'Alex Thompson');
+    if (alex) {
+      alex.SourcePlatform = platform;
+      alex.Participants = JSON.stringify([{ name: 'Alex Thompson', number: '+15550100224' }]);
+    }
+    await route.fulfill({ response, json: conversations });
+  });
+  await page.reload();
+  // The page shows the outbox button once it has applied a status, so the account is known.
+  await expect.poll(() => page.locator('#outbox-toggle-btn').evaluate(el => el.hidden)).toBe(false);
+}
+
+test('a reaction stored under your WhatsApp JID clears the pending pill when the account JID names its device', async ({ page }) => {
+  await routeAlexOn(page, 'whatsapp', { whatsapp: { connected: true, paired: true, account_jid: '15550100999:7@s.whatsapp.net' } });
+  const stored = [{ emoji: '👍', count: 1, actors: ['15550100224@s.whatsapp.net'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveText(['👍']);
+  // Alex moved to 🔥 as your 👍 was stored under your JID without its device.
+  stored.splice(0, 1, { emoji: '👍', count: 1, actors: ['15550100999@s.whatsapp.net'] }, { emoji: '🔥', count: 1, actors: ['15550100224@s.whatsapp.net'] });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍', '🔥']);
+  await expect(pending).toHaveCount(0);
+  await pick.finish({ status: 200, json: { success: true } });
+});
+
+const whatsAppAccount = { connected: true, paired: true, account_jid: '15550100999:7@s.whatsapp.net' };
+for (const tc of [
+  { who: 'a WhatsApp contact with your Signal number', platform: 'whatsapp', actor: '15550100224@s.whatsapp.net',
+    status: { whatsapp: whatsAppAccount, signal: { connected: true, paired: true, account: '+15550100224' } } },
+  { who: 'a WhatsApp LID with your number\'s digits', platform: 'whatsapp', actor: '15550100999@lid',
+    status: { whatsapp: whatsAppAccount } },
+  { who: 'a Signal UUID whose digits spell your number', platform: 'signal', actor: 'af141555-5a01-4abc-acde-2edfabcdabcd',
+    status: { signal: { connected: true, paired: true, account: '+14155550142' } } },
+]) {
+  test(`${tc.who} is not you`, async ({ page }) => {
+    await routeAlexOn(page, tc.platform, tc.status);
+    const { message, pending } = await openReactionThread(page, [{ emoji: '👍', count: 1, actors: [tc.actor] }]);
+    const pick = await clickThumbsUp(page, message);
+    await expect(pending).toHaveText(['👍']);
+    await pick.finish({ status: 200, json: { success: true } });
+  });
+}
+
+test('keeps an immediate upward scroll through the reaction reload', async ({ page }) => {
+  // Make the seed scrollable without appending messages to the shared server.
+  await page.addStyleTag({ content: '#messages-area .date-divider { min-height: 1600px }' });
+  await page.clock.install();
+  const stored = [];
+  const { message, pending, expectPendingThroughReload } = await openReactionThread(page, stored);
+  await expectThreadNearBottom(page);
+  // Drain initial bottom-follow frames before the pick. Advance no time between
+  // picking and scrolling, so a new 180 ms scroll-ignore period would fail.
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.clock.runFor(500);
+  const pick = await pickReaction(page, message, '👍');
+  const area = page.locator('#messages-area');
+  const { before, top } = await area.evaluate(el => {
+    const before = el.scrollTop;
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -300 }));
+    el.scrollTop -= 300;
+    el.dispatchEvent(new Event('scroll'));
+    return { before, top: el.scrollTop };
+  });
+  expect(before - top).toBe(300);
+  expect(top).toBeGreaterThan(120);
+  await expectPendingThroughReload(pick);
+  expect(await area.evaluate(el => el.scrollTop)).toBe(top);
+  stored.push({ emoji: '👍', count: 1 });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await page.clock.resume();
+  await expect(pending).toHaveCount(0);
+  await expect(message.locator('.reaction-pill')).toHaveText(['👍']);
+  await page.evaluate(async () => {
+    for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  expect(await area.evaluate(el => el.scrollTop)).toBe(top);
+});
+
+test('replaces a pending reaction and ignores the earlier refusal for the new pill', async ({ page }) => {
+  const { message, pending } = await openReactionThread(page);
+  const first = await pickReaction(page, message, '👍');
+  const second = await pickReaction(page, message, '🔥');
+  await first.finish({ status: 502, json: { error: 'First pick refused.' } });
+  await expect(pending).toHaveText(['🔥']);
+  await second.finish({ status: 502, json: { error: 'Second pick refused.' } });
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+});
+
+test('drops a queued reaction overlay on switching conversations', async ({ page }) => {
+  // Pin the stored reactions, so one left on the shared server can't count.
+  const { message, pending } = await openReactionThread(page, []);
+  const pick = await pickReaction(page, message, '👍');
+  await pick.finish({ status: 202, json: { success: true, queued: true } });
+  await expect(page.locator('#thread-feedback')).toContainText('Reaction not sent yet');
+  await expect(pending).toHaveText(['👍']);
+  await openConversation(page, 'Emily Park');
+  await openConversation(page, 'Alex Thompson');
+  await expect(message).toBeVisible();
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+});
+
 test('keeps existing thread nodes mounted after sending', async ({ page }) => {
   const outbound = `Stable send ${Date.now()}`;
 
