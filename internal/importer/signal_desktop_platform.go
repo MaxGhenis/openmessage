@@ -205,13 +205,19 @@ func trustedSignalAddonWithOwner(path string, uid int, ownerFn func(os.FileInfo)
 		if allGroupWritableOnly {
 			quoted := make([]string, len(badParts))
 			for i, p := range badParts {
-				quoted[i] = fmt.Sprintf("%q", p)
+				quoted[i] = shellSingleQuote(p)
 			}
 			return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s (run chmod g-w %s)", path, listed, strings.Join(quoted, " "))
 		}
 		return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s", path, listed)
 	}
 	return path, nil
+}
+
+// shellSingleQuote quotes a path for POSIX shells so $, backticks, spaces, and
+// single quotes are passed literally to chmod.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // signalAddonEntryTrusted reports whether a single path component is safe from

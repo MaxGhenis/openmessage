@@ -9,10 +9,14 @@ import (
 	"crypto/sha1"
 	"database/sql"
 	"encoding/hex"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -206,10 +210,10 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 		paths []string
 		mode  os.FileMode
 	}{
-		"file":                  {[]string{"a/b/addon.node"}, 0o666},
-		"folder":                {[]string{"a/b"}, 0o777},
-		"sticky folder":         {[]string{"a/b"}, 0o777 | os.ModeSticky},
-		"folder above":          {[]string{"a"}, 0o777},
+		"file":                   {[]string{"a/b/addon.node"}, 0o666},
+		"folder":                 {[]string{"a/b"}, 0o777},
+		"sticky folder":          {[]string{"a/b"}, 0o777 | os.ModeSticky},
+		"folder above":           {[]string{"a"}, 0o777},
 		"multiple folders above": {[]string{"a/b", "a"}, 0o777},
 	} {
 		t.Run("refuses when others can write to the "+name, func(t *testing.T) {
@@ -234,21 +238,27 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 			if err == nil {
 				t.Fatalf("signalDesktopAddonPath() = %q, want a refusal", got)
 			}
+			_, listed, ok := strings.Cut(err.Error(), ": other users can write to ")
+			if !ok {
+				t.Fatalf("signalDesktopAddonPath() error = %q, want writable-path list", err.Error())
+			}
+			listed, _, _ = strings.Cut(listed, " (run chmod ")
+			listedParts := strings.Split(listed, ", ")
 			for _, rel := range loosen.paths {
 				target := filepath.Join(home, rel)
-				if !strings.Contains(err.Error(), target) {
-					t.Fatalf("signalDesktopAddonPath() error = %q, want it to name %q", err.Error(), target)
+				if !slices.Contains(listedParts, target) {
+					t.Fatalf("signalDesktopAddonPath() listed %v, want it to include %q", listedParts, target)
 				}
 			}
 		})
 	}
 
-	t.Run("lists all group-writable folders in one chmod command", func(t *testing.T) {
+	t.Run("lists all group-writable folders in one shell-safe chmod command", func(t *testing.T) {
 		home := resolvedLinuxSignalHome(t)
-		addon := filepath.Join(home, "a", "b", "addon.node")
+		addon := filepath.Join(home, "Signal$Beta", "O'Reilly", "addon.node")
 		writeSignalTestFile(t, addon, "addon", 0o600)
-		dirA := filepath.Join(home, "a")
-		dirB := filepath.Join(home, "a", "b")
+		dirA := filepath.Join(home, "Signal$Beta")
+		dirB := filepath.Join(dirA, "O'Reilly")
 		for _, dir := range []string{dirA, dirB} {
 			if err := os.Chmod(dir, 0o775); err != nil {
 				t.Fatal(err)
@@ -261,10 +271,15 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 		if err == nil {
 			t.Fatalf("trustedSignalAddonWithOwner() = %q, want a refusal", got)
 		}
-		for _, want := range []string{dirB, dirA, "chmod g-w", `"` + dirB + `"`, `"` + dirA + `"`} {
-			if !strings.Contains(err.Error(), want) {
-				t.Fatalf("error = %q, want %q", err.Error(), want)
-			}
+		wantCmd := "run chmod g-w " + shellSingleQuote(dirB) + " " + shellSingleQuote(dirA)
+		if !strings.Contains(err.Error(), wantCmd) {
+			t.Fatalf("error = %q, want %q", err.Error(), wantCmd)
+		}
+		if strings.Contains(err.Error(), `"`+dirA+`"`) || strings.Contains(err.Error(), `"`+dirB+`"`) {
+			t.Fatalf("error = %q, must not double-quote paths containing $", err.Error())
+		}
+		if !strings.Contains(err.Error(), `O'\''Reilly`) || !strings.Contains(err.Error(), `'`) {
+			t.Fatalf("error = %q, want single-quoted shell escape for apostrophe", err.Error())
 		}
 	})
 
@@ -430,6 +445,45 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 					trusted, groupWritable, tt.wantTrusted, tt.wantGroupWritable)
 			}
 		})
+	}
+
+	t.Run("current host uid and gid 0775 is refused when gid nonzero", func(t *testing.T) {
+		hostUID, hostGID := os.Getuid(), os.Getgid()
+		if hostUID == 0 || hostGID == 0 {
+			t.Skip("requires non-root uid and gid")
+		}
+		trusted, groupWritable := signalAddonEntryTrusted(0o775, hostUID, hostGID, hostUID, true)
+		if trusted || !groupWritable {
+			t.Fatalf("signalAddonEntryTrusted(0775, %d, %d, %d, true) = (%v, %v), want (false, true)",
+				hostUID, hostGID, hostUID, trusted, groupWritable)
+		}
+	})
+}
+
+func TestImporterDoesNotImportOSUser(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range file.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("unquote import %s in %s: %v", imp.Path.Value, name, err)
+			}
+			if path == "os/user" {
+				t.Fatalf("%s imports %q; private-group host lookups must not be restored", name, path)
+			}
+		}
 	}
 }
 

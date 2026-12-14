@@ -12,7 +12,7 @@ func TestSignalDesktopImporterFromArgs(t *testing.T) {
 		wantSinceMS    int64
 	}{
 		{
-			name:        "default profile uses incremental unless --full",
+			name:        "default profile leaves SinceMS at platform default unless --full",
 			args:        nil,
 			wantMyName:  "Me",
 			wantSinceMS: 0,
@@ -32,7 +32,7 @@ func TestSignalDesktopImporterFromArgs(t *testing.T) {
 			wantSinceMS:    -1,
 		},
 		{
-			name:           "whitespace-only support dir stays incremental",
+			name:           "whitespace-only support dir leaves SinceMS at platform default",
 			args:           []string{"   "},
 			wantSupportDir: "   ",
 			wantMyName:     "Me",
