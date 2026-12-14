@@ -1856,8 +1856,13 @@ html, body {
   right: 12px;
 }
 
-.msg:has(.msg-reactions) {
+/* Keep pending-only rows out of layout, including observed group rows. */
+.msg:has(.reaction-pill:not(.reaction-pill-pending)) {
   margin-bottom: 18px;
+}
+
+.reaction-pill-pending {
+  opacity: 0.45;
 }
 
 .reaction-pill {
@@ -6150,7 +6155,7 @@ body::after {
 
   .messages-area {
     padding-top: 4px;
-    padding-bottom: 4px;
+    padding-bottom: 12px;
   }
 
   .connection-banner {
@@ -7258,6 +7263,55 @@ body::after {
     if (!raw) return '';
     const head = raw.split('@')[0].trim();
     return head || raw;
+  }
+
+  // A WhatsApp JID's user part, without its agent or device:
+  // "15551234567:7@s.whatsapp.net" -> "15551234567".
+  function whatsAppJIDUser(jid) {
+    return String(jid || '').trim().split('@')[0].split(':')[0].split('.')[0];
+  }
+
+  // The digits of a phone number or a WhatsApp phone JID, and '' for anything
+  // else: a WhatsApp LID or a Signal UUID can hold the same digits as a number.
+  function reactionActorPhoneDigits(value) {
+    const raw = String(value || '').trim();
+    let user = raw;
+    if (raw.includes('@')) {
+      if (raw.split('@')[1].trim().toLowerCase() !== 's.whatsapp.net') return '';
+      user = whatsAppJIDUser(raw);
+    }
+    if (!/^\+?[\d\s().-]+$/.test(user)) return '';
+    const digits = user.replace(/\D+/g, '');
+    return digits.length >= 7 ? digits : '';
+  }
+
+  // Whether a reaction actor is the current account, by identity alone. A
+  // display name can't say: a contact may be saved as "You". Only the account
+  // on the conversation's own platform counts.
+  function reactionActorIsSelf(actorId, convo) {
+    const raw = String(actorId || '').trim();
+    if (!raw) return false;
+    if (raw.toLowerCase() === 'me') return true;
+    const phone = reactionActorPhoneDigits(raw);
+    const platform = sourcePlatformOf(convo);
+    if (platform === 'whatsapp') {
+      const mine = reactionActorPhoneDigits(whatsAppStatus && whatsAppStatus.account_jid);
+      if (phone && phone === mine) return true;
+    } else if (platform === 'signal') {
+      const account = String((signalStatus && signalStatus.account) || '').trim();
+      if (account && account.toLowerCase() === raw.toLowerCase()) return true;
+      if (phone && phone === reactionActorPhoneDigits(account)) return true;
+    }
+    const participants = conversationParticipants(convo).filter(Boolean);
+    // An exact participant ID decides before any number match.
+    const byId = participants.find(p => p.id && String(p.id).trim() === raw);
+    if (byId) return !!byId.is_me;
+    const byNumber = phone && participants.find(p => reactionActorPhoneDigits(p.number || p.id || '') === phone);
+    return !!(byNumber && byNumber.is_me);
+  }
+
+  function reactionHasSelfActor(reaction, convo) {
+    return Array.isArray(reaction?.actors) && reaction.actors.some(actor => reactionActorIsSelf(actor, convo));
   }
 
   // Resolve a single reaction actor identifier to a display name.
@@ -12445,6 +12499,9 @@ body::after {
   let lastRenderedWindowEnd = 0;
 
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
+    for (const pending of pendingReactions.values()) {
+      if (pending.conversationId !== activeConvoId) removePendingReaction(pending, false);
+    }
     activeThreadToken += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
@@ -13147,20 +13204,85 @@ body::after {
     return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
   }
 
-  function messageReactionsInnerHTML(message) {
-    if (!message || !message.Reactions) return '';
+  const pendingReactions = new Map();
+
+  function storedReactions(message) {
+    if (!message?.Reactions) return [];
     try {
       const reactions = JSON.parse(message.Reactions);
-      if (!Array.isArray(reactions) || reactions.length === 0) return '';
-      return reactions.map(r => {
-        const count = Number(r.count) || 0;
+      return Array.isArray(reactions) ? reactions : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function reactionCount(reaction) {
+    return Number(reaction?.count) || 0;
+  }
+
+  function showPendingReaction(conversationId, messageId, emoji) {
+    const el = messageElementByID(messageId);
+    if (!el?._renderedMessage) return;
+    const reaction = storedReactions(el._renderedMessage).find(r => r?.emoji === emoji);
+    if (reactionHasSelfActor(reaction, activeConversation)) {
+      removePendingReaction(pendingReactions.get(messageId));
+      return;
+    }
+    const baseline = reactionCount(reaction);
+    const pending = { conversationId, messageId, emoji, baseline, expiresAt: Date.now() + 20_000 };
+    clearTimeout(pendingReactions.get(messageId)?.timer);
+    pendingReactions.set(messageId, pending);
+    pending.timer = setTimeout(() => removePendingReaction(pending), pending.expiresAt - Date.now());
+    patchMessageReactions(el);
+    return pending;
+  }
+
+  function removePendingReaction(pending, patch = true) {
+    if (!pending || pendingReactions.get(pending.messageId) !== pending) return;
+    clearTimeout(pending.timer);
+    pendingReactions.delete(pending.messageId);
+    if (patch) patchMessageReactions(messageElementByID(pending.messageId));
+  }
+
+  // A suspended page can resume with a timer whose countdown paused. Drop what
+  // has expired and re-arm the rest from their deadline.
+  function expirePendingReactions() {
+    for (const pending of [...pendingReactions.values()]) {
+      const left = pending.expiresAt - Date.now();
+      if (left <= 0) {
+        removePendingReaction(pending);
+      } else {
+        clearTimeout(pending.timer);
+        pending.timer = setTimeout(() => removePendingReaction(pending), left);
+      }
+    }
+  }
+  window.addEventListener('pageshow', expirePendingReactions);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') expirePendingReactions();
+  });
+
+  function messageReactionsInnerHTML(message) {
+    const reactions = storedReactions(message);
+    let html = '';
+    try {
+      html = reactions.map(r => {
+        const count = reactionCount(r);
         const emoji = escapeHtml(r.emoji || '');
         const tip = escapeHtml(reactionTooltip(r, activeConversation));
         return `<span class="reaction-pill" title="${tip}">${emoji}<span class="reaction-count">${count > 1 ? count : ''}</span></span>`;
       }).join('');
-    } catch (e) {
-      return '';
+    } catch {}
+    const pending = pendingReactions.get(messageIDString(message));
+    if (pending) {
+      const reaction = reactions.find(r => r?.emoji === pending.emoji);
+      if (reactionCount(reaction) > pending.baseline || reactionHasSelfActor(reaction, activeConversation) || Date.now() >= pending.expiresAt) {
+        removePendingReaction(pending, false);
+      } else {
+        html += `<span class="reaction-pill reaction-pill-pending" title="Sending…">${escapeHtml(pending.emoji)}</span>`;
+      }
     }
+    return html;
   }
 
   function messageTimeInnerHTML(message) {
@@ -13228,23 +13350,7 @@ body::after {
       }
     }
 
-    const reactionsHTML = messageReactionsInnerHTML(message);
-    if (reactionsHTML !== (msgEl.dataset.lastReactionsHtml || '')) {
-      const existingReactionsEl = msgEl.querySelector(':scope > .msg-reactions');
-      if (reactionsHTML) {
-        if (existingReactionsEl) {
-          existingReactionsEl.innerHTML = reactionsHTML;
-        } else {
-          const reactionsEl = document.createElement('div');
-          reactionsEl.className = 'msg-reactions';
-          reactionsEl.innerHTML = reactionsHTML;
-          msgEl.insertBefore(reactionsEl, timeEl);
-        }
-      } else if (existingReactionsEl) {
-        existingReactionsEl.remove();
-      }
-      msgEl.dataset.lastReactionsHtml = reactionsHTML;
-    }
+    patchMessageReactions(msgEl);
 
     const nextTimeHTML = messageTimeInnerHTML(message);
     if (nextTimeHTML !== (timeEl.dataset.lastTimeHtml || '')) {
@@ -13274,6 +13380,24 @@ body::after {
     syncMessageDownloadActionState(msgEl, message);
 
     return existing;
+  }
+
+  function patchMessageReactions(msgEl) {
+    if (!msgEl) return;
+    const html = messageReactionsInnerHTML(msgEl._renderedMessage);
+    if (html === (msgEl.dataset.lastReactionsHtml || '')) return;
+    let row = msgEl.querySelector(':scope > .msg-reactions');
+    if (html) {
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'msg-reactions';
+        msgEl.insertBefore(row, msgEl.querySelector(':scope > .msg-time'));
+      }
+      row.innerHTML = html;
+    } else {
+      row?.remove();
+    }
+    msgEl.dataset.lastReactionsHtml = html;
   }
 
   function buildThreadMessageNode(message, context, model = threadMessageRenderModel(message, context)) {
@@ -18415,6 +18539,7 @@ body::after {
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
     unresolvedReactionKeys.set(intent, key);
+    const pending = showPendingReaction(conversationId, messageId, emoji);
     let response;
     try {
       response = await fetch(API + '/api/react', {
@@ -18429,6 +18554,7 @@ body::after {
         }),
       });
     } catch (err) {
+      removePendingReaction(pending);
       // The request may have reached the app and been stored: don't call it
       // unsent. The key stays, so another tap replays this reaction.
       showThreadFeedback("Couldn't confirm the reaction reached the app. Check the outbox; tapping it again won't send it twice.", 'send');
@@ -18440,15 +18566,19 @@ body::after {
     // tap is a new reaction.
     unresolvedReactionKeys.delete(intent);
     try {
+      if (!response.ok) removePendingReaction(pending);
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
       if (response.status === 202 || (result && result.queued)) {
         showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         scheduleOutboxRefresh(0);
+      } else if (result === null || result.success === false) {
+        removePendingReaction(pending);
       }
       // Reload to see updated reactions
       if (conversationId) await loadMessages(conversationId, {poll: true});
     } catch (err) {
+      removePendingReaction(pending);
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
     }
