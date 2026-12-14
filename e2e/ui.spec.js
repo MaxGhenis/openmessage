@@ -3989,10 +3989,15 @@ test('a brief Google reconnect keeps the inbox stable and a sustained outage sho
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
   await expect(page.locator('#empty-state-title')).toBeVisible();
-  await page.clock.install();
+  const now = new Date('2026-12-01T12:00:00Z');
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now);
   const healthy = { connected: true, paired: true };
   const disconnected = { connected: false, paired: true };
-  const refreshing = { ...disconnected, auth_expired: true, reconnecting: true };
+  const backoff = { ...disconnected, reconnecting: true,
+    supervisor: { state: 'backoff', retry_at_ms: now.getTime() + 60_000 } };
+  const refreshing = { ...disconnected, auth_expired: true, reconnecting: true,
+    supervisor: { state: 'connecting' } };
   const applyGoogle = google => page.evaluate(google => {
     window.__openMessageTestHooks.applyAppStatus({ connected: google.connected, google });
   }, google);
@@ -4001,26 +4006,31 @@ test('a brief Google reconnect keeps the inbox stable and a sustained outage sho
 
   await applyGoogle(healthy);
   const initialTitle = await emptyTitle.textContent();
-  await applyGoogle(disconnected);
-  await expect(banner).toBeHidden();
-  await expect(emptyTitle).toHaveText(initialTitle);
+  await applyGoogle(backoff);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
   await page.clock.runFor(300);
   await applyGoogle(refreshing);
-  await expect(banner).toBeHidden();
-  await expect(emptyTitle).toHaveText(initialTitle);
+  expect(await banner.isVisible()).toBe(false);
+  await page.clock.runFor(300);
   await applyGoogle(healthy);
-  await page.clock.runFor(1300);
-  await expect(banner).toBeHidden();
-  await expect(emptyTitle).toHaveText(initialTitle);
 
-  await applyGoogle(disconnected);
-  await page.clock.runFor(800);
+  // Start another outage before the cancelled first deadline, so a stale
+  // callback cannot end this outage's grace period early.
+  await page.clock.runFor(100);
+  await applyGoogle(backoff);
+  await page.clock.runFor(501);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(299);
   await applyGoogle(refreshing);
-  await expect(banner).toBeHidden();
-  await page.clock.runFor(500);
-  await expect(banner).toBeVisible();
-  await expect(banner).toContainText('refreshing it from Chrome');
-  await expect(emptyTitle).toHaveText('Reconnecting Google Messages');
+  await page.clock.runFor(399);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(1);
+  expect(await banner.isVisible()).toBe(true);
+  expect(await banner.textContent()).toContain('refreshing it from Chrome');
+  expect(await emptyTitle.textContent()).toBe('Reconnecting Google Messages');
 
   await applyGoogle(healthy);
   await applyGoogle(refreshing);

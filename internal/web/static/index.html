@@ -16821,7 +16821,7 @@ body::after {
       && googleStatus.phone_responding && !googleStatus.needs_repair && !googleStatus.needs_pairing;
     const canRecover = online && !googleStatus.connected && googleStatus.paired
       && !googleStatus.needs_pairing && !googleStatus.needs_repair
-      && !googleStatus.repair_failing && !googleRetryIsWaiting();
+      && !googleStatus.repair_failing;
 
     // Give automatic reconnects time to finish before changing the inbox.
     // Check the current status when the grace period ends. Sending and the
