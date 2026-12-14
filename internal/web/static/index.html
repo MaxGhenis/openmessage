@@ -6861,12 +6861,14 @@ body::after {
   let pendingFile = null; // { file: File, dataUrl: string }
   let composeSendInFlight = false;
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
+  const PENDING_SEND_PREFIX = 'openmessage.pendingSend.v2.';
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
   const PENDING_SENDS_DB_STORE = 'files';
   const PENDING_SEND_MAX_ITEMS = 50;
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
   let pendingSendQueue = [];
+  const savedQueuedSends = new Map();
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
   let pendingSendsDBPromise = null;
@@ -11298,6 +11300,10 @@ body::after {
     return Number.isFinite(ts) && ts > 0 ? ts : 0;
   }
 
+  function queuedSendKeys() {
+    return Object.keys(localStorage).filter(key => key.startsWith(PENDING_SEND_PREFIX));
+  }
+
   function storedQueuedSendIDs() {
     const ids = new Set();
     try {
@@ -11310,6 +11316,7 @@ body::after {
         });
       }
     } catch (_) {}
+    queuedSendKeys().forEach(key => ids.add(key.slice(PENDING_SEND_PREFIX.length)));
     pendingSendQueue.forEach(item => {
       if (item && item.id) ids.add(item.id);
     });
@@ -11328,7 +11335,8 @@ body::after {
       const pruneKeys = (keys) => {
         // Re-read localStorage inside the readwrite transaction and honor a short
         // age grace window so another open tab's newly queued attachment is not pruned.
-        const liveIDs = storedQueuedSendIDs();
+        let liveIDs;
+        try { liveIDs = storedQueuedSendIDs(); } catch (_) { return; }
         const now = Date.now();
         keys.forEach(key => {
           if (typeof key !== 'string' || liveIDs.has(key)) return;
@@ -11363,23 +11371,54 @@ body::after {
 
   function loadQueuedSends() {
     try {
+      for (const key of queuedSendKeys()) {
+        let item;
+        try { item = normalizeQueuedSend(JSON.parse(localStorage.getItem(key))); } catch (_) {}
+        if (!item || key !== PENDING_SEND_PREFIX + item.id) {
+          localStorage.removeItem(key);
+          continue;
+        }
+        pendingSendQueue.push(item);
+        savedQueuedSends.set(item.id, JSON.stringify(item));
+      }
+
+      // Older tabs can still publish a v1 queue after the first upgrade.
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      pendingSendQueue = Array.isArray(parsed)
-        ? parsed.map(normalizeQueuedSend).filter(Boolean)
-        : [];
+      if (raw !== null) {
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch (_) {}
+        for (const entry of Array.isArray(parsed) ? parsed : []) {
+          let item;
+          try { item = normalizeQueuedSend(entry); } catch (_) { continue; }
+          if (!item || findQueuedSend(item.id)) continue;
+          if (localStorage.getItem(PENDING_SEND_PREFIX + item.id) === null) pendingSendQueue.push(item);
+        }
+        saveQueuedSends();
+        if (localStorage.getItem(PENDING_SENDS_STORAGE_KEY) === raw) localStorage.removeItem(PENDING_SENDS_STORAGE_KEY);
+      }
     } catch (err) {
       console.warn('Failed to load pending sends:', err);
-      pendingSendQueue = [];
     }
+    pendingSendQueue.sort((a, b) => a.timestamp_ms - b.timestamp_ms || a.id.localeCompare(b.id));
     pruneOrphanedPendingSendFiles().catch(() => {});
   }
 
   function saveQueuedSends() {
-    try {
-      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(pendingSendQueue));
-    } catch (err) {
-      console.warn('Failed to save pending sends:', err);
+    const current = new Map(pendingSendQueue.map(item => [item.id, JSON.stringify(item)]));
+    for (const id of new Set([...savedQueuedSends.keys(), ...current.keys()])) {
+      const json = current.get(id);
+      if (json === savedQueuedSends.get(id)) continue;
+      try {
+        if (json === undefined) {
+          localStorage.removeItem(PENDING_SEND_PREFIX + id);
+          savedQueuedSends.delete(id);
+        } else {
+          localStorage.setItem(PENDING_SEND_PREFIX + id, json);
+          savedQueuedSends.set(id, json);
+        }
+      } catch (err) {
+        console.warn('Failed to save pending sends:', err);
+      }
     }
   }
 
