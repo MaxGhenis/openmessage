@@ -1997,6 +1997,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if err := store.StageGoogleText(d.LocalMessageID, req.ConversationID, req.Message, req.ReplyToID); err != nil {
 				return nil, fmt.Errorf("%w: stage google text: %w", app.ErrGooglePreDispatch, err)
 			}
+			if err := r.Context().Err(); err != nil {
+				return nil, fmt.Errorf("%w: request canceled before send: %w", app.ErrGooglePreDispatch, err)
+			}
 			payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, d.WireTmpID)
 			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
 			defer cancelSend()
@@ -2012,6 +2015,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
 				releaseIdempotentSend(idempotencyKey)
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					httpError(w, "request canceled before send", 499)
+					return
+				}
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
@@ -3083,6 +3090,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if err := store.StageGoogleText(d.LocalMessageID, draft.ConversationID, req.Body, ""); err != nil {
 				return nil, fmt.Errorf("%w: stage google text: %w", app.ErrGooglePreDispatch, err)
 			}
+			if err := r.Context().Err(); err != nil {
+				return nil, fmt.Errorf("%w: request canceled before send: %w", app.ErrGooglePreDispatch, err)
+			}
 			payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, d.WireTmpID)
 			// Finish a committed draft send under a bounded detached context so a
 			// browser disconnect after relay acceptance still deletes the draft
@@ -3101,6 +3111,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
 				releaseIdempotentSend(draftSendKey)
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					httpError(w, "request canceled before send", 499)
+					return
+				}
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
