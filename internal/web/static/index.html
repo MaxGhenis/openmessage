@@ -13532,10 +13532,25 @@ body::after {
     return draftEl;
   }
 
+  function signalLiveTwin(desktop, messagesByID) {
+    if (!desktop?.IsFromMe || !messageIDString(desktop).startsWith('signal:local:')) return null;
+    // Only the live ID encodes the send time. Its stored time can be the outbox confirmation.
+    if (!Number.isSafeInteger(desktop.TimestampMS) || desktop.TimestampMS <= 0) return null;
+    const live = messagesByID.get(`signal:${desktop.TimestampMS}`);
+    if (!live?.IsFromMe || !live.SenderNumber?.trim() || live.ConversationID !== desktop.ConversationID) return null;
+    if (desktop.SenderNumber && desktop.SenderNumber !== live.SenderNumber) return null;
+    if (live.Body !== desktop.Body || (live.ReplyToID || '') !== (desktop.ReplyToID || '')) return null;
+    const plain = m => !m.Reactions && !m.edited && !m.Edited && !m.transcript && !m.Transcript &&
+      !m.MediaID && !m.MimeType && !m.Status?.startsWith('TOMBSTONE_');
+    return plain(desktop) && plain(live) ? live : null;
+  }
+
   function buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize) {
     const items = [];
     let lastDate = 0;
     renderWindow.messages.forEach((message, index) => {
+      const live = signalLiveTwin(message, messagesByID);
+      if (live && renderWindow.messages.includes(live)) return;
       const absoluteMessageIndex = renderWindow.start + index;
       if (!isSameDay(message.TimestampMS, lastDate)) {
         items.push(threadDateDividerRenderItem(message.TimestampMS));
@@ -14507,6 +14522,17 @@ body::after {
   function messageElementByID(messageID) {
     const id = String(messageID || '');
     if (!id || !$messagesArea) return null;
+    if (id.startsWith('signal:local:')) {
+      const messagesByID = new Map(loadedMessages.map(m => [messageIDString(m), m]));
+      const live = signalLiveTwin(messagesByID.get(id), messagesByID);
+      if (live) {
+        const index = loadedMessages.indexOf(live);
+        const outside = index < lastRenderedWindowStart || index >= lastRenderedWindowEnd;
+        if (outside) shiftThreadRenderWindow(index - threadRenderWindowStart - THREAD_RENDER_WINDOW_SIZE / 2);
+        threadShouldFollowBottom = false;
+        return messageElementByID(live.MessageID);
+      }
+    }
     return Array.from($messagesArea.querySelectorAll('[data-msg-id]')).find(el => el.dataset.msgId === id) || null;
   }
 
@@ -18769,9 +18795,10 @@ body::after {
   });
 
   window.scrollToMessage = function(msgId) {
+    const windowStart = threadRenderWindowStart;
     const el = messageElementByID(msgId);
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.scrollIntoView({ behavior: windowStart === threadRenderWindowStart ? 'smooth' : 'instant', block: 'center' });
       el.style.outline = '2px solid var(--accent)';
       setTimeout(() => { el.style.outline = ''; }, 1500);
     }

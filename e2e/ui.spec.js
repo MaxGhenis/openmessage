@@ -5046,6 +5046,156 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
   return message;
 }
 
+async function signalDesktopThread(page) {
+  await useLegacyPrimaryMode(page);
+  await openConversation(page, 'Marcus Johnson');
+  const conversationID = await conversationIDNamed(page, 'Priya Shah');
+  const timestampMS = Date.now();
+  const live = {
+    ...syntheticOutgoingMessage({ id: `signal:${timestampMS}`, conversationID, timestampMS, status: 'sent', body: 'Arrival' }),
+    source_platform: 'signal',
+  };
+  const desktop = { ...live, MessageID: 'signal:local:desktop' };
+  const bubble = message => page.locator(`#messages-area .msg[data-msg-id="${message.MessageID}"]`);
+  async function open(latest = [desktop, live], older = []) {
+    await page.route(conversationMessagesURLPredicate(conversationID), route => {
+      const before = new URL(route.request().url()).searchParams.has('before');
+      return route.fulfill({ json: before ? older : latest });
+    });
+    await openConversation(page, 'Priya Shah');
+  }
+  return { live, desktop, bubble, open };
+}
+
+test('pairs Signal Desktop by the numeric live ID even with a later confirmation', async ({ page }) => {
+  const { live, desktop, bubble, open } = await signalDesktopThread(page);
+  desktop.SenderNumber = ''; // Desktop can be imported without an account.
+  live.TimestampMS += 1000;
+  await open();
+  await expect(bubble(live)).toBeVisible();
+  await expect(page.locator('#messages-area .msg')).toHaveCount(1);
+  expect(await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages)).toBe(2);
+
+  // A different send with the same stored timestamp is not a match.
+  desktop.TimestampMS = live.TimestampMS;
+  await refreshOpenThread(page);
+  await expect(bubble(desktop)).toBeVisible();
+  await expect(bubble(live)).toBeVisible();
+});
+
+const signalReaction = JSON.stringify([{ emoji: '❤️', count: 1 }]);
+for (const [change, patch, marker] of [
+  ['reaction', { Reactions: signalReaction }, '.reaction-pill'],
+  ['edit', { edited: true }, '.msg-edited'],
+]) {
+  test(`restores the Signal Desktop bubble after a linked ${change}`, async ({ page }) => {
+    const { live, desktop, bubble, open } = await signalDesktopThread(page);
+    await open();
+    await expect(bubble(live)).toBeVisible();
+    await expect(bubble(desktop)).toHaveCount(0);
+    Object.assign(desktop, patch);
+    await refreshOpenThread(page);
+    await expect(bubble(desktop).locator(marker)).toBeVisible();
+    await expect(bubble(live)).toBeVisible();
+  });
+}
+
+for (const [reason, patch] of [
+  ['an empty live sender', { SenderNumber: '' }],
+  ['different bodies at the same send time', { Body: 'Departure' }],
+]) {
+  test(`keeps both Signal bubbles with ${reason}`, async ({ page }) => {
+    const { live, desktop, bubble, open } = await signalDesktopThread(page);
+    Object.assign(live, patch);
+    await open();
+    await expect(bubble(live)).toBeVisible();
+    await expect(bubble(desktop)).toBeVisible();
+  });
+}
+
+test('keeps distinct Signal authors, quotes, directions, threads and message details', async ({ page }) => {
+  const { live, desktop, bubble, open } = await signalDesktopThread(page);
+  const cases = [
+    [{ SenderNumber: '  ' }, { SenderNumber: '' }], [{ SenderNumber: '+15559876543' }],
+    [{ ReplyToID: 'signal:42' }], [{ SenderNumber: '' }, { SenderNumber: '' }],
+    [{ IsFromMe: false }], [{}, { IsFromMe: false }], [{ ConversationID: 'other' }],
+    [{ edited: true }], [{ Reactions: signalReaction }],
+    [{ transcript: 'Voice' }], [{}, { transcript: 'Voice' }],
+    [{ MediaID: 'media' }], [{}, { MimeType: 'image/png' }],
+  ];
+  const messages = cases.flatMap(([livePatch, desktopPatch], i) => {
+    const TimestampMS = desktop.TimestampMS - i;
+    return [
+      { ...desktop, TimestampMS, MessageID: `signal:local:${i}`, ...desktopPatch },
+      { ...live, TimestampMS, MessageID: `signal:${TimestampMS}`, ...livePatch },
+    ];
+  });
+  await open(messages);
+  for (const message of messages) await expect(bubble(message)).toBeVisible();
+});
+
+test('jumps from a Signal Desktop quote to the live bubble', async ({ page }) => {
+  const { live, desktop, bubble, open } = await signalDesktopThread(page);
+  const later = Array.from({ length: 30 }, (_, i) => ({
+    ...live, MessageID: `signal:local:later-${i}`, TimestampMS: live.TimestampMS + 30 - i, Body: `Later ${i}`,
+  }));
+  const reply = { ...later[0], Body: 'Reply', ReplyToID: desktop.MessageID };
+  await open([reply, ...later.slice(1), desktop, live]);
+  const preview = bubble(reply).locator('.msg-reply-preview');
+  await expect(preview.locator('.reply-body')).toHaveText(desktop.Body);
+  await expect(bubble(desktop)).toHaveCount(0);
+  await expect(bubble(live)).not.toBeInViewport();
+  await preview.click();
+  await expect(bubble(live)).toBeInViewport();
+});
+
+test('centers a Signal Desktop search result on the live bubble', async ({ page }) => {
+  const { live, desktop, bubble, open } = await signalDesktopThread(page);
+  await open();
+  await expect(bubble(live)).toBeVisible();
+  await page.route('**/search?**', route => route.fulfill({ json: [desktop, live] }));
+  await page.route('**/messages-around?**', route => route.fulfill({ json: [live, desktop] }));
+  const search = page.locator('#thread-search-input');
+  await search.fill(desktop.Body);
+  await expect(page.locator('.thread-search-result').first()).toHaveAttribute('data-message-id', desktop.MessageID);
+  await search.press('Enter');
+  await expect(bubble(live)).toHaveCSS('outline-style', 'solid');
+  await expect(bubble(desktop)).toHaveCount(0);
+});
+
+test('keeps a split Signal pair reachable without probing historical Desktop rows', async ({ page }) => {
+  const { live, desktop, bubble, open } = await signalDesktopThread(page);
+  // After paging up, row 60 starts the 140-row render window. Its live twin is row 59.
+  const history = Array.from({ length: 200 }, (_, i) => {
+    const TimestampMS = live.TimestampMS + i - 59;
+    return { ...live, TimestampMS, MessageID: `signal:${TimestampMS}`, Body: `Send ${i}` };
+  });
+  history.splice(59, 2, live, desktop);
+  const reply = history[199];
+  reply.ReplyToID = desktop.MessageID;
+  const probes = [];
+  await page.route('**/messages-around?**', route => {
+    probes.push(new URL(route.request().url()).searchParams.get('message_id'));
+    return route.fulfill({ json: [desktop] });
+  });
+  await open(history.slice(100).reverse(), history.slice(0, 100).reverse());
+  await expect(bubble(reply)).toBeVisible();
+  await page.locator('#messages-area').evaluate(el => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event('scroll'));
+  });
+  await expect.poll(() => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats()))
+    .toMatchObject({ loadedMessages: 200, windowStart: 60 });
+  await expect(bubble(desktop)).toBeVisible();
+  reply.Body = 'Refreshed reply';
+  await refreshOpenThread(page);
+  await expect(bubble(reply).locator('.msg-body')).toHaveText(reply.Body);
+  expect(probes).toEqual([]);
+  await bubble(reply).locator('.msg-reply-preview').click();
+  await expect(bubble(live)).toBeInViewport();
+  await expect(bubble(desktop)).toHaveCount(0);
+});
+
 test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even when the confirmed echo is newer', async ({ page, request }) => {
   const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
   const confirmedID = 'e2e-confirmed-17701';
