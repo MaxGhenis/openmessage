@@ -21,7 +21,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const linkHelperLifetime = 30 * time.Second
+const (
+	linkHelperLifetime  = 30 * time.Second
+	linkFixtureTTYCheck = `#!/bin/sh
+if [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ]; then
+  echo "missing-tty" >&2
+  exit 2
+fi
+if ! (: </dev/tty) 2>/dev/null; then
+  echo "missing-ctty" >&2
+  exit 2
+fi
+`
+)
 
 type linkFixture struct {
 	started             time.Time
@@ -36,13 +48,7 @@ func startLinkFixture(t *testing.T, body string) *linkFixture {
 	t.Helper()
 	tmpRoot := t.TempDir()
 	fakeCLI := filepath.Join(tmpRoot, "signal-cli")
-	scriptBody := `#!/bin/sh
-if [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ]; then
-  echo "missing-tty" >&2
-  exit 2
-fi
-trap '' TERM HUP
-` + body + "\nwait\n"
+	scriptBody := linkFixtureTTYCheck + "trap '' TERM HUP\n" + body + "\nwait\n"
 	if err := os.WriteFile(fakeCLI, []byte(scriptBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -76,11 +82,15 @@ trap '' TERM HUP
 		}
 	})
 
-	if !f.scanner.Scan() {
-		t.Fatalf("missing wrapper and helper PIDs: %v", f.scanner.Err())
+	line, ok, err := scanLineWithin(t, f.scanner, time.After(signalStopGrace+2*time.Second))
+	if !ok {
+		t.Fatalf("missing wrapper and helper PIDs: %v", err)
 	}
-	if _, err := fmt.Sscan(f.scanner.Text(), &f.childPID, &f.helperPID); err != nil || f.childPID <= 1 || f.helperPID <= 1 {
-		t.Fatalf("invalid wrapper and helper PIDs %q", f.scanner.Text())
+	if _, err := fmt.Sscan(line, &f.childPID, &f.helperPID); err != nil || f.childPID <= 1 || f.helperPID <= 1 {
+		t.Fatalf("invalid wrapper and helper PIDs %q", line)
+	}
+	if sid, err := unix.Getsid(f.childPID); err != nil || sid != f.childPID {
+		t.Fatalf("Getsid(%d) = (%d, %v), want wrapper PID %d", f.childPID, sid, err, f.childPID)
 	}
 	for _, pid := range []int{f.childPID, f.helperPID} {
 		if pgid, err := syscall.Getpgid(pid); err != nil || pgid != f.childPID {
@@ -112,21 +122,59 @@ func (f *linkFixture) waitWithin(t *testing.T, timeout <-chan time.Time) error {
 	}
 }
 
-func (f *linkFixture) expectEOF(t *testing.T, timeout <-chan time.Time) {
+type scanLineResult struct {
+	line string
+	ok   bool
+	err  error
+}
+
+func scanLineWithin(t *testing.T, scanner *bufio.Scanner, timeout <-chan time.Time) (string, bool, error) {
 	t.Helper()
-	done := make(chan error, 1)
+	done := make(chan scanLineResult, 1)
 	go func() {
-		for f.scanner.Scan() {
+		ok := scanner.Scan()
+		done <- scanLineResult{
+			line: scanner.Text(),
+			ok:   ok,
+			err:  scanner.Err(),
 		}
-		done <- f.scanner.Err()
 	}()
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("scan PTY output: %v", err)
-		}
+	case res := <-done:
+		return res.line, res.ok, res.err
 	case <-timeout:
-		t.Fatal("timed out waiting for PTY EOF")
+		t.Fatal("timed out reading PTY line")
+		return "", false, nil
+	}
+}
+
+func scanAllWithin(t *testing.T, scanner *bufio.Scanner, timeout <-chan time.Time) ([]string, error) {
+	t.Helper()
+	type scanAllResult struct {
+		lines []string
+		err   error
+	}
+	done := make(chan scanAllResult, 1)
+	go func() {
+		var lines []string
+		for scanner.Scan() {
+			lines = append(lines, sanitizeSignalOutput(scanner.Text()))
+		}
+		done <- scanAllResult{lines: lines, err: scanner.Err()}
+	}()
+	select {
+	case res := <-done:
+		return res.lines, res.err
+	case <-timeout:
+		t.Fatal("timed out waiting for PTY output")
+		return nil, nil
+	}
+}
+
+func (f *linkFixture) expectEOF(t *testing.T, timeout <-chan time.Time) {
+	t.Helper()
+	if _, err := scanAllWithin(t, f.scanner, timeout); err != nil {
+		t.Fatalf("scan PTY output: %v", err)
 	}
 }
 
@@ -170,9 +218,11 @@ echo "$$ $!"
 echo "sgnl://linkdevice?uuid=test-uuid"
 echo "stderr-diagnostic-line" >&2`)
 
+	readTimeout := time.After(signalStopGrace + 2*time.Second)
 	for _, want := range []string{"sgnl://linkdevice?uuid=test-uuid", "stderr-diagnostic-line"} {
-		if !f.scanner.Scan() || sanitizeSignalOutput(f.scanner.Text()) != want {
-			t.Fatalf("expected %q on PTY, got %q (err=%v)", want, f.scanner.Text(), f.scanner.Err())
+		line, ok, err := scanLineWithin(t, f.scanner, readTimeout)
+		if !ok || sanitizeSignalOutput(line) != want {
+			t.Fatalf("expected %q on PTY, got %q (err=%v)", want, line, err)
 		}
 	}
 	timeout := time.After(signalStopGrace + 2*time.Second)
@@ -394,8 +444,7 @@ func startCleanExitLink(t *testing.T) (*ptyReadCloser, func() error) {
 	tmpRoot := t.TempDir()
 	cfgDir := filepath.Join(tmpRoot, "config")
 	fakeCLI := filepath.Join(tmpRoot, "signal-cli")
-	scriptBody := `#!/bin/sh
-[ "$#" -eq 5 ] && [ "$1" = "--config" ] && [ "$2" = "$TEST_CONFIG" ] || exit 2
+	scriptBody := linkFixtureTTYCheck + `[ "$#" -eq 5 ] && [ "$1" = "--config" ] && [ "$2" = "$TEST_CONFIG" ] || exit 2
 [ "$3" = "link" ] && [ "$4" = "-n" ] && [ "$5" = "OpenMessage" ] || exit 2
 echo "sgnl://linkdevice?uuid=clean-exit"
 `
@@ -408,30 +457,38 @@ echo "sgnl://linkdevice?uuid=clean-exit"
 	t.Setenv("TMPDIR", tmpRoot)
 	t.Setenv("TEST_CONFIG", cfgDir)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	t.Cleanup(cancel)
 
 	reader, wait, err := startSignalLink(ctx, cfgDir)
 	if err != nil {
+		cancel()
 		t.Fatalf("startSignalLink: %v", err)
 	}
-	return reader.(*ptyReadCloser), wait
+	waitOnce := sync.OnceValue(wait)
+	t.Cleanup(func() {
+		cancel()
+		done := make(chan error, 1)
+		go func() { done <- waitOnce() }()
+		select {
+		case <-done:
+		case <-time.After(signalStopGrace + 2*time.Second):
+			t.Error("timed out cleaning up clean-exit link fixture")
+		}
+	})
+	return reader.(*ptyReadCloser), waitOnce
 }
 
 func TestStartSignalLinkDirectPTYCleanExitEOF(t *testing.T) {
 	reader, wait := startCleanExitLink(t)
-	var lines []string
 	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		lines = append(lines, sanitizeSignalOutput(scanner.Text()))
-	}
+	lines, scanErr := scanAllWithin(t, scanner, time.After(5*time.Second))
 	if err := wait(); err != nil {
 		t.Fatalf("wait(): %v", err)
 	}
 	if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("read PTY after wait: %v, want os.ErrClosed", err)
 	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("unexpected scanner error on clean PTY EOF: %v", err)
+	if scanErr != nil {
+		t.Fatalf("unexpected scanner error on clean PTY EOF: %v", scanErr)
 	}
 	if !strings.Contains(strings.Join(lines, "\n"), "sgnl://linkdevice?uuid=clean-exit") {
 		t.Fatalf("missing QR URI in PTY output: %v", lines)
@@ -471,10 +528,12 @@ func TestStartSignalLinkDirectPTYQueuedURIAfterDeadline(t *testing.T) {
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 8), 1024) // Force multiple reads after the deadline.
-	if !scanner.Scan() || scanner.Text() != "sgnl://linkdevice?uuid=clean-exit" {
-		t.Fatalf("missing queued QR URI, got %q (err=%v)", scanner.Text(), scanner.Err())
+	readTimeout := time.After(5 * time.Second)
+	line, ok, err := scanLineWithin(t, scanner, readTimeout)
+	if !ok || line != "sgnl://linkdevice?uuid=clean-exit" {
+		t.Fatalf("missing queued QR URI, got %q (err=%v)", line, err)
 	}
-	if scanner.Scan() || scanner.Err() != nil {
-		t.Fatalf("expected clean EOF, got %q (err=%v)", scanner.Text(), scanner.Err())
+	if next, ok, err := scanLineWithin(t, scanner, readTimeout); ok || err != nil {
+		t.Fatalf("expected clean EOF, got %q (err=%v)", next, err)
 	}
 }
