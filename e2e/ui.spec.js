@@ -4438,9 +4438,10 @@ test('keeps header buttons clickable while a long typing status pulses over them
   const { status } = await startPicnicTyping(page, request, 'W'.repeat(160));
   await expectTypingPulse(status);
   // The overflowing status must stay under every header control it crosses, as on main.
+  // Hit-test the search input itself: its wrapper is a plain div that cannot take focus.
   const hits = await page.evaluate(() => {
     const s = document.getElementById('chat-header-status').getBoundingClientRect();
-    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, .chat-header-tools .thread-search-input-wrap')).flatMap(el => {
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, #thread-search-input')).flatMap(el => {
       const r = el.getBoundingClientRect();
       const left = Math.max(r.left, s.left), right = Math.min(r.right, s.right);
       const top = Math.max(r.top, s.top), bottom = Math.min(r.bottom, s.bottom);
