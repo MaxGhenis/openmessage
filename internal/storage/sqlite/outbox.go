@@ -64,7 +64,6 @@ type NewOutboxItem struct {
 	LocalMessageID      string
 	TransportRequestID  string
 	SendAgainOfOutboxID string
-	ReplyToMessageID    string
 	ScheduledFor        time.Time
 	ScheduledForMS      int64
 }
@@ -95,16 +94,6 @@ type OutboxItem struct {
 	NextAttemptAtMS     *int64
 	CreatedAtMS         int64
 	UpdatedAtMS         int64
-	ConfirmedAtMS       *int64
-}
-
-// EffectiveConfirmedAtMS returns the immutable confirmation timestamp when set,
-// falling back to UpdatedAtMS for rows populated outside confirmation writes.
-func (i OutboxItem) EffectiveConfirmedAtMS() int64 {
-	if i.ConfirmedAtMS != nil && *i.ConfirmedAtMS > 0 {
-		return *i.ConfirmedAtMS
-	}
-	return i.UpdatedAtMS
 }
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
@@ -605,14 +594,10 @@ func (r *OutboxRepository) enqueue(
 		// The SendAgain link is part of an intent's identity: reusing one
 		// idempotency key against two different predecessors (whose payloads may
 		// hash identically) must conflict loudly, not silently return the first
-		// successor. When the key and predecessor both match (e.g. across an
-		// upgrade that changed SendAgain's payload hash input), return the
-		// existing successor without failing on a hash mismatch.
-		sameSendAgain := strings.TrimSpace(item.SendAgainOfOutboxID) != "" &&
-			sameSendAgainLink(row.SendAgainOfOutboxID, item.SendAgainOfOutboxID)
+		// successor.
 		if err == nil && (row.Operation != item.Operation ||
 			row.ConversationID != item.ConversationID ||
-			(!sameSendAgain && row.PayloadHash != item.PayloadHash) ||
+			row.PayloadHash != item.PayloadHash ||
 			!sameSendAgainLink(row.SendAgainOfOutboxID, item.SendAgainOfOutboxID)) {
 			return OutboxItem{}, "", fmt.Errorf(
 				"enqueue outbox item %q for account %q and idempotency key %q: %w",
@@ -677,49 +662,7 @@ func (r *OutboxRepository) enqueue(
 		}
 	}
 	if disposition == EnqueueInserted && message != nil {
-		msgToInsert := *message
-		if replyTargetID := strings.TrimSpace(item.ReplyToMessageID); replyTargetID != "" {
-			var (
-				replyAccountID      string
-				replyConversationID string
-				replyRemoteID       string
-			)
-			err := tx.QueryRowContext(ctx, `
-				SELECT account_id, conversation_id, remote_message_id
-				FROM messages
-				WHERE message_id = ?
-			`, replyTargetID).Scan(&replyAccountID, &replyConversationID, &replyRemoteID)
-			switch {
-			case err == nil:
-				if replyAccountID != item.AccountID || replyConversationID != item.ConversationID {
-					return OutboxItem{}, "", fmt.Errorf(
-						"enqueue outbox item %q: %w: reply target %q is outside conversation %q",
-						item.OutboxID,
-						ErrInvalidMessage,
-						replyTargetID,
-						item.ConversationID,
-					)
-				}
-				msgToInsert.ReplyToRemoteID = &replyRemoteID
-			case errors.Is(err, sql.ErrNoRows):
-				if msgToInsert.ReplyToRemoteID == nil {
-					return OutboxItem{}, "", fmt.Errorf(
-						"enqueue outbox item %q: %w: reply target %q not found",
-						item.OutboxID,
-						ErrNotFound,
-						replyTargetID,
-					)
-				}
-			default:
-				return OutboxItem{}, "", fmt.Errorf(
-					"enqueue outbox item %q: read reply target %q: %w",
-					item.OutboxID,
-					replyTargetID,
-					err,
-				)
-			}
-		}
-		if err := r.insertOutgoingMessage(ctx, tx, item, msgToInsert, nowMS); err != nil {
+		if err := r.insertOutgoingMessage(ctx, tx, item, *message, nowMS); err != nil {
 			return OutboxItem{}, "", err
 		}
 	}
@@ -2698,15 +2641,12 @@ func (r *OutboxRepository) repointLocalMessage(
 	// from the outbox row's. If the local row is gone there is nothing to
 	// repoint, and an echo row already holding realID is then the only copy
 	// of the sent message, so it stays.
-	var (
-		localConversationID string
-		previousRemoteID    string
-	)
+	var localConversationID string
 	err = tx.QueryRowContext(ctx, `
-		SELECT conversation_id, remote_message_id
+		SELECT conversation_id
 		FROM messages
 		WHERE message_id = ? AND account_id = ?
-	`, localMessageID, accountID).Scan(&localConversationID, &previousRemoteID)
+	`, localMessageID, accountID).Scan(&localConversationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -2761,21 +2701,6 @@ func (r *OutboxRepository) repointLocalMessage(
 	`, realID, nowMS, localMessageID); err != nil {
 		return fmt.Errorf(
 			"repoint local message %q: update remote ID: %w",
-			localMessageID,
-			mapConstraintError(err),
-		)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE messages
-		SET reply_to_remote_id = ?,
-			updated_at_ms = MAX(updated_at_ms, ?)
-		WHERE account_id = ?
-		  AND conversation_id = ?
-		  AND reply_to_remote_id IN (?, ?)
-		  AND reply_to_remote_id <> ?
-	`, realID, nowMS, accountID, localConversationID, previousRemoteID, transportRequestID, realID); err != nil {
-		return fmt.Errorf(
-			"repoint local message %q: rewrite reply targets: %w",
 			localMessageID,
 			mapConstraintError(err),
 		)
@@ -3362,8 +3287,7 @@ const outboxColumns = `
 	scheduled_for_ms,
 	next_attempt_at_ms,
 	created_at_ms,
-	updated_at_ms,
-	confirmed_at_ms`
+	updated_at_ms`
 
 func prefixedOutboxColumns(alias string) string {
 	columns := strings.TrimSpace(outboxColumns)
@@ -3397,7 +3321,6 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.NextAttemptAtMS,
 		&pending.CreatedAtMS,
 		&pending.UpdatedAtMS,
-		&pending.ConfirmedAtMS,
 		&pending.Body,
 		&pending.MediaFile,
 		&pending.MediaMIME,
@@ -3444,7 +3367,6 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&intent.NextAttemptAtMS,
 		&intent.CreatedAtMS,
 		&intent.UpdatedAtMS,
-		&intent.ConfirmedAtMS,
 		&remoteConversationID,
 		&messageID,
 		&body,
@@ -3499,7 +3421,6 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		&item.NextAttemptAtMS,
 		&item.CreatedAtMS,
 		&item.UpdatedAtMS,
-		&item.ConfirmedAtMS,
 	)
 	return item, err
 }

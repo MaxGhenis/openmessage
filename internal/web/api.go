@@ -925,7 +925,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		now := store.NowMS()
+		now := time.Now().UnixMilli()
 		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
 			MessageID:      dispatch.LocalMessageID,
 			ConversationID: convID,
@@ -2015,7 +2015,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		recordGoogleSend(true)
 		// Store sent message in DB immediately so UI shows it
-		now := store.NowMS()
+		now := time.Now().UnixMilli()
 		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
 			MessageID:      dispatch.LocalMessageID,
 			ConversationID: req.ConversationID,
@@ -3090,7 +3090,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		now := store.NowMS()
+		now := time.Now().UnixMilli()
 		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
 			MessageID:      dispatch.LocalMessageID,
 			ConversationID: draft.ConversationID,

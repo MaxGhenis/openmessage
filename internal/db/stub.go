@@ -55,53 +55,28 @@ const emptyStubSQLPredicate = `
 	AND upper(status) NOT LIKE '%RESENDING%' AND upper(status) NOT LIKE '%QUEUED%'
 `
 
-const msgEffUSExpr = `CASE WHEN timestamp_us > 0 THEN timestamp_us ELSE timestamp_ms * 1000 END`
-
-type recencyWatermark struct {
-	ts int64
-	us int64
-}
-
-func recordRecencyWatermark(watermarks map[string]recencyWatermark, convID string, ts, us int64) {
-	if convID == "" {
-		return
-	}
-	effUS := effectiveTimestampUS(ts, us)
-	if ts <= 0 && effUS <= 0 {
-		return
-	}
-	prev := watermarks[convID]
-	if ts > prev.ts {
-		prev.ts = ts
-	}
-	if effUS > prev.us {
-		prev.us = effUS
-	}
-	watermarks[convID] = prev
-}
-
 // RepairEmptyStubMessages deletes existing empty-stub messages (in a single
 // batched statement) and recomputes the recency of conversations they were
 // inflating. Conversations whose last_message_ts sits above the deleted stubs
 // (e.g. legitimately ahead from metadata) are left alone. Returns the count.
 func (s *Store) RepairEmptyStubMessages() (int, error) {
-	// Affected conversations and the newest stub timestamps in each, BEFORE delete.
-	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms), MAX(` + msgEffUSExpr + `) FROM messages WHERE ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
+	// Affected conversations and the newest stub timestamp in each, BEFORE delete.
+	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms) FROM messages WHERE ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
 	if err != nil {
 		return 0, err
 	}
-	maxStub := map[string]recencyWatermark{}
+	maxStubTS := map[string]int64{}
 	for rows.Next() {
 		var conv string
-		var wm recencyWatermark
-		if err := rows.Scan(&conv, &wm.ts, &wm.us); err != nil {
+		var ts int64
+		if err := rows.Scan(&conv, &ts); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		maxStub[conv] = wm
+		maxStubTS[conv] = ts
 	}
 	rows.Close()
-	if len(maxStub) == 0 {
+	if len(maxStubTS) == 0 {
 		return 0, nil
 	}
 
@@ -115,7 +90,7 @@ func (s *Store) RepairEmptyStubMessages() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxStub); err != nil {
+	if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxStubTS); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -125,19 +100,15 @@ func (s *Store) RepairEmptyStubMessages() (int, error) {
 	return int(n), nil
 }
 
-// recomputeConversationLastMessageTSIfAtMostTx refreshes last_message_ts and
-// last_message_us for each conversation whose stored recency sat at or below
-// the removed messages' watermark.
-func recomputeConversationLastMessageTSIfAtMostTx(tx *sql.Tx, maxRemovedByConv map[string]recencyWatermark) error {
-	for conv, wm := range maxRemovedByConv {
+// recomputeConversationLastMessageTSIfAtMostTx refreshes last_message_ts for
+// each conversation whose stored timestamp sat at or below maxRemovedTS.
+func recomputeConversationLastMessageTSIfAtMostTx(tx *sql.Tx, maxRemovedTSByConv map[string]int64) error {
+	for conv, maxRemovedTS := range maxRemovedTSByConv {
 		if _, err := tx.Exec(`
 			UPDATE conversations
-			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?), 0),
-				last_message_us = COALESCE((SELECT MAX(`+msgEffUSExpr+`) FROM messages WHERE conversation_id = ?), 0)
-			WHERE conversation_id = ?
-				AND last_message_ts <= ?
-				AND (last_message_us = 0 OR last_message_us <= ?)
-		`, conv, conv, conv, wm.ts, wm.us); err != nil {
+			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?), 0)
+			WHERE conversation_id = ? AND last_message_ts <= ?
+		`, conv, conv, maxRemovedTS); err != nil {
 			return err
 		}
 	}

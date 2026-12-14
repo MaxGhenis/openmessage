@@ -202,7 +202,7 @@ func EditMessageV2(
 	if err != nil {
 		return EditResult{}, err
 	}
-	editReq := bridge.EditRequest{
+	if _, err := lease.Edit.EditMessage(ctx, bridge.EditRequest{
 		AccountID: target.AccountID,
 		Conversation: bridge.ConversationRef{
 			RemoteID: conversation.RemoteConversationID,
@@ -216,19 +216,8 @@ func EditMessageV2(
 		ReplyTo:   replyTo,
 		Body:      body,
 		RequestID: reqID,
-	}
-	if _, err := lease.Edit.EditMessage(ctx, editReq); err != nil {
-		var opErr bridge.OpError
-		if editReq.ReplyTo != nil &&
-			errors.As(err, &opErr) &&
-			opErr.Fingerprint == "signal_edit_reply_target_missing" &&
-			opErr.Dispatch == bridge.DispatchNotCalled {
-			editReq.ReplyTo = nil
-			_, err = lease.Edit.EditMessage(ctx, editReq)
-		}
-		if err != nil {
-			return EditResult{}, err
-		}
+	}); err != nil {
+		return EditResult{}, err
 	}
 
 	// Transport already accepted the edit; persist locally even if caller ctx

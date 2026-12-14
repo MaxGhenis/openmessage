@@ -18,7 +18,6 @@ type CapturedIngressForTest struct {
 	Line                []byte
 	ResolvedSource      string
 	ResolvedDestination string
-	ResolvedQuoteAuthor string
 }
 
 // CaptureAndProcessReceiveLineForTest uses the same private contact cache and
@@ -38,13 +37,17 @@ func CaptureAndProcessReceiveLineForTest(
 		contactByACI: contactByACI,
 	}
 	var captured CapturedIngressForTest
-	unregister := bridge.ObserveIngressLine(func(observed IngressLine) {
+	unregister := bridge.ObserveIngress(func(
+		observedAccount string,
+		observedLine []byte,
+		resolvedSource string,
+		resolvedDestination string,
+	) {
 		captured = CapturedIngressForTest{
-			Account:             observed.Account,
-			Line:                bytes.Clone(observed.Line),
-			ResolvedSource:      observed.ResolvedSource,
-			ResolvedDestination: observed.ResolvedDestination,
-			ResolvedQuoteAuthor: observed.ResolvedQuoteAuthor,
+			Account:             observedAccount,
+			Line:                bytes.Clone(observedLine),
+			ResolvedSource:      resolvedSource,
+			ResolvedDestination: resolvedDestination,
 		}
 	})
 	defer unregister()
@@ -187,7 +190,7 @@ func ReplyQuoteArgsForTest(
 }
 
 func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
-	spec, err := b.signalQuoteSpec("", replyToID, account)
+	spec, err := b.signalQuoteSpec(replyToID, account)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +198,7 @@ func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
 }
 
 func (b *Bridge) replyQuoteArgs(reply ReplyTarget, account string) ([]string, error) {
-	spec, err := b.replyQuoteSpec("", reply, account)
+	spec, err := b.replyQuoteSpec(reply, account)
 	if err != nil {
 		return nil, err
 	}

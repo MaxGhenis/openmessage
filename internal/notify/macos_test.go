@@ -10,6 +10,29 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
+func TestMacOSNotifierAcceptWhenDisabled(t *testing.T) {
+	n := NewMacOSNotifier(zerolog.Nop(), false, "", nil, "")
+	calls := make(chan string, 2)
+	n.run = func(name string, args ...string) error {
+		calls <- name
+		return nil
+	}
+	if n.Accept(&db.Message{MessageID: " "}) || n.Accept(&db.Message{MessageID: "m1", IsFromMe: true}) {
+		t.Fatal("accepted a blank ID or outgoing message")
+	}
+	msg := &db.Message{MessageID: "m1", Body: "hello"}
+	n.NotifyIncomingMessage(msg) // The disabled display-only caller must leave the ID alone.
+	if !n.Accept(msg) || n.Accept(&db.Message{MessageID: " m1 "}) {
+		t.Fatal("expected only the first incoming delivery to be accepted")
+	}
+	n.ShowAccepted(msg)
+	select {
+	case command := <-calls:
+		t.Fatalf("unexpected notification command %q", command)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 func TestMacOSNotifierDedupesByMessageID(t *testing.T) {
 	notifier := NewMacOSNotifier(zerolog.Nop(), true, "", nil, "")
 
