@@ -13451,7 +13451,8 @@ body::after {
 
   function isRecentGoogleDownloadPlaceholder(message) {
     const timestamp = Number(message.TimestampMS);
-    return isEmptyGoogleDownloadPlaceholder(message) && timestamp > 0
+    return isEmptyGoogleDownloadPlaceholder(message) && Number.isFinite(timestamp) && timestamp > 0
+      && timestamp <= Date.now()
       && Date.now() < timestamp + GOOGLE_DOWNLOAD_PLACEHOLDER_GRACE_MS;
   }
 

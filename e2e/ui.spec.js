@@ -576,15 +576,17 @@ test('stale Google download placeholders remain visible and recent ones expire w
       IsFromMe: false, Status: 'INCOMING_AUTO_DOWNLOADING', TimestampMS: now.getTime() - 599_000 },
     { MessageID: 'stale-download', ConversationID: threadID, Body: '', SourcePlatform: 'sms',
       IsFromMe: false, Status: 'INCOMING_AUTO_DOWNLOADING', TimestampMS: now.getTime() - 700_000 },
+    { MessageID: 'future-download', ConversationID: threadID, Body: '', SourcePlatform: 'sms',
+      IsFromMe: false, Status: 'INCOMING_AUTO_DOWNLOADING', TimestampMS: now.getTime() + 3_000_000_000 },
   ] }));
   await openConversation(page, 'Sarah Chen');
   const notices = page.locator('#messages-area .system-msg');
-  await expect(notices).toHaveCount(1);
-  await expect(notices).toHaveText('This message hasn’t downloaded. Check your phone.');
+  await expect(notices).toHaveCount(2);
+  await expect(notices.first()).toHaveText('This message hasn’t downloaded. Check your phone.');
   await page.clock.runFor(999);
-  expect(await notices.count()).toBe(1);
-  await page.clock.runFor(1);
   expect(await notices.count()).toBe(2);
+  await page.clock.runFor(1);
+  expect(await notices.count()).toBe(3);
 });
 
 test('loads older text behind full pages of hidden Google placeholders and keeps it scrollable', async ({ page, request }) => {
