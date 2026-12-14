@@ -19,6 +19,10 @@ type GoogleGeneration struct {
 
 	mu          sync.Mutex
 	invalidated bool
+
+	// Test seams for deterministic generation-status concurrency tests.
+	onMuWait                    func()
+	afterAuthExpiredActiveCheck func()
 }
 
 // BeginGoogleGeneration installs a fresh legacy client for the unchanged
@@ -79,11 +83,23 @@ func (g *GoogleGeneration) current() bool {
 	return current
 }
 
+func (g *GoogleGeneration) lockMu() {
+	if g.onMuWait == nil {
+		g.mu.Lock()
+		return
+	}
+	if g.mu.TryLock() {
+		return
+	}
+	g.onMuWait()
+	g.mu.Lock()
+}
+
 func (g *GoogleGeneration) lockIfActive() (*App, bool) {
 	if g == nil || g.app == nil {
 		return nil, false
 	}
-	g.mu.Lock()
+	g.lockMu()
 	if g.invalidated || !g.current() {
 		g.mu.Unlock()
 		return nil, false
@@ -147,6 +163,9 @@ func (g *GoogleGeneration) AuthExpired(err error) {
 	if !ok {
 		return
 	}
+	if g.afterAuthExpiredActiveCheck != nil {
+		g.afterAuthExpiredActiveCheck()
+	}
 	a.Connected.Store(false)
 	a.googleAuthExpired.Store(true)
 	a.setGoogleLastError(googleAuthExpiredStatusMessage)
@@ -156,23 +175,46 @@ func (g *GoogleGeneration) AuthExpired(err error) {
 }
 
 func (g *GoogleGeneration) SessionInvalid() {
-	a, ok := g.lockIfActive()
-	if !ok {
+	g.invalidateSession(false)
+}
+
+// InvalidateSessionAfterTeardown deletes the retired generation's session
+// when a late GaiaLoggedOut arrives after normal run teardown released App's
+// client pointer, provided no successor generation has been installed.
+func (g *GoogleGeneration) InvalidateSessionAfterTeardown() {
+	g.invalidateSession(true)
+}
+
+func (g *GoogleGeneration) invalidateSession(allowReleased bool) {
+	if g == nil || g.app == nil {
+		return
+	}
+	g.lockMu()
+	if g.invalidated {
+		g.mu.Unlock()
+		return
+	}
+	a := g.app
+	a.clientMu.Lock()
+	sameGen := g.Client != nil && a.googleGeneration == g && a.Client == g.Client
+	releasedAndUnreplaced := allowReleased && g.Client != nil && a.googleGeneration == nil && a.Client == nil
+	if !sameGen && !releasedAndUnreplaced {
+		a.clientMu.Unlock()
+		g.mu.Unlock()
 		return
 	}
 	g.invalidated = true
-	a.Connected.Store(false)
-	a.googleAuthExpired.Store(false)
-	a.clientMu.Lock()
-	if a.googleGeneration == g && a.Client == g.Client {
+	if sameGen {
 		a.Client = nil
 		a.EventHandler = nil
 	}
+	a.Connected.Store(false)
+	a.googleAuthExpired.Store(false)
+	a.setGoogleLastError("Google Messages session invalidated; pair again")
 	a.clientMu.Unlock()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}
-	a.setGoogleLastError("Google Messages session invalidated; pair again")
 	g.mu.Unlock()
 	a.emitStatusChange(false)
 	a.Logger.Warn().Msg("Disconnected from Google Messages")

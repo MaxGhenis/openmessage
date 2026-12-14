@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -946,36 +945,79 @@ func TestGoogleGenerationSessionInvalidOutranksAuthExpired(t *testing.T) {
 		t.Fatalf("AuthExpired overwrote SessionInvalid: %+v", st)
 	}
 
-	// Concurrent: racing AuthExpired and SessionInvalid must never leave
-	// googleAuthExpired=true or the auth-expired error message after logout.
-	for i := 0; i < 50; i++ {
-		iterPath := filepath.Join(dir, fmt.Sprintf("race-%d.json", i))
-		if err := client.SaveSession(iterPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
-			t.Fatalf("SaveSession(%d): %v", i, err)
-		}
-		ra := &App{Logger: zerolog.Nop(), SessionPath: iterPath}
-		rcli := newTest401Client(t)
-		rgen := ra.BeginGoogleGeneration(rcli)
+	// Deterministic gate: pause AuthExpired right after its active check (while
+	// holding g.mu, before writing status fields), verify SessionInvalid waits on
+	// g.mu, then release AuthExpired and verify SessionInvalid wins.
+	gatedPath := filepath.Join(dir, "gated.json")
+	if err := client.SaveSession(gatedPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession(gated): %v", err)
+	}
+	ga := &App{Logger: zerolog.Nop(), SessionPath: gatedPath}
+	gcli := newTest401Client(t)
+	ggen := ga.BeginGoogleGeneration(gcli)
 
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			<-start
-			rgen.AuthExpired(authErr)
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			rgen.SessionInvalid()
-		}()
-		close(start)
-		wg.Wait()
+	authChecked := make(chan struct{})
+	releaseAuth := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAuthFn := func() {
+		releaseOnce.Do(func() { close(releaseAuth) })
+	}
+	defer releaseAuthFn()
+	ggen.afterAuthExpiredActiveCheck = func() {
+		close(authChecked)
+		<-releaseAuth
+	}
 
-		if st := ra.GoogleStatus(); st.AuthExpired || st.LastError != "Google Messages session invalidated; pair again" {
-			t.Fatalf("iter %d: AuthExpired overwrote SessionInvalid: %+v", i, st)
-		}
+	invalidationWaiting := make(chan struct{})
+	var waitOnce sync.Once
+	ggen.onMuWait = func() {
+		waitOnce.Do(func() { close(invalidationWaiting) })
+	}
+
+	authDone := make(chan struct{})
+	go func() {
+		defer close(authDone)
+		ggen.AuthExpired(authErr)
+	}()
+	select {
+	case <-authChecked:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for AuthExpired active check")
+	}
+
+	sessionDone := make(chan struct{})
+	go func() {
+		defer close(sessionDone)
+		ggen.SessionInvalid()
+	}()
+	select {
+	case <-invalidationWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("SessionInvalid did not block on generation mutex after AuthExpired active check")
+	}
+	select {
+	case <-sessionDone:
+		t.Fatal("SessionInvalid finished while AuthExpired held generation mutex")
+	default:
+	}
+
+	releaseAuthFn()
+	select {
+	case <-authDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for AuthExpired")
+	}
+	select {
+	case <-sessionDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SessionInvalid")
+	}
+
+	if st := ga.GoogleStatus(); st.AuthExpired || st.ClientLoaded || st.LastError != "Google Messages session invalidated; pair again" {
+		t.Fatalf("post-gate status = %+v, want auth_expired=false client_loaded=false pair-again error", st)
+	}
+	if _, err := os.Stat(gatedPath); !os.IsNotExist(err) {
+		t.Fatalf("gated session file stat error = %v, want not exist", err)
 	}
 }
 

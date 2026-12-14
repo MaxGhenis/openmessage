@@ -29,6 +29,17 @@ type ConnectionSink interface {
 	Beat(generation Generation, aliveAt time.Time, detail string)
 }
 
+// LateFailureSink is an optional ConnectionSink extension for reporting a
+// terminal failure observed by a generation after normal run teardown closed
+// callback admission (for example, a server logout decoded by the reader before
+// Disconnect returned). The supervisor serializes the report on its run loop:
+// if no successor generation has started, it retires the run, cancels and joins
+// any active repair, invokes onAccepted before publishing the blocked state,
+// and routes failure; otherwise it drops the stale report.
+type LateFailureSink interface {
+	ReportLateFailure(generation Generation, failure OpError, onAccepted func())
+}
+
 // HistoryIngressSink is an optional ConnectionSink extension for frames a
 // transport fetched on request (catch-up history) instead of receiving them on
 // its live channel. AppendHistoryIngress keeps AppendIngress's generation

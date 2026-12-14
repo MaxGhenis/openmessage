@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -70,6 +71,11 @@ func TestSupervisorPreservesDeliveredCredentialFailureAtProbeDeadline(t *testing
 		},
 	}
 	close(run.ready)
+	var releaseOnce sync.Once
+	releaseProbe := func() {
+		releaseOnce.Do(func() { close(run.releaseCh) })
+	}
+	defer releaseProbe()
 
 	var repairCalls atomic.Int32
 	repairEntered := make(chan struct{}, 1)
@@ -113,7 +119,7 @@ func TestSupervisorPreservesDeliveredCredentialFailureAtProbeDeadline(t *testing
 	case <-time.After(supervisorTestTimeout):
 		t.Fatal("supervisor never canceled probe context at ProbeTimeout")
 	}
-	close(run.releaseCh)
+	releaseProbe()
 
 	select {
 	case <-repairEntered:
@@ -144,13 +150,17 @@ func (r *stopFlushingProbeRun) Stop(context.Context) error {
 	}
 	return nil
 }
-func (r *stopFlushingProbeRun) Probe(context.Context) (Liveness, error) {
+func (r *stopFlushingProbeRun) Probe(ctx context.Context) (Liveness, error) {
 	select {
 	case r.probeHit <- struct{}{}:
 	default:
 	}
-	<-r.releaseCh
-	return Liveness{}, r.probeErr
+	select {
+	case <-r.releaseCh:
+		return Liveness{}, r.probeErr
+	case <-ctx.Done():
+		return Liveness{}, ctx.Err()
+	}
 }
 
 func TestSupervisorClassifiedProbeFailureYieldsToStrongerDoneFailure(t *testing.T) {
@@ -174,6 +184,11 @@ func TestSupervisorClassifiedProbeFailureYieldsToStrongerDoneFailure(t *testing.
 		},
 	}
 	close(run.ready)
+	var releaseOnce sync.Once
+	releaseProbe := func() {
+		releaseOnce.Do(func() { close(run.releaseCh) })
+	}
+	defer releaseProbe()
 
 	var repairCalls atomic.Int32
 	policy := supervisorTestPolicy()
@@ -202,7 +217,7 @@ func TestSupervisorClassifiedProbeFailureYieldsToStrongerDoneFailure(t *testing.
 	case <-time.After(supervisorTestTimeout):
 		t.Fatal("supervisor never started liveness probe")
 	}
-	close(run.releaseCh)
+	releaseProbe()
 
 	blocked := awaitSupervisorSnapshot(t, sup, "blocked on logout", func(s Snapshot) bool {
 		return s.State == StateBlocked
@@ -213,4 +228,90 @@ func TestSupervisorClassifiedProbeFailureYieldsToStrongerDoneFailure(t *testing.
 	if repairCalls.Load() != 0 {
 		t.Fatalf("repair calls = %d, want 0 when logout flushed during retirement", repairCalls.Load())
 	}
+}
+
+func TestSupervisorTimedOutClassifiedProbeFailureYieldsToStrongerDoneFailure(t *testing.T) {
+	clock := newSupervisorManualClock(supervisorTestEpoch)
+	run := &terminalProbeRun{
+		ready:       make(chan struct{}),
+		done:        make(chan error, 1),
+		probeHit:    make(chan struct{}, 1),
+		probeCancel: make(chan struct{}, 1),
+		releaseCh:   make(chan struct{}),
+		probeErr: OpError{
+			Class:       FailureCredentialsExpired,
+			Operation:   "probe",
+			Fingerprint: "google_auth_expired",
+			Cause:       errors.New("401 Unauthorized"),
+		},
+	}
+	close(run.ready)
+	var releaseOnce sync.Once
+	releaseProbe := func() {
+		releaseOnce.Do(func() { close(run.releaseCh) })
+	}
+	defer releaseProbe()
+
+	var repairCalls atomic.Int32
+	policy := supervisorTestPolicy()
+	sup := newTestSupervisor(
+		t,
+		&terminalProbeLifecycle{run: &timedOutLogoutProbeRun{terminalProbeRun: run}},
+		policy,
+		clock,
+		&supervisorScriptedRandom{values: []int64{int64(time.Second)}},
+		WithCredentialRepairer(CredentialRepairFunc(func(context.Context, string, OpError) error {
+			repairCalls.Add(1)
+			return nil
+		})),
+	)
+
+	if err := supervisorStart(t, sup, StartRequest{DeviceID: "device-1"}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	awaitSupervisorSnapshot(t, sup, "online", func(s Snapshot) bool {
+		return s.State == StateOnline
+	})
+
+	clock.Advance(policy.LivenessTimeout)
+	select {
+	case <-run.probeHit:
+	case <-time.After(supervisorTestTimeout):
+		t.Fatal("supervisor never started liveness probe")
+	}
+
+	clock.Advance(policy.ProbeTimeout)
+	select {
+	case <-run.probeCancel:
+	case <-time.After(supervisorTestTimeout):
+		t.Fatal("supervisor never canceled probe context at ProbeTimeout")
+	}
+	releaseProbe()
+
+	blocked := awaitSupervisorSnapshot(t, sup, "blocked on logout after probe timeout", func(s Snapshot) bool {
+		return s.State == StateBlocked
+	})
+	if blocked.ErrorClass != FailureReauthRequired || blocked.ErrorFingerprint != "google_gaia_logged_out" {
+		t.Fatalf("blocked = %+v, want reauth_required/google_gaia_logged_out", blocked)
+	}
+	if repairCalls.Load() != 0 {
+		t.Fatalf("repair calls = %d, want 0 when logout flushed during timed-out probe retirement", repairCalls.Load())
+	}
+}
+
+type timedOutLogoutProbeRun struct {
+	*terminalProbeRun
+}
+
+func (r *timedOutLogoutProbeRun) Stop(context.Context) error {
+	select {
+	case r.done <- OpError{
+		Class:       FailureReauthRequired,
+		Operation:   "listen",
+		Fingerprint: "google_gaia_logged_out",
+		Cause:       errors.New("Google account logged out server-side"),
+	}:
+	default:
+	}
+	return nil
 }

@@ -106,6 +106,9 @@ func RefreshWithStats(ctx context.Context, profile, sessionPath string) (Refresh
 	if err != nil {
 		return RefreshStats{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return RefreshStats{}, err
+	}
 	return installCookies(sessionPath, cookies)
 }
 

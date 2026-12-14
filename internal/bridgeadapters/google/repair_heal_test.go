@@ -709,6 +709,202 @@ func TestCurrentLogoutDeletesSessionAfterObserverClosesAdmission(t *testing.T) {
 	}
 }
 
+func TestLateLogoutAfterDisconnectCancelsRepairBeforeSuccessor(t *testing.T) {
+	t.Run("dispatched while repair is active before successor starts", func(t *testing.T) {
+		h := newRepairHealHarness(t)
+		if err := client.SaveSession(h.host.SessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+			t.Fatalf("SaveSession() error = %v", err)
+		}
+		install401TransportClient(t, h)
+		h.start(t)
+
+		gen1Run := h.adapter.currentRun()
+		if gen1Run == nil {
+			t.Fatal("expected active generation 1 run")
+		}
+		gen1Transport := h.transport(0)
+
+		// Trigger 401 via background RPC observer so generation 1 tears down,
+		// Disconnect returns, logout admission closes, and repair starts.
+		if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		select {
+		case trigger := <-h.repairStarted:
+			if trigger.Class != bridge.FailureCredentialsExpired {
+				t.Fatalf("repair trigger = %+v, want credentials_expired", trigger)
+			}
+		case <-time.After(repairHealTimeout):
+			t.Fatalf("timed out waiting for credential repair to start; supervisor %+v", h.supervisor.Snapshot())
+		}
+
+		gen1Run.admissionMu.Lock()
+		admittingLogout := gen1Run.admittingLogout
+		gen1Run.admissionMu.Unlock()
+		if admittingLogout {
+			t.Fatal("expected logout admission to be closed after Disconnect returned")
+		}
+
+		// Now dispatch the already-decoded GaiaLoggedOut from generation 1's reader
+		// before any successor generation starts.
+		gen1Transport.emit(&events.GaiaLoggedOut{})
+
+		blocked := h.awaitState(t, "blocked on late logout before successor", func(snapshot bridge.Snapshot) bool {
+			return snapshot.State == bridge.StateBlocked
+		})
+		if blocked.ErrorClass != bridge.FailureReauthRequired || blocked.ErrorFingerprint != "google_gaia_logged_out" {
+			t.Fatalf("blocked = %+v, want reauth_required/google_gaia_logged_out", blocked)
+		}
+		if got := h.transportCount(); got != 1 {
+			t.Fatalf("generations started = %d, want 1 (canceled repair must not start successor)", got)
+		}
+		if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
+			t.Fatalf("session file stat error = %v, want not exist after late GaiaLoggedOut", err)
+		}
+		st := h.host.GoogleStatus()
+		if st.AuthExpired || st.Paired || !st.NeedsPairing || st.LastError != "Google Messages session invalidated; pair again" {
+			t.Fatalf("status after late GaiaLoggedOut = %+v, want AuthExpired=false Paired=false NeedsPairing=true pair-again error", st)
+		}
+	})
+
+	t.Run("dispatched after Disconnect while callbacks still draining", func(t *testing.T) {
+		h := newRepairHealHarness(t)
+		if err := client.SaveSession(h.host.SessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+			t.Fatalf("SaveSession() error = %v", err)
+		}
+		install401TransportClient(t, h)
+		h.start(t)
+
+		gen1Run := h.adapter.currentRun()
+		if gen1Run == nil {
+			t.Fatal("expected active generation 1 run")
+		}
+		gen1Transport := h.transport(0)
+
+		// Pause an already-admitted event callback inside OnConversationsChange so
+		// coordinate() finishes Disconnect() and closes logout admission, then waits
+		// in callbacks.Wait().
+		callbackInFlight := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		var releaseCBOnce sync.Once
+		releaseCB := func() { releaseCBOnce.Do(func() { close(releaseCallback) }) }
+		defer releaseCB()
+		var cbOnce sync.Once
+		h.host.OnConversationsChange = func() {
+			cbOnce.Do(func() {
+				close(callbackInFlight)
+				<-releaseCallback
+			})
+		}
+		callbackDone := make(chan struct{})
+		go func() {
+			defer close(callbackDone)
+			gen1Transport.emit(&gmproto.Conversation{ConversationID: "hold-callbacks-wait"})
+		}()
+		select {
+		case <-callbackInFlight:
+		case <-time.After(repairHealTimeout):
+			t.Fatal("timed out waiting for admitted conversation callback to pause")
+		}
+
+		disconnectReturned := make(chan struct{})
+		gen1Transport.mu.Lock()
+		gen1Transport.onDisconnect = func() { close(disconnectReturned) }
+		gen1Transport.mu.Unlock()
+
+		if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+		}
+		select {
+		case <-disconnectReturned:
+		case <-time.After(repairHealTimeout):
+			t.Fatal("timed out waiting for Disconnect() during 401 teardown")
+		}
+
+		deadline := time.Now().Add(repairHealTimeout)
+		for {
+			gen1Run.admissionMu.Lock()
+			admittingLogout := gen1Run.admittingLogout
+			gen1Run.admissionMu.Unlock()
+			if !admittingLogout {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for logout admission to close after Disconnect")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Dispatch late GaiaLoggedOut while coordinate() is waiting on callbacks.Wait():
+		// it must not touch callbacks.Add or deadlock, and once the held callback
+		// finishes, the supervisor must block on reauth with the session deleted.
+		gen1Transport.emit(&events.GaiaLoggedOut{})
+		releaseCB()
+		select {
+		case <-callbackDone:
+		case <-time.After(repairHealTimeout):
+			t.Fatal("timed out waiting for held conversation callback to return")
+		}
+
+		blocked := h.awaitState(t, "blocked on late logout during callbacks wait", func(snapshot bridge.Snapshot) bool {
+			return snapshot.State == bridge.StateBlocked
+		})
+		if blocked.ErrorClass != bridge.FailureReauthRequired || blocked.ErrorFingerprint != "google_gaia_logged_out" {
+			t.Fatalf("blocked = %+v, want reauth_required/google_gaia_logged_out", blocked)
+		}
+		select {
+		case unexpected := <-h.repairStarted:
+			t.Fatalf("unexpected credential repair after late logout: %+v", unexpected)
+		default:
+		}
+		if got := h.transportCount(); got != 1 {
+			t.Fatalf("generations started = %d, want 1", got)
+		}
+		if _, err := os.Stat(h.host.SessionPath); !os.IsNotExist(err) {
+			t.Fatalf("session file stat error = %v, want not exist after late GaiaLoggedOut", err)
+		}
+		if st := h.host.GoogleStatus(); st.AuthExpired || st.Paired || !st.NeedsPairing {
+			t.Fatalf("status = %+v, want AuthExpired=false Paired=false NeedsPairing=true", st)
+		}
+	})
+}
+
+func TestLateLogoutAfterSuccessorStartsIsDropped(t *testing.T) {
+	h := newRepairHealHarness(t)
+	if err := client.SaveSession(h.host.SessionPath, &client.SessionData{AuthDataJSON: []byte(`{}`)}); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	install401TransportClient(t, h)
+	h.start(t)
+
+	gen1Transport := h.transport(0)
+
+	// Fail generation 1 via background 401 and let repair bring generation 2 online.
+	if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+	h.awaitHealed(t, 0)
+
+	// A late GaiaLoggedOut from generation 1's reader after generation 2 owns the
+	// session must be dropped without disturbing generation 2 or deleting SessionPath.
+	gen1Transport.emit(&events.GaiaLoggedOut{})
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), repairHealTimeout)
+	defer syncCancel()
+	if err := h.supervisor.Sync(syncCtx); err != nil {
+		t.Fatalf("Sync() after stale late logout error = %v", err)
+	}
+
+	if snap := h.supervisor.Snapshot(); snap.State != bridge.StateOnline || snap.Generation != 2 {
+		t.Fatalf("generation 2 snapshot = %+v, want StateOnline at generation 2", snap)
+	}
+	if _, err := os.Stat(h.host.SessionPath); err != nil {
+		t.Fatalf("session file stat error = %v, want preserved for generation 2", err)
+	}
+	if st := h.host.GoogleStatus(); !st.Connected || !st.Paired || st.AuthExpired {
+		t.Fatalf("generation 2 status = %+v, want Connected=true Paired=true AuthExpired=false", st)
+	}
+}
+
 func TestStaleGenerationAuthExpiredDoesNotAffectNewGeneration(t *testing.T) {
 	h := newRepairHealHarness(t)
 	h.start(t)

@@ -511,6 +511,8 @@ type run struct {
 	admitting       bool
 	admittingLogout bool
 	callbacks       sync.WaitGroup
+	logoutAdmitted  atomic.Bool
+	lateLogoutOnce  sync.Once
 
 	activityMu         sync.Mutex
 	activity           chan struct{}
@@ -776,12 +778,36 @@ func (r *run) admitEvent(evt any) bool {
 	if !r.admitting && !(isLogout && r.admittingLogout) {
 		return false
 	}
+	if isLogout {
+		r.logoutAdmitted.Store(true)
+	}
 	r.callbacks.Add(1)
 	return true
 }
 
+func (r *run) reportLateLogout() {
+	if r == nil || r.sink == nil {
+		return
+	}
+	lateSink, ok := r.sink.(bridge.LateFailureSink)
+	if !ok || lateSink == nil {
+		return
+	}
+	r.lateLogoutOnce.Do(func() {
+		failure, _ := r.classifyEvent(&events.GaiaLoggedOut{})
+		lateSink.ReportLateFailure(r.request.Generation, failure, func() {
+			if r.generation != nil {
+				r.generation.InvalidateSessionAfterTeardown()
+			}
+		})
+	})
+}
+
 func (r *run) handleEvent(evt any) {
 	if !r.admitEvent(evt) {
+		if _, isLogout := evt.(*events.GaiaLoggedOut); isLogout && !r.logoutAdmitted.Load() {
+			r.reportLateLogout()
+		}
 		return
 	}
 	defer r.callbacks.Done()

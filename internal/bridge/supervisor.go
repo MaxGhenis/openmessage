@@ -207,6 +207,12 @@ type pairingEvent struct {
 	event PairEvent
 }
 
+type lateFailureRequest struct {
+	generation Generation
+	failure    OpError
+	onAccepted func()
+}
+
 // Supervisor owns exactly one account's lifecycle, retry, repair, and pairing
 // decisions. All mutable state is serialized by one run loop.
 type Supervisor struct {
@@ -223,10 +229,14 @@ type Supervisor struct {
 
 	commands      chan supervisorCommand
 	activity      chan generationActivity
+	lateFailureCh chan struct{}
 	stopRequested chan struct{}
 	done          chan struct{}
 	stopOnce      sync.Once
 	closing       atomic.Bool
+
+	lateFailuresMu sync.Mutex
+	lateFailures   []lateFailureRequest
 
 	snapshotMu sync.RWMutex
 	snapshot   Snapshot
@@ -298,6 +308,7 @@ func NewSupervisor(
 		observer:      configuration.observer,
 		commands:      make(chan supervisorCommand),
 		activity:      make(chan generationActivity, 256),
+		lateFailureCh: make(chan struct{}, 1),
 		stopRequested: make(chan struct{}),
 		done:          make(chan struct{}),
 		rootCtx:       rootCtx,
@@ -490,6 +501,9 @@ func (s *Supervisor) run() {
 			s.setFinalError(loop.shutdown())
 			return
 		}
+		if loop.startResults == nil && loop.drainLateFailures() {
+			continue
+		}
 		if loop.enforceDueDeadline() {
 			continue
 		}
@@ -498,10 +512,16 @@ func (s *Supervisor) run() {
 		if loop.timer != nil {
 			timerChannel = loop.timer.C()
 		}
+		var lateFailureCh <-chan struct{}
+		if loop.startResults == nil {
+			lateFailureCh = s.lateFailureCh
+		}
 
 		select {
 		case <-s.stopRequested:
 			s.closing.Store(true)
+		case <-lateFailureCh:
+			loop.drainLateFailures()
 		case command := <-s.commands:
 			if s.closing.Load() {
 				command.response <- ErrSupervisorStopped
@@ -1515,6 +1535,9 @@ func (l *supervisorLoop) enforceDueDeadline() bool {
 // future adapter work.
 func (l *supervisorLoop) drainReadyWork() {
 	for {
+		if l.startResults == nil && l.drainLateFailures() {
+			continue
+		}
 		if l.enforceDueDeadline() {
 			continue
 		}
@@ -1794,6 +1817,85 @@ func (s *generationSink) forward(
 	return nil
 }
 
+func (s *Supervisor) enqueueLateFailure(req lateFailureRequest) {
+	if s.closing.Load() {
+		return
+	}
+	s.lateFailuresMu.Lock()
+	s.lateFailures = append(s.lateFailures, req)
+	s.lateFailuresMu.Unlock()
+	select {
+	case s.lateFailureCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Supervisor) takeLateFailures() []lateFailureRequest {
+	s.lateFailuresMu.Lock()
+	if len(s.lateFailures) == 0 {
+		s.lateFailuresMu.Unlock()
+		return nil
+	}
+	items := s.lateFailures
+	s.lateFailures = nil
+	s.lateFailuresMu.Unlock()
+	return items
+}
+
+func (l *supervisorLoop) drainLateFailures() bool {
+	if l.supervisor.closing.Load() {
+		return false
+	}
+	items := l.supervisor.takeLateFailures()
+	if len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if l.supervisor.closing.Load() {
+			return true
+		}
+		l.handleLateFailure(item)
+	}
+	return true
+}
+
+func (l *supervisorLoop) handleLateFailure(req lateFailureRequest) {
+	if req.generation == 0 || req.generation != l.snapshot.Generation {
+		return
+	}
+	switch l.snapshot.State {
+	case StateUnpaired, StatePairing, StateStopped, StateStopping:
+		return
+	case StateBlocked:
+		if l.snapshot.ErrorClass == FailureReauthRequired &&
+			l.snapshot.ErrorFingerprint == req.failure.Fingerprint {
+			return
+		}
+	}
+
+	l.clearTimer()
+	if l.run != nil {
+		_ = l.retireCurrent()
+	}
+	if l.repairResults != nil {
+		if l.repairCancel != nil {
+			l.repairCancel()
+			l.repairCancel = nil
+		}
+		<-l.repairResults
+		l.repairResults = nil
+		l.repairEpoch++
+		l.repairFailed = false
+		l.snapshot.LastRepairFinishedAt = l.supervisor.clock.Now()
+		l.snapshot.LastRepairOutcome = RepairOutcomeBlocked
+		l.snapshot.LastRepairError = req.failure.Error()
+	}
+	if req.onAccepted != nil {
+		req.onAccepted()
+	}
+	l.routeFailure(req.failure)
+}
+
 func (s *Supervisor) enqueueActivity(activity generationActivity) {
 	select {
 	case s.activity <- activity:
@@ -1998,5 +2100,17 @@ func callPair(
 	return pairer.Pair(ctx, request, sink)
 }
 
+func (s *generationSink) ReportLateFailure(generation Generation, failure OpError, onAccepted func()) {
+	if generation != s.generation || s.supervisor.closing.Load() {
+		return
+	}
+	s.supervisor.enqueueLateFailure(lateFailureRequest{
+		generation: generation,
+		failure:    failure,
+		onAccepted: onAccepted,
+	})
+}
+
 var _ ConnectionSink = (*generationSink)(nil)
+var _ LateFailureSink = (*generationSink)(nil)
 var _ PairSink = (*pairingSink)(nil)
