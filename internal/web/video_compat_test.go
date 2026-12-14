@@ -130,12 +130,18 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	}
 	const size = len(src + ":h264")
 	wantRange := fmt.Sprintf("bytes %d-%d/%d", size-5, size-1, size)
-	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange || part.Header().Get("X-Media-Converted") != "h264" {
-		t.Fatalf("range = %d %q %v, want converted tail at %s", part.Code, part.Body, part.Header(), wantRange)
+	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange || part.Header().Get("X-Media-Converted") != "" {
+		t.Fatalf("range = %d %q %v, want converted tail at %s without X-Media-Converted", part.Code, part.Body, part.Header(), wantRange)
+	}
+	badRangeReq := httptest.NewRequest("GET", "http://127.0.0.1"+path+"&compat=h264", nil)
+	badRangeReq.Header.Set("Range", "bytes=9999-")
+	badRange := serveMediaRequest(h, "GET", path+"&compat=h264", nil, badRangeReq.Header)
+	if badRange.Code != 416 || badRange.Header().Get("X-Media-Converted") != "" {
+		t.Fatalf("unsatisfiable range = %d %v, want 416 without X-Media-Converted", badRange.Code, badRange.Header())
 	}
 	assertNoVideoTemps(t, dir)
 	calls, err := os.ReadFile(filepath.Join(os.Getenv("PATH"), "calls"))
-	if err != nil || strings.Count(string(calls), "\n") != 2 {
+	if err != nil || strings.Count(string(calls), "\n") != 3 {
 		t.Fatalf("expected a fresh conversion on each request, calls = %q, %v", calls, err)
 	}
 	for _, arg := range []string{"-protocol_whitelist file", "-map 0:V:0", "-map 0:a:0?", "force_divisible_by=2", "-c:v libx264", "-pix_fmt yuv420p", "-c:a aac", "-movflags +faststart"} {

@@ -4246,9 +4246,50 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 	deadline, _ := ctx.Deadline()
 	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
-	w.Header().Set("X-Media-Converted", "h264")
-	http.ServeContent(w, prepareMediaRangeRequest(r, output, info.Size()), "", time.Time{}, output)
+	http.ServeContent(
+		&status200HeaderWriter{ResponseWriter: w, header: "X-Media-Converted", value: "h264"},
+		prepareMediaRangeRequest(r, output, info.Size()),
+		"", time.Time{}, output,
+	)
 	return nil
+}
+
+type status200HeaderWriter struct {
+	http.ResponseWriter
+	header string
+	value  string
+	wrote  bool
+}
+
+func (w *status200HeaderWriter) WriteHeader(code int) {
+	if !w.wrote {
+		w.wrote = true
+		if code == http.StatusOK {
+			w.Header().Set(w.header, w.value)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *status200HeaderWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *status200HeaderWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
+func (w *status200HeaderWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func copyContextN(ctx context.Context, dst io.Writer, src io.Reader, n int64) error {

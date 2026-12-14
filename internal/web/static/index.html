@@ -7881,6 +7881,18 @@ body::after {
   const mediaRetriesInFlight = new WeakSet();
   const mediaConvertControllers = new WeakMap();
   const mediaConvertObservers = new WeakMap();
+  const mediaConvertedBlobURLs = new WeakMap();
+
+  function revokeConvertedMediaBlobURL(el) {
+    const url = el ? mediaConvertedBlobURLs.get(el) : '';
+    if (!url) return;
+    mediaConvertedBlobURLs.delete(el);
+    if (isFullscreenUsingBlobURL(url)) {
+      deferredRevokedFullscreenBlobURLs.add(url);
+    } else if (window.URL?.revokeObjectURL) {
+      URL.revokeObjectURL(url);
+    }
+  }
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
@@ -7912,14 +7924,24 @@ body::after {
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     const isFullscreen = !!(el.closest && el.closest('.msg-image-fullscreen'));
+    const hasConvertedBlob = !isFullscreen && (
+      mediaConvertedBlobURLs.has(el)
+      || (kind === 'video' && el.src.startsWith('blob:') && (el.dataset.mediaSrc || '').startsWith('/api/'))
+    );
+    if (hasConvertedBlob) {
+      revokeConvertedMediaBlobURL(el);
+      if (el.getAttribute('src')?.startsWith('blob:') || el.src.startsWith('blob:')) {
+        el.removeAttribute('src');
+        el.load();
+      }
+      el.dataset.mediaConvertFailed = 'true';
+    }
     if (isFullscreen || !convertSrc || state.v2Primary !== true) {
       if (loader.querySelector('button') || loader.querySelector('a')) {
         loader.innerHTML = '<span class="msg-media-loading-text" role="status"></span>';
         loader.onclick = null;
       }
-      const message = isFullscreen && kind === 'video' && convertSrc && state.v2Primary === true
-        ? 'Close full screen to convert'
-        : (kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+      const message = kind === 'video' ? 'Video unavailable' : 'Image unavailable';
       setMediaLoaderLabel(loader, message);
       return;
     }
@@ -7940,15 +7962,16 @@ body::after {
       if (el.isConnected || isFullscreenUsingBlobURL(objectURL)) return;
       clearConversion();
       controller.abort();
-      if (objectURL) URL.revokeObjectURL(objectURL);
+      if (objectURL) revokeConvertedMediaBlobURL(el);
     });
     mediaConvertObservers.set(loader, observer);
     const fail = () => {
       clearConversion();
+      el.dataset.mediaConvertFailed = 'true';
       button.remove();
       label.textContent = "Couldn't convert this video.";
     };
-    if (el.src.startsWith('blob:')) return fail();
+    if (hasConvertedBlob || el.dataset.mediaConvertFailed === 'true') return fail();
     button.onclick = async () => {
       if (state.v2Primary !== true) {
         clearConversion();
@@ -7961,25 +7984,15 @@ body::after {
       observer.observe(document.body, { childList: true, subtree: true });
       const timer = setTimeout(() => controller.abort(), VIDEO_CONVERSION_TIMEOUT_MS);
       try {
-        const probe = await fetch(convertSrc, { method: 'HEAD', cache: 'no-store', signal: controller.signal });
-        if (probe.body && typeof probe.body.cancel === 'function') {
-          probe.body.cancel().catch(() => {});
-        }
-        if (state.v2Primary !== true) {
-          clearConversion();
-          showMediaUnavailable(el, kind);
-          return;
-        }
-        if (!probe.ok || probe.headers.get('X-Media-Compat') !== 'h264') {
-          if (!probe.ok) delete el.dataset.mediaHeadOk;
-          delete el.dataset.mediaCompat;
-          clearConversion();
-          showMediaUnavailable(el, kind);
-          return;
-        }
-        el.dataset.mediaHeadOk = 'true';
-        el.dataset.mediaCompat = 'h264';
         const response = await fetch(url, { signal: controller.signal });
+        if (!el.isConnected || state.v2Primary !== true) {
+          if (response.body && typeof response.body.cancel === 'function') {
+            response.body.cancel().catch(() => {});
+          }
+          clearConversion();
+          if (el.isConnected) showMediaUnavailable(el, kind);
+          return;
+        }
         if (response.status === 503) {
           if (response.body && typeof response.body.cancel === 'function') {
             response.body.cancel().catch(() => {});
@@ -7994,26 +8007,31 @@ body::after {
           return fail();
         }
         const blob = await response.blob();
-        if (!el.isConnected || state.v2Primary !== true) return;
-        el.src = objectURL = URL.createObjectURL(blob);
+        if (!el.isConnected || state.v2Primary !== true) {
+          clearConversion();
+          return;
+        }
+        objectURL = URL.createObjectURL(blob);
+        mediaConvertedBlobURLs.set(el, objectURL);
+        el.src = objectURL;
         delete el.dataset.mediaFailed;
         el.play().catch(() => {});
       } catch {
         if (mediaConvertControllers.get(loader) === controller) fail();
-        else observer.disconnect();
+        else clearConversion();
       }
       finally { clearTimeout(timer); }
     };
   }
 
   function syncMediaConversionAvailability() {
-    const videos = [];
-    if ($messagesArea) {
-      videos.push(...$messagesArea.querySelectorAll('.msg-media video[data-media-failed="true"]'));
-    }
-    videos.push(...document.querySelectorAll('.msg-image-fullscreen video[data-media-failed="true"]'));
-    videos.forEach((el) => {
+    if (!$messagesArea) return;
+    $messagesArea.querySelectorAll('.msg-media video[data-media-failed="true"]').forEach((el) => {
       const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
+      if (state.v2Primary === true && el.dataset.mediaConvertFailed === 'true' && src.startsWith('/api/')) {
+        showMediaUnavailable(el, 'video', src);
+        return;
+      }
       const canConvert = state.v2Primary === true
         && src.startsWith('/api/')
         && el.dataset.mediaHeadOk === 'true'
@@ -8069,7 +8087,9 @@ body::after {
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
-    if (kind === 'video' && src.startsWith('/api/') && el.src.startsWith('blob:')) return showMediaUnavailable(el, kind, src);
+    if (kind === 'video' && src.startsWith('/api/') && el.src.startsWith('blob:')) {
+      return showMediaUnavailable(el, kind, el.closest && el.closest('.msg-image-fullscreen') ? '' : src);
+    }
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
       showMediaUnavailable(el, kind);
@@ -13283,6 +13303,7 @@ body::after {
       mediaUnavailable: structural.mediaUnavailable,
       mediaSrc: structural.mediaSrc,
       pendingAttachment: structural.pendingAttachment,
+      isGifVideo: isGifVideoAttachment(structural.mimeType, content.body),
     });
 
     return {
@@ -13296,6 +13317,11 @@ body::after {
       attachmentSignature,
       renderSignature: JSON.stringify([structural, patchable]),
     };
+  }
+
+  function isGifVideoAttachment(mimeType, body) {
+    const mime = String(mimeType || '').toLowerCase();
+    return mime.startsWith('video/') && (mime.includes('gif=1') || String(body || '').trim() === '[GIF]');
   }
 
   function isFailedQueuedSend(message) {
@@ -13532,7 +13558,7 @@ body::after {
         }
         html += `</div>`;
       } else if (hasMediaID && isVideo && mediaSrc) {
-        const isGifVideo = mimeType.includes('gif=1') || String(content.body || '').trim() === '[GIF]';
+        const isGifVideo = isGifVideoAttachment(mimeType, content.body);
         const eagerVideo = !!patchable.pendingSend || isGifVideo;
         const fsDownloadSrcAttr = downloadInfo.canDownload ? escapeHtml(mediaSrc) : '';
         html += `<div class="msg-media">`;
@@ -18805,8 +18831,9 @@ body::after {
             return;
           }
           if (action === 'view-fullscreen') {
-            const msgEl = context.msgEl || null;
-            const info = messageMediaDownloadInfo(message, msgEl);
+            const msgEl = resolveLiveThreadMessageEl(context.msgEl || null, message);
+            const currentMessage = (msgEl && msgEl._renderedMessage) || message;
+            const info = messageMediaDownloadInfo(currentMessage, msgEl);
             const activeMediaEl = msgEl ? msgEl.querySelector('.msg-media img, .msg-media video') : null;
             if (info.isVisualMedia && activeMediaEl && openMediaElementFullscreen(activeMediaEl, {
               downloadSrc: info.canDownload ? info.src : '',
@@ -18814,7 +18841,9 @@ body::after {
             })) {
               return;
             }
-            const previewSrc = (activeMediaEl && (activeMediaEl.currentSrc || activeMediaEl.src || activeMediaEl.dataset.mediaSrc)) || info.src || (message._pendingSend ? message._pendingFileURL : '');
+            const previewSrc = (activeMediaEl && (activeMediaEl.currentSrc || activeMediaEl.src || activeMediaEl.dataset.mediaSrc))
+              || (msgEl ? info.src : '')
+              || (currentMessage._pendingSend ? currentMessage._pendingFileURL : '');
             if (previewSrc && info.isVisualMedia) {
               showFullscreen(previewSrc, info.kind, {
                 downloadSrc: info.canDownload ? info.src : '',
@@ -18826,7 +18855,10 @@ body::after {
             return;
           }
           if (action === 'download-media') {
-            triggerMessageMediaDownload(message, context.msgEl || null);
+            const msgEl = resolveLiveThreadMessageEl(context.msgEl || null, message);
+            if (msgEl) {
+              triggerMessageMediaDownload((msgEl && msgEl._renderedMessage) || message, msgEl);
+            }
             return;
           }
           if (action === 'copy-message') {
@@ -19201,6 +19233,14 @@ body::after {
         : '.msg-media video:not(.msg-gif-video)';
     }
     return '';
+  }
+
+  function resolveLiveThreadMessageEl(msgEl, message = null) {
+    if (msgEl && msgEl.isConnected) return msgEl;
+    const msgID = (msgEl && msgEl.dataset && msgEl.dataset.msgId) || messageIDString(message);
+    if (!msgID || !$messagesArea) return null;
+    return Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
+      .find((node) => node.dataset.msgId === msgID) || null;
   }
 
   function resolveFullscreenTriggerEl(overlay) {
