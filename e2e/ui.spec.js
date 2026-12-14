@@ -14316,3 +14316,113 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
+
+test('coalesces SMS and RCS Google threads for the same person into one sidebar row with one avatar marker', async ({ page }) => {
+  const now = Date.now();
+  const conversations = [
+    {
+      ConversationID: 'mia-rcs',
+      Name: 'Mia Beveridge',
+      IsGroup: false,
+      Participants: JSON.stringify([
+        { name: 'David Beveridge', number: '+19705550100', is_me: true },
+        { name: 'Mia Beveridge', number: '+19705550199' },
+      ]),
+      LastMessageTS: now - 1000,
+      LastMessagePreview: 'Latest RCS message',
+      UnreadCount: 1,
+      SourcePlatform: 'sms',
+      DisplayProtocol: 'RCS',
+    },
+    {
+      ConversationID: 'mia-sms',
+      Name: 'Mia Beveridge',
+      IsGroup: false,
+      Participants: JSON.stringify([
+        { name: 'David Beveridge', number: '+19705550100', is_me: true },
+        { name: 'Mia Beveridge', number: '+19705550199' },
+      ]),
+      LastMessageTS: now - 60_000,
+      LastMessagePreview: 'Older SMS message',
+      UnreadCount: 2,
+      SourcePlatform: 'sms',
+      DisplayProtocol: 'Text',
+    },
+    {
+      ConversationID: 'jordan-wa',
+      Name: 'Jordan Rivera',
+      IsGroup: false,
+      Participants: JSON.stringify([
+        { name: 'Jordan Rivera', number: '+14695550142' },
+      ]),
+      LastMessageTS: now - 120_000,
+      LastMessagePreview: 'WhatsApp ping',
+      UnreadCount: 0,
+      SourcePlatform: 'whatsapp',
+    },
+    {
+      ConversationID: 'jordan-sms',
+      Name: 'Jordan Rivera',
+      IsGroup: false,
+      Participants: JSON.stringify([
+        { name: 'Jordan Rivera', number: '+14695550142' },
+      ]),
+      LastMessageTS: now - 180_000,
+      LastMessagePreview: 'SMS ping',
+      UnreadCount: 0,
+      SourcePlatform: 'sms',
+      DisplayProtocol: 'Text',
+    },
+  ];
+
+  await page.route('**/api/conversations?*', async route => {
+    await route.fulfill({ json: conversations });
+  });
+  await page.route('**/api/conversations/mia-rcs/messages?*', async route => {
+    await route.fulfill({
+      json: [
+        {
+          MessageID: 'm-rcs-1',
+          ConversationID: 'mia-rcs',
+          SenderName: 'Mia Beveridge',
+          SenderNumber: '+19705550199',
+          Body: 'Latest RCS message',
+          TimestampMS: now - 1000,
+          Status: 'INCOMING_COMPLETE',
+          IsFromMe: false,
+          SourcePlatform: 'sms',
+        },
+      ],
+    });
+  });
+
+  try {
+    await page.goto('/');
+
+    // Mia's SMS and RCS Google threads share source_platform='sms' and must
+    // coalesce into ONE sidebar row with ONE Google Messages avatar marker.
+    const miaRows = page.locator('#conversation-list > .convo-item').filter({
+      has: page.locator('.convo-name').getByText('Mia Beveridge', { exact: true }),
+    });
+    await expect(miaRows).toHaveCount(1);
+    await expect(miaRows.first().locator('.convo-avatar .avatar-platform-stack .platform-chip')).toHaveCount(1);
+    await expect(miaRows.first().locator('.convo-avatar .avatar-platform-stack .platform-chip')).toHaveText('RCS');
+    await expect(miaRows.first().locator('.convo-preview')).toHaveText('Latest RCS message');
+    await expect(miaRows.first().locator('.convo-unread')).toHaveText('3');
+
+    // Cross-platform grouping (SMS + WhatsApp) continues to show both markers.
+    const jordanRows = page.locator('#conversation-list > .convo-item').filter({
+      has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+    });
+    await expect(jordanRows).toHaveCount(1);
+    await expect(jordanRows.first().locator('.convo-avatar .avatar-platform-stack .platform-chip')).toHaveCount(2);
+
+    // Clicking Mia's unified row opens the most recent thread (RCS).
+    await miaRows.first().click();
+    await expect(page.locator('#messages-area')).toContainText('Latest RCS message');
+    await expect(page.locator('#chat-header-avatar .platform-chip')).toHaveCount(1);
+    await expect(page.locator('#chat-header-avatar .platform-chip')).toHaveText('RCS');
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});

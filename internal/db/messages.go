@@ -12,7 +12,23 @@ import (
 // messageColumns is the canonical column list for SELECT queries on messages.
 const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
 
-var ErrMessageNotFound = errors.New("message not found")
+var (
+	ErrMessageNotFound = errors.New("message not found")
+	ErrEmptyMessageID  = errors.New("message_id is required")
+)
+
+func validateMessageIDs(m *Message) error {
+	if m == nil {
+		return ErrEmptyMessageID
+	}
+	if strings.TrimSpace(m.MessageID) == "" {
+		return ErrEmptyMessageID
+	}
+	if strings.TrimSpace(m.ConversationID) == "" {
+		return ErrEmptyConversationID
+	}
+	return nil
+}
 
 const (
 	MaxTranscriptBytes      = 64 << 10
@@ -46,6 +62,9 @@ func allocSequenceTx(tx *sql.Tx, name string) (int64, error) {
 }
 
 func (s *Store) UpsertMessage(m *Message) error {
+	if err := validateMessageIDs(m); err != nil {
+		return err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -187,6 +206,9 @@ func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(
 }
 
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
+	if err := validateMessageIDs(m); err != nil {
+		return err
+	}
 	if strings.TrimSpace(m.SourcePlatform) == "" {
 		m.SourcePlatform = "sms"
 	}
@@ -375,6 +397,9 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteDraftID string) (string, error) {
 	if m == nil {
 		return "", errors.New("record outgoing message: nil message")
+	}
+	if err := validateMessageIDs(m); err != nil {
+		return "", err
 	}
 
 	tx, err := s.db.Begin()

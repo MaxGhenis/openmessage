@@ -7472,11 +7472,22 @@ body::after {
   function avatarPlatformsForConversation(convo) {
     if (!convo) return [];
     if (convo.IsGroup) return [displayPlatformForRoute(convo)];
-    return linkedRoutesForConversation(convo).map(displayPlatformForRoute);
+    return avatarPlatformsForConversations(linkedRoutesForConversation(convo));
   }
 
   function avatarPlatformsForConversations(convos = []) {
-    return distinctPlatforms((convos || []).map(displayPlatformForRoute));
+    const bySource = new Map();
+    const active = (convos || []).find(route => route && route.ConversationID === activeConvoId);
+    if (active) {
+      bySource.set(sourcePlatformOf(active), displayPlatformForRoute(active));
+    }
+    sortRoutesByRecency(convos || []).forEach(route => {
+      const source = sourcePlatformOf(route);
+      if (!bySource.has(source)) {
+        bySource.set(source, displayPlatformForRoute(route));
+      }
+    });
+    return distinctPlatforms(Array.from(bySource.values()));
   }
 
   function cachedAvatarImage(name, numbers = [], whatsAppConversationID = '', googleRefs = {}) {
@@ -9508,8 +9519,7 @@ body::after {
     });
     return items.flatMap(item => {
       if (item.type !== 'candidate') return [item];
-      const distinctPlatforms = new Set(item.convos.map(sourcePlatformOf));
-      if (item.convos.length < 2 || distinctPlatforms.size < 2) {
+      if (item.convos.length < 2) {
         return item.convos.map(convo => ({ type: 'conversation', convo }));
       }
       return [{

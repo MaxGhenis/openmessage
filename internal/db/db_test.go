@@ -429,10 +429,11 @@ func TestMediaFieldMigration(t *testing.T) {
 
 	// Insert a message with media fields - should not error
 	err = store.UpsertMessage(&Message{
-		MessageID:     "m1",
-		MediaID:       "mid",
-		MimeType:      "image/gif",
-		DecryptionKey: "key",
+		MessageID:      "m1",
+		ConversationID: "c1",
+		MediaID:        "mid",
+		MimeType:       "image/gif",
+		DecryptionKey:  "key",
 	})
 	if err != nil {
 		t.Fatalf("expected media columns to exist: %v", err)

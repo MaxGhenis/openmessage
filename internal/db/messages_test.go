@@ -730,11 +730,11 @@ func TestSearchMessages_Comprehensive(t *testing.T) {
 	store := newTestStore(t)
 
 	msgs := []Message{
-		{MessageID: "s1", SenderNumber: "+1111", Body: "Hello world", TimestampMS: 1000},
-		{MessageID: "s2", SenderNumber: "+2222", Body: "hello there", TimestampMS: 2000},
-		{MessageID: "s3", SenderNumber: "+1111", Body: "HELLO AGAIN", TimestampMS: 3000},
-		{MessageID: "s4", SenderNumber: "+1111", Body: "Goodbye", TimestampMS: 4000},
-		{MessageID: "s5", SenderNumber: "+2222", Body: "Nothing relevant", TimestampMS: 5000},
+		{MessageID: "s1", ConversationID: "c1", SenderNumber: "+1111", Body: "Hello world", TimestampMS: 1000},
+		{MessageID: "s2", ConversationID: "c1", SenderNumber: "+2222", Body: "hello there", TimestampMS: 2000},
+		{MessageID: "s3", ConversationID: "c1", SenderNumber: "+1111", Body: "HELLO AGAIN", TimestampMS: 3000},
+		{MessageID: "s4", ConversationID: "c1", SenderNumber: "+1111", Body: "Goodbye", TimestampMS: 4000},
+		{MessageID: "s5", ConversationID: "c1", SenderNumber: "+2222", Body: "Nothing relevant", TimestampMS: 5000},
 	}
 	for i := range msgs {
 		if err := store.UpsertMessage(&msgs[i]); err != nil {
@@ -790,9 +790,10 @@ func TestSearchMessages_Comprehensive(t *testing.T) {
 	t.Run("special characters in search query", func(t *testing.T) {
 		// Insert a message with special characters.
 		store.UpsertMessage(&Message{
-			MessageID:   "s-special",
-			Body:        "Price is $100.00 (50% off!)",
-			TimestampMS: 6000,
+			MessageID:      "s-special",
+			ConversationID: "c1",
+			Body:           "Price is $100.00 (50% off!)",
+			TimestampMS:    6000,
 		})
 
 		got, err := store.SearchMessages("$100", "", 100)
@@ -814,9 +815,10 @@ func TestSearchMessages_Comprehensive(t *testing.T) {
 
 	t.Run("search with emoji in body", func(t *testing.T) {
 		store.UpsertMessage(&Message{
-			MessageID:   "s-emoji",
-			Body:        "Great job! 🎉",
-			TimestampMS: 7000,
+			MessageID:      "s-emoji",
+			ConversationID: "c1",
+			Body:           "Great job! 🎉",
+			TimestampMS:    7000,
 		})
 		got, err := store.SearchMessages("🎉", "", 100)
 		if err != nil {
@@ -1207,11 +1209,12 @@ func TestUpsertMessage_EmptyBody(t *testing.T) {
 
 	// Media-only messages can have empty bodies.
 	msg := &Message{
-		MessageID:   "media-only",
-		MediaID:     "mid-1",
-		MimeType:    "video/mp4",
-		Body:        "",
-		TimestampMS: 1000,
+		MessageID:      "media-only",
+		ConversationID: "c1",
+		MediaID:        "mid-1",
+		MimeType:       "video/mp4",
+		Body:           "",
+		TimestampMS:    1000,
 	}
 	if err := store.UpsertMessage(msg); err != nil {
 		t.Fatalf("upsert: %v", err)

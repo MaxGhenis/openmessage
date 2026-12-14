@@ -1026,6 +1026,9 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	if m == nil {
 		return res, nil
 	}
+	if err := validateMessageIDs(m); err != nil {
+		return nil, err
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
