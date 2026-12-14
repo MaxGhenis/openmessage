@@ -4361,6 +4361,27 @@ async function startPicnicTyping(page, request, senderName = 'Mia') {
   return { status, startedAt, fontFamily };
 }
 
+// The pulse runs and changes the color; a renamed or missing @keyframes leaves only the property.
+async function expectTypingPulse(status) {
+  const colors = await status.evaluate(el => {
+    const pulses = el.getAnimations().filter(a => a.animationName === 'typing-pulse' && a.playState === 'running');
+    if (pulses.length !== 1) return null;
+    const [pulse] = pulses;
+    const duration = pulse.effect.getComputedTiming().duration;
+    // Seek without pause() or play(), which would take the animation out of CSS control.
+    const resume = pulse.currentTime;
+    pulse.currentTime = 0;
+    const start = getComputedStyle(el).color;
+    pulse.currentTime = duration / 2;
+    const middle = getComputedStyle(el).color;
+    pulse.currentTime = resume;
+    return { duration, start, middle };
+  });
+  expect(colors).not.toBeNull();
+  expect(colors.duration).toBeGreaterThan(0);
+  expect(colors.middle).not.toBe(colors.start);
+}
+
 test('pulses the typing indicator without resizing or clipping the header status', async ({ page, request }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   const { status, fontFamily } = await startPicnicTyping(page, request, 'a1a98e48-12ae-4d75-8b0c-30440f199cb3');
@@ -4369,7 +4390,7 @@ test('pulses the typing indicator without resizing or clipping the header status
   await expect(status).toHaveCSS('font-family', fontFamily);
   await expect(status).toHaveCSS('max-width', 'none');
   await expect(status).toHaveCSS('clip-path', 'none');
-  await expect(status).not.toHaveCSS('animation-name', 'none');
+  await expectTypingPulse(status);
   // The typing state may only recolor and pulse: the same text without the class lays out identically.
   const box = () => status.evaluate(el => {
     const r = el.getBoundingClientRect();
@@ -4391,22 +4412,35 @@ test('pulses the typing indicator without resizing or clipping the header status
     return new Set(Array.from(range.getClientRects(), r => Math.round(r.top))).size;
   });
   expect(lineTops).toBe(1);
+  // No header control covers any of the text, so the "is typing..." suffix is readable.
+  // The search box is the opaque wrapper with its icon, not the transparent input inside it.
+  const covered = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const text = Array.from(range.getClientRects());
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, .chat-header-tools .thread-search-input-wrap')).filter(control => {
+      const r = control.getBoundingClientRect();
+      return r.width > 0 && text.some(t => t.right > r.left && t.left < r.right && t.bottom > r.top && t.top < r.bottom);
+    }).map(control => control.id || control.className);
+  });
+  expect(covered).toEqual([]);
   await status.evaluate(el => el.classList.remove('typing'));
   expect(typingBox).toEqual(await box());
   await status.evaluate(el => el.classList.add('typing'));
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(status).toHaveCSS('animation-name', 'none');
+  expect(await status.evaluate(el => el.getAnimations().filter(a => a.animationName === 'typing-pulse').length)).toBe(0);
   await expect(status).toHaveClass(/\btyping\b/);
 });
 
 test('keeps header buttons clickable while a long typing status pulses over them', async ({ page, request }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   const { status } = await startPicnicTyping(page, request, 'W'.repeat(160));
-  await expect(status).not.toHaveCSS('animation-name', 'none');
+  await expectTypingPulse(status);
   // The overflowing status must stay under every header control it crosses, as on main.
   const hits = await page.evaluate(() => {
     const s = document.getElementById('chat-header-status').getBoundingClientRect();
-    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, #thread-search-input')).flatMap(el => {
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, .chat-header-tools .thread-search-input-wrap')).flatMap(el => {
       const r = el.getBoundingClientRect();
       const left = Math.max(r.left, s.left), right = Math.min(r.right, s.right);
       const top = Math.max(r.top, s.top), bottom = Math.min(r.bottom, s.bottom);
@@ -4419,17 +4453,21 @@ test('keeps header buttons clickable while a long typing status pulses over them
   expect(hits.filter(h => !h.onTop)).toEqual([]);
 });
 
-test('clears typing immediately when the event stream errors', async ({ page, request }) => {
-  const { status, startedAt } = await startPicnicTyping(page, request);
-  // A real EventSource error arrives with the stream no longer open.
-  await page.evaluate(() => {
-    window.__typingStream.close();
-    window.__typingStream.dispatchEvent(new Event('error'));
+// A dropped connection errors while the browser reconnects (CONNECTING); a refused one errors CLOSED.
+for (const state of ['CONNECTING', 'CLOSED']) {
+  test(`clears typing immediately when the event stream errors while ${state}`, async ({ page, request }) => {
+    const { status, startedAt } = await startPicnicTyping(page, request);
+    await page.evaluate(state => {
+      const stream = window.__typingStream;
+      if (state === 'CLOSED') stream.close();
+      else Object.defineProperty(stream, 'readyState', { configurable: true, get: () => EventSource.CONNECTING });
+      stream.dispatchEvent(new Event('error'));
+    }, state);
+    await expect(status).toHaveText('12 members', { timeout: 1000 });
+    // An idle timeout at six seconds must never pass as a live clear.
+    expect(Date.now() - startedAt).toBeLessThan(5000);
   });
-  await expect(status).toHaveText('12 members', { timeout: 1000 });
-  // An idle timeout at six seconds must never pass as a live clear.
-  expect(Date.now() - startedAt).toBeLessThan(5000);
-});
+}
 
 test('shows a desktop notification for an unseen inbound message when enabled', async ({ page, request }) => {
   const inbound = `Notification inbound ${Date.now()}`;

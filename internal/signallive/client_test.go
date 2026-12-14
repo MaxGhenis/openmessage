@@ -1336,22 +1336,28 @@ func TestProcessReceiveLineTypingGroupIDFallback(t *testing.T) {
 		{`"groupInfo":{"groupId":"nested"}`, "signal-group:nested"},
 		{`"groupId":" ","groupInfo":{"groupId":""}`, "signal:+15551234567"},
 	} {
-		var got []string
-		bridge := &Bridge{}
-		bridge.callbacks.OnTypingChange = func(conversationID, _, _ string, typing bool) {
-			got = append(got, fmt.Sprintf("%s typing=%v", conversationID, typing))
-		}
-		typing := `"action":"STARTED"`
-		if tc.fields != "" {
-			typing += "," + tc.fields
-		}
-		line := `{"envelope":{"sourceNumber":"+15551234567","typingMessage":{` + typing + `}}}`
-		if ok, err := bridge.processReceiveLine("+15551230000", []byte(line), false); err != nil || !ok {
-			t.Fatalf("processReceiveLine() = %v, %v", ok, err)
-		}
-		// Exactly one start, in the group: never also in the sender's direct thread.
-		if want := tc.want + " typing=true"; len(got) != 1 || got[0] != want {
-			t.Errorf("typing with %s published %q, want only %q", tc.fields, got, want)
+		// A stop must reach the same thread as its start.
+		for _, action := range []struct {
+			name   string
+			typing bool
+		}{{"STARTED", true}, {"STOPPED", false}} {
+			var got []string
+			bridge := &Bridge{}
+			bridge.callbacks.OnTypingChange = func(conversationID, _, _ string, typing bool) {
+				got = append(got, fmt.Sprintf("%s typing=%v", conversationID, typing))
+			}
+			typing := `"action":"` + action.name + `"`
+			if tc.fields != "" {
+				typing += "," + tc.fields
+			}
+			line := `{"envelope":{"sourceNumber":"+15551234567","typingMessage":{` + typing + `}}}`
+			if ok, err := bridge.processReceiveLine("+15551230000", []byte(line), false); err != nil || !ok {
+				t.Fatalf("processReceiveLine() = %v, %v", ok, err)
+			}
+			// Exactly one event, in the group: never also in the sender's direct thread.
+			if want := fmt.Sprintf("%s typing=%v", tc.want, action.typing); len(got) != 1 || got[0] != want {
+				t.Errorf("%s with %s published %q, want only %q", action.name, tc.fields, got, want)
+			}
 		}
 	}
 }

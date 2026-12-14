@@ -505,6 +505,45 @@ func TestHandleMessage_SchedulesPendingMediaRefreshForUndownloadedMMS(t *testing
 	}
 }
 
+func TestHandleTyping_SkipsExactSelfInDirectThread(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "d1",
+		Name:           "Dana",
+		Participants: `[
+			{"name":"Dana","number":"+15550102"},
+			{"name":"Me","number":"+14793456789","is_me":true}
+		]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, number string
+		want         int
+	}{
+		{"exact self", "+14793456789", 0},
+		{"peer", "+15550102", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+			handler.OnTypingChange = func(string, string, string, bool) { calls++ }
+			handler.Handle(&gmproto.TypingData{
+				ConversationID: "d1",
+				User:           &gmproto.User{Number: tc.number},
+				Type:           gmproto.TypingTypes_STARTED_TYPING,
+			})
+			if calls != tc.want {
+				t.Fatalf("typing callbacks = %d, want %d", calls, tc.want)
+			}
+		})
+	}
+}
+
 func TestHandleTyping_SkipsSelfByNormalizedNumber(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
