@@ -8,7 +8,10 @@ import (
 	"crypto/cipher"
 	"crypto/sha1"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"maps"
@@ -146,7 +149,7 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 		}
 	})
 
-	t.Run("resolves XDG_CONFIG_HOME with dot-dot after symlink", func(t *testing.T) {
+	t.Run("cleans XDG_CONFIG_HOME lexically with dot-dot after symlink", func(t *testing.T) {
 		home := resolvedLinuxSignalHome(t)
 		archive := filepath.Join(home, "archive")
 		if err := os.MkdirAll(filepath.Join(archive, "work"), 0o700); err != nil {
@@ -155,14 +158,88 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 		if err := os.Symlink(filepath.Join(archive, "work"), filepath.Join(home, "link")); err != nil {
 			t.Fatal(err)
 		}
-		want := filepath.Join(archive, "cfg/Signal/sql/db.sqlite")
+		want := filepath.Join(home, "cfg/Signal/sql/db.sqlite")
 		writeSignalTestFile(t, want, "stub", 0o600)
-		// A decoy under the lexically cleaned path must not be chosen over the
-		// OS-resolved directory that os.ReadDir listed.
-		writeSignalTestFile(t, filepath.Join(home, "cfg/Signal/sql/db.sqlite"), "decoy", 0o600)
+		// Path cleaning is lexical, so a profile under the symlink target's parent
+		// is not chosen over the lexically cleaned path that os.ReadDir lists.
+		writeSignalTestFile(t, filepath.Join(archive, "cfg/Signal/sql/db.sqlite"), "decoy", 0o600)
 		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "link")+"/../cfg")
 		if got, err := run(t); err != nil || got != want {
 			t.Fatalf("import opened %q, %v; want %q", got, err, want)
+		}
+	})
+
+	t.Run("keeps snap current symlink across revision refresh", func(t *testing.T) {
+		home := resolvedLinuxSignalHome(t)
+		snapDir := filepath.Join(home, "snap/signal-desktop")
+		rev42 := filepath.Join(snapDir, "42/.config/Signal")
+		writeSignalTestFile(t, filepath.Join(rev42, "sql/db.sqlite"), "stub", 0o600)
+		writeSignalTestFile(t, filepath.Join(rev42, "attachments.noindex/ab/photo.png"), "png-v1", 0o600)
+		current := filepath.Join(snapDir, "current")
+		if err := os.Symlink("42", current); err != nil {
+			t.Fatal(err)
+		}
+
+		exportJSON, err := json.Marshal(signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID:              "ann",
+				Type:            "private",
+				ProfileFullName: "Ann",
+				E164:            "+15551230001",
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID:             "1",
+				ConversationID: "ann",
+				Type:           "incoming",
+				SentAt:         1000,
+				ContentType:    "image/png",
+				AttachmentPath: "ab/photo.png",
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "opened")
+		importer, store := newSignalDesktopHelperRun(t,
+			fmt.Sprintf("printf '%%s' \"$1\" > '%s'\nprintf '%%s' '%s'\n", out, string(exportJSON)))
+		importer.SupportDir = ""
+		if _, err := importer.ImportFromDB(store); err != nil {
+			t.Fatal(err)
+		}
+
+		wantDB := filepath.Join(current, ".config/Signal/sql/db.sqlite")
+		if opened, _ := os.ReadFile(out); string(opened) != wantDB {
+			t.Fatalf("import opened %q, want %q", opened, wantDB)
+		}
+		msgs, err := store.GetMessagesByConversation("signal:+15551230001", 10)
+		if err != nil || len(msgs) != 1 || !strings.HasPrefix(msgs[0].MediaID, signalAttachmentPrefix) {
+			t.Fatalf("stored messages = %+v, %v; want 1 message with %s MediaID", msgs, err, signalAttachmentPrefix)
+		}
+		decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(msgs[0].MediaID, signalAttachmentPrefix))
+		if err != nil {
+			t.Fatalf("decode MediaID %q: %v", msgs[0].MediaID, err)
+		}
+		wantAttachment := filepath.Join(current, ".config/Signal/attachments.noindex/ab/photo.png")
+		if string(decoded) != wantAttachment {
+			t.Fatalf("decoded MediaID path = %q, want %q", decoded, wantAttachment)
+		}
+
+		// Simulate Snap refreshing to revision 43 and removing revision 42.
+		rev43 := filepath.Join(snapDir, "43/.config/Signal")
+		writeSignalTestFile(t, filepath.Join(rev43, "sql/db.sqlite"), "stub", 0o600)
+		writeSignalTestFile(t, filepath.Join(rev43, "attachments.noindex/ab/photo.png"), "png-v2", 0o600)
+		if err := os.Remove(current); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("43", current); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(snapDir, "42")); err != nil {
+			t.Fatal(err)
+		}
+
+		if got, err := os.ReadFile(string(decoded)); err != nil || string(got) != "png-v2" {
+			t.Fatalf("reading stored MediaID path %q after snap refresh = %q, %v; want %q", decoded, got, err, "png-v2")
 		}
 	})
 
@@ -861,9 +938,18 @@ func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
 			}
 		}
 	}
-	assertWALImported := func(t *testing.T, store *db.Store) {
+	assertWALImported := func(t *testing.T, store *db.Store, dirs ...string) {
 		t.Helper()
+		before := make([]map[string]signalTestDirEntry, len(dirs))
+		for i, dir := range dirs {
+			before[i] = signalTestDirEntries(t, dir)
+		}
 		result, err := (&SignalDesktop{}).ImportFromDB(store)
+		for i, dir := range dirs {
+			if !maps.EqualFunc(before[i], signalTestDirEntries(t, dir), signalTestDirEntryEqual) {
+				t.Errorf("import changed entries or contents in %s", dir)
+			}
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -888,7 +974,7 @@ func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
 		if err := os.Symlink(archiveDB, dbPath); err != nil {
 			t.Fatal(err)
 		}
-		assertWALImported(t, store)
+		assertWALImported(t, store, archiveDir, filepath.Dir(dbPath))
 	})
 
 	t.Run("dot-dot after symlinked directory", func(t *testing.T) {
@@ -921,7 +1007,7 @@ func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
 		if err := os.Symlink("via/../history.sqlite", dbPath); err != nil {
 			t.Fatal(err)
 		}
-		assertWALImported(t, store)
+		assertWALImported(t, store, archiveDir, filepath.Dir(dbPath))
 	})
 }
 
@@ -1040,23 +1126,45 @@ func TestSignalDesktopFractionalSentAtConsistentAcrossImportModes(t *testing.T) 
 	}
 }
 
-func TestSignalDesktopHelperLeavesDatabaseUnchanged(t *testing.T) {
-	files := func(t *testing.T, dir string) map[string][]byte {
-		t.Helper()
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data := make(map[string][]byte)
-		for _, entry := range entries {
-			content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+type signalTestDirEntry struct {
+	kind    string
+	content []byte
+}
+
+func signalTestDirEntryEqual(a, b signalTestDirEntry) bool {
+	return a.kind == b.kind && bytes.Equal(a.content, b.content)
+}
+
+func signalTestDirEntries(t *testing.T, dir string) map[string]signalTestDirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make(map[string]signalTestDirEntry, len(entries))
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		switch {
+		case entry.Type()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			data[entry.Name()] = content
+			data[entry.Name()] = signalTestDirEntry{kind: "symlink", content: []byte(target)}
+		case entry.IsDir():
+			data[entry.Name()] = signalTestDirEntry{kind: "dir"}
+		default:
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data[entry.Name()] = signalTestDirEntry{kind: "file", content: content}
 		}
-		return data
 	}
+	return data
+}
+
+func TestSignalDesktopHelperLeavesDatabaseUnchanged(t *testing.T) {
 	for _, tc := range []struct {
 		state          string
 		wal, shm, fail bool
@@ -1073,14 +1181,14 @@ func TestSignalDesktopHelperLeavesDatabaseUnchanged(t *testing.T) {
 			}
 			dbPath, store := newSignalDesktopLinuxProfile(t, tc.state, schema)
 			dir := filepath.Dir(dbPath)
-			before := files(t, dir)
+			before := signalTestDirEntries(t, dir)
 			_, wal := before["db.sqlite-wal"]
 			_, shm := before["db.sqlite-shm"]
-			if len(before["db.sqlite"]) == 0 || wal != tc.wal || shm != tc.shm {
+			if len(before["db.sqlite"].content) == 0 || wal != tc.wal || shm != tc.shm {
 				t.Fatalf("unexpected fixture: WAL %t, SHM %t", wal, shm)
 			}
 			result, err := (&SignalDesktop{}).ImportFromDB(store)
-			if !maps.EqualFunc(before, files(t, dir), bytes.Equal) {
+			if !maps.EqualFunc(before, signalTestDirEntries(t, dir), signalTestDirEntryEqual) {
 				t.Error("import changed the files or their contents in the profile's sql directory")
 			}
 			if tc.fail && (err == nil || !strings.Contains(err.Error(), "no such table: messages")) {
@@ -1099,7 +1207,7 @@ func TestSignalDesktopHelperLeavesDatabaseUnchanged(t *testing.T) {
 		signalDesktopSQLKeyFn = func(string) (string, error) {
 			return signalTestKey, os.Remove(dbPath)
 		}
-		if _, err := (&SignalDesktop{}).ImportFromDB(store); err == nil || len(files(t, filepath.Dir(dbPath))) != 0 {
+		if _, err := (&SignalDesktop{}).ImportFromDB(store); err == nil || len(signalTestDirEntries(t, filepath.Dir(dbPath))) != 0 {
 			t.Fatalf("import must fail without recreating the database: %v", err)
 		}
 	})

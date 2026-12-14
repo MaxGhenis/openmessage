@@ -90,21 +90,18 @@ func signalDesktopLinuxSupportDir() (string, error) {
 }
 
 func signalDesktopSubdirs(parent, prefix string) ([]string, error) {
-	resolved, err := filepath.EvalSymlinks(parent)
+	parent = filepath.Clean(parent)
+	entries, err := os.ReadDir(parent)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("cannot check Signal Desktop profiles at %s; give the folder to import as the path: %w", parent, err)
 	}
-	entries, err := os.ReadDir(resolved)
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-		return nil, fmt.Errorf("cannot check Signal Desktop profiles; give the folder to import as the path: %w", err)
-	}
 	var dirs []string
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), prefix) && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0) {
-			dirs = append(dirs, filepath.Join(resolved, entry.Name()))
+			dirs = append(dirs, filepath.Join(parent, entry.Name()))
 		}
 	}
 	return dirs, nil
