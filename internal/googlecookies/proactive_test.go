@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
 )
 
 func TestProfileCookieWatcherAppliesOnlyBrowserChanges(t *testing.T) {
@@ -93,5 +95,40 @@ func TestProfileCookieStampFollowsWriteSidecars(t *testing.T) {
 		if after := profileCookieStamp(profile); after == before || !after.db.exists {
 			t.Fatalf("cookie stamp did not detect creation of %s", db+suffix)
 		}
+	}
+}
+
+func TestProfileCookieWatcherCanceledLoadDoesNotApply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	watcher := profileCookieWatcher{previous: map[string]string{"SID": "old"}}
+	stamp := cookieDBStamp{db: fileStamp{exists: true, size: 1}}
+	err := watcher.check(ctx, time.Now(), stamp, func(context.Context) (map[string]string, error) {
+		cancel()
+		return map[string]string{"SID": "new"}, nil
+	}, func(map[string]string) {
+		t.Error("canceled generation applied browser cookies")
+	})
+	if !errors.Is(err, context.Canceled) || watcher.previous["SID"] != "old" {
+		t.Fatalf("canceled load changed watcher state: err=%v", err)
+	}
+}
+
+func TestWatchProfileChangesStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	profile := t.TempDir()
+	go func() {
+		defer close(done)
+		WatchProfileChanges(ctx, profile, zerolog.Nop(), func(map[string]string) {
+			t.Error("empty profile applied cookies")
+		})
+	}()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not stop when its connection context was canceled")
 	}
 }
