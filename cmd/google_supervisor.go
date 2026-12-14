@@ -518,13 +518,15 @@ func googleSessionFingerprint(sessionPath string) (string, error) {
 	return fmt.Sprintf("sha256:%x", sum[:]), nil
 }
 
-func waitForGoogleOnline(ctx context.Context, supervisor *bridge.Supervisor) error {
+func waitForGoogleOnline(ctx context.Context, supervisor interface{ Snapshot() bridge.Snapshot }) error {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		snapshot := supervisor.Snapshot()
 		switch snapshot.State {
-		case bridge.StateOnline:
+		// Degraded is only entered from Online, for a liveness probe, which an
+		// early 401 can start right after Ready.
+		case bridge.StateOnline, bridge.StateDegraded:
 			return nil
 		case bridge.StateBlocked, bridge.StateStopped, bridge.StateUnpaired:
 			return fmt.Errorf(

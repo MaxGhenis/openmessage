@@ -467,6 +467,13 @@ type supervisorLoop struct {
 	probeTimedOut bool
 	probeFailure  *OpError
 
+	requestedProbeAt         time.Time
+	requestedProbeGeneration Generation
+	// probeRequested says the running probe answers an observed 401 rather
+	// than the schedule, which had its next check due at scheduledCheckAt.
+	probeRequested   bool
+	scheduledCheckAt time.Time
+
 	repairEpoch   uint64
 	repairResults <-chan repairResult
 	repairCancel  context.CancelFunc
@@ -526,6 +533,8 @@ func (s *Supervisor) run() {
 			loop.handleRunDone(err)
 		case result := <-loop.startResults:
 			loop.handleStartResult(result)
+		case <-loop.probeRequests():
+			loop.handleProbeRequest()
 		case result := <-loop.probeResults:
 			loop.handleProbeResult(result)
 		case result := <-loop.repairResults:
@@ -887,6 +896,45 @@ func (l *supervisorLoop) scheduleLivenessCheck() {
 	l.replaceTimer(timerLivenessCheck, next)
 }
 
+// probeRequests is the online run's channel of requests to probe it now, when
+// the run offers one. A request waits while the run connects or is probed.
+func (l *supervisorLoop) probeRequests() <-chan struct{} {
+	if l.snapshot.State != StateOnline {
+		return nil
+	}
+	if run, ok := l.run.(interface{ ProbeRequests() <-chan struct{} }); ok {
+		return run.ProbeRequests()
+	}
+	return nil
+}
+
+// handleProbeRequest starts the ordinary liveness probe early. Its result ends
+// the generation only when the probe itself was refused for a reason a
+// reconnect cannot fix, such as expired credentials; a transient failure or a
+// timeout leaves the generation to the 401's own report and the schedule, as
+// before the request. A generation gets at most one requested probe per
+// ProbeEvery, so a relay that keeps refusing one RPC while probes pass cannot
+// keep the account probing.
+func (l *supervisorLoop) handleProbeRequest() {
+	// The run may have stopped admitting events while select waited.
+	if l.probeRequests() == nil || l.supervisor.closing.Load() {
+		return
+	}
+	now := l.supervisor.clock.Now()
+	if l.requestedProbeGeneration == l.snapshot.Generation && now.Sub(l.requestedProbeAt) < l.supervisor.policy.ProbeEvery {
+		return
+	}
+	l.requestedProbeAt, l.requestedProbeGeneration = now, l.snapshot.Generation
+	scheduled := time.Time{}
+	if l.timerPurpose == timerLivenessCheck {
+		scheduled = l.timerDeadline
+	}
+	l.beginProbe()
+	if l.probeResults != nil {
+		l.probeRequested, l.scheduledCheckAt = true, scheduled
+	}
+}
+
 func (l *supervisorLoop) beginProbe() {
 	if l.run == nil || l.snapshot.State != StateOnline || l.probeResults != nil {
 		return
@@ -897,6 +945,7 @@ func (l *supervisorLoop) beginProbe() {
 	generation := l.snapshot.Generation
 	l.probeStarted = l.supervisor.clock.Now()
 	l.probeTimedOut = false
+	l.probeRequested = false
 	probeContext, cancel := context.WithCancel(l.runContext)
 	l.probeCancel = cancel
 	results := make(chan probeResult, 1)
@@ -916,13 +965,13 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	if l.probeResults == nil || result.generation != l.snapshot.Generation {
 		return
 	}
-	timedOut := l.probeTimedOut
+	timedOut, requested := l.probeTimedOut, l.probeRequested
 	l.probeResults = nil
 	if l.probeCancel != nil {
 		l.probeCancel()
 		l.probeCancel = nil
 	}
-	l.probeTimedOut = false
+	l.probeTimedOut, l.probeRequested = false, false
 	l.clearTimer()
 
 	if timedOut {
@@ -935,6 +984,10 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 				return
 			}
 		}
+		if requested {
+			l.resumeAfterInconclusiveProbe()
+			return
+		}
 		l.retireCurrent()
 		l.routeFailure(OpError{
 			Class:       FailureTransient,
@@ -945,8 +998,13 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 		return
 	}
 	if result.err != nil {
+		failure := classifyFailure(result.err, "probe", "probe_failed")
+		if requested && failure.Class == FailureTransient {
+			l.resumeAfterInconclusiveProbe()
+			return
+		}
 		l.retireCurrent()
-		l.routeFailure(classifyFailure(result.err, "probe", "probe_failed"))
+		l.routeFailure(failure)
 		return
 	}
 	if l.run == nil || l.snapshot.State != StateDegraded {
@@ -966,6 +1024,24 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	l.refreshLivenessDeadline()
 	l.publish()
 	l.scheduleLivenessCheck()
+}
+
+// resumeAfterInconclusiveProbe returns the generation to Online after a
+// requested probe failed for a reason other than its credentials, such as a
+// reset connection. It proves nothing about liveness either way, so neither
+// the probe record nor the failure history changes.
+func (l *supervisorLoop) resumeAfterInconclusiveProbe() {
+	if l.run == nil || l.snapshot.State != StateDegraded {
+		return
+	}
+	l.snapshot.State = StateOnline
+	l.publish()
+	if l.scheduledCheckAt.IsZero() {
+		l.scheduleLivenessCheck()
+		return
+	}
+	// Keep the check the schedule already had due.
+	l.replaceTimer(timerLivenessCheck, l.scheduledCheckAt)
 }
 
 // beginCredentialRepair starts one repair attempt for failure. It is the only
@@ -1450,6 +1526,8 @@ func (l *supervisorLoop) drainReadyWork() {
 			l.handleRunDone(err)
 		case <-l.ready:
 			l.handleReady()
+		case <-l.probeRequests():
+			l.handleProbeRequest()
 		case result := <-l.probeResults:
 			l.handleProbeResult(result)
 		case result := <-l.repairResults:

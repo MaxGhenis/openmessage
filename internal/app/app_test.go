@@ -197,6 +197,48 @@ func TestGoogleSendOutcomeRepairFlag(t *testing.T) {
 	}
 }
 
+// A probe can confirm a 401 before any send reports one, and retiring its
+// generation then writes "connection lost". The status follows the
+// supervisor's decision instead, as a send's 401 would have set it.
+func TestGoogleStatusReportsTheExpirySupervisorIsHandling(t *testing.T) {
+	a := &App{}
+	a.SessionPath = filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(a.SessionPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const lost = "Google Messages connection lost; reconnecting…"
+	a.setGoogleLastError(lost)
+	var supervisor GoogleSupervisorStatus
+	a.SetGoogleSupervisorStatus(func() (GoogleSupervisorStatus, bool) { return supervisor, true })
+
+	for _, tc := range []struct {
+		name        string
+		supervisor  GoogleSupervisorStatus
+		expired     bool
+		needsRepair bool
+	}{
+		{"refreshing credentials", GoogleSupervisorStatus{State: "repairing_credentials", ErrorClass: "credentials_expired",
+			ErrorFingerprint: GoogleAuthExpiredFingerprint}, true, false},
+		{"stopped with no automatic refresh", GoogleSupervisorStatus{State: "blocked", ErrorClass: "upgrade_required",
+			ErrorFingerprint: GoogleAuthExpiredFingerprint}, true, true},
+		{"stopped for another reason", GoogleSupervisorStatus{State: "blocked", ErrorClass: "reauth_required",
+			ErrorFingerprint: "google_session_invalid"}, false, true},
+		{"reconnecting", GoogleSupervisorStatus{State: "backoff", ErrorClass: "transient",
+			ErrorFingerprint: "google_probe_send_failed"}, false, false},
+	} {
+		supervisor = tc.supervisor
+		want := lost
+		if tc.expired {
+			want = googleAuthExpiredStatusMessage
+		}
+		status := a.GoogleStatus()
+		if status.AuthExpired != tc.expired || status.LastError != want || status.NeedsRepair != tc.needsRepair {
+			t.Errorf("%s: auth_expired %v, last_error %q, needs_repair %v; want %v, %q, %v",
+				tc.name, status.AuthExpired, status.LastError, status.NeedsRepair, tc.expired, want, tc.needsRepair)
+		}
+	}
+}
+
 // An expired cookie that the supervisor is still refreshing is
 // "reconnecting", never "needs repair": the 2026-10-22 banner told the user
 // to re-pair while the account only needed a cookie refresh. needs_repair

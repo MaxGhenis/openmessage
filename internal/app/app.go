@@ -845,6 +845,17 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
 	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing)
+	authExpired := a.googleAuthExpired.Load()
+	// The supervisor's decision outlasts the status writes that race it. A
+	// probe can confirm a 401 before any send reports one, and retiring its
+	// generation then writes "connection lost". While the supervisor refreshes
+	// credentials, or has stopped on a rejected sign-in, report the expiry as a
+	// send's 401 would have.
+	if supervisor != nil && (supervisor.State == "repairing_credentials" ||
+		blocked && supervisor.ErrorFingerprint == GoogleAuthExpiredFingerprint) {
+		authExpired = true
+		lastError = googleAuthExpiredStatusMessage
+	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,
 		Paired:       paired,
@@ -859,7 +870,7 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		// it needs a person, though not a re-pair.
 		NeedsRepair:     needsRepair,
 		LastError:       lastError,
-		AuthExpired:     a.googleAuthExpired.Load(),
+		AuthExpired:     authExpired,
 		PhoneResponding: a.GooglePhoneResponding(),
 		RepairsPaced:    a.GoogleRepairsPaced(),
 		Reconnecting: paired && !connected && !needsRepair &&

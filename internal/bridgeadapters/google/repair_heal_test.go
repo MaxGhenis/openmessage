@@ -75,7 +75,8 @@ type repairHealHarness struct {
 	repairedAt []time.Time
 }
 
-func newRepairHealHarness(t *testing.T) *repairHealHarness {
+// tune adjusts the supervisor policy for one test.
+func newRepairHealHarness(t *testing.T, tune ...func(*bridge.Policy)) *repairHealHarness {
 	t.Helper()
 	h := &repairHealHarness{
 		host:          newTestApp(t),
@@ -107,20 +108,24 @@ func newRepairHealHarness(t *testing.T) *repairHealHarness {
 			return ctx.Err()
 		}
 	})
+	policy := bridge.Policy{
+		ConnectTimeout:     repairHealTimeout,
+		ProbeEvery:         time.Hour,
+		ProbeTimeout:       time.Second,
+		LivenessTimeout:    time.Hour,
+		MinBackoff:         time.Millisecond,
+		MaxBackoff:         20 * time.Millisecond,
+		MaxSameFingerprint: 5,
+		RepairRetryFloor:   5 * time.Millisecond,
+	}
+	for _, adjust := range tune {
+		adjust(&policy)
+	}
 	supervisor, err := bridge.NewSupervisor(
 		"google-primary",
 		bridge.PlatformGoogle,
 		h.adapter,
-		bridge.Policy{
-			ConnectTimeout:     repairHealTimeout,
-			ProbeEvery:         time.Hour,
-			ProbeTimeout:       time.Second,
-			LivenessTimeout:    time.Hour,
-			MinBackoff:         time.Millisecond,
-			MaxBackoff:         20 * time.Millisecond,
-			MaxSameFingerprint: 5,
-			RepairRetryFloor:   5 * time.Millisecond,
-		},
+		policy,
 		repairHealClock{},
 		&repairHealRandom{r: rand.New(rand.NewSource(1022))},
 		bridge.WithCredentialRepairer(repairer),
@@ -129,6 +134,17 @@ func newRepairHealHarness(t *testing.T) *repairHealHarness {
 		t.Fatalf("NewSupervisor() error = %v", err)
 	}
 	h.supervisor = supervisor
+	// Status surfaces read the supervisor as the daemon wires it (cmd/serve.go).
+	h.host.SetGoogleSupervisorStatus(func() (app.GoogleSupervisorStatus, bool) {
+		s := supervisor.Snapshot()
+		return app.GoogleSupervisorStatus{
+			State:            string(s.State),
+			Generation:       uint64(s.Generation),
+			ErrorClass:       string(s.ErrorClass),
+			ErrorFingerprint: s.ErrorFingerprint,
+			BlockReason:      s.BlockReason,
+		}, true
+	})
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), repairHealTimeout)
 		defer cancel()

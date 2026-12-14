@@ -17,9 +17,9 @@ env:
   FORK_REPOSITORY: MaxGhenis/gmessages
   FORK_MODULE: github.com/MaxGhenis/gmessages
   FORK_BRANCH: v0.2611-openmessage
-  FORK_VERSION: v0.2611.1-0.20261204221859-e9eecc33d04a
-  FORK_COMMIT: e9eecc33d04aa652f809bd9e1dcc0213f6bfcbca
-  EXPECTED_PATCH_COUNT: "6"
+  FORK_VERSION: v0.2611.1-0.20261214092413-3dfde3a305a6
+  FORK_COMMIT: 3dfde3a305a63501a749b7f7fe5febacdc9f850d
+  EXPECTED_PATCH_COUNT: "7"
   # Subjects of the carried patches, oldest first, one per line.
   EXPECTED_PATCHES: |-
     libgm: don't complete data requests with payload-less frames
@@ -28,6 +28,7 @@ env:
     libgm: update random-sequence oracle for post-account bare headers
     libgm: centralize wait result precedence and surface 401 before body read
     libgm: scope fast-fail 401 to relay RPCs and guard nil waiter in tie test
+    libgm: dispatch GaiaLoggedOut before queueing its ack (#2)
 
 jobs:
   drift:

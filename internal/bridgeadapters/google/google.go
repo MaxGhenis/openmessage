@@ -283,6 +283,9 @@ func (a *Adapter) ReportError(err error) bool {
 		return false
 	}
 	defer r.callbacks.Done()
+	if sender := client.ResponseClient(err); sender != nil && sender != r.generation.Client {
+		return false // Another generation's response; it is not this one's failure.
+	}
 	failure := a.classifyTransportError(err, "operation", "operation_failed")
 	r.applyFailureStatus(failure)
 	r.requestFinish(failure)
@@ -345,7 +348,7 @@ func (a *Adapter) classifyTransportError(err error, operation, fingerprint strin
 		return bridge.OpError{
 			Class:       class,
 			Operation:   operation,
-			Fingerprint: "google_auth_expired",
+			Fingerprint: app.GoogleAuthExpiredFingerprint,
 			Cause:       err,
 		}
 	}
@@ -409,6 +412,7 @@ type run struct {
 
 	admissionMu sync.Mutex
 	admitting   bool
+	finishErr   error // the failure requestFinish chose; under admissionMu
 	callbacks   sync.WaitGroup
 
 	activityMu         sync.Mutex
@@ -421,6 +425,17 @@ type run struct {
 func (r *run) Ready() <-chan struct{} { return r.ready }
 
 func (r *run) Done() <-chan error { return r.done }
+
+// ProbeRequests is the generation's own request channel while it still admits
+// events, and nil once it is retiring.
+func (r *run) ProbeRequests() <-chan struct{} {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+	if !r.admitting || r.generation == nil || r.generation.Client == nil {
+		return nil
+	}
+	return r.generation.Client.ProbeRequests()
+}
 
 func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 	if ctx == nil {
@@ -487,7 +502,21 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 	if hasRelayHook {
 		waitRelay = relayAcceptedCh
 	}
-	return r.awaitProbe(ctx, probeDone, waitRelay, activityCh, initialActivity, &relayAccepted, handleProbeResult)
+	liveness, err := r.awaitProbe(ctx, probeDone, waitRelay, activityCh, initialActivity, &relayAccepted, handleProbeResult)
+	if err != nil {
+		// The generation already chose its failure, often on the same 401 that
+		// requested this probe. Report that one, so the supervisor routes the
+		// same failure whichever of the two results it reads first.
+		r.admissionMu.Lock()
+		finishErr := r.finishErr
+		r.admissionMu.Unlock()
+		// The probe's own classified failure still wins over a transient choice,
+		// so a 401 it saw is repaired rather than retried as a reconnect.
+		if finishErr != nil && !(failureClass(finishErr) == bridge.FailureTransient && failureClass(err) != bridge.FailureTransient) {
+			return bridge.Liveness{}, finishErr
+		}
+	}
+	return liveness, err
 }
 
 func (r *run) awaitProbe(
@@ -567,12 +596,25 @@ func (r *run) coordinate(ctx context.Context) {
 	close(r.stopped)
 }
 
+// failureClass is err's failure class as the supervisor's classifyFailure
+// reads it: the first OpError pointer, else value, and transient when there is
+// none or it has no class.
+func failureClass(err error) bridge.FailureClass {
+	if failure, ok := asOpError(err); ok && failure.Class != "" {
+		return failure.Class
+	}
+	return bridge.FailureTransient
+}
+
 func (r *run) requestFinish(err error) {
 	r.finishOnce.Do(func() {
 		// Make the terminal decision close callback admission immediately. This
 		// prevents a second libgm or legacy-operation callback from racing in
 		// with a different failure class before the supervisor retires the run.
-		r.closeAdmission()
+		r.admissionMu.Lock()
+		r.admitting = false
+		r.finishErr = err
+		r.admissionMu.Unlock()
 		r.finish <- err
 	})
 }

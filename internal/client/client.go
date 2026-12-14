@@ -1,13 +1,17 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/util/exhttp"
 )
@@ -31,6 +35,88 @@ const WholeCallTimeout = RequestTimeout + 10*time.Second
 type Client struct {
 	GM     *libgm.Client
 	Logger zerolog.Logger
+
+	// probeRequests holds at most one request to check this session; see
+	// ObserveRPCs. Nil for a pairing client.
+	probeRequests chan struct{}
+}
+
+// ProbeRequests delivers a request to probe this session soon after one of its
+// Google Messages RPCs got HTTP 401. libgm only logs a 401 from its background
+// acks, so without this the session looks connected until the next scheduled
+// probe. The channel is never closed: a reply that arrives after this client is
+// replaced can only fill this client's own slot.
+func (c *Client) ProbeRequests() <-chan struct{} { return c.probeRequests }
+
+// ObserveRPCs wraps base so that a Google Messages RPC answered with HTTP 401
+// requests a probe of this session. It changes no response or error, and it
+// decides nothing: the supervisor's probe does. Each request it sends names
+// this client, so ResponseClient can tell whose response an error carries.
+func (c *Client) ObserveRPCs(base http.RoundTripper) http.RoundTripper {
+	return rpcObserver{base: base, client: c}
+}
+
+type rpcObserver struct {
+	base   http.RoundTripper
+	client *Client
+}
+
+type responseClientKey struct{}
+
+func (o rpcObserver) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.WithContext(context.WithValue(req.Context(), responseClientKey{}, o.client))
+	resp, err := o.base.RoundTrip(req)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && isGoogleMessagesRPC(req) {
+		select {
+		case o.client.probeRequests <- struct{}{}:
+		default: // A probe is already requested.
+		}
+	}
+	return resp, err
+}
+
+// ResponseClient is the restored client whose transport received the HTTP
+// response that err carries, or nil when err carries none. A send that started
+// before a repair can report its 401 after the next generation is up; its
+// response still names the client it was sent with.
+func ResponseClient(err error) *Client {
+	var resp *http.Response
+	var value events.HTTPError
+	var pointer *events.HTTPError
+	switch {
+	case errors.As(err, &value):
+		resp = value.Resp
+	case errors.As(err, &pointer) && pointer != nil:
+		resp = pointer.Resp
+	}
+	if resp == nil || resp.Request == nil {
+		return nil
+	}
+	c, _ := resp.Request.Context().Value(responseClientKey{}).(*Client)
+	return c
+}
+
+func (o rpcObserver) CloseIdleConnections() {
+	if closer, ok := o.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// isGoogleMessagesRPC matches libgm's relay RPCs, such as AckMessages and
+// SendMessage, on the two hosts libgm sends them to. A media or avatar URL on
+// any other host never matches, whatever its path. The long poll
+// (ReceiveMessages) already ends the session through libgm's listen errors.
+func isGoogleMessagesRPC(req *http.Request) bool {
+	if req == nil || req.URL == nil || req.URL.Scheme != "https" {
+		return false
+	}
+	switch req.URL.Host {
+	case "instantmessaging-pa.googleapis.com", "instantmessaging-pa.clients6.google.com":
+	default:
+		return false
+	}
+	const prefix = "/$rpc/google.internal.communications.instantmessaging.v1."
+	return strings.HasPrefix(req.URL.Path, prefix) && !strings.HasSuffix(req.URL.Path, "/ReceiveMessages")
 }
 
 // httpSettings mirrors the fork's HTTP client timeouts: 2-minute whole-request
@@ -45,8 +131,12 @@ var httpSettings = exhttp.ClientSettings{
 	IdleConnTimeout:       90 * time.Second,
 }.WithDialTimeout(10 * time.Second)
 
-func newGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger) *libgm.Client {
-	cli := libgm.NewClient(authData, pushKeys, logger, httpSettings)
+// newGMClient builds libgm clients; tests replace it to see the settings a
+// constructor passes.
+var newGMClient = buildGMClient
+
+func buildGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger, settings exhttp.ClientSettings) *libgm.Client {
+	cli := libgm.NewClient(authData, pushKeys, logger, settings)
 	cli.SetResponseHardTimeout(RequestTimeout)
 	return cli
 }
@@ -65,13 +155,31 @@ func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, e
 		}
 	}
 
-	cli := newGMClient(authData, pushKeys, logger)
-	return &Client{GM: cli, Logger: logger}, nil
+	c := &Client{Logger: logger, probeRequests: make(chan struct{}, 1)}
+	c.GM = newGMClient(authData, pushKeys, logger, c.observedSettings(httpSettings))
+	return c, nil
+}
+
+// observedSettings is settings with every transport it builds wrapped by
+// ObserveRPCs, including the default one.
+func (c *Client) observedSettings(settings exhttp.ClientSettings) exhttp.ClientSettings {
+	baseOverride := settings.TransportOverride
+	settings.TransportOverride = func(cs exhttp.ClientSettings) http.RoundTripper {
+		var base http.RoundTripper
+		if baseOverride != nil {
+			base = baseOverride(cs)
+		}
+		if base == nil {
+			base = cs.Configure(&http.Transport{})
+		}
+		return c.ObserveRPCs(base)
+	}
+	return settings
 }
 
 func NewForPairing(logger zerolog.Logger) *Client {
 	authData := libgm.NewAuthData()
-	cli := newGMClient(authData, nil, logger)
+	cli := newGMClient(authData, nil, logger, httpSettings)
 	return &Client{GM: cli, Logger: logger}
 }
 
