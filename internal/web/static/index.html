@@ -14539,15 +14539,10 @@ body::after {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      requestAnimationFrame(() => {
-        const el = messageElementByID(messageID);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.style.outline = '2px solid var(--accent)';
-          setTimeout(() => { el.style.outline = ''; }, 1500);
-        }
-      });
       showThreadFeedback('Showing thread search result.');
+      requestAnimationFrame(() => {
+        if (threadToken === activeThreadToken) scrollToMessage(messageID);
+      });
     } catch (err) {
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
@@ -18770,11 +18765,27 @@ body::after {
 
   window.scrollToMessage = function(msgId) {
     const el = messageElementByID(msgId);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.style.outline = '2px solid var(--accent)';
-      setTimeout(() => { el.style.outline = ''; }, 1500);
+    if (!el) return false;
+    // Jump at once. A smooth scroll's early events near the top start an
+    // older-page load whose anchor then pulls the view back to the top.
+    el.classList.add('no-anim');
+    el.closest('.msg-row')?.classList.add('no-anim');
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    // Cancel any queued bottom-follow frame and settle follow from the jump's
+    // landing position (the instant scroll event can land inside a 180 ms hold
+    // or fire without pointer scroll intent).
+    if (pendingBottomScrollFrame) {
+      cancelAnimationFrame(pendingBottomScrollFrame);
+      pendingBottomScrollFrame = 0;
     }
+    if (threadSearchMode === 'centered') {
+      threadShouldFollowBottom = false;
+    } else {
+      syncThreadBottomFollowState();
+    }
+    el.style.outline = '2px solid var(--accent)';
+    setTimeout(() => { el.style.outline = ''; }, 1500);
+    return true;
   };
 
   // ─── Fullscreen Media Viewer ───
