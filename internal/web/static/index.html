@@ -7117,20 +7117,40 @@ body::after {
     return normalizePlatform(entity.SourcePlatform || entity.source_platform);
   }
 
-  function displayProtocolOf(entity) {
-    const raw = String((entity && (entity.DisplayProtocol || entity.display_protocol)) || '').trim().toUpperCase();
-    if (raw === 'RCS') return 'RCS';
-    if (raw === 'TEXT' || raw === 'SMS' || raw === 'SMS/MMS') return 'Text';
+  function normalizeDisplayProtocol(raw) {
+    const normalized = String(raw || '').trim().toUpperCase();
+    if (normalized === 'RCS') return 'RCS';
+    if (normalized === 'TEXT' || normalized === 'SMS' || normalized === 'SMS/MMS') return 'Text';
     return '';
   }
 
-  function displayPlatformForRoute(route) {
+  function displayProtocolOf(entity) {
+    return normalizeDisplayProtocol(entity && (entity.DisplayProtocol || entity.display_protocol));
+  }
+
+  function displayPlatformForRoute(route, fallbackProtocol = '') {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = route && route.ConversationID === activeConvoId
-      ? (activeProtocolDetail || displayProtocolOf(route))
-      : displayProtocolOf(route);
+    const protocol = displayProtocolOf(route) || normalizeDisplayProtocol(fallbackProtocol);
     return protocol === 'RCS' ? 'rcs' : 'sms';
+  }
+
+  function displayPlatformForRouteInContext(route, activeID, fallbackProtocol = '') {
+    const fallback = route && activeID && route.ConversationID === activeID ? fallbackProtocol : '';
+    return displayPlatformForRoute(route, fallback);
+  }
+
+  function displayProtocolFromTombstoneStatus(status) {
+    const upper = String(status || '').trim().toUpperCase();
+    if (!upper.startsWith('TOMBSTONE_')) return '';
+    if (upper.includes('RCS')) return 'RCS';
+    if (upper.includes('TEXT') || upper.includes('SMS')) return 'Text';
+    return '';
+  }
+
+  function activeConversationFallbackProtocol(convo = activeConversation, tombstoneProtocol = activeProtocolDetail) {
+    if (!convo || sourcePlatformOf(convo) !== 'sms') return '';
+    return displayProtocolOf(convo) ? '' : normalizeDisplayProtocol(tombstoneProtocol);
   }
 
   function platformMeta(platform) {
@@ -7511,14 +7531,16 @@ body::after {
     return uniqueAvatarNumbers((convos || []).flatMap(conversationAvatarNumbers));
   }
 
-  function avatarPlatformsForConversation(convo) {
+  function avatarPlatformsForConversation(convo, activeFallbackProtocol = '') {
     if (!convo) return [];
-    if (convo.IsGroup) return [displayPlatformForRoute(convo)];
-    return linkedRoutesForConversation(convo).map(displayPlatformForRoute);
+    if (convo.IsGroup) return [displayPlatformForRoute(convo, activeFallbackProtocol)];
+    return linkedRoutesForConversation(convo).map(
+      route => displayPlatformForRouteInContext(route, convo.ConversationID, activeFallbackProtocol)
+    );
   }
 
   function avatarPlatformsForConversations(convos = []) {
-    return distinctPlatforms((convos || []).map(displayPlatformForRoute));
+    return distinctPlatforms((convos || []).map(route => displayPlatformForRoute(route)));
   }
 
   function cachedAvatarImage(name, numbers = [], whatsAppConversationID = '', googleRefs = {}) {
@@ -8703,13 +8725,25 @@ body::after {
   }
 
   function linkedRoutesForConversation(convo) {
+    if (!convo) return [];
     const identity = conversationPersonIdentity(convo);
-    if (!identity) return convo ? [convo] : [];
-    const routes = allConversations.filter(candidate => {
+    if (!identity) return [convo];
+    const convoID = convo.ConversationID || '';
+    const seenIDs = new Set(convoID ? [convoID] : []);
+    const seenObjects = new Set([convo]);
+    const routes = [convo];
+    allConversations.forEach(candidate => {
+      if (!candidate || seenObjects.has(candidate)) return;
+      const candidateID = candidate.ConversationID || '';
+      if (candidateID && seenIDs.has(candidateID)) return;
       const candidateIdentity = conversationPersonIdentity(candidate);
-      return candidateIdentity && candidateIdentity.key === identity.key;
+      if (candidateIdentity && candidateIdentity.key === identity.key) {
+        seenObjects.add(candidate);
+        if (candidateID) seenIDs.add(candidateID);
+        routes.push(candidate);
+      }
     });
-    return sortRouteConversations(routes.length ? routes : [convo]);
+    return sortRouteConversations(routes);
   }
 
   function matchingRoutesForPhone(phone) {
@@ -8757,14 +8791,16 @@ body::after {
     return `<span class="chat-route-tab-icon" aria-hidden="true"><span class="chat-route-tab-monogram">${escapeHtml(meta.short)}</span></span>`;
   }
 
-  function routeDisplayLabel(route) {
-    return platformMeta(displayPlatformForRoute(route)).label;
+  function routeDisplayLabel(route, fallbackProtocol = '') {
+    return platformMeta(displayPlatformForRoute(route, fallbackProtocol)).label;
   }
 
-  function renderHeaderRouteTabs(container, routes, activeID, onSelect) {
+  function renderHeaderRouteTabs(container, routes, activeID, onSelect, fallbackProtocol = '') {
     if (!container) return;
     container._headerRoutes = routes || [];
     container._headerOnSelect = onSelect;
+    const routePlatform = (route) => displayPlatformForRouteInContext(route, activeID, fallbackProtocol);
+    const routeLabel = (route) => platformMeta(routePlatform(route)).label;
     if (!routes || !routes.length) {
       if (container.dataset.headerRoutesSignature !== 'empty') {
         container.dataset.headerRoutesSignature = 'empty';
@@ -8773,10 +8809,11 @@ body::after {
       return;
     }
     if (routes.length < 2) {
-      const sig = `single::${displayPlatformForRoute(routes[0])}`;
+      const singlePlatform = routePlatform(routes[0]);
+      const sig = `single::${singlePlatform}`;
       if (container.dataset.headerRoutesSignature !== sig) {
         container.dataset.headerRoutesSignature = sig;
-        container.innerHTML = platformBadgeHTML(displayPlatformForRoute(routes[0]), 'header');
+        container.innerHTML = platformBadgeHTML(singlePlatform, 'header');
       }
       return;
     }
@@ -8785,10 +8822,10 @@ body::after {
       activeID || '',
       ...routes.map(route => [
         route.ConversationID || '',
-        displayPlatformForRoute(route),
+        routePlatform(route),
         conversationCanQueueOutbound(route) ? '1' : '0',
         route.UnreadCount || 0,
-        routeDisplayLabel(route),
+        routeLabel(route),
       ].join(':')),
     ].join('::');
     if (container.dataset.headerRoutesSignature === sig) {
@@ -8797,7 +8834,8 @@ body::after {
     container.dataset.headerRoutesSignature = sig;
     container.innerHTML = `<div class="chat-route-tabs">${
       routes.map(route => {
-        const platform = displayPlatformForRoute(route);
+        const platform = routePlatform(route);
+        const label = routeLabel(route);
         const active = route.ConversationID === activeID;
         const unread = route.UnreadCount || 0;
         return `
@@ -8805,11 +8843,11 @@ body::after {
             type="button"
             class="chat-route-tab${active ? ' active' : ''}${conversationCanQueueOutbound(route) ? '' : ' read-only'}"
             data-route-id="${escapeHtml(route.ConversationID)}"
-            title="${escapeHtml(routeDisplayLabel(route))}"
+            title="${escapeHtml(label)}"
             ${active ? 'aria-current="page"' : ''}
           >
             ${routeTabIconHTML(platform)}
-            <span class="chat-route-tab-label">${escapeHtml(routeDisplayLabel(route))}</span>
+            <span class="chat-route-tab-label">${escapeHtml(label)}</span>
             ${unread ? `<span class="chat-route-tab-unread">${unread}</span>` : ''}
           </button>
         `;
@@ -8990,10 +9028,16 @@ body::after {
     `;
   }
 
+  function activeConversationRoutePlatforms() {
+    return distinctPlatforms(
+      avatarPlatformsForConversation(activeConversation, activeConversationFallbackProtocol())
+    );
+  }
+
   function renderGroupContactPopover() {
     const entries = groupMemberEntries(activeConversation);
     const total = entries.length;
-    const routePlatforms = distinctPlatforms([activeConversation].map(displayPlatformForRoute));
+    const routePlatforms = activeConversationRoutePlatforms();
     const showFilter = total > 8;
     $contactPopover.setAttribute('aria-label', 'Group members');
     $contactPopover.innerHTML = `
@@ -9063,8 +9107,7 @@ body::after {
       renderGroupContactPopover();
     } else {
       const participants = primaryContactParticipants(activeConversation);
-      const routes = linkedRoutesForConversation(activeConversation);
-      const routePlatforms = distinctPlatforms(routes.map(displayPlatformForRoute));
+      const routePlatforms = activeConversationRoutePlatforms();
       $contactPopover.setAttribute('aria-label', 'Contact details');
       const rows = participants.map((participant) => {
         const number = contactDisplayNumber(participant);
@@ -9121,7 +9164,7 @@ body::after {
   }
 
   function routeMetaCopy(convo, routes) {
-    const platformLabel = platformMeta(sourcePlatformOf(convo)).label;
+    const platformLabel = routeDisplayLabel(convo);
     if (conversationCanQueueOutbound(convo)) {
       const connected = conversationCanSendNow(convo);
       const note = sourcePlatformOf(convo) === 'whatsapp'
@@ -9148,7 +9191,7 @@ body::after {
     if (sendableSibling) {
       return {
         label: `Viewing ${platformLabel} history`,
-        note: `This is a separate ${platformLabel} route. Open the ${platformMeta(sourcePlatformOf(sendableSibling)).label} route below if you want to reply from OpenMessage.`,
+        note: `This is a separate ${platformLabel} route. Open the ${routeDisplayLabel(sendableSibling)} route below if you want to reply from OpenMessage.`,
       };
     }
     return {
@@ -9174,16 +9217,17 @@ body::after {
   function routeUnavailableMessage(action, convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to ${action} from OpenMessage.`;
+      return `Open the ${routeDisplayLabel(sibling)} route to ${action} from OpenMessage.`;
     }
-    const platformLabel = convo ? platformMeta(sourcePlatformOf(convo)).label : 'This';
+    const fallback = convo && convo === activeConversation ? activeConversationFallbackProtocol() : '';
+    const platformLabel = convo ? routeDisplayLabel(convo, fallback) : 'This';
     return `${platformLabel} ${action} is not available from OpenMessage yet.`;
   }
 
   function routeUnavailablePlaceholder(convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to reply`;
+      return `Open the ${routeDisplayLabel(sibling)} route to reply`;
     }
     return 'Read-only route';
   }
@@ -9205,7 +9249,7 @@ body::after {
     list.className = 'route-switch-list';
     routes.forEach(route => {
       const btn = document.createElement('button');
-      const routePlatform = sourcePlatformOf(route);
+      const routePlatform = displayPlatformForRoute(route);
       const isActive = route.ConversationID === activeID;
       const queueable = conversationCanQueueOutbound(route);
       btn.type = 'button';
@@ -9962,8 +10006,36 @@ body::after {
     hydrateNativeAvatars($favoritesRail);
   }
 
+  function renderChatHeaderAvatar(convo, fallbackProtocol = '', { force = false } = {}) {
+    if (!$chatHeaderAvatar || !convo) {
+      if ($chatHeaderAvatar) delete $chatHeaderAvatar.dataset.headerAvatarPlatformsSig;
+      return;
+    }
+    const platforms = avatarPlatformsForConversation(convo, fallbackProtocol);
+    const sig = [
+      convo.ConversationID || '',
+      distinctPlatforms(platforms).join(','),
+    ].join('::');
+    if (!force && $chatHeaderAvatar.dataset.headerAvatarPlatformsSig === sig) {
+      return;
+    }
+    $chatHeaderAvatar.dataset.headerAvatarPlatformsSig = sig;
+    const avatarRefs = conversationAvatarRefs(convo);
+    renderAvatarElement($chatHeaderAvatar, {
+      name: convo.Name,
+      numbers: conversationAvatarNumbers(convo),
+      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
+      avatarSource: avatarRefs.source,
+      participantIDs: avatarRefs.participantIDs,
+      contactIDs: avatarRefs.contactIDs,
+      platforms,
+      text: initials(convo.Name),
+      background: avatarColor(convo.Name),
+    });
+  }
+
   function updateChatHeaderPlatform(protocolDetail = '') {
-    activeProtocolDetail = protocolDetail || displayProtocolOf(activeConversation);
+    activeProtocolDetail = normalizeDisplayProtocol(protocolDetail);
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
       if ($chatHeaderActions.dataset.headerActionsSignature !== 'empty') {
@@ -9974,11 +10046,13 @@ body::after {
       $chatHeaderStatus.classList.remove('typing');
       return;
     }
+    const fallbackProtocol = activeConversationFallbackProtocol(activeConversation, activeProtocolDetail);
+    renderChatHeaderAvatar(activeConversation, fallbackProtocol);
     const routes = activeConversation.IsGroup ? [activeConversation] : linkedRoutesForConversation(activeConversation);
     renderHeaderRouteTabs($chatHeaderSource, routes, activeConversation.ConversationID, async (route) => {
       if (route.ConversationID === activeConvoId) return;
       await selectConversation(route);
-    });
+    }, fallbackProtocol);
     const notificationMode = notificationModeOf(activeConversation);
     const isFavorite = conversationFavoriteOf(activeConversation);
     const leaveable = isLeaveableWhatsAppGroup(activeConversation);
@@ -13057,6 +13131,7 @@ body::after {
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
     }
+    activeProtocolDetail = '';
     activeConvoId = convo.ConversationID;
     activeConversation = convo;
     pendingDeepLinkConversationID = '';
@@ -13084,23 +13159,11 @@ body::after {
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
-    const avatarRefs = conversationAvatarRefs(convo);
-    renderAvatarElement($chatHeaderAvatar, {
-      name: convo.Name,
-      numbers: conversationAvatarNumbers(convo),
-      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-      avatarSource: avatarRefs.source,
-      participantIDs: avatarRefs.participantIDs,
-      contactIDs: avatarRefs.contactIDs,
-      platforms: avatarPlatformsForConversation(convo),
-      text: initials(convo.Name),
-      background: avatarColor(convo.Name),
-    });
+    renderChatHeaderAvatar(convo, '', { force: true });
     $chatHeaderName.textContent = convo.Name || 'Unknown';
     closeContactPopover();
     clearThreadSearchUI();
     activeConvoIsGroup = !!convo.IsGroup;
-    activeProtocolDetail = '';
     if (isConversationSwitch) {
       clearTransientComposerState();
       restoreComposeText(convo.ConversationID);
@@ -14660,15 +14723,12 @@ body::after {
     reconcileKeyedChildren($messagesArea, renderItems);
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
 
-    // Update protocol indicator in header from most recent tombstone.
-    const lastTombstone = allMsgs.findLast(m => (m.Status || '').startsWith('TOMBSTONE_'));
+    // Update protocol indicator in header from most recent protocol tombstone
+    // only when the conversation itself carries no explicit protocol label.
     let protocolDetail = '';
-    if (lastTombstone) {
-      if (lastTombstone.Status.includes('RCS')) {
-        protocolDetail = 'RCS';
-      } else if (lastTombstone.Status.includes('TEXT') || lastTombstone.Status.includes('SMS')) {
-        protocolDetail = 'Text';
-      }
+    for (let i = allMsgs.length - 1; i >= 0; i--) {
+      protocolDetail = displayProtocolFromTombstoneStatus(allMsgs[i] && allMsgs[i].Status);
+      if (protocolDetail) break;
     }
     refreshConversationChrome(protocolDetail);
     hydrateLinkPreviews();
@@ -19134,32 +19194,26 @@ body::after {
           }
         }
       }
+      const syncActiveConversationAfterRefresh = () => {
+        if (!activeConversation) return;
+        const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+        if (refreshedActive) {
+          activeConversation = refreshedActive;
+        }
+        if (activeConvoId === activeConversation.ConversationID) {
+          refreshConversationChrome();
+        }
+      };
       if ($searchInput.value.trim()) {
         allConversations = convos;
         conversationsRefreshPendingAfterSearch = true;
         renderTabs();
-        if (activeConversation) {
-          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-          if (refreshedActive) {
-            activeConversation = refreshedActive;
-            if (activeConvoId === refreshedActive.ConversationID) {
-              refreshConversationChrome();
-            }
-          }
-        }
+        syncActiveConversationAfterRefresh();
         return;
       }
       conversationsRefreshPendingAfterSearch = false;
       renderConversations(convos);
-      if (activeConversation) {
-        const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-        if (refreshedActive) {
-          activeConversation = refreshedActive;
-          if (activeConvoId === refreshedActive.ConversationID) {
-            refreshConversationChrome();
-          }
-        }
-      }
+      syncActiveConversationAfterRefresh();
       const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
@@ -20648,6 +20702,7 @@ body::after {
     document.body.classList.remove('thread-open');
     syncConversationURL('');
     activeProtocolDetail = '';
+    renderChatHeaderAvatar(null);
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
@@ -20902,7 +20957,7 @@ body::after {
       return;
     }
 
-    const routeLabels = Array.from(new Set(routes.map(route => platformMeta(displayPlatformForRoute(route)).label)));
+    const routeLabels = Array.from(new Set(routes.map(route => routeDisplayLabel(route))));
     $newMsgHelper.textContent = routeLabels.length > 1
       ? `This number already appears on ${routeLabels.join(' and ')}. Choose the route you want to reply from.`
       : `This number already has a ${routeLabels[0]} route.`;
@@ -20913,7 +20968,7 @@ body::after {
       ? replyRoute
       : routes.find(route => sourcePlatformOf(route) === newMsgPlatform) || null;
     $newMsgGo.textContent = platformRoute
-      ? `Open ${platformMeta(displayPlatformForRoute(platformRoute)).label} route`
+      ? `Open ${routeDisplayLabel(platformRoute)} route`
       : (newMsgPlatform === 'sms' ? 'Start SMS conversation' : newMessageStartLabel());
     $newMsgRoutes.classList.add('active');
     $newMsgRoutes.innerHTML = `<div class="new-msg-routes-caption">Existing routes</div>`;
