@@ -12477,7 +12477,14 @@ body::after {
   }
 
   function threadMessageVisibility(messages) {
-    return messages.map(() => true);
+    let lastProtocolNotice = '';
+    return messages.map(message => {
+      const key = directGoogleProtocolNoticeKey(message);
+      if (!key) return true;
+      const visible = key !== lastProtocolNotice;
+      lastProtocolNotice = key;
+      return visible;
+    });
   }
 
   function threadVisibleMessageIndices() {
@@ -12491,9 +12498,9 @@ body::after {
 
   function clampThreadRenderWindowStart(start) {
     const numericStart = Number.isFinite(Number(start)) ? Number(start) : 0;
-    const start = Math.min(Math.max(0, Math.round(numericStart)), maxThreadRenderWindowStart());
-    if (!start) return 0;
-    return threadVisibleMessageIndices().find(index => index >= start) ?? 0;
+    const clamped = Math.min(Math.max(0, Math.round(numericStart)), maxThreadRenderWindowStart());
+    if (!clamped) return 0;
+    return threadVisibleMessageIndices().find(index => index >= clamped) ?? 0;
   }
 
   function currentThreadRenderWindow() {
@@ -13442,21 +13449,10 @@ body::after {
   function buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize) {
     const items = [];
     let lastDate = 0;
-    // A repeated phone notice may start another virtualized render window.
-    // Seed from loaded history so scrolling doesn't bring the duplicate back.
-    let lastProtocolNotice = '';
-    if (!activeConvoIsGroup) {
-      for (let i = renderWindow.start - 1; i >= 0 && !lastProtocolNotice; i--) {
-        lastProtocolNotice = directGoogleProtocolNoticeKey(allMsgs[i]);
-      }
-    }
+    const visibility = threadMessageVisibility(allMsgs);
     renderWindow.messages.forEach((message, index) => {
       const absoluteMessageIndex = renderWindow.start + index;
-      const protocolNotice = directGoogleProtocolNoticeKey(message);
-      if (protocolNotice) {
-        if (protocolNotice === lastProtocolNotice) return;
-        lastProtocolNotice = protocolNotice;
-      }
+      if (!visibility[absoluteMessageIndex]) return;
       if (!isSameDay(message.TimestampMS, lastDate)) {
         items.push(threadDateDividerRenderItem(message.TimestampMS));
         lastDate = message.TimestampMS;

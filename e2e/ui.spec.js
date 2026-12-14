@@ -1057,6 +1057,75 @@ test('collapses repeated Google protocol notices while preserving switches in a 
   await expect(page.getByText('Conversation still visible', { exact: true })).toBeVisible();
 });
 
+test('loads older text behind full pages of collapsed Google notices and keeps it scrollable', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const now = Date.now();
+  const messages = Array.from({ length: 360 }, (_, index) => ({
+    MessageID: `notice-page-${index}`, ConversationID: threadID,
+    Body: index < 160 ? `Older text ${index}` : 'Texting with this contact (SMS/MMS)', SourcePlatform: 'sms', IsFromMe: false,
+    Status: index < 160 ? 'INCOMING_COMPLETE' : 'TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT',
+    TimestampMS: now - 360_000 + index * 1000,
+  }));
+  let olderRequests = 0;
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), route => {
+    const url = new URL(route.request().url());
+    const before = Number(url.searchParams.get('before') || Infinity);
+    if (Number.isFinite(before)) olderRequests++;
+    const rows = messages.filter(message => message.TimestampMS < before).slice(-100).reverse();
+    return route.fulfill({ json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const pane = page.locator('#messages-area');
+  await expect(pane.locator('.msg')).not.toHaveCount(0);
+  await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => pane.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  await pane.hover();
+  await page.mouse.wheel(0, -10_000);
+  await expect.poll(() => olderRequests).toBe(3);
+  await expect.poll(() => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages)).toBe(360);
+  await page.mouse.wheel(0, -10_000);
+  await expect(pane.getByText('Older text 0', { exact: true })).toBeVisible();
+  await page.mouse.wheel(0, 10_000);
+  await expect(pane.getByText('Older text 159', { exact: true })).toBeVisible();
+});
+
+
+test('deduplicates across render windows while preserving every group notice', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const direct = conversations.find(conversation => conversation.Name === 'Sarah Chen');
+  const group = conversations.find(conversation => conversation.Name === 'Weekend Plans');
+  for (const conversation of [direct, group]) {
+    await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversation.ConversationID)}/messages\\?`), route => {
+      const now = Date.now();
+      const rows = Array.from({ length: 202 }, (_, index) => ({
+        MessageID: `window-notice-${index}`, ConversationID: conversation.ConversationID,
+        Body: index === 0 || index === 201 ? 'Texting with this contact (SMS/MMS)' : `Window text ${index}`,
+        Status: index === 0 || index === 201 ? 'TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT' : 'INCOMING_COMPLETE',
+        SourcePlatform: 'sms', IsFromMe: false, TimestampMS: now - 202_000 + index * 1000,
+      }));
+      return route.fulfill({ json: rows.reverse() });
+    });
+  }
+  await openConversation(page, 'Sarah Chen');
+  const pane = page.locator('#messages-area');
+  await expect(pane.getByText('Window text 200', { exact: true })).toBeVisible();
+  expect(await pane.locator('.system-msg').count()).toBe(0);
+  await pane.hover();
+  await page.mouse.wheel(0, -10_000);
+  await page.mouse.wheel(0, -10_000);
+  await expect(pane.locator('.system-msg')).toHaveCount(1);
+  await openConversation(page, 'Weekend Plans');
+  await expect(pane.locator('.system-msg')).toHaveCount(1);
+  await pane.hover();
+  await expect.poll(async () => {
+    await page.mouse.wheel(0, -10_000);
+    return page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().windowStart);
+  }).toBe(0);
+  await expect(pane.locator('.system-msg')).toHaveCount(1);
+  await expect(pane.getByText('Window text 1', { exact: true })).toBeVisible();
+});
+
 test('shows the group member count and member list from the header', async ({ page }) => {
   // Weekend Plans rather than Weekend Hiking Group: the leave-group test
   // earlier in this file removes the hiking group from the shared server.
