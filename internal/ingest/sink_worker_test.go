@@ -355,7 +355,10 @@ func i01NewHarness(
 ) *i01Harness {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "store.sqlite3")
-	store := openCachedV2TestStore(t, path)
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("close store: %v", err)

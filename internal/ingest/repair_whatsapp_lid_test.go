@@ -35,7 +35,10 @@ type lidRepairHarness struct {
 func newLIDRepairHarness(t *testing.T) *lidRepairHarness {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "store.sqlite3")
-	store := openCachedV2TestStore(t, path)
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
 	t.Cleanup(func() { store.Close() })
 	database, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
 	if err != nil {

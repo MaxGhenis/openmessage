@@ -362,8 +362,8 @@ func ensureSeedIdentitiesTx(
 	return resolved, peerIDs, nil
 }
 
-func getConversationTx(ctx context.Context, q sqlQueryExecutor, conversationID string) (Conversation, error) {
-	conversation, err := scanConversation(q.QueryRowContext(
+func getConversationTx(ctx context.Context, tx *sql.Tx, conversationID string) (Conversation, error) {
+	conversation, err := scanConversation(tx.QueryRowContext(
 		ctx,
 		"SELECT "+conversationColumns+" FROM conversations WHERE conversation_id = ?",
 		conversationID,
@@ -379,11 +379,11 @@ func getConversationTx(ctx context.Context, q sqlQueryExecutor, conversationID s
 
 func getConversationByRemoteTx(
 	ctx context.Context,
-	q sqlQueryExecutor,
+	tx *sql.Tx,
 	accountID string,
 	remoteID string,
 ) (Conversation, error) {
-	conversation, err := scanConversation(q.QueryRowContext(
+	conversation, err := scanConversation(tx.QueryRowContext(
 		ctx,
 		"SELECT "+conversationColumns+`
 		 FROM conversations

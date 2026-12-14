@@ -72,7 +72,6 @@ type MessageEvent struct {
 	Body                 string
 	Attachments          []Attachment
 	ReplyToRemoteID      string
-	QuoteTimestampMS     int64 // set for Signal authorless quotes to resolve in 1:1 projection
 	OccurredAt           time.Time
 }
 

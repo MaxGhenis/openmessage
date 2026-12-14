@@ -868,7 +868,10 @@ type whatsAppWorkerHarness struct {
 func newWhatsAppWorkerHarness(t *testing.T) *whatsAppWorkerHarness {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "whatsapp-ingest.sqlite3")
-	store := openCachedV2TestStore(t, path)
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("Store.Close(): %v", err)

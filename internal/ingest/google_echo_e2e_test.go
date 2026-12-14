@@ -3,7 +3,6 @@ package ingest
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -507,30 +506,6 @@ type googleEchoHarness struct {
 	blobs     *blob.BlobStore
 	done      chan error
 	cancel    context.CancelFunc
-
-	inspectMu sync.Mutex
-	inspect   *sql.DB
-}
-
-func (h *googleEchoHarness) inspector(t *testing.T) *sql.DB {
-	t.Helper()
-	h.inspectMu.Lock()
-	defer h.inspectMu.Unlock()
-	if h.inspect == nil {
-		database := openSQLiteInspector(t, h.storePath)
-		database.SetMaxOpenConns(1)
-		h.inspect = database
-	}
-	return h.inspect
-}
-
-func (h *googleEchoHarness) countRows(t *testing.T, query string, args ...any) int {
-	t.Helper()
-	var count int
-	if err := h.inspector(t).QueryRow(query, args...).Scan(&count); err != nil {
-		t.Fatalf("count rows: %v", err)
-	}
-	return count
 }
 
 func newGoogleEchoHarness(t *testing.T, decoder bridge.Decoder) *googleEchoHarness {
@@ -548,7 +523,10 @@ func newGoogleEchoHarnessWithObserver(
 ) *googleEchoHarness {
 	t.Helper()
 	storePath := filepath.Join(t.TempDir(), "v2.sqlite3")
-	store := openCachedV2TestStore(t, storePath)
+	store, err := sqlite.Open(storePath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
 	clock := &googleEchoClock{now: googleEchoNow}
 	seedGoogleEchoStore(t, store, clock.Now())
 	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
@@ -641,12 +619,6 @@ func newGoogleEchoHarnessWithObserver(
 		case <-time.After(2 * time.Second):
 			t.Error("Worker.Run() did not stop")
 		}
-		harness.inspectMu.Lock()
-		if harness.inspect != nil {
-			_ = harness.inspect.Close()
-			harness.inspect = nil
-		}
-		harness.inspectMu.Unlock()
 		if err := store.Close(); err != nil {
 			t.Errorf("Store.Close(): %v", err)
 		}
@@ -865,7 +837,7 @@ func (h *googleEchoHarness) assertSinglePermanentMessage(
 
 func (h *googleEchoHarness) countV2Messages(t *testing.T) int {
 	t.Helper()
-	return h.countRows(t,
+	return countSQLiteRows(t, h.storePath,
 		"SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?",
 		googleEchoAccountID,
 		googleEchoConversationID,
@@ -874,7 +846,7 @@ func (h *googleEchoHarness) countV2Messages(t *testing.T) int {
 
 func (h *googleEchoHarness) countInboxRows(t *testing.T) int {
 	t.Helper()
-	return h.countRows(t,
+	return countSQLiteRows(t, h.storePath,
 		"SELECT COUNT(*) FROM inbox WHERE account_id = ?",
 		googleEchoAccountID,
 	)
@@ -882,7 +854,7 @@ func (h *googleEchoHarness) countInboxRows(t *testing.T) int {
 
 func (h *googleEchoHarness) countOutboxRows(t *testing.T) int {
 	t.Helper()
-	return h.countRows(t,
+	return countSQLiteRows(t, h.storePath,
 		"SELECT COUNT(*) FROM outbox WHERE account_id = ?",
 		googleEchoAccountID,
 	)
@@ -1122,7 +1094,7 @@ func TestGoogleIngestNumberlessSenderProjectsWithNullSender(t *testing.T) {
 	if stored.SenderIdentityID != nil {
 		t.Fatalf("sender_identity_id = %v, want NULL for an unresolvable sender", *stored.SenderIdentityID)
 	}
-	nullSenderRows := harness.countRows(t,
+	nullSenderRows := countSQLiteRows(t, harness.storePath,
 		"SELECT COUNT(*) FROM messages WHERE account_id = ? AND remote_message_id = ? AND sender_identity_id IS NULL",
 		googleEchoAccountID, remoteID)
 	if nullSenderRows != 1 {

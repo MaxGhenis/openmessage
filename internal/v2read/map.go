@@ -363,7 +363,6 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 	if strings.TrimSpace(message.MessageID) == "" {
 		return "", 0, "", nil
 	}
-	receiptStatus, hasReceipt := sqlite.NormalizeReceiptStatus(message.ReceiptStatus)
 	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
 		message.AccountID,
@@ -373,9 +372,6 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
-		if hasReceipt {
-			return receiptStatus, 0, "", nil
-		}
 		if message.LegacySendStatus != nil {
 			raw := strings.TrimSpace(*message.LegacySendStatus)
 			if raw != "" {
@@ -402,9 +398,6 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		repairedRemoteID := ""
 		if delivery.State == sqlite.OutboxStoreFailed {
 			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
-		}
-		if hasReceipt {
-			return receiptStatus, sentAtMS, repairedRemoteID, nil
 		}
 		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:

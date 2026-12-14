@@ -43,18 +43,15 @@ func (h *googleEchoHarness) waitDrained(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Until(deadline))
-		err := h.worker.Sync(ctx)
-		cancel()
-		if err == nil {
+		if countSQLiteRows(t, h.storePath, "SELECT COUNT(*) FROM inbox WHERE processed_at_ms IS NULL") == 0 {
 			return
 		}
 		select {
-		case doneErr := <-h.done:
-			t.Fatalf("Worker.Run() stopped while draining: %v", doneErr)
+		case err := <-h.done:
+			t.Fatalf("Worker.Run() stopped while draining: %v", err)
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("inbox not drained; counters=%+v", h.counters.Snapshot(googleEchoAccountID))
 }
@@ -97,7 +94,9 @@ func (h *googleEchoHarness) sendAt(t *testing.T, key, body string, createdAt, se
 // remoteIDs maps every message row in the test conversation to its remote ID.
 func (h *googleEchoHarness) remoteIDs(t *testing.T) map[string]string {
 	t.Helper()
-	rows, err := h.inspector(t).Query(
+	inspection := openSQLiteInspector(t, h.storePath)
+	defer inspection.Close()
+	rows, err := inspection.Query(
 		"SELECT message_id, remote_message_id FROM messages WHERE account_id = ? AND conversation_id = ?",
 		googleEchoAccountID, googleEchoConversationID,
 	)
@@ -119,7 +118,7 @@ func (h *googleEchoHarness) remoteIDs(t *testing.T) map[string]string {
 // occurredAt returns the stored timestamp of the row holding remoteID.
 func (h *googleEchoHarness) occurredAt(t *testing.T, remoteID string) int64 {
 	t.Helper()
-	return int64(h.countRows(t,
+	return int64(countSQLiteRows(t, h.storePath,
 		"SELECT occurred_at_ms FROM messages WHERE account_id = ? AND conversation_id = ? AND remote_message_id = ?",
 		googleEchoAccountID, googleEchoConversationID, remoteID))
 }
@@ -576,31 +575,16 @@ func echoScenarioMismatches(t *testing.T, scenario echoScenario) []string {
 // failure replays; OPENMESSAGE_PROPERTY_SEED and OPENMESSAGE_PROPERTY_CASES
 // sweep others.
 func TestUncorrelatedEchoPairsEverySendWithItsOwnEchoProperty(t *testing.T) {
-	cfg := repairPropertyConfig(t, 30, 30)
-	scenarios := make([]echoScenario, cfg.MaxCount)
-	typ := reflect.TypeOf(echoScenario{})
-	for i := range scenarios {
-		val, ok := quick.Value(typ, cfg.Rand)
-		if !ok {
-			t.Fatal("quick.Value(echoScenario) failed")
+	property := func(scenario echoScenario) bool {
+		if mismatches := echoScenarioMismatches(t, scenario); len(mismatches) > 0 {
+			t.Logf("%s (%+v)", strings.Join(mismatches, "; "), scenario.events)
+			return false
 		}
-		scenarios[i] = val.Interface().(echoScenario)
+		return true
 	}
-	const shards = 4
-	t.Run("shards", func(t *testing.T) {
-		for shard := 0; shard < shards; shard++ {
-			shard := shard
-			t.Run(fmt.Sprintf("shard-%d", shard), func(t *testing.T) {
-				t.Parallel()
-				for i := shard; i < len(scenarios); i += shards {
-					scenario := scenarios[i]
-					if mismatches := echoScenarioMismatches(t, scenario); len(mismatches) > 0 {
-						t.Fatalf("case %d: %s (%+v)", i, strings.Join(mismatches, "; "), scenario.events)
-					}
-				}
-			})
-		}
-	})
+	if err := quick.Check(property, repairPropertyConfig(t, 30, 30)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The input CI drew on 2026-11-03 (Go Test on main at 81be93f02, run

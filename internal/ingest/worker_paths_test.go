@@ -49,7 +49,10 @@ func newWorkerPathHarness(
 	eventsByPayload map[string][]bridge.Event,
 ) *workerPathHarness {
 	t.Helper()
-	store := openCachedV2TestStore(t, filepath.Join(t.TempDir(), "worker-path.sqlite3"))
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "worker-path.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("Store.Close(): %v", err)
