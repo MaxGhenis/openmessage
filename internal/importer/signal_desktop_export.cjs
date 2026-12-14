@@ -166,10 +166,13 @@ class Database {
 // the helper's private directory. SQLite rebuilds -shm from the WAL. macOS
 // reads the running app's database in place every poll, as before.
 function snapshot(source) {
+  // Resolve symlinks first so -wal/-journal are read beside the real database
+  // file, matching SQLite's Unix VFS.
+  const realSource = fs.realpathSync(source);
   const destination = __filename + '.sqlite';
   const suffixes = ['', '-wal', '-journal'];
   function state(suffix) {
-    const file = fs.statSync(source + suffix, { bigint: true, throwIfNoEntry: suffix === '' });
+    const file = fs.statSync(realSource + suffix, { bigint: true, throwIfNoEntry: suffix === '' });
     if (!file) return null;
     if (!file.isFile()) throw new Error('Expected a regular Signal database file');
     return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs];
@@ -178,7 +181,7 @@ function snapshot(source) {
   const before = suffixes.map(state);
   const flags = fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE;
   suffixes.forEach((suffix, i) => {
-    if (before[i]) fs.copyFileSync(source + suffix, destination + suffix, flags);
+    if (before[i]) fs.copyFileSync(realSource + suffix, destination + suffix, flags);
   });
   if (!isDeepStrictEqual(before, suffixes.map(state))) {
     throw new Error('Signal Desktop database changed during copy. Retry with Signal Desktop closed.');

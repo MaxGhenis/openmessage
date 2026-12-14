@@ -271,15 +271,40 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 		if err == nil {
 			t.Fatalf("trustedSignalAddonWithOwner() = %q, want a refusal", got)
 		}
-		wantCmd := "run chmod g-w " + shellSingleQuote(dirB) + " " + shellSingleQuote(dirA)
-		if !strings.Contains(err.Error(), wantCmd) {
-			t.Fatalf("error = %q, want %q", err.Error(), wantCmd)
+		if !strings.Contains(home, "'") {
+			wantCmd := "run chmod g-w '" + filepath.Join(dirA, `O'\''Reilly`) + "' '" + dirA + "'"
+			if !strings.Contains(err.Error(), wantCmd) {
+				t.Fatalf("error = %q, want %q", err.Error(), wantCmd)
+			}
+		} else {
+			wantCmd := "run chmod g-w " + shellSingleQuote(dirB) + " " + shellSingleQuote(dirA)
+			if !strings.Contains(err.Error(), wantCmd) {
+				t.Fatalf("error = %q, want %q", err.Error(), wantCmd)
+			}
 		}
 		if strings.Contains(err.Error(), `"`+dirA+`"`) || strings.Contains(err.Error(), `"`+dirB+`"`) {
 			t.Fatalf("error = %q, must not double-quote paths containing $", err.Error())
 		}
 		if !strings.Contains(err.Error(), `O'\''Reilly`) || !strings.Contains(err.Error(), `'`) {
 			t.Fatalf("error = %q, want single-quoted shell escape for apostrophe", err.Error())
+		}
+	})
+
+	t.Run("shellSingleQuote preserves dollar signs and escapes apostrophes literally", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"/d/Signal$Beta", `'/d/Signal$Beta'`},
+			{"/d/O'Reilly", `'/d/O'\''Reilly'`},
+			{"/d/Signal Beta", `'/d/Signal Beta'`},
+			{"/d/a`b", `'/d/a` + "`" + `b'`},
+			{"/plain", `'/plain'`},
+		}
+		for _, tc := range cases {
+			if got := shellSingleQuote(tc.in); got != tc.want {
+				t.Errorf("shellSingleQuote(%q) = %q, want %q", tc.in, got, tc.want)
+			}
 		}
 	})
 
@@ -791,6 +816,46 @@ func TestSignalDesktopLinuxImportsHistory(t *testing.T) {
 		t.Errorf("stored messages = %+v, %v; want three, the newest with its reaction", messages, err)
 	} else if messages[2].TimestampMS != 1000 {
 		t.Errorf("invalid sent time should fall back to received time, got %d", messages[2].TimestampMS)
+	}
+}
+
+// SQLite resolves symlinks to keep -wal beside the target file. Snapshotting a
+// symlinked db.sqlite must therefore resolve the target before checking for -wal.
+func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
+	initial := signalTestSchema + `
+		CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at INTEGER, received_at INTEGER,
+			source TEXT, sourceServiceId TEXT, json TEXT);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
+			('1', 'ann', 'incoming', 'checkpointed', 1000, '{}');
+		PRAGMA wal_checkpoint(TRUNCATE);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
+			('2', 'ann', 'outgoing', 'only in target wal', 2000, '{}');`
+	dbPath, store := newSignalDesktopLinuxProfile(t, "interrupted", initial)
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	if err := os.MkdirAll(archiveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archiveDB := filepath.Join(archiveDir, "db.sqlite")
+	for _, suffix := range []string{"", "-wal"} {
+		if err := os.Rename(dbPath+suffix, archiveDB+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(archiveDB, dbPath); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := (&SignalDesktop{}).ImportFromDB(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.MessagesImported != 2 {
+		t.Fatalf("MessagesImported = %d, want 2 (must include message in symlink target's -wal)", result.MessagesImported)
+	}
+	messages, err := store.GetMessagesByConversation("signal:+15551230001", 10)
+	if err != nil || len(messages) != 2 || messages[0].Body != "only in target wal" {
+		t.Fatalf("stored messages = %+v, %v; want newest message from target -wal", messages, err)
 	}
 }
 
