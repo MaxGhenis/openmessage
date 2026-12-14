@@ -4336,6 +4336,140 @@ test('shows and clears a typing indicator from live typing events', async ({ pag
   await expect(page.locator('#chat-header-status')).not.toHaveText('Typing...');
 });
 
+async function startPicnicTyping(page, request, senderName = 'Mia') {
+  // Keep real SSE delivery and capture the live source for the error test.
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args);
+        window.__typingStream = this;
+      }
+    };
+  });
+  await page.reload();
+  await openConversation(page, 'Dolores Park Picnic');
+  await page.waitForFunction(() => window.__typingStream?.readyState === EventSource.OPEN);
+
+  const status = page.locator('#chat-header-status');
+  await expect(status).toHaveText('12 members');
+  const fontFamily = await status.evaluate(el => getComputedStyle(el).fontFamily);
+  const startedAt = Date.now();
+  await expect(await request.post('/_e2e/typing', {
+    data: { conversation_id: 'wa4', sender_name: senderName, sender_number: '+12025550112', typing: true },
+  })).toBeOK();
+  await expect(status).toHaveText(`${senderName} is typing...`);
+  return { status, startedAt, fontFamily };
+}
+
+// The pulse runs and changes the color; a renamed or missing @keyframes leaves only the property.
+async function expectTypingPulse(status) {
+  const colors = await status.evaluate(el => {
+    const pulses = el.getAnimations().filter(a => a.animationName === 'typing-pulse' && a.playState === 'running');
+    if (pulses.length !== 1) return null;
+    const [pulse] = pulses;
+    const duration = pulse.effect.getComputedTiming().duration;
+    // Seek without pause() or play(), which would take the animation out of CSS control.
+    const resume = pulse.currentTime;
+    pulse.currentTime = 0;
+    const start = getComputedStyle(el).color;
+    pulse.currentTime = duration / 2;
+    const middle = getComputedStyle(el).color;
+    pulse.currentTime = resume;
+    return { duration, start, middle };
+  });
+  expect(colors).not.toBeNull();
+  expect(colors.duration).toBeGreaterThan(0);
+  expect(colors.middle).not.toBe(colors.start);
+}
+
+test('pulses the typing indicator without resizing or clipping the header status', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status, fontFamily } = await startPicnicTyping(page, request, 'a1a98e48-12ae-4d75-8b0c-30440f199cb3');
+  await expect(status).toBeVisible();
+  await expect(status).toHaveCSS('font-size', '10px');
+  await expect(status).toHaveCSS('font-family', fontFamily);
+  await expect(status).toHaveCSS('max-width', 'none');
+  await expect(status).toHaveCSS('clip-path', 'none');
+  await expectTypingPulse(status);
+  // The typing state may only recolor and pulse: the same text without the class lays out identically.
+  const box = () => status.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {
+      width: r.width, height: r.height,
+      scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+      scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+    };
+  });
+  const typingBox = await box();
+  // The whole "is typing..." text fits on one visible line: nothing is clipped at desktop width.
+  expect(typingBox.scrollWidth).toBeLessThanOrEqual(typingBox.clientWidth);
+  expect(typingBox.scrollHeight).toBeLessThanOrEqual(typingBox.clientHeight);
+  // No ancestor clips it, and the text is a single line.
+  await expect(status).toBeInViewport({ ratio: 1 });
+  const lineTops = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return new Set(Array.from(range.getClientRects(), r => Math.round(r.top))).size;
+  });
+  expect(lineTops).toBe(1);
+  // No header control covers any of the text, so the "is typing..." suffix is readable.
+  // The search box is the opaque wrapper with its icon, not the transparent input inside it.
+  const covered = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const text = Array.from(range.getClientRects());
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, .chat-header-tools .thread-search-input-wrap')).filter(control => {
+      const r = control.getBoundingClientRect();
+      return r.width > 0 && text.some(t => t.right > r.left && t.left < r.right && t.bottom > r.top && t.top < r.bottom);
+    }).map(control => control.id || control.className);
+  });
+  expect(covered).toEqual([]);
+  await status.evaluate(el => el.classList.remove('typing'));
+  expect(typingBox).toEqual(await box());
+  await status.evaluate(el => el.classList.add('typing'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(status).toHaveCSS('animation-name', 'none');
+  expect(await status.evaluate(el => el.getAnimations().filter(a => a.animationName === 'typing-pulse').length)).toBe(0);
+  await expect(status).toHaveClass(/\btyping\b/);
+});
+
+test('keeps header buttons clickable while a long typing status pulses over them', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status } = await startPicnicTyping(page, request, 'W'.repeat(160));
+  await expectTypingPulse(status);
+  // The overflowing status must stay under every header control it crosses, as on main.
+  // Hit-test the search input itself: its wrapper is a plain div that cannot take focus.
+  const hits = await page.evaluate(() => {
+    const s = document.getElementById('chat-header-status').getBoundingClientRect();
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, #thread-search-input')).flatMap(el => {
+      const r = el.getBoundingClientRect();
+      const left = Math.max(r.left, s.left), right = Math.min(r.right, s.right);
+      const top = Math.max(r.top, s.top), bottom = Math.min(r.bottom, s.bottom);
+      if (right - left < 2 || bottom - top < 2) return [];
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      return [{ id: el.id || el.className, actionButton: el.matches('.chat-header-action-btn'), onTop: el === hit || el.contains(hit) }];
+    });
+  });
+  expect(hits.filter(h => h.actionButton).length).toBeGreaterThan(0);
+  expect(hits.filter(h => !h.onTop)).toEqual([]);
+});
+
+// A dropped connection errors while the browser reconnects (CONNECTING); a refused one errors CLOSED.
+for (const state of ['CONNECTING', 'CLOSED']) {
+  test(`clears typing immediately when the event stream errors while ${state}`, async ({ page, request }) => {
+    const { status, startedAt } = await startPicnicTyping(page, request);
+    await page.evaluate(state => {
+      const stream = window.__typingStream;
+      if (state === 'CLOSED') stream.close();
+      else Object.defineProperty(stream, 'readyState', { configurable: true, get: () => EventSource.CONNECTING });
+      stream.dispatchEvent(new Event('error'));
+    }, state);
+    await expect(status).toHaveText('12 members', { timeout: 1000 });
+    // An idle timeout at six seconds must never pass as a live clear.
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  });
+}
+
 test('shows a desktop notification for an unseen inbound message when enabled', async ({ page, request }) => {
   const inbound = `Notification inbound ${Date.now()}`;
 
