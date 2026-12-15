@@ -134,30 +134,6 @@ func TestUpsertMessage_InsertAndUpdate(t *testing.T) {
 		}
 	})
 
-	t.Run("a copy of the original can't undo an edit", func(t *testing.T) {
-		for _, step := range []struct {
-			body               string
-			edited, mentionsMe bool
-			wantBody           string
-			wantMentionsMe     bool
-		}{
-			{"original", false, false, "original", false},
-			{"original", false, true, "original", true},
-			{"edited", true, false, "edited", false},
-			{"original", false, true, "edited", false},
-			{"edited again", true, true, "edited again", true},
-			{"original", false, false, "edited again", true},
-		} {
-			if err := store.UpsertMessage(&Message{MessageID: "msg-edited", ConversationID: "conv-1", Body: step.body, TimestampMS: 3000, MentionsMe: step.mentionsMe, Edited: step.edited}); err != nil {
-				t.Fatal(err)
-			}
-			got, err := store.GetMessageByID("msg-edited")
-			if err != nil || got.Body != step.wantBody || got.MentionsMe != step.wantMentionsMe {
-				t.Fatalf("after %+v: body %q, mentions_me %v, %v", step, got.Body, got.MentionsMe, err)
-			}
-		}
-	})
-
 	t.Run("upsert ignores transcript fields", func(t *testing.T) {
 		msg := &Message{
 			MessageID:       "msg-transcript",

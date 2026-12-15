@@ -237,7 +237,8 @@ function main() {
         CASE WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END AS received_at,
         COALESCE(m.source, '') AS source,
         COALESCE(m.sourceServiceId, '') AS source_service_id,
-        m.mentionsMe IS 1 AS mentions_me,
+        -- An edit changes the text but not this column, so it says nothing after one.
+        m.mentionsMe IS 1 AND CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.editMessageTimestamp') END IS NULL AS mentions_me,
         CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.quote') END, '') AS TEXT) AS quote_json,
         CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.reactions') END, '') AS TEXT) AS reactions_json,
         COALESCE(a.contentType, '') AS content_type,

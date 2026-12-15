@@ -116,7 +116,7 @@ type signalDesktopMessageRow struct {
 	AttachmentPath  string `json:"attachment_path"`
 	FileName        string `json:"file_name"`
 	Caption         string `json:"caption"`
-	MentionsMe      int64  `json:"mentions_me"` // 0 or 1
+	MentionsMe      int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
 }
 
 type signalDesktopIdentity struct {
@@ -292,11 +292,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			result.MessagesImported++
 		} else {
 			result.MessagesDuplicate++
-			// The live connection may have seen a mention that Desktop didn't
-			// record. UpsertMessage keeps an edited row's own value.
-			msg.MentionsMe = msg.MentionsMe || existing.MentionsMe
 		}
-		if err := store.UpsertMessage(msg); err != nil {
+		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 		}
 	}
