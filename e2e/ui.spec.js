@@ -13707,6 +13707,40 @@ test('copies full-fidelity image from message context menu', async ({ page, cont
 
   await openConversation(page, 'Sarah Chen');
 
+  const installClipboardReadWriteHelpers = async () => {
+    await page.evaluate(() => {
+      const origWrite = navigator.clipboard.write.bind(navigator.clipboard);
+      window.__copiedClipboardPngWrites = [];
+      navigator.clipboard.write = (items) => {
+        if (items && items[0]) {
+          window.__copiedClipboardPngWrites.push(
+            items[0].getType('image/png')
+              .then(blob => blob.arrayBuffer())
+              .then(buf => Array.from(new Uint8Array(buf))),
+          );
+        }
+        return origWrite(items);
+      };
+      window.__readClipboardPngImage = async () => {
+        const items = await navigator.clipboard.read();
+        const blob = await items[0].getType('image/png');
+        const bitmap = await createImageBitmap(blob);
+        const width = bitmap.width;
+        const height = bitmap.height;
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const borderPixel = Array.from(ctx.getImageData(10, 10, 1, 1).data);
+        const centerPixel = Array.from(ctx.getImageData(Math.floor(width / 2), Math.floor(height / 2), 1, 1).data);
+        return { type: blob.type, width, height, borderPixel, centerPixel };
+      };
+    });
+  };
+  await installClipboardReadWriteHelpers();
+
   const textMsg = page.locator(`#messages-area .msg[data-msg-id="${textMsgID}"]`);
   const pngMsg = page.locator(`#messages-area .msg[data-msg-id="${pngMsgID}"]`);
   const jpegMsg = page.locator(`#messages-area .msg[data-msg-id="${jpegMsgID}"]`);
@@ -13724,51 +13758,117 @@ test('copies full-fidelity image from message context menu', async ({ page, cont
   const pngThumbBox = await pngMsg.locator('img').boundingBox();
   expect(pngThumbBox.width).toBeLessThan(960);
 
-  // Copy PNG image: clipboard must receive exact 960x540 PNG bytes (not thumbnail).
+  // Copy PNG image: clipboard must receive exact 960x540 PNG bytes (passthrough, not re-encoded).
   await pngMsg.locator('img').click({ button: 'right' });
-  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeVisible();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
   await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
   await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
 
-  const copiedPng = await page.evaluate(async () => {
-    const items = await navigator.clipboard.read();
-    const blob = await items[0].getType('image/png');
-    const bitmap = await createImageBitmap(blob);
-    const width = bitmap.width;
-    const height = bitmap.height;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(bitmap, 0, 0);
-    bitmap.close();
-    const borderPixel = Array.from(ctx.getImageData(10, 10, 1, 1).data);
-    const centerPixel = Array.from(ctx.getImageData(100, 100, 1, 1).data);
-    return { width, height, borderPixel, centerPixel };
-  });
-  expect(copiedPng.width).toBe(960);
-  expect(copiedPng.height).toBe(540);
-  expect(copiedPng.borderPixel).toEqual([0x1d, 0x4e, 0xd8, 255]);
-  expect(copiedPng.centerPixel).toEqual([255, 255, 255, 255]);
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
+  const passedPngBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
+  expect(Buffer.from(passedPngBytes)).toEqual(pngBytes);
 
-  // Copy JPEG image: clipboard must receive full-resolution 800x600 PNG (not thumbnail).
+  const copiedPng = await page.evaluate(() => window.__readClipboardPngImage());
+  expect(copiedPng).toEqual({
+    type: 'image/png',
+    width: 960,
+    height: 540,
+    borderPixel: [0x1d, 0x4e, 0xd8, 255],
+    centerPixel: [255, 255, 255, 255],
+  });
+
+  // Clear previous feedback before the JPEG copy so the feedback check cannot match the PNG copy.
+  await page.evaluate(() => {
+    const el = document.querySelector('#thread-feedback');
+    if (el) {
+      el.textContent = '';
+      el.classList.remove('active');
+    }
+  });
+
+  // Copy JPEG image: clipboard must receive full-resolution 800x600 PNG with drawn pixels (not blank).
   const jpegThumbBox = await jpegMsg.locator('img').boundingBox();
   expect(jpegThumbBox.width).toBeLessThan(800);
 
   await jpegMsg.locator('img').click({ button: 'right' });
-  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeVisible();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
   await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
   await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
 
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(2);
+  let copiedJpeg = null;
   await expect.poll(async () => {
-    return await page.evaluate(async () => {
-      const items = await navigator.clipboard.read();
-      const blob = await items[0].getType('image/png');
-      const bitmap = await createImageBitmap(blob);
-      const width = bitmap.width;
-      const height = bitmap.height;
-      bitmap.close();
-      return { width, height, type: blob.type };
-    });
+    copiedJpeg = await page.evaluate(() => window.__readClipboardPngImage());
+    return { type: copiedJpeg.type, width: copiedJpeg.width, height: copiedJpeg.height };
   }).toEqual({ type: 'image/png', width: 800, height: 600 });
+  expect(copiedJpeg.borderPixel[3]).toBe(255);
+  expect(Math.abs(copiedJpeg.borderPixel[0] - 0x04)).toBeLessThanOrEqual(15);
+  expect(Math.abs(copiedJpeg.borderPixel[1] - 0x78)).toBeLessThanOrEqual(15);
+  expect(Math.abs(copiedJpeg.borderPixel[2] - 0x57)).toBeLessThanOrEqual(15);
+  expect(copiedJpeg.centerPixel[3]).toBe(255);
+  expect(copiedJpeg.centerPixel[0]).toBeGreaterThanOrEqual(245);
+  expect(copiedJpeg.centerPixel[1]).toBeGreaterThanOrEqual(245);
+  expect(copiedJpeg.centerPixel[2]).toBeGreaterThanOrEqual(245);
+
+  // Queued picker GIF only has a small preview_url until sent, so Copy image must stay disabled
+  // alongside Download; queued local photo keeps Copy image enabled and copies full bytes.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        results: [{
+          id: 'gif-copy-disabled',
+          title: 'Happy Dance',
+          url: 'https://media.example.test/happy-full.gif',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        }],
+      }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+  await installClipboardReadWriteHelpers();
+
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel.show')).toBeVisible();
+  await page.locator('#compose-gif-panel .gif-tile').first().click();
+  const queuedGifMsg = page.locator('#messages-area .msg').last();
+  await expect(queuedGifMsg.locator('img[src^="data:"]')).toBeVisible();
+  await queuedGifMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="download-media"]')).toBeDisabled();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'queued-copy.png',
+    mimeType: 'image/png',
+    buffer: pngBytes,
+  });
+  await page.locator('#send-btn').click();
+  const queuedPhotoMsg = page.locator('#messages-area .msg').last();
+  await expect(queuedPhotoMsg.locator('img[src^="blob:"]')).toBeVisible();
+  await queuedPhotoMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
+  const queuedPhotoBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
+  expect(Buffer.from(queuedPhotoBytes)).toEqual(pngBytes);
 });

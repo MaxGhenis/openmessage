@@ -10593,9 +10593,11 @@ body::after {
     }
   }
 
-  async function copyImageToClipboard(src, fallbackMimeType = '') {
-    const imageSrc = String(src || '').trim();
-    if (!imageSrc) {
+  async function copyImageToClipboard(source, fallbackMimeType = '') {
+    const isBlobSource = source instanceof Blob;
+    const isLazyBlobSource = typeof source === 'function';
+    const imageSrc = (isBlobSource || isLazyBlobSource) ? '' : String(source || '').trim();
+    if (!isBlobSource && !isLazyBlobSource && !imageSrc) {
       throw new Error('Image unavailable.');
     }
     if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem !== 'function') {
@@ -10604,13 +10606,23 @@ body::after {
     // Pass a Promise<Blob> to ClipboardItem so clipboard.write() is invoked
     // synchronously inside the user's click gesture (required by WebKit/Safari).
     const pngBlobPromise = (async () => {
-      const response = await fetch(imageSrc);
-      if (!response.ok) {
-        throw new Error(await responseError(response));
+      let blob;
+      if (isBlobSource) {
+        blob = source;
+      } else if (isLazyBlobSource) {
+        blob = await source();
+      } else {
+        const response = await fetch(imageSrc);
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        blob = await response.blob();
       }
-      const blob = await response.blob();
+      if (!(blob instanceof Blob) || blob.size <= 0) {
+        throw new Error('Image unavailable.');
+      }
       const mime = String(blob.type || fallbackMimeType || '').split(';')[0].trim().toLowerCase();
-      if (mime === 'image/png' && blob.size > 0) {
+      if (mime === 'image/png') {
         return blob;
       }
       return await imageBlobToPng(blob);
@@ -10835,7 +10847,7 @@ body::after {
       downloadInfo.isVisualMedia && downloadInfo.kind === 'image' ? {
         label: 'Copy image',
         action: 'copy-image',
-        disabled: !canViewFullscreen,
+        disabled: !downloadInfo.canDownload || loadUnavailable,
       } : null,
       {
         label: 'Copy text',
@@ -18705,12 +18717,15 @@ body::after {
           if (action === 'copy-image') {
             const msgEl = context.msgEl || null;
             const info = messageMediaDownloadInfo(message, msgEl);
-            const activeMediaEl = msgEl ? msgEl.querySelector('.msg-media img') : null;
-            const imageSrc = info.src
-              || (message._pendingSend ? (message._pendingFileURL || '') : '')
-              || (activeMediaEl && (activeMediaEl.dataset.mediaSrc || activeMediaEl.currentSrc || activeMediaEl.src))
-              || '';
-            await copyImageToClipboard(imageSrc, message.MimeType || '');
+            if (!info.canDownload || !info.src) {
+              throw new Error(info.reason || 'Image unavailable.');
+            }
+            // Read queued media files directly from pendingSendFiles/IndexedDB instead of
+            // fetching blob: URLs, which CSP connect-src 'self' blocks.
+            const source = (message._pendingSend && message._pendingSendItem && message._pendingSendItem.type === 'media')
+              ? () => pendingSendFile(message._pendingSendItem)
+              : info.src;
+            await copyImageToClipboard(source, message.MimeType || '');
             showThreadFeedback('Image copied.');
             return;
           }
