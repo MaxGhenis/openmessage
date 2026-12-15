@@ -50,6 +50,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		GoogleReadCursorObserver: a.GoogleReadCursorObserver,
 		OnRealtimeGapRecovered: func(reason string) {
+			a.googleGapSeq.Add(1)
 			a.StartRecentReconcile(reason)
 		},
 		OnPhoneRespondingChange: generation.PhoneResponding,
@@ -100,6 +101,7 @@ func (g *GoogleGeneration) PhoneResponding(responding bool) {
 		return
 	}
 	a := g.app
+	a.googleGapSeq.Add(1)
 	a.RecordGooglePhoneResponding(responding)
 	if !responding {
 		a.setGoogleLastError("Your phone isn't responding to OpenMessage right now; make sure it's on and online.")
@@ -114,6 +116,7 @@ func (g *GoogleGeneration) ConnectionLost() {
 		return
 	}
 	a := g.app
+	a.googleGapSeq.Add(1)
 	a.Connected.Store(false)
 	a.setGoogleLastError("Google Messages connection lost; reconnecting…")
 	a.emitStatusChange(false)
@@ -137,6 +140,7 @@ func (g *GoogleGeneration) SessionInvalid() {
 		return
 	}
 	a := g.app
+	a.googleGapSeq.Add(1)
 	a.Connected.Store(false)
 	a.clientMu.Lock()
 	if a.googleGeneration == g && a.Client == g.Client {

@@ -194,16 +194,16 @@ func TestGoogleReadCursorPhoneMarkUnreadAndClientChangeAndFailure(t *testing.T) 
 		t.Fatalf("calls after phone mark-unread = %d, want 0", calls)
 	}
 
-	// Re-confirm boundary, receive m1, then test transient pre-dispatch failure keeps m1 retryable.
+	// Re-confirm boundary after m1 (1100), receive m2 (1200), then test transient pre-dispatch failure keeps m2 retryable.
 	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
 		Client:               client1,
 		RemoteConversationID: convID,
 		Unread:               false,
-		LatestMessageID:      "m0",
-		LastMessageTS:        1000,
+		LatestMessageID:      "m1",
+		LastMessageTS:        1100,
 	})
 	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
-		Client: client1, RemoteConversationID: convID, RemoteMessageID: "m1", TimestampMS: 1100,
+		Client: client1, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200,
 	})
 	failErr = bridge.OpError{
 		Class:       bridge.FailureTransient,
@@ -214,7 +214,7 @@ func TestGoogleReadCursorPhoneMarkUnreadAndClientChangeAndFailure(t *testing.T) 
 	}
 	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
 		"conversation_id": convID,
-		"messages":        []map[string]any{{"message_id": "m1", "timestamp_ms": 1100}},
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
 	})
 	var resp struct {
 		Sent    int      `json:"sent"`
@@ -229,22 +229,22 @@ func TestGoogleReadCursorPhoneMarkUnreadAndClientChangeAndFailure(t *testing.T) 
 	failErr = nil
 	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
 		"conversation_id": convID,
-		"messages":        []map[string]any{{"message_id": "m1", "timestamp_ms": 1100}},
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
 	})
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-	if resp.Sent != 1 || len(resp.DoneIDs) != 1 || resp.DoneIDs[0] != "m1" {
-		t.Fatalf("retry resp = %+v, want sent=1 done_ids=[m1]", resp)
+	if resp.Sent != 1 || len(resp.DoneIDs) != 1 || resp.DoneIDs[0] != "m2" {
+		t.Fatalf("retry resp = %+v, want sent=1 done_ids=[m2]", resp)
 	}
 
 	// Client change resets previous client's state.
 	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
-		Client: client1, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200,
+		Client: client1, RemoteConversationID: convID, RemoteMessageID: "m3", TimestampMS: 1300,
 	})
 	cursor.ObserveClientReady(client2, nil)
 	prevCalls := calls
 	postJSON(t, handler, "/api/read-receipts", map[string]any{
 		"conversation_id": convID,
-		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
+		"messages":        []map[string]any{{"message_id": "m3", "timestamp_ms": 1300}},
 	})
 	if calls != prevCalls {
 		t.Fatalf("calls after client change = %d, want %d", calls, prevCalls)
@@ -320,5 +320,262 @@ func TestGoogleReadCursorIgnoresStaleSnapshotAndDoesNotResurrectInvalidatedBound
 	plan := cursor.PlanCursor(convID, []googleCursorClaim{{ClaimID: "m2", RemoteMsgID: "m2", TimestampMS: 1200}})
 	if plan.ShouldSend {
 		t.Fatalf("PlanCursor() after in-flight invalidation = %+v, want ShouldSend=false", plan)
+	}
+}
+
+func TestGoogleReadCursorConversationGapOldMessageBlocksLaterReceipts(t *testing.T) {
+	cursor := NewGoogleReadCursorTracker()
+	gmClient := &testReceiptClient{name: "gm-gap"}
+	var markReadCalls []string
+	store, handler := newTestGoogleReadReceiptHandler(t, cursor, func(_ context.Context, _ any, convID, msgID string) error {
+		markReadCalls = append(markReadCalls, convID+":"+msgID)
+		return nil
+	})
+	const convID = "gm-conv-gap"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "sms", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	cursor.ObserveClientReady(gmClient, []bridge.GoogleConversationBoundary{{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+	}})
+
+	// Replaying the boundary message or an older message does not break the chain.
+	cursor.ObserveConversationGap(bridge.GoogleConversationGap{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m0", TimestampMS: 1000, Reason: "old_message",
+	})
+	cursor.ObserveConversationGap(bridge.GoogleConversationGap{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m-prev", TimestampMS: 900, Reason: "old_message",
+	})
+
+	// An unchained IsOld message after the boundary (m1 at 1100) opens a gap so m2 (1200) must not advance MarkRead.
+	cursor.ObserveConversationGap(bridge.GoogleConversationGap{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m1", TimestampMS: 1100, Reason: "old_message",
+	})
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200,
+	})
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if len(markReadCalls) != 0 {
+		t.Fatalf("markReadCalls after unchained m1 = %v, want 0", markReadCalls)
+	}
+}
+
+func TestGoogleReadCursorRefusesBackfillSnapshotOlderThanIncomingMessage(t *testing.T) {
+	cursor := NewGoogleReadCursorTracker()
+	gmClient := &testReceiptClient{name: "gm-backfill"}
+	var markReadCalls []string
+	store, handler := newTestGoogleReadReceiptHandler(t, cursor, func(_ context.Context, _ any, convID, msgID string) error {
+		markReadCalls = append(markReadCalls, convID+":"+msgID)
+		return nil
+	})
+	const convID = "gm-conv-backfill"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "sms", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	cursor.ObserveClientReady(gmClient, nil)
+	// m1 arrives live before any boundary exists for convID.
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m1", TimestampMS: 1100,
+	})
+	// A stale backfill snapshot from before m1 arrives (m0 at 1000, Unread: false) must be refused.
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+		FromBackfill:         true,
+	})
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200,
+	})
+	postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
+	})
+	if len(markReadCalls) != 0 {
+		t.Fatalf("markReadCalls after stale backfill snapshot = %v, want 0", markReadCalls)
+	}
+}
+
+func TestGoogleReadCursorPendingMediaRefusesClaimUntilResolvedAndHoldsLaterReceipts(t *testing.T) {
+	cursor := NewGoogleReadCursorTracker()
+	gmClient := &testReceiptClient{name: "gm-media"}
+	var markReadCalls []string
+	store, handler := newTestGoogleReadReceiptHandler(t, cursor, func(_ context.Context, _ any, convID, msgID string) error {
+		markReadCalls = append(markReadCalls, convID+":"+msgID)
+		return nil
+	})
+	const convID = "gm-conv-media"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "sms", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	cursor.ObserveClientReady(gmClient, []bridge.GoogleConversationBoundary{{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+	}})
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m1", TimestampMS: 1100, PendingMedia: true,
+	})
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200, PendingMedia: false,
+	})
+
+	// Claiming m1 (undownloaded MMS) + m2 must refuse m1, leave m1 out of done_ids, and hold back m2.
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages": []map[string]any{
+			{"message_id": "m1", "timestamp_ms": 1100},
+			{"message_id": "m2", "timestamp_ms": 1200},
+		},
+	})
+	var resp struct {
+		Sent    int      `json:"sent"`
+		DoneIDs []string `json:"done_ids"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("json.Unmarshal(): %v", err)
+	}
+	if resp.Sent != 0 || len(resp.DoneIDs) != 0 || len(markReadCalls) != 0 {
+		t.Fatalf("while pending media: resp=%+v calls=%v, want sent=0 done_ids=[] calls=[]", resp, markReadCalls)
+	}
+
+	// Claiming m2 alone is also held back while m1 stays unseen.
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
+	})
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Sent != 0 || len(markReadCalls) != 0 {
+		t.Fatalf("m2 alone while m1 pending media: resp=%+v calls=%v, want 0", resp, markReadCalls)
+	}
+
+	// Once m1 downloads, claiming m1 advances the cursor through m1 and m2.
+	cursor.ObservePendingMediaResolved(gmClient, convID, "m1")
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m1", "timestamp_ms": 1100}},
+	})
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Sent != 2 || len(resp.DoneIDs) != 2 || len(markReadCalls) != 1 || markReadCalls[0] != convID+":m2" {
+		t.Fatalf("after pending media resolved: resp=%+v calls=%v, want sent=2 done=2 calls=[%s:m2]", resp, markReadCalls, convID)
+	}
+}
+
+func TestGoogleReadCursorLiveSnapshotClearsGapAndRejectsWrongClaimTimestamp(t *testing.T) {
+	cursor := NewGoogleReadCursorTracker()
+	gmClient := &testReceiptClient{name: "gm-recover"}
+	var markReadCalls []string
+	store, handler := newTestGoogleReadReceiptHandler(t, cursor, func(_ context.Context, _ any, convID, msgID string) error {
+		markReadCalls = append(markReadCalls, convID+":"+msgID)
+		return nil
+	})
+	const convID = "gm-conv-recover"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "sms", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	cursor.ObserveClientReady(gmClient, []bridge.GoogleConversationBoundary{{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+	}})
+
+	cursor.ObserveRealtimeGap(gmClient, "phone_not_responding")
+
+	// Backfill snapshot confirming same boundary must NOT clear realtime gap.
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+		FromBackfill:         true,
+	})
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m1-dropped", TimestampMS: 1050,
+	})
+	if plan := cursor.PlanCursor(convID, []googleCursorClaim{{ClaimID: "m1-dropped", RemoteMsgID: "m1-dropped", TimestampMS: 1050}}); plan.ShouldSend {
+		t.Fatalf("backfill snapshot should not clear gap: %+v", plan)
+	}
+
+	// Fresh live snapshot confirming the same boundary clears the gap when no newer incoming message arrived.
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+	})
+	// Note: m1-dropped updated latestIncomingTS=1050, so m0@1000 cannot clear above; simulate fresh gap at 1050 or m0@1000 first:
+	// Re-confirm boundary at m1-dropped (1050) then test live snapshot confirming same boundary clears gap.
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m1-dropped",
+		LastMessageTS:        1050,
+	})
+	cursor.ObserveRealtimeGap(gmClient, "listen_recovered")
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               gmClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m1-dropped",
+		LastMessageTS:        1050,
+	})
+
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1100,
+	})
+
+	// Claiming m2 with the wrong timestamp must NOT advance MarkRead or mark m2 done.
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1101}},
+	})
+	var resp struct {
+		Sent    int      `json:"sent"`
+		DoneIDs []string `json:"done_ids"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Sent != 0 || len(resp.DoneIDs) != 0 || len(markReadCalls) != 0 {
+		t.Fatalf("wrong timestamp claim: resp=%+v calls=%v, want 0", resp, markReadCalls)
+	}
+
+	// Claiming m2 with the exact timestamp now succeeds.
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1100}},
+	})
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Sent != 1 || len(resp.DoneIDs) != 1 || len(markReadCalls) != 1 || markReadCalls[0] != convID+":m2" {
+		t.Fatalf("after gap cleared + exact timestamp: resp=%+v calls=%v, want sent=1 calls=[%s:m2]", resp, markReadCalls, convID)
 	}
 }

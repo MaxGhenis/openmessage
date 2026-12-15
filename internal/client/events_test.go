@@ -1106,10 +1106,12 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 }
 
 type recordingGoogleCursorObserver struct {
-	readyCalls int
-	snapshots  []bridge.GoogleConversationBoundary
-	liveMsgs   []bridge.GoogleLiveMessageCandidate
-	gaps       []string
+	readyCalls    int
+	snapshots     []bridge.GoogleConversationBoundary
+	liveMsgs      []bridge.GoogleLiveMessageCandidate
+	mediaResolved []string
+	convGaps      []bridge.GoogleConversationGap
+	gaps          []string
 }
 
 func (r *recordingGoogleCursorObserver) ObserveClientReady(_ any, conversations []bridge.GoogleConversationBoundary) {
@@ -1123,6 +1125,14 @@ func (r *recordingGoogleCursorObserver) ObserveConversationSnapshot(snapshot bri
 
 func (r *recordingGoogleCursorObserver) ObserveLiveMessage(msg bridge.GoogleLiveMessageCandidate) {
 	r.liveMsgs = append(r.liveMsgs, msg)
+}
+
+func (r *recordingGoogleCursorObserver) ObservePendingMediaResolved(_ any, remoteConvID, remoteMsgID string) {
+	r.mediaResolved = append(r.mediaResolved, remoteConvID+":"+remoteMsgID)
+}
+
+func (r *recordingGoogleCursorObserver) ObserveConversationGap(gap bridge.GoogleConversationGap) {
+	r.convGaps = append(r.convGaps, gap)
 }
 
 func (r *recordingGoogleCursorObserver) ObserveRealtimeGap(_ any, reason string) {
@@ -1157,7 +1167,7 @@ func TestEventHandlerNotifiesGoogleReadCursorObserver(t *testing.T) {
 		t.Fatalf("ClientReady observer = %+v, want 1 snapshot for m0", obs)
 	}
 
-	// Old, outgoing, and empty-stub messages must NOT be observed as live incoming candidates.
+	// Old incoming message cannot join the live chain and must mark a conversation gap.
 	h.Handle(&libgm.WrappedMessage{
 		IsOld: true,
 		Message: &gmproto.Message{
@@ -1168,6 +1178,11 @@ func TestEventHandlerNotifiesGoogleReadCursorObserver(t *testing.T) {
 			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "old"}}}},
 		},
 	})
+	if len(obs.convGaps) != 1 || obs.convGaps[0].RemoteConversationID != "c1" || obs.convGaps[0].RemoteMessageID != "m-old" || obs.convGaps[0].TimestampMS != 1100 {
+		t.Fatalf("convGaps after IsOld = %+v, want gap for c1/m-old@1100", obs.convGaps)
+	}
+
+	// Outgoing message must not be observed as live incoming or a gap.
 	h.Handle(&libgm.WrappedMessage{
 		IsOld: false,
 		Message: &gmproto.Message{
@@ -1188,13 +1203,74 @@ func TestEventHandlerNotifiesGoogleReadCursorObserver(t *testing.T) {
 			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "live"}}}},
 		},
 	})
-	if len(obs.liveMsgs) != 1 || obs.liveMsgs[0].RemoteMessageID != "m-live" || obs.liveMsgs[0].TimestampMS != 1300 {
-		t.Fatalf("liveMsgs = %+v, want only m-live", obs.liveMsgs)
+	// Undownloaded MMS ("Image from phone") sets PendingMedia=true; hydrated MMS clears it.
+	h.Handle(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "m-mms",
+			ConversationID: "c1",
+			Timestamp:      1400 * 1000,
+			Type:           3,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Image from phone"}}}},
+		},
+	})
+	h.Handle(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "m-mms",
+			ConversationID: "c1",
+			Timestamp:      1400 * 1000,
+			Type:           2,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MediaID: "media-1", MimeType: "image/jpeg"}},
+			}},
+		},
+	})
+	if len(obs.liveMsgs) != 3 {
+		t.Fatalf("liveMsgs = %+v, want 3 live messages", obs.liveMsgs)
+	}
+	if obs.liveMsgs[0].RemoteMessageID != "m-live" || obs.liveMsgs[0].TimestampMS != 1300 || obs.liveMsgs[0].PendingMedia {
+		t.Fatalf("liveMsgs[0] = %+v, want m-live PendingMedia=false", obs.liveMsgs[0])
+	}
+	if obs.liveMsgs[1].RemoteMessageID != "m-mms" || !obs.liveMsgs[1].PendingMedia {
+		t.Fatalf("liveMsgs[1] = %+v, want m-mms PendingMedia=true", obs.liveMsgs[1])
+	}
+	if obs.liveMsgs[2].RemoteMessageID != "m-mms" || obs.liveMsgs[2].PendingMedia {
+		t.Fatalf("liveMsgs[2] = %+v, want m-mms PendingMedia=false after hydration", obs.liveMsgs[2])
+	}
+
+	// Unread=true conversation snapshot flows through EventHandler to the observer.
+	h.Handle(&gmproto.Conversation{
+		ConversationID:       "c1",
+		Unread:               true,
+		LatestMessageID:      "m-mms",
+		LastMessageTimestamp: 1400 * 1000,
+	})
+	if len(obs.snapshots) != 2 || !obs.snapshots[1].Unread || obs.snapshots[1].LatestMessageID != "m-mms" {
+		t.Fatalf("snapshots after Unread:true conversation = %+v, want snapshot[1] Unread=true", obs.snapshots)
 	}
 
 	h.Handle(&events.ListenRecovered{})
 	h.Handle(&events.PhoneRespondingAgain{})
 	if len(obs.gaps) != 2 {
 		t.Fatalf("gaps = %v, want 2 gap events", obs.gaps)
+	}
+
+	// Failed store write on incoming message marks conversation gap.
+	_ = store.Close()
+	h.Handle(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "m-store-err",
+			ConversationID: "c1",
+			Timestamp:      1500 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "fail store"}}}},
+		},
+	})
+	if len(obs.convGaps) != 2 || obs.convGaps[1].Reason != "store_failed" || obs.convGaps[1].RemoteMessageID != "m-store-err" {
+		t.Fatalf("convGaps after store failure = %+v, want store_failed for m-store-err", obs.convGaps)
 	}
 }

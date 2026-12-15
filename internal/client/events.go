@@ -229,6 +229,9 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
+		if !dbMsg.IsFromMe {
+			h.observeGoogleIncomingMessageGap(msg, dbMsg.TimestampMS, "store_failed")
+		}
 		return
 	}
 
@@ -238,17 +241,24 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
-	if !dbMsg.IsFromMe && !evt.IsOld && h.GoogleReadCursorObserver != nil {
+	if !dbMsg.IsFromMe && h.GoogleReadCursorObserver != nil {
 		if cursorClient := h.readCursorClient(); cursorClient != nil {
-			if msgID := googleMessageID(msg); msgID != "" {
-				if convID := googleMessageConversationID(msg); convID != "" && dbMsg.TimestampMS > 0 {
-					h.GoogleReadCursorObserver.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
-						Client:               cursorClient,
-						RemoteConversationID: convID,
-						RemoteMessageID:      msgID,
-						TimestampMS:          dbMsg.TimestampMS,
-					})
+			msgID := GoogleMessageID(msg)
+			convID := GoogleMessageConversationID(msg)
+			if !evt.IsOld && msgID != "" && convID != "" && dbMsg.TimestampMS > 0 {
+				h.GoogleReadCursorObserver.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+					Client:               cursorClient,
+					RemoteConversationID: convID,
+					RemoteMessageID:      msgID,
+					TimestampMS:          dbMsg.TimestampMS,
+					PendingMedia:         messageNeedsPendingMediaRefresh(msg, dbMsg),
+				})
+			} else {
+				reason := "untracked_incoming"
+				if evt.IsOld {
+					reason = "old_message"
 				}
+				h.observeGoogleIncomingMessageGap(msg, dbMsg.TimestampMS, reason)
 			}
 		}
 	}
@@ -342,7 +352,30 @@ func GoogleConversationBoundaryFromProto(cursorClient any, conv *gmproto.Convers
 	}, true
 }
 
-func googleMessageID(msg *gmproto.Message) string {
+func (h *EventHandler) observeGoogleIncomingMessageGap(msg *gmproto.Message, timestampMS int64, reason string) {
+	if h == nil || h.GoogleReadCursorObserver == nil {
+		return
+	}
+	cursorClient := h.readCursorClient()
+	if cursorClient == nil {
+		return
+	}
+	convID := GoogleMessageConversationID(msg)
+	if convID == "" {
+		h.GoogleReadCursorObserver.ObserveRealtimeGap(cursorClient, reason)
+		return
+	}
+	h.GoogleReadCursorObserver.ObserveConversationGap(bridge.GoogleConversationGap{
+		Client:               cursorClient,
+		RemoteConversationID: convID,
+		RemoteMessageID:      GoogleMessageID(msg),
+		TimestampMS:          timestampMS,
+		Reason:               reason,
+	})
+}
+
+// GoogleMessageID returns the canonical or alternate message ID from a proto Message.
+func GoogleMessageID(msg *gmproto.Message) string {
 	if msg == nil {
 		return ""
 	}
@@ -352,7 +385,8 @@ func googleMessageID(msg *gmproto.Message) string {
 	return strings.TrimSpace(msg.GetAnotherMessageID().GetMessageID())
 }
 
-func googleMessageConversationID(msg *gmproto.Message) string {
+// GoogleMessageConversationID returns the conversation ID from a proto Message.
+func GoogleMessageConversationID(msg *gmproto.Message) string {
 	if msg == nil {
 		return ""
 	}
@@ -360,6 +394,29 @@ func googleMessageConversationID(msg *gmproto.Message) string {
 		return id
 	}
 	return strings.TrimSpace(msg.GetSomeKindOfGroupID().GetConversationID())
+}
+
+// IsEmptyGoogleStubMessage reports whether a proto Message is an empty stub
+// that OpenMessage skips storing and displaying.
+func IsEmptyGoogleStubMessage(msg *gmproto.Message) bool {
+	if msg == nil {
+		return false
+	}
+	dbMsg := &db.Message{
+		MessageID:      msg.GetMessageID(),
+		ConversationID: msg.GetConversationID(),
+		Body:           ExtractMessageBody(msg),
+		TimestampMS:    msg.GetTimestamp() / 1000,
+		Status:         MessageStatusString(msg),
+		IsFromMe:       MessageIsFromMe(msg),
+	}
+	if media := ExtractMediaInfo(msg); media != nil {
+		dbMsg.MediaID = media.MediaID
+	}
+	if reactions := ExtractReactions(msg); reactions != nil {
+		dbMsg.Reactions = "[]"
+	}
+	return db.IsEmptyStubMessage(dbMsg)
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {

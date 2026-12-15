@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 )
 
@@ -45,12 +47,14 @@ type GoogleHistoryIngress interface {
 // generation, all captured together. Every fetched conversation and message is
 // stored in the legacy store exactly as before and then offered to v2.
 type googleCatchUp struct {
-	app      *App
-	gm       GMClient
-	token    any
-	reason   string
-	history  GoogleHistoryIngress
-	progress *BackfillProgress
+	app                *App
+	gm                 GMClient
+	token              any
+	reason             string
+	history            GoogleHistoryIngress
+	progress           *BackfillProgress
+	reconcileGapSeq    uint64
+	hasReconcileGapSeq bool
 
 	teed   int
 	failed int
@@ -66,13 +70,17 @@ type googleCatchUp struct {
 // The catch-up's client stops it after its first unanswered request
 // (failFastGMClient).
 func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
+	isReconcile := strings.HasPrefix(reason, "reconcile_")
+	gapSeq := a.googleGapSeq.Load()
 	if a.gmClient != nil {
 		return &googleCatchUp{
-			app:     a,
-			gm:      newFailFastGMClient(a.gmClient),
-			token:   a.gmClient,
-			reason:  reason,
-			history: a.gmHistory,
+			app:                a,
+			gm:                 newFailFastGMClient(a.gmClient),
+			token:              a.gmClient,
+			reason:             reason,
+			history:            a.gmHistory,
+			reconcileGapSeq:    gapSeq,
+			hasReconcileGapSeq: isReconcile,
 		}
 	}
 	a.clientMu.RLock()
@@ -86,11 +94,13 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 		return nil
 	}
 	return &googleCatchUp{
-		app:     a,
-		gm:      newFailFastGMClient(newRealGMClient(cli.GM)),
-		token:   cli.GM,
-		reason:  reason,
-		history: history,
+		app:                a,
+		gm:                 newFailFastGMClient(newRealGMClient(cli.GM)),
+		token:              cli.GM,
+		reason:             reason,
+		history:            history,
+		reconcileGapSeq:    gapSeq,
+		hasReconcileGapSeq: isReconcile,
 	}
 }
 
@@ -127,6 +137,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 	}
 	if c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && conversation != nil && c.stillCurrent() {
 		if snap, ok := client.GoogleConversationBoundaryFromProto(c.token, conversation); ok {
+			snap.FromBackfill = !c.hasReconcileGapSeq || c.app.googleGapSeq.Load() != c.reconcileGapSeq
 			c.app.GoogleReadCursorObserver.ObserveConversationSnapshot(snap)
 		}
 	}
@@ -149,6 +160,24 @@ func (c *googleCatchUp) storeMessage(
 		c.record(c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message))
 		if c.closed {
 			return
+		}
+	}
+	if c.reason != "pending_media_refresh" && c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && message != nil && c.stillCurrent() {
+		if !client.MessageIsFromMe(message) && !client.IsEmptyGoogleStubMessage(message) {
+			convID := strings.TrimSpace(conversationID)
+			if convID == "" {
+				convID = client.GoogleMessageConversationID(message)
+			}
+			if convID != "" {
+				c.app.GoogleReadCursorObserver.ObserveConversationGap(bridge.GoogleConversationGap{
+					Client:               c.token,
+					RemoteConversationID: convID,
+					RemoteMessageID:      client.GoogleMessageID(message),
+					TimestampMS:          message.GetTimestamp() / 1000,
+					Reason:               c.reason + "_history_message",
+					FromHistory:          true,
+				})
+			}
 		}
 	}
 	c.app.storeMessage(message)

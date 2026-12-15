@@ -10,20 +10,22 @@ import (
 const maxPendingGoogleCursorMsgs = 1000
 
 type googlePendingCursorMsg struct {
-	MessageID   string
-	TimestampMS int64
-	Seen        bool
-	ClaimID     string
+	MessageID    string
+	TimestampMS  int64
+	Seen         bool
+	PendingMedia bool
+	ClaimID      string
 }
 
 type googleConvCursorState struct {
-	hasBoundary   bool
-	hasGap        bool
-	boundaryEpoch uint64
-	boundaryID    string
-	boundaryTS    int64
-	inFlight      bool
-	pending       []googlePendingCursorMsg
+	hasBoundary      bool
+	hasGap           bool
+	boundaryEpoch    uint64
+	boundaryID       string
+	boundaryTS       int64
+	latestIncomingTS int64
+	inFlight         bool
+	pending          []googlePendingCursorMsg
 }
 
 type googleCursorClaim struct {
@@ -105,27 +107,35 @@ func (t *GoogleReadCursorTracker) ObserveLiveMessage(msg bridge.GoogleLiveMessag
 	if !sameReadReceiptClient(t.client, msg.Client) {
 		return
 	}
-	state := t.convs[convID]
-	if state == nil || !state.hasBoundary || state.hasGap {
+	state := t.getOrCreateConvLocked(convID)
+	if msg.TimestampMS > state.latestIncomingTS {
+		state.latestIncomingTS = msg.TimestampMS
+	}
+	if !state.hasBoundary || state.hasGap {
 		return
 	}
 	if msg.TimestampMS < state.boundaryTS || (msg.TimestampMS == state.boundaryTS && msgID == state.boundaryID) {
 		return
 	}
-	for _, existing := range state.pending {
-		if existing.MessageID == msgID {
+	for i := range state.pending {
+		if state.pending[i].MessageID == msgID {
+			if state.pending[i].PendingMedia && !msg.PendingMedia {
+				state.pending[i].PendingMedia = false
+			}
 			return
 		}
 	}
 	if len(state.pending) >= maxPendingGoogleCursorMsgs {
 		state.hasGap = true
+		state.boundaryEpoch++
 		state.pending = nil
 		return
 	}
 
 	entry := googlePendingCursorMsg{
-		MessageID:   msgID,
-		TimestampMS: msg.TimestampMS,
+		MessageID:    msgID,
+		TimestampMS:  msg.TimestampMS,
+		PendingMedia: msg.PendingMedia,
 	}
 	insertAt := len(state.pending)
 	for insertAt > 0 && state.pending[insertAt-1].TimestampMS > entry.TimestampMS {
@@ -134,6 +144,69 @@ func (t *GoogleReadCursorTracker) ObserveLiveMessage(msg bridge.GoogleLiveMessag
 	state.pending = append(state.pending, googlePendingCursorMsg{})
 	copy(state.pending[insertAt+1:], state.pending[insertAt:])
 	state.pending[insertAt] = entry
+}
+
+func (t *GoogleReadCursorTracker) ObservePendingMediaResolved(client any, remoteConvID, remoteMsgID string) {
+	if t == nil || client == nil {
+		return
+	}
+	convID := strings.TrimSpace(remoteConvID)
+	msgID := strings.TrimSpace(remoteMsgID)
+	if convID == "" || msgID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !sameReadReceiptClient(t.client, client) {
+		return
+	}
+	state := t.convs[convID]
+	if state == nil {
+		return
+	}
+	for i := range state.pending {
+		if state.pending[i].MessageID == msgID {
+			state.pending[i].PendingMedia = false
+			return
+		}
+	}
+}
+
+func (t *GoogleReadCursorTracker) ObserveConversationGap(gap bridge.GoogleConversationGap) {
+	if t == nil || gap.Client == nil {
+		return
+	}
+	convID := strings.TrimSpace(gap.RemoteConversationID)
+	if convID == "" {
+		return
+	}
+	msgID := strings.TrimSpace(gap.RemoteMessageID)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil {
+		t.client = gap.Client
+		t.convs = make(map[string]*googleConvCursorState)
+	} else if !sameReadReceiptClient(t.client, gap.Client) {
+		return
+	}
+	state := t.getOrCreateConvLocked(convID)
+	if gap.TimestampMS > state.latestIncomingTS {
+		state.latestIncomingTS = gap.TimestampMS
+	}
+	if gap.FromHistory && msgID != "" {
+		for _, existing := range state.pending {
+			if existing.MessageID == msgID && (gap.TimestampMS <= 0 || existing.TimestampMS == gap.TimestampMS) {
+				return
+			}
+		}
+	}
+	if state.hasBoundary && gap.TimestampMS > 0 && (gap.TimestampMS < state.boundaryTS || (gap.TimestampMS == state.boundaryTS && msgID != "" && msgID == state.boundaryID)) {
+		return
+	}
+	state.hasGap = true
+	state.boundaryEpoch++
+	state.pending = nil
 }
 
 func (t *GoogleReadCursorTracker) ObserveRealtimeGap(client any, _ string) {
@@ -182,6 +255,9 @@ func (t *GoogleReadCursorTracker) PlanCursor(remoteConvID string, claims []googl
 		}
 		for i := range state.pending {
 			if state.pending[i].MessageID == claim.RemoteMsgID && state.pending[i].TimestampMS == claim.TimestampMS {
+				if state.pending[i].PendingMedia {
+					break
+				}
 				state.pending[i].Seen = true
 				state.pending[i].ClaimID = claim.ClaimID
 				break
@@ -195,7 +271,7 @@ func (t *GoogleReadCursorTracker) PlanCursor(remoteConvID string, claims []googl
 
 	lastSeen := -1
 	for i := range state.pending {
-		if !state.pending[i].Seen {
+		if !state.pending[i].Seen || state.pending[i].PendingMedia {
 			break
 		}
 		lastSeen = i
@@ -273,8 +349,19 @@ func (t *GoogleReadCursorTracker) observeConversationLocked(snapshot bridge.Goog
 			return
 		}
 		state := t.getOrCreateConvLocked(convID)
-		if state.hasBoundary && (latestTS < state.boundaryTS || (latestTS == state.boundaryTS && latestID == state.boundaryID)) {
+		if state.latestIncomingTS > 0 && latestTS < state.latestIncomingTS {
 			return
+		}
+		if state.hasGap && snapshot.FromBackfill {
+			return
+		}
+		if state.hasBoundary {
+			if latestTS < state.boundaryTS {
+				return
+			}
+			if latestTS == state.boundaryTS && latestID == state.boundaryID && !state.hasGap {
+				return
+			}
 		}
 		state.hasBoundary = true
 		state.hasGap = false

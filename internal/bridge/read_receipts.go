@@ -21,6 +21,7 @@ type GoogleConversationBoundary struct {
 	Unread               bool
 	LatestMessageID      string
 	LastMessageTS        int64
+	FromBackfill         bool
 }
 
 // GoogleLiveMessageCandidate records one live incoming Google Messages
@@ -30,6 +31,18 @@ type GoogleLiveMessageCandidate struct {
 	RemoteConversationID string
 	RemoteMessageID      string
 	TimestampMS          int64
+	PendingMedia         bool
+}
+
+// GoogleConversationGap records an incoming message or history fetch that
+// could not join a conversation's live contiguous chain.
+type GoogleConversationGap struct {
+	Client               any
+	RemoteConversationID string
+	RemoteMessageID      string
+	TimestampMS          int64
+	Reason               string
+	FromHistory          bool
 }
 
 // GoogleReadCursorObserver tracks phone-confirmed Google Messages read
@@ -38,6 +51,8 @@ type GoogleReadCursorObserver interface {
 	ObserveClientReady(client any, conversations []GoogleConversationBoundary)
 	ObserveConversationSnapshot(snapshot GoogleConversationBoundary)
 	ObserveLiveMessage(msg GoogleLiveMessageCandidate)
+	ObservePendingMediaResolved(client any, remoteConversationID, remoteMessageID string)
+	ObserveConversationGap(gap GoogleConversationGap)
 	ObserveRealtimeGap(client any, reason string)
 }
 

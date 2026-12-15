@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
@@ -1165,6 +1166,53 @@ func TestPendingMediaRefreshRetriesUntilMMSHydrates(t *testing.T) {
 	}
 	if mock.fetchCalls["c1"] != 2 {
 		t.Fatalf("fetch call count = %d, want 2", mock.fetchCalls["c1"])
+	}
+}
+
+type recordingAppCursorObserver struct {
+	resolved []string
+}
+
+func (r *recordingAppCursorObserver) ObserveClientReady(any, []bridge.GoogleConversationBoundary) {}
+func (r *recordingAppCursorObserver) ObserveConversationSnapshot(bridge.GoogleConversationBoundary) {
+}
+func (r *recordingAppCursorObserver) ObserveLiveMessage(bridge.GoogleLiveMessageCandidate) {}
+func (r *recordingAppCursorObserver) ObservePendingMediaResolved(_ any, convID, msgID string) {
+	r.resolved = append(r.resolved, convID+":"+msgID)
+}
+func (r *recordingAppCursorObserver) ObserveConversationGap(bridge.GoogleConversationGap) {}
+func (r *recordingAppCursorObserver) ObserveRealtimeGap(any, string)                      {}
+
+func TestPendingMediaRefreshNotifiesCursorObserverOnResolution(t *testing.T) {
+	hydrated := &gmproto.Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Timestamp:      500 * 1000,
+		Type:           2,
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MediaContent{
+				MediaContent: &gmproto.MediaContent{
+					MediaID:       "media-123",
+					MimeType:      "image/jpeg",
+					DecryptionKey: []byte{0x01, 0x02},
+				},
+			},
+		}},
+	}
+	mock := &mockGMClient{
+		messages: map[string][][]*gmproto.Message{
+			"c1": {{hydrated}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	a := newTestApp(t, mock)
+	obs := &recordingAppCursorObserver{}
+	a.GoogleReadCursorObserver = obs
+
+	a.refreshPendingMediaMessageWithSchedule("c1", "m1", []time.Duration{0})
+
+	if len(obs.resolved) != 1 || obs.resolved[0] != "c1:m1" {
+		t.Fatalf("resolved = %v, want [c1:m1]", obs.resolved)
 	}
 }
 

@@ -332,3 +332,37 @@ func TestMarkReadWithClientRejectsStaleClientAndDelegatesCurrent(t *testing.T) {
 		t.Fatalf("fake = %+v, want 1 call for conv-1/msg-1", fake)
 	}
 }
+
+func TestMarkReadWithClientSendsThroughCheckedClientEvenIfHostSwaps(t *testing.T) {
+	fake1 := &fakeReadSendClient{}
+	fake2 := &fakeReadSendClient{}
+	host := newTestApp(t)
+	legacy1 := newLegacyClient(t)
+	legacy1.GM = &libgm.Client{}
+	legacy2 := newLegacyClient(t)
+	legacy2.GM = &libgm.Client{}
+	gen1 := host.BeginGoogleGeneration(legacy1)
+	t.Cleanup(gen1.Release)
+	host.Connected.Store(true)
+
+	previous := readSendClientFor
+	readSendClientFor = func(got *client.Client) readSendClient {
+		if got == legacy1 {
+			// Simulate the host client swapping before send completes; MarkReadWithClient
+			// must have kept the checked legacy1 rather than re-reading GetClient().
+			gen2 := host.BeginGoogleGeneration(legacy2)
+			t.Cleanup(gen2.Release)
+			return fake1
+		}
+		return fake2
+	}
+	t.Cleanup(func() { readSendClientFor = previous })
+
+	adapter := New("google-primary", host, func() bool { return true })
+	if err := adapter.MarkReadWithClient(context.Background(), legacy1.GM, "conv-1", "msg-1"); err != nil {
+		t.Fatalf("MarkReadWithClient() error = %v", err)
+	}
+	if fake1.calls != 1 || fake2.calls != 0 {
+		t.Fatalf("fake calls = (legacy1:%d, legacy2:%d), want (1, 0)", fake1.calls, fake2.calls)
+	}
+}
