@@ -277,23 +277,9 @@ func canReuseTmpPlaceholderIDTx(tx *sql.Tx, candidateID, conversationID string) 
 // "tmp_om_"+wireTmpID) and registers wireTmpID -> local_message_id with the
 // current ingest sequence watermark.
 func (s *Store) ReserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID string) (string, error) {
-	return s.reserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID, "", "", false)
-}
-
-// ReserveGoogleTmpAliasForClaim atomically reserves a Google placeholder alias
-// and binds it onto the active fenced outgoing_send_keys claim in one SQLite
-// transaction. If the claim is no longer owned by this Store with claimToken,
-// the reservation is rolled back and ErrSendClaimLost is returned.
-func (s *Store) ReserveGoogleTmpAliasForClaim(wireTmpID, candidateOrKey, conversationID, idempotencyKey, claimToken string) (string, error) {
-	return s.reserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID, idempotencyKey, claimToken, true)
-}
-
-func (s *Store) reserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID, idempotencyKey, claimToken string, requireClaim bool) (string, error) {
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	candidateOrKey = strings.TrimSpace(candidateOrKey)
 	conversationID = strings.TrimSpace(conversationID)
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	claimToken = strings.TrimSpace(claimToken)
 	if wireTmpID == "" {
 		return "", errors.New("reserve google tmp alias: empty wireTmpID")
 	}
@@ -332,14 +318,6 @@ func (s *Store) reserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID,
 
 	if err := upsertRegisteredTmpAliasTx(tx, wireTmpID, localID, conversationID, afterSeq, time.Now().UnixMilli()); err != nil {
 		return "", err
-	}
-	if requireClaim && idempotencyKey != "" {
-		if claimToken == "" {
-			return "", ErrSendClaimLost
-		}
-		if err := s.bindOutgoingSendMessageIDTx(tx, idempotencyKey, claimToken, localID); err != nil {
-			return "", err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err

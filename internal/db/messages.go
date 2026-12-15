@@ -373,15 +373,6 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 // an unclaimed post-dispatch canonical echo) and returns the effective
 // message_id.
 func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteDraftID string) (string, error) {
-	return s.RecordOutgoingMessageForWireTmpIDAndKey(m, wireTmpID, deleteDraftID, "", "")
-}
-
-// RecordOutgoingMessageForWireTmpIDAndKey persists m (or reconciles an
-// out-of-order Google echo) and, when idempotencyKey is non-empty and m is not
-// OUTGOING_FAILED, atomically marks the outgoing_send_keys claim as sent in the
-// same transaction. When claimToken is non-empty, completion is fenced to the
-// matching active sending owner and claim_token.
-func (s *Store) RecordOutgoingMessageForWireTmpIDAndKey(m *Message, wireTmpID, deleteDraftID, idempotencyKey, claimToken string) (string, error) {
 	if m == nil {
 		return "", errors.New("record outgoing message: nil message")
 	}
@@ -392,7 +383,6 @@ func (s *Store) RecordOutgoingMessageForWireTmpIDAndKey(m *Message, wireTmpID, d
 	}
 	defer tx.Rollback()
 
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	if !strings.HasPrefix(m.Status, "OUTGOING_FAILED") {
 		echoedID, resolved, rerr := s.resolveOutOfOrderGoogleEchoTx(tx, m, wireTmpID)
@@ -413,11 +403,6 @@ func (s *Store) RecordOutgoingMessageForWireTmpIDAndKey(m *Message, wireTmpID, d
 					return "", err
 				}
 			}
-			if idempotencyKey != "" {
-				if err := s.completeOutgoingSendKeyTx(tx, idempotencyKey, claimToken, echoedID, OutgoingSendStatusSent, s.nowMS()); err != nil {
-					return "", err
-				}
-			}
 			if err := tx.Commit(); err != nil {
 				return "", err
 			}
@@ -433,11 +418,6 @@ func (s *Store) RecordOutgoingMessageForWireTmpIDAndKey(m *Message, wireTmpID, d
 	}
 	if deleteDraftID != "" {
 		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
-			return "", err
-		}
-	}
-	if idempotencyKey != "" && !strings.HasPrefix(m.Status, "OUTGOING_FAILED") {
-		if err := s.completeOutgoingSendKeyTx(tx, idempotencyKey, claimToken, m.MessageID, OutgoingSendStatusSent, s.nowMS()); err != nil {
 			return "", err
 		}
 	}

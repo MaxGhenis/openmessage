@@ -34,11 +34,6 @@ type Store struct {
 	messageCountMu     sync.Mutex
 	messageCount       int
 	messageCountReadAt time.Time
-
-	instanceID        string
-	sendClaimMu       sync.RWMutex
-	sendClaimLeaseTTL time.Duration
-	nowFunc           func() time.Time
 }
 
 // SetLogger sets where the store reports errors it recovers from. Call it
@@ -187,11 +182,10 @@ func New(dsn string) (*Store, error) {
 		openedPath = dsn
 	}
 	s := &Store{
-		db:         db,
-		path:       openedPath,
-		filePath:   openedFile,
-		maintDSN:   sqliteMaintenanceDSNFromPath(openedFile),
-		instanceID: newStoreInstanceID(),
+		db:       db,
+		path:     openedPath,
+		filePath: openedFile,
+		maintDSN: sqliteMaintenanceDSNFromPath(openedFile),
 	}
 	if err := s.migrate(); err != nil {
 		db.Close()
@@ -630,9 +624,6 @@ func (s *Store) migrate() error {
 		conversation_id TEXT NOT NULL DEFAULT '',
 		message_id TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT '',
-		owner_id TEXT NOT NULL DEFAULT '',
-		claim_token TEXT NOT NULL DEFAULT '',
-		lease_expires_at INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
@@ -674,9 +665,6 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE outgoing_send_keys ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE outgoing_send_keys ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE outgoing_send_keys ADD COLUMN lease_expires_at INTEGER NOT NULL DEFAULT 0",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
@@ -713,7 +701,6 @@ func (s *Store) migrate() error {
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
-	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_sending ON outgoing_send_keys(status, owner_id) WHERE status = 'sending'`)
 	if hadAliasesTable {
 		var echoedIdxSQL string
 		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outgoing_tmp_aliases_echoed'`).Scan(&echoedIdxSQL); err == nil {
