@@ -227,18 +227,80 @@ test('an abandoned sending entry is removed once confirmed', async ({ page, cont
   expect(await savedTexts(page)).toEqual([]);
 });
 
-test('one confirming fetch removes a failed message while keeping an in-flight retry', async ({ page, context, request }) => {
-  const texts = [unique('retried in flight'), unique('confirmed failed')];
+test('a confirmed retry is removed after its sending tab closes even without a matching message on the next fetch', async ({ page, context, request }) => {
+  const text = unique('confirmed then closed');
+  await openThread(page);
+  await queueFailedText(page, text);
+  const other = await context.newPage();
+  await openThread(other);
+  await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
+
+  await other.evaluate(() => {
+    const origFetch = window.fetch;
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
+        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
+        return new Promise(() => {});
+      }
+      return origFetch.call(window, input, init);
+    };
+  });
+  await bubble(other, text).locator('.msg-retry-send').click();
+  await expect.poll(() => other.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
+
+  // Confirm while the sending tab still holds the lock, so page drops it from
+  // its own queue while keeping the stored sending copy.
+  await request.post('/_e2e/messages', {
+    data: {
+      body: text,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+  expect(await savedStatuses(page)).toEqual(['sending']);
+
+  // Once the sending tab closes and another fetch runs (with no new confirmation
+  // for that text), the remembered sending entry is pruned because its lock is gone.
+  await other.close();
+  const afterClose = unique('incoming after close');
+  await request.post('/_e2e/messages', {
+    data: {
+      body: afterClose,
+      conversation_id: 'conv1',
+      is_from_me: false,
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      timestamp_ms: Date.now() + 1,
+      status: 'INCOMING_COMPLETE',
+    },
+  });
+  await expect(bubble(page, afterClose)).toHaveCount(1);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+
+  await page.reload();
+  await expect(bubble(page, text)).toHaveCount(1);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+});
+
+test('one confirming fetch removes failed and abandoned retries while keeping a held retry', async ({ page, context, request }) => {
+  const texts = [unique('retried in flight'), unique('abandoned retry'), unique('confirmed failed')];
   const threadID = await openThread(page);
   await queueFailedText(page, texts[0]);
   await queueFailedText(page, texts[1]);
+  await queueFailedText(page, texts[2]);
   const [retriedItem] = await saved(page);
   const retriedID = retriedItem.id;
 
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, texts[0]).locator('.msg-retry-send')).toBeVisible();
-  await expect(bubble(other, texts[1]).locator('.msg-retry-send')).toBeVisible();
 
   await other.route(/\/messages\?/, () => {});
   let releaseSend;
@@ -250,7 +312,26 @@ test('one confirming fetch removes a failed message while keeping an in-flight r
   const inFlight = other.waitForRequest(SEND_TEXT);
   await bubble(other, texts[0]).locator('.msg-retry-send').click();
   await inFlight;
-  await expect.poll(() => savedStatuses(other)).toEqual(['sending', 'failed']);
+  await expect.poll(() => savedStatuses(other)).toEqual(['sending', 'failed', 'failed']);
+
+  const abandoned = await context.newPage();
+  await openThread(abandoned);
+  await expect(bubble(abandoned, texts[1]).locator('.msg-retry-send')).toBeVisible();
+  await abandoned.evaluate(() => {
+    const origFetch = window.fetch;
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
+        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
+        return new Promise(() => {});
+      }
+      return origFetch.call(window, input, init);
+    };
+  });
+  await bubble(abandoned, texts[1]).locator('.msg-retry-send').click();
+  await expect.poll(() => abandoned.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending', 'sending', 'failed']);
+  await abandoned.close();
 
   let releaseFetch;
   const heldFetch = new Promise(resolve => { releaseFetch = resolve; });
@@ -259,35 +340,27 @@ test('one confirming fetch removes a failed message while keeping an in-flight r
     await route.continue();
   }, { times: 1 });
   const fetchStarted = page.waitForRequest(/\/messages\?/);
-  await request.post('/_e2e/messages', {
-    data: {
-      body: texts[0],
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-    },
-  });
-  await request.post('/_e2e/messages', {
-    data: {
-      body: texts[1],
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now() + 1,
-      status: 'OUTGOING_DELIVERED',
-    },
-  });
+  for (let i = 0; i < texts.length; i += 1) {
+    await request.post('/_e2e/messages', {
+      data: {
+        body: texts[i],
+        conversation_id: 'conv1',
+        is_from_me: true,
+        sender_name: 'Me',
+        sender_number: '+15551234567',
+        timestamp_ms: Date.now() + i,
+        status: 'OUTGOING_DELIVERED',
+      },
+    });
+  }
   await fetchStarted;
   const fetchDone = page.waitForResponse(/\/messages\?/);
   releaseFetch();
   expect((await fetchDone).ok()).toBe(true);
 
-  await expect(bubble(page, texts[0]).locator('.msg-retry-send')).toHaveCount(0);
-  await expect(bubble(page, texts[1]).locator('.msg-retry-send')).toHaveCount(0);
+  for (const text of texts) {
+    await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+  }
   const remaining = await saved(page);
   expect(remaining.map(item => ({ id: item.id, body: item.body, status: item.status }))).toEqual([
     { id: retriedID, body: texts[0], status: 'sending' },
@@ -297,12 +370,12 @@ test('one confirming fetch removes a failed message while keeping an in-flight r
   releaseSend();
   expect((await answered).ok()).toBe(true);
   await expect.poll(() => savedTexts(page)).toEqual([]);
-  await expect.poll(() => delivered(page, threadID, texts)).toEqual([2, 1]);
+  await expect.poll(() => delivered(page, threadID, texts)).toEqual([2, 1, 1]);
 });
 
-test('a message that could not be saved goes with the next save', async ({ page }) => {
-  const texts = [unique('storage was full'), unique('storage has room')];
-  await openThread(page);
+test('a message that could not be stored is rolled back and keeps the composer text', async ({ page }) => {
+  const text = unique('storage was full');
+  const threadID = await openThread(page);
   await goOffline(page);
   await page.evaluate(key => {
     const setItem = Storage.prototype.setItem;
@@ -312,11 +385,121 @@ test('a message that could not be saved goes with the next save', async ({ page 
     };
     window.__makeRoom = () => { Storage.prototype.setItem = setItem; };
   }, LIST);
-  await queueText(page, texts[0]);
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
+  await expect(bubble(page, text)).toHaveCount(0);
   expect(await savedTexts(page)).toEqual([]);
+  await expect(page.locator('#compose-input')).toHaveValue(text);
+
   await page.evaluate(() => window.__makeRoom());
+  await page.locator('#send-btn').click();
+  await expect(bubble(page, text)).toHaveCount(1);
+  expect(await savedTexts(page)).toEqual([text]);
+  await goOnline(page);
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+});
+
+test('a state update that could not be saved goes with the next save', async ({ page }) => {
+  const texts = [unique('removal deferred'), unique('storage has room')];
+  const threadID = await openThread(page);
+  await goOffline(page);
+  await queueText(page, texts[0]);
+  expect(await savedTexts(page)).toEqual([texts[0]]);
+
+  await page.evaluate(key => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) throw new DOMException('full', 'QuotaExceededError');
+      return setItem.call(this, name, value);
+    };
+    window.__makeRoom = () => { Storage.prototype.setItem = setItem; };
+  }, LIST);
+  await goOnline(page);
+  await expect.poll(() => delivered(page, threadID, [texts[0]])).toEqual([1]);
+  expect(await savedTexts(page)).toEqual([texts[0]]);
+
+  await page.evaluate(() => window.__makeRoom());
+  await goOffline(page);
   await queueText(page, texts[1]);
-  expect(await savedTexts(page)).toEqual(texts);
+  expect(await savedTexts(page)).toEqual([texts[1]]);
+});
+
+test('a stale thread poll aborted after querying send locks does not overwrite the new conversation', async ({ page, context, request }) => {
+  await openThread(page);
+  const failedText = unique('holding lock');
+  await queueFailedText(page, failedText);
+
+  const other = await context.newPage();
+  await openThread(other);
+  await expect(bubble(other, failedText).locator('.msg-retry-send')).toBeVisible();
+  await other.evaluate(() => {
+    const origFetch = window.fetch;
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
+        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
+        return new Promise(() => {});
+      }
+      return origFetch.call(window, input, init);
+    };
+  });
+  await bubble(other, failedText).locator('.msg-retry-send').click();
+  await expect.poll(() => other.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
+
+  const otherRow = page.locator('#conversation-list .convo-item').filter({ hasNotText: 'Sarah Chen' }).first();
+  const otherConvoName = (await otherRow.locator('.convo-name').textContent()).trim();
+
+  await page.evaluate(() => {
+    const locks = navigator.locks;
+    const origQuery = locks.query.bind(locks);
+    let armed = true;
+    window.__heldLockQueryStarted = false;
+    window.__heldLockQueryFinished = false;
+    locks.query = () => {
+      if (!armed) return origQuery();
+      armed = false;
+      window.__heldLockQueryStarted = true;
+      return new Promise(resolve => {
+        window.__releaseHeldLockQuery = () => {
+          origQuery().then(result => {
+            window.__heldLockQueryFinished = true;
+            resolve(result);
+          });
+        };
+      });
+    };
+  });
+
+  const markerA = unique('sarah poll marker');
+  await request.post('/_e2e/messages', {
+    data: {
+      body: markerA,
+      conversation_id: 'conv1',
+      is_from_me: false,
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      timestamp_ms: Date.now() + 1,
+      status: 'INCOMING_COMPLETE',
+    },
+  });
+  await expect.poll(() => page.evaluate(() => window.__heldLockQueryStarted)).toBe(true);
+
+  await otherRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText(otherConvoName);
+  await expect(bubble(page, failedText)).toHaveCount(0);
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  const otherMessagesBefore = await page.locator('#messages-area .msg').allInnerTexts();
+  expect(otherMessagesBefore.length).toBeGreaterThan(0);
+  await expect(bubble(page, markerA)).toHaveCount(0);
+
+  await page.evaluate(() => window.__releaseHeldLockQuery());
+  await expect.poll(() => page.evaluate(() => window.__heldLockQueryFinished)).toBe(true);
+  await page.waitForTimeout(300);
+  await expect(page.locator('#chat-header-name')).toHaveText(otherConvoName);
+  expect(await page.locator('#messages-area .msg').allInnerTexts()).toEqual(otherMessagesBefore);
+  await expect(bubble(page, markerA)).toHaveCount(0);
 });
 
 test('a message two tabs hold is delivered once', async ({ page, context }) => {
