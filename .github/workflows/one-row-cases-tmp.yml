@@ -1,0 +1,31 @@
+name: One row cases (temporary)
+on:
+  push:
+    branches: ["test/om-289-main-cases*"]
+permissions:
+  contents: read
+jobs:
+  cases:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Main
+        run: go test -count=3 -run '^TestSentTextEndsAsOneRow$' -v ./internal/web 2>&1 | grep -E -- '--- |_test.go|^(ok|FAIL|PASS)' | sort | uniq -c
+        shell: bash
+      - name: Main without the matching (cases that need it must fail)
+        if: always()
+        run: |
+          python3 - <<'PY'
+          p = "internal/client/events.go"
+          s = open(p).read()
+          old = "res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)"
+          assert s.count(old) == 1
+          open(p, "w").write(s.replace(old, "res, err := &db.GoogleReconcileResult{}, store.UpsertMessage(dbMsg)"))
+          PY
+          go vet ./internal/client || exit 1
+          if go test -count=1 -run '^TestSentTextEndsAsOneRow$' -v ./internal/web > out.log 2>&1; then echo "PROBE SURVIVED"; exit 1; fi
+          grep -E -- '--- |_test.go' out.log; echo "PROBE caught"
