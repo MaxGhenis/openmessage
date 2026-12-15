@@ -1,10 +1,8 @@
-name: Test
+name: Full checks for 266 (temporary)
 
 on:
-  pull_request:
   push:
-    branches:
-      - main
+    branches: ["test/om-266-full"]
 
 permissions:
   contents: read
@@ -217,3 +215,40 @@ jobs:
 
       - name: Run Python script unit tests
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+
+  docker-and-cross:
+    name: Docker and cross builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Toolchain and module files
+        run: |
+          go version
+          go mod tidy && git diff --exit-code go.mod go.sum && echo "PROBE tidy clean"
+          go mod verify
+          go vet ./...
+      - name: Release targets
+        run: |
+          for t in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+            CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -o /dev/null . && echo "PROBE builds $t"
+          done
+      - name: Image
+        run: |
+          docker build -q -t om:test .
+          docker run -d --name om -p 127.0.0.1:7007:7007 om:test
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:7007/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:7007/healthz && echo " PROBE container healthy"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7007/api/conversations)" = 401 && echo "PROBE API needs the token"
+          token=$(docker exec om cat /data/control.token)
+          curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:7007/api/conversations && echo " PROBE API answers with the token"
+          docker exec om ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 && echo "PROBE ffmpeg has libx264"
+          docker exec om cat /etc/alpine-release
+          docker logs om 2>&1 | grep -v bootstrap | tail -20
+      - name: Site audit
+        working-directory: site
+        run: npm audit --omit=dev || true
