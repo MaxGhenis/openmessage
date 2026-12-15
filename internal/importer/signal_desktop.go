@@ -259,7 +259,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !ok {
 			continue
 		}
-		msg, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
+		msg, err := s.openMessageMessage(store, supportDir, rawConvo, row, byServiceID, byE164)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
@@ -424,7 +424,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 	}, true
 }
 
-func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, error) {
+func (s *SignalDesktop) openMessageMessage(store *db.Store, supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, error) {
 	conversationID := signalDesktopConversationID(rawConvo)
 	if conversationID == "" {
 		return nil, nil
@@ -464,7 +464,7 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		senderName = firstNonEmpty(identity.Name, signalDesktopDisplayName(rawConvo), senderAddress)
 	}
 
-	replyToID := signalDesktopReplyToID(conversationID, row.QuoteJSON, byServiceID, byE164, myAddress)
+	replyToID := signalDesktopReplyToID(store, conversationID, row.QuoteJSON, byServiceID, byE164, myAddress)
 	reactionsJSON, err := signalDesktopStoredReactions(row.ReactionsJSON, byServiceID, byE164)
 	if err != nil {
 		return nil, err
@@ -697,7 +697,9 @@ func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 	return row.ReceivedAt
 }
 
-func signalDesktopReplyToID(conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string) string {
+// signalDesktopReplyToID returns the ID of the message that a reply quotes, or
+// the ID this import gives it if it isn't stored yet.
+func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string) string {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
 		return ""
@@ -714,15 +716,12 @@ func signalDesktopReplyToID(conversationID, quoteJSON string, byServiceID, byE16
 	if author == "" {
 		author = "unknown"
 	}
-	// Reply target id uses (conv, author, quote.ID = sent-timestamp). Text
-	// is intentionally excluded so that an edit to the quoted message
-	// doesn't invalidate existing reply links.
-	sum := sha1.Sum([]byte(strings.Join([]string{
-		strings.TrimSpace(conversationID),
-		strings.TrimSpace(author),
-		strconv.FormatInt(quote.ID, 10),
-	}, "\x1f")))
-	return "signal:" + hex.EncodeToString(sum[:])
+	mine := strings.EqualFold(author, myAddress)
+	if id, err := store.SignalQuotedMessageID(conversationID, author, mine, quote.ID); err == nil && id != "" {
+		return id
+	}
+	id, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", mine)
+	return id
 }
 
 func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[string]signalDesktopIdentity) (string, error) {

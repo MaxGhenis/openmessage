@@ -86,6 +86,55 @@ func TestSignalEditTimesNameTheirMessage(t *testing.T) {
 	}
 }
 
+func TestSignalQuotedMessageID(t *testing.T) {
+	const me, taylor, chat = "+15551230000", "+15551234567", "signal:+15551234567"
+	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, m := range []*Message{
+		// Taylor's comes first by ID, and mine by ID at 5_000.
+		{MessageID: "signal:0a", ConversationID: chat, SenderNumber: taylor, TimestampMS: 1_000},
+		{MessageID: "signal:1000", ConversationID: chat, SenderNumber: me, TimestampMS: 1_000, IsFromMe: true},
+		{MessageID: "signal:5000", ConversationID: chat, SenderNumber: me, TimestampMS: 5_000, IsFromMe: true},
+		{MessageID: "signal:fa", ConversationID: chat, SenderNumber: taylor, TimestampMS: 5_000},
+		{MessageID: "signal:2000", ConversationID: chat, TimestampMS: 2_900, IsFromMe: true},
+		{MessageID: "signal:3000", ConversationID: "signal-group:g", SenderNumber: me, TimestampMS: 3_900, IsFromMe: true},
+	} {
+		m.SourcePlatform = "signal"
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.AddSignalEditTime("signal:0a", 61_000); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		author string
+		at     int64
+		want   string
+	}{
+		{"mine, when Taylor's has a lower ID", me, 1_000, "signal:1000"},
+		{"Taylor's, when mine has a lower ID", taylor, 5_000, "signal:fa"},
+		{"mine, stored without its sender at a later time", me, 2_000, "signal:2000"},
+		{"mine, in another chat", me, 3_000, ""},
+		{"Taylor's, by the time of its edit", taylor, 61_000, "signal:0a"},
+		{"mine, when Taylor edited then", me, 61_000, ""},
+		{"Taylor's, when only mine was sent then", taylor, 2_000, ""},
+		{"nobody's", "", 2_000, ""},
+	} {
+		got, err := store.SignalQuotedMessageID(chat, tc.author, tc.author == me, tc.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // A database from before edit times were kept gains the column, and its
 // messages start with none.
 func TestSignalEditTimesColumnIsAddedToAnOldDatabase(t *testing.T) {

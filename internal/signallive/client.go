@@ -607,10 +607,10 @@ type signalReaction struct {
 }
 
 type signalQuotedMessage struct {
-	Timestamp int64  `json:"timestamp"`
-	Author    string `json:"author"`
-	AuthorACI string `json:"authorAci"`
-	Text      string `json:"text"`
+	SentAtMS     int64  `json:"id"` // signal-cli's name for the quoted message's time
+	Author       string `json:"author"`
+	AuthorNumber string `json:"authorNumber"`
+	AuthorUUID   string `json:"authorUuid"`
 }
 
 type signalTypingMessage struct {
@@ -2954,7 +2954,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		Status:         "received",
 		IsFromMe:       false,
 		MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
-		ReplyToID:      signalQuoteReplyID(conversationID, env.DataMessage.Quote),
+		ReplyToID:      b.signalQuoteReplyID(conversationID, env.DataMessage.Quote, account),
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
@@ -3030,7 +3030,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		SenderName:     firstNonEmpty(strings.TrimSpace(env.SourceName), source),
 		SenderNumber:   source,
 		Body:           env.EditMessage.DataMessage.displayBody(),
-		ReplyToID:      signalQuoteReplyID(conversationID, env.EditMessage.DataMessage.Quote),
+		ReplyToID:      b.signalQuoteReplyID(conversationID, env.EditMessage.DataMessage.Quote, account),
 		DataMessage:    env.EditMessage.DataMessage,
 		Account:        account,
 		IsFromMe:       false,
@@ -3081,7 +3081,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
 	}
 	messageTimestamp := timestamp
-	replyToID := signalQuoteReplyID(conversationID, sent.Quote)
+	replyToID := b.signalQuoteReplyID(conversationID, sent.Quote, account)
 	if existingMsg != nil {
 		messageID = existingMsg.MessageID
 		if existingMsg.TimestampMS > 0 {
@@ -3205,7 +3205,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 		SenderName:     firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me"),
 		SenderNumber:   account,
 		Body:           sent.EditMessage.DataMessage.displayBody(),
-		ReplyToID:      signalQuoteReplyID(conversationID, sent.EditMessage.DataMessage.Quote),
+		ReplyToID:      b.signalQuoteReplyID(conversationID, sent.EditMessage.DataMessage.Quote, account),
 		DataMessage:    sent.EditMessage.DataMessage,
 		Account:        account,
 		IsFromMe:       true,
@@ -3269,7 +3269,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 	updated.Body = dataMessage.displayBody()
 	updated.Edited = true
 	updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
-	if replyToID := signalQuoteReplyID(conversationID, dataMessage.Quote); replyToID != "" {
+	if replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account); replyToID != "" {
 		updated.ReplyToID = replyToID
 	}
 	if len(dataMessage.Attachments) > 0 {
@@ -4232,16 +4232,21 @@ func truncateForLog(s string, n int) string {
 	return s[:n] + "…"
 }
 
-func signalQuoteReplyID(conversationID string, quote *signalQuotedMessage) string {
-	if quote == nil || quote.Timestamp == 0 {
+// signalQuoteReplyID returns the ID of the message that a reply quotes, or the
+// ID it will get if it isn't stored yet.
+func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMessage, account string) string {
+	if quote == nil || quote.SentAtMS == 0 {
 		return ""
 	}
-	author := normalizeSignalAddress(firstNonEmpty(quote.AuthorACI, quote.Author))
-	if author == "" {
-		author = "unknown"
+	author := b.resolveContactAddress(firstNonEmpty(quote.AuthorNumber, quote.AuthorUUID, quote.Author))
+	mine := addressesMatch(author, account)
+	if id, err := b.store.SignalQuotedMessageID(conversationID, author, mine, quote.SentAtMS); err == nil && id != "" {
+		return id
 	}
-	sourceID := signalIncomingSourceID(conversationID, author, quote.Timestamp, strings.TrimSpace(quote.Text))
-	return "signal:" + sourceID
+	if mine {
+		return "signal:" + strconv.FormatInt(quote.SentAtMS, 10)
+	}
+	return "signal:" + signalIncomingSourceID(conversationID, firstNonEmpty(author, "unknown"), quote.SentAtMS, "")
 }
 
 func signalMentionsMe(mentions []signalMention, account string) bool {

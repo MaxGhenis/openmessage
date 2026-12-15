@@ -30,6 +30,35 @@ func (s *Store) SignalMessagesEditedAt(conversationID string, timeMS int64) ([]*
 	return scanMessages(rows)
 }
 
+// SignalQuotedMessageID returns the ID of the message that a reply quotes: the
+// one that author sent or edited at timeMS. It returns "" if that isn't stored.
+// If mine, the author is this account. Its sends can be stored without a sender
+// and at the time they were confirmed, but then their ID has the time they were
+// sent.
+func (s *Store) SignalQuotedMessageID(conversationID, author string, mine bool, timeMS int64) (string, error) {
+	messages, err := s.GetMessagesByConversationBetween(conversationID, timeMS, timeMS, 50)
+	if err != nil {
+		return "", err
+	}
+	send, err := s.GetMessageByID("signal:" + strconv.FormatInt(timeMS, 10))
+	if err != nil {
+		return "", err
+	}
+	if send != nil && send.ConversationID == conversationID {
+		messages = append(messages, send)
+	}
+	edited, err := s.SignalMessagesEditedAt(conversationID, timeMS)
+	if err != nil {
+		return "", err
+	}
+	for _, m := range append(messages, edited...) {
+		if (mine && m.IsFromMe) || (author != "" && strings.EqualFold(strings.TrimSpace(m.SenderNumber), author)) {
+			return m.MessageID, nil
+		}
+	}
+	return "", nil
+}
+
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if
 // keepTime, remembers that time. If the message already has a later edit, an
 // edit that arrives late doesn't replace its text, and only adds its time, so
