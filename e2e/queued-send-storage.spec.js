@@ -145,6 +145,44 @@ test('a retry survives another tab that finds the message already sent', async (
   expect(await savedStatuses(page)).toEqual(['pending']);
 });
 
+test('an in-flight retry survives another tab that finds the message already sent', async ({ page, context, request }) => {
+  const text = unique('sent while retrying');
+  const threadID = await openThread(page);
+  await queueFailedText(page, text);
+  const other = await context.newPage();
+  await openThread(other);
+  await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
+
+  await page.route(/\/messages\?/, () => {});
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(SEND_TEXT, async route => { await held; await route.continue(); });
+  const inFlight = page.waitForRequest(SEND_TEXT);
+  await bubble(page, text).locator('.msg-retry-send').click();
+  await inFlight;
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: text,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  await expect(bubble(other, text).locator('.msg-retry-send')).toHaveCount(0);
+  expect(await savedStatuses(page)).toEqual(['sending']);
+
+  const answered = page.waitForResponse(SEND_TEXT);
+  release();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([2]);
+});
+
 test('a message that could not be saved goes with the next save', async ({ page }) => {
   const texts = [unique('storage was full'), unique('storage has room')];
   await openThread(page);

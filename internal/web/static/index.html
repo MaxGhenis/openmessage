@@ -11774,10 +11774,15 @@ body::after {
     if (!removed.length) return;
     // Another tab may have retried one of these, and its newer copy stays.
     const retried = new Set(storedQueuedSends()
-      .filter(item => normalizeQueuedSend(item)?.status === 'pending')
+      .filter(item => {
+        const normalized = normalizeQueuedSend(item);
+        if (!normalized) return false;
+        return normalized.status === 'pending' || String(item.status || '').trim() === 'sending';
+      })
       .map(item => item.id));
-    saveQueuedSends(...removed.filter(id => !retried.has(id)));
-    removed.forEach(id => {
+    const toRemove = removed.filter(id => !retried.has(id));
+    if (toRemove.length) saveQueuedSends(...toRemove);
+    toRemove.forEach(id => {
       deletePendingSendFile(id).catch(err => console.warn('Failed to delete confirmed queued send attachment:', err));
     });
   }
