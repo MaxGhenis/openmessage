@@ -1285,13 +1285,14 @@ func (b *Bridge) handleDaemonReceiveBatch(account string, batch []daemonReceiveN
 	hadPriorRetained := b.walRetained.Load() || len(b.walMemory) > 0
 	batchRejected := false
 	var unpersisted []daemonReceiveNotification
+	liveDaemon := b.activeDaemon()
 	for _, item := range batch {
 		line := bytes.TrimSpace(item.Line)
 		if len(line) == 0 {
 			continue
 		}
 		rejectBefore := b.ingressRejected.Load()
-		if _, err := b.processReceiveLineWithFailures(account, line, true, item.AttachmentErrors); err != nil {
+		if _, err := b.processReceiveLineWithOptions(account, line, true, item.AttachmentErrors, liveDaemon); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal daemon receive payload")
 		}
 		if b.shouldPreserveWAL(rejectBefore) {
