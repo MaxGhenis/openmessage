@@ -1257,6 +1257,50 @@ html, body {
   gap: 6px;
 }
 
+/* An empty strip under the thread. The button hangs above it, so it takes no
+   space from the messages, and it stays below a message's action bar. */
+.scroll-to-latest {
+  position: relative;
+  z-index: 15;
+  flex: none;
+  height: 0;
+}
+
+.scroll-to-latest-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-glass);
+  color: var(--text-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+.scroll-to-latest-btn[hidden] {
+  display: none;
+}
+
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
+  background: var(--bg-elevated);
+  border-color: var(--border-accent);
+  color: var(--accent-strong);
+}
+
+.scroll-to-latest-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
 .messages-area::-webkit-scrollbar { width: 4px; }
 .messages-area::-webkit-scrollbar-track { background: transparent; }
 .messages-area::-webkit-scrollbar-thumb {
@@ -6532,6 +6576,11 @@ body::after {
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
     <div class="messages-area" id="messages-area" style="display:none"></div>
+    <div class="scroll-to-latest">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+    </div>
     <div class="compose-accessories" id="compose-accessories">
       <div class="reply-indicator" id="reply-indicator">
         <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
@@ -6883,6 +6932,20 @@ body::after {
   const $threadSearchResults = document.getElementById('thread-search-results');
   const $contactPopover = document.getElementById('contact-popover');
   const $messagesArea = document.getElementById('messages-area');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
+
+  // The button to the latest message shows when the reader is more than this far
+  // above the end of the thread, or when the latest messages aren't drawn. So the
+  // controls at the end of a thread, such as a draft's Discard, are out of view
+  // whenever it covers anything.
+  const SCROLL_TO_LATEST_DISTANCE = 120;
+  // After a click the button stays a moment, so the second click of a double-click
+  // lands on it and not on what the jump brought under it.
+  const SCROLL_TO_LATEST_HOLD_MS = 600;
+  let scrollToLatestHoldUntil = 0;
+  // Counts jumps, so that a load that started before one can tell.
+  let threadJumpSeq = 0;
+
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
@@ -13234,6 +13297,7 @@ body::after {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -13244,6 +13308,30 @@ body::after {
   function isThreadNearBottom(threshold = THREAD_BOTTOM_THRESHOLD_PX) {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
+  }
+
+  // A search result has its own way back, the search box's clear button. In a
+  // very short thread the button would cover the messages. It doesn't hide while
+  // it has the keyboard focus, so the focus isn't lost. A mouse click focuses it
+  // too in some browsers, and that doesn't count. The resize observers run after
+  // every render, so renders don't need to call this.
+  function scrollToLatestHasKeyboardFocus() {
+    if (document.activeElement !== $scrollToLatestBtn) return false;
+    try {
+      return $scrollToLatestBtn.matches(':focus-visible');
+    } catch {
+      return true;
+    }
+  }
+
+  function syncScrollToLatestButton() {
+    if (activeConvoId && (performance.now() < scrollToLatestHoldUntil || scrollToLatestHasKeyboardFocus())) return;
+    $scrollToLatestBtn.hidden = !activeConvoId
+      || threadSearchMode === 'centered'
+      || !!$messagesArea.querySelector(':scope > .thread-placeholder')
+      || $messagesArea.clientHeight < 120
+      || (threadShouldFollowBottom && !!pendingBottomScrollFrame)
+      || (threadDistanceFromBottom() <= SCROLL_TO_LATEST_DISTANCE && lastRenderedWindowEnd >= loadedMessages.length);
   }
 
   function syncThreadBottomFollowState() {
@@ -13305,6 +13393,7 @@ body::after {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -13320,6 +13409,7 @@ body::after {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -14906,6 +14996,7 @@ body::after {
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
     const previousWindowStart = threadRenderWindowStart;
     const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
+    const jumpSeqAtStart = threadJumpSeq;
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -14916,9 +15007,12 @@ body::after {
       && activeConvoId === convoId
       && gen > activeThreadCommittedGeneration
     );
+    // An older page that would land after a jump to the latest message is
+    // dropped: drawing it would take the reader back up. Scrolling to the top
+    // again asks for it.
     const isStaleRequest = () => (
       older
-        ? (threadToken !== activeThreadToken || activeConvoId !== convoId)
+        ? (threadToken !== activeThreadToken || activeConvoId !== convoId || jumpSeqAtStart !== threadJumpSeq)
         : !canCommitThreadFetch(fetchGeneration)
     );
 
@@ -15137,10 +15231,13 @@ body::after {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
+      // After a jump during the load, the reader's place is where they are now:
+      // at the latest message, or where they scrolled to since.
+      const jumped = jumpSeqAtStart !== threadJumpSeq;
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll)
-        || (!older && wasNearBottom);
+        || (!older && (jumped ? isThreadNearBottom() : wasNearBottom));
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -15164,8 +15261,8 @@ body::after {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({
         older,
-        previousScrollTop,
-        previousScrollHeight,
+        previousScrollTop: jumped ? $messagesArea.scrollTop : previousScrollTop,
+        previousScrollHeight: jumped ? $messagesArea.scrollHeight : previousScrollHeight,
         stickToBottom: shouldStickToBottom,
         preserveAnchor: previousAnchor,
       });
@@ -15350,10 +15447,22 @@ body::after {
     }
   }
 
+  $scrollToLatestBtn.addEventListener('click', () => {
+    if (!activeConvoId || performance.now() < scrollToLatestHoldUntil) return;
+    if ($messagesArea.querySelector(':scope > .thread-placeholder')) return;
+    threadJumpSeq += 1;
+    scrollToLatestHoldUntil = performance.now() + SCROLL_TO_LATEST_HOLD_MS;
+    setTimeout(syncScrollToLatestButton, SCROLL_TO_LATEST_HOLD_MS + 50);
+    renderLoadedMessages({ stickToBottom: true });
+    scrollThreadToBottom(true);
+  });
+  $scrollToLatestBtn.addEventListener('blur', syncScrollToLatestButton);
+
   $messagesArea.addEventListener('scroll', () => {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
@@ -20667,6 +20776,7 @@ body::after {
     }
     cleanupPDFPreviewURLs($messagesArea);
     $messagesArea.innerHTML = '';
+    syncScrollToLatestButton();
     clearThreadFeedback();
     refreshConversationChrome();
     renderEmptyState();
