@@ -10,7 +10,7 @@ function buildConvo({
   preview = 'Hello there',
   unifiedID = '',
 } = {}) {
-  return {
+  const convo = {
     ConversationID: id,
     Name: name,
     IsGroup: false,
@@ -18,20 +18,21 @@ function buildConvo({
     LastMessageTS: lastMessageTS,
     LastMessagePreview: preview,
     UnreadCount: 0,
-    SourcePlatform: sourcePlatform,
     source_platform: sourcePlatform,
-    DisplayProtocol: displayProtocol,
-    display_protocol: displayProtocol,
-    UnifiedID: unifiedID,
-    unified_id: unifiedID,
   };
+  if (displayProtocol) convo.display_protocol = displayProtocol;
+  if (unifiedID) convo.unified_id = unifiedID;
+  return convo;
 }
 
 async function setupProtocolLabelRoutes(
   page,
-  { conversations, messagesByConvo, searchResults = [], onBeforeMessagesFulfill = null }
+  { conversations, messagesByConvo, searchResults = [], onBeforeMessagesFulfill = null, onConversationsRequest = null }
 ) {
   await page.route('**/api/conversations?*', async route => {
+    if (onConversationsRequest) {
+      onConversationsRequest();
+    }
     const payload = typeof conversations === 'function' ? conversations() : conversations;
     await route.fulfill({
       status: 200,
@@ -154,9 +155,8 @@ test('switching from a tombstone-RCS thread to Google Text never leaks RCS to av
         Name: 'Alice Tombstone',
         Participants: convRcsTombstone.Participants,
         LastMessageTS: convRcsTombstone.LastMessageTS,
-        SourcePlatform: 'sms',
-        DisplayProtocol: '',
-        preview: 'Hey Alice',
+        source_platform: 'sms',
+        preview: 'Search match: Alice',
       },
     ],
     onBeforeMessagesFulfill: async convoID => {
@@ -175,16 +175,18 @@ test('switching from a tombstone-RCS thread to Google Text never leaks RCS to av
   await expect(page.locator('#chat-header-source')).toContainText('RCS');
   await expect(page.locator('#chat-header-avatar .platform-chip')).toHaveText('RCS');
 
-  // 2. While Alice is open, search for Alice: search result must keep SMS (not inherit activeProtocolDetail).
+  // 2. While Alice is open, search for Alice: wait for the debounced search result
+  // (distinct preview) and verify it keeps SMS rather than inheriting activeProtocolDetail.
   await page.locator('#search-input').fill('Alice');
-  const searchRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Alice Tombstone' }).first();
+  const searchRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Search match: Alice' }).first();
   await expect(searchRow).toBeVisible();
   await expect(searchRow.locator('.avatar-platform-stack .platform-chip')).toHaveText('SMS');
   await expect(searchRow.locator('.avatar-platform-stack .platform-chip')).not.toHaveText('RCS');
 
   // Clear search so normal sidebar list returns.
   await page.locator('#search-input').fill('');
-  const aliceSidebarRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Alice Tombstone' }).first();
+  const aliceSidebarRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Hey Alice' }).first();
+  await expect(aliceSidebarRow).toBeVisible();
   await expect(aliceSidebarRow.locator('.avatar-platform-stack .platform-chip')).toHaveText('SMS');
 
   // 3. Switch to Bob (explicit Text): even before Bob's messages finish loading,
@@ -408,9 +410,9 @@ test('uncached search result keeps its own protocol label instead of being repla
         Name: 'Grace Uncached',
         Participants: cachedWA.Participants,
         LastMessageTS: 1739000050000,
-        SourcePlatform: 'sms',
-        DisplayProtocol: 'RCS',
-        UnifiedID: 'person-grace',
+        source_platform: 'sms',
+        display_protocol: 'RCS',
+        unified_id: 'person-grace',
         preview: 'Archived RCS message',
       },
     ],
@@ -439,6 +441,153 @@ test('uncached search result keeps its own protocol label instead of being repla
   await expect(page.locator('#chat-header-source .chat-route-tab[data-route-id="grace-rcs"]')).toContainText('RCS');
   await expect(page.locator('#chat-header-source .chat-route-tab[data-route-id="grace-rcs"]')).toHaveClass(/active/);
   await expect(page.locator('#chat-header-avatar .platform-chip--rcs')).toHaveText('RCS');
+  await expect(page.locator('#chat-header-avatar .platform-chip--signal')).toHaveCount(1);
+});
+
+test('open thread updates stored protocol on newer tombstone even while search holds back list refreshes', async ({ page }) => {
+  const convIrisSMS = buildConvo({
+    id: 'conv-iris-sms',
+    name: 'Iris SearchRefresh',
+    number: '+14155550109',
+    sourcePlatform: 'sms',
+    displayProtocol: 'Text',
+    lastMessageTS: 1739000200000,
+    preview: 'Iris SMS msg',
+    unifiedID: 'person-iris',
+  });
+  const convIrisWA = buildConvo({
+    id: 'conv-iris-wa',
+    name: 'Iris SearchRefresh',
+    number: '+14155550109',
+    sourcePlatform: 'whatsapp',
+    lastMessageTS: 1739000100000,
+    preview: 'Iris WA msg',
+    unifiedID: 'person-iris',
+  });
+  const convOther = buildConvo({
+    id: 'conv-other-search',
+    name: 'Other Person',
+    number: '+14155550110',
+    sourcePlatform: 'sms',
+    lastMessageTS: 1739000050000,
+    preview: 'Other msg',
+  });
+
+  const messagesByConvo = {
+    'conv-iris-sms': [
+      {
+        MessageID: 'm-iris-1',
+        ConversationID: 'conv-iris-sms',
+        Body: 'Iris SMS msg',
+        TimestampMS: 1739000200000,
+        Status: 'READ',
+        SourcePlatform: 'sms',
+      },
+      {
+        MessageID: 'm-iris-tomb-1',
+        ConversationID: 'conv-iris-sms',
+        Body: 'Switched to Text',
+        TimestampMS: 1739000190000,
+        Status: 'TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT',
+        SourcePlatform: 'sms',
+      },
+    ],
+  };
+
+  let conversationsFetchCount = 0;
+  await setupProtocolLabelRoutes(page, {
+    conversations: [convIrisSMS, convIrisWA, convOther],
+    messagesByConvo,
+    searchResults: [
+      {
+        ConversationID: 'conv-other-search',
+        Name: 'Other Person',
+        Participants: convOther.Participants,
+        LastMessageTS: convOther.LastMessageTS,
+        source_platform: 'sms',
+        preview: 'Search match: Other',
+      },
+    ],
+    onConversationsRequest: () => {
+      conversationsFetchCount += 1;
+    },
+  });
+
+  await page.goto('/');
+
+  await page.locator('#conversation-list .convo-name').getByText('Iris SearchRefresh', { exact: true }).first().click();
+  await expect(page.locator('#messages-area')).toContainText('Iris SMS msg');
+  const smsTab = page.locator('#chat-header-source .chat-route-tab[data-route-id="conv-iris-sms"]');
+  await expect(smsTab).toContainText('SMS');
+  await expect(page.locator('#chat-header-avatar .platform-chip--sms')).toHaveText('SMS');
+
+  // Activate sidebar search so scheduleConversationsRefresh defers list refreshes.
+  await page.locator('#search-input').fill('Other');
+  await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Search match: Other' })).toBeVisible();
+  const fetchCountDuringSearch = conversationsFetchCount;
+
+  // Thread refresh delivers a newer RCS tombstone while /api/conversations stays suppressed.
+  messagesByConvo['conv-iris-sms'] = [
+    {
+      MessageID: 'm-iris-2',
+      ConversationID: 'conv-iris-sms',
+      Body: 'Iris now on RCS',
+      TimestampMS: 1739000310000,
+      Status: 'READ',
+      SourcePlatform: 'sms',
+    },
+    {
+      MessageID: 'm-iris-tomb-2',
+      ConversationID: 'conv-iris-sms',
+      Body: 'Switched to RCS',
+      TimestampMS: 1739000300000,
+      Status: 'TOMBSTONE_PROTOCOL_SWITCH_TO_RCS',
+      SourcePlatform: 'sms',
+    },
+    ...messagesByConvo['conv-iris-sms'],
+  ];
+  await page.evaluate(() => {
+    window.__openMessageTestHooks.scheduleConversationsRefresh(0);
+    window.__openMessageTestHooks.scheduleThreadRefresh('conv-iris-sms', 0);
+  });
+
+  await expect(page.locator('#messages-area')).toContainText('Iris now on RCS');
+  await expect(smsTab).toContainText('RCS');
+  await expect(smsTab).not.toContainText('SMS');
+  await expect(page.locator('#chat-header-avatar .platform-chip--rcs')).toHaveText('RCS');
+  await expect(page.locator('#chat-header-avatar .platform-chip--sms')).toHaveCount(0);
+  expect(conversationsFetchCount).toBe(fetchCountDuringSearch);
+
+  // A subsequent switch back to Text during the same search updates the header back to SMS.
+  messagesByConvo['conv-iris-sms'] = [
+    {
+      MessageID: 'm-iris-3',
+      ConversationID: 'conv-iris-sms',
+      Body: 'Iris back to SMS',
+      TimestampMS: 1739000410000,
+      Status: 'READ',
+      SourcePlatform: 'sms',
+    },
+    {
+      MessageID: 'm-iris-tomb-3',
+      ConversationID: 'conv-iris-sms',
+      Body: 'Switched back to Text',
+      TimestampMS: 1739000400000,
+      Status: 'TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT',
+      SourcePlatform: 'sms',
+    },
+    ...messagesByConvo['conv-iris-sms'],
+  ];
+  await page.evaluate(() => {
+    window.__openMessageTestHooks.scheduleThreadRefresh('conv-iris-sms', 0);
+  });
+
+  await expect(page.locator('#messages-area')).toContainText('Iris back to SMS');
+  await expect(smsTab).toContainText('SMS');
+  await expect(smsTab).not.toContainText('RCS');
+  await expect(page.locator('#chat-header-avatar .platform-chip--sms')).toHaveText('SMS');
+  await expect(page.locator('#chat-header-avatar .platform-chip--rcs')).toHaveCount(0);
+  expect(conversationsFetchCount).toBe(fetchCountDuringSearch);
 });
 
 test('route switcher buttons in New Message dialog badge the derived protocol label', async ({ page }) => {

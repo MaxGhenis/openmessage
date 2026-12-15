@@ -248,7 +248,28 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 		return err
 	}
 	if protocol := DisplayProtocolFromStatus(m.Status); protocol != "" && strings.TrimSpace(m.ConversationID) != "" {
-		if _, err := tx.Exec(`UPDATE conversations SET display_protocol = ? WHERE conversation_id = ?`, protocol, m.ConversationID); err != nil {
+		// Only overwrite display_protocol when no newer protocol tombstone exists
+		// for this conversation, so reverse-page deep backfill or status-only
+		// re-deliveries cannot clobber a newer switch with an older one.
+		if _, err := tx.Exec(`
+			UPDATE conversations
+			SET display_protocol = ?
+			WHERE conversation_id = ?
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM messages newer
+				JOIN messages cur ON cur.message_id = ?
+				WHERE newer.conversation_id = conversations.conversation_id
+				  AND newer.timestamp_ms >= cur.timestamp_ms
+				  AND (newer.timestamp_ms > cur.timestamp_ms OR newer.message_id > cur.message_id)
+				  AND UPPER(newer.status) LIKE '%TOMBSTONE%'
+				  AND (
+					UPPER(newer.status) LIKE '%RCS%'
+					OR UPPER(newer.status) LIKE '%TEXT%'
+					OR UPPER(newer.status) LIKE '%SMS%'
+				  )
+			  )
+		`, protocol, m.ConversationID, m.MessageID); err != nil {
 			return err
 		}
 	}
@@ -257,7 +278,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 
 func DisplayProtocolFromStatus(status string) string {
 	upper := strings.ToUpper(strings.TrimSpace(status))
-	if upper == "" {
+	if upper == "" || !strings.Contains(upper, "TOMBSTONE") {
 		return ""
 	}
 	if strings.Contains(upper, "RCS") {

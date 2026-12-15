@@ -791,6 +791,134 @@ func TestConversationDisplayProtocolPersistsFromMessages(t *testing.T) {
 	}
 }
 
+func TestConversationDisplayProtocolIgnoresOlderAndNonTombstoneStatuses(t *testing.T) {
+	store := newTestStore(t)
+
+	for _, id := range []string{"c1", "c2"} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: id,
+			Name:           "Thread " + id,
+			LastMessageTS:  100,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed conversation %s: %v", id, err)
+		}
+	}
+
+	// Backfill stores newer pages first, so a newer Text tombstone arrives before
+	// an older RCS tombstone.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-new-text",
+		ConversationID: "c1",
+		Body:           "Text switch",
+		TimestampMS:    2000,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT",
+	}); err != nil {
+		t.Fatalf("upsert newer text tombstone: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-old-rcs",
+		ConversationID: "c1",
+		Body:           "RCS switch",
+		TimestampMS:    1000,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS",
+	}); err != nil {
+		t.Fatalf("upsert older rcs tombstone: %v", err)
+	}
+
+	got, err := store.GetConversation("c1")
+	if err != nil {
+		t.Fatalf("get c1: %v", err)
+	}
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("display protocol after older backfill tombstone = %q, want Text", got.DisplayProtocol)
+	}
+
+	// Non-tombstone statuses containing RCS must not overwrite display_protocol.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-failed-rcs",
+		ConversationID: "c1",
+		Body:           "Send failed",
+		TimestampMS:    2500,
+		Status:         "OUTGOING_FAILED_RECIPIENT_LOST_RCS",
+	}); err != nil {
+		t.Fatalf("upsert non-tombstone failed rcs: %v", err)
+	}
+	got, err = store.GetConversation("c1")
+	if err != nil {
+		t.Fatalf("get c1 after failed rcs: %v", err)
+	}
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("display protocol after non-tombstone status = %q, want Text", got.DisplayProtocol)
+	}
+
+	// A newer tombstone in another conversation must not block c1.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-other-conv",
+		ConversationID: "c2",
+		Body:           "Other thread RCS",
+		TimestampMS:    9000,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS",
+	}); err != nil {
+		t.Fatalf("upsert c2 tombstone: %v", err)
+	}
+
+	// Same-timestamp ties follow message_id DESC order.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-tie-b",
+		ConversationID: "c1",
+		Body:           "Tie RCS",
+		TimestampMS:    3000,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS",
+	}); err != nil {
+		t.Fatalf("upsert tie-b tombstone: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-tie-a",
+		ConversationID: "c1",
+		Body:           "Tie Text",
+		TimestampMS:    3000,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT",
+	}); err != nil {
+		t.Fatalf("upsert tie-a tombstone: %v", err)
+	}
+	got, err = store.GetConversation("c1")
+	if err != nil {
+		t.Fatalf("get c1 after tie-a: %v", err)
+	}
+	if got.DisplayProtocol != "RCS" {
+		t.Fatalf("display protocol after smaller tie id = %q, want RCS", got.DisplayProtocol)
+	}
+
+	// A zero-timestamp re-delivery keeps m-old-rcs's stored timestamp (1000) and
+	// still does not overwrite the newer switch at 3000.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-old-rcs",
+		ConversationID: "c1",
+		Body:           "",
+		TimestampMS:    0,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS",
+	}); err != nil {
+		t.Fatalf("re-deliver older rcs tombstone with 0 timestamp: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-tie-c",
+		ConversationID: "c1",
+		Body:           "Tie Text newer id",
+		TimestampMS:    3000,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT",
+	}); err != nil {
+		t.Fatalf("upsert tie-c tombstone: %v", err)
+	}
+	got, err = store.GetConversation("c1")
+	if err != nil {
+		t.Fatalf("get c1 after tie-c: %v", err)
+	}
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("display protocol after larger tie id = %q, want Text", got.DisplayProtocol)
+	}
+}
+
 func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 	store := newTestStore(t)
 

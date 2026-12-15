@@ -7153,6 +7153,66 @@ body::after {
     return displayProtocolOf(convo) ? '' : normalizeDisplayProtocol(tombstoneProtocol);
   }
 
+  function newestProtocolTombstone(msgs = []) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const msg = msgs[i];
+      const protocol = displayProtocolFromTombstoneStatus(msg && msg.Status);
+      if (protocol) return { msg, protocol };
+    }
+    return null;
+  }
+
+  function isNewerThreadMessage(nextMsg, prevMsg) {
+    if (!nextMsg) return false;
+    if (!prevMsg) return true;
+    const nextTS = Number(nextMsg.TimestampMS || 0);
+    const prevTS = Number(prevMsg.TimestampMS || 0);
+    if (nextTS !== prevTS) return nextTS > prevTS;
+    const nextID = messageIDString(nextMsg);
+    const prevID = messageIDString(prevMsg);
+    return !!nextID && !!prevID && nextID > prevID;
+  }
+
+  function applyConversationDisplayProtocol(convo, protocol) {
+    const normalized = normalizeDisplayProtocol(protocol);
+    if (!convo || !normalized) return;
+    convo.display_protocol = normalized;
+    if ('DisplayProtocol' in convo) {
+      convo.DisplayProtocol = normalized;
+    }
+  }
+
+  function syncActiveConversationProtocolFromLatestMessages(convoId, prevMessages, nextMessages, { isReset = false } = {}) {
+    if (!activeConversation || activeConversation.ConversationID !== convoId) return;
+    if (sourcePlatformOf(activeConversation) !== 'sms') return;
+    const nextTombstone = newestProtocolTombstone(nextMessages);
+    if (!nextTombstone) return;
+
+    let shouldUpdate = false;
+    if (isReset) {
+      const hasSearchPreview = Object.prototype.hasOwnProperty.call(activeConversation, '_searchPreview');
+      const convoTS = Number(activeConversation.LastMessageTS || 0);
+      shouldUpdate = !hasSearchPreview && convoTS > 0 && Number(nextTombstone.msg.TimestampMS || 0) > convoTS;
+    } else {
+      const prevTombstone = newestProtocolTombstone(prevMessages);
+      if (prevTombstone) {
+        shouldUpdate = isNewerThreadMessage(nextTombstone.msg, prevTombstone.msg);
+      } else {
+        const prevMaxTS = (prevMessages || []).reduce((max, m) => Math.max(max, Number(m && m.TimestampMS || 0)), 0);
+        const prevIDs = new Set((prevMessages || []).map(messageIDString).filter(Boolean));
+        const nextID = messageIDString(nextTombstone.msg);
+        shouldUpdate = (!nextID || !prevIDs.has(nextID)) && Number(nextTombstone.msg.TimestampMS || 0) >= prevMaxTS;
+      }
+    }
+    if (!shouldUpdate) return;
+
+    new Set([
+      activeConversation,
+      allConversations.find(c => c && c.ConversationID === convoId),
+      conversations.find(c => c && c.ConversationID === convoId),
+    ]).forEach(target => applyConversationDisplayProtocol(target, nextTombstone.protocol));
+  }
+
   function platformMeta(platform) {
     const normalized = normalizePlatform(platform);
     if (PLATFORM_META[normalized]) return PLATFORM_META[normalized];
@@ -14725,12 +14785,8 @@ body::after {
 
     // Update protocol indicator in header from most recent protocol tombstone
     // only when the conversation itself carries no explicit protocol label.
-    let protocolDetail = '';
-    for (let i = allMsgs.length - 1; i >= 0; i--) {
-      protocolDetail = displayProtocolFromTombstoneStatus(allMsgs[i] && allMsgs[i].Status);
-      if (protocolDetail) break;
-    }
-    refreshConversationChrome(protocolDetail);
+    const latestTombstone = newestProtocolTombstone(allMsgs);
+    refreshConversationChrome(latestTombstone ? latestTombstone.protocol : '');
     hydrateLinkPreviews();
     hydrateNativeAvatars($messagesArea);
     hydrateMediaElements($messagesArea);
@@ -15013,6 +15069,7 @@ body::after {
         const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
         if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
+        syncActiveConversationProtocolFromLatestMessages(convoId, [], msgs, { isReset: true });
         loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -15182,10 +15239,14 @@ body::after {
         displayLatestMsgs.forEach(m => {
           unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
         });
+        const prevLatestMessages = lastLatestThreadMessages;
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
+        syncActiveConversationProtocolFromLatestMessages(convoId, prevLatestMessages, latestMsgs, {
+          isReset: !hadCommitted,
+        });
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -17824,7 +17885,7 @@ body::after {
       Participants: result.Participants || result.participants || '',
       UnreadCount: result.UnreadCount || 0,
       source_platform: result.SourcePlatform || result.source_platform,
-      DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
+      display_protocol: result.display_protocol || result.DisplayProtocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
       UnifiedID: result.UnifiedID || result.unified_id || '',
