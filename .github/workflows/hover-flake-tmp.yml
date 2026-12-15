@@ -1,0 +1,75 @@
+name: Hover flake (temporary)
+on:
+  push:
+    branches: ["test/om-hover-flake"]
+permissions:
+  contents: read
+jobs:
+  hover:
+    name: ${{ matrix.version }}-${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+        run: [subset, full-1, full-2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Run
+        env:
+          VERSION: ${{ matrix.version }}
+          RUN: ${{ matrix.run }}
+        run: |
+          python3 - <<'PY'
+          import os
+          p = "e2e/ui.spec.js"; s = open(p).read()
+          i = s.index("test('downloads images from hover actions, keyboard focus, and fullscreen viewer")
+          a = "  await textMsg.hover();\n  await expect(textMsg.locator('.action-forward')).toBeVisible();\n"
+          j = s.index(a, i); assert j - i < 600
+          log = """  await page.evaluate(() => {
+              const pane = document.querySelector('#messages-area');
+              const start = performance.now(); const seen = [];
+              const note = why => seen.push(`${Math.round(performance.now() - start)}ms ${why} top=${Math.round(pane.scrollTop)}/${pane.scrollHeight - pane.clientHeight}`);
+              note('start');
+              pane.addEventListener('scroll', () => note('scroll'));
+              document.addEventListener('mousemove', () => note('mouse'), true);
+              new ResizeObserver(() => note('resize')).observe(pane.lastElementChild);
+              pane.querySelectorAll('img').forEach(img => img.addEventListener('load', () => note('image')));
+              window.__seen = seen;
+            });
+          """
+          before = "  await textMsg.hover();\n  await page.waitForTimeout(1500);\n"
+          tail = """  console.log('HOVER ' + JSON.stringify(await textMsg.evaluate(el => ({ hovered: el.matches(':hover'), seen: window.__seen.slice(0, 14) }))));
+          """
+          fixed = """  await expect(async () => {
+              await textMsg.hover();
+              await expect(textMsg.locator('.action-forward')).toBeVisible({ timeout: 500 });
+            }).toPass();
+          """
+          new = log + (before + tail + a[len("  await textMsg.hover();\n"):] if os.environ["VERSION"] == "before" else fixed + "  await page.waitForTimeout(1000);\n" + tail)
+          open(p, "w").write(s[:j] + new + s[j + len(a):])
+          PY
+          node --check e2e/ui.spec.js || exit 1
+          if [ $RUN = subset ]; then
+            fails=0
+            for i in 1 2 3 4 5 6 7 8; do
+              bunx playwright test e2e/queued-send-storage.spec.js e2e/ui.spec.js -g 'queued-send-storage|downloads images from hover' --retries=0 --reporter=list > out.log 2>&1 || fails=$((fails+1))
+              grep -E 'HOVER|passed|failed' out.log
+            done
+            echo "PROBE $VERSION subset: $fails of 8 runs failed"
+          else
+            rc=0; bunx playwright test --retries=0 --reporter=list > out.log 2>&1 || rc=$?
+            grep -E 'HOVER|✘|passed|failed' out.log
+            echo "PROBE $VERSION $RUN rc=$rc"
+          fi
