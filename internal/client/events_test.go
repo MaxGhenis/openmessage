@@ -1,6 +1,7 @@
 package client
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -385,6 +386,79 @@ func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
 				t.Fatalf("saved token %q and SID %q, want %q and %q", saved.TachyonAuthToken, saved.Cookies["SID"], "token", authData.Cookies["SID"])
 			}
 		})
+	}
+}
+
+// The next check compares the cookies with the ones it remembers. If those
+// weren't the ones it saved, it could take a real change for no change.
+func TestRotatedCookieSaveRemembersTheCookiesItSaved(t *testing.T) {
+	authData := libgm.NewAuthData()
+	authData.SetCookies(map[string]string{"SID": "initial"})
+	now := time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)
+	handler := &EventHandler{
+		Logger:      zerolog.Nop(),
+		SessionPath: filepath.Join(t.TempDir(), "session.json"),
+		Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+		Now:         func() time.Time { now = now.Add(time.Hour); return now },
+	}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-stopped }()
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				authData.SetCookies(map[string]string{"SID": strconv.Itoa(i)})
+			}
+		}
+	}()
+
+	for range 50 {
+		handler.Handle(&events.ListenRecovered{})
+		session, err := LoadSession(handler.SessionPath)
+		if err != nil {
+			t.Fatalf("LoadSession(): %v", err)
+		}
+		var saved libgm.AuthData
+		if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+			t.Fatalf("unmarshal saved auth data: %v", err)
+		}
+		cookies, err := json.Marshal(saved.Cookies)
+		if err != nil {
+			t.Fatalf("marshal saved cookies: %v", err)
+		}
+		if sha256.Sum256(cookies) != handler.lastCookieHash {
+			t.Fatalf("saved %s but remembers other cookies", cookies)
+		}
+	}
+}
+
+// A refresh changes the token and often nothing else.
+func TestAuthRefreshSavesTheTokenWhenCookiesAreUnchanged(t *testing.T) {
+	authData := libgm.NewAuthData()
+	authData.SetCookies(map[string]string{"SID": "unchanged"})
+	handler := &EventHandler{
+		Logger:      zerolog.Nop(),
+		SessionPath: filepath.Join(t.TempDir(), "session.json"),
+		Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+	}
+	for _, token := range []string{"first", "second"} {
+		authData.TachyonAuthToken = []byte(token)
+		handler.Handle(&events.AuthTokenRefreshed{})
+		session, err := LoadSession(handler.SessionPath)
+		if err != nil {
+			t.Fatalf("LoadSession(): %v", err)
+		}
+		var saved libgm.AuthData
+		if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+			t.Fatalf("unmarshal saved auth data: %v", err)
+		}
+		if string(saved.TachyonAuthToken) != token {
+			t.Fatalf("saved token = %q, want %q", saved.TachyonAuthToken, token)
+		}
 	}
 }
 
