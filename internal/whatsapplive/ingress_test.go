@@ -128,7 +128,7 @@ func TestMessageIngressCaptureExactEnvelopeMentionsAndDedupe(t *testing.T) {
 		t.Fatalf("proto.Marshal(): %v", err)
 	}
 	wantPayload := fmt.Sprintf(
-		`{"kind":"message","chat_jid":"120363019999999999@g.us","sender_jid":"15551234567@s.whatsapp.net","message_id":"dedupe-message","timestamp_ms":1775002000000,"is_from_me":false,"is_group":true,"push_name":"Jenn","receiving_account":"15550009999@s.whatsapp.net","mentions":{"134149377675278@lid":"Max","15551230000@s.whatsapp.net":"Max"},"proto_b64":%q}`,
+		`{"kind":"message","chat_jid":"120363019999999999@g.us","sender_jid":"15551234567@s.whatsapp.net","message_id":"dedupe-message","timestamp_ms":1775002000000,"is_from_me":false,"is_group":true,"push_name":"Jenn","mentions":{"134149377675278@lid":"Max","15551230000@s.whatsapp.net":"Max"},"proto_b64":%q}`,
 		base64.StdEncoding.EncodeToString(protoBytes),
 	)
 	if got := string(frames[0].Payload); got != wantPayload {
@@ -328,8 +328,7 @@ func TestHistorySyncIngressCapturesOneFrameWithoutNestedMessageFrames(t *testing
 		t.Fatalf("captured frames = %d, want exactly one history_sync frame", len(frames))
 	}
 	wantPayload := fmt.Sprintf(
-		`{"kind":"history_sync","receiving_account":%q,"proto_b64":%q}`,
-		own.ToNonAD().String(),
+		`{"kind":"history_sync","proto_b64":%q}`,
 		base64.StdEncoding.EncodeToString(protoBytes),
 	)
 	if got := string(frames[0].Payload); got != wantPayload {

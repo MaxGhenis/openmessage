@@ -10,7 +10,7 @@ import (
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
-const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited, receiving_account`
+const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
 
 var ErrMessageNotFound = errors.New("message not found")
 
@@ -200,8 +200,8 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
 	_, err := tx.Exec(`
-		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited, receiving_account)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -218,9 +218,8 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
-			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
-			receiving_account=CASE WHEN messages.receiving_account != '' THEN messages.receiving_account ELSE excluded.receiving_account END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited, m.ReceivingAccount)
+			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
 	if err != nil {
 		return err
 	}
@@ -1130,7 +1129,7 @@ func scanMessageRow(row interface {
 	Scan(...any) error
 }) (*Message, error) {
 	m := &Message{}
-	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.ReceivingAccount); err != nil {
+	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited); err != nil {
 		return nil, err
 	}
 	return m, nil

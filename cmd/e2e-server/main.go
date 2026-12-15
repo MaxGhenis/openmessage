@@ -24,7 +24,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/migration"
-	"github.com/maxghenis/openmessage/internal/readreceipts"
+	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/dataversion"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -32,6 +32,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/web"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 const (
@@ -318,29 +319,27 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		_ = os.RemoveAll(dataDir)
 		return nil, nil, err
 	}
-	receiptStore, err := readreceipts.Open(filepath.Join(dataDir, "read_receipts.sqlite3"))
-	if err != nil {
-		_ = v2Store.Close()
-		_ = store.Close()
-		_ = os.RemoveAll(dataDir)
-		return nil, nil, err
-	}
 
+	type e2ePlatformClient struct {
+		platform string
+		account  string
+	}
 	var accountMu sync.RWMutex
-	activeWhatsAppAccount := "15550000001@s.whatsapp.net"
-	activeSignalAccount := "+15551234567"
-	getActiveAccount := func(platform string) string {
+	activeWhatsAppClient := &e2ePlatformClient{platform: "whatsapp", account: "15550000001@s.whatsapp.net"}
+	activeSignalClient := &e2ePlatformClient{platform: "signal", account: "+15551234567"}
+	getActiveClient := func(platform string) *e2ePlatformClient {
 		accountMu.RLock()
 		defer accountMu.RUnlock()
 		switch platform {
 		case "whatsapp":
-			return activeWhatsAppAccount
+			return activeWhatsAppClient
 		case "signal":
-			return activeSignalAccount
+			return activeSignalClient
 		default:
-			return ""
+			return nil
 		}
 	}
+	receiptTracker := web.NewReadReceiptTracker()
 
 	var nextID atomic.Int64
 	nextID.Store(time.Now().UnixNano())
@@ -375,7 +374,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			regAdapter = e2eEditableAdapter{e2eAdapter: baseAdapter, edits: editScript}
 		}
 		if err := registry.Register(regAdapter); err != nil {
-			_ = receiptStore.Close()
 			_ = v2Store.Close()
 			_ = store.Close()
 			_ = os.RemoveAll(dataDir)
@@ -461,12 +459,57 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
 		},
-		ReadReceiptsStore:        receiptStore,
-		WhatsAppReceivingAccount: func() string { return getActiveAccount("whatsapp") },
-		SignalReceivingAccount:   func() string { return getActiveAccount("signal") },
-		Events:                   events,
-		IdentityName:             "Max Ghenis",
-		IsConnected:              func() bool { return true },
+		ReadReceiptTracker: receiptTracker,
+		SendWhatsAppReadReceipt: func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+			c, ok := client.(*e2ePlatformClient)
+			if !ok || c == nil || c != getActiveClient("whatsapp") {
+				return whatsapplive.ErrReadReceiptClientChanged
+			}
+			lease, err := registry.Acquire(ctx, "whatsapp-primary", bridge.CapabilityReadReceipts)
+			if err != nil {
+				return err
+			}
+			defer lease.Close()
+			msgs := make([]bridge.MessageRef, 0, len(messageIDs))
+			for _, id := range messageIDs {
+				msgs = append(msgs, bridge.MessageRef{RemoteID: id, AuthorID: senderID})
+			}
+			return lease.ReadReceipt.MarkRead(ctx, bridge.ReadReceiptRequest{
+				AccountID:    "whatsapp-primary",
+				Conversation: bridge.ConversationRef{RemoteID: conversationID},
+				Messages:     msgs,
+				ReadAt:       readAt,
+			})
+		},
+		SendSignalReadReceipt: func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error {
+			c, ok := client.(*e2ePlatformClient)
+			if !ok || c == nil || c != getActiveClient("signal") {
+				return signallive.ErrReadReceiptClientChanged
+			}
+			lease, err := registry.Acquire(ctx, "signal-primary", bridge.CapabilityReadReceipts)
+			if err != nil {
+				return err
+			}
+			defer lease.Close()
+			msgs := make([]bridge.MessageRef, 0, len(targets))
+			for _, t := range targets {
+				msgs = append(msgs, bridge.MessageRef{
+					RemoteID: t.RemoteID,
+					AuthorID: t.AuthorID,
+					Outgoing: t.Outgoing,
+					SentAt:   t.SentAt,
+				})
+			}
+			return lease.ReadReceipt.MarkRead(ctx, bridge.ReadReceiptRequest{
+				AccountID:    "signal-primary",
+				Conversation: bridge.ConversationRef{RemoteID: conversationID},
+				Messages:     msgs,
+				ReadAt:       time.Now(),
+			})
+		},
+		Events:       events,
+		IdentityName: "Max Ghenis",
+		IsConnected:  func() bool { return true },
 		FetchLinkPreview: func(ctx context.Context, rawURL string) (*web.LinkPreview, error) {
 			switch rawURL {
 			case "https://example.com/story":
@@ -615,7 +658,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderNumber     string `json:"sender_number"`
 			TimestampMS      int64  `json:"timestamp_ms"`
 			Status           string `json:"status"`
-			ReceivingAccount string `json:"receiving_account"`
+			HistorySync      bool   `json:"history_sync"`
 			MediaMime        string `json:"media_mime"`
 			MediaBase64      string `json:"media_base64"`
 			MediaUnavailable bool   `json:"media_unavailable"`
@@ -635,14 +678,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
-		}
-		if conv, convErr := store.GetConversation(req.ConversationID); convErr == nil && conv != nil && !req.IsFromMe {
-			acct := strings.TrimSpace(req.ReceivingAccount)
-			if acct == "" {
-				acct = getActiveAccount(strings.ToLower(strings.TrimSpace(conv.SourcePlatform)))
-			}
-			msg.ReceivingAccount = acct
-			_ = store.UpsertMessage(msg)
 		}
 		var v2Attachment *sqlite.MessageAttachment
 		if strings.TrimSpace(req.MediaMime) != "" {
@@ -680,6 +715,25 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		remoteMessageID := strings.TrimSpace(msg.SourceID)
+		if remoteMessageID == "" {
+			remoteMessageID = msg.MessageID
+		}
+		if !req.IsFromMe && !req.HistorySync && !bridge.IsReadReceiptPlaceholderBody(req.Body) {
+			if conv, convErr := store.GetConversation(req.ConversationID); convErr == nil && conv != nil {
+				platform := strings.ToLower(strings.TrimSpace(conv.SourcePlatform))
+				if client := getActiveClient(platform); client != nil {
+					receiptTracker.Add(bridge.ReadReceiptCandidate{
+						Platform:             platform,
+						RemoteConversationID: conv.ConversationID,
+						RemoteMessageID:      remoteMessageID,
+						SenderID:             strings.TrimSpace(msg.SenderNumber),
+						TimestampMS:          msg.TimestampMS,
+						Client:               client,
+					})
+				}
+			}
+		}
 		if strings.EqualFold(strings.TrimSpace(req.Status), "read") {
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
@@ -689,6 +743,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		writeJSON(w, map[string]any{
 			"message_id":      msg.MessageID,
 			"v2_message_id":   v2MessageID,
+			"source_id":       remoteMessageID,
 			"conversation_id": v2ConversationID,
 			"success":         true,
 		})
@@ -893,33 +948,15 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		accountMu.Lock()
 		switch strings.ToLower(strings.TrimSpace(req.Platform)) {
 		case "whatsapp":
-			activeWhatsAppAccount = strings.TrimSpace(req.ReceivingAccount)
+			activeWhatsAppClient = &e2ePlatformClient{platform: "whatsapp", account: strings.TrimSpace(req.ReceivingAccount)}
 		case "signal":
-			activeSignalAccount = strings.TrimSpace(req.ReceivingAccount)
+			activeSignalClient = &e2ePlatformClient{platform: "signal", account: strings.TrimSpace(req.ReceivingAccount)}
 		default:
 			accountMu.Unlock()
 			http.Error(w, "platform must be whatsapp or signal", http.StatusBadRequest)
 			return
 		}
 		accountMu.Unlock()
-		writeJSON(w, map[string]any{"success": true})
-	})
-
-	mux.HandleFunc("POST /_e2e/read-receipt-settings-error", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Fail bool `json:"fail"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if req.Fail {
-			receiptStore.SetBeforeSettingsWriteHookForTest(func(bool) error {
-				return errors.New("simulated settings persistence failure")
-			})
-		} else {
-			receiptStore.SetBeforeSettingsWriteHookForTest(nil)
-		}
 		writeJSON(w, map[string]any{"success": true})
 	})
 
@@ -944,7 +981,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		runWG.Wait()
 		_ = v2DataProbe.Close()
 		_ = legacyDataProbe.Close()
-		_ = receiptStore.Close()
 		_ = v2Store.Close()
 		_ = store.Close()
 		_ = os.RemoveAll(dataDir)
@@ -1117,10 +1153,6 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 	if err != nil {
 		return "", "", err
 	}
-	var receivingAccount *string
-	if acct := strings.TrimSpace(msg.ReceivingAccount); acct != "" {
-		receivingAccount = &acct
-	}
 	var attachments []sqlite.MessageAttachment
 	if attachment != nil {
 		attachments = append(attachments, *attachment)
@@ -1131,7 +1163,6 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		AccountID:        accountID,
 		RemoteMessageID:  remoteMessageID,
 		SenderIdentityID: senderIdentityID,
-		ReceivingAccount: receivingAccount,
 		Direction:        direction,
 		Body:             msg.Body,
 		State:            sqlite.MessageStateActive,

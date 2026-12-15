@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -20,8 +23,13 @@ func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 	bridge, err := whatsapplive.New(a.WhatsAppSessionPath, a.Store, a.Logger, whatsapplive.Callbacks{
 		OnConversationsChange: a.emitConversationsChange,
 		OnIncomingMessage:     a.OnIncomingMessage,
-		OnMessagesChange:      a.emitMessagesChange,
-		OnConnectionError:     a.reportWhatsAppLifecycleError,
+		OnReadReceiptCandidate: func(c bridge.ReadReceiptCandidate) {
+			if a.OnReadReceiptCandidate != nil {
+				a.OnReadReceiptCandidate(c)
+			}
+		},
+		OnMessagesChange:  a.emitMessagesChange,
+		OnConnectionError: a.reportWhatsAppLifecycleError,
 		OnStatusChange: func() {
 			if a.OnWhatsAppStatusChange != nil {
 				a.OnWhatsAppStatusChange()
@@ -179,23 +187,21 @@ func (a *App) WhatsAppAvatar(conversationID string) ([]byte, string, error) {
 	return bridge.ProfilePhoto(conversationID)
 }
 
-func (a *App) WhatsAppReceivingAccount() string {
-	bridge := a.GetWhatsApp()
-	if bridge == nil || !bridge.Status().Connected {
-		return ""
-	}
-	return bridge.CanonicalReceivingAccount()
-}
-
-func (a *App) MarkWhatsAppReadContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+// SendWhatsAppReadReceiptWithClient dispatches a WhatsApp read receipt strictly
+// through the client that received the message, only if it is still current.
+func (a *App) SendWhatsAppReadReceiptWithClient(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	bridge, err := a.ensureWhatsApp()
-	if err != nil {
-		return fmt.Errorf("init WhatsApp bridge: %w", err)
+	bridge := a.GetWhatsApp()
+	if bridge == nil {
+		return whatsapplive.ErrReadReceiptClientChanged
 	}
-	return bridge.MarkReadRequestContext(ctx, conversationID, messageIDs, senderID, readAt)
+	waClient, ok := client.(*whatsmeow.Client)
+	if !ok || waClient == nil {
+		return whatsapplive.ErrReadReceiptClientChanged
+	}
+	return bridge.MarkReadWithClient(ctx, waClient, conversationID, messageIDs, senderID, readAt)
 }

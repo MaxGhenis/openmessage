@@ -7,7 +7,6 @@ const (
 	EventTypeDrafts        = "drafts"
 	EventTypeHeartbeat     = "heartbeat"
 	EventTypeMessages      = "messages"
-	EventTypeSettings      = "settings"
 	EventTypeStatus        = "status"
 	EventTypeTyping        = "typing"
 
@@ -18,14 +17,13 @@ const (
 
 // StreamEvent is a small invalidation payload pushed to connected browsers.
 type StreamEvent struct {
-	Type             string `json:"type"`
-	ConversationID   string `json:"conversation_id,omitempty"`
-	Connected        *bool  `json:"connected,omitempty"`
-	SendReadReceipts *bool  `json:"send_read_receipts,omitempty"`
-	SenderName       string `json:"sender_name,omitempty"`
-	SenderNumber     string `json:"sender_number,omitempty"`
-	Timestamp        int64  `json:"timestamp,omitempty"`
-	Typing           *bool  `json:"typing,omitempty"`
+	Type           string `json:"type"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	Connected      *bool  `json:"connected,omitempty"`
+	SenderName     string `json:"sender_name,omitempty"`
+	SenderNumber   string `json:"sender_number,omitempty"`
+	Timestamp      int64  `json:"timestamp,omitempty"`
+	Typing         *bool  `json:"typing,omitempty"`
 }
 
 type eventSubscriber struct {
@@ -109,21 +107,12 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 		statusEvt = incoming
 		hasStatus = true
 	}
-	settingsEvt, hasSettings := s.pending[EventTypeSettings]
-	if incoming.Type == EventTypeSettings {
-		settingsEvt = incoming
-		hasSettings = true
-	}
 
 	s.order = s.order[:0]
 	s.pending = make(map[string]StreamEvent)
 	if hasStatus {
 		s.pending[EventTypeStatus] = statusEvt
 		s.order = append(s.order, EventTypeStatus)
-	}
-	if hasSettings {
-		s.pending[EventTypeSettings] = settingsEvt
-		s.order = append(s.order, EventTypeSettings)
 	}
 	s.pending[EventTypeConversations] = StreamEvent{Type: EventTypeConversations}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeMessages})] = StreamEvent{Type: EventTypeMessages}
@@ -239,16 +228,6 @@ func (b *EventBroker) PublishStatus(connected bool) {
 	b.Publish(StreamEvent{
 		Type:      EventTypeStatus,
 		Connected: &connected,
-	})
-}
-
-func (b *EventBroker) PublishSettings(sendReadReceipts bool) {
-	if b == nil {
-		return
-	}
-	b.Publish(StreamEvent{
-		Type:             EventTypeSettings,
-		SendReadReceipts: &sendReadReceipts,
 	})
 }
 

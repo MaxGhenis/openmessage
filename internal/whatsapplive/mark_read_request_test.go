@@ -13,7 +13,14 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	watypes "go.mau.fi/whatsmeow/types"
+	waevents "go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 func TestMarkReadRequestMapsTransportArguments(t *testing.T) {
@@ -818,5 +825,148 @@ func TestMarkReadRequestContextCancelsBeforeTransportDispatch(t *testing.T) {
 	}
 	if len(transport.receipts) != 0 {
 		t.Fatalf("receipts sent = %d, want 0 after cancellation", len(transport.receipts))
+	}
+}
+
+func TestMarkReadRequestUsesCanonicalJIDWithoutMergingConversations(t *testing.T) {
+	transport := newReadReceiptTestTransport(t)
+	store, err := db.New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const (
+		lidConv   = "whatsapp:" + senderTestLID + "@lid"
+		phoneConv = "whatsapp:" + senderTestPhone + "@s.whatsapp.net"
+	)
+	for _, cid := range []string{lidConv, phoneConv} {
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: cid,
+			SourcePlatform: "whatsapp",
+			LastMessageTS:  1000,
+			Participants:   "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", cid, err)
+		}
+	}
+
+	b := senderTestBridge(senderTestLIDs{senderTestLID: senderTestPhone})
+	b.store = store
+	if err := b.MarkReadRequestContext(context.Background(), lidConv, []string{"msg-1"}, "", time.Now()); err != nil {
+		t.Fatalf("MarkReadRequestContext(): %v", err)
+	}
+	if len(transport.receipts) != 1 || transport.receipts[0].chat.String() != senderTestPhone+"@s.whatsapp.net" {
+		t.Fatalf("receipts = %+v, want canonical phone chat JID", transport.receipts)
+	}
+	if got, err := store.GetConversation(lidConv); err != nil || got == nil {
+		t.Fatalf("LID conversation was unexpectedly merged/deleted: got=%+v err=%v", got, err)
+	}
+	if got, err := store.GetConversation(phoneConv); err != nil || got == nil {
+		t.Fatalf("phone conversation missing: got=%+v err=%v", got, err)
+	}
+}
+
+func TestMarkReadWithClientRequiresCurrentClient(t *testing.T) {
+	transport := newReadReceiptTestTransport(t)
+	b := senderTestBridge(senderTestLIDs{})
+	origClient := b.client
+
+	if err := b.MarkReadWithClient(context.Background(), origClient, "whatsapp:"+senderTestPhone+"@s.whatsapp.net", []string{"msg-1"}, "", time.Now()); err != nil {
+		t.Fatalf("MarkReadWithClient(current) error = %v", err)
+	}
+	if len(transport.receipts) != 1 {
+		t.Fatalf("receipts = %d, want 1", len(transport.receipts))
+	}
+
+	// Disconnected on the SAME client returns ErrSendNotDispatched + ErrNotConnected.
+	b.connected = false
+	err := b.MarkReadWithClient(context.Background(), origClient, "whatsapp:"+senderTestPhone+"@s.whatsapp.net", []string{"msg-2"}, "", time.Now())
+	if !errors.Is(err, ErrSendNotDispatched) || !errors.Is(err, whatsmeow.ErrNotConnected) {
+		t.Fatalf("MarkReadWithClient(disconnected) error = %v, want ErrSendNotDispatched + ErrNotConnected", err)
+	}
+
+	// Replacing b.client with a new client must refuse the old client with ErrReadReceiptClientChanged.
+	b.connected = true
+	b.client = &whatsmeow.Client{}
+	err = b.MarkReadWithClient(context.Background(), origClient, "whatsapp:"+senderTestPhone+"@s.whatsapp.net", []string{"msg-3"}, "", time.Now())
+	if !errors.Is(err, ErrReadReceiptClientChanged) {
+		t.Fatalf("MarkReadWithClient(stale client) error = %v, want ErrReadReceiptClientChanged", err)
+	}
+	if len(transport.receipts) != 1 {
+		t.Fatalf("receipts = %d, want 1 (stale client must not dispatch)", len(transport.receipts))
+	}
+}
+
+func TestHandleMessageRecordsReadReceiptCandidateOnlyForLiveText(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	var candidates []bridge.ReadReceiptCandidate
+	b := senderTestBridge(senderTestLIDs{})
+	b.store = store
+	b.callbacks.OnReadReceiptCandidate = func(c bridge.ReadReceiptCandidate) {
+		candidates = append(candidates, c)
+	}
+	cli := b.client
+	chatJID := watypes.NewJID(senderTestPhone, watypes.DefaultUserServer)
+
+	// 1. Live incoming text -> recorded with receiving client.
+	b.handleClientEvent(cli, 0, &waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: chatJID, Sender: chatJID, IsFromMe: false},
+			ID:            "live-text-1",
+			Timestamp:     time.UnixMilli(1700000001000),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hello world")},
+	})
+	// 2. Live incoming captioned photo -> recorded.
+	b.handleClientEvent(cli, 0, &waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: chatJID, Sender: chatJID, IsFromMe: false},
+			ID:            "live-caption-1",
+			Timestamp:     time.UnixMilli(1700000002000),
+		},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("look at this")}},
+	})
+	// 3. Uncaptioned photo -> placeholder -> NOT recorded.
+	b.handleClientEvent(cli, 0, &waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: chatJID, Sender: chatJID, IsFromMe: false},
+			ID:            "live-photo-1",
+			Timestamp:     time.UnixMilli(1700000003000),
+		},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}},
+	})
+	// 4. Outgoing message -> NOT recorded.
+	b.handleClientEvent(cli, 0, &waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: chatJID, Sender: chatJID, IsFromMe: true},
+			ID:            "live-out-1",
+			Timestamp:     time.UnixMilli(1700000004000),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("from me")},
+	})
+	// 5. History sync -> NOT recorded.
+	b.handleClientEvent(cli, 0, &waevents.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+			Conversations: []*waHistorySync.Conversation{{
+				ID: proto.String(chatJID.String()),
+			}},
+		},
+	})
+
+	if len(candidates) != 2 {
+		t.Fatalf("candidates = %+v, want 2 (live text + captioned photo)", candidates)
+	}
+	if candidates[0].RemoteMessageID != "live-text-1" || candidates[0].Client != cli {
+		t.Fatalf("candidate[0] = %+v, want live-text-1 pinned to cli", candidates[0])
+	}
+	if candidates[1].RemoteMessageID != "live-caption-1" || candidates[1].Client != cli {
+		t.Fatalf("candidate[1] = %+v, want live-caption-1 pinned to cli", candidates[1])
 	}
 }

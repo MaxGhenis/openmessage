@@ -2162,10 +2162,6 @@ func (w *Worker) messageProjection(
 		}
 	}
 
-	var receivingAccount *string
-	if trimmed := strings.TrimSpace(event.ReceivingAccount); trimmed != "" {
-		receivingAccount = &trimmed
-	}
 	var replyToRemoteID *string
 	if reply := strings.TrimSpace(event.ReplyToRemoteID); reply != "" {
 		replyToRemoteID = &reply
@@ -2198,7 +2194,6 @@ func (w *Worker) messageProjection(
 			AccountID:        accountID,
 			RemoteMessageID:  remoteMessageID,
 			SenderIdentityID: senderIdentityID,
-			ReceivingAccount: receivingAccount,
 			Direction:        direction,
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,

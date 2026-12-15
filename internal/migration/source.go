@@ -33,27 +33,26 @@ type legacyConversation struct {
 }
 
 type legacyMessage struct {
-	ID               string
-	ConversationID   string
-	SenderName       string
-	SenderNumber     string
-	Body             string
-	TimestampMS      int64
-	Status           string
-	IsFromMe         bool
-	MentionsMe       bool
-	MediaID          string
-	MIME             string
-	DecryptionKey    string
-	Reactions        string
-	ReplyToID        string
-	Platform         string
-	SourceID         string
-	Transcript       string
-	TranscribedAtMS  int64
-	TranscriptModel  string
-	Edited           bool
-	ReceivingAccount string
+	ID              string
+	ConversationID  string
+	SenderName      string
+	SenderNumber    string
+	Body            string
+	TimestampMS     int64
+	Status          string
+	IsFromMe        bool
+	MentionsMe      bool
+	MediaID         string
+	MIME            string
+	DecryptionKey   string
+	Reactions       string
+	ReplyToID       string
+	Platform        string
+	SourceID        string
+	Transcript      string
+	TranscribedAtMS int64
+	TranscriptModel string
+	Edited          bool
 }
 
 type legacyContact struct {
@@ -254,10 +253,6 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	if msgCols["edited"] {
 		editedExpr = "COALESCE(edited, 0)"
 	}
-	receivingAccountExpr := "''"
-	if msgCols["receiving_account"] {
-		receivingAccountExpr = "COALESCE(receiving_account, '')"
-	}
 
 	// COALESCE every scanned column: a real legacy store can carry NULLs in
 	// columns the clean-slate schema treats as non-null (observed: SMS rows with
@@ -272,7 +267,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(decryption_key, ''), COALESCE(reactions, ''), COALESCE(reply_to_id, ''),
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
 		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
-		       `+editedExpr+`, `+receivingAccountExpr+`
+		       `+editedExpr+`
 		FROM messages
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
@@ -286,7 +281,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 			&row.Body, &row.TimestampMS, &row.Status, &row.IsFromMe, &row.MentionsMe,
 			&row.MediaID, &row.MIME, &row.DecryptionKey, &row.Reactions, &row.ReplyToID,
 			&row.Platform, &row.SourceID, &row.Transcript, &row.TranscribedAtMS,
-			&row.TranscriptModel, &row.Edited, &row.ReceivingAccount,
+			&row.TranscriptModel, &row.Edited,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan message: %w", err)

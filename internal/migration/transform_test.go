@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 14 || len(report.Target.MigrationChecksums) != 14 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 14 with 14 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 13 || len(report.Target.MigrationChecksums) != 13 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 13 with 13 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -1174,7 +1174,6 @@ func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testi
 	mustNoError(t, store.UpsertMessage(&legacydb.Message{
 		MessageID: "whatsapp:m1", ConversationID: "whatsapp:15551234567@s.whatsapp.net",
 		Body: "original", TimestampMS: fixtureBaseMS, Status: "sent", IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "m1",
-		ReceivingAccount: "15550000001@s.whatsapp.net",
 	}))
 	mustNoError(t, store.EditMessage("whatsapp:m1", "edited body"))
 	mustNoError(t, store.Close())
@@ -1199,16 +1198,14 @@ func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testi
 		t.Fatalf("migrated conversations = %+v, err=%v; want 1", convs, err)
 	}
 	msgs, err := reader.GetMessagesByConversation(convs[0].ConversationID, 10)
-	if err != nil || len(msgs) != 1 || !msgs[0].Edited || msgs[0].Body != "edited body" || msgs[0].ReceivingAccount != "15550000001@s.whatsapp.net" {
-		t.Fatalf("migrated whatsapp messages = %+v, err=%v; want edited=true and receiving_account preserved", msgs, err)
+	if err != nil || len(msgs) != 1 || !msgs[0].Edited || msgs[0].Body != "edited body" {
+		t.Fatalf("migrated whatsapp messages = %+v, err=%v; want edited=true", msgs, err)
 	}
 
-	// Pre-edited / pre-receiving_account legacy DB must still migrate cleanly.
+	// Pre-edited legacy DB (missing edited column) must still migrate cleanly as Active.
 	legacyDB, err := sql.Open("sqlite", sourcePath)
 	mustNoError(t, err)
 	_, err = legacyDB.Exec(`ALTER TABLE messages DROP COLUMN edited`)
-	mustNoError(t, err)
-	_, err = legacyDB.Exec(`ALTER TABLE messages DROP COLUMN receiving_account`)
 	mustNoError(t, err)
 	mustNoError(t, legacyDB.Close())
 
@@ -1230,8 +1227,8 @@ func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testi
 		t.Fatalf("pre-edited migrated conversations = %+v, err=%v; want 1", legacyConvs, err)
 	}
 	legacyMsgs, err := v2read.New(v2Legacy).GetMessagesByConversation(legacyConvs[0].ConversationID, 10)
-	if err != nil || len(legacyMsgs) != 1 || legacyMsgs[0].Edited || legacyMsgs[0].ReceivingAccount != "" {
-		t.Fatalf("pre-edited migrated whatsapp messages = %+v, err=%v; want edited=false and empty receiving_account", legacyMsgs, err)
+	if err != nil || len(legacyMsgs) != 1 || legacyMsgs[0].Edited {
+		t.Fatalf("pre-edited migrated whatsapp messages = %+v, err=%v; want edited=false", legacyMsgs, err)
 	}
 }
 

@@ -32,7 +32,6 @@ import (
 	"github.com/maxghenis/openmessage/internal/ingest"
 	"github.com/maxghenis/openmessage/internal/localapi"
 	"github.com/maxghenis/openmessage/internal/notify"
-	"github.com/maxghenis/openmessage/internal/readreceipts"
 	"github.com/maxghenis/openmessage/internal/readsource"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/telemetry"
@@ -265,6 +264,11 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 	identityName := app.LocalIdentityName()
 	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
+	var receiptTracker *web.ReadReceiptTracker
+	if opts.web && !isDemo {
+		receiptTracker = web.NewReadReceiptTracker()
+		a.OnReadReceiptCandidate = receiptTracker.Add
+	}
 
 	var googleLifecycle *googleadapter.Adapter
 	var googleSupervisor *bridge.Supervisor
@@ -761,54 +765,39 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		if err != nil {
 			return fmt.Errorf("initialize local control authentication: %w", err)
 		}
-		var receiptStore *readreceipts.Store
-		if opts.web && !isDemo {
-			receiptPath := filepath.Join(a.DataDir, "read_receipts.sqlite3")
-			receiptStore, err = readreceipts.Open(receiptPath)
-			if err != nil {
-				return fmt.Errorf("open read receipts sidecar store: %w", err)
-			}
-			defer func() {
-				if closeErr := receiptStore.Close(); closeErr != nil {
-					logger.Warn().Err(closeErr).Msg("Failed to close read receipts sidecar store")
-				}
-			}()
-		}
 		httpHandler := http.Handler(nil)
 		if opts.web {
 			httpHandler = web.APIHandlerWithOptions(a.Store, nil, logger, mcpHTTPHandler, web.APIOptions{
-				Auth:                     controlAuth,
-				V2:                       v2Options,
-				V2IngestCounters:         v2IngestCounters,
-				Activity:                 freshnessActivity,
-				GoogleSMSPath:            googleSMSPathMonitor(stack, v2Ingest),
-				ReadReceiptsStore:        receiptStore,
-				WhatsAppReceivingAccount: a.WhatsAppReceivingAccount,
-				SignalReceivingAccount:   a.SignalReceivingAccount,
-				MarkWhatsAppReadContext:  a.MarkWhatsAppReadContext,
-				MarkSignalReadContext:    a.MarkSignalReadContext,
-				Reads:                    reads,
-				V2Primary:                v2Primary,
-				Client:                   a.GetClient,
-				Events:                   events,
-				IdentityName:             identityName,
-				IsConnected:              isConnected,
-				GoogleStatus:             googleStatus,
-				RecordGoogleSend:         recordGoogleSend,
-				RecordGoogleSendError:    recordGoogleSendError,
-				GooglePhoneResponding:    a.GooglePhoneResponding,
-				MarkGoogleAuthExpired:    markGoogleAuthExpired,
-				ReconnectGoogle:          reconnectGoogle,
-				Unpair:                   unpairGoogle,
-				WhatsAppStatus:           func() any { return a.WhatsAppStatus() },
-				ConnectWhatsApp:          connectWhatsApp,
-				PairWhatsAppPhone:        pairWhatsAppPhone,
-				UnpairWhatsApp:           unpairWhatsApp,
-				SignalStatus:             func() any { return a.SignalStatus() },
-				ConnectSignal:            connectSignal,
-				ReplaySignalRecovery:     a.ReplaySignalRecoveryQueue,
-				UnpairSignal:             unpairSignal,
-				LeaveWhatsAppGroup:       a.LeaveWhatsAppGroup,
+				Auth:                    controlAuth,
+				V2:                      v2Options,
+				V2IngestCounters:        v2IngestCounters,
+				Activity:                freshnessActivity,
+				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
+				ReadReceiptTracker:      receiptTracker,
+				SendWhatsAppReadReceipt: a.SendWhatsAppReadReceiptWithClient,
+				SendSignalReadReceipt:   a.SendSignalReadReceiptWithClient,
+				Reads:                   reads,
+				V2Primary:               v2Primary,
+				Client:                  a.GetClient,
+				Events:                  events,
+				IdentityName:            identityName,
+				IsConnected:             isConnected,
+				GoogleStatus:            googleStatus,
+				RecordGoogleSend:        recordGoogleSend,
+				RecordGoogleSendError:   recordGoogleSendError,
+				GooglePhoneResponding:   a.GooglePhoneResponding,
+				MarkGoogleAuthExpired:   markGoogleAuthExpired,
+				ReconnectGoogle:         reconnectGoogle,
+				Unpair:                  unpairGoogle,
+				WhatsAppStatus:          func() any { return a.WhatsAppStatus() },
+				ConnectWhatsApp:         connectWhatsApp,
+				PairWhatsAppPhone:       pairWhatsAppPhone,
+				UnpairWhatsApp:          unpairWhatsApp,
+				SignalStatus:            func() any { return a.SignalStatus() },
+				ConnectSignal:           connectSignal,
+				ReplaySignalRecovery:    a.ReplaySignalRecoveryQueue,
+				UnpairSignal:            unpairSignal,
+				LeaveWhatsAppGroup:      a.LeaveWhatsAppGroup,
 				WhatsAppQRCode: func() (any, error) {
 					return a.WhatsAppQRCode()
 				},

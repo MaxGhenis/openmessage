@@ -175,11 +175,12 @@ func configureSignalCancel(cmd *exec.Cmd) {
 }
 
 type Callbacks struct {
-	OnConversationsChange func()
-	OnIncomingMessage     func(*db.Message)
-	OnMessagesChange      func(string)
-	OnStatusChange        func()
-	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
+	OnConversationsChange  func()
+	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnMessagesChange       func(string)
+	OnStatusChange         func()
+	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
 }
 
 // PollerFailureKind is the transport-local terminal classification emitted by
@@ -1173,7 +1174,10 @@ func (b *Bridge) callDaemon(timeout time.Duration, method string, params map[str
 }
 
 func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
-	daemon := b.activeDaemon()
+	return b.callDaemonContextWithDaemon(parent, b.activeDaemon(), timeout, method, params)
+}
+
+func (b *Bridge) callDaemonContextWithDaemon(parent context.Context, daemon SignalDaemon, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
 	if daemon == nil {
 		return nil, nil, errSignalDaemonNotRunning, false
 	}
@@ -1199,7 +1203,11 @@ func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) err
 }
 
 func (b *Bridge) callDaemonCommandContext(ctx context.Context, op, method string, params map[string]any) error {
-	_, errData, err, _ := b.callDaemonContext(ctx, sendTimeout, method, params)
+	return b.callDaemonCommandContextWithDaemon(ctx, b.activeDaemon(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContextWithDaemon(ctx context.Context, daemon SignalDaemon, op, method string, params map[string]any) error {
+	_, errData, err, _ := b.callDaemonContextWithDaemon(ctx, daemon, sendTimeout, method, params)
 	if err == nil {
 		return nil
 	}
@@ -2484,6 +2492,16 @@ func (b *Bridge) processReceiveLineWithFailures(
 	allowRecovery bool,
 	failures attachmentDownloadFailures,
 ) (bool, error) {
+	return b.processReceiveLineWithOptions(account, rawLine, allowRecovery, failures, nil)
+}
+
+func (b *Bridge) processReceiveLineWithOptions(
+	account string,
+	rawLine []byte,
+	allowRecovery bool,
+	failures attachmentDownloadFailures,
+	liveDaemon SignalDaemon,
+) (bool, error) {
 	line := bytes.TrimSpace(rawLine)
 	if len(line) == 0 {
 		return true, nil
@@ -2536,7 +2554,7 @@ func (b *Bridge) processReceiveLineWithFailures(
 		}
 	}
 	if env.DataMessage != nil {
-		if err := b.handleDataMessage(payloadAccount, &env); err != nil {
+		if err := b.handleDataMessageWithDaemon(payloadAccount, &env, liveDaemon); err != nil {
 			if allowRecovery {
 				b.recordReceiveRecoveryIssue(payloadAccount, line, "handle_data_message_failed", err)
 			}
@@ -2830,6 +2848,10 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 }
 
 func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
+	return b.handleDataMessageWithDaemon(account, env, nil)
+}
+
+func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope, liveDaemon SignalDaemon) error {
 	if env == nil || env.DataMessage == nil {
 		return nil
 	}
@@ -2913,19 +2935,18 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 	}
 
 	msg := &db.Message{
-		MessageID:        messageID,
-		ConversationID:   conversationID,
-		SenderName:       firstNonEmpty(name, convo.Name, source),
-		SenderNumber:     source,
-		Body:             body,
-		TimestampMS:      timestamp,
-		Status:           "received",
-		IsFromMe:         false,
-		MentionsMe:       signalMentionsMe(env.DataMessage.Mentions, account),
-		ReplyToID:        signalQuoteReplyID(conversationID, env.DataMessage.Quote),
-		SourcePlatform:   "signal",
-		SourceID:         sourceID,
-		ReceivingAccount: normalizeSignalAddress(account),
+		MessageID:      messageID,
+		ConversationID: conversationID,
+		SenderName:     firstNonEmpty(name, convo.Name, source),
+		SenderNumber:   source,
+		Body:           body,
+		TimestampMS:    timestamp,
+		Status:         "received",
+		IsFromMe:       false,
+		MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
+		ReplyToID:      signalQuoteReplyID(conversationID, env.DataMessage.Quote),
+		SourcePlatform: "signal",
+		SourceID:       sourceID,
 	}
 	if len(env.DataMessage.Attachments) > 0 {
 		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
@@ -2943,6 +2964,17 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
+		timestamp > 0 && source != "" && !bridge.IsReadReceiptPlaceholderBody(msg.Body) {
+		b.callbacks.OnReadReceiptCandidate(bridge.ReadReceiptCandidate{
+			Platform:             "signal",
+			RemoteConversationID: conversationID,
+			RemoteMessageID:      sourceID,
+			SenderID:             source,
+			TimestampMS:          timestamp,
+			Client:               liveDaemon,
+		})
+	}
 	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
@@ -3275,20 +3307,19 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 	}
 	sourceID := signalMissingEditSourceID(args.ConversationID, args.SenderNumber, timestamp)
 	msg := &db.Message{
-		MessageID:        "signal:" + sourceID,
-		ConversationID:   args.ConversationID,
-		SenderName:       firstNonEmpty(strings.TrimSpace(args.SenderName), strings.TrimSpace(args.SenderNumber)),
-		SenderNumber:     strings.TrimSpace(args.SenderNumber),
-		Body:             strings.TrimSpace(args.Body),
-		TimestampMS:      timestamp,
-		Status:           firstNonEmpty(strings.TrimSpace(args.Status), "received"),
-		IsFromMe:         args.IsFromMe,
-		Edited:           true,
-		MentionsMe:       signalMentionsMe(args.DataMessage.Mentions, args.Account),
-		ReplyToID:        strings.TrimSpace(args.ReplyToID),
-		SourcePlatform:   "signal",
-		SourceID:         sourceID,
-		ReceivingAccount: receivingAccountIfIncoming(args.IsFromMe, args.Account),
+		MessageID:      "signal:" + sourceID,
+		ConversationID: args.ConversationID,
+		SenderName:     firstNonEmpty(strings.TrimSpace(args.SenderName), strings.TrimSpace(args.SenderNumber)),
+		SenderNumber:   strings.TrimSpace(args.SenderNumber),
+		Body:           strings.TrimSpace(args.Body),
+		TimestampMS:    timestamp,
+		Status:         firstNonEmpty(strings.TrimSpace(args.Status), "received"),
+		IsFromMe:       args.IsFromMe,
+		Edited:         true,
+		MentionsMe:     signalMentionsMe(args.DataMessage.Mentions, args.Account),
+		ReplyToID:      strings.TrimSpace(args.ReplyToID),
+		SourcePlatform: "signal",
+		SourceID:       sourceID,
 	}
 	if msg.Body == "" {
 		msg.Body = args.DataMessage.displayBody()

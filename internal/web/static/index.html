@@ -6750,29 +6750,20 @@ body::after {
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
-  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '', send_read_receipts: false };
+  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
   const state = {
     v2Primary: null,
-    sendReadReceipts: false,
     whatsappGifSend: true,
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
-  const READ_RECEIPTS_BROADCAST_CHANNEL = 'openmessage-read-receipt-settings';
-  let readReceiptsChannel = null;
-  if (typeof window.BroadcastChannel === 'function') {
-    try {
-      readReceiptsChannel = new BroadcastChannel(READ_RECEIPTS_BROADCAST_CHANNEL);
-    } catch {}
-  }
+  const READ_RECEIPTS_PREF_KEY = 'openmessage:send-read-receipts';
   const MAX_SENT_READ_RECEIPT_KEYS = 5000;
   const sentReadReceiptKeys = new Set();
   let readReceiptTimer = null;
   let activeReadReceiptController = null;
   let activeReadReceiptConvoId = '';
   let pendingReadReceiptRecheck = false;
-  let readReceiptsSyncEpoch = 0;
-  let toggleReadReceiptsInFlight = false;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -8201,9 +8192,7 @@ body::after {
           }
           const objectURL = URL.createObjectURL(blob);
           pdfPreviewObjectURLs.set(frame, objectURL);
-          frame.addEventListener('load', () => scheduleVisibleReadReceiptCheck(40), { once: true });
           frame.src = `${objectURL}#toolbar=0&navpanes=0&view=FitH`;
-          scheduleVisibleReadReceiptCheck(120);
         })
         .catch(err => {
           console.warn('Failed to hydrate PDF preview:', err);
@@ -10316,9 +10305,26 @@ body::after {
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
   }
 
+  function readReadReceiptsPreference() {
+    try {
+      return window.localStorage.getItem(READ_RECEIPTS_PREF_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  function writeReadReceiptsPreference(enabled) {
+    try {
+      window.localStorage.setItem(READ_RECEIPTS_PREF_KEY, enabled ? 'true' : 'false');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function syncReadReceiptsButton() {
     if (!$readReceiptsBtn) return;
-    const enabled = state.sendReadReceipts === true;
+    const enabled = readReadReceiptsPreference();
     $readReceiptsBtn.classList.toggle('active', enabled);
     $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
     const label = enabled
@@ -10339,92 +10345,43 @@ body::after {
     sentReadReceiptKeys.add(key);
   }
 
-  function applyReadReceiptsEnabled(enabled, { recheck = false } = {}) {
-    const wasEnabled = state.sendReadReceipts === true;
-    const next = enabled === true;
-    state.sendReadReceipts = next;
-    if (appStatus && typeof appStatus === 'object') {
-      appStatus.send_read_receipts = next;
+  function pauseReadReceiptsInTab() {
+    clearTimeout(readReceiptTimer);
+    readReceiptTimer = null;
+    pendingReadReceiptRecheck = false;
+    if (activeReadReceiptController) {
+      activeReadReceiptController.abort();
+      activeReadReceiptController = null;
+      activeReadReceiptConvoId = '';
     }
+  }
+
+  window.addEventListener('storage', (evt) => {
+    if (evt && evt.key !== null && evt.key !== READ_RECEIPTS_PREF_KEY) return;
     syncReadReceiptsButton();
-    if (!next) {
-      clearTimeout(readReceiptTimer);
-      readReceiptTimer = null;
-      pendingReadReceiptRecheck = false;
-      if (activeReadReceiptController) {
-        activeReadReceiptController.abort();
-        activeReadReceiptController = null;
-        activeReadReceiptConvoId = '';
-      }
-    } else if (recheck && !wasEnabled) {
+    if (readReadReceiptsPreference()) {
       scheduleVisibleReadReceiptCheck(80);
+    } else {
+      pauseReadReceiptsInTab();
     }
-  }
+  });
 
-  function broadcastReadReceiptsSetting(enabled) {
-    if (!readReceiptsChannel) return;
-    try {
-      readReceiptsChannel.postMessage({ send_read_receipts: enabled === true });
-    } catch {}
-  }
-
-  if (readReceiptsChannel) {
-    readReceiptsChannel.onmessage = (evt) => {
-      if (evt && evt.data && Object.prototype.hasOwnProperty.call(evt.data, 'send_read_receipts')) {
-        readReceiptsSyncEpoch += 1;
-        applyReadReceiptsEnabled(evt.data.send_read_receipts === true);
-      }
-    };
-  }
-
-  async function toggleReadReceipts() {
-    if (toggleReadReceiptsInFlight) return;
-    toggleReadReceiptsInFlight = true;
-    if ($readReceiptsBtn) $readReceiptsBtn.disabled = true;
-    const myEpoch = ++readReceiptsSyncEpoch;
-    const nextEnabled = state.sendReadReceipts !== true;
-    if (!nextEnabled) {
-      applyReadReceiptsEnabled(false);
-    }
-    let data;
-    try {
-      const res = await fetch(API + '/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ send_read_receipts: nextEnabled }),
-      });
-      if (!res.ok) {
-        throw new Error(await responseError(res));
-      }
-      data = await res.json();
-    } catch (err) {
-      // Fail closed if turning receipts off (or updating preference) fails to persist.
-      if (!nextEnabled || readReceiptsSyncEpoch === myEpoch) {
-        readReceiptsSyncEpoch += 1;
-        applyReadReceiptsEnabled(false);
-        broadcastReadReceiptsSetting(false);
-      }
+  function toggleReadReceipts() {
+    const nextEnabled = !readReadReceiptsPreference();
+    const persisted = writeReadReceiptsPreference(nextEnabled);
+    const active = persisted && readReadReceiptsPreference();
+    syncReadReceiptsButton();
+    if (!active) {
+      pauseReadReceiptsInTab();
       showThreadFeedback(
-        nextEnabled
-          ? (err && err.message ? err.message : 'Failed to update read-receipt setting.')
-          : 'Failed to save read-receipt opt-out; read receipts paused.',
+        nextEnabled && !persisted
+          ? 'Unable to save read-receipt preference; read receipts paused.'
+          : 'Read receipts paused.',
       );
       return;
-    } finally {
-      toggleReadReceiptsInFlight = false;
-      if ($readReceiptsBtn) $readReceiptsBtn.disabled = false;
     }
-    const saved = data && data.send_read_receipts === true;
-    if (readReceiptsSyncEpoch === myEpoch || !saved) {
-      readReceiptsSyncEpoch += 1;
-      applyReadReceiptsEnabled(saved, { recheck: saved });
-      broadcastReadReceiptsSetting(saved);
-    } else if (saved && state.sendReadReceipts === true) {
-      // Self-SSE settings=true landed before res.json(); still trigger a visibility check.
-      broadcastReadReceiptsSetting(true);
-      scheduleVisibleReadReceiptCheck(80);
-    }
-    showThreadFeedback(saved ? 'Read receipts enabled.' : 'Read receipts paused.');
+    scheduleVisibleReadReceiptCheck(80);
+    showThreadFeedback('Read receipts enabled.');
   }
 
   function syncNotificationButton() {
@@ -12704,10 +12661,10 @@ body::after {
     return overlapW > 1 && overlapH > 1;
   }
 
-  function hasVisibleNonWhitespaceText(el, viewRect) {
-    if (!el || !isElementVisibleInLayout(el)) return false;
-    if (!rectIntersectsViewport(el.getBoundingClientRect(), viewRect)) return false;
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  function hasVisibleNonWhitespaceTextOnTop(bodyEl, viewRect) {
+    if (!bodyEl || !isElementVisibleInLayout(bodyEl)) return false;
+    if (!rectIntersectsViewport(bodyEl.getBoundingClientRect(), viewRect)) return false;
+    const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     let node;
     while ((node = walker.nextNode())) {
@@ -12725,8 +12682,19 @@ body::after {
           range.setEnd(node, lineStart + trimmedEnd);
           const rects = range.getClientRects();
           for (let i = 0; i < rects.length; i++) {
-            if (rects[i].width > 0 && rects[i].height > 0 && rectIntersectsViewport(rects[i], viewRect)) {
-              return true;
+            const r = rects[i];
+            if (r.width <= 0 || r.height <= 0) continue;
+            const visLeft = Math.max(r.left, viewRect.left);
+            const visRight = Math.min(r.right, viewRect.right);
+            const visTop = Math.max(r.top, viewRect.top);
+            const visBottom = Math.min(r.bottom, viewRect.bottom);
+            if (visRight - visLeft > 1 && visBottom - visTop > 1) {
+              const x = (visLeft + visRight) / 2;
+              const y = (visTop + visBottom) / 2;
+              const topEl = document.elementFromPoint(x, y);
+              if (topEl && (topEl === bodyEl || bodyEl.contains(topEl))) {
+                return true;
+              }
             }
           }
         }
@@ -12736,61 +12704,10 @@ body::after {
     return false;
   }
 
-  function hasVisibleRenderedMedia(msgEl, msg, viewRect) {
-    const mediaUnavailable = String(msg && msg.media_unavailable || '').trim();
-    if (!msgEl || !msg || mediaUnavailable) return false;
-    const mediaBoxes = msgEl.querySelectorAll(':scope > .msg-media');
-    for (const box of mediaBoxes) {
-      if (!isElementVisibleInLayout(box) || !rectIntersectsViewport(box.getBoundingClientRect(), viewRect)) {
-        continue;
-      }
-      const img = box.querySelector('img');
-      if (img && img.complete && img.naturalWidth > 0 && isElementVisibleInLayout(img) && rectIntersectsViewport(img.getBoundingClientRect(), viewRect)) {
-        return true;
-      }
-      const video = box.querySelector('video');
-      if (video && isElementVisibleInLayout(video) && video.readyState >= 1 && video.videoWidth > 0 && rectIntersectsViewport(video.getBoundingClientRect(), viewRect)) {
-        return true;
-      }
-      const audio = box.querySelector('audio');
-      if (audio && isElementVisibleInLayout(audio) && !audio.error && audio.readyState >= 1 && rectIntersectsViewport(audio.getBoundingClientRect(), viewRect)) {
-        return true;
-      }
-      const transcript = box.querySelector('.msg-transcript');
-      if (transcript && hasVisibleNonWhitespaceText(transcript, viewRect)) {
-        return true;
-      }
-      if (msg.MediaID) {
-        const pdfIframe = box.querySelector('iframe.msg-pdf-preview');
-        const pdfErr = box.querySelector('.msg-pdf-preview-error');
-        if (pdfIframe) {
-          if (
-            Boolean(pdfIframe.getAttribute('src'))
-            && !pdfIframe.hidden
-            && isElementVisibleInLayout(pdfIframe)
-            && (!pdfErr || pdfErr.hidden)
-            && rectIntersectsViewport(pdfIframe.getBoundingClientRect(), viewRect)
-          ) {
-            return true;
-          }
-          continue;
-        }
-      }
-    }
-    return false;
-  }
-
-  function hasBlockingOverlayForReadReceipts() {
-    return !!document.querySelector(
-      '#wa-overlay.show, #new-msg-overlay.show, #contacts-overlay.show, #auth-overlay.show, #forward-overlay:not([hidden]), .msg-image-fullscreen'
-    );
-  }
-
   function canSendVisibleReadReceipts() {
-    if (state.sendReadReceipts !== true) return false;
+    if (!readReadReceiptsPreference()) return false;
     if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
-    if (hasBlockingOverlayForReadReceipts()) return false;
     const platform = sourcePlatformOf(activeConversation);
     return platform === 'whatsapp' || platform === 'signal';
   }
@@ -12824,18 +12741,18 @@ body::after {
       const msg = msgEl._renderedMessage;
       if (!msg || msg.IsFromMe) continue;
       const msgID = messageIDString(msg);
-      const sourceID = String(msg.SourceID || '');
+      const sourceID = String(msg.source_id || msg.SourceID || '').trim();
       const ts = Number(msg.TimestampMS || 0);
-      if (!msgID || ts <= 0) continue;
+      if (!msgID || !sourceID || ts <= 0) continue;
       const sessionKey = `${convoId}\x1f${msgID}\x1f${sourceID}\x1f${ts}`;
       if (sentReadReceiptKeys.has(sessionKey)) continue;
       if (!isElementVisibleInLayout(msgEl) || !rectIntersectsViewport(msgEl.getBoundingClientRect(), viewRect)) {
         continue;
       }
-      const renderedMedia = hasVisibleRenderedMedia(msgEl, msg, viewRect);
       const bodyEl = msgEl.querySelector(':scope > .msg-body');
-      const bodyVisible = !isReadReceiptPlaceholderBody(msg.Body) && hasVisibleNonWhitespaceText(bodyEl, viewRect);
-      if (!renderedMedia && !bodyVisible) continue;
+      if (isReadReceiptPlaceholderBody(msg.Body) || !hasVisibleNonWhitespaceTextOnTop(bodyEl, viewRect)) {
+        continue;
+      }
 
       claims.push({
         sessionKey,
@@ -12843,12 +12760,11 @@ body::after {
           message_id: msgID,
           source_id: sourceID,
           timestamp_ms: ts,
-          rendered_media: renderedMedia,
         },
       });
     }
 
-    if (!claims.length) return;
+    if (!claims.length || !readReadReceiptsPreference()) return;
     if (activeReadReceiptController) {
       if (activeReadReceiptConvoId === convoId) {
         pendingReadReceiptRecheck = true;
@@ -12875,12 +12791,7 @@ body::after {
       .then(async res => {
         if (!res.ok) return;
         const data = await res.json().catch(() => null);
-        if (data && data.disabled) {
-          readReceiptsSyncEpoch += 1;
-          applyReadReceiptsEnabled(false);
-          return;
-        }
-        if (data && !data.not_connected && state.sendReadReceipts === true && Array.isArray(data.done_ids)) {
+        if (data && readReadReceiptsPreference() && Array.isArray(data.done_ids)) {
           const doneSet = new Set(data.done_ids);
           batch.forEach(c => {
             if (doneSet.has(c.payload.message_id)) {
@@ -15237,7 +15148,6 @@ body::after {
   $messagesArea.addEventListener('load', (event) => {
     if (event.target instanceof HTMLImageElement) {
       scheduleThreadBottomScroll();
-      scheduleVisibleReadReceiptCheck(40);
     }
   }, true);
 
@@ -15245,15 +15155,11 @@ body::after {
     if (event.target instanceof HTMLVideoElement) {
       scheduleThreadBottomScroll();
     }
-    if (event.target instanceof HTMLAudioElement) {
-      scheduleVisibleReadReceiptCheck(40);
-    }
   }, true);
 
   $messagesArea.addEventListener('loadeddata', (event) => {
     if (event.target instanceof HTMLVideoElement) {
       scheduleThreadBottomScroll();
-      scheduleVisibleReadReceiptCheck(40);
     }
   }, true);
 
@@ -16803,15 +16709,23 @@ body::after {
   }
 
   function closeAllEmojiPanels(exceptPanel = null, restoreFocusOrOpts = false) {
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
+    let closedAny = false;
+    document.querySelectorAll('.emoji-picker.show').forEach(p => {
+      p.classList.remove('show');
+      closedAny = true;
+    });
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
       if (p === exceptPanel) return;
+      closedAny = true;
       if (p === $composeEmojiPanel) {
         closeComposeEmojiPanel(restoreFocusOrOpts);
       } else {
         p.classList.remove('show');
       }
     });
+    if (closedAny && !exceptPanel) {
+      scheduleVisibleReadReceiptCheck(80);
+    }
   }
 
   function closeMessageAndComposePopovers(exceptEmojiPanel = null) {
@@ -17889,11 +17803,8 @@ body::after {
     return `History sync running${parts.length ? ' • ' + parts.join(' • ') : '…'}`;
   }
 
-  function applyAppStatus(status = {}, { allowReadReceipts = false } = {}) {
+  function applyAppStatus(status = {}) {
     appStatus = status || {};
-    if (allowReadReceipts && Object.prototype.hasOwnProperty.call(appStatus, 'send_read_receipts')) {
-      applyReadReceiptsEnabled(appStatus.send_read_receipts === true, { recheck: true });
-    }
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
@@ -18758,7 +18669,6 @@ body::after {
   async function checkStatus() {
     const wasWAConnected = !!whatsAppStatus.connected;
     const wasSignalConnected = !!signalStatus.connected;
-    const settingsEpochBefore = readReceiptsSyncEpoch;
     const refreshActiveThreadForStatusChange = () => {
       refreshComposeRouteUI();
       if (activeConvoId && loadedMessages.length) {
@@ -18788,7 +18698,7 @@ body::after {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
-      applyAppStatus(status, { allowReadReceipts: settingsEpochBefore === readReceiptsSyncEpoch });
+      applyAppStatus(status);
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
@@ -18798,10 +18708,7 @@ body::after {
       }
     } catch {
       browserOnline = browserReportsOnline();
-      if (settingsEpochBefore === readReceiptsSyncEpoch) {
-        applyReadReceiptsEnabled(false);
-      }
-      applyAppStatus({ connected: false }, { allowReadReceipts: settingsEpochBefore === readReceiptsSyncEpoch });
+      applyAppStatus({ connected: false });
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
         refreshActiveThreadForStatusChange();
@@ -18919,14 +18826,6 @@ body::after {
       markHealthy();
       parseStreamEvent(evt.data);
       checkStatus();
-    });
-    source.addEventListener('settings', (evt) => {
-      markHealthy();
-      const payload = parseStreamEvent(evt.data);
-      if (Object.prototype.hasOwnProperty.call(payload, 'send_read_receipts')) {
-        readReceiptsSyncEpoch += 1;
-        applyReadReceiptsEnabled(payload.send_read_receipts === true);
-      }
     });
     source.addEventListener('conversations', () => {
       markHealthy();
@@ -21028,7 +20927,7 @@ body::after {
   if ($copyDiagnosticsBtn) $copyDiagnosticsBtn.addEventListener('click', () => { copyDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to copy diagnostics')); });
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
-  if ($readReceiptsBtn) $readReceiptsBtn.addEventListener('click', () => { toggleReadReceipts().catch(err => console.error('Failed to toggle read receipts:', err)); });
+  if ($readReceiptsBtn) $readReceiptsBtn.addEventListener('click', toggleReadReceipts);
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));

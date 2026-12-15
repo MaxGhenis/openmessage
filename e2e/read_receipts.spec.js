@@ -8,11 +8,45 @@ async function openConversation(page, name) {
   await expect(page.locator('#chat-header-name')).toHaveText(name);
 }
 
+async function captureReadReceiptRequests(page) {
+  const captured = [];
+  await page.route('**/api/read-receipts', async (route) => {
+    const req = route.request();
+    if (req.method() === 'POST') {
+      try {
+        captured.push(req.postDataJSON());
+      } catch {
+        captured.push({ raw: req.postData() });
+      }
+    }
+    await route.continue();
+  });
+  return captured;
+}
+
+function askedMessageIDs(captured) {
+  return captured.flatMap(req => (req.messages || []).map(m => m.message_id));
+}
+
+function askedSourceIDs(captured) {
+  return captured.flatMap(req => (req.messages || []).map(m => m.source_id));
+}
+
+async function setLocalReadReceipts(page, enabled) {
+  await page.evaluate((val) => {
+    window.localStorage.setItem('openmessage:send-read-receipts', val ? 'true' : 'false');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'openmessage:send-read-receipts' }));
+  }, enabled);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', enabled ? 'true' : 'false');
+}
+
+async function postSyntheticMessage(request, data) {
+  const res = await request.post('/_e2e/messages', { data });
+  expect(res.ok()).toBe(true);
+  return res.json();
+}
+
 test.beforeEach(async ({ page, request }) => {
-  await request.post('/_e2e/read-receipt-settings-error', { data: { fail: false } });
-  // Pause during initial navigation so auto-selecting the top sidebar thread
-  // never fires receipts for messages left behind by earlier tests.
-  await request.post('/api/settings', { data: { send_read_receipts: false } });
   await request.post('/_e2e/account', {
     data: { platform: 'whatsapp', receiving_account: '15550000001@s.whatsapp.net' },
   });
@@ -23,216 +57,303 @@ test.beforeEach(async ({ page, request }) => {
   await page.goto('/');
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-
   await request.delete('/_e2e/read-receipts');
-  await request.post('/api/settings', { data: { send_read_receipts: true } });
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('sends WhatsApp and Signal read receipts when shown, and skips Google SMS in Stage 1', async ({ page, request }) => {
+test('defaults off, sends WhatsApp and Signal text/caption receipts with exact IDs, and skips Google SMS and history sync', async ({ page, request }) => {
+  const captured = await captureReadReceiptRequests(page);
   const now = Date.now();
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv1',
-      body: `Google SMS check ${now}`,
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      timestamp_ms: now,
-    },
+
+  const googleMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv1',
+    body: `Google SMS check ${now}`,
+    sender_name: 'Sarah Chen',
+    sender_number: '+14155550105',
+    timestamp_ms: now,
   });
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv5',
-      body: `WhatsApp shown check ${now}`,
-      sender_name: 'Lisa Rodriguez',
-      sender_number: '+12025550109',
-      timestamp_ms: now + 1,
-    },
+  const waMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `WhatsApp shown check ${now}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: now + 1,
   });
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'signal:+14155550115',
-      body: `Signal shown check ${now}`,
-      sender_name: 'Taylor Price',
-      sender_number: '+14155550115',
-      timestamp_ms: now + 2,
-    },
+  const waCaptionMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `WhatsApp caption ${now}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: now + 2,
+    media_mime: 'image/png',
+    media_base64: ONE_PIXEL_PNG_BASE64,
+  });
+  const waHistoryMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `WhatsApp history sync ${now}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: now + 3,
+    history_sync: true,
+  });
+  const sigMsg = await postSyntheticMessage(request, {
+    conversation_id: 'signal:+14155550115',
+    body: `Signal shown check ${now}`,
+    sender_name: 'Taylor Price',
+    sender_number: '+14155550115',
+    timestamp_ms: now + 4,
   });
 
-  // Google SMS thread must never send an outbound receipt in Stage 1.
+  // Switch is off by default: viewing WhatsApp makes 0 /api/read-receipts requests.
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(`WhatsApp shown check ${now}`);
+  await page.waitForTimeout(250);
+  expect(captured).toHaveLength(0);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  // Enable via the toolbar button: immediately asks for exact live + captioned messages,
+  // and history sync receives no fake-bridge receipt.
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await expect
+    .poll(() => askedMessageIDs(captured))
+    .toEqual(expect.arrayContaining([waMsg.v2_message_id, waCaptionMsg.v2_message_id]));
+  expect(askedSourceIDs(captured)).toEqual(expect.arrayContaining([waMsg.source_id, waCaptionMsg.source_id]));
+
+  await expect
+    .poll(async () => {
+      const list = await (await request.get('/_e2e/read-receipts')).json();
+      return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
+    })
+    .toEqual(expect.arrayContaining([waMsg.source_id, waCaptionMsg.source_id]));
+  const waBridgeCalls = (await (await request.get('/_e2e/read-receipts')).json()).filter(c => c.platform === 'whatsapp');
+  expect(waBridgeCalls.flatMap(c => c.message_ids)).not.toContain(waHistoryMsg.source_id);
+
+  // Google SMS thread must never even ask /api/read-receipts.
+  const beforeGoogleCount = captured.length;
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('#messages-area')).toContainText(`Google SMS check ${now}`);
   await page.waitForTimeout(250);
-  let calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'google')).toHaveLength(0);
+  expect(captured).toHaveLength(beforeGoogleCount);
+  expect(askedMessageIDs(captured)).not.toContain(googleMsg.v2_message_id);
 
-  // WhatsApp thread sends receipt when text is visible and focused.
-  await openConversation(page, 'Lisa Rodriguez');
-  await expect(page.locator('#messages-area')).toContainText(`WhatsApp shown check ${now}`);
-  await expect
-    .poll(async () => {
-      const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'whatsapp').length;
-    })
-    .toBeGreaterThan(0);
-
-  // Signal thread sends receipt when text is visible and focused.
+  // Signal thread sends exact message_id + source_id.
   await openConversation(page, 'Taylor Price');
   await expect(page.locator('#messages-area')).toContainText(`Signal shown check ${now}`);
+  await expect.poll(() => askedMessageIDs(captured)).toContain(sigMsg.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(sigMsg.source_id);
   await expect
     .poll(async () => {
       const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'signal').length;
+      return list.filter(c => c.platform === 'signal').flatMap(c => c.message_ids);
     })
-    .toBeGreaterThan(0);
-
-  // Re-verify Google still had 0 calls.
-  calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'google')).toHaveLength(0);
+    .toContain(sigMsg.source_id);
 });
 
-test('never sends receipts for unrendered placeholders or blank-line slice of a tall message', async ({ page, request }) => {
+test('never asks for media-only placeholders, unfocused page, covered message, or out-of-view message', async ({ context, page, request }) => {
+  const captured = await captureReadReceiptRequests(page);
+  await setLocalReadReceipts(page, true);
   const baseTS = Date.now() + 10000;
 
-  // 1. Signal [Sticker] with no media (unrendered placeholder)
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'signal-group:4E8CCQ1ArzxJpbH53gUdo7SyJ/3d7wXnjOW/nTUdqDw=',
-      body: '[Sticker]',
-      sender_name: 'Devon Hart',
-      sender_number: 'a1a98e48-7fa6-402e-9f62-b687098fed68',
-      timestamp_ms: baseTS,
-    },
+  // 1. Media-only placeholders (text-only policy) -> page must never ask for those message IDs.
+  const stickerMsg = await postSyntheticMessage(request, {
+    conversation_id: 'signal-group:4E8CCQ1ArzxJpbH53gUdo7SyJ/3d7wXnjOW/nTUdqDw=',
+    body: '[Sticker]',
+    sender_name: 'Devon Hart',
+    sender_number: 'a1a98e48-7fa6-402e-9f62-b687098fed68',
+    timestamp_ms: baseTS,
   });
-
   await openConversation(page, 'Strategy Lab');
   await expect(page.locator('#messages-area')).toContainText('[Sticker]');
   await page.waitForTimeout(250);
-  let calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'signal')).toHaveLength(0);
+  expect(askedMessageIDs(captured)).not.toContain(stickerMsg.v2_message_id);
 
-  // 2. WhatsApp uncaptioned [Video] (deferred), unavailable [Photo], and pending/unhydrated [Document] PDF
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv3',
-      body: '[Video]',
-      sender_name: 'Emily Park',
-      sender_number: '+13105550107',
-      timestamp_ms: baseTS + 1,
-      media_mime: 'video/mp4',
-    },
+  // Even a loaded [Photo] without caption, [Video], unavailable [Photo], and [Document] PDF are never asked for.
+  captured.length = 0;
+  const videoMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: '[Video]',
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 1,
+    media_mime: 'video/mp4',
   });
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv3',
-      body: '[Photo]',
-      sender_name: 'Emily Park',
-      sender_number: '+13105550107',
-      timestamp_ms: baseTS + 2,
-      media_mime: 'image/png',
-      media_unavailable: true,
-    },
+  const photoMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: '[Photo]',
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 2,
+    media_mime: 'image/png',
+    media_base64: ONE_PIXEL_PNG_BASE64,
   });
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv3',
-      body: '[Document]',
-      sender_name: 'Emily Park',
-      sender_number: '+13105550107',
-      timestamp_ms: baseTS + 3,
-      media_mime: 'application/pdf',
-    },
+  const docMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: '[Document]',
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 3,
+    media_mime: 'application/pdf',
   });
-
   await openConversation(page, 'Weekend Hiking Group');
-  await expect(page.locator('#messages-area')).toContainText('Load video');
-  await expect(page.locator('#messages-area')).toContainText('PDF preview unavailable');
+  await expect(page.locator('#messages-area .msg-media img').last()).toBeVisible();
   await page.waitForTimeout(250);
-  calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'whatsapp')).toHaveLength(0);
+  expect(askedMessageIDs(captured)).not.toContain(videoMsg.v2_message_id);
+  expect(askedMessageIDs(captured)).not.toContain(photoMsg.v2_message_id);
+  expect(askedMessageIDs(captured)).not.toContain(docMsg.v2_message_id);
 
-  // 3. WhatsApp [Photo] with actual rendered PNG earns a receipt once loaded.
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv3',
-      body: '[Photo]',
-      sender_name: 'Emily Park',
-      sender_number: '+13105550107',
-      timestamp_ms: baseTS + 4,
-      media_mime: 'image/png',
-      media_base64: ONE_PIXEL_PNG_BASE64,
-    },
+  // 2. Covered message: fullscreen image blocks requests until Escape closes it.
+  // Use a freshly posted photo at the bottom of conv3 so Escape's focus restoration
+  // keeps the subsequent message visible in the viewport.
+  const imgCountBefore = await page.locator('#messages-area .msg-media img').count();
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: '[Photo]',
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 4,
+    media_mime: 'image/png',
+    media_base64: ONE_PIXEL_PNG_BASE64,
   });
-  await expect
-    .poll(async () => {
-      const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'whatsapp').length;
-    })
-    .toBe(1);
-
-  // Opening fullscreen image blocks receipts for new incoming messages until fullscreen closes.
-  await request.delete('/_e2e/read-receipts');
+  await expect(page.locator('#messages-area .msg-media img')).toHaveCount(imgCountBefore + 1);
+  captured.length = 0;
   await page.locator('#messages-area .msg-media img').last().click();
   await expect(page.locator('.msg-image-fullscreen')).toBeVisible();
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv3',
-      body: `Behind fullscreen ${baseTS}`,
-      sender_name: 'Emily Park',
-      sender_number: '+13105550107',
-      timestamp_ms: baseTS + 5,
-    },
+  const behindFullscreen = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: `Behind fullscreen ${baseTS}`,
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 5,
   });
   await expect(page.locator('#messages-area')).toContainText(`Behind fullscreen ${baseTS}`);
   await page.waitForTimeout(250);
-  calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'whatsapp')).toHaveLength(0);
+  expect(captured).toHaveLength(0);
 
   await page.keyboard.press('Escape');
   await expect(page.locator('.msg-image-fullscreen')).toHaveCount(0);
+  await expect.poll(() => askedMessageIDs(captured)).toContain(behindFullscreen.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(behindFullscreen.source_id);
+
+  // 3. Covered message: open compose emoji panel covering the bottom message's text -> 0 requests until closed.
+  captured.length = 0;
+  await request.delete('/_e2e/read-receipts');
+  await setLocalReadReceipts(page, false);
+  const coveredByEmoji = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: `Covered by emoji ${baseTS}`,
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 6,
+  });
+  await expect(page.locator('#messages-area')).toContainText(`Covered by emoji ${baseTS}`);
+  await page.waitForTimeout(250);
+
+  await page.locator('#compose-emoji-btn').click();
+  const emojiPanel = page.locator('#compose-emoji-panel.show');
+  await expect(emojiPanel).toBeVisible();
+
+  const coveredCenter = await page.evaluate((id) => {
+    const bodyEl = document.querySelector(`.msg[data-msg-id="${id}"] > .msg-body`);
+    if (!bodyEl) return null;
+    const r = bodyEl.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const topEl = document.elementFromPoint(x, y);
+    return {
+      isCovered: !topEl || (topEl !== bodyEl && !bodyEl.contains(topEl)),
+    };
+  }, coveredByEmoji.v2_message_id);
+  expect(coveredCenter && coveredCenter.isCovered).toBe(true);
+
+  await setLocalReadReceipts(page, true);
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(coveredByEmoji.v2_message_id);
+
+  await page.keyboard.press('Escape');
+  await expect(emojiPanel).toHaveCount(0);
+  await expect.poll(() => askedMessageIDs(captured)).toContain(coveredByEmoji.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(coveredByEmoji.source_id);
+
+  // 4. Page without focus: blurred page blocks requests until focus returns.
+  captured.length = 0;
+  await request.delete('/_e2e/read-receipts');
+  await page.evaluate(() => {
+    window.__origHasFocus = document.hasFocus.bind(document);
+    Object.defineProperty(document, 'hasFocus', {
+      configurable: true,
+      value: () => false,
+    });
+  });
+
+  const unfocusedMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: `While unfocused ${baseTS}`,
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 8,
+  });
+  await expect(page.locator('#messages-area')).toContainText(`While unfocused ${baseTS}`);
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(unfocusedMsg.v2_message_id);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  await page.evaluate(() => {
+    if (window.__origHasFocus) {
+      Object.defineProperty(document, 'hasFocus', {
+        configurable: true,
+        value: window.__origHasFocus,
+      });
+    } else {
+      delete document.hasFocus;
+    }
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect.poll(() => askedMessageIDs(captured)).toContain(unfocusedMsg.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(unfocusedMsg.source_id);
   await expect
     .poll(async () => {
       const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'whatsapp').length;
+      return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
     })
-    .toBe(1);
+    .toContain(unfocusedMsg.source_id);
 
+  // 5. Scrolled out of view + blank-line slice of a tall message.
+  captured.length = 0;
   await request.delete('/_e2e/read-receipts');
-
-  // 4. Tall WhatsApp message with 80 blank lines between top and bottom text.
-  // Scroll so ONLY the blank middle slice is in the viewport -> 0 receipts!
-  // Then scroll down so the bottom text enters the viewport -> 1 receipt!
-  const blankMiddle = '\n'.repeat(80);
-  const tallBody = `TALL-TOP-${baseTS}${blankMiddle}TALL-BOTTOM-${baseTS}`;
-  await request.post('/_e2e/messages', {
-    data: {
+  await setLocalReadReceipts(page, false);
+  const seeded = [];
+  for (let i = 0; i < 18; i++) {
+    seeded.push(await postSyntheticMessage(request, {
       conversation_id: 'conv5',
-      body: tallBody,
+      body: `Offscreen line ${i} (${baseTS})`,
       sender_name: 'Lisa Rodriguez',
       sender_number: '+12025550109',
-      timestamp_ms: baseTS + 4,
-    },
+      timestamp_ms: baseTS + 10 + i,
+    }));
+  }
+  const blankMiddle = '\n'.repeat(80);
+  const tallMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `TALL-TOP-${baseTS}${blankMiddle}TALL-BOTTOM-${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS + 40,
   });
-  // Add an already-sent-from-me filler below so we can position the tall message cleanly.
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv5',
-      body: `FILLER-${baseTS}`,
-      is_from_me: true,
-      timestamp_ms: baseTS + 5,
-    },
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `FILLER-${baseTS}`,
+    is_from_me: true,
+    timestamp_ms: baseTS + 41,
   });
-
-  // Open while paused so initial stick-to-bottom doesn't immediately see bottom text,
-  // scroll into the blank-line middle, then re-enable and verify 0 receipts!
-  await request.post('/api/settings', { data: { send_read_receipts: false } });
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
 
   await openConversation(page, 'Lisa Rodriguez');
   await expect(page.locator('#messages-area')).toContainText(`TALL-BOTTOM-${baseTS}`);
+  await page.waitForTimeout(250);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-  // Position #messages-area so the viewport sits strictly inside the blank lines of tallBody.
+  // Scroll up to the blank-line middle so TALL-BOTTOM and everything below are scrolled out of view.
   const blankPositioned = await page.locator('#messages-area').evaluate((container, marker) => {
+    container.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
     const msgs = Array.from(container.querySelectorAll('.msg'));
     const tall = msgs.find(m => m.textContent && m.textContent.includes(marker));
     if (!tall) return false;
@@ -254,7 +375,6 @@ test('never sends receipts for unrendered placeholders or blank-line slice of a 
     bottomRange.selectNodeContents(lastNode);
     const topRect = topRange.getBoundingClientRect();
     const cRect = container.getBoundingClientRect();
-    // Place top text above cRect.top and bottom text below cRect.bottom.
     container.scrollTop += (topRect.bottom - cRect.top) + 40;
     const newTop = topRange.getBoundingClientRect();
     const newBottom = bottomRange.getBoundingClientRect();
@@ -262,47 +382,43 @@ test('never sends receipts for unrendered placeholders or blank-line slice of a 
   }, `TALL-TOP-${baseTS}`);
   expect(blankPositioned).toBe(true);
 
-  await request.post('/api/settings', { data: { send_read_receipts: true } });
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  // Trigger a tiny scroll within the blank region.
+  await setLocalReadReceipts(page, true);
+  // While scrolled to the blank slice, tallMsg and the offscreen top messages are NOT asked for.
   await page.locator('#messages-area').evaluate((el) => { el.scrollTop += 5; });
   await page.waitForTimeout(250);
-  calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'whatsapp')).toHaveLength(0);
+  expect(askedMessageIDs(captured)).not.toContain(tallMsg.v2_message_id);
+  expect(askedMessageIDs(captured)).not.toContain(seeded[0].v2_message_id);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 
-  // Now scroll down so TALL-BOTTOM enters the viewport -> receipt must fire.
-  await page.locator('#messages-area').evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
-  });
+  // Scroll all the way down so TALL-BOTTOM enters view -> exact tallMsg ID requested & dispatched.
+  await page.locator('#messages-area').evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect.poll(() => askedMessageIDs(captured)).toContain(tallMsg.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(tallMsg.source_id);
   await expect
     .poll(async () => {
       const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'whatsapp').length;
+      return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
     })
-    .toBe(1);
+    .toContain(tallMsg.source_id);
 });
 
 test('receipt bookkeeping does not bump data_version or snap a slightly scrolled-up thread to the bottom', async ({ page, request }) => {
+  const captured = await captureReadReceiptRequests(page);
   const baseTS = Date.now() + 20000;
-  // Seed enough messages in conv5 (Lisa Rodriguez) so the thread scrolls.
+  const seeded = [];
   for (let i = 0; i < 16; i++) {
-    await request.post('/_e2e/messages', {
-      data: {
-        conversation_id: 'conv5',
-        body: `Scroll stability line ${i} (${baseTS})`,
-        sender_name: 'Lisa Rodriguez',
-        sender_number: '+12025550109',
-        timestamp_ms: baseTS + i,
-      },
-    });
+    seeded.push(await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Scroll stability line ${i} (${baseTS})`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: baseTS + i,
+    }));
   }
-
-  // Open while paused, scroll 24px above bottom (inside 72px threshold!), then enable receipts & scroll 2px.
-  await request.post('/api/settings', { data: { send_read_receipts: false } });
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
 
   await openConversation(page, 'Lisa Rodriguez');
   await expect(page.locator('#messages-area')).toContainText(`Scroll stability line 15 (${baseTS})`);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 
   await page.locator('#messages-area').evaluate((el) => {
     el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 24);
@@ -313,19 +429,17 @@ test('receipt bookkeeping does not bump data_version or snap a slightly scrolled
 
   const versionsBefore = await (await request.get('/_e2e/data-versions')).json();
 
-  await request.post('/api/settings', { data: { send_read_receipts: true } });
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  // Trigger scroll event to run receipt bookkeeping while still scrolled up 24px.
+  await setLocalReadReceipts(page, true);
   await page.locator('#messages-area').evaluate((el) => { el.scrollTop -= 2; });
 
+  await expect.poll(() => askedMessageIDs(captured)).toContain(seeded[15].v2_message_id);
   await expect
     .poll(async () => {
       const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'whatsapp').length;
+      return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
     })
-    .toBeGreaterThan(0);
+    .toContain(seeded[15].source_id);
 
-  // Wait past PrimaryNotifier's 5s fallback interval to prove data_version stayed flat and no snap occurred.
   await page.waitForTimeout(5500);
   const versionsAfter = await (await request.get('/_e2e/data-versions')).json();
   expect(versionsAfter).toEqual(versionsBefore);
@@ -334,20 +448,18 @@ test('receipt bookkeeping does not bump data_version or snap a slightly scrolled
   expect(Math.abs(scrollAfter - (scrollBefore - 2))).toBeLessThanOrEqual(2);
 });
 
-test('never sends receipts from a newly re-paired account for retained old-account messages', async ({ page, request }) => {
+test('never sends receipts from a newly re-paired client for old-client messages', async ({ page, request }) => {
+  await setLocalReadReceipts(page, true);
   const baseTS = Date.now() + 30000;
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv5',
-      body: `Retained old WA account msg ${baseTS}`,
-      sender_name: 'Lisa Rodriguez',
-      sender_number: '+12025550109',
-      timestamp_ms: baseTS,
-      receiving_account: '15550000001@s.whatsapp.net',
-    },
+  const oldMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `Retained old WA account msg ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS,
   });
 
-  // Unpair and re-pair WhatsApp with a second account before viewing conv5.
+  // Unpair and re-pair WhatsApp with a new client before viewing conv5.
   await request.post('/_e2e/account', {
     data: { platform: 'whatsapp', receiving_account: '15550009999@s.whatsapp.net' },
   });
@@ -358,101 +470,88 @@ test('never sends receipts from a newly re-paired account for retained old-accou
   let calls = await (await request.get('/_e2e/read-receipts')).json();
   expect(calls.filter(c => c.platform === 'whatsapp')).toHaveLength(0);
 
-  // A new message received by the second account IS acknowledged.
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv5',
-      body: `New WA account msg ${baseTS}`,
-      sender_name: 'Lisa Rodriguez',
-      sender_number: '+12025550109',
-      timestamp_ms: baseTS + 1,
-      receiving_account: '15550009999@s.whatsapp.net',
-    },
+  // A new message received by the new client IS acknowledged with its exact source_id.
+  const newMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `New WA account msg ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS + 1,
   });
   await expect
     .poll(async () => {
       const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'whatsapp').length;
+      return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
     })
-    .toBe(1);
+    .toEqual([newMsg.source_id]);
+  expect(calls.flatMap(c => c.message_ids)).not.toContain(oldMsg.source_id);
 });
 
-test('durable cross-tab opt-out syncs immediately and fails closed on persistence failure', async ({ context, page, request }) => {
+test('localStorage switch syncs immediately across tabs and treats unreadable storage as off', async ({ context, page, request }) => {
   const baseTS = Date.now() + 40000;
   const pageB = await context.newPage();
+  const capturedB = await captureReadReceiptRequests(pageB);
   await pageB.goto(page.url());
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+
+  // Enable in Tab A -> Tab B syncs immediately via localStorage storage event.
+  await page.bringToFront();
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
 
-  // Turn off in Tab A -> Tab B syncs immediately via SSE/BroadcastChannel.
-  await page.bringToFront();
+  // Turn off in Tab A -> Tab B syncs immediately and makes 0 requests.
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
 
-  // Reloading Tab A preserves opt-out.
-  await page.reload();
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-
-  // Viewing a message in Tab B while opted out sends 0 receipts.
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv5',
-      body: `Paused opt-out msg ${baseTS}`,
-      sender_name: 'Lisa Rodriguez',
-      sender_number: '+12025550109',
-      timestamp_ms: baseTS,
-    },
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `Paused opt-out msg ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS,
   });
   await pageB.bringToFront();
   await openConversation(pageB, 'Lisa Rodriguez');
   await expect(pageB.locator('#messages-area')).toContainText(`Paused opt-out msg ${baseTS}`);
   await pageB.waitForTimeout(250);
-  let calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls.filter(c => c.platform === 'whatsapp')).toHaveLength(0);
+  expect(capturedB).toHaveLength(0);
 
-  // Re-enable, then simulate persistence failure when attempting to opt out.
+  // Reloading Tab A preserves localStorage choice; switch to Sarah Chen before re-enabling
+  // so conv5's earlier paused message isn't immediately dispatched on toggle.
   await page.bringToFront();
-  await page.locator('#read-receipts-btn').click();
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-
-  await request.post('/_e2e/read-receipt-settings-error', { data: { fail: true } });
-  await page.locator('#read-receipts-btn').click();
-  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-  await expect(page.locator('#thread-feedback')).toContainText('Failed to save read-receipt opt-out');
-
-  // Must fail closed after reload AND in Tab B!
   await page.reload();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'signal:+14155550115',
-      body: `Fail-closed signal msg ${baseTS}`,
-      sender_name: 'Taylor Price',
-      sender_number: '+14155550115',
-      timestamp_ms: baseTS + 1,
-    },
-  });
-  await page.bringToFront();
-  await openConversation(page, 'Taylor Price');
-  await expect(page.locator('#messages-area')).toContainText(`Fail-closed signal msg ${baseTS}`);
-  await page.waitForTimeout(250);
-  calls = await (await request.get('/_e2e/read-receipts')).json();
-  expect(calls).toHaveLength(0);
-
-  // Clicking #read-receipts-btn to re-enable while focused on an unread thread
-  // must dispatch receipts without requiring a manual scroll.
-  await request.post('/_e2e/read-receipt-settings-error', { data: { fail: false } });
+  await openConversation(page, 'Sarah Chen');
+  await request.delete('/_e2e/read-receipts');
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  await expect
-    .poll(async () => {
-      const list = await (await request.get('/_e2e/read-receipts')).json();
-      return list.filter(c => c.platform === 'signal').length;
-    })
-    .toBeGreaterThan(0);
+  await page.reload();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.waitForTimeout(250);
+  await request.delete('/_e2e/read-receipts');
+
+  // If localStorage cannot be read, treat the switch as off (0 requests).
+  const capturedA = await captureReadReceiptRequests(page);
+  await page.evaluate(() => {
+    Object.defineProperty(Storage.prototype, 'getItem', {
+      configurable: true,
+      value: () => { throw new Error('storage blocked'); },
+    });
+  });
+  await postSyntheticMessage(request, {
+    conversation_id: 'signal:+14155550115',
+    body: `Unreadable storage signal msg ${baseTS}`,
+    sender_name: 'Taylor Price',
+    sender_number: '+14155550115',
+    timestamp_ms: baseTS + 1,
+  });
+  await openConversation(page, 'Taylor Price');
+  await expect(page.locator('#messages-area')).toContainText(`Unreadable storage signal msg ${baseTS}`);
+  await page.waitForTimeout(250);
+  expect(capturedA).toHaveLength(0);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 
   await pageB.close();
 });
