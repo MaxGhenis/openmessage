@@ -1,0 +1,156 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-415-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestSignalEditsReachTheMessageTheyName|TestSignalReactionWithoutAnAuthor|TestSignalEditFromOpenMessage|TestSignalMessagesEditedAt|TestSignalEditTimesName|TestSignalEditTimesKeep|TestSignalEditTimesColumn|TestSignalGuessedEdit|TestSignalEditFromOpenMessageSucceeds|TestSignalReactionToAnOutboxMessage'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "no-edit-time-step": [
+            "internal/signallive/client.go",
+            "\tif useEditTimes && targetAuthor != \"\" {\n\t\tedited, err",
+            "\tif false {\n\t\tedited, err"
+           ],
+           "flag-ignored": [
+            "internal/signallive/client.go",
+            "\tif useEditTimes && targetAuthor != \"\" {\n\t\tedited, err",
+            "\tif targetAuthor != \"\" {\n\t\tedited, err"
+           ],
+           "phone-edit-not-recorded": [
+            "internal/signallive/client.go",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)\n",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, false && match != signalTargetNearby)\n"
+           ],
+           "phone-edit-recorded-at-its-target": [
+            "internal/signallive/client.go",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)\n",
+            "\terr = b.store.UpsertSignalEdit(&updated, targetTimestamp, match != signalTargetNearby)\n"
+           ],
+           "guessed-edit-keeps-its-time": [
+            "internal/signallive/client.go",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)\n",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, true || match != signalTargetNearby)\n"
+           ],
+           "guessed-edit-skips-late-check": [
+            "internal/signallive/client.go",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)\n",
+            "\tif match == signalTargetNearby {\n\t\terr = b.store.UpsertMessage(&updated)\n\t} else {\n\t\terr = b.store.UpsertSignalEdit(&updated, editedMS, true)\n\t}\n"
+           ],
+           "reactions-use-edit-times": [
+            "internal/signallive/client.go",
+            "\ttarget, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)\n",
+            "\ttarget, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, true)\n"
+           ],
+           "removals-use-edit-times": [
+            "internal/signallive/client.go",
+            "\ttarget, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)\n",
+            "\ttarget, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, reaction.IsRemove)\n"
+           ],
+           "edited-row-keeps-a-guess": [
+            "internal/signallive/client.go",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)\n",
+            "\terr = b.store.UpsertSignalEdit(&updated, editedMS, targetMessage.Edited || match != signalTargetNearby)\n"
+           ],
+           "guess-on-edited-row-keeps-time": [
+            "internal/db/signal_edits.go",
+            "\tif keepTime {\n",
+            "\tif keepTime || stored != \"\" {\n"
+           ],
+           "lookup-by-id": [
+            "internal/signallive/client.go",
+            "\t\treturn target, signalTargetSent, nil\n\t}\n\tif useEditTimes && targetAuthor != \"\" {",
+            "\t\treturn target, signalTargetSent, nil\n\t}\n\tif byID, err := b.store.GetMessageByID(\"signal:\" + strconv.FormatInt(targetTimestamp, 10)); err == nil && byID != nil && byID.ConversationID == conversationID {\n\t\tif target := pickReactionTargetMessage([]*db.Message{byID}, targetAuthor, targetTimestamp); target != nil {\n\t\t\treturn target, signalTargetSent, nil\n\t\t}\n\t}\n\tif useEditTimes && targetAuthor != \"\" {"
+           ],
+           "edit-times-unsorted": [
+            "internal/db/signal_edits.go",
+            "\tslices.Sort(times)\n",
+            ""
+           ],
+           "local-edit-not-recorded": [
+            "internal/signallive/client.go",
+            "\tif err := store.AddSignalEditTime(edited.MessageID, editedMS); err != nil {",
+            "\tif err := store.AddSignalEditTime(edited.MessageID, 0*editedMS); err != nil {"
+           ],
+           "local-edit-recorded-now": [
+            "internal/signallive/client.go",
+            "\tif err := store.AddSignalEditTime(edited.MessageID, editedMS); err != nil {",
+            "\tif err := store.AddSignalEditTime(edited.MessageID, now().UnixMilli()+0*editedMS); err != nil {"
+           ],
+           "only-the-latest-time-kept": [
+            "internal/db/signal_edits.go",
+            "formatSignalEditTimes(append(parseSignalEditTimes(stored), editedMS))",
+            "formatSignalEditTimes([]int64{editedMS})"
+           ],
+           "matches-part-of-a-time": [
+            "internal/db/signal_edits.go",
+            "AND instr(signal_edit_times, ?) > 0",
+            "AND instr(signal_edit_times, trim(?, ',')) > 0"
+           ],
+           "any-chat": [
+            "internal/db/signal_edits.go",
+            "WHERE conversation_id = ? AND signal_edit_times != ''",
+            "WHERE (conversation_id = ? OR 1) AND signal_edit_times != ''"
+           ],
+           "edit-times-any-author": [
+            "internal/signallive/client.go",
+            "pickReactionTargetMessage(edited, targetAuthor, targetTimestamp)",
+            "pickReactionTargetMessage(edited, \"\", targetTimestamp)"
+           ],
+           "no-index": [
+            "internal/db/db.go",
+            "\ts.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_edits ON messages(conversation_id) WHERE signal_edit_times != ''`)\n",
+            ""
+           ],
+           "late-edit-overwrites": [
+            "internal/db/signal_edits.go",
+            "editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {",
+            "true || len(times) == 0 || times[0] <= editedMS {"
+           ],
+           "late-edit-time-dropped": [
+            "internal/db/signal_edits.go",
+            "\t\tif err := s.upsertMessageAndIndexTx(tx, m); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n",
+            "\t\tif err := s.upsertMessageAndIndexTx(tx, m); err != nil {\n\t\t\treturn err\n\t\t}\n\t} else {\n\t\treturn tx.Commit()\n\t}\n"
+           ],
+           "edit-times-before-sends": [
+            "internal/signallive/client.go",
+            "\tmessages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)\n",
+            "\tif useEditTimes && targetAuthor != \"\" {\n\t\tif edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp); err == nil {\n\t\t\tif target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp); target != nil {\n\t\t\t\treturn target, signalTargetEdited, nil\n\t\t\t}\n\t\t}\n\t}\n\tmessages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)\n"
+           ],
+           "local-edit-fails-on-its-time": [
+            "internal/signallive/client.go",
+            "\t\tb.logger.Warn().Err(err).Str(\"message_id\", edited.MessageID).Msg(\"Failed to store the time of a Signal edit\")\n",
+            "\t\treturn nil, err\n"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/db/ ./internal/signallive/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db/ ./internal/signallive/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/db/ ./internal/signallive/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
