@@ -2648,6 +2648,457 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   }
 });
 
+// Use Alex's seeded conv8 message. Only this page sees the test's stored counts.
+async function openReactionThread(page, stored = []) {
+  const name = 'Alex Thompson';
+  const id = await conversationIDNamed(page, name);
+  let reload;
+  await page.route(conversationMessagesURLPredicate(id), async route => {
+    if (reload) {
+      reload.started.resolve();
+      await reload.release.promise;
+    }
+    const response = await route.fetch();
+    const messages = await response.json();
+    messages.find(m => m.Body.includes('Nopa')).Reactions = JSON.stringify(stored);
+    await route.fulfill({ response, json: messages });
+  });
+  await openConversation(page, name);
+  const message = page.locator('#messages-area .msg.received').filter({ hasText: 'Nopa' });
+  await expect(message).toBeVisible();
+  const pending = message.locator('.reaction-pill-pending');
+
+  async function withHeldReload(pick, reply, check) {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    // A poll that began before the POST answered can't stand in for its reload.
+    const onResponse = response => {
+      if (response.request() === pick.request) reload = { started, release };
+    };
+    page.on('response', onResponse);
+    const done = pick.finish({ status: 200, ...reply });
+    try {
+      await started.promise;
+      await check();
+    } finally {
+      page.off('response', onResponse);
+      release.resolve();
+      reload = null;
+      // Wait for the app to process the unchanged snapshot, including drafts.
+      await done;
+    }
+  }
+
+  async function expectPendingThroughReload(pick, json = { success: true }) {
+    const solidPills = () => message.locator('.reaction-pill:not(.reaction-pill-pending)')
+      .evaluateAll(pills => pills.map(pill => [pill.textContent, pill.title]));
+    const before = await solidPills();
+    await withHeldReload(pick, { json }, async () => {
+      expect(await solidPills()).toEqual(before);
+      await expect(pending).toHaveCount(1);
+      await expect(pending).toBeVisible();
+      await expect(pending).toHaveCSS('opacity', '0.45');
+    });
+    await expect(pending).toHaveCount(1);
+    await expect(pending).toBeVisible();
+  }
+
+  return { message, pending, withHeldReload, expectPendingThroughReload };
+}
+
+const heldReactions = new WeakMap();
+
+// Hold every /api/react request for the rest of the test, in arrival order.
+// A route registered with { times: 1 } expires when its request arrives, and
+// once a page has no routes left Playwright stops intercepting: the browser
+// then sends any request still held on to the e2e server.
+async function holdReactions(page) {
+  let hold = heldReactions.get(page);
+  if (!hold) {
+    hold = { routes: [], waiters: [] };
+    heldReactions.set(page, hold);
+    await page.route('**/api/react', route => {
+      const waiter = hold.waiters.shift();
+      if (waiter) waiter(route);
+      else hold.routes.push(route);
+    });
+  }
+  return hold;
+}
+
+async function nextHeldReaction(page) {
+  const hold = await holdReactions(page);
+  if (hold.routes.length) return hold.routes.shift();
+  return new Promise(resolve => hold.waiters.push(resolve));
+}
+
+async function pickReaction(page, message, emoji) {
+  await holdReactions(page);
+  // Keep the page's promise so each reply waits for the app, including its reload.
+  const send = await message.evaluateHandle((el, emoji) => ({
+    done: window.sendReaction(el.dataset.msgId, emoji),
+  }), emoji);
+  const pick = await heldReactionReply(page, send);
+  await expect(message.locator('.reaction-pill-pending')).toHaveText([emoji]);
+  return pick;
+}
+
+async function clickThumbsUp(page, message) {
+  await holdReactions(page);
+  // Capture the same promise for a real click, whose handler discards it.
+  const send = await page.evaluateHandle(() => {
+    const original = window.sendReaction;
+    const pick = {};
+    window.sendReaction = (...args) => {
+      window.sendReaction = original;
+      pick.done = original(...args);
+      return pick.done;
+    };
+    return pick;
+  });
+  await message.hover();
+  await message.locator('.action-react').click();
+  await message.locator('.emoji-picker [data-emoji="👍"]').click();
+  return heldReactionReply(page, send);
+}
+
+async function heldReactionReply(page, send) {
+  const route = await nextHeldReaction(page);
+  return {
+    request: route.request(),
+    key: route.request().postDataJSON().idempotency_key,
+    async finish(reply) {
+      if (reply) await route.fulfill(reply);
+      else await route.abort('failed');
+      await send.evaluate(({ done }) => done);
+    },
+  };
+}
+
+test('adds one translucent reaction beside the stored count through a poll and replaces it on reload', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 2 }];
+  const { message, pending, expectPendingThroughReload } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  await expect(pills).toHaveText(['👍2']);
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toBeVisible();
+  await expect(pending).toHaveCSS('opacity', '0.45');
+  await expect(pending).toHaveAttribute('title', 'Sending…');
+  await expect(pending.locator('.reaction-count')).toHaveCount(0);
+  await expect(pills).toHaveText(['👍2', '👍']);
+  await expect(pills.first()).toHaveCSS('opacity', '1');
+
+  // The new stored emoji proves the poll was rendered before we release the POST.
+  stored.push({ emoji: '🔥', count: 1 });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍2', '🔥', '👍']);
+  await expect(pending).toHaveText(['👍']);
+
+  await expectPendingThroughReload(pick, { success: true, state: 'confirmed', outbox_id: 'reaction-1' });
+  await expect(pills).toHaveText(['👍2', '🔥', '👍']);
+  stored[0].count = 3;
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍3', '🔥']);
+  await expect(pending).toHaveCount(0);
+});
+
+test('removes a pending reaction on refusal and shows the platform error', async ({ page }) => {
+  const { message, pending } = await openReactionThread(page);
+  const pick = await pickReaction(page, message, '👍');
+  await pick.finish({ status: 502, json: { error: 'The platform refused the reaction.' } });
+  await expect(pending).toHaveCount(0);
+  await expect(message.locator('.msg-reactions')).toHaveCount(0);
+  await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
+});
+
+for (const [reason, reply] of [
+  ['a phone refusal', { json: { success: false } }],
+  ['an unreadable body', { contentType: 'application/json', body: '{"success":' }],
+]) {
+  test(`removes a pending reaction on a 200 with ${reason}`, async ({ page }) => {
+    const { message, pending, withHeldReload } = await openReactionThread(page);
+    const pick = await pickReaction(page, message, '👍');
+    await withHeldReload(pick, reply, async () => {
+      await expect(message).toBeVisible();
+      await expect(pending).toHaveCount(0);
+    });
+    await expect(message).toBeVisible();
+    await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  });
+}
+
+test('retapping your stored emoji adds no pending pill', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 2, actors: ['224', 'me'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  await expect(pills).toHaveAttribute('title', /You/);
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveCount(0);
+  await expect(pills).toHaveText(['👍2']);
+  await pick.finish({ status: 200, json: { success: true } });
+  await expect(pills).toHaveText(['👍2']);
+});
+
+test('keeps the last pending pill inside the messages area in a short viewport', async ({ page }) => {
+  await page.addStyleTag({ content: '#messages-area .date-divider { min-height: 1600px }' });
+  await openReactionThread(page);
+  await page.setViewportSize({ width: 375, height: 480 });
+  const area = page.locator('#messages-area');
+  const last = area.locator('.msg').last();
+  await expect(last.locator('.reaction-pill')).toHaveCount(0);
+  // Let the opening animation and bottom-follow frames settle before the pick.
+  await expect(last).toHaveCSS('transform', 'none');
+  await area.evaluate(async el => {
+    for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    el.scrollTop = el.scrollHeight;
+  });
+  expect(await area.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await expectThreadNearBottom(page);
+  const pick = await pickReaction(page, last, '👍');
+  const box = await area.boundingBox();
+  const pill = await last.locator('.reaction-pill-pending').boundingBox();
+  expect(pill.x).toBeGreaterThanOrEqual(box.x);
+  expect(pill.y).toBeGreaterThanOrEqual(box.y);
+  expect(pill.x + pill.width).toBeLessThanOrEqual(box.x + box.width);
+  expect(pill.y + pill.height).toBeLessThanOrEqual(box.y + box.height);
+  await pick.finish();
+});
+
+test('a stored count increase clears the pending reaction even before the reply', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 1, actors: ['224'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  const pick = await pickReaction(page, message, '👍');
+  await expect(pills).toHaveText(['👍', '👍']);
+  stored[0] = { emoji: '👍', count: 2, actors: ['224', '225'] };
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍2']);
+  await expect(pending).toHaveCount(0);
+  await pick.finish({ status: 502, json: { error: 'Pick refused.' } });
+  await expect(pills).toHaveText(['👍2']);
+});
+
+test('removes a pending reaction on response loss and reuses its key on retap', async ({ page }) => {
+  const stored = [];
+  const { message, pending, expectPendingThroughReload } = await openReactionThread(page, stored);
+  const first = await pickReaction(page, message, '👍');
+  await first.finish();
+  await expect(message).toBeVisible();
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  await expect(pending).toHaveCount(0);
+  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
+  const retry = await pickReaction(page, message, '👍');
+  expect(first.key).toBeTruthy();
+  expect(retry.key).toBe(first.key);
+  await expectPendingThroughReload(retry, { success: true, state: 'confirmed', outbox_id: 'reaction-1' });
+  // A confirmation without a stored increase cannot make the pill solid.
+  await expect(pending).toHaveText(['👍']);
+  await expect(message.locator('.reaction-pill')).toHaveCount(1);
+  stored.push({ emoji: '👍', count: 1 });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pending).toHaveCount(0);
+  await expect(message.locator('.reaction-pill')).toHaveText(['👍']);
+});
+
+test('expires a pending reaction at 20 seconds with the request still held', async ({ page }) => {
+  const { message, pending } = await openReactionThread(page);
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const pick = await pickReaction(page, message, '👍');
+  await page.clock.fastForward(19_999);
+  await expect(pending).toHaveText(['👍']);
+  await page.clock.fastForward(1);
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+  await pick.finish();
+});
+
+for (const event of ['pageshow', 'visibilitychange']) {
+  test(`expires a suspended page's pending reaction on ${event}`, async ({ page }) => {
+    const { message, pending } = await openReactionThread(page);
+    await page.clock.install();
+    const paused = new Date(Date.now() + 1000);
+    await page.clock.pauseAt(paused);
+    const pick = await pickReaction(page, message, '👍');
+    // Only wall time advances during suspension. The timeout cannot fire.
+    await page.clock.setSystemTime(new Date(paused.getTime() + 20_001));
+    await expect(pending).toHaveText(['👍']);
+    const remaining = await message.evaluate((el, event) => {
+      if (event === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      else document.dispatchEvent(new Event('visibilitychange'));
+      return el.querySelectorAll('.reaction-pill-pending').length;
+    }, event);
+    expect(remaining).toBe(0);
+    await pick.finish();
+  });
+}
+
+for (const event of ['pageshow', 'visibilitychange']) {
+  test(`keeps a live pending reaction to its 20-second deadline after ${event}`, async ({ page }) => {
+    const { message, pending } = await openReactionThread(page);
+    await page.clock.install();
+    const paused = new Date(Date.now() + 1000);
+    await page.clock.pauseAt(paused);
+    const pick = await pickReaction(page, message, '👍');
+    // 19 s of wall time pass while suspended. The timeout's own countdown doesn't move.
+    await page.clock.setSystemTime(new Date(paused.getTime() + 19_000));
+    await page.evaluate((event) => {
+      if (event === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      else document.dispatchEvent(new Event('visibilitychange'));
+    }, event);
+    await expect(pending).toHaveText(['👍']);
+    await page.clock.fastForward(999);
+    await expect(pending).toHaveText(['👍']);
+    await page.clock.fastForward(1);
+    await expect(pending).toHaveCount(0);
+    await pick.finish();
+  });
+}
+
+test('a stored reaction from you clears the pending pill even when the count holds', async ({ page }) => {
+  const stored = [{ emoji: '👍', count: 1, actors: ['224'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveText(['👍']);
+  // 224 moved to 🔥 as your 👍 was stored, so the 👍 count holds at one.
+  stored.splice(0, 1, { emoji: '👍', count: 1, actors: ['me'] }, { emoji: '🔥', count: 1, actors: ['224'] });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍', '🔥']);
+  await expect(pending).toHaveCount(0);
+  await pick.finish({ status: 200, json: { success: true } });
+});
+
+test('shows a pending reaction when a contact saved as "You" already used that emoji', async ({ page }) => {
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    const alex = conversations.find(conversation => conversation.Name === 'Alex Thompson');
+    if (alex) alex.Participants = JSON.stringify([{ id: '224', name: 'You', number: '+15550100224' }]);
+    await route.fulfill({ response, json: conversations });
+  });
+  await page.reload();
+  const { message, pending } = await openReactionThread(page, [{ emoji: '👍', count: 1, actors: ['224'] }]);
+  // The contact's name resolves to "You", so only identity can tell the reactions apart.
+  await expect(message.locator('.reaction-pill')).toHaveAttribute('title', /You/);
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveText(['👍']);
+  await pick.finish({ status: 200, json: { success: true } });
+});
+
+// Move Alex's thread to another platform, with the given account status.
+// Neither production roster carries a participant ID.
+async function routeAlexOn(page, platform, status) {
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    await route.fulfill({ response, json: { ...json, ...status } });
+  });
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    const alex = conversations.find(conversation => conversation.Name === 'Alex Thompson');
+    if (alex) {
+      alex.SourcePlatform = platform;
+      alex.Participants = JSON.stringify([{ name: 'Alex Thompson', number: '+15550100224' }]);
+    }
+    await route.fulfill({ response, json: conversations });
+  });
+  await page.reload();
+  // The page shows the outbox button once it has applied a status, so the account is known.
+  await expect.poll(() => page.locator('#outbox-toggle-btn').evaluate(el => el.hidden)).toBe(false);
+}
+
+test('a reaction stored under your WhatsApp JID clears the pending pill when the account JID names its device', async ({ page }) => {
+  await routeAlexOn(page, 'whatsapp', { whatsapp: { connected: true, paired: true, account_jid: '15550100999:7@s.whatsapp.net' } });
+  const stored = [{ emoji: '👍', count: 1, actors: ['15550100224@s.whatsapp.net'] }];
+  const { message, pending } = await openReactionThread(page, stored);
+  const pills = message.locator('.reaction-pill');
+  const pick = await clickThumbsUp(page, message);
+  await expect(pending).toHaveText(['👍']);
+  // Alex moved to 🔥 as your 👍 was stored under your JID without its device.
+  stored.splice(0, 1, { emoji: '👍', count: 1, actors: ['15550100999@s.whatsapp.net'] }, { emoji: '🔥', count: 1, actors: ['15550100224@s.whatsapp.net'] });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(pills).toHaveText(['👍', '🔥']);
+  await expect(pending).toHaveCount(0);
+  await pick.finish({ status: 200, json: { success: true } });
+});
+
+const whatsAppAccount = { connected: true, paired: true, account_jid: '15550100999:7@s.whatsapp.net' };
+for (const tc of [
+  { who: 'a WhatsApp contact with your Signal number', platform: 'whatsapp', actor: '15550100224@s.whatsapp.net',
+    status: { whatsapp: whatsAppAccount, signal: { connected: true, paired: true, account: '+15550100224' } } },
+  { who: 'a WhatsApp LID with your number\'s digits', platform: 'whatsapp', actor: '15550100999@lid',
+    status: { whatsapp: whatsAppAccount } },
+  { who: 'a Signal UUID whose digits spell your number', platform: 'signal', actor: 'af141555-5a01-4abc-acde-2edfabcdabcd',
+    status: { signal: { connected: true, paired: true, account: '+14155550142' } } },
+]) {
+  test(`${tc.who} is not you`, async ({ page }) => {
+    await routeAlexOn(page, tc.platform, tc.status);
+    const { message, pending } = await openReactionThread(page, [{ emoji: '👍', count: 1, actors: [tc.actor] }]);
+    const pick = await clickThumbsUp(page, message);
+    await expect(pending).toHaveText(['👍']);
+    await pick.finish({ status: 200, json: { success: true } });
+  });
+}
+
+test('keeps an immediate upward scroll through the reaction reload', async ({ page }) => {
+  // Make the seed scrollable without appending messages to the shared server.
+  await page.addStyleTag({ content: '#messages-area .date-divider { min-height: 1600px }' });
+  await page.clock.install();
+  const stored = [];
+  const { message, pending, expectPendingThroughReload } = await openReactionThread(page, stored);
+  await expectThreadNearBottom(page);
+  // Drain initial bottom-follow frames before the pick. Advance no time between
+  // picking and scrolling, so a new 180 ms scroll-ignore period would fail.
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.clock.runFor(500);
+  const pick = await pickReaction(page, message, '👍');
+  const area = page.locator('#messages-area');
+  const { before, top } = await area.evaluate(el => {
+    const before = el.scrollTop;
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -300 }));
+    el.scrollTop -= 300;
+    el.dispatchEvent(new Event('scroll'));
+    return { before, top: el.scrollTop };
+  });
+  expect(before - top).toBe(300);
+  expect(top).toBeGreaterThan(120);
+  await expectPendingThroughReload(pick);
+  expect(await area.evaluate(el => el.scrollTop)).toBe(top);
+  stored.push({ emoji: '👍', count: 1 });
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await page.clock.resume();
+  await expect(pending).toHaveCount(0);
+  await expect(message.locator('.reaction-pill')).toHaveText(['👍']);
+  await page.evaluate(async () => {
+    for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  expect(await area.evaluate(el => el.scrollTop)).toBe(top);
+});
+
+test('replaces a pending reaction and ignores the earlier refusal for the new pill', async ({ page }) => {
+  const { message, pending } = await openReactionThread(page);
+  const first = await pickReaction(page, message, '👍');
+  const second = await pickReaction(page, message, '🔥');
+  await first.finish({ status: 502, json: { error: 'First pick refused.' } });
+  await expect(pending).toHaveText(['🔥']);
+  await second.finish({ status: 502, json: { error: 'Second pick refused.' } });
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+});
+
+test('drops a queued reaction overlay on switching conversations', async ({ page }) => {
+  // Pin the stored reactions, so one left on the shared server can't count.
+  const { message, pending } = await openReactionThread(page, []);
+  const pick = await pickReaction(page, message, '👍');
+  await pick.finish({ status: 202, json: { success: true, queued: true } });
+  await expect(page.locator('#thread-feedback')).toContainText('Reaction not sent yet');
+  await expect(pending).toHaveText(['👍']);
+  await openConversation(page, 'Emily Park');
+  await openConversation(page, 'Alex Thompson');
+  await expect(message).toBeVisible();
+  await expect(message.locator('.reaction-pill')).toHaveCount(0);
+});
+
 test('keeps existing thread nodes mounted after sending', async ({ page }) => {
   const outbound = `Stable send ${Date.now()}`;
 
@@ -3129,8 +3580,6 @@ test('gives an image the server has but the browser cannot decode one more load'
   });
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Image unavailable', { timeout: 20_000 });
-  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
-  await expect(thread.message.getByRole('link', { name: 'Download original' })).toHaveCount(0);
   await page.waitForTimeout(3_000);
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD']);
   expect(new URL(thread.requests[2].url).searchParams.get('retry')).toBe('1');
@@ -3232,20 +3681,16 @@ async function lateVideoThread(page, state) {
   await page.route(/\/api\/media\/e2e-late-video/, async route => {
     const request = route.request();
     requests.push({ method: request.method(), url: request.url(), range: request.headers()['range'] || null });
-    const answer = await state.answer(request);
-    // The E2E server flushes a 200 and leaves this response body open.
-    if (answer.stream) return route.continue({ url: new URL('/api/events', request.url()).href });
+    const answer = state.answer(request);
     if (answer.status === 200) {
       const body = answer.body || tinyWebM;
-      const contentType = answer.contentType || 'video/webm';
       if (request.method() === 'HEAD') {
         await route.fulfill({
           status: 200,
           headers: {
-            'Content-Type': contentType,
+            'Content-Type': 'video/webm',
             'Accept-Ranges': 'bytes',
             'Content-Length': String(body.length),
-            ...(answer.headers || {}),
           },
         });
         return;
@@ -3256,7 +3701,7 @@ async function lateVideoThread(page, state) {
         await route.fulfill({
           status: 206,
           headers: {
-            'Content-Type': contentType,
+            'Content-Type': 'video/webm',
             'Accept-Ranges': 'bytes',
             'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
             'Content-Length': String(slice.length),
@@ -3265,17 +3710,12 @@ async function lateVideoThread(page, state) {
         });
         return;
       }
-      const reqURL = new URL(request.url());
-      const extraHeaders = Object.prototype.hasOwnProperty.call(answer, 'headers')
-        ? answer.headers
-        : (reqURL.searchParams.has('compat') ? { 'X-Media-Converted': 'h264' } : {});
       await route.fulfill({
         status: 200,
         headers: {
-          'Content-Type': contentType,
+          'Content-Type': 'video/webm',
           'Accept-Ranges': 'bytes',
           'Content-Length': String(body.length),
-          ...extraHeaders,
         },
         body,
       });
@@ -3380,9 +3820,8 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
   const thread = await lateVideoThread(page, state);
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
-  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
-  await expect(thread.message.getByRole('link', { name: 'Download original' })).toHaveCount(0);
   await expect(thread.message.locator('video')).toBeHidden();
+  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
   const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
   await refreshOpenThread(page);
@@ -3408,6 +3847,7 @@ test('loads a failed video again when its media_version changes', async ({ page 
   await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
 });
 
 test('defers offscreen video loading until triggered via keyboard Load video control', async ({ page }) => {
@@ -3506,921 +3946,6 @@ test('stops retrying and shows Video unavailable on post-metadata decode error w
   expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(2);
   expect(thread.requests.some(request => request.method === 'GET' && new URL(request.url).searchParams.get('retry') === '1')).toBe(true);
   expect(thread.requests.some(request => new URL(request.url).searchParams.get('retry') === '2')).toBe(false);
-});
-
-async function undecodableVideoThread(page, convert, {
-  secondHead = 200,
-  headHeaders = { 'X-Media-Compat': 'h264' },
-  headContentType,
-  waitForV2 = true,
-  onSecondHead,
-} = {}) {
-  if (waitForV2) await expect(page.locator('#outbox-toggle-btn')).toHaveJSProperty('hidden', false);
-  let heads = 0;
-  const conversions = [];
-  const { message, requests } = await lateVideoThread(page, {
-    version: '0123456789ab',
-    async answer(request) {
-      const url = new URL(request.url());
-      if (url.searchParams.has('compat')) {
-        conversions.push(request);
-        return convert(conversions.length, request);
-      }
-      if (request.method() === 'HEAD') {
-        const n = ++heads;
-        if (n === 2 && onSecondHead) await onSecondHead();
-        const status = n === 2 ? secondHead : 200;
-        return {
-          status,
-          headers: status === 200 ? headHeaders : {},
-          ...(headContentType ? { contentType: headContentType } : {}),
-          body: Buffer.from('undecodable video'),
-        };
-      }
-      return { status: 200, body: Buffer.from('undecodable video') };
-    },
-  });
-  const button = message.getByRole('button', { name: 'Convert to play' });
-  const link = message.getByRole('link', { name: 'Download original' });
-  await expect(message.locator('.msg-media-loading.is-error')).toBeVisible({ timeout: 10_000 });
-  expect(heads).toBe(2);
-  const retry = requests.findIndex(r => r.method === 'GET' && new URL(r.url).searchParams.get('retry') === '1');
-  expect(retry).toBeGreaterThan(requests.findIndex(r => r.method === 'HEAD'));
-  expect(requests.slice(retry + 1).some(r => r.method === 'HEAD')).toBe(true);
-  expect(conversions).toHaveLength(0);
-  return { message, button, link, conversions, requests };
-}
-
-test('a failed second HEAD leaves the video unavailable without conversion or download', async ({ page }) => {
-  const { message, button, link } = await undecodableVideoThread(page, () => ({ status: 500 }), { secondHead: 404 });
-  await expect(message.getByText('Video unavailable')).toBeVisible();
-  await expect(message.locator('.action-download')).toBeDisabled();
-  await expect(button).toHaveCount(0);
-  await expect(link).toHaveCount(0);
-});
-
-test('a delayed legacy status never offers conversion even after two successful HEADs', async ({ page }) => {
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  await useLegacyPrimaryMode(page, held);
-  // The GIF button is hidden until checkStatus confirms legacy mode.
-  const gif = page.locator('#compose-gif-btn');
-  let thread;
-  try {
-    thread = await undecodableVideoThread(page, () => ({ status: 500 }), { waitForV2: false });
-    await expect(gif).toHaveJSProperty('hidden', true);
-    await expect(thread.button).toHaveCount(0);
-    await expect(thread.link).toHaveCount(0);
-  } finally {
-    release();
-  }
-  await expect(gif).toHaveJSProperty('hidden', false);
-  await expect(thread.message.getByText('Video unavailable')).toBeVisible();
-  await expect(thread.button).toHaveCount(0);
-  await expect(thread.link).toHaveCount(0);
-});
-
-test('clicking Convert to play starts the MP4 and reuses it in fullscreen until the thread changes', async ({ page }) => {
-  const { message, button, link, conversions } = await undecodableVideoThread(page, () => ({
-    status: 200, body: tinyMP4, contentType: 'video/mp4',
-  }));
-  await expect(link).toBeVisible();
-  await button.click();
-  const video = message.locator('video');
-  await expect(video).toBeVisible();
-  await expect.poll(() => video.evaluate(el => el.currentTime)).toBeGreaterThan(0);
-  expect(await video.evaluate(el => el.videoWidth)).toBe(16);
-  const src = await video.getAttribute('src');
-  expect(src).toMatch(/^blob:/);
-  await video.evaluate(el => { el.pause(); el.currentTime = 0; });
-  await message.click({ button: 'right' });
-  await page.locator('#context-menu [data-action="view-fullscreen"]').click();
-  const viewer = page.locator('.msg-image-fullscreen video');
-  await expect(viewer).toHaveAttribute('src', src);
-  await expect.poll(() => viewer.evaluate(el => el.currentTime)).toBeGreaterThan(0);
-  await page.keyboard.press('Escape');
-  await expect(viewer).toHaveCount(0);
-  expect(conversions).toHaveLength(1);
-  expect(conversions[0].method()).toBe('GET');
-  expect(new URL(conversions[0].url()).search).toBe('?v=0123456789ab&compat=h264');
-  const canReadBlob = () => page.evaluate(url => new Promise(resolve => {
-    const probe = document.createElement('video');
-    probe.onloadedmetadata = () => resolve(true);
-    probe.onerror = () => resolve(false);
-    probe.src = url;
-  }), src);
-  expect(await canReadBlob()).toBe(true);
-  await openConversation(page, 'Marcus Johnson');
-  await expect.poll(canReadBlob).toBe(false);
-});
-
-test('a busy conversion can be retried and a 500 keeps the original download', async ({ page }) => {
-  await expect(page.locator('#outbox-toggle-btn')).toHaveJSProperty('hidden', false);
-  await openConversation(page, 'Alex Thompson');
-  const existingIDs = new Set(await page.locator('#messages-area .msg').evaluateAll(nodes =>
-    nodes.map(n => n.getAttribute('data-msg-id') || '').filter(id => id && !id.startsWith('tmp_'))
-  ));
-  await page.locator('#file-input').setInputFiles({
-    name: 'clip.webm',
-    mimeType: 'video/webm',
-    buffer: tinyWebM,
-  });
-  await page.locator('#send-btn').click();
-  let uploadedMsgID = '';
-  await expect.poll(async () => {
-    const ids = await page.locator('#messages-area .msg').evaluateAll(nodes =>
-      nodes.map(n => n.getAttribute('data-msg-id') || '').filter(id => id && !id.startsWith('tmp_'))
-    );
-    uploadedMsgID = ids.find(id => !existingIDs.has(id)) || '';
-    return uploadedMsgID;
-  }, { timeout: 10_000 }).not.toBe('');
-
-  const message = page.locator(`#messages-area .msg[data-msg-id="${uploadedMsgID}"]`);
-  const video = message.locator('video');
-  await expect(video).toBeVisible({ timeout: 10_000 });
-  await expect(message.locator('.msg-media-loading')).toHaveCount(0);
-
-  const conversions = [];
-  await page.route(new RegExp(`/api/media/${uploadedMsgID.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\?|$)`), async route => {
-    const request = route.request();
-    const url = new URL(request.url());
-    if (url.searchParams.has('compat')) {
-      conversions.push(request);
-      const status = conversions.length === 1 ? 503 : 500;
-      await route.fulfill({
-        status,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ error: status === 503 ? 'busy' : 'conversion failed' }),
-      });
-      return;
-    }
-    const undecodable = Buffer.from('undecodable video');
-    if (request.method() === 'HEAD') {
-      await route.fulfill({
-        status: 200,
-        headers: {
-          'Content-Type': 'video/webm',
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(undecodable.length),
-          'X-Media-Compat': 'h264',
-        },
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      headers: {
-        'Content-Type': 'video/webm',
-        'Accept-Ranges': 'bytes',
-        'Content-Length': String(undecodable.length),
-      },
-      body: undecodable,
-    });
-  });
-
-  await video.evaluate(el => {
-    Object.defineProperty(el, 'error', { configurable: true, get: () => ({ code: 4, message: 'MEDIA_ERR_SRC_NOT_SUPPORTED' }) });
-    el.dispatchEvent(new Event('error'));
-  });
-
-  const button = message.getByRole('button', { name: 'Convert to play' });
-  const link = message.getByRole('link', { name: 'Download original' });
-  await expect(button).toBeVisible({ timeout: 10_000 });
-  await button.click();
-  await expect(message.getByText('Another video is converting. Try again in a moment.')).toBeVisible();
-  await expect(button).toBeEnabled();
-  expect(conversions).toHaveLength(1);
-  await button.click();
-  await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
-  expect(conversions).toHaveLength(2);
-  await expect(link).toBeVisible();
-  await expect(link).toHaveAttribute('download', '');
-  const href = await link.getAttribute('href');
-  const parsedHref = new URL(href, 'http://127.0.0.1');
-  expect(parsedHref.pathname).toBe(`/api/media/${encodeURIComponent(uploadedMsgID)}`);
-  expect(parsedHref.searchParams.get('download')).toBe('1');
-  const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
-  expect(fs.readFileSync(await download.path())).toEqual(tinyWebM);
-});
-
-test('a converted body that still cannot play revokes its blob and keeps the original without restarting retries', async ({ page }) => {
-  const { message, button, link, conversions, requests } = await undecodableVideoThread(page, () => ({
-    status: 200, body: Buffer.from('invalid conversion'), contentType: 'video/mp4',
-  }));
-  await page.evaluate(() => {
-    window.__createdCompatBlobs = [];
-    const origCreateObjectURL = URL.createObjectURL.bind(URL);
-    URL.createObjectURL = (obj) => {
-      const url = origCreateObjectURL(obj);
-      window.__createdCompatBlobs.push(url);
-      return url;
-    };
-  });
-  const nativeRequests = requests.slice();
-  await button.click();
-  await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
-  await expect(link).toHaveAttribute('href', '/api/media/e2e-late-video?v=0123456789ab&download=1');
-  await expect(message.locator('video')).toBeHidden();
-  const createdBlobs = await page.evaluate(() => window.__createdCompatBlobs);
-  expect(createdBlobs).toHaveLength(1);
-  const blobStillAlive = await page.evaluate(async url => {
-    try {
-      await fetch(url);
-      return true;
-    } catch {
-      return false;
-    }
-  }, createdBlobs[0]);
-  expect(blobStillAlive).toBe(false);
-  const requestsAfterFailure = requests.filter(r => !new URL(r.url).searchParams.has('compat'));
-  expect(requestsAfterFailure).toEqual(nativeRequests);
-  await page.waitForTimeout(4_500); // The next native retry would fire after 4 s.
-  expect(requests.filter(r => !new URL(r.url).searchParams.has('compat'))).toEqual(requestsAfterFailure);
-  expect(conversions).toHaveLength(1);
-});
-
-test('switching threads aborts the in-flight conversion fetch', async ({ page }) => {
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  const { message, button, conversions } = await undecodableVideoThread(page, () => held);
-  // Observe the browser fetch rejecting while the route is still held.
-  await page.evaluate(() => {
-    const fetch = window.fetch;
-    window.fetch = async (input, init) => {
-      try {
-        return await fetch(input, init);
-      } catch (error) {
-        if (String(input).includes('compat=h264')) window.conversionFailure = error.name;
-        throw error;
-      }
-    };
-  });
-  try {
-    await button.click();
-    await expect(message.getByText('Converting…')).toBeVisible();
-    await expect.poll(() => conversions.length).toBe(1);
-    await openConversation(page, 'Marcus Johnson');
-    await expect.poll(() => page.evaluate(() => window.conversionFailure)).toBe('AbortError');
-  } finally {
-    release({ status: 500 });
-  }
-});
-
-async function observeConversionBody(page) {
-  await page.evaluate(() => {
-    const fetch = window.fetch;
-    window.fetch = async (input, init) => {
-      const response = await fetch(input, init);
-      if (String(input).includes('compat=h264')) {
-        if (response.headers.get('Content-Type')?.includes('text/event-stream')) {
-          const headers = new Headers(response.headers);
-          headers.set('X-Media-Converted', 'h264');
-          Object.defineProperty(response, 'headers', { value: headers });
-        }
-        const read = response.blob.bind(response);
-        response.blob = async () => {
-          window.conversionBody = 'reading';
-          try {
-            return await read();
-          } catch (error) {
-            window.conversionBody = error.name;
-            throw error;
-          }
-        };
-      }
-      return response;
-    };
-  });
-}
-
-test('switching threads aborts a conversion while response.blob() is pending', async ({ page }) => {
-  const { button } = await undecodableVideoThread(page, () => ({ stream: true }));
-  await observeConversionBody(page);
-  await button.click();
-  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('reading');
-  await openConversation(page, 'Marcus Johnson');
-  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('AbortError');
-});
-
-test('retrying a busy conversion gets a fresh deadline covering headers and body together', async ({ page }) => {
-  let sendHeaders;
-  const held = new Promise(resolve => { sendHeaders = resolve; });
-  const { message, button, link, conversions } = await undecodableVideoThread(page, attempt =>
-    attempt === 1 ? { status: 503 } : held);
-  await observeConversionBody(page);
-  await page.clock.install();
-  await button.click();
-  await expect(message.getByText('Another video is converting. Try again in a moment.')).toBeVisible();
-  await page.clock.fastForward(60_000);
-  try {
-    await button.click();
-    await expect.poll(() => conversions.length).toBe(2);
-    await page.clock.fastForward(60_000); // One minute of the retry budget goes to headers.
-  } finally {
-    sendHeaders({ stream: true });
-  }
-  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('reading');
-  await page.clock.fastForward(14 * 60_000); // Past the first deadline, still within the retry's grace period.
-  await expect(message.getByText('Converting…')).toBeVisible();
-  await page.clock.fastForward(30_000);
-  await expect.poll(() => page.evaluate(() => window.conversionBody)).toBe('AbortError');
-  await expect(message.getByText("Couldn't convert this video.")).toBeVisible();
-  await expect(link).toBeVisible();
-});
-
-test('mode confirmed after both probes offers conversion when v2_primary is true', async ({ page }) => {
-  let releaseStatus;
-  const statusHeld = new Promise(resolve => { releaseStatus = resolve; });
-  await page.route('**/api/status', async route => {
-    try {
-      await statusHeld;
-      const response = await route.fetch();
-      const status = await response.json();
-      await route.fulfill({ response, json: { ...status, v2_primary: true } });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.reload();
-  let thread;
-  try {
-    thread = await undecodableVideoThread(page, () => ({
-      status: 200, body: tinyMP4, contentType: 'video/mp4',
-    }), { waitForV2: false });
-    await expect(thread.button).toHaveCount(0);
-    await expect(thread.link).toHaveCount(0);
-  } finally {
-    releaseStatus();
-  }
-  await expect(thread.button).toBeVisible();
-  await expect(thread.link).toBeVisible();
-  await thread.button.click();
-  await expect(thread.message.locator('video')).toBeVisible();
-});
-
-test('switching to legacy mode while a probe is pending or after render hides conversion', async ({ page }) => {
-  let v2Primary = true;
-  await page.route('**/api/status', async route => {
-    try {
-      const response = await route.fetch();
-      const status = await response.json();
-      await route.fulfill({ response, json: { ...status, v2_primary: v2Primary } });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.reload();
-  let releaseSecondHead;
-  const secondHeadHeld = new Promise(resolve => { releaseSecondHead = resolve; });
-  let secondHeadSeen;
-  const seenPromise = new Promise(resolve => { secondHeadSeen = resolve; });
-  const threadPromise = undecodableVideoThread(page, () => ({ status: 500 }), {
-    onSecondHead: async () => {
-      secondHeadSeen();
-      await secondHeadHeld;
-    },
-  });
-  await seenPromise;
-  v2Primary = false;
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(page.locator('#compose-gif-btn')).toHaveJSProperty('hidden', false);
-  releaseSecondHead();
-  const thread = await threadPromise;
-  await expect(thread.message.getByText('Video unavailable')).toBeVisible();
-  await expect(thread.button).toHaveCount(0);
-  await expect(thread.link).toHaveCount(0);
-
-  // Also verify switching to legacy mode after Convert to play is rendered removes the button.
-  v2Primary = true;
-  await page.reload();
-  const rendered = await undecodableVideoThread(page, () => ({ status: 500 }));
-  await expect(rendered.button).toBeVisible();
-  v2Primary = false;
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(rendered.button).toHaveCount(0);
-  await expect(rendered.link).toHaveCount(0);
-  await expect(rendered.message.getByText('Video unavailable')).toBeVisible();
-});
-
-test('a HEAD probe answering 200 with application/octet-stream never offers conversion', async ({ page }) => {
-  const { message, button, link } = await undecodableVideoThread(page, () => ({ status: 500 }), {
-    headHeaders: {},
-    headContentType: 'application/octet-stream',
-  });
-  await expect(message.getByText('Video unavailable')).toBeVisible();
-  await expect(button).toHaveCount(0);
-  await expect(link).toHaveCount(0);
-});
-
-test('a HEAD probe answering 200 video/webm without X-Media-Compat never offers conversion', async ({ page }) => {
-  const { message, button, link } = await undecodableVideoThread(page, () => ({ status: 500 }), {
-    headHeaders: {},
-  });
-  await expect(message.getByText('Video unavailable')).toBeVisible();
-  await expect(button).toHaveCount(0);
-  await expect(link).toHaveCount(0);
-});
-
-test('Convert to play cancels and rejects a 200 reply missing X-Media-Converted without reading its body', async ({ page }) => {
-  const unmarked = await undecodableVideoThread(page, () => ({
-    status: 200, body: tinyMP4, contentType: 'video/mp4', headers: {},
-  }));
-  await page.evaluate(() => {
-    window.blobCalls = 0;
-    window.cancelledUnmarkedBodies = 0;
-    const origFetch = window.fetch;
-    window.fetch = async (input, init) => {
-      const response = await origFetch(input, init);
-      if (String(input).includes('compat=h264') && response.status === 200) {
-        const stream = new ReadableStream({
-          cancel() {
-            window.cancelledUnmarkedBodies += 1;
-          },
-        });
-        const wrapped = new Response(stream, { status: 200, headers: response.headers });
-        const origBlob = wrapped.blob.bind(wrapped);
-        wrapped.blob = async () => {
-          window.blobCalls += 1;
-          return origBlob();
-        };
-        return wrapped;
-      }
-      return response;
-    };
-  });
-  await unmarked.button.click();
-  await expect(unmarked.message.getByText("Couldn't convert this video.")).toBeVisible();
-  await expect(unmarked.link).toBeVisible();
-  expect(unmarked.requests.filter(r => r.method === 'HEAD')).toHaveLength(2);
-  expect(unmarked.conversions).toHaveLength(1);
-  await expect.poll(() => page.evaluate(() => window.cancelledUnmarkedBodies)).toBe(1);
-  expect(await page.evaluate(() => window.blobCalls)).toBe(0);
-});
-
-test('error replies cancel response bodies and stalled conversion headers time out', async ({ page }) => {
-  const first = await undecodableVideoThread(page, attempt => ({
-    status: attempt === 1 ? 503 : 500,
-  }));
-  await page.evaluate(() => {
-    window.cancelledErrorStatuses = [];
-    const origFetch = window.fetch;
-    window.fetch = async (input, init) => {
-      const response = await origFetch(input, init);
-      if (String(input).includes('compat=h264') && (response.status === 503 || response.status === 500)) {
-        const status = response.status;
-        const stream = new ReadableStream({
-          cancel() {
-            window.cancelledErrorStatuses.push(status);
-          },
-        });
-        return new Response(stream, { status, headers: response.headers });
-      }
-      return response;
-    };
-  });
-  await first.button.click();
-  await expect(first.message.getByText('Another video is converting. Try again in a moment.')).toBeVisible();
-  await expect.poll(() => page.evaluate(() => window.cancelledErrorStatuses)).toEqual([503]);
-  await first.button.click();
-  await expect(first.message.getByText("Couldn't convert this video.")).toBeVisible();
-  await expect(first.link).toBeVisible();
-  await expect.poll(() => page.evaluate(() => window.cancelledErrorStatuses)).toEqual([503, 500]);
-
-  await page.unrouteAll({ behavior: 'ignoreErrors' });
-  await page.reload();
-  let sendHeaders;
-  const heldHeaders = new Promise(resolve => { sendHeaders = resolve; });
-  const stalled = await undecodableVideoThread(page, () => heldHeaders);
-  await page.evaluate(() => {
-    window.stalledHeaderFailure = '';
-    const origFetch = window.fetch;
-    window.fetch = async (input, init) => {
-      try {
-        return await origFetch(input, init);
-      } catch (error) {
-        if (String(input).includes('compat=h264')) window.stalledHeaderFailure = error.name;
-        throw error;
-      }
-    };
-  });
-  await page.clock.install();
-  await stalled.button.click();
-  await expect.poll(() => stalled.conversions.length).toBe(1);
-  await page.clock.fastForward((15 * 60 + 30) * 1000);
-  try {
-    await expect.poll(() => page.evaluate(() => window.stalledHeaderFailure)).toBe('AbortError');
-    await expect(stalled.message.getByText("Couldn't convert this video.")).toBeVisible();
-    await expect(stalled.link).toBeVisible();
-  } finally {
-    sendHeaders({ status: 500 });
-  }
-});
-
-test('fullscreen video never offers conversion controls and syncs mode changes', async ({ page }) => {
-  let releaseStatus;
-  const statusHeld = new Promise(resolve => { releaseStatus = resolve; });
-  let v2Primary = true;
-  await page.route('**/api/status', async route => {
-    try {
-      await statusHeld;
-      const response = await route.fetch();
-      const status = await response.json();
-      await route.fulfill({ response, json: { ...status, v2_primary: v2Primary } });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.reload();
-  let thread;
-  try {
-    thread = await undecodableVideoThread(page, () => ({ status: 500 }), { waitForV2: false });
-    await page.evaluate(() => window.showFullscreen('/api/media/e2e-late-video?v=0123456789ab', 'video'));
-    const overlay = page.locator('.msg-image-fullscreen');
-    await expect(overlay).toBeVisible();
-    await expect(overlay.locator('.msg-media-loading.is-error')).toContainText('Video unavailable', { timeout: 10_000 });
-    await expect(overlay.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
-    await expect(overlay.getByRole('link', { name: 'Download original' })).toHaveCount(0);
-  } finally {
-    releaseStatus();
-  }
-  const overlay = page.locator('.msg-image-fullscreen');
-  await expect(overlay.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
-  await expect(overlay.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
-  await expect(overlay.getByRole('link', { name: 'Download original' })).toHaveCount(0);
-  await expect(thread.button).toBeVisible();
-
-  v2Primary = false;
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(overlay.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
-  await expect(overlay.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
-  await expect(overlay.getByRole('link', { name: 'Download original' })).toHaveCount(0);
-  await expect(thread.button).toHaveCount(0);
-  await expect(thread.link).toHaveCount(0);
-  await page.keyboard.press('Escape');
-  await expect(overlay).toHaveCount(0);
-});
-
-test('out-of-order /api/status replies ignore stale v2_primary after legacy mode is confirmed', async ({ page }) => {
-  let mode = 'initial-v2';
-  let staleCount = 0;
-  let releaseStaleStatus;
-  const staleStatusHeld = new Promise(resolve => { releaseStaleStatus = resolve; });
-  await page.route('**/api/status', async route => {
-    const currentMode = mode;
-    try {
-      if (currentMode === 'hold-stale-v2') {
-        staleCount += 1;
-        await staleStatusHeld;
-      }
-      const response = await route.fetch();
-      const status = await response.json();
-      await route.fulfill({ response, json: { ...status, v2_primary: currentMode !== 'legacy' } });
-    } catch (err) {
-      if (!isRouteTeardownError(page, err)) throw err;
-    }
-  });
-  await page.reload();
-  try {
-    const thread = await undecodableVideoThread(page, () => ({ status: 500 }));
-    await expect(thread.button).toBeVisible();
-    await expect(thread.link).toBeVisible();
-
-    await page.evaluate(() => {
-      window.__statusConsumed = [];
-      const origFetch = window.fetch;
-      window.fetch = async (input, init) => {
-        const response = await origFetch(input, init);
-        if (String(input).endsWith('/api/status')) {
-          const origJSON = response.json.bind(response);
-          response.json = async () => {
-            const payload = await origJSON();
-            setTimeout(() => window.__statusConsumed.push(payload.v2_primary), 0);
-            return payload;
-          };
-        }
-        return response;
-      };
-    });
-
-    mode = 'hold-stale-v2';
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await expect.poll(() => staleCount).toBe(1);
-
-    mode = 'legacy';
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await expect.poll(() => page.evaluate(() => window.__statusConsumed.filter(v => v === false).length)).toBeGreaterThanOrEqual(1);
-    await expect(page.locator('#compose-gif-btn')).toHaveJSProperty('hidden', false);
-    await expect(thread.message.getByText('Video unavailable')).toBeVisible();
-    await expect(thread.button).toHaveCount(0);
-    await expect(thread.link).toHaveCount(0);
-
-    releaseStaleStatus();
-    await expect.poll(() => page.evaluate(() => window.__statusConsumed.filter(v => v === true).length)).toBe(1);
-    await expect(page.locator('#compose-gif-btn')).toHaveJSProperty('hidden', false);
-    await expect(thread.message.getByText('Video unavailable')).toBeVisible();
-    await expect(thread.button).toHaveCount(0);
-    await expect(thread.link).toHaveCount(0);
-  } finally {
-    releaseStaleStatus();
-  }
-});
-
-test('same-sender follow-up in a group preserves active conversion and played blob', async ({ page }) => {
-  await expect(page.locator('#outbox-toggle-btn')).toHaveJSProperty('hidden', false);
-  const weekendConvoID = await page.evaluate(async () => {
-    const response = await fetch('/api/conversations?limit=200');
-    const conversations = await response.json();
-    return conversations.find(c => c.Name === 'Weekend Plans')?.ConversationID || '';
-  });
-  expect(weekendConvoID).toBeTruthy();
-
-  const baseTS = Date.now() + 1000;
-  let includeFollowUpDuringConvert = false;
-  let includeSecondVideo = false;
-  let includeFollowUpAfterPlayback = false;
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(weekendConvoID)}/messages`), async route => {
-    const url = new URL(route.request().url());
-    const response = await route.fetch();
-    const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
-      await route.fulfill({ response, json: messages });
-      return;
-    }
-    messages.push({
-      MessageID: 'e2e-group-compat-1',
-      ConversationID: weekendConvoID,
-      Body: '',
-      IsFromMe: false,
-      SenderName: 'Mia Torres',
-      SenderNumber: '+12025550112',
-      TimestampMS: baseTS,
-      Status: 'RECEIVED',
-      MediaID: 'v2msg:e2e-group-compat-1:0',
-      MimeType: 'video/webm',
-      media_version: '1',
-    });
-    if (includeFollowUpDuringConvert) {
-      messages.push({
-        MessageID: 'e2e-group-compat-followup-1',
-        ConversationID: weekendConvoID,
-        Body: 'Still converting?',
-        IsFromMe: false,
-        SenderName: 'Mia Torres',
-        SenderNumber: '+12025550112',
-        TimestampMS: baseTS + 100,
-        Status: 'RECEIVED',
-      });
-    }
-    if (includeSecondVideo) {
-      messages.push({
-        MessageID: 'e2e-group-compat-2',
-        ConversationID: weekendConvoID,
-        Body: '',
-        IsFromMe: false,
-        SenderName: 'Mia Torres',
-        SenderNumber: '+12025550112',
-        TimestampMS: baseTS + 200,
-        Status: 'RECEIVED',
-        MediaID: 'v2msg:e2e-group-compat-2:0',
-        MimeType: 'video/webm',
-        media_version: '1',
-      });
-    }
-    if (includeFollowUpAfterPlayback) {
-      messages.push({
-        MessageID: 'e2e-group-compat-followup-2',
-        ConversationID: weekendConvoID,
-        Body: 'Did that one play?',
-        IsFromMe: false,
-        SenderName: 'Mia Torres',
-        SenderNumber: '+12025550112',
-        TimestampMS: baseTS + 300,
-        Status: 'RECEIVED',
-      });
-    }
-    await route.fulfill({ response, json: messages });
-  });
-
-  let releaseFirstConvert;
-  const firstConvertHeld = new Promise(resolve => { releaseFirstConvert = resolve; });
-  const convertRequests = [];
-  await page.route(/\/api\/media\/e2e-group-compat-[12]/, async route => {
-    const req = route.request();
-    const url = new URL(req.url());
-    if (url.searchParams.has('compat')) {
-      convertRequests.push(req.url());
-      if (req.url().includes('e2e-group-compat-1')) {
-        await firstConvertHeld;
-      }
-      await route.fulfill({
-        status: 200,
-        headers: {
-          'Content-Type': 'video/mp4',
-          'Content-Length': String(tinyMP4.length),
-          'X-Media-Converted': 'h264',
-        },
-        body: tinyMP4,
-      });
-      return;
-    }
-    if (req.method() === 'HEAD') {
-      await route.fulfill({
-        status: 200,
-        headers: {
-          'Content-Type': 'video/webm',
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(Buffer.from('undecodable video').length),
-          'X-Media-Compat': 'h264',
-        },
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'video/webm', 'Accept-Ranges': 'bytes' },
-      body: Buffer.from('undecodable video'),
-    });
-  });
-
-  await page.evaluate(() => {
-    window.groupConvertAbortCount = 0;
-    const origFetch = window.fetch;
-    window.fetch = async (input, init) => {
-      try {
-        return await origFetch(input, init);
-      } catch (error) {
-        if (String(input).includes('compat=h264') && error.name === 'AbortError') {
-          window.groupConvertAbortCount += 1;
-        }
-        throw error;
-      }
-    };
-  });
-
-  await openConversation(page, 'Weekend Plans');
-  const row1 = page.locator('#messages-area .msg-row').filter({ has: page.locator('.msg[data-msg-id="e2e-group-compat-1"]') });
-  const convertBtn1 = row1.getByRole('button', { name: 'Convert to play' });
-  await expect(convertBtn1).toBeVisible({ timeout: 10_000 });
-  await expect(row1.locator(':scope > .msg-avatar')).not.toHaveClass(/avatar-hidden/);
-
-  try {
-    await convertBtn1.click();
-    await expect(row1.getByText('Converting…')).toBeVisible();
-    await expect.poll(() => convertRequests.length).toBe(1);
-
-    includeFollowUpDuringConvert = true;
-    await refreshOpenThread(page);
-    await expect(page.locator('#messages-area .msg[data-msg-id="e2e-group-compat-followup-1"]')).toBeVisible({ timeout: 10_000 });
-    await expect(row1.locator(':scope > .msg-avatar')).toHaveClass(/avatar-hidden/);
-    await expect(row1.getByText('Converting…')).toBeVisible();
-    expect(await page.evaluate(() => window.groupConvertAbortCount)).toBe(0);
-    expect(convertRequests).toHaveLength(1);
-  } finally {
-    releaseFirstConvert();
-  }
-
-  const video1 = row1.locator('video');
-  await expect(video1).toBeVisible();
-  await expect.poll(() => video1.evaluate(el => el.currentTime)).toBeGreaterThan(0);
-  expect(await video1.evaluate(el => el.videoWidth)).toBe(16);
-
-  includeSecondVideo = true;
-  await refreshOpenThread(page);
-  const row2 = page.locator('#messages-area .msg-row').filter({ has: page.locator('.msg[data-msg-id="e2e-group-compat-2"]') });
-  const convertBtn2 = row2.getByRole('button', { name: 'Convert to play' });
-  await expect(convertBtn2).toBeVisible({ timeout: 10_000 });
-  await expect(row2.locator(':scope > .msg-avatar')).not.toHaveClass(/avatar-hidden/);
-  await convertBtn2.click();
-
-  const video2 = row2.locator('video');
-  await expect(video2).toBeVisible();
-  await expect.poll(() => video2.evaluate(el => el.currentTime)).toBeGreaterThan(0);
-  const blobSrc2 = await video2.getAttribute('src');
-  expect(blobSrc2).toMatch(/^blob:/);
-  await video2.evaluate(el => { window.__groupCompatVideo2 = el; });
-
-  // Open the context menu before the group follow-up rebuilds and transplants row2.
-  await row2.locator('.msg').click({ button: 'right' });
-  await expect(page.locator('#context-menu')).toBeVisible();
-
-  includeFollowUpAfterPlayback = true;
-  await refreshOpenThread(page);
-  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-group-compat-followup-2"]')).toBeVisible({ timeout: 10_000 });
-  await expect(row2.locator(':scope > .msg-avatar')).toHaveClass(/avatar-hidden/);
-  expect(await page.evaluate(() => window.__groupCompatVideo2.isConnected)).toBe(true);
-  await expect(video2).toHaveAttribute('src', blobSrc2);
-  expect(await video2.evaluate(el => el.videoWidth)).toBe(16);
-  await expect(page.locator('#context-menu')).toBeVisible();
-  await page.locator('#context-menu [data-action="view-fullscreen"]').click();
-  const fsViewer = page.locator('.msg-image-fullscreen video');
-  await expect(fsViewer).toHaveAttribute('src', blobSrc2);
-  await expect.poll(() => fsViewer.evaluate(el => el.videoWidth)).toBe(16);
-  await page.keyboard.press('Escape');
-  await expect(fsViewer).toHaveCount(0);
-  const canReadBlob2 = await page.evaluate(url => new Promise(resolve => {
-    const probe = document.createElement('video');
-    probe.onloadedmetadata = () => resolve(true);
-    probe.onerror = () => resolve(false);
-    probe.src = url;
-  }), blobSrc2);
-  expect(canReadBlob2).toBe(true);
-});
-
-test('updating a video body between [GIF] and a caption rebuilds the player instead of transplanting', async ({ page }) => {
-  await expect(page.locator('#outbox-toggle-btn')).toHaveJSProperty('hidden', false);
-  await openConversation(page, 'Marcus Johnson');
-  const sarahConvoID = await page.locator('#conversation-list .convo-name')
-    .getByText('Sarah Chen', { exact: true })
-    .first()
-    .evaluate(name => name.closest('.convo-item').dataset.id);
-
-  let bodyText = '[GIF]';
-  const baseTS = Date.now() + 2000;
-  await page.route(new RegExp(`/api/conversations/${sarahConvoID}/messages`), async route => {
-    const url = new URL(route.request().url());
-    const response = await route.fetch();
-    const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
-      await route.fulfill({ response, json: messages });
-      return;
-    }
-    messages.push({
-      MessageID: 'e2e-gif-caption-toggle',
-      ConversationID: sarahConvoID,
-      Body: bodyText,
-      IsFromMe: false,
-      TimestampMS: baseTS,
-      Status: 'RECEIVED',
-      MediaID: 'v2msg:e2e-gif-caption-toggle:0',
-      MimeType: 'video/webm',
-      media_version: '1',
-    });
-    await route.fulfill({ response, json: messages });
-  });
-
-  await page.route(/\/api\/media\/e2e-gif-caption-toggle/, async route => {
-    const req = route.request();
-    const url = new URL(req.url());
-    if (url.searchParams.has('compat')) {
-      await route.fulfill({
-        status: 200,
-        headers: {
-          'Content-Type': 'video/mp4',
-          'Content-Length': String(tinyMP4.length),
-          'X-Media-Converted': 'h264',
-        },
-        body: tinyMP4,
-      });
-      return;
-    }
-    if (req.method() === 'HEAD') {
-      await route.fulfill({
-        status: 200,
-        headers: {
-          'Content-Type': 'video/webm',
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(Buffer.from('undecodable video').length),
-          'X-Media-Compat': 'h264',
-        },
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'video/webm', 'Accept-Ranges': 'bytes' },
-      body: Buffer.from('undecodable video'),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  const msg = page.locator('#messages-area .msg[data-msg-id="e2e-gif-caption-toggle"]');
-  await expect(msg.getByRole('button', { name: 'Convert to play' })).toBeVisible({ timeout: 10_000 });
-  await msg.getByRole('button', { name: 'Convert to play' }).click();
-  const gifVideo = msg.locator('video.msg-gif-video');
-  await expect(gifVideo).toBeVisible();
-  const gifBlob = await gifVideo.getAttribute('src');
-  expect(gifBlob).toMatch(/^blob:/);
-
-  bodyText = 'With a caption';
-  await refreshOpenThread(page);
-  await expect(msg.locator('.msg-body')).toHaveText('With a caption');
-  await expect(msg.locator('video.msg-gif-video')).toHaveCount(0);
-  const regularVideo = msg.locator('video[controls]');
-  await expect(regularVideo).toHaveAttribute('aria-label', 'Video attachment');
-  await expect(msg.getByRole('button', { name: 'Convert to play' })).toBeVisible({ timeout: 10_000 });
-  await expect.poll(() => page.evaluate(async url => {
-    try {
-      await fetch(url);
-      return true;
-    } catch {
-      return false;
-    }
-  }, gifBlob)).toBe(false);
-
-  bodyText = '[GIF]';
-  await refreshOpenThread(page);
-  await expect(msg.locator('video[controls]')).toHaveCount(0);
-  await expect(msg.locator('video.msg-gif-video')).toHaveAttribute('aria-label', 'View GIF fullscreen');
 });
 
 test('hydrates a queued pending video preview after page reload', async ({ page }) => {
@@ -5264,6 +4789,140 @@ test('shows and clears a typing indicator from live typing events', async ({ pag
   await expect(page.locator('#chat-header-status')).not.toHaveText('Typing...');
 });
 
+async function startPicnicTyping(page, request, senderName = 'Mia') {
+  // Keep real SSE delivery and capture the live source for the error test.
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args);
+        window.__typingStream = this;
+      }
+    };
+  });
+  await page.reload();
+  await openConversation(page, 'Dolores Park Picnic');
+  await page.waitForFunction(() => window.__typingStream?.readyState === EventSource.OPEN);
+
+  const status = page.locator('#chat-header-status');
+  await expect(status).toHaveText('12 members');
+  const fontFamily = await status.evaluate(el => getComputedStyle(el).fontFamily);
+  const startedAt = Date.now();
+  await expect(await request.post('/_e2e/typing', {
+    data: { conversation_id: 'wa4', sender_name: senderName, sender_number: '+12025550112', typing: true },
+  })).toBeOK();
+  await expect(status).toHaveText(`${senderName} is typing...`);
+  return { status, startedAt, fontFamily };
+}
+
+// The pulse runs and changes the color; a renamed or missing @keyframes leaves only the property.
+async function expectTypingPulse(status) {
+  const colors = await status.evaluate(el => {
+    const pulses = el.getAnimations().filter(a => a.animationName === 'typing-pulse' && a.playState === 'running');
+    if (pulses.length !== 1) return null;
+    const [pulse] = pulses;
+    const duration = pulse.effect.getComputedTiming().duration;
+    // Seek without pause() or play(), which would take the animation out of CSS control.
+    const resume = pulse.currentTime;
+    pulse.currentTime = 0;
+    const start = getComputedStyle(el).color;
+    pulse.currentTime = duration / 2;
+    const middle = getComputedStyle(el).color;
+    pulse.currentTime = resume;
+    return { duration, start, middle };
+  });
+  expect(colors).not.toBeNull();
+  expect(colors.duration).toBeGreaterThan(0);
+  expect(colors.middle).not.toBe(colors.start);
+}
+
+test('pulses the typing indicator without resizing or clipping the header status', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status, fontFamily } = await startPicnicTyping(page, request, 'a1a98e48-12ae-4d75-8b0c-30440f199cb3');
+  await expect(status).toBeVisible();
+  await expect(status).toHaveCSS('font-size', '10px');
+  await expect(status).toHaveCSS('font-family', fontFamily);
+  await expect(status).toHaveCSS('max-width', 'none');
+  await expect(status).toHaveCSS('clip-path', 'none');
+  await expectTypingPulse(status);
+  // The typing state may only recolor and pulse: the same text without the class lays out identically.
+  const box = () => status.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {
+      width: r.width, height: r.height,
+      scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+      scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+    };
+  });
+  const typingBox = await box();
+  // The whole "is typing..." text fits on one visible line: nothing is clipped at desktop width.
+  expect(typingBox.scrollWidth).toBeLessThanOrEqual(typingBox.clientWidth);
+  expect(typingBox.scrollHeight).toBeLessThanOrEqual(typingBox.clientHeight);
+  // No ancestor clips it, and the text is a single line.
+  await expect(status).toBeInViewport({ ratio: 1 });
+  const lineTops = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return new Set(Array.from(range.getClientRects(), r => Math.round(r.top))).size;
+  });
+  expect(lineTops).toBe(1);
+  // No header control covers any of the text, so the "is typing..." suffix is readable.
+  // The search box is the opaque wrapper with its icon, not the transparent input inside it.
+  const covered = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const text = Array.from(range.getClientRects());
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, .chat-header-tools .thread-search-input-wrap')).filter(control => {
+      const r = control.getBoundingClientRect();
+      return r.width > 0 && text.some(t => t.right > r.left && t.left < r.right && t.bottom > r.top && t.top < r.bottom);
+    }).map(control => control.id || control.className);
+  });
+  expect(covered).toEqual([]);
+  await status.evaluate(el => el.classList.remove('typing'));
+  expect(typingBox).toEqual(await box());
+  await status.evaluate(el => el.classList.add('typing'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(status).toHaveCSS('animation-name', 'none');
+  expect(await status.evaluate(el => el.getAnimations().filter(a => a.animationName === 'typing-pulse').length)).toBe(0);
+  await expect(status).toHaveClass(/\btyping\b/);
+});
+
+test('keeps header buttons clickable while a long typing status pulses over them', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status } = await startPicnicTyping(page, request, 'W'.repeat(160));
+  await expectTypingPulse(status);
+  // The overflowing status must stay under every header control it crosses, as on main.
+  // Hit-test the search input itself: its wrapper is a plain div that cannot take focus.
+  const hits = await page.evaluate(() => {
+    const s = document.getElementById('chat-header-status').getBoundingClientRect();
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, #thread-search-input')).flatMap(el => {
+      const r = el.getBoundingClientRect();
+      const left = Math.max(r.left, s.left), right = Math.min(r.right, s.right);
+      const top = Math.max(r.top, s.top), bottom = Math.min(r.bottom, s.bottom);
+      if (right - left < 2 || bottom - top < 2) return [];
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      return [{ id: el.id || el.className, actionButton: el.matches('.chat-header-action-btn'), onTop: el === hit || el.contains(hit) }];
+    });
+  });
+  expect(hits.filter(h => h.actionButton).length).toBeGreaterThan(0);
+  expect(hits.filter(h => !h.onTop)).toEqual([]);
+});
+
+// A dropped connection errors while the browser reconnects (CONNECTING); a refused one errors CLOSED.
+for (const state of ['CONNECTING', 'CLOSED']) {
+  test(`clears typing immediately when the event stream errors while ${state}`, async ({ page, request }) => {
+    const { status, startedAt } = await startPicnicTyping(page, request);
+    await page.evaluate(state => {
+      const stream = window.__typingStream;
+      if (state === 'CLOSED') stream.close();
+      else Object.defineProperty(stream, 'readyState', { configurable: true, get: () => EventSource.CONNECTING });
+      stream.dispatchEvent(new Event('error'));
+    }, state);
+    await expect(status).toHaveText('12 members', { timeout: 1000 });
+    // An idle timeout at six seconds must never pass as a live clear.
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  });
+}
+
 test('shows a desktop notification for an unseen inbound message when enabled', async ({ page, request }) => {
   const inbound = `Notification inbound ${Date.now()}`;
 
@@ -5440,6 +5099,259 @@ test('loads older pages when scrolling up in a long thread', async ({ page }) =>
       return stats.renderedMessages <= stats.windowSize;
     }))
     .toBe(true);
+});
+
+async function waitForMessageEntrances(area) {
+  await area.evaluate(async el => {
+    const entrances = el.getAnimations({ subtree: true }).filter(a => a.animationName === 'msgIn');
+    await Promise.all(entrances.map(a => a.finished));
+  });
+}
+
+async function openJumpThread(page, editPage) {
+  await installControlledEventStream(page);
+  await page.reload();
+  await page.waitForFunction(() => window.__mockSSEOpened);
+  await openConversation(page, 'Marcus Johnson');
+  if (editPage) {
+    const id = await conversationIDNamed(page, 'Paged Thread');
+    await interceptConversationMessages(page, id, async ({ route }) => {
+      const response = await route.fetch();
+      const messages = await response.json();
+      editPage(messages);
+      return { response, payload: messages, messages };
+    });
+  }
+  await openConversation(page, 'Paged Thread');
+  const area = page.locator('#messages-area');
+  await expect(area.locator('.msg')).toHaveCount(100);
+  await expectThreadNearBottom(page);
+  await waitForMessageEntrances(area);
+  await area.evaluate(el => {
+    window.__threadCenterOffset = message => {
+      const viewport = el.getBoundingClientRect();
+      const box = message.getBoundingClientRect();
+      return (box.top + box.bottom - viewport.top - viewport.bottom) / 2;
+    };
+  });
+  return area;
+}
+
+// Pause delivery of the parsed JSON. Network completion alone doesn't tell us
+// when the app has consumed the response and run its render or stale check.
+async function holdThreadRead(page, path) {
+  await page.evaluate(path => {
+    const fetch = window.fetch.bind(window);
+    window.__threadReads = 0;
+    window.fetch = async (url, options) => {
+      if (!String(url).includes(path) || ++window.__threadReads !== 1) return fetch(url, options);
+      const response = await fetch(url, options);
+      const readJSON = response.json.bind(response);
+      response.json = async () => {
+        const data = await readJSON();
+        await new Promise(resolve => { window.__releaseThreadRead = resolve; });
+        return data;
+      };
+      return response;
+    };
+  }, path);
+}
+
+async function releaseAndCheckJump(area, selector, { prepend = false } = {}) {
+  const state = await area.evaluate(async (el, selector) => {
+    const stats = window.__openMessageTestHooks.threadRenderStats;
+    const before = stats();
+    window.__releaseThreadRead();
+    // These seeded pages have no placeholders to verify. The response's
+    // promise chain finishes before this first frame, ahead of resize callbacks.
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const after = stats();
+    const reads = window.__threadReads;
+    const busy = el.hasAttribute('aria-busy');
+    const error = Math.abs(window.__threadCenterOffset(el.querySelector(selector)));
+    // Resize observers attached by the render run after that frame. Measure
+    // again once entrances finish, so a late bottom scroll can't slip past.
+    const entrances = el.getAnimations({ subtree: true }).filter(a => a.animationName === 'msgIn');
+    await Promise.all(entrances.map(a => a.finished));
+    for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return {
+      error,
+      settledError: Math.abs(window.__threadCenterOffset(el.querySelector(selector))),
+      loaded: after.loadedMessages - before.loadedMessages,
+      rendered: after.renderedMessages - before.renderedMessages,
+      reads,
+      busy,
+    };
+  }, selector);
+  expect(state.busy).toBe(false);
+  expect(state.reads).toBe(1);
+  expect(state.error).toBeLessThanOrEqual(2);
+  expect(state.settledError).toBeLessThanOrEqual(2);
+  if (prepend) {
+    expect(state.loaded).toBeGreaterThan(0);
+    expect(state.rendered).toBeGreaterThan(0);
+  } else {
+    expect(state.loaded).toBe(0);
+    expect(state.rendered).toBe(0);
+  }
+}
+
+async function findJumpResult(page) {
+  await page.locator('#thread-search-input').fill('Paged message 075');
+  const result = page.locator('#thread-search-results .thread-search-result').first();
+  await expect(result).toContainText('Paged message 075');
+  const selector = `.msg[data-msg-id="${await result.getAttribute('data-message-id')}"]`;
+  return { result, selector };
+}
+
+test('a search jump centers on its first scroll and stays there when a held older page returns', async ({ page }) => {
+  const area = await openJumpThread(page);
+  await holdThreadRead(page, '/messages?before=');
+  await area.evaluate(el => { el.scrollTop = 40; });
+  await page.waitForFunction(() => !!window.__releaseThreadRead);
+  const { result, selector } = await findJumpResult(page);
+  await area.evaluate((el, selector) => {
+    el.addEventListener('scroll', function firstResultScroll() {
+      const message = el.querySelector(selector);
+      if (!message || !document.querySelector('#thread-feedback.active')) return;
+      el.dataset.firstCenterError = Math.abs(window.__threadCenterOffset(message));
+      el.removeEventListener('scroll', firstResultScroll);
+    });
+  }, selector);
+  await result.click();
+  await expect(area).toHaveAttribute('data-first-center-error', /\d+/);
+  expect(Number(await area.getAttribute('data-first-center-error'))).toBeLessThanOrEqual(2);
+  await waitForMessageEntrances(area);
+  await releaseAndCheckJump(area, selector);
+});
+
+test('a search jump centers a link message after its cached preview expands', async ({ page }) => {
+  const area = await openJumpThread(page, messages => {
+    const sorted = [...messages].sort((a, b) => a.TimestampMS - b.TimestampMS);
+    sorted.at(-1).Body = `${sorted.at(-1).Body} https://example.com/story`;
+  });
+  await expect(area.locator('.msg-link-preview')).toContainText('Example Story');
+  const id = await conversationIDNamed(page, 'Paged Thread');
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(id)}/messages-around`), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    for (const msg of messages) {
+      if (String(msg.Body || '').includes('Paged message 075')) {
+        msg.Body = `${msg.Body} https://example.com/story`;
+      }
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  const { result, selector } = await findJumpResult(page);
+  await result.click();
+  await expect(area.locator(`${selector} .msg-link-preview`)).toContainText('Example Story');
+  await waitForMessageEntrances(area);
+  const centerError = await area.evaluate(async (el, selector) => {
+    for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return Math.abs(window.__threadCenterOffset(el.querySelector(selector)));
+  }, selector);
+  expect(centerError).toBeLessThanOrEqual(2);
+});
+
+test('a jump near the top lands immediately and keeps its center as older messages load', async ({ page }) => {
+  const area = await openJumpThread(page);
+  await holdThreadRead(page, '/messages?before=');
+  // Pick a centered destination inside the 120px paging threshold without
+  // clamping to zero, regardless of viewport height or date dividers.
+  const landing = await area.evaluate(el => {
+    for (const row of el.querySelectorAll('.msg')) {
+      const top = el.scrollTop + window.__threadCenterOffset(row);
+      if (top <= 2 || top >= 118) continue;
+      window.scrollToMessage(row.dataset.msgId);
+      return { id: row.dataset.msgId, error: Math.abs(el.scrollTop - top) };
+    }
+    throw new Error('No message can be centered in the paging range');
+  });
+  expect(landing.error).toBeLessThanOrEqual(2);
+  await page.waitForFunction(() => !!window.__releaseThreadRead);
+  await releaseAndCheckJump(area, `.msg[data-msg-id="${landing.id}"]`, { prepend: true });
+});
+
+async function openReplyJumpThread(page) {
+  let targetID = '';
+  const area = await openJumpThread(page, messages => {
+    const sorted = [...messages].sort((a, b) => a.TimestampMS - b.TimestampMS);
+    targetID = sorted.at(-41).MessageID;
+    sorted.at(-1).ReplyToID = targetID;
+  });
+  await expect(area.locator('.msg-reply-preview')).toHaveCount(1);
+  await expectThreadNearBottom(page);
+  return { area, targetID };
+}
+
+async function expectMessageStaysVisibleAfterResize(page, area, targetID) {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: size.height - 30 });
+  await area.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }));
+  const placed = await area.evaluate((el, id) => {
+    const viewport = el.getBoundingClientRect();
+    const box = el.querySelector(`.msg[data-msg-id="${id}"]`).getBoundingClientRect();
+    return {
+      visible: box.top >= viewport.top && box.bottom <= viewport.bottom,
+      fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    };
+  }, targetID);
+  expect(placed.visible).toBe(true);
+  expect(placed.fromBottom).toBeGreaterThan(200);
+}
+
+test('a reply jump just after a bottom scroll stops following, so a later resize keeps the destination', async ({ page }) => {
+  const { area, targetID } = await openReplyJumpThread(page);
+  const timing = await area.evaluate(async el => {
+    // Grow the last row so the app scrolls to the bottom. Each of its bottom
+    // scrolls holds follow for 180 ms, and all of them come after the growth.
+    const nextScroll = () => new Promise((resolve, reject) => {
+      el.addEventListener('scroll', () => resolve(performance.now()), { once: true });
+      setTimeout(() => reject(new Error('no scroll')), 2000);
+    });
+    let grownAt = 0;
+    let gap = Infinity;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      grownAt = performance.now();
+      const scrolled = nextScroll();
+      // ResizeObserver watches the content box, so grow that, not the padding.
+      const rows = el.querySelectorAll('.msg');
+      const last = rows[rows.length - 1];
+      last.style.minHeight = `${last.getBoundingClientRect().height + 40}px`;
+      await scrolled;
+      for (let i = 0; i < 2; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (gap <= 2 && (performance.now() - grownAt) < 150) break;
+    }
+    // Jump from the reply preview while the hold is still on.
+    const jumped = nextScroll();
+    const preview = el.querySelector('.msg-reply-preview');
+    preview.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    preview.click();
+    window.dispatchEvent(new PointerEvent('pointerup'));
+    return { gap, jumpAfterGrowthMs: (await jumped) - grownAt };
+  });
+  // The app reached the bottom, so its hold was set after the growth.
+  expect(timing.gap).toBeLessThanOrEqual(2);
+  // The jump landed inside that hold, the case this test is about.
+  expect(timing.jumpAfterGrowthMs).toBeLessThan(180);
+  await page.waitForTimeout(1000);
+  await expectMessageStaysVisibleAfterResize(page, area, targetID);
+});
+
+test('a reply jump without pointer scroll intent stops following, so a later resize keeps the destination', async ({ page }) => {
+  const { area, targetID } = await openReplyJumpThread(page);
+  await area.evaluate(el => {
+    // Trigger ResizeObserver growth right before a click without pointerdown so
+    // hasThreadUserScrollIntent() stays false.
+    const rows = el.querySelectorAll('.msg');
+    const last = rows[rows.length - 1];
+    last.style.minHeight = `${last.getBoundingClientRect().height + 40}px`;
+    el.querySelector('.msg-reply-preview').click();
+  });
+  await expectMessageStaysVisibleAfterResize(page, area, targetID);
 });
 
 test('sends an AI draft from the thread banner', async ({ page }) => {
@@ -5882,10 +5794,9 @@ async function emitStreamEvent(page, type, payload = {}) {
   }, { type, payload });
 }
 
-async function useLegacyPrimaryMode(page, statusReady) {
+async function useLegacyPrimaryMode(page) {
   await page.route('**/api/status', async route => {
     try {
-      if (statusReady) await statusReady;
       const response = await route.fetch();
       const status = await response.json();
       await route.fulfill({
@@ -14539,5 +14450,445 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
   } finally {
     if (releaseDrafts) releaseDrafts();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('copies full-fidelity image from message context menu', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/');
+  await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
+
+  const { pngBase64, jpegBase64 } = await page.evaluate(async () => {
+    const makeImageBase64 = async (width, height, mimeType, color) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(40, 40, width - 80, height - 80);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, mimeType, 0.92));
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    };
+    return {
+      pngBase64: await makeImageBase64(960, 540, 'image/png', '#1d4ed8'),
+      jpegBase64: await makeImageBase64(800, 600, 'image/jpeg', '#047857'),
+    };
+  });
+
+  const pngBytes = Buffer.from(pngBase64, 'base64');
+  const jpegBytes = Buffer.from(jpegBase64, 'base64');
+
+  const pngMsgID = 'e2e-copy-full-png';
+  const jpegMsgID = 'e2e-copy-full-jpeg';
+  const textMsgID = 'e2e-copy-text-only';
+
+  await page.route(new RegExp(`/api/media/(?:${pngMsgID}|${jpegMsgID})(?:\\?.*)?$`), async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith(`/${pngMsgID}`)) {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: pngBytes });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: 'image/jpeg', body: jpegBytes });
+  });
+
+  await routeSarahThread(page, async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    const baseTS = Number(messages[0]?.TimestampMS || Date.now());
+    messages.unshift(
+      {
+        MessageID: jpegMsgID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '+15551234567',
+        Body: '',
+        TimestampMS: baseTS + 300,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        MediaID: 'media-copy-jpeg',
+        MimeType: 'image/jpeg',
+      },
+      {
+        MessageID: pngMsgID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '+15551234567',
+        Body: '',
+        TimestampMS: baseTS + 200,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        MediaID: 'media-copy-png',
+        MimeType: 'image/png',
+      },
+      {
+        MessageID: textMsgID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '+15551234567',
+        Body: 'No image here',
+        TimestampMS: baseTS + 100,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+      },
+    );
+    await route.fulfill({ response, json: messages });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+
+  const installClipboardReadWriteHelpers = async () => {
+    await page.evaluate(() => {
+      const origWrite = navigator.clipboard.write.bind(navigator.clipboard);
+      window.__copiedClipboardPngWrites = [];
+      navigator.clipboard.write = (items) => {
+        if (items && items[0]) {
+          window.__copiedClipboardPngWrites.push(
+            items[0].getType('image/png')
+              .then(blob => blob.arrayBuffer())
+              .then(buf => Array.from(new Uint8Array(buf))),
+          );
+        }
+        return origWrite(items);
+      };
+      window.__readClipboardPngImage = async () => {
+        const items = await navigator.clipboard.read();
+        const blob = await items[0].getType('image/png');
+        const bitmap = await createImageBitmap(blob);
+        const width = bitmap.width;
+        const height = bitmap.height;
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const borderPixel = Array.from(ctx.getImageData(10, 10, 1, 1).data);
+        const centerPixel = Array.from(ctx.getImageData(Math.floor(width / 2), Math.floor(height / 2), 1, 1).data);
+        return { type: blob.type, width, height, borderPixel, centerPixel };
+      };
+    });
+  };
+  await installClipboardReadWriteHelpers();
+
+  const textMsg = page.locator(`#messages-area .msg[data-msg-id="${textMsgID}"]`);
+  const pngMsg = page.locator(`#messages-area .msg[data-msg-id="${pngMsgID}"]`);
+  const jpegMsg = page.locator(`#messages-area .msg[data-msg-id="${jpegMsgID}"]`);
+  await expect(textMsg).toBeVisible();
+  await expect(pngMsg.locator('img')).toBeVisible();
+  await expect(jpegMsg.locator('img')).toBeVisible();
+
+  // Text-only message context menu must not show Copy image.
+  await textMsg.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Verify the inline thumbnail is visually smaller than the 960x540 original.
+  const pngThumbBox = await pngMsg.locator('img').boundingBox();
+  expect(pngThumbBox.width).toBeLessThan(960);
+
+  // Copy PNG image: clipboard must receive exact 960x540 PNG bytes (passthrough, not re-encoded).
+  await pngMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
+  const passedPngBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
+  expect(Buffer.from(passedPngBytes)).toEqual(pngBytes);
+
+  const copiedPng = await page.evaluate(() => window.__readClipboardPngImage());
+  expect(copiedPng).toEqual({
+    type: 'image/png',
+    width: 960,
+    height: 540,
+    borderPixel: [0x1d, 0x4e, 0xd8, 255],
+    centerPixel: [255, 255, 255, 255],
+  });
+
+  // Clear previous feedback before the JPEG copy so the feedback check cannot match the PNG copy.
+  await page.evaluate(() => {
+    const el = document.querySelector('#thread-feedback');
+    if (el) {
+      el.textContent = '';
+      el.classList.remove('active');
+    }
+  });
+
+  // Copy JPEG image: clipboard must receive full-resolution 800x600 PNG with drawn pixels (not blank).
+  const jpegThumbBox = await jpegMsg.locator('img').boundingBox();
+  expect(jpegThumbBox.width).toBeLessThan(800);
+
+  await jpegMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(2);
+  let copiedJpeg = null;
+  await expect.poll(async () => {
+    copiedJpeg = await page.evaluate(() => window.__readClipboardPngImage());
+    return { type: copiedJpeg.type, width: copiedJpeg.width, height: copiedJpeg.height };
+  }).toEqual({ type: 'image/png', width: 800, height: 600 });
+  expect(copiedJpeg.borderPixel[3]).toBe(255);
+  expect(Math.abs(copiedJpeg.borderPixel[0] - 0x04)).toBeLessThanOrEqual(15);
+  expect(Math.abs(copiedJpeg.borderPixel[1] - 0x78)).toBeLessThanOrEqual(15);
+  expect(Math.abs(copiedJpeg.borderPixel[2] - 0x57)).toBeLessThanOrEqual(15);
+  expect(copiedJpeg.centerPixel[3]).toBe(255);
+  expect(copiedJpeg.centerPixel[0]).toBeGreaterThanOrEqual(245);
+  expect(copiedJpeg.centerPixel[1]).toBeGreaterThanOrEqual(245);
+  expect(copiedJpeg.centerPixel[2]).toBeGreaterThanOrEqual(245);
+
+  // Queued picker GIF only has a small preview_url until sent, so Copy image must stay disabled
+  // alongside Download; queued local photo keeps Copy image enabled and copies full bytes.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        results: [{
+          id: 'gif-copy-disabled',
+          title: 'Happy Dance',
+          url: 'https://media.example.test/happy-full.gif',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        }],
+      }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+  await installClipboardReadWriteHelpers();
+
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel.show')).toBeVisible();
+  await page.locator('#compose-gif-panel .gif-tile').first().click();
+  const queuedGifMsg = page.locator('#messages-area .msg').last();
+  await expect(queuedGifMsg.locator('img[src^="data:"]')).toBeVisible();
+  await queuedGifMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="download-media"]')).toBeDisabled();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'queued-copy.png',
+    mimeType: 'image/png',
+    buffer: pngBytes,
+  });
+  await page.locator('#send-btn').click();
+  const queuedPhotoMsg = page.locator('#messages-area .msg').last();
+  await expect(queuedPhotoMsg.locator('img[src^="blob:"]')).toBeVisible();
+  await queuedPhotoMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
+  const queuedPhotoBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
+  expect(Buffer.from(queuedPhotoBytes)).toEqual(pngBytes);
+});
+
+// An MP4 with Opus sound and an MPEG-4 Part 2 picture. Chromium plays the sound,
+// can't decode the picture and reports no error, as with H.265 from a phone.
+const soundOnlyMP4 = Buffer.from(
+  'AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAABeVtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAALuAAABwgAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAACgnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAABwgAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAEAAAABAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAcIAAAAAAAAEAAAAAAfptZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAACgAAAAYAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAGlbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABZXN0YmwAAADZc3RzZAAAAAAAAAABAAAAyW1wNHYAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAEAAQAEgAAABIAAAAAAAAAAEKTGF2YyBtcGVnNAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY//8AAABPZXNkcwAAAAADgICAPgABAASAgIAwIBEAAAAAAw1AAAAFDQWAgIAeAAABsAEAAAG1iRMAAAEAAAABIADEjYgALQCEAhRjBoCAgAECAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAADDUAAAAUNAAAAGHN0dHMAAAAAAAAAAQAAAAMAAAgAAAAAFHN0c3MAAAAAAAAAAQAAAAEAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAIHN0c3oAAAAAAAAAAAAAAAMAAABPAAAABwAAAAsAAAAcc3RjbwAAAAAAAAADAAAGIwAABxQAAAe5AAACsnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAABwgAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAcIAAAAE4AAEAAAAAAiptZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAABxuFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAHVbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAGZc3RibAAAAFtzdHNkAAAAAAAAAAEAAABLT3B1cwAAAAAAAAABAAAAAAAAAAAAAQAQAAAAALuAAAAAAAATZE9wcwABATgAALuAAAAAAAAAFGJ0cnQAAAAAAAAYuwAAGLsAAAAgc3R0cwAAAAAAAAACAAAAHgAAA8AAAAABAAABOAAAAChzdHNjAAAAAAAAAAIAAAABAAAAAQAAAAEAAAACAAAACgAAAAEAAACQc3RzegAAAAAAAAAAAAAAHwAAABIAAAAWAAAAEQAAAA0AAAAQAAAAEQAAAA8AAAAPAAAAEAAAABAAAAAPAAAAEgAAAA8AAAASAAAADwAAABAAAAAPAAAAEAAAAA8AAAAPAAAADwAAAA0AAAAOAAAADQAAAA8AAAAPAAAAEAAAAA8AAAAOAAAADAAAAA8AAAAgc3RjbwAAAAAAAAAEAAAGEQAABnIAAAcbAAAHxAAAABpzZ3BkAQAAAHJvbGwAAAACAAAAAf/8AAAAJHNiZ3AAAAAAcm9sbAAAAAIAAAAEAAAAAAAAABsAAAABAAAAPXVkdGEAAAA1bWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAIaWxzdAAAAAhmcmVlAAACSW1kYXQIgxCCf+MJYY3AH/zBiMMiohAAAAGzABAHAAABthGPto9n29WWl4uSLUXuMewQcstXQW1CuA4aKzuN6VVe2jHtCdNiz0lUwKMbFpahUFiEOQRiDES7ERUDgKFqyMCPRmTvCKSK7kyGnLBWhd47TpsYaDz+N4+I8Aif5bZ8IaObxpprFT7VJCWACJ/ltnwho5vGhuvlyAif5bclu8eEkN4GUKdRdRgIn+W2fCM1/H6F5R0ixNFxQAif5bZ8IzX8foNNScO0iAif5bZ8IzYZHK+AkcYUCgif5bZ8IzYZGk/unXY04QgIn+W3JbvbQyYXXkd0SYT8CJ/ltyW720Mlk3U129JQAAABtlPHzQif5bclu9tDJh8gOMtQZt3enAif5bZ8IzYZGk/q/mIoYQif5bclu9tDJlsI/dasvVYZQAif5bclu9tDJZIckrklQAif5bclu9tDJZNapBeg0dIIn+W2fCM2GRpP70YRKJcIn+W2fCIUhWKysLSL76HICJ/ltnwjNfx+g0qDqSDUCJ/ltnwho5vNq6/Q7CRoCJ/ltnwjNhkcr/glHBRyAAABtlWHyOMm048In+W2fCM2GRo7TigBCJ/ltnwiFIVfqUVhr9AIoS8IG+6ZAJY9/xfsCKJ3aBsxMJAzylldSqdACKJ3aBsxMJAzyluzaoxgCKJ3aBsxMJAzyZZmGA0LwAiid2gbMTCQM8lke1tQoAg7YIhhRKYgeVcqRxqACDtgiGFEuUK78CkHCAYwqsIlp3gnZrXbpQfw',
+  'base64',
+);
+
+// Opens a thread with a video the browser can't show, and answers its
+// conversion requests with convert(route).
+async function unplayableVideo(page, body, convert = () => {}) {
+  const state = { version: '0123456789ab', body, answer: () => ({ status: 200, body: state.body }) };
+  const thread = await lateVideoThread(page, state);
+  await page.route(/\/api\/media\/e2e-late-video.*compat=/, convert);
+  return {
+    ...thread,
+    state,
+    video: thread.message.locator('video'),
+    button: thread.message.getByRole('button', { name: 'Convert to play' }),
+    viewer: page.locator('.msg-image-fullscreen'),
+  };
+}
+
+const convertedVideo = body => ({
+  status: 200,
+  headers: { 'Content-Type': 'video/mp4', 'X-Media-Converted': 'h264' },
+  body,
+});
+
+test('converts a video that has sound but no picture, in the fullscreen viewer', async ({ page }) => {
+  const requests = [];
+  let answer;
+  const answered = new Promise(resolve => { answer = resolve; });
+  const { message, video, button, viewer } = await unplayableVideo(page, soundOnlyMP4, async route => {
+    requests.push(route.request().url());
+    await answered;
+    await route.fulfill(convertedVideo(tinyWebM));
+  });
+  await expect(button).toBeVisible({ timeout: 20_000 });
+  await expect(message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(video).toBeVisible();
+  expect(await video.evaluate(el => [el.error, el.videoWidth])).toEqual([null, 0]);
+  await video.evaluate(el => {
+    el.loop = true;
+    el.muted = true;
+    return el.play();
+  });
+
+  await button.hover();
+  expect(requests).toEqual([]);
+  await button.click();
+  await expect(viewer.getByRole('status')).toHaveText('Converting video...');
+  expect(await video.evaluate(el => el.paused)).toBe(true);
+  await expect.poll(() => requests).toEqual([expect.stringMatching(/\/api\/media\/e2e-late-video\?v=0123456789ab&compat=h264$/)]);
+
+  // The thread can redraw meanwhile. Nothing in the viewer depends on the row.
+  await message.evaluate(row => row.remove());
+  answer();
+  const player = viewer.locator('video');
+  await expect(player).toBeVisible();
+  await expect(viewer.getByRole('status')).toHaveCount(0);
+  await expect.poll(() => player.evaluate(el => el.videoWidth)).toBe(16);
+  await expect.poll(() => player.evaluate(el => el.ended || el.currentTime > 0)).toBe(true);
+
+  const url = await player.getAttribute('src');
+  expect(url).toMatch(/^blob:/);
+  const download = page.waitForEvent('download');
+  await viewer.getByRole('button', { name: 'Download media' }).click();
+  expect((await download).url()).toMatch(/\/api\/media\/e2e-late-video\?v=0123456789ab&download=1$/);
+
+  await page.evaluate(() => {
+    window.__revoked = [];
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = value => {
+      window.__revoked.push(value);
+      revoke.call(URL, value);
+    };
+  });
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  expect(await page.evaluate(() => window.__revoked)).toEqual([url]);
+});
+
+for (const [meanwhile, version, body] of [
+  ['nothing changes', '0123456789ab', soundOnlyMP4],
+  ['the message is drawn again', 'fedcba987654', soundOnlyMP4],
+  ['the original becomes playable', 'fedcba987654', tinyWebM],
+]) {
+  test(`closing a converted video goes back to the message when ${meanwhile}`, async ({ page }) => {
+    const { message, video, button, viewer, state } = await unplayableVideo(
+      page, soundOnlyMP4, route => route.fulfill(convertedVideo(tinyWebM)),
+    );
+    await expect(button).toBeVisible({ timeout: 20_000 });
+    await video.evaluate(el => { el.currentTime = 0.3; });
+    await button.press('Enter');
+    const player = viewer.locator('video');
+    await expect.poll(() => player.evaluate(el => el.ended || el.currentTime > 0)).toBe(true);
+
+    Object.assign(state, { version, body });
+    if (version !== '0123456789ab') {
+      await message.evaluate(row => { window.__oldRow = row; });
+      await refreshOpenThread(page);
+      await expect(video).toHaveAttribute('src', new RegExp(`v=${version}`));
+      expect(await page.evaluate(() => window.__oldRow.isConnected)).toBe(false);
+      if (body === tinyWebM) await expect.poll(() => video.evaluate(el => el.videoWidth)).toBe(16);
+      else await expect(button).toHaveCount(1);
+    }
+    const place = await video.evaluate(el => el.currentTime);
+    if (version === '0123456789ab') expect(place).toBeCloseTo(0.3, 1);
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
+    await expect(body === tinyWebM ? video : button).toBeFocused();
+    expect(await video.evaluate(el => el.currentTime)).toBe(place);
+  });
+}
+
+test('stops offering to convert a video once it loads again', async ({ page }) => {
+  const { message, video, button, state } = await unplayableVideo(page, soundOnlyMP4);
+  await expect(button).toBeVisible({ timeout: 20_000 });
+  state.body = tinyWebM;
+  await video.dispatchEvent('error'); // as when a later read fails
+  await expect(message.locator('.msg-media-loading')).toContainText('Waiting for video...');
+  await expect(button).toHaveCount(0);
+  await expect.poll(() => video.evaluate(el => el.videoWidth), { timeout: 20_000 }).toBe(16);
+  await expect(button).toHaveCount(0);
+});
+
+for (const legacy of [false, true]) {
+  test(`offers to convert a video that fails to load, on a ${legacy ? 'legacy' : 'v2'} store`, async ({ page }) => {
+    if (legacy) {
+      const status = page.waitForResponse('**/api/status');
+      await useLegacyPrimaryMode(page);
+      await status;
+    }
+    const { message, video, button, viewer, requests } = await unplayableVideo(
+      page, Buffer.from('not a video'), route => route.fulfill(convertedVideo(tinyWebM)),
+    );
+    await expect(button).toBeVisible({ timeout: 20_000 });
+    await expect(message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+    await expect(video).toBeHidden();
+    expect(requests.filter(request => request.method === 'HEAD')).toHaveLength(legacy ? 0 : 2);
+    await button.click();
+    await expect.poll(() => viewer.locator('video').evaluate(el => el.videoWidth)).toBe(16);
+  });
+}
+
+test('closing the viewer stops the conversion', async ({ page }) => {
+  const { button, viewer } = await unplayableVideo(page, soundOnlyMP4);
+  const stopped = page.waitForEvent('requestfailed', request => request.url().includes('compat=h264'));
+  await button.click({ timeout: 20_000 });
+  await expect(viewer.getByRole('status')).toHaveText('Converting video...');
+  await page.keyboard.press('Escape');
+  await stopped;
+  await expect(viewer).toHaveCount(0);
+});
+
+test('the viewer says why a video could not be converted', async ({ page }) => {
+  let reply;
+  const { button, viewer, requests } = await unplayableVideo(page, soundOnlyMP4, route => route.fulfill(reply));
+  await expect(button).toBeVisible({ timeout: 20_000 });
+  for (const [next, text] of [
+    [{ status: 404, json: {} }, 'Video unavailable'],
+    [{ status: 410, json: {} }, 'Video unavailable'],
+    [{ status: 413, json: {} }, 'This video is too big to convert.'],
+    [{ status: 501, json: {} }, 'Converting needs ffmpeg on the computer that runs OpenMessage.'],
+    [{ status: 503, json: {} }, "This video can't be converted right now. Try again in a moment."],
+    [{ status: 500, json: {} }, "Couldn't convert this video."],
+    [{ status: 200, contentType: 'video/mp4', body: tinyWebM }, "Couldn't convert this video."], // the original
+    [convertedVideo(Buffer.from('not a video')), 'Video unavailable'],
+  ]) {
+    reply = next;
+    const before = requests.length;
+    await button.click();
+    await expect(viewer.getByRole('status')).toHaveText(text);
+    await expect(viewer.locator('video')).toBeHidden();
+    expect(requests).toHaveLength(before);
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
   }
 });

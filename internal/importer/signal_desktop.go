@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"database/sql"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -33,9 +34,19 @@ var (
 	signalDesktopLookPath   = exec.LookPath
 	// runSignalDesktopHelper returns the helper's stdout, the JSON export.
 	// On failure the *exec.ExitError carries stderr separately.
-	runSignalDesktopHelper = func(ctx context.Context, helperPath, nodePath string, args ...string) ([]byte, error) {
+	// The database key goes in on stdin: any local user can read arguments.
+	runSignalDesktopHelper = func(ctx context.Context, helperPath, nodePath, sqlKey string, args ...string) ([]byte, error) {
 		commandArgs := append([]string{helperPath}, args...)
 		cmd := exec.CommandContext(ctx, nodePath, commandArgs...)
+		cmd.Stdin = strings.NewReader(sqlKey)
+		snapshot := "0"
+		if signalDesktopGOOS == "linux" {
+			// Read a private copy: the addon would create files beside
+			// a closed app's database. A copy on every macOS poll costs
+			// a full write when the temp folder is on another volume.
+			snapshot = "1"
+		}
+		cmd.Env = append(os.Environ(), "OPENMESSAGE_SIGNAL_DB_SNAPSHOT="+snapshot)
 		return cmd.Output()
 	}
 	runSignalSafeStoragePassword = func(ctx context.Context) ([]byte, error) {
@@ -66,6 +77,7 @@ type SignalDesktop struct {
 	MyAddress string
 	// SinceMS limits the import to messages at or after this Unix millisecond timestamp.
 	// When zero, the importer auto-detects the latest imported Signal timestamp and only imports newer rows.
+	// Linux has no periodic full rescan to bring in the rest, so there zero means a full import.
 	// Negative means force a full import.
 	SinceMS int64
 }
@@ -133,16 +145,22 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	supportDir := strings.TrimSpace(s.SupportDir)
 	if supportDir == "" {
 		supportDir = signalDesktopDefaultDir
+		if signalDesktopGOOS == "linux" {
+			var err error
+			if supportDir, err = signalDesktopLinuxSupportDir(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
 	if _, err := os.Stat(dbPath); err != nil {
-		return nil, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
+		return nil, fmt.Errorf("check Signal Desktop database: %w", err)
 	}
 
 	sinceMS := s.SinceMS
 	if sinceMS < 0 {
 		sinceMS = 0
-	} else if sinceMS == 0 {
+	} else if sinceMS == 0 && signalDesktopGOOS != "linux" {
 		// Incremental window anchored on the latest RECEIVED ts, not the
 		// latest overall ts. If we anchored on the latter, a recent user
 		// outgoing would advance the window past incoming messages that
@@ -203,11 +221,34 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !ok {
 			continue
 		}
-		existing, _ := store.GetConversation(conversationID)
-		if existing == nil {
+		created, err := store.InsertConversationIfAbsent(conversation)
+		if created {
 			result.ConversationsCreated++
+		} else if err == nil {
+			// The chat may have newer live messages: keep its unread count
+			// and never move its recency back.
+			existing, gerr := store.GetConversation(conversationID)
+			if gerr != nil {
+				if !errors.Is(gerr, sql.ErrNoRows) {
+					err = gerr
+				}
+			} else if existing != nil {
+				if existing.Name != conversation.Name ||
+					existing.IsGroup != conversation.IsGroup ||
+					existing.Participants != conversation.Participants ||
+					existing.SourcePlatform != conversation.SourcePlatform {
+					if uerr := store.UpdateConversationMetadata(conversationID, conversation.Name, conversation.IsGroup, conversation.Participants, conversation.SourcePlatform); uerr != nil {
+						err = uerr
+					} else {
+						result.ConversationsUpdated++
+					}
+				}
+				if err == nil {
+					err = store.BumpConversationTimestamp(conversationID, conversation.LastMessageTS)
+				}
+			}
 		}
-		if err := store.UpsertConversation(conversation); err != nil {
+		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
 		}
 	}
@@ -284,8 +325,8 @@ func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS 
 		ctx,
 		helperPath,
 		nodePath,
-		dbPath,
 		sqlKey,
+		dbPath,
 		addonPath,
 		strconv.FormatInt(sinceMS, 10),
 	)
@@ -481,6 +522,9 @@ func signalDesktopNodePath() (string, error) {
 }
 
 func signalDesktopAddonPath() (string, error) {
+	if signalDesktopGOOS == "linux" {
+		return signalDesktopLinuxAddonPath()
+	}
 	arch := "darwin-arm64"
 	switch runtime.GOARCH {
 	case "amd64":
@@ -502,6 +546,9 @@ func signalDesktopSQLKey(configPath string) (string, error) {
 	rawConfig, err := os.ReadFile(configPath)
 	if err != nil {
 		return "", fmt.Errorf("read Signal config.json: %w", err)
+	}
+	if signalDesktopGOOS == "linux" {
+		return signalDesktopLinuxSQLKey(rawConfig)
 	}
 	var cfg struct {
 		EncryptedKey string `json:"encryptedKey"`
@@ -531,8 +578,13 @@ func signalDesktopSQLKey(configPath string) (string, error) {
 	if safeStorage == "" {
 		return "", errors.New("Signal Safe Storage password is empty")
 	}
+	return decryptSignalEncryptedKey(encryptedKey, []byte(safeStorage), 1003)
+}
 
-	key := pbkdf2.Key([]byte(safeStorage), []byte("saltysalt"), 1003, 16, sha1.New)
+// decryptSignalEncryptedKey opens an encryptedKey from Signal's config.json.
+// iterations is Chromium's PBKDF2 count: 1003 on macOS, 1 on Linux.
+func decryptSignalEncryptedKey(encryptedKey, safeStorage []byte, iterations int) (string, error) {
+	key := pbkdf2.Key(safeStorage, []byte("saltysalt"), iterations, 16, sha1.New)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", fmt.Errorf("create AES cipher: %w", err)
@@ -571,22 +623,19 @@ func writeSignalDesktopHelper() (string, func(), error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("read embedded Signal helper: %w", err)
 	}
-	file, err := os.CreateTemp("", "openmessage-signal-desktop-*.cjs")
+	// The helper snapshots the encrypted database beside itself. Clean up
+	// the whole private directory even when the helper times out.
+	dir, err := os.MkdirTemp("", "openmessage-signal-desktop-*")
 	if err != nil {
-		return "", nil, fmt.Errorf("create Signal helper temp file: %w", err)
+		return "", nil, fmt.Errorf("create Signal helper directory: %w", err)
 	}
-	if _, err := file.Write(content); err != nil {
-		file.Close()
-		_ = os.Remove(file.Name())
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	path := filepath.Join(dir, "export.cjs")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		cleanup()
 		return "", nil, fmt.Errorf("write Signal helper temp file: %w", err)
 	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(file.Name())
-		return "", nil, fmt.Errorf("close Signal helper temp file: %w", err)
-	}
-	return file.Name(), func() {
-		_ = os.Remove(file.Name())
-	}, nil
+	return path, cleanup, nil
 }
 
 func signalDesktopConversationID(raw signalDesktopConversationRow) string {

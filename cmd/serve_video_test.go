@@ -21,6 +21,12 @@ import (
 )
 
 func TestHTTPShutdownWaitsForVideoEncoder(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) { testHTTPShutdownWaitsForVideoEncoder(t, sig) })
+	}
+}
+
+func testHTTPShutdownWaitsForVideoEncoder(t *testing.T, sig syscall.Signal) {
 	bin, tmp := t.TempDir(), t.TempDir()
 	t.Setenv("PATH", bin)
 	t.Setenv("TMPDIR", tmp)
@@ -87,6 +93,15 @@ exec /bin/sleep 10
 		t.Fatalf("encoder PID %d not running before shutdown: %v", pid, err)
 	}
 	start := time.Now()
+	// If serve stopped listening for sig, this would end the test run.
+	if err := syscall.Kill(os.Getpid(), sig); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-shutdown:
+	case <-time.After(5 * time.Second):
+		t.Errorf("%v did not start the shutdown", sig)
+	}
 	stop()
 	// Check before waiting for the handler, or the test itself would do the join.
 	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {

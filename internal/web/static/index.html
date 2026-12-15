@@ -1651,8 +1651,7 @@ html, body {
   display: none;
 }
 
-.msg-media-loading a { color: var(--accent); }
-.msg-media-loading button {
+.msg-media-load-btn {
   padding: 6px 12px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--border);
@@ -1670,6 +1669,10 @@ html, body {
 .msg-media-load-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.msg-media > .msg-media-load-btn {
+  margin-top: 6px;
 }
 
 .msg-media-loading:not(.is-deferred) .msg-media-load-btn,
@@ -1857,8 +1860,13 @@ html, body {
   right: 12px;
 }
 
-.msg:has(.msg-reactions) {
+/* Keep pending-only rows out of layout, including observed group rows. */
+.msg:has(.reaction-pill:not(.reaction-pill-pending)) {
   margin-bottom: 18px;
+}
+
+.reaction-pill-pending {
+  opacity: 0.45;
 }
 
 .reaction-pill {
@@ -4142,6 +4150,17 @@ body::after {
   color: var(--accent-strong);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .chat-header-status.typing {
+    animation: typing-pulse 1.8s ease-in-out infinite;
+  }
+  /* Pulse the color, not opacity: an opacity animation creates a stacking
+     context that paints a long status over the header buttons. */
+  @keyframes typing-pulse {
+    50% { color: color-mix(in srgb, var(--accent-strong) 90%, transparent); }
+  }
+}
+
 .chat-header-source {
   display: flex;
   align-items: center;
@@ -6151,7 +6170,7 @@ body::after {
 
   .messages-area {
     padding-top: 4px;
-    padding-bottom: 4px;
+    padding-bottom: 12px;
   }
 
   .connection-banner {
@@ -6678,8 +6697,6 @@ body::after {
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
   let conversationsCommittedGeneration = 0;
-  let statusFetchGeneration = 0;
-  let statusCommittedGeneration = 0;
   let conversationsRefreshFailures = 0;
   let conversationsRetryUntil = 0;
   let outboxRefreshTimer = null;
@@ -7261,6 +7278,55 @@ body::after {
     if (!raw) return '';
     const head = raw.split('@')[0].trim();
     return head || raw;
+  }
+
+  // A WhatsApp JID's user part, without its agent or device:
+  // "15551234567:7@s.whatsapp.net" -> "15551234567".
+  function whatsAppJIDUser(jid) {
+    return String(jid || '').trim().split('@')[0].split(':')[0].split('.')[0];
+  }
+
+  // The digits of a phone number or a WhatsApp phone JID, and '' for anything
+  // else: a WhatsApp LID or a Signal UUID can hold the same digits as a number.
+  function reactionActorPhoneDigits(value) {
+    const raw = String(value || '').trim();
+    let user = raw;
+    if (raw.includes('@')) {
+      if (raw.split('@')[1].trim().toLowerCase() !== 's.whatsapp.net') return '';
+      user = whatsAppJIDUser(raw);
+    }
+    if (!/^\+?[\d\s().-]+$/.test(user)) return '';
+    const digits = user.replace(/\D+/g, '');
+    return digits.length >= 7 ? digits : '';
+  }
+
+  // Whether a reaction actor is the current account, by identity alone. A
+  // display name can't say: a contact may be saved as "You". Only the account
+  // on the conversation's own platform counts.
+  function reactionActorIsSelf(actorId, convo) {
+    const raw = String(actorId || '').trim();
+    if (!raw) return false;
+    if (raw.toLowerCase() === 'me') return true;
+    const phone = reactionActorPhoneDigits(raw);
+    const platform = sourcePlatformOf(convo);
+    if (platform === 'whatsapp') {
+      const mine = reactionActorPhoneDigits(whatsAppStatus && whatsAppStatus.account_jid);
+      if (phone && phone === mine) return true;
+    } else if (platform === 'signal') {
+      const account = String((signalStatus && signalStatus.account) || '').trim();
+      if (account && account.toLowerCase() === raw.toLowerCase()) return true;
+      if (phone && phone === reactionActorPhoneDigits(account)) return true;
+    }
+    const participants = conversationParticipants(convo).filter(Boolean);
+    // An exact participant ID decides before any number match.
+    const byId = participants.find(p => p.id && String(p.id).trim() === raw);
+    if (byId) return !!byId.is_me;
+    const byNumber = phone && participants.find(p => reactionActorPhoneDigits(p.number || p.id || '') === phone);
+    return !!(byNumber && byNumber.is_me);
+  }
+
+  function reactionHasSelfActor(reaction, convo) {
+    return Array.isArray(reaction?.actors) && reaction.actors.some(actor => reactionActorIsSelf(actor, convo));
   }
 
   // Resolve a single reaction actor identifier to a display name.
@@ -7854,9 +7920,11 @@ body::after {
       // resetting and looping every 2s.
       delete el.dataset.mediaRetries;
       delete el.dataset.mediaHeadOk;
-      delete el.dataset.mediaCompat;
     }
     el.style.display = '';
+    // A browser that can't decode the picture can still play the sound, and
+    // reports no error. The player stays, for a file that only has sound.
+    if (el.tagName === 'VIDEO' && !el.videoWidth) offerVideoConversion(el);
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) loader.remove();
@@ -7877,29 +7945,14 @@ body::after {
   const MEDIA_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 60000];
   const MEDIA_RETRY_MAX_DELAY_MS = 60000;
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
-  const VIDEO_CONVERSION_TIMEOUT_MS = (15 * 60 + 30) * 1000; // videoTimeout maximum plus 30 seconds
   const mediaRetriesInFlight = new WeakSet();
-  const mediaConvertControllers = new WeakMap();
-  const mediaConvertObservers = new WeakMap();
-  const mediaConvertedBlobURLs = new WeakMap();
-
-  function revokeConvertedMediaBlobURL(el) {
-    const url = el ? mediaConvertedBlobURLs.get(el) : '';
-    if (!url) return;
-    mediaConvertedBlobURLs.delete(el);
-    if (isFullscreenUsingBlobURL(url)) {
-      deferredRevokedFullscreenBlobURLs.add(url);
-    } else if (window.URL?.revokeObjectURL) {
-      URL.revokeObjectURL(url);
-    }
-  }
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
     if (label) label.textContent = text;
   }
 
-  function showMediaUnavailable(el, kind, convertSrc = '') {
+  function showMediaUnavailable(el, kind) {
     // Hide the browser's broken-image box; the loader says what happened.
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
@@ -7911,134 +7964,83 @@ body::after {
     const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
-    const prevObserver = mediaConvertObservers.get(loader);
-    if (prevObserver) {
-      prevObserver.disconnect();
-      mediaConvertObservers.delete(loader);
-    }
-    const prevController = mediaConvertControllers.get(loader);
-    if (prevController) {
-      prevController.abort();
-      mediaConvertControllers.delete(loader);
-    }
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
-    const isFullscreen = !!(el.closest && el.closest('.msg-image-fullscreen'));
-    const hasConvertedBlob = !isFullscreen && (
-      mediaConvertedBlobURLs.has(el)
-      || (kind === 'video' && el.src.startsWith('blob:') && (el.dataset.mediaSrc || '').startsWith('/api/'))
-    );
-    if (hasConvertedBlob) {
-      revokeConvertedMediaBlobURL(el);
-      if (el.getAttribute('src')?.startsWith('blob:') || el.src.startsWith('blob:')) {
-        el.removeAttribute('src');
-        el.load();
-      }
-      el.dataset.mediaConvertFailed = 'true';
+    setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    // A v2 store has said whether the file is there. A legacy store isn't asked.
+    if (kind === 'video' && (state.v2Primary === false || el.dataset.mediaHeadOk === 'true')) {
+      offerVideoConversion(el);
     }
-    if (isFullscreen || !convertSrc || state.v2Primary !== true) {
-      if (loader.querySelector('button') || loader.querySelector('a')) {
-        loader.innerHTML = '<span class="msg-media-loading-text" role="status"></span>';
-        loader.onclick = null;
-      }
-      const message = kind === 'video' ? 'Video unavailable' : 'Image unavailable';
-      setMediaLoaderLabel(loader, message);
-      return;
-    }
-    loader.innerHTML = '<span class="msg-media-loading-text" role="status">Video unavailable</span><button type="button">Convert to play</button><a download>Download original</a>';
-    loader.onclick = event => event.stopPropagation();
-    const [label, button, link] = loader.children;
-    link.href = mediaDownloadURL(convertSrc);
-    const controller = new AbortController();
-    mediaConvertControllers.set(loader, controller);
-    let objectURL;
-    let observer;
-    const clearConversion = () => {
-      if (observer) observer.disconnect();
-      if (mediaConvertObservers.get(loader) === observer) mediaConvertObservers.delete(loader);
-      if (mediaConvertControllers.get(loader) === controller) mediaConvertControllers.delete(loader);
-    };
-    observer = new MutationObserver(() => {
-      if (el.isConnected || isFullscreenUsingBlobURL(objectURL)) return;
-      clearConversion();
-      controller.abort();
-      if (objectURL) revokeConvertedMediaBlobURL(el);
-    });
-    mediaConvertObservers.set(loader, observer);
-    const fail = () => {
-      clearConversion();
-      el.dataset.mediaConvertFailed = 'true';
-      button.remove();
-      label.textContent = "Couldn't convert this video.";
-    };
-    if (hasConvertedBlob || el.dataset.mediaConvertFailed === 'true') return fail();
-    button.onclick = async () => {
-      if (state.v2Primary !== true) {
-        clearConversion();
-        showMediaUnavailable(el, kind);
-        return;
-      }
-      button.disabled = true;
-      label.textContent = 'Converting…';
-      const url = convertSrc + (convertSrc.includes('?') ? '&' : '?') + 'compat=h264';
-      observer.observe(document.body, { childList: true, subtree: true });
-      const timer = setTimeout(() => controller.abort(), VIDEO_CONVERSION_TIMEOUT_MS);
-      try {
-        const response = await fetch(url, { signal: controller.signal });
-        if (!el.isConnected || state.v2Primary !== true) {
-          if (response.body && typeof response.body.cancel === 'function') {
-            response.body.cancel().catch(() => {});
-          }
-          clearConversion();
-          if (el.isConnected) showMediaUnavailable(el, kind);
-          return;
-        }
-        if (response.status === 503) {
-          if (response.body && typeof response.body.cancel === 'function') {
-            response.body.cancel().catch(() => {});
-          }
-          button.disabled = false;
-          return setMediaLoaderLabel(loader, 'Another video is converting. Try again in a moment.');
-        }
-        if (response.status !== 200 || response.headers.get('X-Media-Converted') !== 'h264') {
-          if (response.body && typeof response.body.cancel === 'function') {
-            response.body.cancel().catch(() => {});
-          }
-          return fail();
-        }
-        const blob = await response.blob();
-        if (!el.isConnected || state.v2Primary !== true) {
-          clearConversion();
-          return;
-        }
-        objectURL = URL.createObjectURL(blob);
-        mediaConvertedBlobURLs.set(el, objectURL);
-        el.src = objectURL;
-        delete el.dataset.mediaFailed;
-        el.play().catch(() => {});
-      } catch {
-        if (mediaConvertControllers.get(loader) === controller) fail();
-        else clearConversion();
-      }
-      finally { clearTimeout(timer); }
-    };
   }
 
-  function syncMediaConversionAvailability() {
-    if (!$messagesArea) return;
-    $messagesArea.querySelectorAll('.msg-media video[data-media-failed="true"]').forEach((el) => {
-      const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
-      if (state.v2Primary === true && el.dataset.mediaConvertFailed === 'true' && src.startsWith('/api/')) {
-        showMediaUnavailable(el, 'video', src);
-        return;
-      }
-      const canConvert = state.v2Primary === true
-        && src.startsWith('/api/')
-        && el.dataset.mediaHeadOk === 'true'
-        && el.dataset.mediaCompat === 'h264'
-        && !el.src.startsWith('blob:');
-      showMediaUnavailable(el, 'video', canConvert ? src : '');
+  const CONVERT_BUTTON = '.msg-media > .msg-media-load-btn';
+
+  // Some videos play in this browser only after the server converts them, such
+  // as H.265 from a phone. That happens on request, in the fullscreen viewer,
+  // so nothing in the thread has to survive a redraw.
+  function offerVideoConversion(el) {
+    const media = el.closest('.msg-media');
+    const src = el.dataset.mediaSrc || '';
+    if (!media || !src.startsWith('/api/media/') || media.querySelector(CONVERT_BUTTON)) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-media-load-btn';
+    button.textContent = 'Convert to play';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      el.pause();
+      showFullscreen(src, 'video', {
+        convert: true,
+        downloadSrc: el.dataset.downloadSrc || '',
+        filename: el.dataset.downloadFilename || '',
+        loop: el.classList.contains('msg-gif-video'),
+        triggerEl: button,
+        fromKeyboard: event.detail === 0,
+      });
     });
+    media.appendChild(button);
+  }
+
+  const VIDEO_CONVERSION_ERRORS = {
+    404: 'Video unavailable',
+    410: 'Video unavailable',
+    413: 'This video is too big to convert.',
+    501: 'Converting needs ffmpeg on the computer that runs OpenMessage.',
+    503: "This video can't be converted right now. Try again in a moment.",
+  };
+
+  // Converts src and plays the result in video, a player in the fullscreen
+  // viewer. Returns a function that ends the request and frees the result.
+  function loadConvertedVideo(video, src) {
+    delete video.dataset.mediaSrc; // A failed result must not retry the original.
+    video.style.display = 'none';
+    const loader = ensureMediaLoader(video, 'video');
+    loader.setAttribute('role', 'status');
+    loader.classList.add('show-label');
+    setMediaLoaderLabel(loader, 'Converting video...');
+    const controller = new AbortController();
+    let url = '';
+    (async () => {
+      let status = 0;
+      try {
+        const response = await fetch(`${src}${src.includes('?') ? '&' : '?'}compat=h264`, { signal: controller.signal });
+        status = response.status;
+        if (status !== 200 || response.headers.get('X-Media-Converted') !== 'h264') throw new Error(`HTTP ${status}`);
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        video.src = url;
+      } catch (_) {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        loader.classList.add('is-error');
+        setMediaLoaderLabel(loader, VIDEO_CONVERSION_ERRORS[status] || "Couldn't convert this video.");
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -8053,21 +8055,14 @@ body::after {
       response = await fetch(src, { method: 'HEAD', cache: 'no-store' });
     } catch (_) {
       delete el.dataset.mediaHeadOk;
-      delete el.dataset.mediaCompat;
       return backoff;
     }
     if (response.ok) {
-      if (response.headers.get('X-Media-Compat') === 'h264') {
-        el.dataset.mediaCompat = 'h264';
-      } else {
-        delete el.dataset.mediaCompat;
-      }
       if (el.dataset.mediaHeadOk === 'true') return -1;
       el.dataset.mediaHeadOk = 'true';
       return backoff;
     }
     delete el.dataset.mediaHeadOk;
-    delete el.dataset.mediaCompat;
     if (!MEDIA_RETRYABLE_STATUSES.has(response.status)) return -1;
     const retryAfterSeconds = Number(response.headers.get('Retry-After'));
     if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
@@ -8086,10 +8081,8 @@ body::after {
     // The error event can reach this twice (a hydrated listener per element
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
+    el.closest('.msg-media')?.querySelector(CONVERT_BUTTON)?.remove();
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
-    if (kind === 'video' && src.startsWith('/api/') && el.src.startsWith('blob:')) {
-      return showMediaUnavailable(el, kind, el.closest && el.closest('.msg-image-fullscreen') ? '' : src);
-    }
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
       showMediaUnavailable(el, kind);
@@ -8108,11 +8101,7 @@ body::after {
     const delay = await mediaRetryDelayMs(el, src, attempt);
     if (delay < 0) {
       mediaRetriesInFlight.delete(el);
-      const canConvert = kind === 'video'
-        && state.v2Primary === true
-        && el.dataset.mediaHeadOk === 'true'
-        && el.dataset.mediaCompat === 'h264';
-      showMediaUnavailable(el, kind, canConvert ? src : '');
+      showMediaUnavailable(el, kind);
       return;
     }
     setTimeout(() => {
@@ -10291,6 +10280,10 @@ body::after {
     }
   }
 
+  function clearAllTyping() {
+    for (const id of typingStateByConversation.keys()) clearTypingState(id);
+  }
+
   function setTypingState(conversationID, typing, senderName, senderNumber) {
     if (!conversationID) return;
     clearTypingTimer(conversationID);
@@ -10683,6 +10676,111 @@ body::after {
     ta.remove();
   }
 
+  async function imageBlobToPng(blob) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          const width = bitmap.width || 0;
+          const height = bitmap.height || 0;
+          if (!width || !height) {
+            throw new Error('Could not decode image.');
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Could not prepare image canvas.');
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise((resolve, reject) => {
+            canvas.toBlob((result) => {
+              if (result) resolve(result);
+              else reject(new Error('Could not encode image for clipboard.'));
+            }, 'image/png');
+          });
+        } finally {
+          if (typeof bitmap.close === 'function') bitmap.close();
+        }
+      } catch (err) {
+        if (err && err.message && (err.message.includes('Could not encode') || err.message.includes('Could not prepare'))) {
+          throw err;
+        }
+        // Fall through to <img> decoding for formats createImageBitmap cannot decode (e.g. SVG).
+      }
+    }
+
+    const objectURL = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = 'sync';
+      await new Promise((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Could not decode image.'));
+        img.src = objectURL;
+      });
+      const width = img.naturalWidth || img.width || 0;
+      const height = img.naturalHeight || img.height || 0;
+      if (!width || !height) {
+        throw new Error('Could not decode image.');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Could not prepare image canvas.');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error('Could not encode image for clipboard.'));
+        }, 'image/png');
+      });
+    } finally {
+      URL.revokeObjectURL(objectURL);
+    }
+  }
+
+  async function copyImageToClipboard(source, fallbackMimeType = '') {
+    const isBlobSource = source instanceof Blob;
+    const isLazyBlobSource = typeof source === 'function';
+    const imageSrc = (isBlobSource || isLazyBlobSource) ? '' : String(source || '').trim();
+    if (!isBlobSource && !isLazyBlobSource && !imageSrc) {
+      throw new Error('Image unavailable.');
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem !== 'function') {
+      throw new Error('Copying images to the clipboard is not supported in this browser.');
+    }
+    // Pass a Promise<Blob> to ClipboardItem so clipboard.write() is invoked
+    // synchronously inside the user's click gesture (required by WebKit/Safari).
+    const pngBlobPromise = (async () => {
+      let blob;
+      if (isBlobSource) {
+        blob = source;
+      } else if (isLazyBlobSource) {
+        blob = await source();
+      } else {
+        const response = await fetch(imageSrc);
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        blob = await response.blob();
+      }
+      if (!(blob instanceof Blob) || blob.size <= 0) {
+        throw new Error('Image unavailable.');
+      }
+      const mime = String(blob.type || fallbackMimeType || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/png') {
+        return blob;
+      }
+      return await imageBlobToPng(blob);
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlobPromise })]);
+  }
+
   async function launchGooglePairing() {
     const nativeBridge = nativeAppBridge();
     if (nativeBridge && typeof nativeBridge.startGooglePairing === 'function') {
@@ -10896,6 +10994,11 @@ body::after {
         label: `Download ${downloadInfo.kind}`,
         action: 'download-media',
         disabled: !downloadInfo.canDownload,
+      } : null,
+      downloadInfo.isVisualMedia && downloadInfo.kind === 'image' ? {
+        label: 'Copy image',
+        action: 'copy-image',
+        disabled: !downloadInfo.canDownload || loadUnavailable,
       } : null,
       {
         label: 'Copy text',
@@ -12186,6 +12289,7 @@ body::after {
   // delivers an event again (noteStreamHealthy).
   let streamBackoffAttempts = 0;
   function scheduleStreamReconnect(reason, delay) {
+    clearAllTyping();
     if (streamReconnectTimer) return;
     if (delay === undefined) {
       const backoff = STREAM_RECONNECT_DELAY_MS * Math.pow(2, Math.min(streamBackoffAttempts, 4));
@@ -12603,6 +12707,9 @@ body::after {
   let lastRenderedWindowEnd = 0;
 
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
+    for (const pending of pendingReactions.values()) {
+      if (pending.conversationId !== activeConvoId) removePendingReaction(pending, false);
+    }
     activeThreadToken += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
@@ -13290,22 +13397,6 @@ body::after {
       failedQueuedSend: isFailedQueuedSend(message),
     };
 
-    const { isLastFromSender: _omitLastFromSender, senderAvatarSig: _omitSenderAvatarSig, ...nonAvatarContent } = content;
-    const nonAvatarStructural = {
-      ...structural,
-      content: nonAvatarContent,
-    };
-    const attachmentSignature = JSON.stringify({
-      hasAttachment,
-      mediaID: structural.mediaID,
-      mimeType: structural.mimeType,
-      mediaVersion: structural.mediaVersion,
-      mediaUnavailable: structural.mediaUnavailable,
-      mediaSrc: structural.mediaSrc,
-      pendingAttachment: structural.pendingAttachment,
-      isGifVideo: isGifVideoAttachment(structural.mimeType, content.body),
-    });
-
     return {
       content,
       structural,
@@ -13313,35 +13404,93 @@ body::after {
       senderAvatarProps,
       contentSignature: JSON.stringify(content),
       structureSignature: JSON.stringify(structural),
-      nonAvatarStructureSignature: JSON.stringify(nonAvatarStructural),
-      attachmentSignature,
       renderSignature: JSON.stringify([structural, patchable]),
     };
-  }
-
-  function isGifVideoAttachment(mimeType, body) {
-    const mime = String(mimeType || '').toLowerCase();
-    return mime.startsWith('video/') && (mime.includes('gif=1') || String(body || '').trim() === '[GIF]');
   }
 
   function isFailedQueuedSend(message) {
     return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
   }
 
-  function messageReactionsInnerHTML(message) {
-    if (!message || !message.Reactions) return '';
+  const pendingReactions = new Map();
+
+  function storedReactions(message) {
+    if (!message?.Reactions) return [];
     try {
       const reactions = JSON.parse(message.Reactions);
-      if (!Array.isArray(reactions) || reactions.length === 0) return '';
-      return reactions.map(r => {
-        const count = Number(r.count) || 0;
+      return Array.isArray(reactions) ? reactions : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function reactionCount(reaction) {
+    return Number(reaction?.count) || 0;
+  }
+
+  function showPendingReaction(conversationId, messageId, emoji) {
+    const el = messageElementByID(messageId);
+    if (!el?._renderedMessage) return;
+    const reaction = storedReactions(el._renderedMessage).find(r => r?.emoji === emoji);
+    if (reactionHasSelfActor(reaction, activeConversation)) {
+      removePendingReaction(pendingReactions.get(messageId));
+      return;
+    }
+    const baseline = reactionCount(reaction);
+    const pending = { conversationId, messageId, emoji, baseline, expiresAt: Date.now() + 20_000 };
+    clearTimeout(pendingReactions.get(messageId)?.timer);
+    pendingReactions.set(messageId, pending);
+    pending.timer = setTimeout(() => removePendingReaction(pending), pending.expiresAt - Date.now());
+    patchMessageReactions(el);
+    return pending;
+  }
+
+  function removePendingReaction(pending, patch = true) {
+    if (!pending || pendingReactions.get(pending.messageId) !== pending) return;
+    clearTimeout(pending.timer);
+    pendingReactions.delete(pending.messageId);
+    if (patch) patchMessageReactions(messageElementByID(pending.messageId));
+  }
+
+  // A suspended page can resume with a timer whose countdown paused. Drop what
+  // has expired and re-arm the rest from their deadline.
+  function expirePendingReactions() {
+    for (const pending of [...pendingReactions.values()]) {
+      const left = pending.expiresAt - Date.now();
+      if (left <= 0) {
+        removePendingReaction(pending);
+      } else {
+        clearTimeout(pending.timer);
+        pending.timer = setTimeout(() => removePendingReaction(pending), left);
+      }
+    }
+  }
+  window.addEventListener('pageshow', expirePendingReactions);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') expirePendingReactions();
+  });
+
+  function messageReactionsInnerHTML(message) {
+    const reactions = storedReactions(message);
+    let html = '';
+    try {
+      html = reactions.map(r => {
+        const count = reactionCount(r);
         const emoji = escapeHtml(r.emoji || '');
         const tip = escapeHtml(reactionTooltip(r, activeConversation));
         return `<span class="reaction-pill" title="${tip}">${emoji}<span class="reaction-count">${count > 1 ? count : ''}</span></span>`;
       }).join('');
-    } catch (e) {
-      return '';
+    } catch {}
+    const pending = pendingReactions.get(messageIDString(message));
+    if (pending) {
+      const reaction = reactions.find(r => r?.emoji === pending.emoji);
+      if (reactionCount(reaction) > pending.baseline || reactionHasSelfActor(reaction, activeConversation) || Date.now() >= pending.expiresAt) {
+        removePendingReaction(pending, false);
+      } else {
+        html += `<span class="reaction-pill reaction-pill-pending" title="Sending…">${escapeHtml(pending.emoji)}</span>`;
+      }
     }
+    return html;
   }
 
   function messageTimeInnerHTML(message) {
@@ -13377,61 +13526,10 @@ body::after {
     return button;
   }
 
-  function hasPreservableCompatVideo(existing, model) {
-    if (!existing || !model || model.structural.pendingAttachment) return false;
-    if ((existing.dataset.msgAttachmentSignature || '') !== model.attachmentSignature) return false;
-    const video = existing.querySelector('.msg-media video');
-    if (!video) return false;
-    const loader = mediaLoaderFor(video);
-    return video.dataset.mediaFailed === 'true'
-      || video.src.startsWith('blob:')
-      || mediaRetriesInFlight.has(video)
-      || (!!loader && mediaConvertControllers.has(loader));
-  }
-
-  function rebuildThreadMessagePreservingCompatVideo(existing, message, context, model) {
-    const nextNode = buildThreadMessageNode(message, context, model);
-    if (!hasPreservableCompatVideo(existing, model)) {
-      return nextNode;
-    }
-    const oldMsg = existing.classList.contains('msg') ? existing : existing.querySelector(':scope > .msg');
-    const newMsg = nextNode.classList.contains('msg') ? nextNode : nextNode.querySelector(':scope > .msg');
-    const oldMedia = oldMsg ? oldMsg.querySelector(':scope > .msg-media') : null;
-    const newMedia = newMsg ? newMsg.querySelector(':scope > .msg-media') : null;
-    if (!oldMedia || !newMedia) {
-      return nextNode;
-    }
-    const oldVideo = oldMedia.querySelector(':scope > video');
-    const newVideo = newMedia.querySelector(':scope > video');
-    if (oldVideo && newVideo && newVideo.dataset.downloadFilename) {
-      oldVideo.dataset.downloadFilename = newVideo.dataset.downloadFilename;
-    }
-    newMedia.replaceWith(oldMedia);
-    syncMessageDownloadActionState(newMsg, message);
-    return nextNode;
-  }
-
   function updateThreadMessageNode(existing, message, context, model = threadMessageRenderModel(message, context)) {
     const structureSig = model.structureSignature;
-    const canPatchAvatarOnly = !!(existing
-      && existing.classList.contains('msg-row')
-      && model.content.showGroupRow
-      && (existing.dataset.msgNonAvatarStructureSignature || '') === model.nonAvatarStructureSignature
-      && hasPreservableCompatVideo(existing, model));
-    if (!existing || (existing.dataset.msgStructureSignature !== structureSig && !canPatchAvatarOnly)) {
+    if (!existing || existing.dataset.msgStructureSignature !== structureSig) {
       return null;
-    }
-    if (canPatchAvatarOnly && existing.dataset.msgStructureSignature !== structureSig) {
-      const avatarDiv = existing.querySelector(':scope > .msg-avatar');
-      if (avatarDiv) {
-        avatarDiv.classList.toggle('avatar-hidden', !model.content.isLastFromSender);
-        if ((existing.dataset.msgSenderAvatarSig || '') !== model.content.senderAvatarSig) {
-          renderAvatarElement(avatarDiv, model.senderAvatarProps);
-        }
-      }
-      existing.dataset.msgStructureSignature = structureSig;
-      existing.dataset.msgContentSignature = model.contentSignature;
-      existing.dataset.msgSenderAvatarSig = model.content.senderAvatarSig;
     }
     const msgEl = existing.classList.contains('msg') ? existing : existing.querySelector(':scope > .msg');
     if (!msgEl) return null;
@@ -13460,23 +13558,7 @@ body::after {
       }
     }
 
-    const reactionsHTML = messageReactionsInnerHTML(message);
-    if (reactionsHTML !== (msgEl.dataset.lastReactionsHtml || '')) {
-      const existingReactionsEl = msgEl.querySelector(':scope > .msg-reactions');
-      if (reactionsHTML) {
-        if (existingReactionsEl) {
-          existingReactionsEl.innerHTML = reactionsHTML;
-        } else {
-          const reactionsEl = document.createElement('div');
-          reactionsEl.className = 'msg-reactions';
-          reactionsEl.innerHTML = reactionsHTML;
-          msgEl.insertBefore(reactionsEl, timeEl);
-        }
-      } else if (existingReactionsEl) {
-        existingReactionsEl.remove();
-      }
-      msgEl.dataset.lastReactionsHtml = reactionsHTML;
-    }
+    patchMessageReactions(msgEl);
 
     const nextTimeHTML = messageTimeInnerHTML(message);
     if (nextTimeHTML !== (timeEl.dataset.lastTimeHtml || '')) {
@@ -13506,6 +13588,24 @@ body::after {
     syncMessageDownloadActionState(msgEl, message);
 
     return existing;
+  }
+
+  function patchMessageReactions(msgEl) {
+    if (!msgEl) return;
+    const html = messageReactionsInnerHTML(msgEl._renderedMessage);
+    if (html === (msgEl.dataset.lastReactionsHtml || '')) return;
+    let row = msgEl.querySelector(':scope > .msg-reactions');
+    if (html) {
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'msg-reactions';
+        msgEl.insertBefore(row, msgEl.querySelector(':scope > .msg-time'));
+      }
+      row.innerHTML = html;
+    } else {
+      row?.remove();
+    }
+    msgEl.dataset.lastReactionsHtml = html;
   }
 
   function buildThreadMessageNode(message, context, model = threadMessageRenderModel(message, context)) {
@@ -13558,7 +13658,7 @@ body::after {
         }
         html += `</div>`;
       } else if (hasMediaID && isVideo && mediaSrc) {
-        const isGifVideo = isGifVideoAttachment(mimeType, content.body);
+        const isGifVideo = mimeType.includes('gif=1') || String(content.body || '').trim() === '[GIF]';
         const eagerVideo = !!patchable.pendingSend || isGifVideo;
         const fsDownloadSrcAttr = downloadInfo.canDownload ? escapeHtml(mediaSrc) : '';
         html += `<div class="msg-media">`;
@@ -13718,14 +13818,11 @@ body::after {
       });
     });
 
-    const { contentSignature: contentSig, structureSignature: structureSig, nonAvatarStructureSignature: nonAvatarStructureSig, attachmentSignature: attachmentSig } = model;
+    const { contentSignature: contentSig, structureSignature: structureSig } = model;
     if (content.showGroupRow) {
       const row = document.createElement('div');
       row.className = 'msg-row received';
       row.dataset.msgStructureSignature = structureSig;
-      row.dataset.msgNonAvatarStructureSignature = nonAvatarStructureSig;
-      row.dataset.msgAttachmentSignature = attachmentSig;
-      row.dataset.msgSenderAvatarSig = content.senderAvatarSig;
       row.dataset.msgContentSignature = contentSig;
       const avatarDiv = document.createElement('div');
       avatarDiv.className = 'msg-avatar' + (content.isLastFromSender ? '' : ' avatar-hidden');
@@ -13735,8 +13832,6 @@ body::after {
       return row;
     }
     el.dataset.msgStructureSignature = structureSig;
-    el.dataset.msgNonAvatarStructureSignature = nonAvatarStructureSig;
-    el.dataset.msgAttachmentSignature = attachmentSig;
     el.dataset.msgContentSignature = contentSig;
     return el;
   }
@@ -13798,8 +13893,7 @@ body::after {
         structureSignature: model.structureSignature,
         contentSignature: model.contentSignature,
         create: () => buildThreadMessageNode(message, context, model),
-        update: (existing) => updateThreadMessageNode(existing, message, context, model)
-          || rebuildThreadMessagePreservingCompatVideo(existing, message, context, model),
+        update: (existing) => updateThreadMessageNode(existing, message, context, model),
       });
     });
 
@@ -14777,15 +14871,10 @@ body::after {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      requestAnimationFrame(() => {
-        const el = messageElementByID(messageID);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.style.outline = '2px solid var(--accent)';
-          setTimeout(() => { el.style.outline = ''; }, 1500);
-        }
-      });
       showThreadFeedback('Showing thread search result.');
+      requestAnimationFrame(() => {
+        if (threadToken === activeThreadToken) scrollToMessage(messageID);
+      });
     } catch (err) {
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
@@ -18342,7 +18431,8 @@ body::after {
   }
 
   async function checkStatus() {
-    const fetchGeneration = ++statusFetchGeneration;
+    const wasWAConnected = !!whatsAppStatus.connected;
+    const wasSignalConnected = !!signalStatus.connected;
     const refreshActiveThreadForStatusChange = () => {
       refreshComposeRouteUI();
       if (activeConvoId && loadedMessages.length) {
@@ -18351,12 +18441,6 @@ body::after {
     };
     try {
       const status = await fetchJSON('/api/status');
-      if (fetchGeneration <= statusCommittedGeneration) {
-        return;
-      }
-      statusCommittedGeneration = fetchGeneration;
-      const wasWAConnected = !!whatsAppStatus.connected;
-      const wasSignalConnected = !!signalStatus.connected;
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
       const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
       const signalCaps = status.capabilities && status.capabilities.signal ? status.capabilities.signal : null;
@@ -18383,18 +18467,10 @@ body::after {
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
-        if (v2PrimaryChanged) {
-          syncOutboxMode();
-          syncMediaConversionAvailability();
-        }
+        if (v2PrimaryChanged) syncOutboxMode();
         refreshActiveThreadForStatusChange();
       }
     } catch {
-      if (fetchGeneration < statusFetchGeneration || fetchGeneration <= statusCommittedGeneration) {
-        return;
-      }
-      const wasWAConnected = !!whatsAppStatus.connected;
-      const wasSignalConnected = !!signalStatus.connected;
       browserOnline = browserReportsOnline();
       applyAppStatus({ connected: false });
       const activePlatform = sourcePlatformOf(activeConversation);
@@ -18506,6 +18582,7 @@ body::after {
     };
 
     source.onopen = () => {
+      clearAllTyping();
       markHealthy();
       refreshFromStreamReconnect();
     };
@@ -18666,6 +18743,7 @@ body::after {
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
     unresolvedReactionKeys.set(intent, key);
+    const pending = showPendingReaction(conversationId, messageId, emoji);
     let response;
     try {
       response = await fetch(API + '/api/react', {
@@ -18680,6 +18758,7 @@ body::after {
         }),
       });
     } catch (err) {
+      removePendingReaction(pending);
       // The request may have reached the app and been stored: don't call it
       // unsent. The key stays, so another tap replays this reaction.
       showThreadFeedback("Couldn't confirm the reaction reached the app. Check the outbox; tapping it again won't send it twice.", 'send');
@@ -18691,15 +18770,19 @@ body::after {
     // tap is a new reaction.
     unresolvedReactionKeys.delete(intent);
     try {
+      if (!response.ok) removePendingReaction(pending);
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
       if (response.status === 202 || (result && result.queued)) {
         showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         scheduleOutboxRefresh(0);
+      } else if (result === null || result.success === false) {
+        removePendingReaction(pending);
       }
       // Reload to see updated reactions
       if (conversationId) await loadMessages(conversationId, {poll: true});
     } catch (err) {
+      removePendingReaction(pending);
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
     }
@@ -18831,9 +18914,8 @@ body::after {
             return;
           }
           if (action === 'view-fullscreen') {
-            const msgEl = resolveLiveThreadMessageEl(context.msgEl || null, message);
-            const currentMessage = (msgEl && msgEl._renderedMessage) || message;
-            const info = messageMediaDownloadInfo(currentMessage, msgEl);
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
             const activeMediaEl = msgEl ? msgEl.querySelector('.msg-media img, .msg-media video') : null;
             if (info.isVisualMedia && activeMediaEl && openMediaElementFullscreen(activeMediaEl, {
               downloadSrc: info.canDownload ? info.src : '',
@@ -18841,9 +18923,7 @@ body::after {
             })) {
               return;
             }
-            const previewSrc = (activeMediaEl && (activeMediaEl.currentSrc || activeMediaEl.src || activeMediaEl.dataset.mediaSrc))
-              || (msgEl ? info.src : '')
-              || (currentMessage._pendingSend ? currentMessage._pendingFileURL : '');
+            const previewSrc = (activeMediaEl && (activeMediaEl.currentSrc || activeMediaEl.src || activeMediaEl.dataset.mediaSrc)) || info.src || (message._pendingSend ? message._pendingFileURL : '');
             if (previewSrc && info.isVisualMedia) {
               showFullscreen(previewSrc, info.kind, {
                 downloadSrc: info.canDownload ? info.src : '',
@@ -18855,10 +18935,22 @@ body::after {
             return;
           }
           if (action === 'download-media') {
-            const msgEl = resolveLiveThreadMessageEl(context.msgEl || null, message);
-            if (msgEl) {
-              triggerMessageMediaDownload((msgEl && msgEl._renderedMessage) || message, msgEl);
+            triggerMessageMediaDownload(message, context.msgEl || null);
+            return;
+          }
+          if (action === 'copy-image') {
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
+            if (!info.canDownload || !info.src) {
+              throw new Error(info.reason || 'Image unavailable.');
             }
+            // Read queued media files directly from pendingSendFiles/IndexedDB instead of
+            // fetching blob: URLs, which CSP connect-src 'self' blocks.
+            const source = (message._pendingSend && message._pendingSendItem && message._pendingSendItem.type === 'media')
+              ? () => pendingSendFile(message._pendingSendItem)
+              : info.src;
+            await copyImageToClipboard(source, message.MimeType || '');
+            showThreadFeedback('Image copied.');
             return;
           }
           if (action === 'copy-message') {
@@ -19027,11 +19119,27 @@ body::after {
 
   window.scrollToMessage = function(msgId) {
     const el = messageElementByID(msgId);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.style.outline = '2px solid var(--accent)';
-      setTimeout(() => { el.style.outline = ''; }, 1500);
+    if (!el) return false;
+    // Jump at once. A smooth scroll's early events near the top start an
+    // older-page load whose anchor then pulls the view back to the top.
+    el.classList.add('no-anim');
+    el.closest('.msg-row')?.classList.add('no-anim');
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    // Cancel any queued bottom-follow frame and settle follow from the jump's
+    // landing position (the instant scroll event can land inside a 180 ms hold
+    // or fire without pointer scroll intent).
+    if (pendingBottomScrollFrame) {
+      cancelAnimationFrame(pendingBottomScrollFrame);
+      pendingBottomScrollFrame = 0;
     }
+    if (threadSearchMode === 'centered') {
+      threadShouldFollowBottom = false;
+    } else {
+      syncThreadBottomFollowState();
+    }
+    el.style.outline = '2px solid var(--accent)';
+    setTimeout(() => { el.style.outline = ''; }, 1500);
+    return true;
   };
 
   // ─── Fullscreen Media Viewer ───
@@ -19227,20 +19335,13 @@ body::after {
   function mediaTriggerSelector(mediaEl) {
     if (!mediaEl) return '';
     if (mediaEl.tagName === 'IMG') return '.msg-media img';
+    if (mediaEl.tagName === 'BUTTON') return CONVERT_BUTTON;
     if (mediaEl.tagName === 'VIDEO') {
       return mediaEl.classList.contains('msg-gif-video')
         ? '.msg-media video.msg-gif-video'
         : '.msg-media video:not(.msg-gif-video)';
     }
     return '';
-  }
-
-  function resolveLiveThreadMessageEl(msgEl, message = null) {
-    if (msgEl && msgEl.isConnected) return msgEl;
-    const msgID = (msgEl && msgEl.dataset && msgEl.dataset.msgId) || messageIDString(message);
-    if (!msgID || !$messagesArea) return null;
-    return Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
-      .find((node) => node.dataset.msgId === msgID) || null;
   }
 
   function resolveFullscreenTriggerEl(overlay) {
@@ -19251,7 +19352,9 @@ body::after {
     const liveMsg = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
       .find((node) => node.dataset.msgId === overlay._triggerMsgID);
     if (!liveMsg) return direct;
-    return liveMsg.querySelector(overlay._triggerSelector) || direct;
+    const live = liveMsg.querySelector(overlay._triggerSelector);
+    // The video may play by now, and then there is no button to convert it.
+    return live || (direct && direct.tagName === 'BUTTON' && liveMsg.querySelector('.msg-media video')) || direct;
   }
 
   function openMediaElementFullscreen(mediaEl, extraOptions = {}) {
@@ -19401,7 +19504,9 @@ body::after {
     const vid = overlay.querySelector('video');
     const triggerEl = resolveFullscreenTriggerEl(overlay);
     if (vid) {
-      const syncTime = (vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
+      // A converted video leaves the original's place alone.
+      const isOriginal = !!(overlay._triggerEl && overlay._triggerEl.tagName === 'VIDEO');
+      const syncTime = (isOriginal && vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
       const applyInlineVideoSync = (targetVideo) => {
         if (!targetVideo || !targetVideo.isConnected || syncTime === null) return;
         try {
@@ -19927,7 +20032,8 @@ body::after {
       onReady: syncFullscreenMedia,
       onError: syncFullscreenMedia,
     });
-    mediaEl.src = src;
+    const convert = !!(options && options.convert);
+    if (!convert) mediaEl.src = src;
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -19973,6 +20079,7 @@ body::after {
     overlay.appendChild(mediaEl);
     overlay.appendChild(closeBtn);
     overlay.appendChild(downloadBtn);
+    const stopConversion = convert ? loadConvertedVideo(mediaEl, src) : null;
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
     overlay.appendChild(focusEndSentinel);
 
@@ -20015,6 +20122,7 @@ body::after {
         shouldSkipVideoToggle.cleanup();
       }
       if (imageZoom) imageZoom.cleanup();
+      if (stopConversion) stopConversion();
     };
     document.body.appendChild(overlay);
     syncFullscreenMedia();

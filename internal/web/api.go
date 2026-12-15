@@ -4340,10 +4340,8 @@ func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeek
 		_, _ = io.Copy(w, rs)
 		return
 	}
-	canConvert := r.Pattern == "/api/media/" &&
-		strings.HasPrefix(w.Header().Get("Content-Type"), "video/") &&
-		!requestForcesDownload(r)
-	if canConvert && r.Method == http.MethodGet && r.URL.Query().Get("compat") == "h264" {
+	if r.Method == http.MethodGet && r.Pattern == "/api/media/" && r.URL.Query().Get("compat") == "h264" &&
+		strings.HasPrefix(w.Header().Get("Content-Type"), "video/") && !requestForcesDownload(r) {
 		if err := convertVideo(w, r, rs); errors.Is(err, exec.ErrNotFound) {
 			httpError(w, "ffmpeg unavailable", 501)
 		} else if err != nil {
@@ -4351,9 +4349,6 @@ func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeek
 			httpError(w, "video conversion failed", 500)
 		}
 		return
-	}
-	if canConvert && (r.Method == http.MethodHead || r.Method == http.MethodGet) {
-		w.Header().Set("X-Media-Compat", "h264")
 	}
 	req := prepareMediaRangeRequest(r, rs, size)
 	http.ServeContent(w, req, "", time.Time{}, rs)

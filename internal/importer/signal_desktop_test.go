@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -109,15 +110,16 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 		writeSignalDesktopHelperFn = originalWriteHelper
 	}()
 
-	runSignalDesktopHelper = func(_ context.Context, helperPath, nodePath string, args ...string) ([]byte, error) {
+	runSignalDesktopHelper = func(_ context.Context, helperPath, nodePath, sqlKey string, args ...string) ([]byte, error) {
 		if helperPath != "/tmp/helper.cjs" {
 			t.Fatalf("helperPath = %q", helperPath)
 		}
 		if nodePath != "/usr/bin/node" {
 			t.Fatalf("nodePath = %q", nodePath)
 		}
-		if len(args) < 4 {
-			t.Fatalf("expected helper args, got %v", args)
+		want := []string{filepath.Join(supportDir, "sql", "db.sqlite"), "/tmp/addon.node", "0"}
+		if sqlKey != "deadbeef" || !slices.Equal(args, want) {
+			t.Fatalf("sqlKey = %q, args = %q; want deadbeef and %q", sqlKey, args, want)
 		}
 		return raw, nil
 	}
@@ -251,5 +253,89 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	incomingAfter, err := store.GetMessageByID(incomingID)
 	if err != nil || incomingAfter == nil || incomingAfter.Body != "edited incoming body" || !incomingAfter.Edited {
 		t.Fatalf("incomingID after desktop re-import = %+v, err=%v; want edited incoming body/edited=true", incomingAfter, err)
+	}
+}
+
+func TestSignalDesktopDarwinDefaultCutoff(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	// Darwin polling overlaps the last incoming message by five minutes,
+	// even when a newer outgoing message is already in the store.
+	for _, msg := range []db.Message{
+		{MessageID: "signal:in", SourcePlatform: "signal", TimestampMS: 1_700_000_300_123},
+		{MessageID: "signal:out", SourcePlatform: "signal", TimestampMS: 1_700_000_900_000, IsFromMe: true},
+	} {
+		if err := store.UpsertMessage(&msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goos, dir := signalDesktopGOOS, signalDesktopDefaultDir
+	t.Cleanup(func() { signalDesktopGOOS, signalDesktopDefaultDir = goos, dir })
+	signalDesktopGOOS = "darwin"
+	signalDesktopDefaultDir = stubSignalDesktopExport(t, signalDesktopExport{})
+	var got []string
+	runSignalDesktopHelper = func(_ context.Context, _, _, key string, args ...string) ([]byte, error) {
+		got = append([]string{key}, args...)
+		return []byte("{}"), nil
+	}
+	if _, err := (&SignalDesktop{}).ImportFromDB(store); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"deadbeef", filepath.Join(signalDesktopDefaultDir, "sql", "db.sqlite"), "/tmp/addon.node", "1700000000123"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("helper key and args = %q, want %q", got, want)
+	}
+}
+
+func TestSignalDesktopImportKeepsLiveRecencyAndUnread(t *testing.T) {
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "ann", Type: "private", ProfileFullName: "New name", E164: "+15551230001"},
+			{ID: "bob", Type: "private", ProfileFullName: "New name", E164: "+15551230002"},
+		},
+		Messages: []signalDesktopMessageRow{
+			{ID: "1", ConversationID: "ann", Type: "incoming", Body: "older than the live chat", SentAt: 1000},
+			{ID: "2", ConversationID: "bob", Type: "incoming", Body: "newer", SentAt: 9000},
+		},
+	})
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	wantRecency := map[string]int64{"signal:+15551230001": 5000, "signal:+15551230002": 9000}
+	for id := range wantRecency {
+		if err := store.UpsertConversation(&db.Conversation{ConversationID: id, Name: "Old name", LastMessageTS: 5000, UnreadCount: 2, SourcePlatform: "signal"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ConversationsUpdated != 2 {
+		t.Errorf("ConversationsUpdated = %d, want 2", res.ConversationsUpdated)
+	}
+	for id, want := range wantRecency {
+		got, err := store.GetConversation(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Name != "New name" || got.LastMessageTS != want || got.UnreadCount != 2 {
+			t.Errorf("conversation = %+v, want the new name, recency %d and 2 unread", got, want)
+		}
+	}
+
+	// Second identical import must not report ConversationsUpdated.
+	res2, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.ConversationsUpdated != 0 {
+		t.Errorf("second import ConversationsUpdated = %d, want 0", res2.ConversationsUpdated)
 	}
 }

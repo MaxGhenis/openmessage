@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -61,16 +62,24 @@ func legacyVideoHandler(t *testing.T, blobs *blob.BlobStore) *v1RecorderHarness 
 		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
 			return []byte("original-" + msg.MessageID), msg.MimeType, nil
 		},
+		DownloadSignalMedia: func(msg *db.Message) ([]byte, string, error) {
+			return []byte("signal-" + msg.MessageID), msg.MimeType, nil
+		},
 	})
 	if err := h.store.UpsertConversation(&db.Conversation{ConversationID: "thread", Name: "Video", LastMessageTS: 1}); err != nil {
 		t.Fatal(err)
 	}
-	for id, mime := range map[string]string{"clip": "video/quicktime", "photo": "image/png"} {
+	for id, mime := range map[string]string{"clip": "video/quicktime", "clip2": "video/quicktime", "photo": "image/png"} {
 		if err := h.store.UpsertMessage(&db.Message{
 			MessageID: id, ConversationID: "thread", TimestampMS: 1, MediaID: "wa:" + id, MimeType: mime,
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := h.store.UpsertMessage(&db.Message{
+		MessageID: "signalclip", ConversationID: "thread", TimestampMS: 1, MediaID: "signalatt:clip", MimeType: "video/mp4",
+	}); err != nil {
+		t.Fatal(err)
 	}
 	return h
 }
@@ -103,14 +112,14 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	})
 	const path = "/api/media/" + mediaGoneMessageID + "?v=1"
 	original := serveMediaRequest(h, "GET", path, nil, nil)
-	if original.Code != 200 || original.Body.String() != src || original.Header().Get("ETag") == "" || original.Header().Get("X-Media-Compat") != "h264" || original.Header().Get("X-Media-Converted") != "" {
+	if original.Code != 200 || original.Body.String() != src || original.Header().Get("ETag") == "" || original.Header().Get("X-Media-Converted") != "" {
 		t.Fatalf("original = %d %q %v", original.Code, original.Body, original.Header())
 	}
 	assertMediaSecurityHeaders(t, original.Header(), "private, no-cache", "video/quicktime", "inline;")
 	w := &videoDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 	start := time.Now()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1"+path+"&compat=h264", nil))
-	if w.Code != 200 || w.Body.String() != src+":h264" || w.Header().Get("ETag") != "" || w.Header().Get(importSHA256Header) != "" || w.Header().Get("X-Media-Converted") != "h264" || w.Header().Get("X-Media-Compat") != "" {
+	if w.Code != 200 || w.Body.String() != src+":h264" || w.Header().Get("ETag") != "" || w.Header().Get(importSHA256Header) != "" || w.Header().Get("X-Media-Converted") != "h264" {
 		t.Fatalf("converted = %d %q %v", w.Code, w.Body, w.Header())
 	}
 	if w.deadline.Before(start.Add(2*time.Minute)) || w.deadline.After(time.Now().Add(2*time.Minute)) {
@@ -144,10 +153,15 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	if err != nil || strings.Count(string(calls), "\n") != 3 {
 		t.Fatalf("expected a fresh conversion on each request, calls = %q, %v", calls, err)
 	}
-	for _, arg := range []string{"-protocol_whitelist file", "-map 0:V:0", "-map 0:a:0?", "force_divisible_by=2", "-c:v libx264", "-pix_fmt yuv420p", "-c:a aac", "-movflags +faststart"} {
-		if !strings.Contains(string(calls), arg) {
-			t.Errorf("missing %q in %s", arg, calls)
-		}
+	const args = "-nostdin -y -v error -protocol_whitelist file" +
+		" -format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav" +
+		" -i INPUT -map 0:V:0 -map 0:a:0?" +
+		" -vf scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2" +
+		" -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -movflags +faststart -fs 419430400 -f mp4 OUTPUT\n"
+	got := regexp.MustCompile(`\S*/input-\d+`).ReplaceAllString(string(calls), "INPUT")
+	got = regexp.MustCompile(`\S*/output-\d+`).ReplaceAllString(got, "OUTPUT")
+	if got != strings.Repeat(args, 3) {
+		t.Errorf("ffmpeg ran with\n%swant three times\n%s", got, args)
 	}
 }
 
@@ -159,6 +173,7 @@ func TestVideoCompatLegacyAndOriginals(t *testing.T) {
 		{videoPath + "&download=1", "original-clip", "video/quicktime", "attachment;", ""},
 		{"/api/media/photo?compat=h264", "original-photo", "image/png", "inline;", ""},
 		{videoPath, "original-clip:h264", "video/mp4", "inline;", "h264"},
+		{"/api/media/signalclip?compat=h264", "signal-signalclip:h264", "video/mp4", "inline;", "h264"},
 	} {
 		got := serveMediaRequest(h, "GET", tc.path, nil, nil)
 		if got.Code != 200 || got.Body.String() != tc.body {
@@ -190,7 +205,7 @@ func TestVideoCompatProjectedAndSizeLimit(t *testing.T) {
 	}
 	const path = "/api/media/sent?compat=h264"
 	got := serveMediaRequest(h.handler, "GET", path, nil, nil)
-	if got.Code != 200 || got.Body.String() != "projected:h264" || got.Header().Get("ETag") != "" {
+	if got.Code != 200 || got.Body.String() != "projected:h264" || got.Header().Get("ETag") != "" || got.Header().Get("X-Media-Converted") != "h264" {
 		t.Fatalf("projected = %d %q %v", got.Code, got.Body, got.Header())
 	}
 	assertNoVideoTemps(t, dir)
@@ -218,6 +233,10 @@ func TestVideoCompatOutputLimit(t *testing.T) {
 	}
 	t.Cleanup(func() { maxConvertedVideoBytes = original })
 	maxConvertedVideoBytes = 5
+	fakeVideoEncoder(t, `printf 1234 > "$out"`)
+	if got := serveMediaRequest(legacyVideoHandler(t, nil).handler, "GET", videoPath, nil, nil); got.Code != 200 || got.Body.String() != "1234" {
+		t.Fatalf("conversion under the limit = %d %q, want 200", got.Code, got.Body)
+	}
 	for _, script := range []string{`printf 12345 > "$out"`, `printf 123456 > "$out"`} {
 		dir := fakeVideoEncoder(t, script)
 		got := serveMediaRequest(legacyVideoHandler(t, nil).handler, "GET", videoPath, nil, nil)
@@ -238,7 +257,8 @@ func TestVideoCompatFailures(t *testing.T) {
 	} {
 		dir := fakeVideoEncoder(t, tc.script)
 		got := serveMediaRequest(legacyVideoHandler(t, nil).handler, "GET", videoPath, nil, nil)
-		if got.Code != tc.status || strings.Contains(got.Body.String(), "partial") || got.Header().Get("X-Media-Converted") != "" {
+		if got.Code != tc.status || strings.Contains(got.Body.String(), "partial") ||
+			got.Header().Get("X-Media-Converted") != "" || got.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("expected %d, got %d %q %v", tc.status, got.Code, got.Body, got.Header())
 		}
 		assertNoVideoTemps(t, dir)
@@ -266,7 +286,12 @@ func TestVideoCompatLifetime(t *testing.T) {
 			if mode == "deadline" {
 				original := videoTimeout
 				t.Cleanup(func() { videoTimeout = original })
-				videoTimeout = func(int64) time.Duration { return time.Second }
+				videoTimeout = func(size int64) time.Duration {
+					if size != int64(len("original-clip")) {
+						t.Errorf("timeout for %d bytes, want the original's size", size)
+					}
+					return time.Second
+				}
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -291,16 +316,18 @@ func TestVideoCompatLifetime(t *testing.T) {
 				}
 			}
 			if mode == "cancel" {
-				// A separate handler must share the process-wide limit.
-				result := make(chan int, 1)
-				go func() { result <- serveMediaRequest(other, "GET", videoPath, nil, nil).Code }()
-				select {
-				case status := <-result:
-					if status != 503 {
-						t.Fatalf("second status = %d, want 503", status)
+				// A separate handler must share the process-wide limit, for any video.
+				for _, path := range []string{videoPath, "/api/media/clip2?compat=h264"} {
+					result := make(chan int, 1)
+					go func() { result <- serveMediaRequest(other, "GET", path, nil, nil).Code }()
+					select {
+					case status := <-result:
+						if status != 503 {
+							t.Fatalf("second status for %s = %d, want 503", path, status)
+						}
+					case <-time.After(time.Second):
+						t.Fatal("second request queued")
 					}
-				case <-time.After(time.Second):
-					t.Fatal("second request queued")
 				}
 				for _, path := range []string{"/api/media/clip", "/api/media/photo?compat=h264"} {
 					if got := serveMediaRequest(other, "GET", path, nil, nil); got.Code != 200 {
@@ -325,7 +352,7 @@ func TestVideoCompatLifetime(t *testing.T) {
 	}
 }
 
-func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
+func TestVideoCompatLeavesOtherRequestsAlone(t *testing.T) {
 	dir := fakeVideoEncoder(t, encodeVideo)
 	h := legacyVideoHandler(t, nil)
 	for id, mime := range map[string]string{
@@ -342,17 +369,18 @@ func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
 		method        string
 		path          string
 		wantMIME      string
-		wantCompat    string
 		wantConverted string
 	}{
-		{"HEAD", "/api/media/clip", "video/quicktime", "h264", ""},
-		{"GET", "/api/media/clip", "video/quicktime", "h264", ""},
-		{"HEAD", "/api/media/clip?download=1", "video/quicktime", "", ""},
-		{"HEAD", "/api/media/photo", "image/png", "", ""},
-		{"HEAD", "/api/media/malformed", "application/octet-stream", "", ""},
-		{"GET", "/api/media/malformed?compat=h264", "application/octet-stream", "", ""},
-		{"HEAD", "/api/media/badparam", "application/octet-stream", "", ""},
-		{"GET", "/api/media/badparam?compat=h264", "application/octet-stream", "", ""},
+		{"HEAD", "/api/media/clip", "video/quicktime", ""},
+		{"GET", "/api/media/clip", "video/quicktime", ""},
+		{"HEAD", "/api/media/clip?download=1", "video/quicktime", ""},
+		{"HEAD", "/api/media/clip?compat=h264", "video/quicktime", ""},
+		{"GET", "/api/media/clip?compat=unknown", "video/quicktime", ""},
+		{"HEAD", "/api/media/photo", "image/png", ""},
+		{"HEAD", "/api/media/malformed", "application/octet-stream", ""},
+		{"GET", "/api/media/malformed?compat=h264", "application/octet-stream", ""},
+		{"HEAD", "/api/media/badparam", "application/octet-stream", ""},
+		{"GET", "/api/media/badparam?compat=h264", "application/octet-stream", ""},
 	} {
 		got := serveMediaRequest(h.handler, tc.method, tc.path, nil, nil)
 		if got.Code != 200 {
@@ -360,9 +388,6 @@ func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
 		}
 		if mime := got.Header().Get("Content-Type"); mime != tc.wantMIME {
 			t.Fatalf("%s %s Content-Type = %q, want %q", tc.method, tc.path, mime, tc.wantMIME)
-		}
-		if compat := got.Header().Get("X-Media-Compat"); compat != tc.wantCompat {
-			t.Fatalf("%s %s X-Media-Compat = %q, want %q", tc.method, tc.path, compat, tc.wantCompat)
 		}
 		if converted := got.Header().Get("X-Media-Converted"); converted != tc.wantConverted {
 			t.Fatalf("%s %s X-Media-Converted = %q, want %q", tc.method, tc.path, converted, tc.wantConverted)
@@ -384,14 +409,13 @@ func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
 		method        string
 		path          string
 		wantMIME      string
-		wantCompat    string
 		wantConverted string
 	}{
-		{v2Clip, "HEAD", v2Path, "video/quicktime", "h264", ""},
-		{v2Clip, "GET", v2Path, "video/quicktime", "h264", ""},
-		{v2Clip, "HEAD", v2Path + "&download=1", "video/quicktime", "", ""},
-		{v2BadParam, "HEAD", v2Path, "application/octet-stream", "", ""},
-		{v2BadParam, "GET", v2Path + "&compat=h264", "application/octet-stream", "", ""},
+		{v2Clip, "HEAD", v2Path, "video/quicktime", ""},
+		{v2Clip, "GET", v2Path, "video/quicktime", ""},
+		{v2Clip, "HEAD", v2Path + "&download=1", "video/quicktime", ""},
+		{v2BadParam, "HEAD", v2Path, "application/octet-stream", ""},
+		{v2BadParam, "GET", v2Path + "&compat=h264", "application/octet-stream", ""},
 	} {
 		got := serveMediaRequest(tc.handler, tc.method, tc.path, nil, nil)
 		if got.Code != 200 {
@@ -399,9 +423,6 @@ func TestVideoCompatProbeHeadersAndOctetStream(t *testing.T) {
 		}
 		if mime := got.Header().Get("Content-Type"); mime != tc.wantMIME {
 			t.Fatalf("v2 %s %s Content-Type = %q, want %q", tc.method, tc.path, mime, tc.wantMIME)
-		}
-		if compat := got.Header().Get("X-Media-Compat"); compat != tc.wantCompat {
-			t.Fatalf("v2 %s %s X-Media-Compat = %q, want %q", tc.method, tc.path, compat, tc.wantCompat)
 		}
 		if converted := got.Header().Get("X-Media-Converted"); converted != tc.wantConverted {
 			t.Fatalf("v2 %s %s X-Media-Converted = %q, want %q", tc.method, tc.path, converted, tc.wantConverted)
