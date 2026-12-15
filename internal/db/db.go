@@ -143,7 +143,7 @@ type Draft struct {
 const defaultBusyTimeoutMS = 5000
 
 func New(dsn string) (*Store, error) {
-	db, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
+	db, err := sql.Open("sqlite", withStoreSettings(withJournalSizeLimit(withImmediateWriteTransactions(dsn))))
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -156,25 +156,6 @@ func New(dsn string) (*Store, error) {
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set WAL mode: %w", err)
-	}
-	if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("enable foreign keys: %w", err)
-	}
-	// The daemon (serve) and one-shot CLI commands (read/status/send/import)
-	// open the same DB concurrently. Without a busy timeout, a second writer
-	// gets an immediate SQLITE_BUSY and the write is lost; wait-and-retry
-	// instead so concurrent writes serialize rather than drop.
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set busy timeout: %w", err)
-	}
-	// NORMAL is the recommended durability level under WAL: safe across app
-	// crashes (only an OS crash/power loss can lose the last transaction) and
-	// markedly faster on the write-heavy live-sync path.
-	if _, err := db.Exec("PRAGMA synchronous=NORMAL"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
 	openedFile := mainDatabaseFile(db)
 	openedPath := openedFile
@@ -201,22 +182,14 @@ func New(dsn string) (*Store, error) {
 // never created.
 func OpenMaintenance(path string) (*Store, error) {
 	dsn := sqliteMaintenanceDSN(path)
-	database, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
+	database, err := sql.Open("sqlite", withStoreSettings(withJournalSizeLimit(withImmediateWriteTransactions(dsn))))
 	if err != nil {
 		return nil, fmt.Errorf("open db for maintenance: %w", err)
 	}
 	database.SetMaxOpenConns(1)
-	if _, err := database.Exec("PRAGMA foreign_keys=ON"); err != nil {
+	if err := database.Ping(); err != nil {
 		database.Close()
-		return nil, fmt.Errorf("enable foreign keys: %w", err)
-	}
-	if _, err := database.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
-		database.Close()
-		return nil, fmt.Errorf("set busy timeout: %w", err)
-	}
-	if _, err := database.Exec("PRAGMA synchronous=NORMAL"); err != nil {
-		database.Close()
-		return nil, fmt.Errorf("set synchronous mode: %w", err)
+		return nil, fmt.Errorf("open db for maintenance: %w", err)
 	}
 	openedFile := mainDatabaseFile(database)
 	if openedFile == "" {
@@ -309,6 +282,30 @@ func withJournalSizeLimit(dsn string) string {
 		return dsn
 	}
 	return withDSNOption(dsn, fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimitBytes))
+}
+
+// withStoreSettings sets the store's other per-connection pragmas through the
+// DSN, for the same reason. The driver drops a connection whose query timed
+// out, and the one that replaces it needs these just as much.
+func withStoreSettings(dsn string) string {
+	if dsn == "" {
+		return dsn
+	}
+	for _, pragma := range []string{
+		// The daemon (serve) and one-shot CLI commands (read/status/send/import)
+		// open the same DB concurrently. Without a busy timeout, a second writer
+		// gets an immediate SQLITE_BUSY and the write is lost; wait-and-retry
+		// instead so concurrent writes serialize rather than drop.
+		fmt.Sprintf("busy_timeout(%d)", defaultBusyTimeoutMS),
+		"foreign_keys(ON)",
+		// NORMAL is the recommended durability level under WAL: safe across app
+		// crashes (only an OS crash/power loss can lose the last transaction) and
+		// markedly faster on the write-heavy live-sync path.
+		"synchronous(NORMAL)",
+	} {
+		dsn = withDSNOption(dsn, "_pragma="+pragma)
+	}
+	return dsn
 }
 
 func hasQueryParam(dsn, key string) bool {

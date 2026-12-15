@@ -56,6 +56,53 @@ func TestEveryLegacyConnectionCapsTheWAL(t *testing.T) {
 	}
 }
 
+// The driver drops a connection whose query timed out. The one that replaces it
+// must have the store's settings too. Without the lock wait, a save that meets
+// another process's write fails at once.
+func TestStoreKeepsItsSettingsAfterAQueryTimesOut(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	for _, tt := range []struct {
+		name string
+		open func(string) (*Store, error)
+	}{{"New", New}, {"OpenMaintenance", OpenMaintenance}} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, err := tt.open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			checkSettings := func(when string) {
+				t.Helper()
+				for pragma, want := range map[string]int64{
+					"busy_timeout": defaultBusyTimeoutMS, "foreign_keys": 1, "synchronous": 1, "journal_size_limit": JournalSizeLimitBytes,
+				} {
+					var got int64
+					if err := store.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+						t.Errorf("%s: %s = %d, %v; want %d", when, pragma, got, err, want)
+					}
+				}
+			}
+			checkSettings("at first")
+
+			if _, err := store.db.Exec(`CREATE TEMP TABLE first_connection (x)`); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			var n int64
+			if err := store.db.QueryRowContext(ctx, `
+				WITH RECURSIVE forever(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM forever)
+				SELECT max(i) FROM forever`).Scan(&n); err == nil {
+				t.Fatal("the query did not time out")
+			}
+			if err := store.db.QueryRow(`SELECT count(*) FROM first_connection`).Scan(&n); err == nil {
+				t.Fatal("the driver kept the connection, so this test no longer checks a replacement")
+			}
+			checkSettings("after a timeout")
+		})
+	}
+}
+
 // TestLegacyCheckpointAfterLargeWriteLeavesWALWithinLimit writes one
 // transaction larger than the limit, checkpoints, and writes again: the WAL
 // must end at or under the limit. The same steps on a connection without the
