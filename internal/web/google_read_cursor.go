@@ -17,12 +17,13 @@ type googlePendingCursorMsg struct {
 }
 
 type googleConvCursorState struct {
-	hasBoundary bool
-	hasGap      bool
-	boundaryID  string
-	boundaryTS  int64
-	inFlight    bool
-	pending     []googlePendingCursorMsg
+	hasBoundary   bool
+	hasGap        bool
+	boundaryEpoch uint64
+	boundaryID    string
+	boundaryTS    int64
+	inFlight      bool
+	pending       []googlePendingCursorMsg
 }
 
 type googleCursorClaim struct {
@@ -34,6 +35,7 @@ type googleCursorClaim struct {
 type googleCursorPlan struct {
 	ShouldSend     bool
 	Client         any
+	Epoch          uint64
 	TargetMsgID    string
 	TargetTS       int64
 	Covered        []googlePendingCursorMsg
@@ -79,9 +81,11 @@ func (t *GoogleReadCursorTracker) ObserveConversationSnapshot(snapshot bridge.Go
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !sameReadReceiptClient(t.client, snapshot.Client) {
+	if t.client == nil {
 		t.client = snapshot.Client
 		t.convs = make(map[string]*googleConvCursorState)
+	} else if !sameReadReceiptClient(t.client, snapshot.Client) {
+		return
 	}
 	t.observeConversationLocked(snapshot)
 }
@@ -143,6 +147,7 @@ func (t *GoogleReadCursorTracker) ObserveRealtimeGap(client any, _ string) {
 	}
 	for _, state := range t.convs {
 		state.hasGap = true
+		state.boundaryEpoch++
 		state.pending = nil
 	}
 }
@@ -206,6 +211,7 @@ func (t *GoogleReadCursorTracker) PlanCursor(remoteConvID string, claims []googl
 	return googleCursorPlan{
 		ShouldSend:     true,
 		Client:         t.client,
+		Epoch:          state.boundaryEpoch,
 		TargetMsgID:    target.MessageID,
 		TargetTS:       target.TimestampMS,
 		Covered:        covered,
@@ -213,7 +219,7 @@ func (t *GoogleReadCursorTracker) PlanCursor(remoteConvID string, claims []googl
 	}
 }
 
-func (t *GoogleReadCursorTracker) FinishCursor(client any, remoteConvID, targetMsgID string, targetTS int64, advanceBoundary bool) {
+func (t *GoogleReadCursorTracker) FinishCursor(client any, remoteConvID string, epoch uint64, targetMsgID string, targetTS int64, advanceBoundary bool) {
 	if t == nil {
 		return
 	}
@@ -232,11 +238,10 @@ func (t *GoogleReadCursorTracker) FinishCursor(client any, remoteConvID, targetM
 		return
 	}
 	state.inFlight = false
-	if !advanceBoundary {
+	if !advanceBoundary || !state.hasBoundary || state.hasGap || state.boundaryEpoch != epoch {
 		return
 	}
-	if !state.hasBoundary || targetTS >= state.boundaryTS {
-		state.hasBoundary = true
+	if targetTS >= state.boundaryTS {
 		state.boundaryID = targetMsgID
 		state.boundaryTS = targetTS
 	}
@@ -280,8 +285,9 @@ func (t *GoogleReadCursorTracker) observeConversationLocked(snapshot bridge.Goog
 	}
 
 	state := t.convs[convID]
-	if state != nil && state.hasBoundary && latestTS > 0 && latestTS <= state.boundaryTS {
+	if state != nil && state.hasBoundary && (latestTS <= 0 || latestTS <= state.boundaryTS) {
 		state.hasBoundary = false
+		state.boundaryEpoch++
 		state.boundaryID = ""
 		state.boundaryTS = 0
 		state.pending = nil

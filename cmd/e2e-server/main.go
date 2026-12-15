@@ -1018,7 +1018,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			activeGoogleClient = &e2ePlatformClient{platform: "sms", account: strings.TrimSpace(req.ReceivingAccount)}
 		default:
 			accountMu.Unlock()
-			http.Error(w, "platform must be whatsapp or signal", http.StatusBadRequest)
+			http.Error(w, "platform must be whatsapp, signal, sms, or google", http.StatusBadRequest)
 			return
 		}
 		accountMu.Unlock()

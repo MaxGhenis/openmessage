@@ -250,3 +250,75 @@ func TestGoogleReadCursorPhoneMarkUnreadAndClientChangeAndFailure(t *testing.T) 
 		t.Fatalf("calls after client change = %d, want %d", calls, prevCalls)
 	}
 }
+
+func TestGoogleReadCursorIgnoresStaleSnapshotAndDoesNotResurrectInvalidatedBoundary(t *testing.T) {
+	cursor := NewGoogleReadCursorTracker()
+	oldClient := &testReceiptClient{name: "gm-old"}
+	newClient := &testReceiptClient{name: "gm-new"}
+	const convID = "gm-conv-race"
+
+	// Stale snapshot from oldClient after ObserveClientReady(newClient) must not revert t.client or wipe state.
+	cursor.ObserveClientReady(newClient, []bridge.GoogleConversationBoundary{{
+		Client:               newClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+	}})
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               oldClient,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m-old",
+		LastMessageTS:        500,
+	})
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: newClient, RemoteConversationID: convID, RemoteMessageID: "m1", TimestampMS: 1100,
+	})
+
+	// While MarkRead for m1 is in-flight, phone reports Unread: true (marking unread on phone).
+	// FinishCursor must NOT resurrect the invalidated boundary.
+	inFlightEntered := make(chan struct{})
+	releaseSend := make(chan struct{})
+	store, handler := newTestGoogleReadReceiptHandler(t, cursor, func(_ context.Context, _ any, _, _ string) error {
+		close(inFlightEntered)
+		<-releaseSend
+		return nil
+	})
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "sms", LastMessageTS: 1100, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	doneCh := make(chan int, 1)
+	go func() {
+		rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+			"conversation_id": convID,
+			"messages":        []map[string]any{{"message_id": "m1", "timestamp_ms": 1100}},
+		})
+		doneCh <- rec.Code
+	}()
+
+	<-inFlightEntered
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               newClient,
+		RemoteConversationID: convID,
+		Unread:               true,
+		LatestMessageID:      "m0",
+		LastMessageTS:        1000,
+	})
+	close(releaseSend)
+	if code := <-doneCh; code != http.StatusOK {
+		t.Fatalf("in-flight status = %d, want 200", code)
+	}
+
+	// Next live message m2 must NOT have a boundary because m0 was invalidated while m1 was in-flight.
+	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+		Client: newClient, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200,
+	})
+	plan := cursor.PlanCursor(convID, []googleCursorClaim{{ClaimID: "m2", RemoteMsgID: "m2", TimestampMS: 1200}})
+	if plan.ShouldSend {
+		t.Fatalf("PlanCursor() after in-flight invalidation = %+v, want ShouldSend=false", plan)
+	}
+}

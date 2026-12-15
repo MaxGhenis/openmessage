@@ -125,7 +125,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 			return ErrGoogleHistoryClosed
 		}
 	}
-	if c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && conversation != nil {
+	if c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && conversation != nil && c.stillCurrent() {
 		if snap, ok := client.GoogleConversationBoundaryFromProto(c.token, conversation); ok {
 			c.app.GoogleReadCursorObserver.ObserveConversationSnapshot(snap)
 		}

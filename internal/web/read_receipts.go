@@ -277,21 +277,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		return
 	}
 
-	doneIDs := make([]string, 0, len(req.Messages))
-	doneSeen := make(map[string]struct{}, len(req.Messages))
-	markDone := func(id string) {
-		if id == "" {
-			return
-		}
-		if _, exists := doneSeen[id]; exists {
-			return
-		}
-		doneSeen[id] = struct{}{}
-		doneIDs = append(doneIDs, id)
-	}
+	doneIDs, markDone := newDoneIDTracker(len(req.Messages))
 
 	if d.tracker == nil {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
 		return
 	}
 
@@ -316,7 +305,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 
 	if len(taken) == 0 {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
 		return
 	}
 
@@ -388,7 +377,22 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			Msg("Failed to dispatch outbound read receipt")
 	}
 
-	writeJSON(w, map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs})
+	writeJSON(w, map[string]any{"status": "ok", "sent": sentCount, "done_ids": *doneIDs})
+}
+
+func newDoneIDTracker(capacity int) (*[]string, func(string)) {
+	doneIDs := make([]string, 0, capacity)
+	doneSeen := make(map[string]struct{}, capacity)
+	return &doneIDs, func(id string) {
+		if id == "" {
+			return
+		}
+		if _, exists := doneSeen[id]; exists {
+			return
+		}
+		doneSeen[id] = struct{}{}
+		doneIDs = append(doneIDs, id)
+	}
 }
 
 func sameReadReceiptClient(a, b any) bool {
@@ -500,21 +504,10 @@ func (d *readReceiptDispatcher) handleGoogleReadReceipts(
 	remoteConvID string,
 	messages []readReceiptClaim,
 ) {
-	doneIDs := make([]string, 0, len(messages))
-	doneSeen := make(map[string]struct{}, len(messages))
-	markDone := func(id string) {
-		if id == "" {
-			return
-		}
-		if _, exists := doneSeen[id]; exists {
-			return
-		}
-		doneSeen[id] = struct{}{}
-		doneIDs = append(doneIDs, id)
-	}
+	doneIDs, markDone := newDoneIDTracker(len(messages))
 
 	if d.googleCursor == nil || d.sendGoogleReadReceipt == nil {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
 		return
 	}
 
@@ -543,21 +536,21 @@ func (d *readReceiptDispatcher) handleGoogleReadReceipts(
 		markDone(id)
 	}
 	if !plan.ShouldSend {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
 		return
 	}
 
 	err := d.sendGoogleReadReceipt(ctx, plan.Client, remoteConvID, plan.TargetMsgID)
 	if err == nil {
-		d.googleCursor.FinishCursor(plan.Client, remoteConvID, plan.TargetMsgID, plan.TargetTS, true)
+		d.googleCursor.FinishCursor(plan.Client, remoteConvID, plan.Epoch, plan.TargetMsgID, plan.TargetTS, true)
 		for _, item := range plan.Covered {
 			markDone(item.ClaimID)
 		}
-		writeJSON(w, map[string]any{"status": "ok", "sent": len(plan.Covered), "done_ids": doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": len(plan.Covered), "done_ids": *doneIDs})
 		return
 	}
 
-	d.googleCursor.FinishCursor(plan.Client, remoteConvID, plan.TargetMsgID, plan.TargetTS, false)
+	d.googleCursor.FinishCursor(plan.Client, remoteConvID, plan.Epoch, plan.TargetMsgID, plan.TargetTS, false)
 	if isClientChangedOrUnsupportedErr(err) || !nothingWentOut(err) {
 		for _, item := range plan.Covered {
 			markDone(item.ClaimID)
@@ -571,7 +564,7 @@ func (d *readReceiptDispatcher) handleGoogleReadReceipts(
 			Bool("restored", nothingWentOut(err)).
 			Msg("Failed to dispatch Google outbound read receipt")
 	}
-	writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
+	writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
 }
 
 func isClientChangedOrUnsupportedErr(err error) bool {
