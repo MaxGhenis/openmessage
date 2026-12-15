@@ -260,6 +260,12 @@ func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
 // EditMessage updates an existing message's body, marks it edited, and keeps
 // the FTS index in sync.
 func (s *Store) EditMessage(messageID, body string) error {
+	return s.editMessageAt(messageID, body)
+}
+
+// editMessageAt is EditMessage for an edit made at a known time. A message that
+// has a later edit keeps its body.
+func (s *Store) editMessageAt(messageID, body string, editTimes ...int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -270,11 +276,17 @@ func (s *Store) EditMessage(messageID, body string) error {
 		if !existed {
 			return false, ErrMessageNotFound
 		}
+		if latest, err := isLatestSignalEdit(tx, messageID, editTimes); err != nil || !latest {
+			return false, err
+		}
 		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
 			return false, err
 		}
 		return true, nil
 	}); err != nil {
+		return err
+	}
+	if err := addSignalEditTimes(tx, messageID, editTimes); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -294,7 +306,9 @@ type PlatformEditParams struct {
 	NotEditableErr        error
 	WindowExpiredErr      error
 	ResolveRemoteID       func(*Message) (string, bool)
-	SendEdit              func(target *Message, remoteID, newBody string) error
+	// SendEdit returns the times that later edits can name this one by, if the
+	// platform has any.
+	SendEdit              func(target *Message, remoteID, newBody string) ([]int64, error)
 	OnMessagesChange      func(string)
 	OnConversationsChange func()
 }
@@ -345,10 +359,11 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 		return nil, params.WindowExpiredErr
 	}
 
-	if err := params.SendEdit(target, remoteID, newBody); err != nil {
+	editTimes, err := params.SendEdit(target, remoteID, newBody)
+	if err != nil {
 		return nil, err
 	}
-	if err := s.EditMessage(target.MessageID, newBody); err != nil {
+	if err := s.editMessageAt(target.MessageID, newBody, editTimes...); err != nil {
 		return nil, fmt.Errorf("store %s edit: %w", params.Platform, err)
 	}
 	target.Body = newBody

@@ -2246,9 +2246,9 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			id := firstNonEmpty(strings.TrimSpace(target.SourceID), strings.TrimPrefix(target.MessageID, "whatsapp:"))
 			return id, id != ""
 		},
-		SendEdit: func(target *db.Message, remoteID, body string) error {
+		SendEdit: func(target *db.Message, remoteID, body string) ([]int64, error) {
 			_, err := b.sendEditRequest(target.ConversationID, remoteID, target.ReplyToID, body, "", false)
-			return err
+			return nil, err
 		},
 		OnMessagesChange:      onMessages,
 		OnConversationsChange: onConversations,
