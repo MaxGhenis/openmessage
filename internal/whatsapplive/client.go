@@ -1991,7 +1991,7 @@ func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, sen
 // MarkReadRequestContext is MarkReadRequest bound to caller ctx so opt-out or
 // request cancellation aborts in-flight group addressing and transport calls.
 func (b *Bridge) MarkReadRequestContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
-	chatJID, ids, senderJID, err := b.validateMarkReadRequest(ctx, conversationID, messageIDs, senderID)
+	chatJID, ids, senderJID, err := b.validateMarkReadRequest(ctx, conversationID, messageIDs, senderID, b.normalizeConversationJID)
 	if err != nil {
 		return err
 	}
@@ -2003,9 +2003,10 @@ func (b *Bridge) MarkReadRequestContext(ctx context.Context, conversationID stri
 }
 
 // MarkReadWithClient sends read receipts strictly through client and only when
-// client is still the current WhatsApp client on b.
+// client is still the current WhatsApp client on b. Unlike MarkReadRequest, it
+// uses canonicalJID without merging conversation records in b.store.
 func (b *Bridge) MarkReadWithClient(ctx context.Context, client *whatsmeow.Client, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
-	chatJID, ids, senderJID, err := b.validateMarkReadRequest(ctx, conversationID, messageIDs, senderID)
+	chatJID, ids, senderJID, err := b.validateMarkReadRequest(ctx, conversationID, messageIDs, senderID, b.canonicalJID)
 	if err != nil {
 		return err
 	}
@@ -2022,7 +2023,7 @@ func (b *Bridge) MarkReadWithClient(ctx context.Context, client *whatsmeow.Clien
 	return b.sendMarkReadWithClient(ctx, client, chatJID, ids, senderJID, readAt)
 }
 
-func (b *Bridge) validateMarkReadRequest(ctx context.Context, conversationID string, messageIDs []string, senderID string) (watypes.JID, []watypes.MessageID, watypes.JID, error) {
+func (b *Bridge) validateMarkReadRequest(ctx context.Context, conversationID string, messageIDs []string, senderID string, resolveChat func(watypes.JID) watypes.JID) (watypes.JID, []watypes.MessageID, watypes.JID, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2037,7 +2038,9 @@ func (b *Bridge) validateMarkReadRequest(ctx context.Context, conversationID str
 	if err != nil {
 		return watypes.EmptyJID, nil, watypes.EmptyJID, markSendNotDispatched(err, true)
 	}
-	chatJID = b.canonicalJID(chatJID)
+	if resolveChat != nil {
+		chatJID = resolveChat(chatJID)
+	}
 
 	ids := make([]watypes.MessageID, len(messageIDs))
 	for i, messageID := range messageIDs {

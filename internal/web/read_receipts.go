@@ -1,6 +1,7 @@
 package web
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,13 +39,16 @@ type readReceiptKey struct {
 type ReadReceiptTracker struct {
 	mu       sync.Mutex
 	entries  map[readReceiptKey]bridge.ReadReceiptCandidate
-	order    []readReceiptKey
+	order    *list.List
+	orderIdx map[readReceiptKey]*list.Element
 	inFlight map[readReceiptKey]int
 }
 
 func NewReadReceiptTracker() *ReadReceiptTracker {
 	return &ReadReceiptTracker{
 		entries:  make(map[readReceiptKey]bridge.ReadReceiptCandidate),
+		order:    list.New(),
+		orderIdx: make(map[readReceiptKey]*list.Element),
 		inFlight: make(map[readReceiptKey]int),
 	}
 }
@@ -119,6 +123,10 @@ func (t *ReadReceiptTracker) Take(platform, remoteConvID, remoteMsgID string, ti
 		return bridge.ReadReceiptCandidate{}, false, true
 	}
 	delete(t.entries, key)
+	if elem, ok := t.orderIdx[key]; ok {
+		t.order.Remove(elem)
+		delete(t.orderIdx, key)
+	}
 	t.inFlight[key]++
 	return entry, true, false
 }
@@ -148,26 +156,32 @@ func (t *ReadReceiptTracker) FinishSend(entry bridge.ReadReceiptCandidate, putBa
 }
 
 func (t *ReadReceiptTracker) putLocked(key readReceiptKey, candidate bridge.ReadReceiptCandidate) {
-	_, existed := t.entries[key]
-	t.entries[key] = candidate
-	if !existed {
-		t.order = append(t.order, key)
+	if t.entries == nil {
+		t.entries = make(map[readReceiptKey]bridge.ReadReceiptCandidate)
 	}
-	for len(t.entries) > maxPendingReadReceipts && len(t.order) > 0 {
-		oldest := t.order[0]
-		t.order = t.order[1:]
+	if t.order == nil {
+		t.order = list.New()
+	}
+	if t.orderIdx == nil {
+		t.orderIdx = make(map[readReceiptKey]*list.Element)
+	}
+	if t.inFlight == nil {
+		t.inFlight = make(map[readReceiptKey]int)
+	}
+	t.entries[key] = candidate
+	if elem, exists := t.orderIdx[key]; exists {
+		t.order.MoveToBack(elem)
+	} else {
+		t.orderIdx[key] = t.order.PushBack(key)
+	}
+	for len(t.entries) > maxPendingReadReceipts && t.order.Len() > 0 {
+		front := t.order.Front()
+		oldest := front.Value.(readReceiptKey)
+		t.order.Remove(front)
+		delete(t.orderIdx, oldest)
 		if oldest != key {
 			delete(t.entries, oldest)
 		}
-	}
-	if len(t.order) > maxPendingReadReceipts*2 {
-		compacted := make([]readReceiptKey, 0, len(t.entries))
-		for _, k := range t.order {
-			if _, ok := t.entries[k]; ok {
-				compacted = append(compacted, k)
-			}
-		}
-		t.order = compacted
 	}
 }
 

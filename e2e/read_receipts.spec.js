@@ -34,8 +34,15 @@ function askedSourceIDs(captured) {
 
 async function setLocalReadReceipts(page, enabled) {
   await page.evaluate((val) => {
-    window.localStorage.setItem('openmessage:send-read-receipts', val ? 'true' : 'false');
-    window.dispatchEvent(new StorageEvent('storage', { key: 'openmessage:send-read-receipts' }));
+    if (val) {
+      window.localStorage.setItem('openmessage:send-read-receipts', 'true');
+    } else {
+      window.localStorage.removeItem('openmessage:send-read-receipts');
+    }
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'openmessage:send-read-receipts',
+      newValue: val ? 'true' : null,
+    }));
   }, enabled);
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', enabled ? 'true' : 'false');
 }
@@ -317,6 +324,41 @@ test('never asks for media-only placeholders, unfocused page, covered message, o
     })
     .toContain(unfocusedMsg.source_id);
 
+  // 4b. Hidden page with focus: visibilityState === 'hidden' blocks requests even when hasFocus() is true.
+  captured.length = 0;
+  await request.delete('/_e2e/read-receipts');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+  });
+
+  const hiddenWithFocusMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv3',
+    body: `Hidden with focus ${baseTS}`,
+    sender_name: 'Emily Park',
+    sender_number: '+13105550107',
+    timestamp_ms: baseTS + 9,
+  });
+  await expect(page.locator('#messages-area')).toContainText(`Hidden with focus ${baseTS}`);
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(hiddenWithFocusMsg.v2_message_id);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(() => askedMessageIDs(captured)).toContain(hiddenWithFocusMsg.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(hiddenWithFocusMsg.source_id);
+  await expect
+    .poll(async () => {
+      const list = await (await request.get('/_e2e/read-receipts')).json();
+      return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
+    })
+    .toContain(hiddenWithFocusMsg.source_id);
+
   // 5. Scrolled out of view + blank-line slice of a tall message.
   captured.length = 0;
   await request.delete('/_e2e/read-receipts');
@@ -554,4 +596,148 @@ test('localStorage switch syncs immediately across tabs and treats unreadable st
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 
   await pageB.close();
+});
+
+test('ignores a message peeking 3px into the pane until its middle half is visible', async ({ page, request }) => {
+  const captured = await captureReadReceiptRequests(page);
+  const baseTS = Date.now() + 50000;
+  for (let i = 0; i < 18; i++) {
+    await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Peek seed ${i} (${baseTS})`,
+      is_from_me: true,
+      timestamp_ms: baseTS + i,
+    });
+  }
+  const peekMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `PEEK-LINE-${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS + 30,
+  });
+
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(`PEEK-LINE-${baseTS}`);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  // Scroll slightly up so only the top ~3px of PEEK-LINE's text rect overlaps the bottom of #messages-area.
+  const peeked = await page.locator('#messages-area').evaluate((container, marker) => {
+    const msgs = Array.from(container.querySelectorAll('.msg'));
+    const target = msgs.find(m => m.textContent && m.textContent.includes(marker));
+    if (!target) return null;
+    const bodyEl = target.querySelector('.msg-body');
+    if (!bodyEl) return null;
+    const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (/\S/.test(node.nodeValue || '')) break;
+    }
+    if (!node) return null;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const rect = range.getClientRects()[0];
+    if (!rect) return null;
+    const cRect = container.getBoundingClientRect();
+    container.scrollTop -= (cRect.bottom - 3) - rect.top;
+    const newRect = range.getClientRects()[0];
+    return {
+      overlap: cRect.bottom - newRect.top,
+      height: newRect.height,
+    };
+  }, `PEEK-LINE-${baseTS}`);
+  expect(peeked).not.toBeNull();
+  expect(peeked.overlap).toBeGreaterThan(1);
+  expect(peeked.overlap).toBeLessThan(6);
+  expect(peeked.height).toBeGreaterThanOrEqual(12);
+
+  await setLocalReadReceipts(page, true);
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(peekMsg.v2_message_id);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  // Scroll down so the middle half of the line is inside #messages-area -> receipt is sent.
+  await page.locator('#messages-area').evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect.poll(() => askedMessageIDs(captured)).toContain(peekMsg.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(peekMsg.source_id);
+});
+
+test('pausing aborts an in-flight read-receipt request and stays paused in-tab if removeItem fails', async ({ page, request }) => {
+  const baseTS = Date.now() + 60000;
+  const inflightMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `In-flight abort check ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS,
+  });
+
+  // 1. Hold /api/read-receipts open, enable, open conversation, then pause while the fetch is in flight.
+  let releaseRoute;
+  let routeSeen;
+  const routeSeenPromise = new Promise(resolve => { routeSeen = resolve; });
+  const routeGate = new Promise(resolve => { releaseRoute = resolve; });
+  await page.route('**/api/read-receipts', async (route) => {
+    if (route.request().method() === 'POST') {
+      routeSeen();
+      await routeGate;
+    }
+    await route.abort().catch(() => {});
+  });
+
+  const failedRequests = [];
+  page.on('requestfailed', (req) => {
+    if (req.url().includes('/api/read-receipts')) {
+      failedRequests.push(req.failure()?.errorText || '');
+    }
+  });
+
+  await setLocalReadReceipts(page, true);
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(`In-flight abort check ${baseTS}`);
+  await routeSeenPromise;
+
+  // Pause while the POST /api/read-receipts request is still pending.
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(() => failedRequests.length).toBeGreaterThan(0);
+  expect(failedRequests[0]).toContain('ERR_ABORTED');
+  releaseRoute();
+  await page.unroute('**/api/read-receipts');
+
+  // 2. If localStorage.removeItem fails when pausing, the tab must still stay paused and say so.
+  const captured = await captureReadReceiptRequests(page);
+  await request.delete('/_e2e/read-receipts');
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+
+  await page.evaluate(() => {
+    Object.defineProperty(Storage.prototype, 'removeItem', {
+      configurable: true,
+      value: () => { throw new Error('storage write failed'); },
+    });
+  });
+
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#thread-feedback')).toContainText(/unable to save.*paused in this tab/i);
+  expect(await page.evaluate(() => window.localStorage.getItem('openmessage:send-read-receipts'))).toBe('true');
+
+  // Even though localStorage still holds 'true', opening/scrolling/receiving a live message sends 0 receipts.
+  const afterFailedPauseMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `After failed pause ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS + 1,
+  });
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(`After failed pause ${baseTS}`);
+  await page.locator('#messages-area').evaluate((el) => { el.scrollTop = Math.max(0, el.scrollTop - 10); });
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(inflightMsg.v2_message_id);
+  expect(askedMessageIDs(captured)).not.toContain(afterFailedPauseMsg.v2_message_id);
+  expect(captured).toHaveLength(0);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 });

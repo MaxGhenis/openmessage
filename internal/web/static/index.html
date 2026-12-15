@@ -3273,9 +3273,9 @@ body::after {
 }
 
 .new-msg-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
@@ -3289,9 +3289,9 @@ body::after {
 }
 
 .notif-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -6764,6 +6764,7 @@ body::after {
   let activeReadReceiptController = null;
   let activeReadReceiptConvoId = '';
   let pendingReadReceiptRecheck = false;
+  let readReceiptsPausedInTab = false;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -10306,6 +10307,7 @@ body::after {
   }
 
   function readReadReceiptsPreference() {
+    if (readReceiptsPausedInTab) return false;
     try {
       return window.localStorage.getItem(READ_RECEIPTS_PREF_KEY) === 'true';
     } catch {
@@ -10314,10 +10316,19 @@ body::after {
   }
 
   function writeReadReceiptsPreference(enabled) {
+    if (!enabled) {
+      readReceiptsPausedInTab = true;
+    }
     try {
-      window.localStorage.setItem(READ_RECEIPTS_PREF_KEY, enabled ? 'true' : 'false');
+      if (enabled) {
+        window.localStorage.setItem(READ_RECEIPTS_PREF_KEY, 'true');
+        readReceiptsPausedInTab = false;
+      } else {
+        window.localStorage.removeItem(READ_RECEIPTS_PREF_KEY);
+      }
       return true;
     } catch {
+      readReceiptsPausedInTab = true;
       return false;
     }
   }
@@ -10358,6 +10369,9 @@ body::after {
 
   window.addEventListener('storage', (evt) => {
     if (evt && evt.key !== null && evt.key !== READ_RECEIPTS_PREF_KEY) return;
+    if (evt && (evt.key === null || evt.newValue === 'true')) {
+      readReceiptsPausedInTab = false;
+    }
     syncReadReceiptsButton();
     if (readReadReceiptsPreference()) {
       scheduleVisibleReadReceiptCheck(80);
@@ -10373,11 +10387,13 @@ body::after {
     syncReadReceiptsButton();
     if (!active) {
       pauseReadReceiptsInTab();
-      showThreadFeedback(
-        nextEnabled && !persisted
+      let msg = 'Read receipts paused.';
+      if (!persisted) {
+        msg = nextEnabled
           ? 'Unable to save read-receipt preference; read receipts paused.'
-          : 'Read receipts paused.',
-      );
+          : 'Unable to save read-receipt pause; read receipts paused in this tab.';
+      }
+      showThreadFeedback(msg);
       return;
     }
     scheduleVisibleReadReceiptCheck(80);
@@ -12686,11 +12702,11 @@ body::after {
             if (r.width <= 0 || r.height <= 0) continue;
             const visLeft = Math.max(r.left, viewRect.left);
             const visRight = Math.min(r.right, viewRect.right);
-            const visTop = Math.max(r.top, viewRect.top);
-            const visBottom = Math.min(r.bottom, viewRect.bottom);
-            if (visRight - visLeft > 1 && visBottom - visTop > 1) {
+            const midTop = r.top + r.height * 0.25;
+            const midBottom = r.bottom - r.height * 0.25;
+            if (visRight - visLeft > 1 && midTop >= viewRect.top && midBottom <= viewRect.bottom) {
               const x = (visLeft + visRight) / 2;
-              const y = (visTop + visBottom) / 2;
+              const y = (midTop + midBottom) / 2;
               const topEl = document.elementFromPoint(x, y);
               if (topEl && (topEl === bodyEl || bodyEl.contains(topEl))) {
                 return true;

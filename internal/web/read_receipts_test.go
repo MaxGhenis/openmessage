@@ -497,4 +497,25 @@ func TestReadReceiptsV2PrimaryPathAndBoundedTracker(t *testing.T) {
 	if _, found, _ := bounded.Take("whatsapp", remoteConv, fmt.Sprintf("m-%d", maxPendingReadReceipts+4), int64(6000+maxPendingReadReceipts+4)); !found {
 		t.Fatal("newest entry missing after eviction")
 	}
+
+	// Verify repeated Take + FinishSend(putBack=true) keeps one slot per key.
+	requeued := NewReadReceiptTracker()
+	requeued.Add(bridge.ReadReceiptCandidate{
+		Platform:             "whatsapp",
+		RemoteConversationID: remoteConv,
+		RemoteMessageID:      "retry-msg",
+		SenderID:             "+15551110004",
+		TimestampMS:          7000,
+		Client:               waClient,
+	})
+	for range 25 {
+		entry, found, _ := requeued.Take("whatsapp", remoteConv, "retry-msg", 7000)
+		if !found {
+			t.Fatal("retry-msg missing on Take")
+		}
+		requeued.FinishSend(entry, true)
+	}
+	if gotOrder, gotIdx, gotEntries := requeued.order.Len(), len(requeued.orderIdx), len(requeued.entries); gotOrder != 1 || gotIdx != 1 || gotEntries != 1 {
+		t.Fatalf("tracker sizes after repeated putBack = (order=%d, idx=%d, entries=%d), want (1, 1, 1)", gotOrder, gotIdx, gotEntries)
+	}
 }

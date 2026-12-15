@@ -828,7 +828,7 @@ func TestMarkReadRequestContextCancelsBeforeTransportDispatch(t *testing.T) {
 	}
 }
 
-func TestMarkReadRequestUsesCanonicalJIDWithoutMergingConversations(t *testing.T) {
+func TestMarkReadWithClientUsesCanonicalJIDWithoutMergingConversations(t *testing.T) {
 	transport := newReadReceiptTestTransport(t)
 	store, err := db.New(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -853,8 +853,8 @@ func TestMarkReadRequestUsesCanonicalJIDWithoutMergingConversations(t *testing.T
 
 	b := senderTestBridge(senderTestLIDs{senderTestLID: senderTestPhone})
 	b.store = store
-	if err := b.MarkReadRequestContext(context.Background(), lidConv, []string{"msg-1"}, "", time.Now()); err != nil {
-		t.Fatalf("MarkReadRequestContext(): %v", err)
+	if err := b.MarkReadWithClient(context.Background(), b.client, lidConv, []string{"msg-1"}, "", time.Now()); err != nil {
+		t.Fatalf("MarkReadWithClient(): %v", err)
 	}
 	if len(transport.receipts) != 1 || transport.receipts[0].chat.String() != senderTestPhone+"@s.whatsapp.net" {
 		t.Fatalf("receipts = %+v, want canonical phone chat JID", transport.receipts)
@@ -864,6 +864,14 @@ func TestMarkReadRequestUsesCanonicalJIDWithoutMergingConversations(t *testing.T
 	}
 	if got, err := store.GetConversation(phoneConv); err != nil || got == nil {
 		t.Fatalf("phone conversation missing: got=%+v err=%v", got, err)
+	}
+
+	// MarkReadRequest preserves main's normalizeConversationJID merge behavior.
+	if err := b.MarkReadRequest(lidConv, []string{"msg-2"}, "", time.Now()); err != nil {
+		t.Fatalf("MarkReadRequest(): %v", err)
+	}
+	if got, err := store.GetConversation(lidConv); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetConversation(%s) = (%+v, %v), want sql.ErrNoRows after MarkReadRequest merge", lidConv, got, err)
 	}
 }
 
