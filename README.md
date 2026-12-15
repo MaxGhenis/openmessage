@@ -105,7 +105,8 @@ If the browser is signed out, sign in again in the same profile. Then check
 `google.supervisor.state`: repeated rejected cookies can leave it `blocked`,
 even after the browser signs back in. Press **Reconnect** in the web UI, or
 send an authenticated `POST /api/google/reconnect` with the control token
-when the web UI is enabled. An MCP-only service can be restarted instead.
+when the web UI is enabled. For an MCP-only setup, restart the service
+that holds the Google connection.
 Re-pair only if repair and reconnect do not recover the session.
 
 These instructions cover a profile on the systemd host. A container also
