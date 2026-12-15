@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3258,7 +3259,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), true)
+	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), account, true)
 	if err != nil {
 		return err
 	}
@@ -3441,7 +3442,7 @@ func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReact
 		return nil, nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)
+	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, account, false)
 	return target, err
 }
 
@@ -3458,7 +3459,9 @@ const (
 // targetTimestamp: the author's message sent then, else, with useEditTimes, the
 // author's message edited then, else the author's nearest message. A payload
 // that names no author can't use edit times, which could be anyone's in a group.
-func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
+// account's own sends are also found by ID, because an outbox send is stored
+// without its sender, at the time Signal confirmed it.
+func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor, account string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, signalTargetNearby, nil
 	}
@@ -3469,6 +3472,16 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
 		return target, signalTargetSent, nil
 	}
+	mine := addressesMatch(targetAuthor, b.resolveContactAddress(account))
+	if mine {
+		send, err := b.store.GetMessageByID("signal:" + strconv.FormatInt(targetTimestamp, 10))
+		if err != nil {
+			return nil, signalTargetNearby, err
+		}
+		if isSignalSendBy(send, targetAuthor) && send.ConversationID == conversationID {
+			return send, signalTargetSent, nil
+		}
+	}
 	if useEditTimes && targetAuthor != "" {
 		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
 		if err != nil {
@@ -3477,6 +3490,9 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp); target != nil {
 			return target, signalTargetEdited, nil
 		}
+		if i := slices.IndexFunc(edited, func(m *db.Message) bool { return mine && isSignalSendBy(m, targetAuthor) }); i >= 0 {
+			return edited[i], signalTargetEdited, nil
+		}
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
@@ -3484,6 +3500,13 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		return nil, signalTargetNearby, err
 	}
 	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), signalTargetNearby, nil
+}
+
+// isSignalSendBy reports whether message is a send of account's whose ID has
+// the time it was sent. An outbox send is stored without its sender.
+func isSignalSendBy(message *db.Message, account string) bool {
+	_, _, ok := legacySignalOutgoingTimestamp(message)
+	return ok && (strings.TrimSpace(message.SenderNumber) == "" || addressesMatch(message.SenderNumber, account))
 }
 
 func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {

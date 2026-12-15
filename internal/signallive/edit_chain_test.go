@@ -348,19 +348,12 @@ func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 
 // A message sent through the outbox is stored without a sender, at the time
 // Signal confirmed it, until Signal's copy of it arrives. A reaction to it
-// before then goes to my nearest message, as on main, and so does its removal
-// after the copy arrives.
+// before then comes off after the copy arrives.
 func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	const s = int64(1000)
 	b := openChainBridge(t, t.TempDir())
 	chainStep{at: -2 * s, body: "X", mine: true}.receive(b)
-	if err := b.store.UpsertMessage(&db.Message{
-		MessageID: fmt.Sprintf("signal:%d", chainStart), ConversationID: "signal:" + chainTaylor,
-		Body: "A", TimestampMS: chainStart + 6*s, IsFromMe: true, Status: "sent",
-		SourcePlatform: "signal", SourceID: fmt.Sprint(chainStart),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	storeOutboxSend(t, b, nil)
 	chainStep{at: 10 * s, body: "👍", kind: "react", mine: true}.receive(b)
 	chainStep{body: "A", mine: true}.receive(b)
 	chainStep{at: 20 * s, body: "👍", kind: "react", mine: true, remove: true}.receive(b)
