@@ -53,23 +53,23 @@ func (s *Store) RepairContentlessRecency() (int, error) {
 		UPDATE conversations
 		SET last_message_ts = (
 			SELECT MAX(timestamp_ms) FROM messages m
-			WHERE m.conversation_id = conversations.conversation_id AND ` + contentPredicate + `
+			WHERE m.conversation_id = conversations.conversation_id AND m.hidden = 0 AND ` + contentPredicate + `
 		)
 		WHERE
 			-- a stored message is currently setting recency...
 			last_message_ts = (
 				SELECT MAX(timestamp_ms) FROM messages m
-				WHERE m.conversation_id = conversations.conversation_id
+				WHERE m.conversation_id = conversations.conversation_id AND m.hidden = 0
 			)
 			-- ...and that newest message is contentless (its ts is above the newest content message)...
 			AND last_message_ts > (
 				SELECT MAX(timestamp_ms) FROM messages m
-				WHERE m.conversation_id = conversations.conversation_id AND ` + contentPredicate + `
+				WHERE m.conversation_id = conversations.conversation_id AND m.hidden = 0 AND ` + contentPredicate + `
 			)
 			-- ...and at least one content-bearing message exists to drop down to.
 			AND EXISTS (
 				SELECT 1 FROM messages m
-				WHERE m.conversation_id = conversations.conversation_id AND ` + contentPredicate + `
+				WHERE m.conversation_id = conversations.conversation_id AND m.hidden = 0 AND ` + contentPredicate + `
 			)
 	`)
 	if err != nil {

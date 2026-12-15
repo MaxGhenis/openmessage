@@ -1165,31 +1165,42 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 const GoogleEditTimestampWindowMS int64 = 10
 
 func hasNearbyGoogleMessageTx(tx *sql.Tx, m *Message, windowMS int64) (bool, error) {
-	if tx == nil || m == nil || strings.TrimSpace(m.ConversationID) == "" || m.TimestampMS <= 0 {
+	if tx == nil || !isGoogleEditTextEligible(m) || strings.TrimSpace(m.ConversationID) == "" || m.TimestampMS <= 0 {
 		return false, nil
 	}
 	isFromMeInt := 0
 	if m.IsFromMe {
 		isFromMeInt = 1
 	}
-	var found int
-	err := tx.QueryRow(`
-		SELECT 1 FROM messages
+	rows, err := tx.Query(`
+		SELECT body, media_id, status, sender_number, source_platform
+		FROM messages
 		WHERE conversation_id = ?
 			AND message_id != ?
+			AND hidden = 0
 			AND message_id NOT LIKE 'tmp\_%' ESCAPE '\'
 			AND (source_platform = '' OR source_platform = 'sms')
 			AND is_from_me = ?
 			AND timestamp_ms BETWEEN ? AND ?
-		LIMIT 1
-	`, m.ConversationID, m.MessageID, isFromMeInt, m.TimestampMS-windowMS, m.TimestampMS+windowMS).Scan(&found)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	`, m.ConversationID, m.MessageID, isFromMeInt, m.TimestampMS-windowMS, m.TimestampMS+windowMS)
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+	defer rows.Close()
+	for rows.Next() {
+		cand := &Message{IsFromMe: m.IsFromMe}
+		if err := rows.Scan(&cand.Body, &cand.MediaID, &cand.Status, &cand.SenderNumber, &cand.SourcePlatform); err != nil {
+			return false, err
+		}
+		if !isGoogleEditTextEligible(cand) {
+			continue
+		}
+		if !sameGoogleEditSender(m, cand) {
+			continue
+		}
+		return true, nil
+	}
+	return false, rows.Err()
 }
 
 func loadMessageByIDTx(tx *sql.Tx, messageID string) (*Message, error) {

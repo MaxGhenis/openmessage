@@ -212,7 +212,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
-	if res != nil && res.PossibleEditReplacement && !evt.IsOld && h.OnPossibleEditReplacement != nil {
+	if res != nil && res.PossibleEditReplacement && !evt.IsOld && !messageNeedsPendingMediaRefresh(msg, dbMsg) && h.OnPossibleEditReplacement != nil {
 		h.OnPossibleEditReplacement(dbMsg.ConversationID, dbMsg.MessageID, dbMsg.TimestampMS, dbMsg.IsFromMe)
 	}
 

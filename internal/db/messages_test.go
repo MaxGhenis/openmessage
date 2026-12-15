@@ -1754,14 +1754,16 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	}
 }
 
-func TestGoogleEditReplacementDetectionAndWindowPrune(t *testing.T) {
+func TestGoogleEditReplacementDetectionAndReconcile(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close()
 
-	// Seed an older message, the original outgoing message, a tmp placeholder, and a WhatsApp message.
+	// Seed an older message, the original outgoing message (with reaction, reply, and schedule ref),
+	// a tmp placeholder, and a WhatsApp message.
 	seed := []*Message{
 		{MessageID: "18225", ConversationID: "423", Body: "earlier", TimestampMS: 1797287859338, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
-		{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms", Reactions: `[{"emoji":"❤️","count":1,"actors":["Lisa"]}]`},
+		{MessageID: "18229", ConversationID: "423", Body: "replying to original", TimestampMS: 1797338610000, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms", ReplyToID: "18226"},
 		{MessageID: "tmp_pending", ConversationID: "423", Body: "still sending", TimestampMS: 1797338607290, Status: "OUTGOING_SENDING", IsFromMe: true, SourcePlatform: "sms"},
 		{MessageID: "whatsapp:keep", ConversationID: "423", Body: "wa", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "whatsapp"},
 	}
@@ -1769,6 +1771,17 @@ func TestGoogleEditReplacementDetectionAndWindowPrune(t *testing.T) {
 		if err := store.UpsertMessage(m); err != nil {
 			t.Fatalf("seed %s: %v", m.MessageID, err)
 		}
+	}
+	if err := store.CreateScheduledMessage(&ScheduledMessage{
+		ID:             "sched-reply-1",
+		ConversationID: "423",
+		Body:           "scheduled reply",
+		ReplyToID:      "18226",
+		SendAt:         1797339999000,
+		Status:         ScheduleStatusPending,
+		CreatedAt:      1797338615000,
+	}); err != nil {
+		t.Fatalf("CreateScheduledMessage: %v", err)
 	}
 
 	// Normal message well after 18226 does NOT trigger PossibleEditReplacement.
@@ -1782,9 +1795,20 @@ func TestGoogleEditReplacementDetectionAndWindowPrune(t *testing.T) {
 		t.Fatal("normal message unexpectedly flagged PossibleEditReplacement=true")
 	}
 
+	// Pending media placeholder within 10ms does NOT trigger PossibleEditReplacement.
+	placeholderRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "18226_img", ConversationID: "423", Body: "Image from phone", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcile(placeholder): %v", err)
+	}
+	if placeholderRes.PossibleEditReplacement {
+		t.Fatal("pending media placeholder unexpectedly flagged PossibleEditReplacement=true")
+	}
+
 	// Edited message arrives untagged at original timestamp + 1ms -> PossibleEditReplacement=true.
 	editRes, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+		MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms", Reactions: `[{"emoji":"👍","count":1,"actors":["Bob"]}]`,
 	}, "", true)
 	if err != nil {
 		t.Fatalf("StoreGoogleMessageAndReconcile(edit): %v", err)
@@ -1804,23 +1828,142 @@ func TestGoogleEditReplacementDetectionAndWindowPrune(t *testing.T) {
 		t.Fatal("repeat delivery of 18227 unexpectedly flagged PossibleEditReplacement=true")
 	}
 
-	// Window prune removes 18226, keeps 18225/18227/18230/tmp_pending/whatsapp:keep, and marks 18227 edited=true.
-	deleted, err := store.ReconcileGoogleMessagesWindow("423", []string{"18230", "18227", "18225"}, 1797287859338, 1797339047481, "18227", 1797338607291, true)
+	// Safety guards: missing newMsgID or zero minFetchedTS or uncovered candidate timestamp -> no-op.
+	for _, tc := range []struct {
+		name       string
+		present    []string
+		minTS      int64
+		maxTS      int64
+		reachedEnd bool
+	}{
+		{name: "new message absent from page", present: []string{"18230", "18225"}, minTS: 1797287859338, maxTS: 1797339047481},
+		{name: "zero minTS", present: []string{"18230", "18227"}, minTS: 0, maxTS: 1797339047481},
+		{name: "candidate below minTS without reachedEnd", present: []string{"18230", "18227"}, minTS: 1797338607291, maxTS: 1797339047481, reachedEnd: false},
+	} {
+		replaced, rerr := store.ReconcileGoogleEditReplacement("423", "18227", 1797338607291, true, tc.present, tc.minTS, tc.maxTS, tc.reachedEnd)
+		if rerr != nil || replaced != "" {
+			t.Fatalf("%s: got (%q, %v), want (\"\", nil)", tc.name, replaced, rerr)
+		}
+	}
+
+	// Covered page hides 18226 (keeping row), keeps 18225/18227/18230/tmp_pending/whatsapp:keep,
+	// repoints replies & scheduled replies, merges reactions, and marks 18227 edited=true.
+	replaced, err := store.ReconcileGoogleEditReplacement("423", "18227", 1797338607291, true, []string{"18230", "18227", "18226_img", "18225"}, 1797287859338, 1797339047481, false)
 	if err != nil {
-		t.Fatalf("ReconcileGoogleMessagesWindow: %v", err)
+		t.Fatalf("ReconcileGoogleEditReplacement: %v", err)
 	}
-	if len(deleted) != 1 || deleted[0] != "18226" {
-		t.Fatalf("deleted = %v, want [18226]", deleted)
+	if replaced != "18226" {
+		t.Fatalf("replaced = %q, want 18226", replaced)
 	}
-	if gone, _ := store.GetMessageByID("18226"); gone != nil {
-		t.Fatalf("18226 still present after prune: %+v", gone)
+	origRow, err := store.GetMessageByID("18226")
+	if err != nil || origRow == nil || !origRow.Hidden {
+		t.Fatalf("18226 = (%+v, %v), want preserved row with Hidden=true", origRow, err)
 	}
-	if editedMsg, _ := store.GetMessageByID("18227"); editedMsg == nil || !editedMsg.Edited {
-		t.Fatalf("18227 = %+v, want edited=true", editedMsg)
+	visible, err := store.GetMessagesByConversation("423", 100)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	for _, m := range visible {
+		if m.MessageID == "18226" {
+			t.Fatal("18226 should be excluded from GetMessagesByConversation when Hidden=true")
+		}
+	}
+	if hits, err := store.SearchMessages("pat due", "", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("SearchMessages(pat due) = (%+v, %v), want hidden message excluded", hits, err)
+	}
+	if replyRow, err := store.GetMessageByID("18229"); err != nil || replyRow == nil || replyRow.ReplyToID != "18227" {
+		t.Fatalf("18229 reply_to_id = (%+v, %v), want 18227", replyRow, err)
+	}
+	if schedRow, err := store.GetScheduledMessage("sched-reply-1"); err != nil || schedRow == nil || schedRow.ReplyToID != "18227" {
+		t.Fatalf("sched-reply-1 reply_to_id = (%+v, %v), want 18227", schedRow, err)
+	}
+	editedMsg, err := store.GetMessageByID("18227")
+	if err != nil || editedMsg == nil || !editedMsg.Edited {
+		t.Fatalf("18227 = (%+v, %v), want edited=true", editedMsg, err)
+	}
+	if !strings.Contains(editedMsg.Reactions, "❤️") || !strings.Contains(editedMsg.Reactions, "👍") {
+		t.Fatalf("18227 reactions = %q, want merged ❤️ and 👍", editedMsg.Reactions)
 	}
 	for _, keepID := range []string{"18225", "18230", "tmp_pending", "whatsapp:keep"} {
-		if m, _ := store.GetMessageByID(keepID); m == nil {
-			t.Fatalf("%s was unexpectedly pruned", keepID)
+		if m, _ := store.GetMessageByID(keepID); m == nil || m.Hidden {
+			t.Fatalf("%s was unexpectedly hidden/deleted: %+v", keepID, m)
 		}
+	}
+
+	// Second consecutive edit (18228) ignores already-hidden 18226 and hides 18227.
+	secondRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "18228", ConversationID: "423", Body: "good luck with pat duty today!!", TimestampMS: 1797338607292, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil || !secondRes.PossibleEditReplacement {
+		t.Fatalf("StoreGoogleMessageAndReconcile(2nd edit) = (%+v, %v)", secondRes, err)
+	}
+	replaced2, err := store.ReconcileGoogleEditReplacement("423", "18228", 1797338607292, true, []string{"18230", "18228", "18226_img", "18225"}, 1797287859338, 1797339047481, false)
+	if err != nil || replaced2 != "18227" {
+		t.Fatalf("2nd ReconcileGoogleEditReplacement = (%q, %v), want 18227", replaced2, err)
+	}
+	if m18227, _ := store.GetMessageByID("18227"); m18227 == nil || !m18227.Hidden {
+		t.Fatalf("18227 should be hidden after 2nd edit, got %+v", m18227)
+	}
+	if replyRow, _ := store.GetMessageByID("18229"); replyRow == nil || replyRow.ReplyToID != "18228" {
+		t.Fatalf("18229 reply_to_id = %+v, want 18228", replyRow)
+	}
+}
+
+func TestGoogleEditReplacementSkipsAmbiguousOrIneligibleCandidates(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	// Two absent candidates in the 10ms window -> uncertain, do nothing.
+	for _, m := range []*Message{
+		{MessageID: "a1", ConversationID: "c-ambig", Body: "one", TimestampMS: 1000, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "a2", ConversationID: "c-ambig", Body: "two", TimestampMS: 1001, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "a3", ConversationID: "c-ambig", Body: "three", TimestampMS: 1002, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+	if replaced, err := store.ReconcileGoogleEditReplacement("c-ambig", "a3", 1002, true, []string{"a3"}, 900, 1100, true); err != nil || replaced != "" {
+		t.Fatalf("ambiguous edit = (%q, %v), want (\"\", nil)", replaced, err)
+	}
+	for _, id := range []string{"a1", "a2", "a3"} {
+		m, _ := store.GetMessageByID(id)
+		if m == nil || m.Hidden || m.Edited {
+			t.Fatalf("ambiguous case mutated %s: %+v", id, m)
+		}
+	}
+
+	// Group incoming message from a different sender in 10ms window -> do nothing.
+	for _, m := range []*Message{
+		{MessageID: "g1", ConversationID: "c-group", SenderNumber: "+1111", Body: "hi", TimestampMS: 2000, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+		{MessageID: "g2", ConversationID: "c-group", SenderNumber: "+2222", Body: "hey", TimestampMS: 2001, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+	if replaced, err := store.ReconcileGoogleEditReplacement("c-group", "g2", 2001, false, []string{"g2"}, 1900, 2100, false); err != nil || replaced != "" {
+		t.Fatalf("group cross-sender = (%q, %v), want (\"\", nil)", replaced, err)
+	}
+	if g1, _ := store.GetMessageByID("g1"); g1 == nil || g1.Hidden {
+		t.Fatalf("g1 from different sender was hidden: %+v", g1)
+	}
+
+	// Failed send or media part in 10ms window -> do nothing.
+	for _, m := range []*Message{
+		{MessageID: "f1", ConversationID: "c-fail", Body: "failed send", TimestampMS: 3000, Status: "OUTGOING_FAILED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "f2", ConversationID: "c-fail", Body: "new text", TimestampMS: 3001, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "m1", ConversationID: "c-media", Body: "photo", MediaID: "mid-1", TimestampMS: 4000, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "m2", ConversationID: "c-media", Body: "text", TimestampMS: 4001, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+	if replaced, err := store.ReconcileGoogleEditReplacement("c-fail", "f2", 3001, true, []string{"f2"}, 2900, 3100, false); err != nil || replaced != "" {
+		t.Fatalf("failed send = (%q, %v), want (\"\", nil)", replaced, err)
+	}
+	if replaced, err := store.ReconcileGoogleEditReplacement("c-media", "m2", 4001, true, []string{"m2"}, 3900, 4100, false); err != nil || replaced != "" {
+		t.Fatalf("media part = (%q, %v), want (\"\", nil)", replaced, err)
 	}
 }

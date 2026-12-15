@@ -132,7 +132,7 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	}
 	rows, err := s.db.Query(
 		`SELECT message_id, body, reactions FROM messages
-		 WHERE conversation_id = ? AND timestamp_ms <= ? AND TRIM(body) != ''
+		 WHERE conversation_id = ? AND hidden = 0 AND timestamp_ms <= ? AND TRIM(body) != ''
 		 ORDER BY timestamp_ms DESC LIMIT 200`,
 		conversationID, beforeTS,
 	)
@@ -224,6 +224,53 @@ func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool
 	return string(b), true, nil
 }
 
+// mergeReactionsJSON merges reactions from incomingJSON into existingJSON,
+// deduplicating actors per emoji and preserving order.
+func mergeReactionsJSON(existingJSON, incomingJSON string) string {
+	incomingJSON = strings.TrimSpace(incomingJSON)
+	if incomingJSON == "" || incomingJSON == "null" {
+		return existingJSON
+	}
+	var incoming []tapbackReaction
+	if err := json.Unmarshal([]byte(incomingJSON), &incoming); err != nil {
+		return existingJSON
+	}
+	merged := existingJSON
+	for _, r := range incoming {
+		emoji := strings.TrimSpace(r.Emoji)
+		if emoji == "" || r.Count <= 0 {
+			continue
+		}
+		if len(r.Actors) > 0 {
+			for _, actor := range r.Actors {
+				next, changed, err := mergeReaction(merged, emoji, actor, false)
+				if err == nil && changed {
+					merged = next
+				}
+			}
+			continue
+		}
+		var current []tapbackReaction
+		if trimmed := strings.TrimSpace(merged); trimmed != "" && trimmed != "null" {
+			_ = json.Unmarshal([]byte(trimmed), &current)
+		}
+		found := false
+		for _, cur := range current {
+			if cur.Emoji == emoji {
+				found = true
+				break
+			}
+		}
+		if !found {
+			current = append(current, tapbackReaction{Emoji: emoji, Count: r.Count})
+			if b, err := json.Marshal(current); err == nil {
+				merged = string(b)
+			}
+		}
+	}
+	return merged
+}
+
 // RepairTapbacks converts already-stored tapback text messages into reactions
 // on their referenced messages and removes the standalone tapback rows. Returns
 // the number converted.
@@ -231,9 +278,11 @@ func (s *Store) RepairTapbacks() (int, error) {
 	rows, err := s.db.Query(`
 		SELECT message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, is_from_me
 		FROM messages
-		WHERE body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
+		WHERE hidden = 0 AND (
+		   body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
 		   OR body LIKE 'Laughed at %' OR body LIKE 'Emphasized %' OR body LIKE 'Questioned %'
 		   OR body LIKE 'Removed a %' OR body LIKE 'Reacted %'
+		)
 	`)
 	if err != nil {
 		return 0, err

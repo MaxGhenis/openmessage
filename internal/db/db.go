@@ -80,6 +80,7 @@ type Message struct {
 	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
 	TranscriptModel string `json:"transcript_model,omitempty"`
 	Edited          bool   `json:"edited,omitempty"`
+	Hidden          bool   `json:"hidden,omitempty"`
 
 	// MediaUnavailable is why the attachment cannot be downloaded: a
 	// download attempt found its platform client has no copy. Empty when it
@@ -569,7 +570,8 @@ func (s *Store) migrate() error {
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
 		reply_to_id TEXT NOT NULL DEFAULT '',
-		edited INTEGER NOT NULL DEFAULT 0
+		edited INTEGER NOT NULL DEFAULT 0,
+		hidden INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS db_sequences (
@@ -656,6 +658,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",

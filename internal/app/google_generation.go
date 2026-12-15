@@ -51,6 +51,9 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
+		OnPossibleEditReplacement: func(conversationID, messageID string, timestampMS int64, isFromMe bool) {
+			a.StartEditReplacementReconcile(conversationID, messageID, timestampMS, isFromMe)
+		},
 		OnPhoneRespondingChange: generation.PhoneResponding,
 		OnConnectionLost:        generation.ConnectionLost,
 		OnSessionInvalid:        generation.SessionInvalid,

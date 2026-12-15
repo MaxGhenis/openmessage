@@ -889,15 +889,22 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 }
 
 func (a *App) reconcileEditReplacement(convID, messageID string, timestampMS int64, isFromMe bool) {
+	if timestampMS <= 0 || strings.TrimSpace(convID) == "" || strings.TrimSpace(messageID) == "" {
+		return
+	}
 	catchUp := a.beginGoogleCatchUp("edit_replacement_reconcile")
 	if catchUp == nil {
 		return
 	}
 	defer catchUp.finish()
 
-	var fetched []*gmproto.Message
+	presentIDs := make([]string, 0, recentReconcileMessageLimit)
+	seen := make(map[string]struct{}, recentReconcileMessageLimit)
+	seenCursors := make(map[string]struct{})
 	var cursor *gmproto.Cursor
+	var minFetchedTS, maxFetchedTS int64
 	reachedEnd := false
+
 	for page := 0; page < recentReconcileMaxPages; page++ {
 		if !catchUp.stillCurrent() {
 			return
@@ -915,15 +922,36 @@ func (a *App) reconcileEditReplacement(convID, messageID string, timestampMS int
 			reachedEnd = true
 			break
 		}
-		fetched = append(fetched, msgs...)
 
-		minPageTS := int64(0)
+		fresh := make([]*gmproto.Message, 0, len(msgs))
 		for _, msg := range msgs {
-			if ts := msg.GetTimestamp() / 1000; ts > 0 && (minPageTS == 0 || ts < minPageTS) {
-				minPageTS = ts
+			if msg == nil {
+				continue
+			}
+			id := strings.TrimSpace(msg.GetMessageID())
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			fresh = append(fresh, msg)
+			presentIDs = append(presentIDs, id)
+			if ts := msg.GetTimestamp() / 1000; ts > 0 {
+				if minFetchedTS == 0 || ts < minFetchedTS {
+					minFetchedTS = ts
+				}
+				if ts > maxFetchedTS {
+					maxFetchedTS = ts
+				}
 			}
 		}
-		if timestampMS > 0 && minPageTS > 0 && minPageTS <= timestampMS-db.GoogleEditTimestampWindowMS {
+		if len(fresh) == 0 {
+			break
+		}
+
+		if minFetchedTS > 0 && minFetchedTS < timestampMS-db.GoogleEditTimestampWindowMS {
 			break
 		}
 
@@ -932,77 +960,37 @@ func (a *App) reconcileEditReplacement(convID, messageID string, timestampMS int
 			nextCursor = nil
 		}
 		if nextCursor == nil {
-			if len(msgs) < recentReconcileMessageLimit {
-				reachedEnd = true
-				break
-			}
-			if oldest := oldestCursorAnchor(msgs, msgs); oldest != nil {
+			if oldest := oldestCursorAnchor(msgs, fresh); oldest != nil {
 				nextCursor = &gmproto.Cursor{
 					LastItemID:        oldest.GetMessageID(),
 					LastItemTimestamp: oldest.GetTimestamp() / 1000,
 				}
 			}
 		}
-		if nextCursor == nil || (cursor != nil && nextCursor.GetLastItemID() == cursor.GetLastItemID() && nextCursor.GetLastItemTimestamp() == cursor.GetLastItemTimestamp()) {
+		if nextCursor == nil {
 			break
 		}
+		cursorKey := fmt.Sprintf("%s@%d", nextCursor.GetLastItemID(), nextCursor.GetLastItemTimestamp())
+		if _, dup := seenCursors[cursorKey]; dup {
+			break
+		}
+		seenCursors[cursorKey] = struct{}{}
 		cursor = nextCursor
 	}
 
-	if len(fetched) == 0 {
+	if a.Store == nil || len(presentIDs) == 0 {
 		return
 	}
-	for _, msg := range oldestFirst(fetched) {
-		catchUp.storeMessage(convID, nil, msg)
-	}
-	deleted, err := a.pruneMissingGoogleMessages(convID, fetched, reachedEnd, messageID, timestampMS, isFromMe)
+	replacedID, err := a.Store.ReconcileGoogleEditReplacement(convID, messageID, timestampMS, isFromMe, presentIDs, minFetchedTS, maxFetchedTS, reachedEnd)
 	if err != nil {
-		a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Msg("Edit replacement reconcile: prune failed")
+		a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Msg("Edit replacement reconcile: update failed")
 		return
 	}
-	if len(deleted) > 0 {
-		a.Logger.Info().Str("conv_id", convID).Str("msg_id", messageID).Strs("deleted_ids", deleted).Msg("Pruned replaced Google message(s) after edit")
+	if replacedID != "" {
+		a.Logger.Info().Str("conv_id", convID).Str("msg_id", messageID).Str("replaced_id", replacedID).Msg("Hid replaced Google message after edit")
 		a.emitMessagesChange(convID)
 		a.emitConversationsChange()
 	}
-}
-
-func (a *App) pruneMissingGoogleMessages(convID string, fetched []*gmproto.Message, reachedEnd bool, triggerMsgID string, triggerTimestampMS int64, triggerIsFromMe bool) ([]string, error) {
-	if a.Store == nil || len(fetched) == 0 {
-		return nil, nil
-	}
-	presentIDs := make([]string, 0, len(fetched))
-	var minTS, maxTS int64
-	for _, msg := range fetched {
-		if msg == nil {
-			continue
-		}
-		if id := strings.TrimSpace(msg.GetMessageID()); id != "" {
-			presentIDs = append(presentIDs, id)
-		}
-		if ts := msg.GetTimestamp() / 1000; ts > 0 {
-			if minTS == 0 || ts < minTS {
-				minTS = ts
-			}
-			if ts > maxTS {
-				maxTS = ts
-			}
-		}
-	}
-	if triggerTimestampMS > 0 {
-		if upper := triggerTimestampMS + db.GoogleEditTimestampWindowMS; upper > maxTS {
-			maxTS = upper
-		}
-		if reachedEnd {
-			if lower := triggerTimestampMS - db.GoogleEditTimestampWindowMS; minTS == 0 || lower < minTS {
-				minTS = lower
-			}
-		}
-	}
-	if (!reachedEnd && len(presentIDs) < 2) || minTS >= maxTS {
-		return nil, nil
-	}
-	return a.Store.ReconcileGoogleMessagesWindow(convID, presentIDs, minTS, maxTS, triggerMsgID, triggerTimestampMS, triggerIsFromMe)
 }
 
 func (a *App) refreshPendingMediaMessageWithSchedule(convID, messageID string, schedule []time.Duration) {

@@ -1159,4 +1159,17 @@ func TestHandleMessageTriggersPossibleEditReplacement(t *testing.T) {
 	if len(calls) != 1 || calls[0].convID != "423" || calls[0].msgID != "18227" || calls[0].tsMS != 1797338607291 || !calls[0].isFromMe {
 		t.Fatalf("edit callbacks = %+v, want single call for 18227", calls)
 	}
+
+	// Pending incoming MMS placeholder within 10ms must NOT trigger edit replacement
+	// (nor lock body updates when the real caption arrives later).
+	incomingOrig := mkLiveMsg("18240", "", "incoming text", 1797338608000, false)
+	incomingOrig.Message.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE}
+	h.Handle(incomingOrig)
+	pendingMMS := mkLiveMsg("18241", "", "Image from phone", 1797338608001, false)
+	pendingMMS.Message.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE}
+	pendingMMS.Message.Type = 3
+	h.Handle(pendingMMS)
+	if len(calls) != 1 {
+		t.Fatalf("pending MMS unexpectedly triggered edit callback: %+v", calls)
+	}
 }
