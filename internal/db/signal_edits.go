@@ -1,0 +1,100 @@
+package db
+
+import (
+	"database/sql"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// A Signal edit names the message it changes by a time: when the message was
+// sent or, for a message that was edited before, when its last edit was made.
+// A reaction to an edited message names it the same way. So each Signal message
+// keeps the times of its edits in signal_edit_times, latest first, with a comma
+// before and after each one.
+
+const signalMessagesEditedAtQuery = `
+	SELECT ` + messageColumns + `
+	FROM messages
+	WHERE conversation_id = ? AND signal_edit_times != '' AND instr(signal_edit_times, ?) > 0
+	ORDER BY message_id ASC`
+
+// SignalMessagesEditedAt returns the messages in a conversation that have an
+// edit made at exactly timeMS.
+func (s *Store) SignalMessagesEditedAt(conversationID string, timeMS int64) ([]*Message, error) {
+	rows, err := s.db.Query(signalMessagesEditedAtQuery, conversationID, formatSignalEditTimes([]int64{timeMS}))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// UpsertSignalEdit stores m, the result of an edit made at editedMS, and
+// remembers that time.
+func (s *Store) UpsertSignalEdit(m *Message, editedMS int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	if err := addSignalEditTime(tx, m.MessageID, editedMS); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AddSignalEditTime remembers that a stored message was edited at editedMS.
+func (s *Store) AddSignalEditTime(messageID string, editedMS int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := addSignalEditTime(tx, messageID, editedMS); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func addSignalEditTime(tx *sql.Tx, messageID string, editedMS int64) error {
+	if editedMS <= 0 {
+		return nil
+	}
+	var stored string
+	err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`,
+		formatSignalEditTimes(append(parseSignalEditTimes(stored), editedMS)), messageID)
+	return err
+}
+
+func parseSignalEditTimes(stored string) []int64 {
+	var times []int64
+	for _, field := range strings.Split(stored, ",") {
+		if timeMS, err := strconv.ParseInt(field, 10, 64); err == nil {
+			times = append(times, timeMS)
+		}
+	}
+	return times
+}
+
+func formatSignalEditTimes(times []int64) string {
+	times = slices.Clone(times)
+	slices.Sort(times)
+	var out strings.Builder
+	out.WriteString(",")
+	for _, timeMS := range slices.Backward(slices.Compact(times)) {
+		out.WriteString(strconv.FormatInt(timeMS, 10) + ",")
+	}
+	return out.String()
+}
