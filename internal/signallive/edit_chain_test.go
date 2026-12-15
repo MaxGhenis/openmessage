@@ -142,6 +142,10 @@ func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
 		react := func(at, target int64) chainStep {
 			return chainStep{at: at, target: target, body: "👍", kind: "react", mine: mine}
 		}
+		unreact := func(at, target int64, emoji string) chainStep {
+			return chainStep{at: at, target: target, body: emoji, kind: "react", mine: mine, remove: true}
+		}
+		heart := chainStep{at: 2*m + 30*s, target: m + 18*s, body: "❤️", kind: "react", mine: mine}
 		for _, tc := range []struct {
 			name  string
 			steps []chainStep
@@ -161,6 +165,10 @@ func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
 			{"a reaction to a message sent at the time of an edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m, "X"), react(2*m, m)}, []string{"B (edited)", "X 👍1"}},
 			{"an edit that arrives after a later one", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(4*m, 2*m, "E")}, []string{"E (edited)"}},
 			{"an edit that arrives after a later one, alone", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C")}, []string{"D (edited)"}},
+			{"a late edit of a message that isn't stored", []chainStep{say(10*s, "A"), edit(m, 10*s, "B"), edit(2*m, m, "C"), edit(20*s, 0, "Y")}, []string{"C (edited)"}},
+			{"an edit that arrives after a later one, twice", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(2*m, m, "C")}, []string{"D (edited)"}},
+			{"a reaction taken back after its edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+5*s, "X"), react(2*m, m), unreact(3*m, m, "👍")}, []string{"B (edited)", "X"}},
+			{"a reaction taken back near another reaction", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(m+5*s, m, "C"), say(m+18*s, "X"), heart, unreact(3*m, m+5*s, "👍")}, []string{"C (edited)", "X ❤️1"}},
 		} {
 			t.Run(who+"/"+tc.name, func(t *testing.T) {
 				if got := runEditChain(t, tc.steps); !slices.Equal(got, tc.want) {
@@ -250,6 +258,15 @@ func TestSignalEditTimesKeepToTheirAuthor(t *testing.T) {
 				t.Errorf("thread = %q, want the edited message kept as \"B (edited)\"", got)
 			}
 		})
+		t.Run(who+"/an edit by the other person at the send time", func(t *testing.T) {
+			got := runEditChain(t, []chainStep{
+				{body: "A", mine: mine},
+				{at: m, body: "B", kind: "edit", mine: !mine},
+			})
+			if !slices.Contains(got, "A") {
+				t.Errorf("thread = %q, want the message kept as \"A\"", got)
+			}
+		})
 		t.Run(who+"/a reaction to the other person's message", func(t *testing.T) {
 			got := runEditChain(t, []chainStep{
 				{body: "A", mine: mine},
@@ -264,18 +281,22 @@ func TestSignalEditTimesKeepToTheirAuthor(t *testing.T) {
 }
 
 // A message that an edit only guesses at, because the one it names isn't
-// stored, doesn't take the edit's time when it was sent at another time.
-// Otherwise a later edit or reaction that names that time would go to it too.
+// stored, doesn't take the edit's time. Otherwise a later edit or reaction that
+// names that time would go to it too.
 func TestSignalGuessedEditKeepsNoTime(t *testing.T) {
 	const s = int64(1000)
-	got := runEditChain(t, []chainStep{
-		{body: "X"},
-		{at: 20 * s, target: 10 * s, body: "B", kind: "edit"},
-		{at: 10 * s, body: "A"},
-		{at: 30 * s, target: 20 * s, body: "C", kind: "edit"},
-	})
-	if want := []string{"B (edited)", "C (edited)"}; !slices.Equal(got, want) {
-		t.Errorf("thread = %q, want %q", got, want)
+	for _, mine := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mine %v", mine), func(t *testing.T) {
+			got := runEditChain(t, []chainStep{
+				{body: "X", mine: mine},
+				{at: 20 * s, target: 10 * s, body: "B", kind: "edit", mine: mine},
+				{at: 10 * s, body: "A", mine: mine},
+				{at: 30 * s, target: 20 * s, body: "C", kind: "edit", mine: mine},
+			})
+			if want := []string{"B (edited)", "C (edited)"}; !slices.Equal(got, want) {
+				t.Errorf("thread = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -318,28 +339,31 @@ func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 	}
 }
 
-// A message of mine stored a little off the time Signal sent it, under an ID
-// that gives that time or none, is still the one its edits name.
+// A message sent through the outbox is stored when it's confirmed, a little
+// after Signal's time for it, under an ID made from that time. Its edits find it
+// by that ID, even when another message of mine is nearer the time.
 func TestSignalEditOfAMessageStoredOffItsSendTime(t *testing.T) {
 	const m = int64(60_000)
-	for _, id := range []string{fmt.Sprintf("signal:%d", chainStart), "signal:queued-1"} {
-		t.Run(id, func(t *testing.T) {
-			b := openChainBridge(t, t.TempDir())
-			if err := b.store.UpsertMessage(&db.Message{
-				MessageID: id, ConversationID: "signal:" + chainTaylor, SourcePlatform: "signal",
-				SenderNumber: chainMe, IsFromMe: true, Status: "sent", Body: "A", TimestampMS: chainStart + 300,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			for _, step := range []chainStep{
-				{at: m, body: "B", kind: "edit", mine: true},
-				{at: 2 * m, target: m, body: "C", kind: "edit", mine: true},
-			} {
-				step.receive(b)
-			}
-			if got, want := chainThread(t, b), []string{"C (edited)"}; !slices.Equal(got, want) {
-				t.Errorf("thread = %q, want %q", got, want)
-			}
-		})
+	b := openChainBridge(t, t.TempDir())
+	for _, row := range []struct {
+		id   string
+		body string
+		at   int64
+	}{{fmt.Sprintf("signal:%d", chainStart), "A", chainStart + 3_000}, {fmt.Sprintf("signal:%d", chainStart+1_000), "Y", chainStart + 1_000}} {
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: row.id, ConversationID: "signal:" + chainTaylor, SourcePlatform: "signal",
+			SenderNumber: chainMe, IsFromMe: true, Status: "sent", Body: row.body, TimestampMS: row.at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []chainStep{
+		{at: m, body: "B", kind: "edit", mine: true},
+		{at: 2 * m, target: m, body: "C", kind: "edit", mine: true},
+	} {
+		step.receive(b)
+	}
+	if got, want := chainThread(t, b), []string{"Y", "C (edited)"}; !slices.Equal(got, want) {
+		t.Errorf("thread = %q, want %q", got, want)
 	}
 }

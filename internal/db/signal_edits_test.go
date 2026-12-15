@@ -45,7 +45,7 @@ func TestSignalEditTimesNameTheirMessage(t *testing.T) {
 	}
 	edited := original("signal:1000", "signal:+1")
 	edited.Body, edited.Edited = "B", true
-	if err := store.UpsertSignalEdit(edited, 61_000); err != nil {
+	if err := store.UpsertSignalEdit(edited, 61_000, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpsertMessage(original("signal:1000", "signal:+1")); err != nil {
@@ -55,7 +55,7 @@ func TestSignalEditTimesNameTheirMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := original("signal:other", "signal:+2")
-	if err := store.UpsertSignalEdit(other, 61_000); err != nil {
+	if err := store.UpsertSignalEdit(other, 61_000, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.AddSignalEditTime("signal:missing", 61_000); err != nil {
