@@ -4684,6 +4684,19 @@ test('shows a failed outgoing bubble when send is rejected', async ({ page }) =>
   await expect(latestMessage.locator('.msg-retry-send')).toBeVisible();
 });
 
+const queuedSendCount = page => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+
+// The default server sends through the v2 outbox, which has no send keys.
+const serveLegacySends = page => page.route('**/api/status', route => route.fulfill({
+  json: {
+    v2_primary: false,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: false, paired: true },
+  },
+}));
+
 test('retries a failed queued message from the bubble', async ({ page }) => {
   const outbound = `Retry failed send ${Date.now()}`;
 
@@ -4709,6 +4722,128 @@ test('retries a failed queued message from the bubble', async ({ page }) => {
   const retriedMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
   await expect(retriedMessage.locator('.msg-status.status-failed')).toHaveCount(0);
   await expect(retriedMessage.locator('.msg-retry-send')).toHaveCount(0);
+});
+
+// The app stopped mid-send, so the message may already have gone out. Only a
+// press of "Send again" resends it, and the press names the send it repeats.
+test('asks before resending a message whose send was interrupted', async ({ page }) => {
+  const outbound = `Interrupted send ${Date.now()}`;
+  const first = Date.now() - 60_000;
+  const second = first + 30_000;
+  const interrupted = at => ({
+    status: 409,
+    json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'OpenMessage disconnected while this was sending.' },
+  });
+  const answers = [
+    { status: 409, json: { success: false, status: 'SENDING', error: 'message send already in progress' } },
+    interrupted(first),
+    { status: 503, json: { error: 'temporarily unavailable' } },
+    interrupted(second),
+    { status: 409, json: { success: false, status: 'FAILED', error: 'message send failed for this idempotency key' } },
+    { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-sent-again' } },
+  ];
+  const asked = [];
+  const keys = new Set();
+  await serveLegacySends(page);
+  await page.route('**/api/send', route => {
+    const body = route.request().postDataJSON();
+    asked.push(body.send_again || 0);
+    keys.add(body.idempotency_key);
+    return route.fulfill(answers[asked.length - 1]);
+  });
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const retry = bubble.locator('.msg-retry-send');
+  const menu = page.locator('#context-menu');
+  const shortcut = bubble.locator('.action-retry-send');
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect(retry).toHaveText('Retry');
+  await expect(shortcut).toHaveCount(1);
+
+  // A menu left open would still say "Retry send" after the answer changes. It
+  // covers the button here, but not on a wide message.
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await expect(menu).toContainText('Retry send');
+  await retry.dispatchEvent('click');
+  await expect(menu).toBeHidden();
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await expect(shortcut).toHaveCount(0);
+
+  // The answer can come between the two clicks of a double-click on Retry.
+  await retry.hover();
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.up({ clickCount: 2 });
+  await page.waitForTimeout(300);
+  expect(asked).toEqual([0, 0]);
+
+  const key = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1'))[0].id);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await expect(shortcut).toHaveCount(0);
+
+  // The retry after the 503 still repeats the first send. Another crash is a
+  // new question.
+  await retry.click();
+  await expect.poll(() => asked, { timeout: 15_000 }).toEqual([0, 0, first, first]);
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await menu.getByText('Send again (may duplicate)').click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second]);
+
+  // That send failed for good, so there's nothing left to repeat.
+  await expect(retry).toHaveText('Retry');
+  await retry.click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect([...keys]).toEqual([key]);
+});
+
+test('an interrupted photo or GIF names the send it repeats', async ({ page }) => {
+  const asked = [];
+  const keys = [];
+  const at = Date.now() - 60_000;
+  const answer = (route, key, sendAgain) => {
+    keys.push(key);
+    asked.push(sendAgain);
+    return route.fulfill(sendAgain
+      ? { status: 200, json: { success: true, status: 'SUCCESS', message_id: `e2e-again-${asked.length}` } }
+      : { status: 409, json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'It may already have been sent.' } });
+  };
+  await serveLegacySends(page);
+  await page.route('**/api/send-gif', route => {
+    const body = route.request().postDataJSON();
+    return answer(route, body.idempotency_key, body.send_again || 0);
+  });
+  await page.route('**/api/send-media', route => {
+    const form = route.request().postDataBuffer().toString('latin1');
+    const field = name => (form.match(new RegExp(`name="${name}"\\r\\n\\r\\n([^\\r]+)`)) || [])[1];
+    return answer(route, field('idempotency_key'), Number(field('send_again') || 0));
+  });
+  const retry = page.locator('#messages-area .msg-retry-send');
+
+  const threadID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.evaluate(id => localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+    id: 'tmp_gif', conversation_id: id, platform: 'sms', type: 'gif', status: 'pending',
+    gif_url: 'https://media.klipy.com/fake/again.gif', timestamp_ms: Date.now(),
+  }])), threadID);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await retry.click();
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+
+  await page.locator('#file-input').setInputFiles({ name: 'again.png', mimeType: 'image/png', buffer: Buffer.from('png') });
+  await page.locator('#send-btn').click();
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  // From the keyboard. Its click has no click count, unlike a mouse's.
+  await retry.press('Enter');
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(asked).toEqual([0, at, 0, at]);
+  expect(keys).toEqual(['tmp_gif', 'tmp_gif', expect.stringMatching(/^tmp_/), keys[2]]);
 });
 
 test('prunes a stale failed queued bubble when the retry is already sent', async ({ page, request }) => {
