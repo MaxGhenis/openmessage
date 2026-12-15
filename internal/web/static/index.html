@@ -778,9 +778,12 @@ html, body {
   padding: 4px 8px;
 }
 
-.conversation-list::-webkit-scrollbar { width: 4px; }
-.conversation-list::-webkit-scrollbar-track { background: transparent; }
-.conversation-list::-webkit-scrollbar-thumb {
+.conversation-list::-webkit-scrollbar,
+.favorites-rail::-webkit-scrollbar { width: 4px; }
+.conversation-list::-webkit-scrollbar-track,
+.favorites-rail::-webkit-scrollbar-track { background: transparent; }
+.conversation-list::-webkit-scrollbar-thumb,
+.favorites-rail::-webkit-scrollbar-thumb {
   background: var(--text-muted);
   border-radius: 2px;
 }
@@ -4230,11 +4233,24 @@ body::after {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  flex-shrink: 0;
   gap: 10px 8px;
   min-width: 0;
   min-height: 46px;
-  padding: 6px 20px 10px;
+  max-height: 142px; /* three rows, then it scrolls */
+  padding: 4px 20px 6px;
+  border-bottom: 4px solid transparent; /* cuts off the next row's badges */
+  overflow-y: auto;
+}
+
+/* One row when the conversation list needs the room. */
+.outbox-tray:not([hidden]) ~ .favorites-rail {
+  max-height: 50px;
+}
+
+@media (max-height: 600px), (max-width: 768px) {
+  .favorites-rail {
+    max-height: 50px;
+  }
 }
 
 .favorites-rail[hidden] {
@@ -10590,6 +10606,111 @@ body::after {
     ta.remove();
   }
 
+  async function imageBlobToPng(blob) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          const width = bitmap.width || 0;
+          const height = bitmap.height || 0;
+          if (!width || !height) {
+            throw new Error('Could not decode image.');
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Could not prepare image canvas.');
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise((resolve, reject) => {
+            canvas.toBlob((result) => {
+              if (result) resolve(result);
+              else reject(new Error('Could not encode image for clipboard.'));
+            }, 'image/png');
+          });
+        } finally {
+          if (typeof bitmap.close === 'function') bitmap.close();
+        }
+      } catch (err) {
+        if (err && err.message && (err.message.includes('Could not encode') || err.message.includes('Could not prepare'))) {
+          throw err;
+        }
+        // Fall through to <img> decoding for formats createImageBitmap cannot decode (e.g. SVG).
+      }
+    }
+
+    const objectURL = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = 'sync';
+      await new Promise((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Could not decode image.'));
+        img.src = objectURL;
+      });
+      const width = img.naturalWidth || img.width || 0;
+      const height = img.naturalHeight || img.height || 0;
+      if (!width || !height) {
+        throw new Error('Could not decode image.');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Could not prepare image canvas.');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error('Could not encode image for clipboard.'));
+        }, 'image/png');
+      });
+    } finally {
+      URL.revokeObjectURL(objectURL);
+    }
+  }
+
+  async function copyImageToClipboard(source, fallbackMimeType = '') {
+    const isBlobSource = source instanceof Blob;
+    const isLazyBlobSource = typeof source === 'function';
+    const imageSrc = (isBlobSource || isLazyBlobSource) ? '' : String(source || '').trim();
+    if (!isBlobSource && !isLazyBlobSource && !imageSrc) {
+      throw new Error('Image unavailable.');
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem !== 'function') {
+      throw new Error('Copying images to the clipboard is not supported in this browser.');
+    }
+    // Pass a Promise<Blob> to ClipboardItem so clipboard.write() is invoked
+    // synchronously inside the user's click gesture (required by WebKit/Safari).
+    const pngBlobPromise = (async () => {
+      let blob;
+      if (isBlobSource) {
+        blob = source;
+      } else if (isLazyBlobSource) {
+        blob = await source();
+      } else {
+        const response = await fetch(imageSrc);
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        blob = await response.blob();
+      }
+      if (!(blob instanceof Blob) || blob.size <= 0) {
+        throw new Error('Image unavailable.');
+      }
+      const mime = String(blob.type || fallbackMimeType || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/png') {
+        return blob;
+      }
+      return await imageBlobToPng(blob);
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlobPromise })]);
+  }
+
   async function launchGooglePairing() {
     const nativeBridge = nativeAppBridge();
     if (nativeBridge && typeof nativeBridge.startGooglePairing === 'function') {
@@ -10803,6 +10924,11 @@ body::after {
         label: `Download ${downloadInfo.kind}`,
         action: 'download-media',
         disabled: !downloadInfo.canDownload,
+      } : null,
+      downloadInfo.isVisualMedia && downloadInfo.kind === 'image' ? {
+        label: 'Copy image',
+        action: 'copy-image',
+        disabled: !downloadInfo.canDownload || loadUnavailable,
       } : null,
       {
         label: 'Copy text',
@@ -18740,6 +18866,21 @@ body::after {
           }
           if (action === 'download-media') {
             triggerMessageMediaDownload(message, context.msgEl || null);
+            return;
+          }
+          if (action === 'copy-image') {
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
+            if (!info.canDownload || !info.src) {
+              throw new Error(info.reason || 'Image unavailable.');
+            }
+            // Read queued media files directly from pendingSendFiles/IndexedDB instead of
+            // fetching blob: URLs, which CSP connect-src 'self' blocks.
+            const source = (message._pendingSend && message._pendingSendItem && message._pendingSendItem.type === 'media')
+              ? () => pendingSendFile(message._pendingSendItem)
+              : info.src;
+            await copyImageToClipboard(source, message.MimeType || '');
+            showThreadFeedback('Image copied.');
             return;
           }
           if (action === 'copy-message') {
