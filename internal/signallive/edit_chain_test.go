@@ -30,10 +30,11 @@ type chainStep struct {
 	body   string
 	kind   string // "", "edit" or "react"
 	mine   bool
+	quote  map[string]any
 }
 
 func (s chainStep) line() string {
-	data := map[string]any{"timestamp": chainStart + s.at, "message": s.body}
+	data := map[string]any{"timestamp": chainStart + s.at, "message": s.body, "quote": s.quote}
 	if s.kind == "react" {
 		data = map[string]any{"timestamp": chainStart + s.at, "reaction": map[string]any{
 			"emoji": s.body, "targetAuthor": chainTaylor, "targetSentTimestamp": chainStart + s.target}}
@@ -42,7 +43,7 @@ func (s chainStep) line() string {
 	env := map[string]any{"source": chainTaylor, "sourceName": "Taylor", "timestamp": chainStart + s.at}
 	switch {
 	case s.mine:
-		sent := map[string]any{"destination": chainTaylor, "timestamp": chainStart + s.at, "message": s.body}
+		sent := map[string]any{"destination": chainTaylor, "timestamp": chainStart + s.at, "message": s.body, "quote": s.quote}
 		if s.kind == "edit" {
 			sent = map[string]any{"destination": chainTaylor, "editMessage": edit}
 		}

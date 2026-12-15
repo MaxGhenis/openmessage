@@ -36,6 +36,26 @@ func (s *Store) SignalMessagesNamedBy(conversationID string, timeMS int64) ([]*M
 	return scanMessages(rows)
 }
 
+// SignalQuotedMessageID returns the ID of the message that a reply quotes: the
+// one that author sent or edited at timeMS. It returns "" if that isn't stored.
+// A message you sent can be stored without a sender, so yours also counts.
+func (s *Store) SignalQuotedMessageID(conversationID, author string, timeMS int64) (string, error) {
+	messages, err := s.SignalMessagesNamedBy(conversationID, timeMS)
+	if err != nil {
+		return "", err
+	}
+	mine := ""
+	for _, m := range messages {
+		if author != "" && strings.EqualFold(strings.TrimSpace(m.SenderNumber), author) {
+			return m.MessageID, nil
+		}
+		if m.IsFromMe && mine == "" {
+			mine = m.MessageID
+		}
+	}
+	return mine, nil
+}
+
 // UpsertSignalMessage stores m, which shows the latest of the edits made at
 // editTimes. If the stored message has a later edit, it keeps its content and
 // only remembers the times, because Signal can deliver an edit late or twice.

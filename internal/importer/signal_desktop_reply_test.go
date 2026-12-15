@@ -1,0 +1,90 @@
+package importer
+
+import (
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	"github.com/maxghenis/openmessage/internal/db"
+)
+
+// A reply in Signal Desktop's history links to the message it quotes, whichever
+// way OpenMessage stored that message.
+func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
+	const (
+		me, taylor = "+15551230000", "+15551234567"
+		myACI      = "99999999-8888-7777-6666-555555555555"
+		thread     = "signal:" + taylor
+		sent       = int64(1700000000000)
+		edited     = sent + 60_000
+		replied    = sent + 120_000
+	)
+	mine := signalDesktopMessageRow{ID: "mine", ConversationID: "peer", Type: "outgoing", Body: "mine", SentAt: sent}
+	theirs := signalDesktopMessageRow{ID: "theirs", ConversationID: "peer", Type: "incoming", Body: "theirs", SentAt: sent, Source: taylor}
+	reply := func(quoted int64, author string) signalDesktopMessageRow {
+		return signalDesktopMessageRow{ID: "reply", ConversationID: "peer", Type: "incoming", Body: "reply", SentAt: replied, Source: taylor,
+			QuoteJSON: fmt.Sprintf(`{"id":%d,"authorAci":%q}`, quoted, author)}
+	}
+	live := func(id, body, sender string, fromMe bool) *db.Message {
+		return &db.Message{MessageID: id, ConversationID: thread, Body: body, TimestampMS: sent,
+			SenderNumber: sender, IsFromMe: fromMe, SourcePlatform: "signal"}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stored *db.Message
+		rows   []signalDesktopMessageRow
+		want   string
+	}{
+		{"mine, imported before it", nil, []signalDesktopMessageRow{mine, reply(sent, myACI)}, "mine"},
+		{"mine, imported after it", nil, []signalDesktopMessageRow{reply(sent, myACI), mine}, "mine"},
+		{"theirs, imported before it", nil, []signalDesktopMessageRow{theirs, reply(sent, taylor)}, "theirs"},
+		{"theirs, imported after it", nil, []signalDesktopMessageRow{reply(sent, taylor), theirs}, "theirs"},
+		{"mine, sent from OpenMessage and stored without a sender", live(fmt.Sprintf("signal:%d", sent), "live", "", true),
+			[]signalDesktopMessageRow{reply(sent, myACI)}, "live"},
+		{"theirs, quoted by the time of its edit", live("signal:theirs", "live", taylor, false),
+			[]signalDesktopMessageRow{reply(edited, taylor)}, "live"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { store.Close() })
+			if tc.stored != nil {
+				if err := store.UpsertSignalMessage(tc.stored, edited); err != nil {
+					t.Fatal(err)
+				}
+			}
+			supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+				Conversations: []signalDesktopConversationRow{
+					{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+					{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+				},
+				Messages: tc.rows,
+			})
+			result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+			if err != nil || len(result.Errors) != 0 {
+				t.Fatalf("ImportFromDB = %+v, %v", result, err)
+			}
+			messages, err := store.GetMessagesByConversation(thread, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, message := range messages {
+				if message.Body != "reply" {
+					continue
+				}
+				quoted, err := store.GetMessageByID(message.ReplyToID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if quoted == nil || quoted.Body != tc.want {
+					t.Errorf("the reply points at %q (%+v), want %q", message.ReplyToID, quoted, tc.want)
+				}
+				return
+			}
+			t.Fatal("the reply isn't stored")
+		})
+	}
+}
