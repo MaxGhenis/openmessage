@@ -1114,6 +1114,7 @@ type recordingGoogleCursorObserver struct {
 	gaps          []string
 }
 
+func (r *recordingGoogleCursorObserver) GapSeq() uint64 { return 0 }
 func (r *recordingGoogleCursorObserver) ObserveClientReady(_ any, conversations []bridge.GoogleConversationBoundary) {
 	r.readyCalls++
 	r.snapshots = append(r.snapshots, conversations...)
@@ -1163,8 +1164,18 @@ func TestEventHandlerNotifiesGoogleReadCursorObserver(t *testing.T) {
 			LastMessageTimestamp: 1000 * 1000,
 		}},
 	})
-	if obs.readyCalls != 1 || len(obs.snapshots) != 1 || obs.snapshots[0].LatestMessageID != "m0" || obs.snapshots[0].Client != gm {
-		t.Fatalf("ClientReady observer = %+v, want 1 snapshot for m0", obs)
+	if obs.readyCalls != 0 {
+		t.Fatalf("readyCalls = %d, want 0 (tracker client is installed with generation, not ClientReady)", obs.readyCalls)
+	}
+
+	h.Handle(&gmproto.Conversation{
+		ConversationID:       "c1",
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTimestamp: 1000 * 1000,
+	})
+	if len(obs.snapshots) != 1 || obs.snapshots[0].LatestMessageID != "m0" || obs.snapshots[0].Client != gm {
+		t.Fatalf("Conversation observer = %+v, want 1 snapshot for m0", obs)
 	}
 
 	// Old incoming message cannot join the live chain and must mark a conversation gap.

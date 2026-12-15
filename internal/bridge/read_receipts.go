@@ -21,7 +21,7 @@ type GoogleConversationBoundary struct {
 	Unread               bool
 	LatestMessageID      string
 	LastMessageTS        int64
-	FromBackfill         bool
+	GapSeq               uint64
 }
 
 // GoogleLiveMessageCandidate records one live incoming Google Messages
@@ -48,6 +48,7 @@ type GoogleConversationGap struct {
 // GoogleReadCursorObserver tracks phone-confirmed Google Messages read
 // boundaries and contiguous live incoming messages per connection generation.
 type GoogleReadCursorObserver interface {
+	GapSeq() uint64
 	ObserveClientReady(client any, conversations []GoogleConversationBoundary)
 	ObserveConversationSnapshot(snapshot GoogleConversationBoundary)
 	ObserveLiveMessage(msg GoogleLiveMessageCandidate)

@@ -155,17 +155,6 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 		h.OnPhoneRespondingChange(true)
 	}
 
-	if h.GoogleReadCursorObserver != nil {
-		if cursorClient := h.readCursorClient(); cursorClient != nil {
-			snapshots := make([]bridge.GoogleConversationBoundary, 0, len(evt.Conversations))
-			for _, conv := range evt.Conversations {
-				if snap, ok := GoogleConversationBoundaryFromProto(cursorClient, conv); ok {
-					snapshots = append(snapshots, snap)
-				}
-			}
-			h.GoogleReadCursorObserver.ObserveClientReady(cursorClient, snapshots)
-		}
-	}
 	for _, conv := range evt.Conversations {
 		h.storeConversation(conv)
 	}

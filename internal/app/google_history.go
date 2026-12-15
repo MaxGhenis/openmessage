@@ -47,14 +47,13 @@ type GoogleHistoryIngress interface {
 // generation, all captured together. Every fetched conversation and message is
 // stored in the legacy store exactly as before and then offered to v2.
 type googleCatchUp struct {
-	app                *App
-	gm                 GMClient
-	token              any
-	reason             string
-	history            GoogleHistoryIngress
-	progress           *BackfillProgress
-	reconcileGapSeq    uint64
-	hasReconcileGapSeq bool
+	app      *App
+	gm       GMClient
+	token    any
+	reason   string
+	history  GoogleHistoryIngress
+	progress *BackfillProgress
+	gapSeq   uint64
 
 	teed   int
 	failed int
@@ -70,17 +69,18 @@ type googleCatchUp struct {
 // The catch-up's client stops it after its first unanswered request
 // (failFastGMClient).
 func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
-	isReconcile := strings.HasPrefix(reason, "reconcile_")
-	gapSeq := a.googleGapSeq.Load()
+	var gapSeq uint64
+	if a.GoogleReadCursorObserver != nil {
+		gapSeq = a.GoogleReadCursorObserver.GapSeq()
+	}
 	if a.gmClient != nil {
 		return &googleCatchUp{
-			app:                a,
-			gm:                 newFailFastGMClient(a.gmClient),
-			token:              a.gmClient,
-			reason:             reason,
-			history:            a.gmHistory,
-			reconcileGapSeq:    gapSeq,
-			hasReconcileGapSeq: isReconcile,
+			app:     a,
+			gm:      newFailFastGMClient(a.gmClient),
+			token:   a.gmClient,
+			reason:  reason,
+			history: a.gmHistory,
+			gapSeq:  gapSeq,
 		}
 	}
 	a.clientMu.RLock()
@@ -94,13 +94,12 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 		return nil
 	}
 	return &googleCatchUp{
-		app:                a,
-		gm:                 newFailFastGMClient(newRealGMClient(cli.GM)),
-		token:              cli.GM,
-		reason:             reason,
-		history:            history,
-		reconcileGapSeq:    gapSeq,
-		hasReconcileGapSeq: isReconcile,
+		app:     a,
+		gm:      newFailFastGMClient(newRealGMClient(cli.GM)),
+		token:   cli.GM,
+		reason:  reason,
+		history: history,
+		gapSeq:  gapSeq,
 	}
 }
 
@@ -137,7 +136,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 	}
 	if c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && conversation != nil && c.stillCurrent() {
 		if snap, ok := client.GoogleConversationBoundaryFromProto(c.token, conversation); ok {
-			snap.FromBackfill = !c.hasReconcileGapSeq || c.app.googleGapSeq.Load() != c.reconcileGapSeq
+			snap.GapSeq = c.gapSeq
 			c.app.GoogleReadCursorObserver.ObserveConversationSnapshot(snap)
 		}
 	}

@@ -52,14 +52,28 @@ type googleCursorPlan struct {
 type GoogleReadCursorTracker struct {
 	mu     sync.Mutex
 	client any
+	gapSeq uint64
 	convs  map[string]*googleConvCursorState
 }
 
 // NewGoogleReadCursorTracker constructs an empty GoogleReadCursorTracker.
 func NewGoogleReadCursorTracker() *GoogleReadCursorTracker {
 	return &GoogleReadCursorTracker{
-		convs: make(map[string]*googleConvCursorState),
+		gapSeq: 1,
+		convs:  make(map[string]*googleConvCursorState),
 	}
+}
+
+func (t *GoogleReadCursorTracker) GapSeq() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.gapSeq == 0 {
+		t.gapSeq = 1
+	}
+	return t.gapSeq
 }
 
 func (t *GoogleReadCursorTracker) ObserveClientReady(client any, conversations []bridge.GoogleConversationBoundary) {
@@ -68,6 +82,9 @@ func (t *GoogleReadCursorTracker) ObserveClientReady(client any, conversations [
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.gapSeq == 0 {
+		t.gapSeq = 1
+	}
 	if !sameReadReceiptClient(t.client, client) {
 		t.client = client
 		t.convs = make(map[string]*googleConvCursorState)
@@ -83,10 +100,7 @@ func (t *GoogleReadCursorTracker) ObserveConversationSnapshot(snapshot bridge.Go
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.client == nil {
-		t.client = snapshot.Client
-		t.convs = make(map[string]*googleConvCursorState)
-	} else if !sameReadReceiptClient(t.client, snapshot.Client) {
+	if !sameReadReceiptClient(t.client, snapshot.Client) {
 		return
 	}
 	t.observeConversationLocked(snapshot)
@@ -184,10 +198,7 @@ func (t *GoogleReadCursorTracker) ObserveConversationGap(gap bridge.GoogleConver
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.client == nil {
-		t.client = gap.Client
-		t.convs = make(map[string]*googleConvCursorState)
-	} else if !sameReadReceiptClient(t.client, gap.Client) {
+	if !sameReadReceiptClient(t.client, gap.Client) {
 		return
 	}
 	state := t.getOrCreateConvLocked(convID)
@@ -218,6 +229,10 @@ func (t *GoogleReadCursorTracker) ObserveRealtimeGap(client any, _ string) {
 	if !sameReadReceiptClient(t.client, client) {
 		return
 	}
+	if t.gapSeq == 0 {
+		t.gapSeq = 1
+	}
+	t.gapSeq++
 	for _, state := range t.convs {
 		state.hasGap = true
 		state.boundaryEpoch++
@@ -352,7 +367,7 @@ func (t *GoogleReadCursorTracker) observeConversationLocked(snapshot bridge.Goog
 		if state.latestIncomingTS > 0 && latestTS < state.latestIncomingTS {
 			return
 		}
-		if state.hasGap && snapshot.FromBackfill {
+		if snapshot.GapSeq != 0 && snapshot.GapSeq != t.gapSeq {
 			return
 		}
 		if state.hasBoundary {

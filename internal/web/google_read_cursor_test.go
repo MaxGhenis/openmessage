@@ -9,9 +9,14 @@ import (
 	"testing"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/bridge"
 	googleadapter "github.com/maxghenis/openmessage/internal/bridgeadapters/google"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -400,7 +405,7 @@ func TestGoogleReadCursorRefusesBackfillSnapshotOlderThanIncomingMessage(t *test
 		Unread:               false,
 		LatestMessageID:      "m0",
 		LastMessageTS:        1000,
-		FromBackfill:         true,
+		GapSeq:               cursor.GapSeq(),
 	})
 	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
 		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m2", TimestampMS: 1200,
@@ -507,40 +512,33 @@ func TestGoogleReadCursorLiveSnapshotClearsGapAndRejectsWrongClaimTimestamp(t *t
 		LastMessageTS:        1000,
 	}})
 
+	staleGapSeq := cursor.GapSeq()
 	cursor.ObserveRealtimeGap(gmClient, "phone_not_responding")
 
-	// Backfill snapshot confirming same boundary must NOT clear realtime gap.
+	// Catch-up snapshot captured before the realtime gap must NOT clear it.
 	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
 		Client:               gmClient,
 		RemoteConversationID: convID,
 		Unread:               false,
 		LatestMessageID:      "m0",
 		LastMessageTS:        1000,
-		FromBackfill:         true,
+		GapSeq:               staleGapSeq,
 	})
 	cursor.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
 		Client: gmClient, RemoteConversationID: convID, RemoteMessageID: "m1-dropped", TimestampMS: 1050,
 	})
 	if plan := cursor.PlanCursor(convID, []googleCursorClaim{{ClaimID: "m1-dropped", RemoteMsgID: "m1-dropped", TimestampMS: 1050}}); plan.ShouldSend {
-		t.Fatalf("backfill snapshot should not clear gap: %+v", plan)
+		t.Fatalf("stale pre-gap snapshot should not clear gap: %+v", plan)
 	}
 
-	// Fresh live snapshot confirming the same boundary clears the gap when no newer incoming message arrived.
-	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
-		Client:               gmClient,
-		RemoteConversationID: convID,
-		Unread:               false,
-		LatestMessageID:      "m0",
-		LastMessageTS:        1000,
-	})
-	// Note: m1-dropped updated latestIncomingTS=1050, so m0@1000 cannot clear above; simulate fresh gap at 1050 or m0@1000 first:
-	// Re-confirm boundary at m1-dropped (1050) then test live snapshot confirming same boundary clears gap.
+	// Post-gap catch-up snapshot (matching current GapSeq) clears the gap when no newer incoming message arrived.
 	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
 		Client:               gmClient,
 		RemoteConversationID: convID,
 		Unread:               false,
 		LatestMessageID:      "m1-dropped",
 		LastMessageTS:        1050,
+		GapSeq:               cursor.GapSeq(),
 	})
 	cursor.ObserveRealtimeGap(gmClient, "listen_recovered")
 	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
@@ -577,5 +575,172 @@ func TestGoogleReadCursorLiveSnapshotClearsGapAndRejectsWrongClaimTimestamp(t *t
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 	if resp.Sent != 1 || len(resp.DoneIDs) != 1 || len(markReadCalls) != 1 || markReadCalls[0] != convID+":m2" {
 		t.Fatalf("after gap cleared + exact timestamp: resp=%+v calls=%v, want sent=1 calls=[%s:m2]", resp, markReadCalls, convID)
+	}
+}
+
+func TestGoogleReadCursorAdvancesAcrossSecondGenerationWithoutClientReady(t *testing.T) {
+	cursor := NewGoogleReadCursorTracker()
+	type receiptCall struct {
+		client any
+		convID string
+		msgID  string
+	}
+	var calls []receiptCall
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	a := &app.App{
+		Store:                    store,
+		Logger:                   zerolog.Nop(),
+		GoogleReadCursorObserver: cursor,
+	}
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		GoogleReadCursorTracker: cursor,
+		SendGoogleReadReceipt: func(_ context.Context, cli any, convID, msgID string) error {
+			calls = append(calls, receiptCall{client: cli, convID: convID, msgID: msgID})
+			return nil
+		},
+		IsConnected: func() bool { return true },
+	})
+
+	const convID = "gm-conv-gen2"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "sms", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	incomingText := func(id string, ts int64, body string) *libgm.WrappedMessage {
+		return &libgm.WrappedMessage{
+			IsOld: false,
+			Message: &gmproto.Message{
+				MessageID:      id,
+				ConversationID: convID,
+				Timestamp:      ts * 1000,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+				MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}}}},
+			},
+		}
+	}
+
+	// Generation 1 starts without any events.ClientReady from libgm.
+	cli1 := &client.Client{GM: &libgm.Client{}}
+	gen1 := a.BeginGoogleGenerationWithHistory(cli1, nil)
+	defer gen1.Release()
+
+	// Live message arriving before the first snapshot records latestIncomingTS so an older snapshot is refused.
+	gen1.Handler.Handle(incomingText("m-pre", 950, "before first snapshot"))
+	gen1.Handler.Handle(&gmproto.Conversation{
+		ConversationID:       convID,
+		Unread:               false,
+		LatestMessageID:      "m-stale",
+		LastMessageTimestamp: 900 * 1000,
+	})
+	gen1.Handler.Handle(incomingText("m0-unconfirmed", 980, "after refused snapshot"))
+	postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m0-unconfirmed", "timestamp_ms": 980}},
+	})
+	if len(calls) != 0 {
+		t.Fatalf("calls after refused pre-message snapshot = %+v, want 0", calls)
+	}
+
+	// Confirm boundary on generation 1, receive m1, and get a receipt out.
+	gen1.Handler.Handle(&gmproto.Conversation{
+		ConversationID:       convID,
+		Unread:               false,
+		LatestMessageID:      "m0",
+		LastMessageTimestamp: 1000 * 1000,
+	})
+	gen1.Handler.Handle(incomingText("m1", 1100, "gen1 live"))
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m1", "timestamp_ms": 1100}},
+	})
+	if rec.Code != http.StatusOK || len(calls) != 1 || calls[0].client != cli1.GM || calls[0].msgID != "m1" {
+		t.Fatalf("gen1 receipt: code=%d calls=%+v, want 1 call on cli1 for m1", rec.Code, calls)
+	}
+
+	// Start generation 2 (reconnect) without any ClientReady event, confirm boundary, and get a receipt out on cli2.
+	cli2 := &client.Client{GM: &libgm.Client{}}
+	gen2 := a.BeginGoogleGenerationWithHistory(cli2, nil)
+	defer gen2.Release()
+
+	// Stale snapshot from generation 1 must be ignored.
+	gen2Before := len(calls)
+	gen1.Handler.Handle(&gmproto.Conversation{
+		ConversationID:       convID,
+		Unread:               false,
+		LatestMessageID:      "m1",
+		LastMessageTimestamp: 1100 * 1000,
+	})
+	gen1.Handler.Handle(incomingText("m-old-gen", 1150, "stale gen1"))
+	postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m-old-gen", "timestamp_ms": 1150}},
+	})
+	if len(calls) != gen2Before {
+		t.Fatalf("stale gen1 events produced receipt calls = %+v", calls)
+	}
+
+	// Confirm boundary on generation 2, receive m2, and verify receipt sends through cli2.GM.
+	gen2.Handler.Handle(&gmproto.Conversation{
+		ConversationID:       convID,
+		Unread:               false,
+		LatestMessageID:      "m1",
+		LastMessageTimestamp: 1100 * 1000,
+	})
+	gen2.Handler.Handle(incomingText("m2", 1200, "gen2 live"))
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m2", "timestamp_ms": 1200}},
+	})
+	if rec.Code != http.StatusOK || len(calls) != 2 || calls[1].client != cli2.GM || calls[1].msgID != "m2" {
+		t.Fatalf("gen2 receipt: code=%d calls=%+v, want 2nd call on cli2 for m2", rec.Code, calls)
+	}
+
+	// Incoming live message (PhoneResponding(true)) during a catch-up must not bump GapSeq,
+	// while ListenRecovered (ObserveRealtimeGap) must bump it so stale catch-up snapshots keep the gap.
+	preGapSeq := cursor.GapSeq()
+	gen2.Handler.Handle(&events.ListenRecovered{})
+	postGapSeq := cursor.GapSeq()
+	if postGapSeq <= preGapSeq {
+		t.Fatalf("GapSeq after ListenRecovered = %d, want > %d", postGapSeq, preGapSeq)
+	}
+	gen2.PhoneResponding(true)
+	if got := cursor.GapSeq(); got != postGapSeq {
+		t.Fatalf("GapSeq after PhoneResponding(true) = %d, want %d", got, postGapSeq)
+	}
+	// Pre-gap catch-up snapshot must not clear the gap.
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               cli2.GM,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m2",
+		LastMessageTS:        1200,
+		GapSeq:               preGapSeq,
+	})
+	if plan := cursor.PlanCursor(convID, nil); plan.ShouldSend {
+		t.Fatalf("unexpected plan before post-gap snapshot: %+v", plan)
+	}
+	// Post-gap catch-up snapshot matching postGapSeq clears the gap.
+	cursor.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+		Client:               cli2.GM,
+		RemoteConversationID: convID,
+		Unread:               false,
+		LatestMessageID:      "m2",
+		LastMessageTS:        1200,
+		GapSeq:               postGapSeq,
+	})
+	gen2.Handler.Handle(incomingText("m3", 1300, "gen2 after gap cleared"))
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": convID,
+		"messages":        []map[string]any{{"message_id": "m3", "timestamp_ms": 1300}},
+	})
+	if rec.Code != http.StatusOK || len(calls) != 3 || calls[2].client != cli2.GM || calls[2].msgID != "m3" {
+		t.Fatalf("gen2 post-gap receipt: code=%d calls=%+v, want 3rd call on cli2 for m3", rec.Code, calls)
 	}
 }

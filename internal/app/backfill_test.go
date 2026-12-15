@@ -1170,11 +1170,15 @@ func TestPendingMediaRefreshRetriesUntilMMSHydrates(t *testing.T) {
 }
 
 type recordingAppCursorObserver struct {
-	resolved []string
+	gapSeq    uint64
+	resolved  []string
+	snapshots []bridge.GoogleConversationBoundary
 }
 
+func (r *recordingAppCursorObserver) GapSeq() uint64 { return r.gapSeq }
 func (r *recordingAppCursorObserver) ObserveClientReady(any, []bridge.GoogleConversationBoundary) {}
-func (r *recordingAppCursorObserver) ObserveConversationSnapshot(bridge.GoogleConversationBoundary) {
+func (r *recordingAppCursorObserver) ObserveConversationSnapshot(snap bridge.GoogleConversationBoundary) {
+	r.snapshots = append(r.snapshots, snap)
 }
 func (r *recordingAppCursorObserver) ObserveLiveMessage(bridge.GoogleLiveMessageCandidate) {}
 func (r *recordingAppCursorObserver) ObservePendingMediaResolved(_ any, convID, msgID string) {
@@ -1182,6 +1186,53 @@ func (r *recordingAppCursorObserver) ObservePendingMediaResolved(_ any, convID, 
 }
 func (r *recordingAppCursorObserver) ObserveConversationGap(bridge.GoogleConversationGap) {}
 func (r *recordingAppCursorObserver) ObserveRealtimeGap(any, string)                      {}
+
+func TestReconcilePassesObserverGapSeqUnaffectedByPhoneResponding(t *testing.T) {
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				{
+					ConversationID:       "c1",
+					Unread:               false,
+					LatestMessageID:      "m1",
+					LastMessageTimestamp: 1000 * 1000,
+				},
+				{
+					ConversationID:       "c2",
+					Unread:               false,
+					LatestMessageID:      "m2",
+					LastMessageTimestamp: 2000 * 1000,
+				},
+			}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	a := newTestApp(t, mock)
+	cli := &client.Client{GM: &libgm.Client{}}
+	gen := a.BeginGoogleGeneration(cli)
+	defer gen.Release()
+
+	obs := &recordingAppCursorObserver{gapSeq: 7}
+	a.GoogleReadCursorObserver = obs
+
+	// Simulate PhoneResponding(true) firing on a live message while reconcile runs.
+	mock.afterFetchMessages = func(convID string, _ int) {
+		if convID == "c1" {
+			gen.PhoneResponding(true)
+		}
+	}
+
+	a.reconcileRecentConversations("listen_recovered")
+
+	if len(obs.snapshots) != 2 {
+		t.Fatalf("snapshots = %d, want 2", len(obs.snapshots))
+	}
+	for i, snap := range obs.snapshots {
+		if snap.GapSeq != 7 {
+			t.Fatalf("snapshot[%d].GapSeq = %d, want 7", i, snap.GapSeq)
+		}
+	}
+}
 
 func TestPendingMediaRefreshNotifiesCursorObserverOnResolution(t *testing.T) {
 	hydrated := &gmproto.Message{

@@ -345,6 +345,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	}
 	receiptTracker := web.NewReadReceiptTracker()
 	googleCursorTracker := web.NewGoogleReadCursorTracker()
+	googleCursorTracker.ObserveClientReady(activeGoogleClient, nil)
 
 	var nextID atomic.Int64
 	nextID.Store(time.Now().UnixNano())
@@ -1008,6 +1009,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		var newGoogleClient *e2ePlatformClient
 		accountMu.Lock()
 		switch strings.ToLower(strings.TrimSpace(req.Platform)) {
 		case "whatsapp":
@@ -1016,12 +1018,16 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			activeSignalClient = &e2ePlatformClient{platform: "signal", account: strings.TrimSpace(req.ReceivingAccount)}
 		case "sms", "google":
 			activeGoogleClient = &e2ePlatformClient{platform: "sms", account: strings.TrimSpace(req.ReceivingAccount)}
+			newGoogleClient = activeGoogleClient
 		default:
 			accountMu.Unlock()
 			http.Error(w, "platform must be whatsapp, signal, sms, or google", http.StatusBadRequest)
 			return
 		}
 		accountMu.Unlock()
+		if newGoogleClient != nil {
+			googleCursorTracker.ObserveClientReady(newGoogleClient, nil)
+		}
 		writeJSON(w, map[string]any{"success": true})
 	})
 

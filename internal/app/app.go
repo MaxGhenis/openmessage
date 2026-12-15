@@ -164,7 +164,6 @@ type App struct {
 	BackfillProgress          BackfillProgress
 	backfillRunning           atomic.Bool
 	reconcileRunning          atomic.Bool
-	googleGapSeq              atomic.Uint64
 	avatarSyncMu              sync.Mutex
 	avatarSyncOnce            sync.Once
 	avatarSyncWG              sync.WaitGroup
@@ -630,6 +629,9 @@ func (a *App) LoadAndConnect() error {
 		a.setGoogleLastError(err.Error())
 		return fmt.Errorf("create client: %w", err)
 	}
+	if a.GoogleReadCursorObserver != nil && cli != nil && cli.GM != nil {
+		a.GoogleReadCursorObserver.ObserveClientReady(cli.GM, nil)
+	}
 	a.setClient(cli)
 
 	a.EventHandler = &client.EventHandler{
@@ -651,11 +653,9 @@ func (a *App) LoadAndConnect() error {
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		GoogleReadCursorObserver: a.GoogleReadCursorObserver,
 		OnRealtimeGapRecovered: func(reason string) {
-			a.googleGapSeq.Add(1)
 			a.StartRecentReconcile(reason)
 		},
 		OnPhoneRespondingChange: func(responding bool) {
-			a.googleGapSeq.Add(1)
 			a.RecordGooglePhoneResponding(responding)
 			if !responding {
 				a.setGoogleLastError("Your phone isn't responding to OpenMessage right now; make sure it's on and online.")
@@ -665,7 +665,6 @@ func (a *App) LoadAndConnect() error {
 			a.emitStatusChange(a.Connected.Load())
 		},
 		OnConnectionLost: func() {
-			a.googleGapSeq.Add(1)
 			// Transient: keep the session so the reconnect watchdog can
 			// recover without a manual re-pair.
 			a.Connected.Store(false)
@@ -674,7 +673,6 @@ func (a *App) LoadAndConnect() error {
 			a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
 		},
 		OnSessionInvalid: func() {
-			a.googleGapSeq.Add(1)
 			a.Connected.Store(false)
 			a.setClient(nil)
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
