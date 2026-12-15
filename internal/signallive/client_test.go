@@ -940,12 +940,25 @@ func TestSentMessageSyncKeepsAttachmentFilesItDidNotStage(t *testing.T) {
 		t.Fatalf("UpsertMessage(): %v", err)
 	}
 
-	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1"}]}}}}`
+	storeSignalAttachmentForTest(t, bridge.configDir, "remote-attachment-1", "png-bytes")
+	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1","size":9}]}}}}`
 	if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
 		t.Fatalf("handleReceiveOutput(): %v", err)
 	}
 	if _, err := os.Stat(desktopFile); err != nil {
 		t.Fatalf("sync echo deleted an attachment file the bridge never staged: %v", err)
+	}
+}
+
+// storeSignalAttachmentForTest puts a file where signal-cli keeps what it downloaded.
+func storeSignalAttachmentForTest(t *testing.T, configDir, id, data string) {
+	t.Helper()
+	dir := filepath.Join(configDir, "attachments")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("create signal-cli attachment dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id), []byte(data), 0o600); err != nil {
+		t.Fatalf("write signal-cli attachment: %v", err)
 	}
 }
 
@@ -1059,7 +1072,8 @@ func TestSentMessageSyncDoesNotDuplicateWebSentMedia(t *testing.T) {
 
 	// History sync replays the same send as a SentMessage transcript with the
 	// same sender timestamp.
-	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1"}]}}}}`
+	storeSignalAttachmentForTest(t, bridge.configDir, "remote-attachment-1", "png-bytes")
+	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1","size":9}]}}}}`
 	if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
 		t.Fatalf("handleReceiveOutput(): %v", err)
 	}

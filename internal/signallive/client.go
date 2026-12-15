@@ -2920,10 +2920,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
-	if len(env.DataMessage.Attachments) > 0 {
-		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
-		msg.MediaID = encodeSignalAttachmentRef(env.DataMessage.Attachments[0].ID)
-	}
+	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
@@ -3096,18 +3093,18 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		SourcePlatform: "signal",
 		SourceID:       strings.TrimPrefix(messageID, "signal:"),
 	}
-	if len(sent.Attachments) > 0 {
-		if existingMsg != nil {
-			b.cleanupLocalSignalAttachment(existingMsg.MediaID)
-		}
-		msg.MimeType = strings.TrimSpace(sent.Attachments[0].ContentType)
-		msg.MediaID = encodeSignalAttachmentRef(sent.Attachments[0].ID)
-	}
+	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
+	}
+	if existingMsg != nil && len(sent.Attachments) > 0 {
+		// The copy kept from the send goes only once the stored message names another.
+		if stored, err := b.store.GetMessageByID(messageID); err == nil && stored != nil && stored.MediaID != existingMsg.MediaID {
+			b.cleanupLocalSignalAttachment(existingMsg.MediaID)
+		}
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
@@ -3224,10 +3221,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 	if replyToID := signalQuoteReplyID(conversationID, dataMessage.Quote); replyToID != "" {
 		updated.ReplyToID = replyToID
 	}
-	if len(dataMessage.Attachments) > 0 {
-		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
-		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
-	}
+	b.setSignalAttachment(&updated, targetMessage, dataMessage.Attachments)
 	if err := b.store.UpsertMessage(&updated); err != nil {
 		return err
 	}
@@ -4471,6 +4465,21 @@ func signalAttachmentPlaceholder(attachments []signalAttachment) string {
 
 const signalAttachmentPrefix = "signalatt:"
 const signalLocalAttachmentPrefix = "signallocal:"
+
+// setSignalAttachment points msg at the first attachment. signal-cli downloads
+// an attachment once, while receiving it. If it doesn't have the file, a copy
+// that the stored message already names stays in use.
+func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []signalAttachment) {
+	if len(attachments) == 0 {
+		return
+	}
+	if stored != nil && stored.MediaID != "" && !signalAttachmentStored(b.configDir, attachments[0]) {
+		msg.MimeType, msg.MediaID = stored.MimeType, stored.MediaID
+		return
+	}
+	msg.MimeType = strings.TrimSpace(attachments[0].ContentType)
+	msg.MediaID = encodeSignalAttachmentRef(attachments[0].ID)
+}
 
 func encodeSignalAttachmentRef(id string) string {
 	id = strings.TrimSpace(id)
