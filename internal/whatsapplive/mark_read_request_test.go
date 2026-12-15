@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	watypes "go.mau.fi/whatsmeow/types"
 	waevents "go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -828,6 +830,35 @@ func TestMarkReadRequestContextCancelsBeforeTransportDispatch(t *testing.T) {
 	}
 }
 
+func TestMarkReadWithClientCancelsBeforeTransportDispatch(t *testing.T) {
+	transport := newReadReceiptTestTransport(t)
+	originalMode := groupAddressingMode
+	t.Cleanup(func() { groupAddressingMode = originalMode })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	groupAddressingMode = func(_ *whatsmeow.Client, lookupCtx context.Context, _ watypes.JID) (watypes.AddressingMode, error) {
+		cancel()
+		<-lookupCtx.Done()
+		return "", lookupCtx.Err()
+	}
+
+	b := senderTestBridge(senderTestLIDs{senderTestLID: senderTestPhone})
+	err := b.MarkReadWithClient(
+		ctx,
+		b.client,
+		senderTestGroup,
+		[]string{"message-one"},
+		"+"+senderTestPhone,
+		time.Now(),
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("MarkReadWithClient() error = %v, want context.Canceled", err)
+	}
+	if len(transport.receipts) != 0 {
+		t.Fatalf("receipts sent = %d, want 0 after cancellation", len(transport.receipts))
+	}
+}
+
 func TestMarkReadWithClientUsesCanonicalJIDWithoutMergingConversations(t *testing.T) {
 	transport := newReadReceiptTestTransport(t)
 	store, err := db.New(filepath.Join(t.TempDir(), "test.db"))
@@ -958,15 +989,41 @@ func TestHandleMessageRecordsReadReceiptCandidateOnlyForLiveText(t *testing.T) {
 		},
 		Message: &waE2E.Message{Conversation: proto.String("from me")},
 	})
-	// 5. History sync -> NOT recorded.
+	// 5. History sync with an incoming text message -> stored, NOT recorded as a candidate.
 	b.handleClientEvent(cli, 0, &waevents.HistorySync{
 		Data: &waHistorySync.HistorySync{
 			SyncType: waHistorySync.HistorySync_RECENT.Enum(),
 			Conversations: []*waHistorySync.Conversation{{
 				ID: proto.String(chatJID.String()),
+				Messages: []*waHistorySync.HistorySyncMsg{{
+					Message: &waWeb.WebMessageInfo{
+						Key: &waCommon.MessageKey{
+							RemoteJID: proto.String(chatJID.String()),
+							ID:        proto.String("history-text-1"),
+							FromMe:    proto.Bool(false),
+						},
+						MessageTimestamp: proto.Uint64(1700000005),
+						Message:          &waE2E.Message{Conversation: proto.String("from history sync")},
+					},
+				}},
 			}},
 		},
 	})
+
+	stored, err := store.GetMessagesByConversation("whatsapp:"+senderTestPhone+"@s.whatsapp.net", 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(): %v", err)
+	}
+	foundHistory := false
+	for _, m := range stored {
+		if strings.Contains(m.SourceID, "history-text-1") {
+			foundHistory = true
+			break
+		}
+	}
+	if !foundHistory {
+		t.Fatalf("expected history-text-1 to be stored via handleHistorySync, got %+v", stored)
+	}
 
 	if len(candidates) != 2 {
 		t.Fatalf("candidates = %+v, want 2 (live text + captioned photo)", candidates)

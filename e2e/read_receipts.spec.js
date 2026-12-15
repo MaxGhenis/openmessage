@@ -741,3 +741,91 @@ test('pausing aborts an in-flight read-receipt request and stays paused in-tab i
   expect(captured).toHaveLength(0);
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 });
+
+test('keeps all four 44px sidebar header buttons unclipped at 336px width and gates receipts by visualViewport', async ({ page, request }) => {
+  // 1. Desktop sidebar is 336px wide with all four 44px action buttons visible: none may clip.
+  const sidebarLayout = await page.evaluate(() => {
+    const sidebar = document.getElementById('sidebar').getBoundingClientRect();
+    const header = document.querySelector('.sidebar-header').getBoundingClientRect();
+    const title = document.querySelector('.sidebar-header h1').getBoundingClientRect();
+    const ids = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'new-msg-btn'];
+    const buttons = ids.map((id) => {
+      const el = document.getElementById(id);
+      const r = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return {
+        id,
+        display: style.display,
+        width: r.width,
+        height: r.height,
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+      };
+    });
+    return { sidebar, header, title, buttons };
+  });
+  expect(Math.round(sidebarLayout.sidebar.width)).toBe(336);
+  expect(sidebarLayout.header.height).toBeLessThanOrEqual(72);
+  for (const btn of sidebarLayout.buttons) {
+    expect(btn.display).not.toBe('none');
+    expect(Math.round(btn.width)).toBe(44);
+    expect(Math.round(btn.height)).toBe(44);
+    expect(btn.left).toBeGreaterThanOrEqual(sidebarLayout.sidebar.left);
+    expect(btn.right).toBeLessThanOrEqual(sidebarLayout.sidebar.right);
+    expect(btn.top).toBeGreaterThanOrEqual(sidebarLayout.header.top);
+    expect(btn.bottom).toBeLessThanOrEqual(sidebarLayout.header.bottom);
+  }
+  expect(sidebarLayout.title.right).toBeLessThanOrEqual(sidebarLayout.buttons[0].left);
+
+  // 2. Pinch-zoomed visualViewport excluding the received bubble blocks receipts until panned back.
+  const captured = await captureReadReceiptRequests(page);
+  const baseTS = Date.now() + 70000;
+  const vvMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `VisualViewport zoom check ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS,
+  });
+
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(`VisualViewport zoom check ${baseTS}`);
+  const bubbleRight = await page.evaluate((id) => {
+    const el = document.querySelector(`.msg[data-msg-id="${id}"] > .msg-body`);
+    return el ? el.getBoundingClientRect().right : null;
+  }, vvMsg.v2_message_id);
+  expect(bubbleRight).not.toBeNull();
+
+  // Simulate pinch-zoom onto the right side of the pane beyond the received bubble's right edge.
+  await page.evaluate((minLeft) => {
+    window.__vvOrigLeft = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'offsetLeft');
+    window.__vvOrigWidth = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'width');
+    window.__vvOffsetLeftVal = Math.ceil(minLeft) + 20;
+    window.__vvWidthVal = 180;
+    Object.defineProperty(VisualViewport.prototype, 'offsetLeft', {
+      configurable: true,
+      get: () => window.__vvOffsetLeftVal,
+    });
+    Object.defineProperty(VisualViewport.prototype, 'width', {
+      configurable: true,
+      get: () => window.__vvWidthVal,
+    });
+    window.visualViewport.dispatchEvent(new Event('resize'));
+  }, bubbleRight);
+
+  await setLocalReadReceipts(page, true);
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(vvMsg.v2_message_id);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  // Panning visualViewport back over the received bubble triggers scroll check and sends the receipt.
+  await page.evaluate(() => {
+    window.__vvOffsetLeftVal = 0;
+    window.__vvWidthVal = window.innerWidth;
+    window.visualViewport.dispatchEvent(new Event('scroll'));
+  });
+  await expect.poll(() => askedMessageIDs(captured)).toContain(vvMsg.v2_message_id);
+  expect(askedSourceIDs(captured)).toContain(vvMsg.source_id);
+});

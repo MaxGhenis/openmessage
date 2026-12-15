@@ -3227,9 +3227,11 @@ body::after {
 
 .sidebar-brand {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 0;
   max-width: none;
+  min-width: 0;
 }
 
 .sidebar-actions {
@@ -3266,6 +3268,9 @@ body::after {
   font-weight: 700;
   letter-spacing: -0.05em;
   line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-header h1 span {
@@ -12743,11 +12748,22 @@ body::after {
     if (platform !== 'whatsapp' && platform !== 'signal') return;
 
     const areaRect = $messagesArea.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const vvLeft = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0;
+    const vvTop = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+    const layoutRight = window.innerWidth || document.documentElement.clientWidth;
+    const layoutBottom = window.innerHeight || document.documentElement.clientHeight;
+    const visRight = (vv && Number.isFinite(vv.width) && vv.width > 0)
+      ? Math.min(layoutRight, vvLeft + vv.width)
+      : layoutRight;
+    const visBottom = (vv && Number.isFinite(vv.height) && vv.height > 0)
+      ? Math.min(layoutBottom, vvTop + vv.height)
+      : layoutBottom;
     const viewRect = {
-      top: Math.max(areaRect.top, 0),
-      bottom: Math.min(areaRect.bottom, window.innerHeight || document.documentElement.clientHeight),
-      left: Math.max(areaRect.left, 0),
-      right: Math.min(areaRect.right, window.innerWidth || document.documentElement.clientWidth),
+      top: Math.max(areaRect.top, 0, vvTop),
+      bottom: Math.min(areaRect.bottom, visBottom),
+      left: Math.max(areaRect.left, 0, vvLeft),
+      right: Math.min(areaRect.right, visRight),
     };
     if (viewRect.bottom <= viewRect.top || viewRect.right <= viewRect.left) return;
 
@@ -13709,6 +13725,14 @@ body::after {
   window.addEventListener('focus', () => {
     scheduleVisibleReadReceiptCheck(60);
   });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+      scheduleVisibleReadReceiptCheck(80);
+    }, { passive: true });
+    window.visualViewport.addEventListener('scroll', () => {
+      scheduleVisibleReadReceiptCheck(80);
+    }, { passive: true });
+  }
 
   function messageReactionsInnerHTML(message) {
     const reactions = storedReactions(message);

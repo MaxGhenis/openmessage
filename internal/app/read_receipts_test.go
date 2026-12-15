@@ -44,6 +44,10 @@ func TestAppSendWhatsAppReadReceiptWithClientRejectsRetiredClient(t *testing.T) 
 	}
 }
 
+type retiredSignalDaemon struct {
+	signallive.SignalDaemon
+}
+
 func TestAppSendSignalReadReceiptWithClientGuardsInvalidClient(t *testing.T) {
 	bridge, err := signallive.New(t.TempDir(), nil, zerolog.Nop(), signallive.Callbacks{})
 	if err != nil {
@@ -62,10 +66,20 @@ func TestAppSendSignalReadReceiptWithClientGuardsInvalidClient(t *testing.T) {
 		SentAt:   time.UnixMilli(1700000001000),
 	}}
 
+	// A non-nil SignalDaemon that differs from bridge's active daemon must be
+	// rejected by bridge.SendReadReceiptWithDaemon with ErrReadReceiptClientChanged
+	// rather than falling through to SendReadReceiptRequestContext.
+	retiredDaemon := &retiredSignalDaemon{}
+	if err := a.SendSignalReadReceiptWithClient(context.Background(), retiredDaemon, convID, targets); !errors.Is(err, signallive.ErrReadReceiptClientChanged) {
+		t.Fatalf("SendSignalReadReceiptWithClient(retired) err = %v, want ErrReadReceiptClientChanged", err)
+	}
+	if err := a.SendSignalReadReceiptWithClient(context.Background(), "not-a-daemon", convID, targets); !errors.Is(err, signallive.ErrReadReceiptClientChanged) {
+		t.Fatalf("SendSignalReadReceiptWithClient(wrong type) err = %v, want ErrReadReceiptClientChanged", err)
+	}
 	if err := a.SendSignalReadReceiptWithClient(context.Background(), nil, convID, targets); !errors.Is(err, signallive.ErrReadReceiptClientChanged) {
 		t.Fatalf("SendSignalReadReceiptWithClient(nil) err = %v, want ErrReadReceiptClientChanged", err)
 	}
-	if err := (&App{Logger: zerolog.Nop()}).SendSignalReadReceiptWithClient(context.Background(), nil, convID, targets); !errors.Is(err, signallive.ErrReadReceiptClientChanged) {
+	if err := (&App{Logger: zerolog.Nop()}).SendSignalReadReceiptWithClient(context.Background(), retiredDaemon, convID, targets); !errors.Is(err, signallive.ErrReadReceiptClientChanged) {
 		t.Fatalf("SendSignalReadReceiptWithClient(nil bridge) err = %v, want ErrReadReceiptClientChanged", err)
 	}
 }
