@@ -156,6 +156,24 @@ func DispatchGoogleWithTmpAlias(
 	localOrKey string,
 	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
 ) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	return DispatchGoogleWithTmpAliasDetailed(store, logger, conversationID, localOrKey, func(d GoogleSendDispatch) (*gmproto.SendMessageResponse, error) {
+		return send(d.WireTmpID)
+	})
+}
+
+// DispatchGoogleWithTmpAliasDetailed is DispatchGoogleWithTmpAlias for callers
+// that need the whole dispatch (local placeholder ID as well as the wire UUID
+// TmpID) inside the send callback, for example to stage a Google text receipt
+// between reserving the alias and dispatching. The callback runs after the
+// alias is registered, so an echo that arrives before the send returns can
+// still resolve to the local placeholder ID.
+func DispatchGoogleWithTmpAliasDetailed(
+	store *db.Store,
+	logger zerolog.Logger,
+	conversationID string,
+	localOrKey string,
+	send func(GoogleSendDispatch) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
 	const maxReserveAttempts = 3
 	var dispatch GoogleSendDispatch
 	if store != nil {
@@ -183,7 +201,7 @@ func DispatchGoogleWithTmpAlias(
 			WireTmpID:      wireTmpID,
 		}
 	}
-	resp, err := send(dispatch.WireTmpID)
+	resp, err := send(dispatch)
 	if store != nil && dispatch.WireTmpID != "" {
 		shouldDelete := (err == nil && resp != nil && resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS) ||
 			isGuaranteedNotDispatchedGoogleError(err)

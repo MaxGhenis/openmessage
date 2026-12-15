@@ -1629,6 +1629,12 @@ func (s *generationSink) AppendIngress(ctx context.Context, record RawIngressRec
 	}, activityEvent, s.supervisor.clock.Now())
 }
 
+// HistoryIngressEnabled reports whether this supervisor has a downstream v2
+// ingest sink attached. Legacy-only mode has a nil sink and returns false.
+func (s *generationSink) HistoryIngressEnabled() bool {
+	return s != nil && s.supervisor != nil && s.supervisor.sink != nil
+}
+
 // AppendHistoryIngress commits a fetched history frame under the same account,
 // generation, and fence checks as AppendIngress, but records no generation
 // activity: a catch-up reply must not refresh the live channel's liveness

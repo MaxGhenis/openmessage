@@ -92,6 +92,20 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 	}
 }
 
+type googleHistoryEnabledChecker interface {
+	HistoryIngressEnabled() bool
+}
+
+func (c *googleCatchUp) historyEnabled() bool {
+	if c == nil || c.history == nil {
+		return false
+	}
+	if checker, ok := c.history.(googleHistoryEnabledChecker); ok {
+		return checker.HistoryIngressEnabled()
+	}
+	return true
+}
+
 func (c *googleCatchUp) stillCurrent() bool {
 	return !c.closed && c.app.backfillClientStillCurrent(c.token)
 }
@@ -181,10 +195,14 @@ func (c *googleCatchUp) record(err error) {
 	}
 	if !c.warned {
 		c.warned = true
+		msg := "Google catch-up could not hand fetched history to v2; the catch-up still writes it to the legacy store"
+		if c.reason == "pending_text" {
+			msg = "Google pending-text recovery could not hand fetched history to v2; it stops without writing the legacy store and retries the thread later"
+		}
 		c.app.Logger.Warn().
 			Err(err).
 			Str("reason", c.reason).
-			Msg("Google catch-up could not hand fetched history to v2; the catch-up still writes it to the legacy store")
+			Msg(msg)
 	}
 }
 

@@ -217,8 +217,8 @@ func TestGoogleSendUsesUUIDWireTmpIDAndCleansUpWebPlaceholderOnEcho(t *testing.T
 
 	// All local placeholders exist with tmp_ prefix before echoes arrive.
 	for _, localID := range []string{"tmp_mx_web_1", "tmp_om_" + reqs[1].GetTmpID(), "tmp_om_" + reqs[2].GetTmpID()} {
-		if m, err := store.GetMessageByID(localID); err != nil || m == nil {
-			t.Fatalf("expected placeholder %s in store before echo (m=%v err=%v)", localID, m, err)
+		if m, err := lookupLocalPlaceholder(store, "conv-google-tmp", localID); err != nil || m == nil {
+			t.Fatalf("expected placeholder or acknowledged receipt %s in store before echo (m=%v err=%v)", localID, m, err)
 		}
 	}
 
@@ -323,7 +323,7 @@ func TestGoogleSendKeyNamespacesPreventCollisions(t *testing.T) {
 		}
 	}
 
-	msgs, err := store.GetMessagesByConversation(convID, 20)
+	msgs, err := store.LatestWebMessages(convID, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func TestGoogleSendCrossConversationExistingTmpDoesNotOverwrite(t *testing.T) {
 	if len(reqs) != 1 {
 		t.Fatalf("captured %d requests, want 1", len(reqs))
 	}
-	newRow, err := store.GetMessageByID(db.GoogleGeneratedPlaceholderPrefix + reqs[0].GetTmpID())
+	newRow, err := lookupLocalPlaceholder(store, "conv-2", db.GoogleGeneratedPlaceholderPrefix+reqs[0].GetTmpID())
 	if err != nil || newRow == nil || newRow.ConversationID != "conv-2" || newRow.Body != "new send" {
 		t.Fatalf("expected isolated placeholder in conv-2, got newRow=%+v err=%v", newRow, err)
 	}
@@ -641,4 +641,23 @@ func TestGoogleSendPreDispatchErrorReleasesClaimAndReturns500(t *testing.T) {
 	if reqs := snapshotReqs(); len(reqs) != 0 {
 		t.Fatalf("captured %d Google requests on pre-dispatch failure, want 0", len(reqs))
 	}
+}
+
+// lookupLocalPlaceholder finds a local outgoing placeholder either as a
+// canonical row (failed/unacknowledged sends) or as an acknowledged receipt
+// (successful legacy Google text sends keep an invisible-to-history receipt).
+func lookupLocalPlaceholder(store *db.Store, conversationID, messageID string) (*db.Message, error) {
+	if m, err := store.GetMessageByID(messageID); err != nil || m != nil {
+		return m, err
+	}
+	receipts, err := store.GooglePendingTexts(conversationID)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range receipts {
+		if r.MessageID == messageID {
+			return r, nil
+		}
+	}
+	return nil, nil
 }
