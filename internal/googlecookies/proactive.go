@@ -2,6 +2,7 @@ package googlecookies
 
 import (
 	"context"
+	"maps"
 	"os"
 	"time"
 
@@ -63,7 +64,9 @@ func (w *profileCookieWatcher) check(ctx context.Context, now time.Time, stamp c
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if w.previous != nil {
+	if w.previous == nil {
+		w.previous = make(map[string]string, len(cookies))
+	} else {
 		changed := make(map[string]string)
 		for name, value := range cookies {
 			if previous, ok := w.previous[name]; !ok || value != previous {
@@ -74,7 +77,9 @@ func (w *profileCookieWatcher) check(ctx context.Context, now time.Time, stamp c
 			apply(changed)
 		}
 	}
-	w.previous = cookies
+	// A successful load can omit cookies that could not be decrypted. Keep
+	// their last values so the next complete load does not apply them again.
+	maps.Copy(w.previous, cookies)
 	w.stamp = stamp
 	w.retryAt = time.Time{}
 	return nil

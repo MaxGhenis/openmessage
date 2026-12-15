@@ -43,11 +43,30 @@ func TestProfileCookieWatcherAppliesOnlyBrowserChanges(t *testing.T) {
 		t.Fatal("unrelated database write rewrote the live cookie jar")
 	}
 	current["SID"] = "browser-2"
-	delete(current, "SAPISID")
 	stamp.wal = fileStamp{exists: true, modTime: 1}
 	check(now, stamp)
 	if !maps.Equal(applied, map[string]string{"SID": "browser-2"}) {
 		t.Fatal("only the changed browser cookie should be applied")
+	}
+}
+
+func TestProfileCookieWatcherRetainsCookiesAcrossPartialLoads(t *testing.T) {
+	var watcher profileCookieWatcher
+	ctx := context.Background()
+	now := time.Now()
+	stamp := cookieDBStamp{db: fileStamp{exists: true, size: 1}}
+	complete := map[string]string{"SID": "browser-sid", "SAPISID": "browser-sapisid"}
+	partial := map[string]string{"SID": "browser-sid"}
+
+	for _, cookies := range []map[string]string{complete, partial, complete} {
+		stamp.db.modTime++
+		load := func(context.Context) (map[string]string, error) { return cookies, nil }
+		apply := func(changed map[string]string) {
+			t.Errorf("unchanged browser cookies were applied after a partial load: %v", changed)
+		}
+		if err := watcher.check(ctx, now, stamp, load, apply); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

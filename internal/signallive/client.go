@@ -156,41 +156,7 @@ var (
 		return cmd.CombinedOutput()
 	}
 
-	startSignalLink = func(ctx context.Context, configDir string) (io.ReadCloser, func() error, error) {
-		executable := signalCLIExecutable()
-		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
-		if tmpErr != nil {
-			tmpDir = ""
-		}
-		commandArgs := append([]string{"-q", "/dev/null", executable}, signalCLITmpDirArgs(executable, tmpDir)...)
-		commandArgs = append(commandArgs, "--config", configDir, "link", "-n", "OpenMessage")
-		cmd := exec.CommandContext(ctx, "script", commandArgs...)
-		if tmpErr == nil {
-			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
-		}
-		configureSignalCancel(cmd)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		wait := func() error {
-			err := cmd.Wait()
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return err
-		}
-		return stdout, wait, nil
-	}
+	startSignalLink = startSignalLinkDirect
 )
 
 // configureSignalCancel asks for a graceful stop before the hard kill so
@@ -647,6 +613,7 @@ type signalQuotedMessage struct {
 
 type signalTypingMessage struct {
 	Action    string           `json:"action"`
+	GroupID   string           `json:"groupId"`
 	GroupInfo *signalGroupInfo `json:"groupInfo"`
 }
 
@@ -1688,6 +1655,19 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 	targetAuthor := b.resolveContactAddress(target.SenderNumber)
+	targetTimestamp := target.TimestampMS
+	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
+		// Signal names a send by its send time, which a "signal:<T>" ID
+		// carries; the row may store a later confirmation time.
+		targetTimestamp = ts
+		if targetAuthor == "" {
+			// A v2-projected send stores no sender; this account sent it. A
+			// stored sender stays the author, so a relinked account does not
+			// claim an older account's sends. Other senderless rows, such as a
+			// Desktop import made without its account, still fail below.
+			targetAuthor = account
+		}
+	}
 	if targetAuthor == "" {
 		return errors.New("signal reaction target author is unavailable")
 	}
@@ -1696,7 +1676,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		"account":         account,
 		"emoji":           emoji,
 		"targetAuthor":    targetAuthor,
-		"targetTimestamp": target.TimestampMS,
+		"targetTimestamp": targetTimestamp,
 	}
 	if action == "remove" {
 		params["remove"] = true
@@ -1707,16 +1687,14 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 
-	nextReactions, changed, err := updateStoredReactions(target.Reactions, account, signalReactionStoreEmoji(emoji, action))
+	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, account, signalReactionStoreEmoji(emoji, action))
+	})
 	if err != nil {
-		return fmt.Errorf("update local Signal reaction state: %w", err)
+		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if !changed {
 		return nil
-	}
-	target.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(target.MessageID, nextReactions); err != nil {
-		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(target.ConversationID)
@@ -2839,6 +2817,7 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 	if env.TypingMessage.GroupInfo != nil {
 		groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
 	}
+	groupID = firstNonEmpty(groupID, env.TypingMessage.GroupID)
 	conversationID := signalConversationID(source, groupID)
 	typing := strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started")
 	b.callbacks.OnTypingChange(conversationID, firstNonEmpty(strings.TrimSpace(env.SourceName), source), source, typing)
@@ -3359,9 +3338,7 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	if placeholder.Edited {
 		target.Edited = true
 	}
-	if placeholder.MentionsMe {
-		target.MentionsMe = true
-	}
+	target.MentionsMe = placeholder.MentionsMe // the edited text's, like Body
 	if strings.TrimSpace(target.MediaID) == "" {
 		target.MediaID = strings.TrimSpace(placeholder.MediaID)
 	}
@@ -3392,15 +3369,10 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	nextReactions, changed, err := updateStoredReactions(targetMessage.Reactions, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	targetMessage.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(targetMessage.MessageID, nextReactions); err != nil {
+	changed, err := b.store.UpdateMessageReactions(targetMessage.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+	})
+	if err != nil || !changed {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
