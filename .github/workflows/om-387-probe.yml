@@ -1,0 +1,201 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "no-hold-after-a-click": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (activeConvoId && (performance.now() < scrollToLatestHoldUntil || scrollToLatestHasKeyboardFocus())) return;\n",
+              "    if (activeConvoId && scrollToLatestHasKeyboardFocus()) return;\n"
+             ]
+            ]
+           ],
+           "stays-after-a-mouse-click": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      return $scrollToLatestBtn.matches(':focus-visible');\n",
+              "      return true;\n"
+             ]
+            ]
+           ],
+           "hides-while-focused": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (activeConvoId && (performance.now() < scrollToLatestHoldUntil || scrollToLatestHasKeyboardFocus())) return;\n",
+              "    if (activeConvoId && performance.now() < scrollToLatestHoldUntil) return;\n"
+             ]
+            ]
+           ],
+           "shows-24px-up": [
+            "internal/web/static/index.html",
+            [
+             [
+              "const SCROLL_TO_LATEST_DISTANCE = 120;",
+              "const SCROLL_TO_LATEST_DISTANCE = 24;"
+             ]
+            ]
+           ],
+           "shows-200px-up": [
+            "internal/web/static/index.html",
+            [
+             [
+              "const SCROLL_TO_LATEST_DISTANCE = 120;",
+              "const SCROLL_TO_LATEST_DISTANCE = 200;"
+             ]
+            ]
+           ],
+           "jump-not-counted": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    threadJumpSeq += 1;\n",
+              ""
+             ]
+            ]
+           ],
+           "jump-always-sticks": [
+            "internal/web/static/index.html",
+            [
+             [
+              "|| (!older && (jumped ? isThreadNearBottom() : wasNearBottom));",
+              "|| (!older && (jumped || wasNearBottom));"
+             ]
+            ]
+           ],
+           "jump-uses-the-start-place": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        previousScrollTop: jumped ? $messagesArea.scrollTop : previousScrollTop,\n",
+              "        previousScrollTop,\n"
+             ]
+            ]
+           ],
+           "older-page-kept-after-a-jump": [
+            "internal/web/static/index.html",
+            [
+             [
+              "activeConvoId !== convoId || jumpSeqAtStart !== threadJumpSeq)",
+              "activeConvoId !== convoId)"
+             ]
+            ]
+           ],
+           "over-action-bars": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  position: relative;\n  z-index: 15;\n  flex: none;\n  height: 0;",
+              "  position: relative;\n  z-index: 25;\n  flex: none;\n  height: 0;"
+             ]
+            ]
+           ],
+           "row-traps-action-bars": [
+            "internal/web/static/index.html",
+            [
+             [
+              ".msg-row {\n  display: flex;",
+              ".msg-row {\n  isolation: isolate;\n  display: flex;"
+             ]
+            ]
+           ],
+           "shown-in-a-search": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    $scrollToLatestBtn.hidden = !activeConvoId\n      || threadSearchMode === 'centered'\n",
+              "    $scrollToLatestBtn.hidden = !activeConvoId\n"
+             ]
+            ]
+           ],
+           "covers-a-short-thread": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      || $messagesArea.clientHeight < 120\n",
+              ""
+             ]
+            ]
+           ],
+           "stays-after-blur": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  $scrollToLatestBtn.addEventListener('blur', syncScrollToLatestButton);\n",
+              ""
+             ]
+            ]
+           ],
+           "jumps-to-the-drawn-end": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    renderLoadedMessages({ stickToBottom: true });\n    scrollThreadToBottom(true);\n  });",
+              "    scrollThreadToBottom(true);\n  });"
+             ]
+            ]
+           ],
+           "hides-before-the-latest": [
+            "internal/web/static/index.html",
+            [
+             [
+              "(threadDistanceFromBottom() <= SCROLL_TO_LATEST_DISTANCE && lastRenderedWindowEnd >= loadedMessages.length)",
+              "(threadDistanceFromBottom() <= SCROLL_TO_LATEST_DISTANCE)"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
