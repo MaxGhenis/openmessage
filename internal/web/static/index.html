@@ -12022,26 +12022,35 @@ body::after {
     }
   }
 
-  async function enqueueQueuedSend(item, file = null) {
-    const normalized = normalizeQueuedSend(item);
-    if (!normalized) throw new Error('Invalid queued message.');
-    if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
+  async function enqueueQueuedSends(entries) {
+    const normalizedEntries = (entries || []).map(entry => {
+      const normalized = normalizeQueuedSend(entry && entry.item);
+      if (!normalized) throw new Error('Invalid queued message.');
+      return { item: normalized, file: (entry && entry.file) || null };
+    });
+    if (!normalizedEntries.length) return [];
+    if (!queuedSendCapacityAvailable(normalizedEntries.length)) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
-    pendingSendQueue.push(normalized);
-    if (!saveQueuedSends(normalized.id)) {
-      pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== normalized.id);
-      unsavedQueuedSendIDs.delete(normalized.id);
+    const ids = normalizedEntries.map(entry => entry.item.id);
+    const idSet = new Set(ids);
+    normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
+    if (!saveQueuedSends(...ids)) {
+      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+      ids.forEach(id => unsavedQueuedSendIDs.delete(id));
       throw new Error('Could not save queued message to browser storage.');
     }
-    if (file) {
-      await storePendingSendFile(normalized.id, file);
+    const fileWrites = normalizedEntries
+      .filter(entry => entry.file)
+      .map(entry => storePendingSendFile(entry.item.id, entry.file));
+    if (fileWrites.length) {
+      await Promise.all(fileWrites);
     }
-    if (activeConvoId === normalized.conversation_id) {
+    if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
     scheduleQueuedSendFlush(0);
-    return normalized;
+    return normalizedEntries.map(entry => entry.item);
   }
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
@@ -15193,7 +15202,39 @@ body::after {
     const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
     const initialScheduleSessionID = scheduleCustomSessionID;
-    const queuedItems = [];
+    const entries = [];
+    if (hasMedia) {
+      entries.push({
+        item: {
+          id: queuedSendID(),
+          conversation_id: sendConvoId,
+          platform: activePlatform,
+          type: 'media',
+          body: sendsCaptionedMedia ? text : '',
+          reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
+          file_name: file.name || 'attachment',
+          mime_type: file.type || 'application/octet-stream',
+          file_size: file.size || 0,
+          timestamp_ms: Date.now(),
+          status: 'pending',
+        },
+        file,
+      });
+    }
+    if (text && !sendsCaptionedMedia) {
+      entries.push({
+        item: {
+          id: queuedSendID(),
+          conversation_id: sendConvoId,
+          platform: activePlatform,
+          type: 'text',
+          body: text,
+          reply_to_id: replyToID,
+          timestamp_ms: Date.now() + (entries.length ? 1 : 0),
+          status: 'pending',
+        },
+      });
+    }
     composeSendInFlight = true;
     clearThreadFeedback();
     $composeInput.value = '';
@@ -15206,35 +15247,7 @@ body::after {
     autoResize();
 
     try {
-      if (hasMedia) {
-        const mediaItem = {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'media',
-          body: sendsCaptionedMedia ? text : '',
-          reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
-          file_name: file.name || 'attachment',
-          mime_type: file.type || 'application/octet-stream',
-          file_size: file.size || 0,
-          timestamp_ms: Date.now(),
-          status: 'pending',
-        };
-        queuedItems.push(await enqueueQueuedSend(mediaItem, file));
-      }
-      if (text && !sendsCaptionedMedia) {
-        const textItem = {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'text',
-          body: text,
-          reply_to_id: replyToID,
-          timestamp_ms: Date.now() + (queuedItems.length ? 1 : 0),
-          status: 'pending',
-        };
-        queuedItems.push(await enqueueQueuedSend(textItem));
-      }
+      const queuedItems = await enqueueQueuedSends(entries);
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
@@ -15243,9 +15256,6 @@ body::after {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
     } catch (err) {
-      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
-        console.warn('Failed to roll back queued send after enqueue failure:', removeErr);
-      })));
       if (originalText) {
         rememberComposeText(sendConvoId, originalText);
         if (activeConvoId === sendConvoId) {
@@ -17148,14 +17158,8 @@ body::after {
 	    clearThreadFeedback();
 	    gifSending = true;
 	    const initialScheduleSessionID = scheduleCustomSessionID;
-	    $composeInput.value = '';
-	    forgetComposeText(sendConvoId);
-	    clearReply();
-	    autoResize();
-	    const queuedItems = [];
-
-	    try {
-	      const gifItem = {
+	    const entries = [{
+	      item: {
 	        id: queuedSendID(),
 	        conversation_id: sendConvoId,
 	        platform: activePlatform,
@@ -17169,11 +17173,11 @@ body::after {
 	        mime_type: result.mime_type || 'image/gif',
 	        timestamp_ms: Date.now(),
 	        status: 'pending',
-	      };
-	      queuedItems.push(await enqueueQueuedSend(gifItem));
-
-	      if (text && !supportsMediaCaption) {
-	        const textItem = {
+	      },
+	    }];
+	    if (text && !supportsMediaCaption) {
+	      entries.push({
+	        item: {
 	          id: queuedSendID(),
 	          conversation_id: sendConvoId,
 	          platform: activePlatform,
@@ -17182,9 +17186,16 @@ body::after {
 	          reply_to_id: replyToID,
 	          timestamp_ms: Date.now() + 1,
 	          status: 'pending',
-	        };
-	        queuedItems.push(await enqueueQueuedSend(textItem));
-	      }
+	        },
+	      });
+	    }
+	    $composeInput.value = '';
+	    forgetComposeText(sendConvoId);
+	    clearReply();
+	    autoResize();
+
+	    try {
+	      const queuedItems = await enqueueQueuedSends(entries);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
@@ -17195,9 +17206,6 @@ body::after {
 
 	      closeComposePopovers({ schedule: false });
 	    } catch (err) {
-	      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
-	        console.warn('Failed to roll back queued GIF after enqueue failure:', removeErr);
-	      })));
 	      if (text) {
 	        if (activeConvoId === sendConvoId) {
 	          $composeInput.value = originalText;

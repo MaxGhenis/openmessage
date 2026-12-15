@@ -266,23 +266,17 @@ test('a confirmed retry is removed after its sending tab closes even without a m
   await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
   expect(await savedStatuses(page)).toEqual(['sending']);
 
-  // Once the sending tab closes and another fetch runs (with no new confirmation
-  // for that text), the remembered sending entry is pruned because its lock is gone.
+  // Once the sending tab closes and another thread with only incoming messages
+  // fetches, the remembered sending entry is pruned because its lock is gone.
   await other.close();
-  const afterClose = unique('incoming after close');
-  await request.post('/_e2e/messages', {
-    data: {
-      body: afterClose,
-      conversation_id: 'conv1',
-      is_from_me: false,
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      timestamp_ms: Date.now() + 1,
-      status: 'INCOMING_COMPLETE',
-    },
-  });
-  await expect(bubble(page, afterClose)).toHaveCount(1);
+  await page.locator('#conversation-list .convo-name').getByText('Weekend Hiking Group', { exact: true }).first().click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Weekend Hiking Group');
   await expect.poll(() => savedTexts(page)).toEqual([]);
+
+  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+  await expect(bubble(page, text)).toHaveCount(1);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
 
   await page.reload();
   await expect(bubble(page, text)).toHaveCount(1);
@@ -398,6 +392,65 @@ test('a message that could not be stored is rolled back and keeps the composer t
   expect(await savedTexts(page)).toEqual([text]);
   await goOnline(page);
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+});
+
+test('a photo with text writes both items together before waiting on attachment storage', async ({ page }) => {
+  const text = unique('photo with text quota');
+  const photo = newPhoto();
+  const threadID = await openThread(page);
+
+  await page.evaluate(({ key, body }) => {
+    const setItem = Storage.prototype.setItem;
+    const idbPut = IDBObjectStore.prototype.put;
+    window.__setItemCalls = 0;
+    window.__idbPutCalls = 0;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) {
+        window.__setItemCalls += 1;
+        if (String(value).includes(body)) {
+          throw new DOMException('full', 'QuotaExceededError');
+        }
+      }
+      return setItem.call(this, name, value);
+    };
+    IDBObjectStore.prototype.put = function (...args) {
+      window.__idbPutCalls += 1;
+      return idbPut.apply(this, args);
+    };
+    window.__makeRoom = () => {
+      Storage.prototype.setItem = setItem;
+      IDBObjectStore.prototype.put = idbPut;
+    };
+  }, { key: LIST, body: text });
+
+  let sendRequests = 0;
+  await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
+    sendRequests += 1;
+    return route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
+  expect(await page.evaluate(() => ({ setItemCalls: window.__setItemCalls, idbPutCalls: window.__idbPutCalls }))).toEqual({
+    setItemCalls: 1,
+    idbPutCalls: 0,
+  });
+  expect(sendRequests).toBe(0);
+  expect(await saved(page)).toEqual([]);
+  await expect(bubble(page, text)).toHaveCount(0);
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
+  await expect(page.locator('#compose-input')).toHaveValue(text);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+
+  await page.evaluate(() => window.__makeRoom());
+  await page.locator('#send-btn').click();
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+  await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  expect(sendRequests).toBe(2);
 });
 
 test('a state update that could not be saved goes with the next save', async ({ page }) => {
