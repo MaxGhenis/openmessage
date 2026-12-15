@@ -25,6 +25,8 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 		{"on both", []Message{row("a", "[Photo]", false, "first"), row("b", "[Photo]", false, "second")}, "signal:a", "first"},
 		{"on two copies that go", []Message{row("a", "longest", false, ""), row("b", "long", false, "best"), row("c", "lon", false, "other")}, "signal:a", "best"},
 		{"on two copies that go, worst first", []Message{row("a", "lon", false, "other"), row("b", "long", false, "best"), row("c", "longest", false, "")}, "signal:c", "best"},
+		{"only on the worst of three", []Message{row("a", "longest", false, ""), row("b", "long", false, ""), row("c", "lon", false, "photo")}, "signal:a", "photo"},
+		{"on the original, and the edit has a type but no file", []Message{row("a", "old caption", false, "photo"), {MessageID: "signal:b", Body: "new", Edited: true, MimeType: "image/jpeg"}}, "signal:b", "photo"},
 		{"on none", []Message{row("a", "hello", false, ""), row("b", "hello", false, "")}, "signal:a", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,6 +60,10 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 				m.Body = "text"
 				save(m)
 			}
+			// A message of its own in the same chat, with its own photo.
+			alone := row("alone", "text", false, "alone")
+			alone.ConversationID, alone.SenderNumber, alone.TimestampMS = "signal:chat", "+1555", 1700000000999
+			save(alone)
 
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -86,6 +92,9 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 				if err != nil || got == nil || got.MediaID != "" || got.MimeType != "" {
 					t.Fatalf("%s = %+v, %v; want it unchanged", m.MessageID, got, err)
 				}
+			}
+			if got, err := store.GetMessageByID(alone.MessageID); err != nil || got == nil || got.MediaID != "alone" || got.MimeType != alone.MimeType {
+				t.Fatalf("the message on its own = %+v, %v; want its own photo", got, err)
 			}
 		})
 	}
