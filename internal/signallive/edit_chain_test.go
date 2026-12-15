@@ -139,9 +139,11 @@ func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
 			{"a second edit that names a time near another message", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+10*s, "X"), edit(2*m, m, "C")}, []string{"C (edited)", "X"}},
 			{"an edit of a message that never arrived", []chainStep{say(0, "X"), edit(m, 500, "B")}, []string{"X", "B (edited)"}},
 			{"the same edit twice", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(2*m, m, "C")}, []string{"C (edited)"}},
+			{"another edit at the time of the last", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(2*m, m, "D")}, []string{"C (edited)"}},
 			{"an older edit again", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(m, 0, "B")}, []string{"C (edited)"}},
 			{"a middle edit again", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(3*m, 2*m, "D"), edit(2*m, m, "C")}, []string{"D (edited)"}},
 			{"two edits before their message, and one after", []chainStep{edit(m, 0, "B"), edit(2*m, m, "C"), say(0, "A"), edit(3*m, 2*m, "D")}, []string{"D (edited)"}},
+			{"two edits before their message, and one after that names the first", []chainStep{edit(m, 0, "B"), edit(2*m, m, "C"), say(0, "A"), edit(3*m, m, "D")}, []string{"D (edited)"}},
 			{"the second edit a restart before the first, and one after", []chainStep{say(0, "A"), edit(2*m, m, "C"), edit(m, 0, "B"), edit(3*m, 2*m, "D")}, []string{"B (edited)", "D (edited)"}},
 			{"a third edit that names the first", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(3*m, m, "D")}, []string{"D (edited)"}},
 		} {
@@ -284,5 +286,115 @@ func TestSignalSentEditWithoutContentIsSkipped(t *testing.T) {
 		chainMe, chainMe, chainTaylor)
 	if handled, err := b.processReceiveLine(chainMe, []byte(line), false); err != nil || !handled {
 		t.Fatalf("handled = %v, %v", handled, err)
+	}
+}
+
+// A send of mine is matched to a message stored before Signal confirmed it by
+// its text. Once that message is edited, a send with its new text is another
+// message, and a send matched to it doesn't count as an edit.
+func TestSignalSendTimeIsNotAnEdit(t *testing.T) {
+	const s = int64(1000)
+	for _, tc := range []struct {
+		name  string
+		body  string
+		steps []chainStep
+		want  []string
+	}{
+		// Without the edit, the send would be taken for the stored message.
+		{"a send with an edited message's text", "A", []chainStep{
+			{at: 3 * s, body: "OK", kind: "edit", mine: true},
+			{at: 12 * s, body: "OK", mine: true},
+		}, []string{"OK (edited)", "OK"}},
+		// The send is taken for the stored message, as before.
+		{"an edit that arrives after a send matched to its message", "OK", []chainStep{
+			{at: 10 * s, body: "OK", mine: true},
+			{at: 5 * s, body: "B", kind: "edit", mine: true},
+		}, []string{"B (edited)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := openChainBridge(t, t.TempDir())
+			if err := b.store.UpsertMessage(&db.Message{
+				MessageID: "signal:local:a", SourceID: "local:a", ConversationID: "signal:" + chainTaylor,
+				SenderNumber: chainMe, IsFromMe: true, Body: tc.body, TimestampMS: chainStart, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range tc.steps {
+				step.receive(b)
+			}
+			if got := chainThread(t, b); !slices.Equal(got, tc.want) {
+				t.Errorf("thread = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Replay waits while live receipt handles a line, so the two never move the
+// same waiting edit at once.
+func TestSignalRecoveryReplayWaitsForLiveReceipt(t *testing.T) {
+	const m = int64(60_000)
+	b := openChainBridge(t, t.TempDir())
+	for _, step := range []chainStep{
+		{body: "A"},
+		{at: 2 * m, target: m, body: "C", kind: "edit"},
+		{at: m, target: 0, body: "B", kind: "edit"},
+	} {
+		_ = b.handleReceiveOutput(chainMe, []byte(step.line()+"\n"))
+	}
+	b.walMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		b.replayReceiveRecoveryQueue(chainMe)
+		close(done)
+	}()
+	select {
+	case <-done:
+		b.walMu.Unlock()
+		t.Fatal("replay ran while live receipt held the WAL lock")
+	case <-time.After(300 * time.Millisecond):
+	}
+	b.walMu.Unlock()
+	<-done
+	if got := chainThread(t, b); !slices.Equal(got, []string{"C (edited)"}) {
+		t.Errorf("thread = %q, want only C", got)
+	}
+}
+
+// In a group, an edit without an author can't name a message by one of its
+// edits, which could be anyone's.
+func TestSignalGroupEditWithoutAnAuthorKeepsToSendTimes(t *testing.T) {
+	const m = int64(60_000)
+	const ben = "+15557654321"
+	b := openChainBridge(t, t.TempDir())
+	group := map[string]any{"groupId": "chain-group", "type": "DELIVER"}
+	envelope := func(source string, at, target int64, body string) string {
+		data := map[string]any{"timestamp": chainStart + at, "message": body, "groupInfo": group}
+		env := map[string]any{"timestamp": chainStart + at}
+		if source != "" {
+			env["source"], env["sourceNumber"] = source, source
+		}
+		if target < 0 {
+			env["dataMessage"] = data
+		} else {
+			env["editMessage"] = map[string]any{"targetSentTimestamp": chainStart + target, "dataMessage": data}
+		}
+		line, _ := json.Marshal(map[string]any{"account": chainMe, "envelope": env})
+		return string(line)
+	}
+	for _, line := range []string{
+		envelope(ben, 0, -1, "A"),
+		envelope(ben, m, 0, "B"),
+		envelope("", 2*m, m, "C"),
+	} {
+		_ = b.handleReceiveOutput(chainMe, []byte(line+"\n"))
+		b.replayReceiveRecoveryQueue(chainMe)
+	}
+	messages, err := b.store.GetMessagesByConversation("signal-group:chain-group", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(messages, func(msg *db.Message) bool { return msg.TimestampMS == chainStart })
+	if i < 0 || messages[i].Body != "B" {
+		t.Errorf("Ben's message isn't B: %d messages, found at %d", len(messages), i)
 	}
 }

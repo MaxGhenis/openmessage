@@ -260,15 +260,17 @@ func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
 // EditMessage updates an existing message's body, marks it edited, and keeps
 // the FTS index in sync.
 func (s *Store) EditMessage(messageID, body string) error {
-	return s.editMessageAt(messageID, body)
+	_, err := s.editMessageAt(messageID, body)
+	return err
 }
 
 // editMessageAt is EditMessage for an edit made at a known time. A message that
-// has a later edit keeps its body.
-func (s *Store) editMessageAt(messageID, body string, editTimes ...int64) error {
+// has a later edit keeps its body. It returns the message as stored after the
+// edit, read in the same transaction.
+func (s *Store) editMessageAt(messageID, body string, editTimes ...int64) (*Message, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 
@@ -284,12 +286,16 @@ func (s *Store) editMessageAt(messageID, body string, editTimes ...int64) error 
 		}
 		return true, nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	if err := addSignalEditTimes(tx, messageID, editTimes); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	stored, err := scanMessageRow(tx.QueryRow(`SELECT `+messageColumns+` FROM messages WHERE message_id = ?`, messageID))
+	if err != nil {
+		return nil, err
+	}
+	return stored, tx.Commit()
 }
 
 // PlatformEditParams configures validation, transport dispatch, and store
@@ -363,15 +369,12 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.editMessageAt(target.MessageID, newBody, editTimes...); err != nil {
+	// A later edit can arrive while this one is sending, and then it stays.
+	stored, err := s.editMessageAt(target.MessageID, newBody, editTimes...)
+	if err != nil {
 		return nil, fmt.Errorf("store %s edit: %w", params.Platform, err)
 	}
-	target.Body = newBody
-	target.Edited = true
-	// A later edit can arrive while this one is sending, and then it stays.
-	if stored, err := s.GetMessageByID(target.MessageID); err == nil && stored != nil {
-		target = stored
-	}
+	target = stored
 	if params.OnMessagesChange != nil {
 		params.OnMessagesChange(target.ConversationID)
 	}

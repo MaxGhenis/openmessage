@@ -660,6 +660,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN signal_edit_times TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN signal_send_times TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
@@ -681,9 +682,9 @@ func (s *Store) migrate() error {
 			s.db.Exec(col) // ignore "duplicate column" errors
 		}
 	}
-	// Storing any Signal message needs this one, so don't open without it.
-	if _, err := s.db.Exec(`SELECT signal_edit_times FROM messages LIMIT 0`); err != nil {
-		return fmt.Errorf("add the signal_edit_times column: %w", err)
+	// Storing any Signal message needs these, so don't open without them.
+	if _, err := s.db.Exec(`SELECT signal_edit_times, signal_send_times FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add the Signal edit and send time columns: %w", err)
 	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
@@ -707,6 +708,8 @@ func (s *Store) migrate() error {
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
 	// Finds an edited message by the time of one of its edits.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_edits ON messages(conversation_id) WHERE signal_edit_times != ''`)
+	// Finds a send stored under another time by the time Signal gave it.
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_sends ON messages(conversation_id) WHERE signal_send_times != ''`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 	if hadAliasesTable {
 		var echoedIdxSQL string

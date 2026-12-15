@@ -1,14 +1,19 @@
 package db
 
+import "database/sql"
+
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: edited rows first, then the latest edit, then most
-// reactions, then longest body, then lowest message_id.
+// reactions, then longest body, then lowest message_id. signal_edit_times
+// starts with the latest edit, so the ranking reads only that one. Send times
+// in signal_send_times aren't edits and don't count.
 const signalDuplicateRanks = `
 	SELECT
-		message_id,
+		message_id, conversation_id, sender_number, timestamp_ms, signal_edit_times, signal_send_times,
+		COUNT(*) OVER (PARTITION BY conversation_id, sender_number, timestamp_ms) AS copies,
 		ROW_NUMBER() OVER (
 			PARTITION BY conversation_id, sender_number, timestamp_ms
-			ORDER BY (edited != 0) DESC, signal_edit_times DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+			ORDER BY (edited != 0) DESC, ` + signalLatestEdit + ` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		) AS rn
 	FROM messages
 	WHERE source_platform = 'signal' AND timestamp_ms > 0`
@@ -40,10 +45,69 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := keepSignalDuplicateTimes(tx); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// signalLatestEdit is the time of a row's latest edit, or 0 without one.
+const signalLatestEdit = `CAST(substr(signal_edit_times, 2) AS INTEGER)`
+
+// keepSignalDuplicateTimes gives the copy that dedupeSignalMessages keeps the
+// edit and send times of the copies it deletes, so a later edit that names one
+// of them still finds the message. The kept copy has the latest edit, so its
+// latest stays the same.
+func keepSignalDuplicateTimes(tx *sql.Tx) error {
+	rows, err := tx.Query(`
+		SELECT message_id, rn, signal_edit_times, signal_send_times
+		FROM (` + signalDuplicateRanks + `)
+		WHERE copies > 1
+		ORDER BY conversation_id, sender_number, timestamp_ms, rn`)
+	if err != nil {
+		return err
+	}
+	type kept struct {
+		id           string
+		edits, sends []int64
+	}
+	var winners []kept
+	for rows.Next() {
+		var id, edits, sends string
+		var rn int64
+		if err := rows.Scan(&id, &rn, &edits, &sends); err != nil {
+			rows.Close()
+			return err
+		}
+		if rn == 1 {
+			winners = append(winners, kept{id: id})
+			continue
+		}
+		if len(winners) == 0 {
+			continue
+		}
+		w := &winners[len(winners)-1]
+		w.edits = append(w.edits, parseSignalTimes(edits)...)
+		w.sends = append(w.sends, parseSignalTimes(sends)...)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, w := range winners {
+		if err := addSignalTimes(tx, "signal_edit_times", w.id, w.edits); err != nil {
+			return err
+		}
+		if err := addSignalTimes(tx, "signal_send_times", w.id, w.sends); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SignalDuplicateWouldBeDropped reports whether a new row for m would lose to

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2631,6 +2632,11 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 		return
 	}
 	path := b.receiveRecoveryPath()
+	// Live receipt handles each line while it holds walMu, and can then take
+	// recoveryMu, so replay takes both in that order. Otherwise a line received
+	// during replay could move a waiting edit while replay moves it too.
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
 	b.recoveryMu.Lock()
 	defer b.recoveryMu.Unlock()
 
@@ -3113,11 +3119,8 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	if err != nil {
 		return err
 	}
-	if messageTimestamp != timestamp {
-		// This row keeps the time it was stored with, but an edit names this one.
-		editTimes = append(editTimes, timestamp)
-	}
-	if err := b.store.UpsertSignalMessage(msg, editTimes...); err != nil {
+	// The row can keep the time it was stored with, but an edit names Signal's.
+	if err := b.store.UpsertSignalSend(msg, timestamp, editTimes...); err != nil {
 		return err
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
@@ -3435,6 +3438,12 @@ func (b *Bridge) findMessageNamedBy(conversationID string, targetTimestamp int64
 	messages, err := b.store.SignalMessagesNamedBy(conversationID, targetTimestamp)
 	if err != nil {
 		return nil, err
+	}
+	if targetAuthor == "" {
+		// Without an author, only the time a message was sent names it, as
+		// before edit times were kept. An edit time or a send stored at
+		// another time could be anyone's in a group.
+		messages = slices.DeleteFunc(messages, func(m *db.Message) bool { return m.TimestampMS != targetTimestamp })
 	}
 	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), nil
 }
@@ -4168,6 +4177,11 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 			continue
 		}
 		if !strings.HasPrefix(msg.MessageID, "signal:local:") {
+			continue
+		}
+		// A send carries the text it was sent with, so one with an edited
+		// message's text is another message.
+		if msg.Edited {
 			continue
 		}
 		trimmed := strings.TrimSpace(msg.Body)
