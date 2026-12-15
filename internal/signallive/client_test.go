@@ -3403,6 +3403,7 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 		{"body mismatch", "hello signal extra", 500 * time.Millisecond, false, true},
 		{"timestamp drift beyond 15s", "hello signal", 20 * time.Second, false, true},
 		{"no local candidate at all", "", 0, false, false},
+		{"another text at the same time", "hello signal, edited", 0, false, true},
 	}
 
 	for _, tc := range cases {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -94,6 +95,11 @@ func (k *keptPhoto) receive(kind, size string) {
 	case "received":
 		envelope = fmt.Sprintf(`"source":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"",%s}`,
 			keptPhotoContact, keptPhotoTime, keptPhotoTime, attachments)
+	case "sent-edit":
+		k.edits++
+		editTime := keptPhotoTime + k.edits*60_000
+		envelope = fmt.Sprintf(`"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"new caption",%s}}}}`,
+			keptPhotoAccount, editTime, keptPhotoContact, editTime, keptPhotoTime, editTime, attachments)
 	case "edited":
 		k.edits++
 		editTime := keptPhotoTime + k.edits*60_000
@@ -140,7 +146,9 @@ func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
 		for _, tc := range []struct{ name, file, size string }{
 			{"the download failed", "", `,"size":10`},
 			{"half a file", "half!", `,"size":10`},
-			{"an unknown size", "all of it!", ""},
+			{"no size and no file", "", ""},
+			{"no size and an empty file", " ", ""},
+			{"a size of zero and an empty file", " ", `,"size":0`},
 		} {
 			t.Run(kind+", "+tc.name, func(t *testing.T) {
 				var k *keptPhoto
@@ -149,7 +157,11 @@ func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
 				} else {
 					k = newImportedPhoto(t)
 				}
-				if tc.file != "" {
+				switch tc.file {
+				case "":
+				case " ":
+					k.download("")
+				default:
 					k.download(tc.file)
 				}
 				k.receive(kind, tc.size)
@@ -171,6 +183,20 @@ func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
 
 // The kept file goes only after the message that replaces it is saved.
 func TestSignalKeepsASentPhotoWhoseReplacementIsNotSaved(t *testing.T) {
+	t.Run("the save is skipped", func(t *testing.T) {
+		k := newSentPhoto(t, keptPhotoTime)
+		k.download("all of it!")
+		raw, err := sql.Open("sqlite", k.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`CREATE TRIGGER skip_update BEFORE UPDATE ON messages BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+			t.Fatal(err)
+		}
+		k.receive("sent", `,"size":10`)
+		k.wantKept()
+	})
 	t.Run("the save fails", func(t *testing.T) {
 		k := newSentPhoto(t, keptPhotoTime)
 		k.download("all of it!")
@@ -190,4 +216,124 @@ func TestSignalKeepsASentPhotoWhoseReplacementIsNotSaved(t *testing.T) {
 		k.receive("sent", `,"size":10`)
 		k.wantReplaced()
 	})
+}
+
+// Without a size from Signal, signal-cli's file counts once it has any bytes,
+// as before. A stored copy whose file has gone doesn't hold it back.
+func TestSignalTakesAPhotoOfUnknownSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gone bool
+	}{{"our copy is there", false}, {"our copy has gone", true}} {
+		for _, kind := range []string{"sent", "received", "edited"} {
+			t.Run(kind+", "+tc.name, func(t *testing.T) {
+				var k *keptPhoto
+				if kind == "sent" {
+					k = newSentPhoto(t, keptPhotoTime)
+				} else {
+					k = newImportedPhoto(t)
+				}
+				if tc.gone {
+					if err := os.Remove(k.path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				k.download("all of it!")
+				k.receive(kind, "")
+				k.wantReplaced()
+				if _, err := os.Stat(k.path); kind == "sent" && !os.IsNotExist(err) {
+					t.Fatalf("our copy of the sent photo is still there: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A photo that signal-cli already has stays when a copy of the message names
+// a file it doesn't have.
+func TestSignalKeepsSignalCLIsOwnPhoto(t *testing.T) {
+	k := newKeptPhoto(t)
+	storeSignalAttachmentForTest(t, k.bridge.configDir, "old.jpg", "my photo")
+	source := signalIncomingSourceID(keptPhotoChat, keptPhotoContact, keptPhotoTime, "")
+	k.id = "signal:" + source
+	if err := k.store.UpsertMessage(&db.Message{
+		MessageID: k.id, ConversationID: keptPhotoChat, SourcePlatform: "signal", SourceID: source,
+		SenderNumber: keptPhotoContact, TimestampMS: keptPhotoTime, Status: "received",
+		Body: "[Photo]", MimeType: "image/png", MediaID: "signalatt:old.jpg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	k.receive("received", `,"size":10`)
+	if msg := k.wantKept(); msg.MediaID != "signalatt:old.jpg" {
+		t.Fatalf("media = %q, want signal-cli's own copy", msg.MediaID)
+	}
+}
+
+// An edit from my other device that brings the whole photo removes the copy
+// kept from the send, once it's saved.
+func TestSignalSentEditRemovesTheKeptCopy(t *testing.T) {
+	k := newSentPhoto(t, keptPhotoTime)
+	k.download("half!")
+	k.receive("sent", `,"size":10`)
+	k.wantKept()
+	k.download("all of it!")
+	k.receive("sent-edit", `,"size":10`)
+	k.wantReplaced()
+	if _, err := os.Stat(k.path); !os.IsNotExist(err) {
+		t.Fatalf("our copy of the photo is still there: %v", err)
+	}
+}
+
+// Two photos I sent seconds apart, found first by the Signal Desktop import,
+// each keep their own photo when Signal's copies of them come in.
+func TestSignalSentPhotosFromTheImportKeepTheirOwnFiles(t *testing.T) {
+	k := newKeptPhoto(t)
+	first, second := keptPhotoTime, keptPhotoTime+5_000
+	files := map[int64]string{}
+	for _, at := range []int64{first, second} {
+		path := filepath.Join(t.TempDir(), "desktop-photo")
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("photo %d", at)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files[at] = path
+		id := localOutgoingMessageID(keptPhotoChat, at, "")
+		if err := k.store.UpsertMessage(&db.Message{
+			MessageID: id, ConversationID: keptPhotoChat, SourcePlatform: "signal", SourceID: strings.TrimPrefix(id, "signal:"),
+			SenderNumber: keptPhotoAccount, TimestampMS: at, Status: "sent", IsFromMe: true,
+			Body: "[Photo]", MimeType: "image/png", MediaID: encodeSignalLocalAttachmentRef(path),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storeSignalAttachmentForTest(t, k.bridge.configDir, "first.jpg", "all of it!")
+	for _, at := range []int64{first, second} {
+		line := fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"message":"","attachments":[{"contentType":"image/jpeg","id":"%d.jpg","size":10}]}}}}`,
+			keptPhotoAccount, keptPhotoAccount, at, keptPhotoContact, at, at)
+		if at == first {
+			line = strings.Replace(line, fmt.Sprintf(`"%d.jpg"`, at), `"first.jpg"`, 1)
+		}
+		if err := k.bridge.handleReceiveOutput(keptPhotoAccount, []byte(line+"\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := k.store.GetMessageByID(localOutgoingMessageID(keptPhotoChat, first, ""))
+	if err != nil || got == nil || got.MediaID != "signalatt:first.jpg" {
+		t.Fatalf("first photo = %+v, %v; want Signal's copy of it", got, err)
+	}
+	got, err = k.store.GetMessageByID(localOutgoingMessageID(keptPhotoChat, second, ""))
+	if err != nil || got == nil {
+		t.Fatalf("second photo is gone: %v", err)
+	}
+	if data, _, err := k.bridge.DownloadMedia(got); err != nil || string(data) != fmt.Sprintf("photo %d", second) {
+		t.Fatalf("second photo shows %q, %v; want its own", data, err)
+	}
+}
+
+// The Signal Desktop import names a message of mine this way.
+// TestSignalDesktopIDOfMyMessage in internal/importer pins the same ID.
+func TestSignalImportedMessageIDOfMine(t *testing.T) {
+	const want = "signal:local:ff9f0accc4bd325d662c082170f55eea5c1f550d"
+	if got := localOutgoingMessageID("signal:+15551234567", 1700000000123, "[Photo]"); got != want {
+		t.Fatalf("ID = %q, want %q", got, want)
+	}
 }
