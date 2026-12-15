@@ -946,20 +946,6 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 		l.retireAndRouteProbeFailure(classifyFailure(result.err, "probe", "probe_failed"))
 		return
 	}
-	// If the run already terminated (e.g. server logout) in the same select
-	// cycle as a passing probe, let the terminal run completion win instead of
-	// briefly returning to StateOnline.
-	if l.done != nil {
-		select {
-		case err, ok := <-l.done:
-			if !ok {
-				err = nil
-			}
-			l.handleRunDone(err)
-			return
-		default:
-		}
-	}
 	if l.run == nil || l.snapshot.State != StateDegraded {
 		return
 	}
@@ -1506,10 +1492,9 @@ func (l *supervisorLoop) retireCurrent() error {
 	return l.retireCurrentPreservingProbe()
 }
 
-// retireAndRouteProbeFailure retires the active generation and ensures a
-// stronger run-chosen terminal failure (such as FailureReauthRequired from a
-// server logout) is not lost to a concurrent probe failure (such as 401 or
-// probe timeout).
+// retireAndRouteProbeFailure retires the active generation and lets a
+// concurrent server logout (FailureReauthRequired) override a probe failure
+// (such as 401 or probe timeout).
 func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
 	done := l.done
 	_ = l.retireCurrent()
@@ -1518,7 +1503,7 @@ func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
 		case runErr, ok := <-done:
 			if ok && runErr != nil && !errors.Is(runErr, context.Canceled) {
 				runFailure := classifyFailure(runErr, "run", "run_completed")
-				if FailurePrecedence(runFailure.Class) >= FailurePrecedence(probeFailure.Class) {
+				if runFailure.Class == FailureReauthRequired {
 					probeFailure = runFailure
 				}
 			}
@@ -1526,22 +1511,6 @@ func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
 		}
 	}
 	l.routeFailure(probeFailure)
-}
-
-// FailurePrecedence ranks failure classes so terminal/reauth errors outrank
-// recoverable credential expiry, rate limits, and transient errors.
-func FailurePrecedence(class FailureClass) int {
-	switch class {
-	case FailureUnpaired, FailureReauthRequired, FailureUpgradeRequired,
-		FailureMisconfigured, FailureUnsupported, FailureRecipientMismatch:
-		return 3
-	case FailureCredentialsExpired:
-		return 2
-	case FailureRateLimited:
-		return 1
-	default:
-		return 0
-	}
 }
 
 func (l *supervisorLoop) retireCurrentPreservingProbe() error {

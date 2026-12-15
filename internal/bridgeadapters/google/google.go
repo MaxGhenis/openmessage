@@ -411,7 +411,6 @@ type run struct {
 	finishOnce sync.Once
 
 	finishMu    sync.Mutex
-	terminalSet bool
 	terminalErr error
 
 	admissionMu sync.Mutex
@@ -591,18 +590,13 @@ func (r *run) requestFinish(err error) {
 }
 
 func (r *run) recordTerminal(err error) {
-	r.finishMu.Lock()
-	defer r.finishMu.Unlock()
-	if !r.terminalSet {
-		r.terminalSet = true
-		r.terminalErr = err
-		return
-	}
 	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
 	if r.terminalErr == nil || errors.Is(r.terminalErr, context.Canceled) ||
-		terminalFailureRank(err) > terminalFailureRank(r.terminalErr) {
+		(!isReauthRequired(r.terminalErr) && isReauthRequired(err)) {
 		r.terminalErr = err
 	}
 }
@@ -610,21 +604,15 @@ func (r *run) recordTerminal(err error) {
 func (r *run) takeTerminal(fallback error) error {
 	r.finishMu.Lock()
 	defer r.finishMu.Unlock()
-	if r.terminalSet && (r.terminalErr != nil || fallback == nil || errors.Is(fallback, context.Canceled)) {
-		if r.terminalErr == nil && fallback != nil {
-			return fallback
-		}
+	if r.terminalErr != nil {
 		return r.terminalErr
 	}
 	return fallback
 }
 
-func terminalFailureRank(err error) int {
+func isReauthRequired(err error) bool {
 	failure, ok := asOpError(err)
-	if !ok {
-		return 0
-	}
-	return bridge.FailurePrecedence(failure.Class)
+	return ok && failure.Class == bridge.FailureReauthRequired
 }
 
 func (r *run) closeAdmission() {
@@ -872,7 +860,7 @@ func (r *run) applyFailureStatus(failure bridge.OpError) {
 		r.generation.AuthExpired(failure.Cause)
 	case bridge.FailureUpgradeRequired, bridge.FailureMisconfigured, bridge.FailureUnsupported:
 		if app.IsGoogleAuthExpiredError(failure.Cause) {
-			r.generation.AuthExpiredManual(failure.Cause)
+			r.generation.AuthExpired(failure.Cause)
 		}
 		r.adapter.host.FlagGoogleNeedsRepair()
 	case bridge.FailureReauthRequired:

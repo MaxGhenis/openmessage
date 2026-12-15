@@ -3,34 +3,23 @@ package app
 import "strings"
 
 const (
-	googleAuthExpiredStatusMessage     = "Google Messages session cookie expired; refreshing and reconnecting..."
-	googleAuthExpiredManualMessage     = "Google Messages session cookie expired; pair again"
-	googleAuthExpiredRetryMessage      = "Google Messages session cookie expired; reconnect or pair again"
-	googleConnectionLostStatusMessage  = "Google Messages connection lost; reconnecting…"
-	googleSyncInterruptedStatusMessage = "Google Messages sync interrupted; reconnecting…"
+	googleAuthExpiredStatusMessage = "Google Messages session cookie expired; refreshing and reconnecting..."
+	googleAuthExpiredManualMessage = "Google Messages session cookie expired; pair again"
+	googleAuthExpiredRetryMessage  = "Google Messages session cookie expired; reconnect or pair again"
 )
 
-func (a *App) googleAutoRefreshUnavailableWith(supervisor *GoogleSupervisorStatus) bool {
-	a.googleRepairPaceMu.RLock()
-	canRepair := a.googleCanRepair
-	a.googleRepairPaceMu.RUnlock()
-	if canRepair != nil && !canRepair() {
-		return true
+func googleExpiredLastError(lastError string, supervisor *GoogleSupervisorStatus) string {
+	authExpiredBlock := supervisor != nil && supervisor.State == "blocked" &&
+		(supervisor.ErrorClass == "credentials_expired" ||
+			supervisor.ErrorFingerprint == "google_auth_expired" ||
+			supervisor.BlockReason == "repair_failed" ||
+			supervisor.BlockReason == "repair_unavailable")
+	genericReconnect := lastError == "" ||
+		lastError == "Google Messages connection lost; reconnecting…" ||
+		lastError == "Google Messages sync interrupted; reconnecting…"
+	if lastError != googleAuthExpiredStatusMessage && !(authExpiredBlock && genericReconnect) {
+		return lastError
 	}
-	return supervisor != nil && supervisor.State == "blocked"
-}
-
-func isAuthExpiredBlock(supervisor *GoogleSupervisorStatus) bool {
-	if supervisor == nil || supervisor.State != "blocked" {
-		return false
-	}
-	return supervisor.ErrorClass == "credentials_expired" ||
-		supervisor.ErrorFingerprint == "google_auth_expired" ||
-		supervisor.BlockReason == "repair_failed" ||
-		supervisor.BlockReason == "repair_unavailable"
-}
-
-func googleExpiredLastError(supervisor *GoogleSupervisorStatus) string {
 	if supervisor != nil && supervisor.State == "blocked" &&
 		supervisor.BlockReason == "repeated_failure" &&
 		supervisor.ErrorClass == "credentials_expired" {
@@ -52,21 +41,6 @@ func IsGoogleAuthExpiredError(err error) bool {
 		strings.Contains(msg, "invalid authentication credentials")
 }
 
-func (a *App) applyGoogleAuthExpiredStatus(setAuthExpired bool) {
-	a.Connected.Store(false)
-	supervisor := a.googleSupervisorSnapshot()
-	if a.googleAutoRefreshUnavailableWith(supervisor) {
-		a.googleNeedsRepair.Store(true)
-		a.setGoogleLastError(googleExpiredLastError(supervisor))
-	} else {
-		if setAuthExpired {
-			a.googleAuthExpired.Store(true)
-		}
-		a.setGoogleLastError(googleAuthExpiredStatusMessage)
-	}
-	a.emitStatusChange(false)
-}
-
 // HandleGoogleAuthExpiredError marks Google disconnected for auth-expiry errors
 // so the reconnect watchdog can refresh cookies and reconnect. It deliberately
 // does NOT clear the needs-repair flag: whether an expired session is
@@ -78,8 +52,10 @@ func (a *App) HandleGoogleAuthExpiredError(err error) bool {
 	if !IsGoogleAuthExpiredError(err) {
 		return false
 	}
+	a.Connected.Store(false)
 	firstNotification := a.googleAuthExpired.CompareAndSwap(false, true)
-	a.applyGoogleAuthExpiredStatus(false)
+	a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	a.emitStatusChange(false)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
 	if firstNotification {
 		a.reportGoogleLifecycleError(err)

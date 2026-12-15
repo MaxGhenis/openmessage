@@ -473,6 +473,9 @@ func TestGoogleStatusDoesNotPromiseRefreshWhenUnavailableOrBlocked(t *testing.T)
 		if status.LastError != googleAuthExpiredManualMessage {
 			t.Fatalf("LastError = %q, want %q", status.LastError, googleAuthExpiredManualMessage)
 		}
+		if a.googleNeedsRepair.Load() {
+			t.Fatal("HandleGoogleAuthExpiredError must not persist googleNeedsRepair across recovery")
+		}
 	})
 
 	t.Run("supervisor blocked after promising refresh", func(t *testing.T) {
@@ -514,7 +517,7 @@ func TestGoogleStatusDoesNotPromiseRefreshWhenUnavailableOrBlocked(t *testing.T)
 	t.Run("probe block overrides generic connection-lost text", func(t *testing.T) {
 		a := &App{SessionPath: sessionPath, Logger: zerolog.Nop()}
 		a.SetGoogleCanRepair(func() bool { return false })
-		a.setGoogleLastError(googleConnectionLostStatusMessage)
+		a.setGoogleLastError("Google Messages connection lost; reconnecting…")
 		sup := GoogleSupervisorStatus{
 			State:            "blocked",
 			BlockReason:      "terminal_failure",

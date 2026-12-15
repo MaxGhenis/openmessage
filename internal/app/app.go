@@ -845,16 +845,15 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	blocked := supervisor != nil && supervisor.State == "blocked"
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
-	cannotAutoRefresh := a.googleAutoRefreshUnavailableWith(supervisor)
+	a.googleRepairPaceMu.RLock()
+	canRepair := a.googleCanRepair
+	a.googleRepairPaceMu.RUnlock()
+	cannotAutoRefresh := (canRepair != nil && !canRepair()) || blocked
 	rawAuthExpired := a.googleAuthExpired.Load()
 	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing || (rawAuthExpired && cannotAutoRefresh))
-	authExpired := rawAuthExpired && !blocked && !cannotAutoRefresh
-	if blocked || cannotAutoRefresh {
-		if lastError == googleAuthExpiredStatusMessage ||
-			(blocked && isAuthExpiredBlock(supervisor) &&
-				(lastError == "" || lastError == googleConnectionLostStatusMessage || lastError == googleSyncInterruptedStatusMessage)) {
-			lastError = googleExpiredLastError(supervisor)
-		}
+	authExpired := rawAuthExpired && !cannotAutoRefresh
+	if cannotAutoRefresh {
+		lastError = googleExpiredLastError(lastError, supervisor)
 	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,

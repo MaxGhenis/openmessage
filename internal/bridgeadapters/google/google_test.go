@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1008,7 +1009,9 @@ func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
 		}
 	}
 
-	run, err := a.Start(context.Background(), bridge.StartRequest{
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run, err := a.Start(ctx, bridge.StartRequest{
 		AccountID:  "google-primary",
 		Generation: 1,
 	}, nil)
@@ -1025,28 +1028,38 @@ func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
 		t.Fatal("GaiaLoggedOut handler never entered SessionInvalid")
 	}
 
-	stopDone := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		stopDone <- run.Stop(ctx)
-	}()
-
-	// Give Stop a moment to call requestFinish(nil) and block on callbacks.Wait().
-	time.Sleep(15 * time.Millisecond)
-	close(release)
-
-	select {
-	case err := <-stopDone:
-		if err != nil {
-			t.Fatalf("Stop() error = %v", err)
+	// Match production retirement order: cancel the run context first, wait for
+	// coordinate() to observe ctx.Done() and call Disconnect(), then let the
+	// in-flight logout callback finish.
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	for fake.disconnectCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("coordinate() never called Disconnect() after context cancel")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("Stop() timed out waiting for in-flight GaiaLoggedOut")
+		time.Sleep(time.Millisecond)
 	}
+	close(release)
+	stopRun(t, run)
 
 	terminalError(t, run.Done(), bridge.FailureReauthRequired)
 	if got := host.GoogleStatus().LastError; got != "Google Messages session invalidated; pair again" {
 		t.Fatalf("LastError = %q, want session invalidated message", got)
+	}
+}
+
+func TestNewInstallsGoogleCanRepairForFirst401Status(t *testing.T) {
+	host := newTestApp(t)
+	_ = New("google-primary", host, func() bool { return false })
+
+	if !host.HandleGoogleAuthExpiredError(errors.New("HTTP 401: invalid authentication credentials")) {
+		t.Fatal("expected auth-expired error to be handled")
+	}
+	status := host.GoogleStatus()
+	if !status.NeedsRepair || status.AuthExpired {
+		t.Fatalf("status = %+v, want needs_repair=true, auth_expired=false", status)
+	}
+	if strings.Contains(strings.ToLower(status.LastError), "refreshing") {
+		t.Fatalf("LastError = %q promised refresh despite canRepair=false", status.LastError)
 	}
 }
