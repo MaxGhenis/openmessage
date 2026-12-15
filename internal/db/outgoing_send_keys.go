@@ -53,6 +53,23 @@ func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *Outgoin
 	return rows > 0, item, tx.Commit()
 }
 
+// ReclaimOutgoingSendKey takes over a send that was claimed at claimedAtMS and
+// never finished, so it can be sent again. It reports false if the key has
+// changed since then, so one decision to send again can't send twice. The time
+// always moves forward, even if the clock was set back.
+func (s *Store) ReclaimOutgoingSendKey(key string, claimedAtMS int64) (bool, error) {
+	res, err := s.db.Exec(`
+		UPDATE outgoing_send_keys
+		SET updated_at = MAX(?, updated_at + 1)
+		WHERE idempotency_key = ? AND status = ? AND updated_at = ?
+	`, time.Now().UnixMilli(), key, OutgoingSendStatusSending, claimedAtMS)
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	return rows > 0, err
+}
+
 func (s *Store) GetOutgoingSendKey(key string) (*OutgoingSendKey, error) {
 	return scanOutgoingSendKey(s.db.QueryRow(selectOutgoingSendKey, key))
 }

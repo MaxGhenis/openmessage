@@ -133,9 +133,24 @@ test('the button appears while the latest message is out of view and jumps to it
   await expectAtLatest(page, 60);
   await expect(page.locator('#compose-input')).toBeFocused();
 
-  // It doesn't cover the action bar that a message shows on hover.
-  const layer = selector => page.locator(selector).first().evaluate(el => Number(getComputedStyle(el).zIndex));
-  expect(await layer('.scroll-to-latest')).toBeLessThan(await layer('.msg-actions'));
+  // A message's action bar over the button takes the click.
+  await scrollTo(page, 300);
+  await expect(button(page)).toBeVisible();
+  const onTop = await page.evaluate(() => {
+    const at = document.getElementById('scroll-to-latest-btn').getBoundingClientRect();
+    const x = at.left + at.width / 2;
+    const y = at.top + at.height / 2;
+    const msg = Array.from(document.querySelectorAll('#messages-area .msg.received')).filter(el => el.getBoundingClientRect().top < y).at(-1);
+    const bar = msg.querySelector('.msg-actions');
+    bar.style.display = 'flex';
+    const box = msg.getBoundingClientRect();
+    bar.style.left = `${x - box.left - bar.offsetWidth / 2}px`;
+    bar.style.top = `${y - box.top - bar.offsetHeight / 2}px`;
+    const hit = document.elementFromPoint(x, y);
+    bar.removeAttribute('style');
+    return !!hit && bar.contains(hit);
+  });
+  expect(onTop).toBe(true);
 
   // It doesn't stay behind while another conversation loads.
   await scrollTo(page, 0);
@@ -189,28 +204,31 @@ test('the button stays away while the thread follows a smaller window', async ({
 });
 
 // Opens the thread with messages 101 to 300 loaded and 1 to 100 still on the
-// way. Returns the function that lets them arrive.
+// way. Returns the function that lets them arrive, with the thread as .thread.
 async function holdOlderPage(page) {
   let release;
   const held = new Promise(resolve => { release = resolve; });
   let olderReads = 0;
-  await openThread(page, {
+  const thread = {
     latest: () => makeMessages(201, 300),
     older: () => {
       olderReads += 1;
       return olderReads === 1 ? makeMessages(101, 200) : held;
     },
-  });
+  };
+  await openThread(page, thread);
   await expect.poll(async () => {
     await scrollTo(page, 0);
     return olderReads;
   }).toBe(2);
   expect(await loadedCount(page)).toBe(200);
-  return async () => {
+  const done = async () => {
     expect(olderReads).toBe(2);
     release(makeMessages(1, 100));
     await expect.poll(() => loadedCount(page)).toBe(300);
   };
+  done.thread = thread;
+  return done;
 }
 
 test('an older page keeps a reader who jumped at the latest message', async ({ page }) => {
@@ -297,4 +315,70 @@ test('a search result keeps its own way back to the latest messages', async ({ p
   await scrollTo(page, 300);
   await button(page).click();
   await expectAtLatest(page, 140);
+});
+
+test('a refresh leaves a reader at the end of a part of the thread', async ({ page }) => {
+  const older = await holdOlderPage(page);
+  // While the older page loads, the end of what is drawn is short of the latest.
+  const release = await holdRefresh(page, older.thread, makeMessages(201, 300));
+  await scrollTo(page, 1_000_000);
+  await expect(message(page, 300)).toHaveCount(0);
+  const place = await placeOf(page);
+  release();
+  await expectPlace(page, place);
+  await expect(message(page, 300)).toHaveCount(0);
+});
+
+test('a reader who scrolls up right after the jump stays there', async ({ page }) => {
+  const thread = { latest: () => makeMessages(1, 60), older: () => [] };
+  await openThread(page, thread);
+  await scrollTo(page, 300);
+  await button(page).click();
+  await scrollTo(page, 300);
+  const place = await placeOf(page);
+  await page.waitForTimeout(400);
+  const release = await holdRefresh(page, thread, makeMessages(1, 61));
+  release();
+  await expect.poll(() => loadedCount(page)).toBe(61);
+  await expectPlace(page, place);
+});
+
+test('the keyboard goes on to the thread when the conversation can\'t be answered', async ({ page }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60), older: () => [] });
+  await page.locator('#compose-input').evaluate(el => { el.disabled = true; });
+  await scrollTo(page, 300);
+  await button(page).focus();
+  await page.keyboard.press('Enter');
+  await expectAtLatest(page, 60);
+  await expect(area(page)).toBeFocused();
+});
+
+test('a wheel over the button scrolls the thread', async ({ page }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60), older: () => [] });
+  await scrollTo(page, 300);
+  await expect(button(page)).toBeVisible();
+  const box = await button(page).boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 200);
+  await expect.poll(() => area(page).evaluate(el => el.scrollTop)).toBeGreaterThan(400);
+});
+
+test('the button stays away while the latest messages load after a search', async ({ page }) => {
+  await page.route(isThreadRead('search'), route => route.fulfill({ json: makeMessages(1, 1) }));
+  // More than one window of the thread, so the end of the result isn't drawn.
+  await page.route(isThreadRead('messages-around'), route => route.fulfill({ json: makeMessages(1, 200) }));
+  const thread = { latest: () => makeMessages(201, 300), older: () => [] };
+  await openThread(page, thread);
+  await page.locator('#thread-search-input').fill('message 1');
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(message(page, 1)).toBeInViewport();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  thread.latest = () => held;
+  await page.locator('#thread-search-clear').click();
+  await expect(area(page)).toHaveText('Loading latest messages...');
+  await page.waitForTimeout(300);
+  await expect(button(page)).toBeHidden();
+  release(makeMessages(201, 300));
+  await expectAtLatest(page, 300);
 });

@@ -174,3 +174,44 @@ func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
 		t.Fatal("no claim was refused")
 	}
 }
+
+// Two tabs can ask to repeat the same send at once, and only one may. Its time
+// must also move on when the clock was set back, or the same request would work
+// again later.
+func TestReclaimOutgoingSendKeyWorksOnce(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_key", "conv1"); err != nil {
+		t.Fatal(err)
+	}
+	ahead := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := store.db.Exec(`UPDATE outgoing_send_keys SET updated_at = ?`, ahead); err != nil {
+		t.Fatal(err)
+	}
+	won := make(chan bool)
+	for range 8 {
+		go func() {
+			ok, err := store.ReclaimOutgoingSendKey("tmp_key", ahead)
+			if err != nil {
+				t.Error(err)
+			}
+			won <- ok
+		}()
+	}
+	wins := 0
+	for range 8 {
+		if <-won {
+			wins++
+		}
+	}
+	item, err := store.GetOutgoingSendKey("tmp_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wins != 1 || item.UpdatedAtMS <= ahead {
+		t.Fatalf("%d of 8 took it over, and its time went from %d to %d", wins, ahead, item.UpdatedAtMS)
+	}
+}

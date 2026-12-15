@@ -58,6 +58,30 @@ func (s *Store) UpsertMessage(m *Message) error {
 	return tx.Commit()
 }
 
+// UpsertArchivedMessage stores a copy read from another app's archive. The
+// archive can add a mention of you to a stored message but never remove one:
+// the live connection may have seen a mention that the archive didn't record,
+// and once a message is edited only the live connection's flag is current.
+func (s *Store) UpsertArchivedMessage(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var mentionsMe, edited bool
+	err = tx.QueryRow(`SELECT mentions_me, edited FROM messages WHERE message_id = ?`, m.MessageID).Scan(&mentionsMe, &edited)
+	if err == nil {
+		m.MentionsMe = mentionsMe || (m.MentionsMe && !edited)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type messageUpsertState struct {
 	Existed           bool
 	NewlyReconcilable bool
@@ -245,16 +269,40 @@ func DisplayProtocolFromStatus(status string) string {
 	return ""
 }
 
-// UpdateMessageReactions explicitly sets the reactions JSON for a message,
-// including clearing it (empty string) when the last reaction is removed.
+// UpdateMessageReactions replaces a message's reactions JSON with what change
+// returns for the stored one, which it can clear (empty string) when the last
+// reaction is removed. It reads and writes in one transaction, so reactions
+// that arrive at the same time don't overwrite each other. change must not use
+// the store. UpdateMessageReactions reports whether the reactions changed, and
+// leaves a message that's no longer stored alone.
 // Reaction changes go through this dedicated path rather than UpsertMessage
 // because UpsertMessage deliberately preserves existing reactions when handed
 // an empty value (to survive status-only re-deliveries) — which would
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
-func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
-	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
-	return err
+func (s *Store) UpdateMessageReactions(messageID string, change func(stored string) (string, bool, error)) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var stored string
+	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	reactions, changed, err := change(stored)
+	if err != nil || !changed {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // EditMessage updates an existing message's body, marks it edited, and keeps
