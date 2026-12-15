@@ -391,27 +391,37 @@ func TestSignalEditsSwitchPhotosAsBefore(t *testing.T) {
 }
 
 // An edit whose own message isn't stored can land on a nearby photo of mine
-// and bring its photo, as on main. My own copy of the message then names its
-// own file, as on main, and the file I kept stays on disk.
+// and bring its photo, as on main. The next copy of my message, or my own edit
+// of it, then names its own file, as on main, and the file I kept stays on disk.
 func TestSignalMisplacedEditOnMyPhoto(t *testing.T) {
-	k := newSentPhoto(t, keptPhotoTime)
-	storeSignalAttachmentForTest(t, k.bridge.configDir, "other.jpg", "all of it!")
 	other, editTime := keptPhotoTime+5_000, keptPhotoTime+60_000
-	for _, step := range []struct{ line, media string }{
-		{fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"other caption","attachments":[{"contentType":"image/jpeg","id":"other.jpg","size":10}]}}}}}}`,
-			keptPhotoAccount, keptPhotoAccount, editTime, keptPhotoContact, editTime, other, editTime), "signalatt:other.jpg"},
-		{fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"message":"","attachments":[{"contentType":"image/jpeg","id":"mine.jpg","size":10}]}}}}`,
-			keptPhotoAccount, keptPhotoAccount, keptPhotoTime, keptPhotoContact, keptPhotoTime), "signalatt:mine.jpg"},
+	misplaced := fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"other caption","attachments":[{"contentType":"image/jpeg","id":"other.jpg","size":10}]}}}}}}`,
+		keptPhotoAccount, keptPhotoAccount, editTime, keptPhotoContact, editTime, other, editTime)
+	for _, next := range []struct{ name, line, media, body string }{
+		{"then its own copy", fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"message":"","attachments":[{"contentType":"image/jpeg","id":"mine.jpg","size":10}]}}}}`,
+			keptPhotoAccount, keptPhotoAccount, keptPhotoTime, keptPhotoContact, keptPhotoTime), "signalatt:mine.jpg", ""},
+		{"then its own edit", fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"my caption","attachments":[{"contentType":"image/jpeg","id":"mine2.jpg","size":10}]}}}}}}`,
+			keptPhotoAccount, keptPhotoAccount, editTime+10_000, keptPhotoContact, editTime+10_000, keptPhotoTime, editTime+10_000), "signalatt:mine2.jpg", "my caption"},
 	} {
-		if err := k.bridge.handleReceiveOutput(keptPhotoAccount, []byte(step.line+"\n")); err != nil {
-			t.Fatal(err)
-		}
-		if msg, err := k.store.GetMessageByID(k.id); err != nil || msg == nil || msg.MediaID != step.media {
-			t.Fatalf("message = %+v, %v; want %s", msg, err, step.media)
-		}
-	}
-	if _, err := os.Stat(k.path); err != nil {
-		t.Fatalf("the file I kept was removed: %v", err)
+		t.Run(next.name, func(t *testing.T) {
+			k := newSentPhoto(t, keptPhotoTime)
+			storeSignalAttachmentForTest(t, k.bridge.configDir, "other.jpg", "all of it!")
+			for _, step := range []struct{ line, media, body string }{{misplaced, "signalatt:other.jpg", ""}, {next.line, next.media, next.body}} {
+				if err := k.bridge.handleReceiveOutput(keptPhotoAccount, []byte(step.line+"\n")); err != nil {
+					t.Fatal(err)
+				}
+				msg, err := k.store.GetMessageByID(k.id)
+				if err != nil || msg == nil || msg.MediaID != step.media {
+					t.Fatalf("message = %+v, %v; want %s", msg, err, step.media)
+				}
+				if step.body != "" && msg.Body != step.body {
+					t.Fatalf("caption = %q, want %q", msg.Body, step.body)
+				}
+			}
+			if _, err := os.Stat(k.path); err != nil {
+				t.Fatalf("the file I kept was removed: %v", err)
+			}
+		})
 	}
 }
 
@@ -462,8 +472,10 @@ func TestSignalEditedImportIsMatchedAsBefore(t *testing.T) {
 }
 
 // Two photos I sent seconds apart, found first by the Signal Desktop import,
-// each keep their own photo when Signal's copies of them come in.
-func TestSignalSentPhotosFromTheImportKeepTheirOwnFiles(t *testing.T) {
+// are matched to Signal's copies of them as on main: to the newest message
+// with the same text within 15 seconds, which can be the other photo. No copy
+// is saved on its own, and neither of the import's files is removed.
+func TestSignalSentPhotosFromTheImportAreMatchedAsBefore(t *testing.T) {
 	k := newKeptPhoto(t)
 	first, second := keptPhotoTime, keptPhotoTime+5_000
 	files := map[int64]string{}
@@ -493,16 +505,13 @@ func TestSignalSentPhotosFromTheImportKeepTheirOwnFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := k.store.GetMessageByID(localOutgoingMessageID(keptPhotoChat, first, ""))
-	if err != nil || got == nil || got.MediaID != "signalatt:first.jpg" {
-		t.Fatalf("first photo = %+v, %v; want Signal's copy of it", got, err)
+	if msgs, err := k.store.GetMessagesByConversation(keptPhotoChat, 10); err != nil || len(msgs) != 2 {
+		t.Fatalf("messages = %d, %v; want the two imported photos", len(msgs), err)
 	}
-	got, err = k.store.GetMessageByID(localOutgoingMessageID(keptPhotoChat, second, ""))
-	if err != nil || got == nil {
-		t.Fatalf("second photo is gone: %v", err)
-	}
-	if data, _, err := k.bridge.DownloadMedia(got); err != nil || string(data) != fmt.Sprintf("photo %d", second) {
-		t.Fatalf("second photo shows %q, %v; want its own", data, err)
+	for at, path := range files {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("the import's file for %d was removed: %v", at, err)
+		}
 	}
 }
 

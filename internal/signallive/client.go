@@ -4101,14 +4101,6 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if body == "" {
 		return nil
 	}
-	// The Signal Desktop import names a message of mine by its chat and send
-	// time. Two photos sent seconds apart have the same text, so a message
-	// with that name and the same text comes before the nearest one.
-	if imported, err := b.store.GetMessageByID(localOutgoingMessageID(conversationID, timestamp, "")); err == nil && imported != nil &&
-		imported.ConversationID == conversationID && imported.IsFromMe && imported.SourcePlatform == "signal" &&
-		strings.TrimSpace(imported.Body) == body {
-		return imported
-	}
 	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
 	if err != nil {
 		return nil
