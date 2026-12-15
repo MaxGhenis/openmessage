@@ -167,6 +167,9 @@ func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
 			{"a late edit of a message that isn't stored", []chainStep{say(10*s, "A"), edit(m, 10*s, "B"), edit(2*m, m, "C"), edit(20*s, 0, "Y")}, []string{"C (edited)"}},
 			{"an edit that arrives after a later one, twice", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(2*m, m, "C")}, []string{"D (edited)"}},
 			{"a reaction taken back after its edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+5*s, "X"), react(2*m, m), unreact(3*m, m, "👍")}, []string{"B (edited)", "X"}},
+			// A batch that stops before it's done is delivered again. X is the
+			// nearest message to the edit's time, and keeps its own reaction.
+			{"a reaction taken back twice beside another", []chainStep{say(0, "A"), edit(20*s, 0, "B"), say(27*s, "X"), react(m, 20*s), react(m+s, 27*s), unreact(2*m, 20*s, "👍"), unreact(2*m, 20*s, "👍")}, []string{"B (edited)", "X 👍1"}},
 		} {
 			t.Run(who+"/"+tc.name, func(t *testing.T) {
 				if got := runEditChain(t, tc.steps); !slices.Equal(got, tc.want) {
@@ -285,20 +288,20 @@ func TestSignalGuessedEditKeepsNoTime(t *testing.T) {
 	const s = int64(1000)
 	for _, mine := range []bool{false, true} {
 		for _, first := range []struct {
-			name string
-			step chainStep
+			name  string
+			steps []chainStep
 		}{
-			{"a message", chainStep{body: "X", mine: mine}},
+			{"a message", []chainStep{{body: "X", mine: mine}}},
 			// An edit of a message that isn't stored leaves an edited stand-in.
-			{"an edited stand-in", chainStep{at: 5 * s, body: "X", kind: "edit", mine: mine}},
+			{"an edited stand-in", []chainStep{{at: 5 * s, body: "X", kind: "edit", mine: mine}}},
+			{"an edited message", []chainStep{{body: "X", mine: mine}, {at: 5 * s, body: "X2", kind: "edit", mine: mine}}},
 		} {
 			t.Run(fmt.Sprintf("mine %v, guess at %s", mine, first.name), func(t *testing.T) {
-				got := runEditChain(t, []chainStep{
-					first.step,
-					{at: 20 * s, target: 10 * s, body: "B", kind: "edit", mine: mine},
-					{at: 10 * s, body: "A", mine: mine},
-					{at: 30 * s, target: 20 * s, body: "C", kind: "edit", mine: mine},
-				})
+				got := runEditChain(t, append(slices.Clone(first.steps),
+					chainStep{at: 20 * s, target: 10 * s, body: "B", kind: "edit", mine: mine},
+					chainStep{at: 10 * s, body: "A", mine: mine},
+					chainStep{at: 30 * s, target: 20 * s, body: "C", kind: "edit", mine: mine},
+				))
 				if !slices.Contains(got, "C (edited)") || slices.Contains(got, "A") {
 					t.Errorf("thread = %q, want C on A", got)
 				}
@@ -329,6 +332,29 @@ func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 		t.Fatalf("EditMessage() = %v, want success", err)
 	}
 	if got, want := chainThread(t, openChainBridge(t, dir)), []string{"B (edited)"}; !slices.Equal(got, want) {
+		t.Errorf("thread = %q, want %q", got, want)
+	}
+}
+
+// A message sent through the outbox is stored without a sender, at the time
+// Signal confirmed it, until Signal's copy of it arrives. A reaction to it
+// before then goes to my nearest message, as on main, and so does its removal
+// after the copy arrives.
+func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
+	const s = int64(1000)
+	b := openChainBridge(t, t.TempDir())
+	chainStep{at: -2 * s, body: "X", mine: true}.receive(b)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: fmt.Sprintf("signal:%d", chainStart), ConversationID: "signal:" + chainTaylor,
+		Body: "A", TimestampMS: chainStart + 6*s, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: fmt.Sprint(chainStart),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 10 * s, body: "👍", kind: "react", mine: true}.receive(b)
+	chainStep{body: "A", mine: true}.receive(b)
+	chainStep{at: 20 * s, body: "👍", kind: "react", mine: true, remove: true}.receive(b)
+	if got, want := chainThread(t, b), []string{"X", "A"}; !slices.Equal(got, want) {
 		t.Errorf("thread = %q, want %q", got, want)
 	}
 }
