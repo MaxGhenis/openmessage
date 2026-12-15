@@ -681,6 +681,10 @@ func (s *Store) migrate() error {
 			s.db.Exec(col) // ignore "duplicate column" errors
 		}
 	}
+	// Storing any Signal message needs this one, so don't open without it.
+	if _, err := s.db.Exec(`SELECT signal_edit_times FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add the signal_edit_times column: %w", err)
+	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
 	}

@@ -1,14 +1,14 @@
 package db
 
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
-// and timestamp, best first: edited rows first, then most reactions, then
-// longest body, then lowest message_id.
+// and timestamp, best first: edited rows first, then the latest edit, then most
+// reactions, then longest body, then lowest message_id.
 const signalDuplicateRanks = `
 	SELECT
 		message_id,
 		ROW_NUMBER() OVER (
 			PARTITION BY conversation_id, sender_number, timestamp_ms
-			ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+			ORDER BY (edited != 0) DESC, signal_edit_times DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		) AS rn
 	FROM messages
 	WHERE source_platform = 'signal' AND timestamp_ms > 0`
@@ -50,7 +50,8 @@ func (s *Store) dedupeSignalMessages() error {
 // a stored row in dedupeSignalMessages, which would delete it at the next
 // store open. Callers check it before inserting a message under an ID the
 // store doesn't hold yet. It compares lengths in SQL, as the ranking does, so
-// both count characters the same way.
+// both count characters the same way. m has no edit times yet, so a stored row
+// that has some ranks above it.
 //
 // The store still holds some Signal messages under IDs from before v0.2.9,
 // whose hash included the body. The importer derives another ID for each, and
@@ -75,7 +76,8 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 				AND message_id != ?
 				AND ((edited != 0) > ?
 					OR ((edited != 0) = ?
-						AND (length(reactions) > length(?)
+						AND (signal_edit_times != ''
+							OR length(reactions) > length(?)
 							OR (length(reactions) = length(?)
 								AND (length(body) > length(?)
 									OR (length(body) = length(?) AND message_id < ?))))))

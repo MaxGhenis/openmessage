@@ -2927,13 +2927,9 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(env.DataMessage.Attachments[0].ID)
 	}
-	var editTimes []int64
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder)
-		var err error
-		if editTimes, err = b.store.SignalEditTimes(placeholder.MessageID); err != nil {
-			return err
-		}
+	editTimes, err := b.absorbMissingEdit(msg, timestamp)
+	if err != nil {
+		return err
 	}
 	if err := b.store.UpsertSignalMessage(msg, editTimes...); err != nil {
 		return err
@@ -3113,13 +3109,13 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		msg.MimeType = strings.TrimSpace(sent.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(sent.Attachments[0].ID)
 	}
-	var editTimes []int64
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder)
-		var err error
-		if editTimes, err = b.store.SignalEditTimes(placeholder.MessageID); err != nil {
-			return err
-		}
+	editTimes, err := b.absorbMissingEdit(msg, timestamp)
+	if err != nil {
+		return err
+	}
+	if messageTimestamp != timestamp {
+		// This row keeps the time it was stored with, but an edit names this one.
+		editTimes = append(editTimes, timestamp)
 	}
 	if err := b.store.UpsertSignalMessage(msg, editTimes...); err != nil {
 		return err
@@ -3145,6 +3141,9 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	}
 
 	sent := env.SyncMessage.SentMessage
+	if sent.EditMessage.DataMessage == nil {
+		return nil
+	}
 	groupID := ""
 	groupTitle := ""
 	if info := signalSentGroupInfo(sent); info != nil {
@@ -3246,7 +3245,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
 		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
 	}
-	if err := b.storeSignalEdit(&updated, editedMS); err != nil {
+	if err := b.store.UpsertSignalMessage(&updated, editedMS); err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3256,28 +3255,6 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		b.callbacks.OnConversationsChange()
 	}
 	return nil
-}
-
-// storeSignalEdit stores msg with an edit made at editedMS. The next edit may
-// have arrived first. It named editedMS, found no message and went into a row of
-// its own, which this folds into msg.
-func (b *Bridge) storeSignalEdit(msg *db.Message, editedMS int64) error {
-	if err := b.store.UpsertSignalMessage(msg, editedMS); err != nil {
-		return err
-	}
-	next := b.findSignalMissingEditAlias(msg.ConversationID, editedMS, msg.SenderNumber, msg.IsFromMe)
-	if next == nil || next.MessageID == msg.MessageID {
-		return nil
-	}
-	editTimes, err := b.store.SignalEditTimes(next.MessageID)
-	if err != nil {
-		return err
-	}
-	mergeSignalMissingEditPlaceholder(msg, next)
-	if err := b.store.UpsertSignalMessage(msg, editTimes...); err != nil {
-		return err
-	}
-	return b.store.DeleteMessageByID(next.MessageID)
 }
 
 var errSignalEditTargetNotFound = errors.New("signal edit target not found")
@@ -3330,7 +3307,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 		msg.MimeType = strings.TrimSpace(args.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(args.DataMessage.Attachments[0].ID)
 	}
-	if err := b.storeSignalEdit(msg, args.EditedMS); err != nil {
+	if err := b.store.UpsertSignalMessage(msg, args.EditedMS); err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3368,6 +3345,17 @@ func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS i
 		alias = message
 	}
 	return alias
+}
+
+// absorbMissingEdit copies into msg an edit of it that arrived first and waited
+// in a row of its own. It returns the times of that row's edits.
+func (b *Bridge) absorbMissingEdit(msg *db.Message, timestamp int64) ([]int64, error) {
+	placeholder := b.findSignalMissingEditAlias(msg.ConversationID, timestamp, msg.SenderNumber, msg.IsFromMe)
+	if placeholder == nil {
+		return nil, nil
+	}
+	mergeSignalMissingEditPlaceholder(msg, placeholder)
+	return b.store.SignalEditTimes(placeholder.MessageID)
 }
 
 func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {

@@ -12,7 +12,7 @@ func TestSignalMessagesNamedByUsesItsIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+signalMessagesNamedByQuery, "c", 1, "c", ",1,")
+	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+signalMessagesNamedByQuery, "c", 1, "c", ",1,", "c", "signal:1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,5 +31,43 @@ func TestSignalMessagesNamedByUsesItsIndexes(t *testing.T) {
 		if !strings.Contains(strings.Join(plan, "\n"), index) {
 			t.Errorf("query plan doesn't use %s:\n%s", index, strings.Join(plan, "\n"))
 		}
+	}
+}
+
+// Two copies of one message can each have some of its edits. The cleanup at
+// startup keeps the copy with the latest one, even if its text is shorter.
+func TestStartupKeepsTheCopyWithTheLatestSignalEdit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, edit := range map[string]struct {
+		body  string
+		times []int64
+	}{
+		"signal:a": {"a longer text from an earlier edit", []int64{9_000, 1_000}},
+		"signal:b": {"the latest", []int64{10_000}},
+		"signal:c": {"the longest text, from an edit whose time isn't known", nil},
+	} {
+		if err := store.UpsertSignalMessage(&Message{
+			MessageID: id, ConversationID: "signal:+1", SenderNumber: "+1", TimestampMS: 500, SourcePlatform: "signal", Body: edit.body, Edited: true,
+		}, edit.times...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err = New(path); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	kept, err := store.GetMessagesByConversation("signal:+1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 1 || kept[0].Body != "the latest" {
+		t.Fatalf("kept %d copies, the first saying %q", len(kept), kept[0].Body)
 	}
 }

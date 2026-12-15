@@ -318,8 +318,12 @@ func TestSignalDuplicateWouldBeDroppedAgreesWithTheCleanup(t *testing.T) {
 		if err := tx.Commit(); err != nil {
 			t.Fatalf("Commit(): %v", err)
 		}
-		for _, op := range c.Stored {
-			if err := store.UpsertMessage(op.duplicateMessage(storedSignalIDs)); err != nil {
+		for i, op := range c.Stored {
+			var editTimes []int64
+			if i%3 == 2 {
+				editTimes = []int64{int64(i)}
+			}
+			if err := store.UpsertSignalMessage(op.duplicateMessage(storedSignalIDs), editTimes...); err != nil {
 				t.Fatalf("seed: %v", err)
 			}
 		}

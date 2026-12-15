@@ -11,21 +11,24 @@ import (
 // A Signal edit names the message it changes by a time. That is when the
 // message was sent or, for a message that was edited before, when that earlier
 // edit was made. A reaction to an edited message names it the same way. So each
-// message keeps the times of its edits in signal_edit_times, with a comma
-// before and after each one.
+// message keeps the times of its edits in signal_edit_times, latest first, with
+// a comma before and after each one.
 
 const signalMessagesNamedByQuery = `
 	SELECT ` + messageColumns + `
 	FROM messages
 	WHERE (conversation_id = ? AND timestamp_ms = ?)
 		OR (conversation_id = ? AND signal_edit_times != '' AND instr(signal_edit_times, ?) > 0)
+		OR (conversation_id = ? AND message_id = ?)
 	ORDER BY message_id ASC`
 
 // SignalMessagesNamedBy returns the messages in a conversation that were sent
-// or edited at exactly timeMS.
+// or edited at exactly timeMS. A send whose row has a later time, when it was
+// confirmed, still has the time it was sent in its ID.
 func (s *Store) SignalMessagesNamedBy(conversationID string, timeMS int64) ([]*Message, error) {
 	rows, err := s.db.Query(signalMessagesNamedByQuery,
-		conversationID, timeMS, conversationID, formatSignalEditTimes([]int64{timeMS}))
+		conversationID, timeMS, conversationID, formatSignalEditTimes([]int64{timeMS}),
+		conversationID, "signal:"+strconv.FormatInt(timeMS, 10))
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +60,7 @@ func (s *Store) UpsertSignalMessage(m *Message, editTimes ...int64) error {
 	return tx.Commit()
 }
 
-// SignalEditTimes returns the times of a message's edits, oldest first.
+// SignalEditTimes returns the times of a message's edits, latest first.
 func (s *Store) SignalEditTimes(messageID string) ([]int64, error) {
 	return signalEditTimes(s.db, messageID)
 }
@@ -108,7 +111,7 @@ func formatSignalEditTimes(times []int64) string {
 	slices.Sort(times)
 	var out strings.Builder
 	out.WriteString(",")
-	for _, timeMS := range slices.Compact(times) {
+	for _, timeMS := range slices.Backward(slices.Compact(times)) {
 		out.WriteString(strconv.FormatInt(timeMS, 10) + ",")
 	}
 	return out.String()

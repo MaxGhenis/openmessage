@@ -368,6 +368,10 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 	}
 	target.Body = newBody
 	target.Edited = true
+	// A later edit can arrive while this one is sending, and then it stays.
+	if stored, err := s.GetMessageByID(target.MessageID); err == nil && stored != nil {
+		target = stored
+	}
 	if params.OnMessagesChange != nil {
 		params.OnMessagesChange(target.ConversationID)
 	}

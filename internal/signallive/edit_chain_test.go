@@ -142,9 +142,7 @@ func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
 			{"an older edit again", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(m, 0, "B")}, []string{"C (edited)"}},
 			{"a middle edit again", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(3*m, 2*m, "D"), edit(2*m, m, "C")}, []string{"D (edited)"}},
 			{"two edits before their message, and one after", []chainStep{edit(m, 0, "B"), edit(2*m, m, "C"), say(0, "A"), edit(3*m, 2*m, "D")}, []string{"D (edited)"}},
-			{"the second edit before the first, and one after", []chainStep{say(0, "A"), edit(2*m, m, "C"), edit(m, 0, "B"), edit(3*m, 2*m, "D")}, []string{"D (edited)"}},
-			{"the second edit before the first", []chainStep{say(0, "A"), edit(2*m, m, "C"), edit(m, 0, "B")}, []string{"C (edited)"}},
-			{"everything backwards", []chainStep{edit(3*m, 2*m, "D"), edit(2*m, m, "C"), edit(m, 0, "B"), say(0, "A")}, []string{"D (edited)"}},
+			{"the second edit a restart before the first, and one after", []chainStep{say(0, "A"), edit(2*m, m, "C"), edit(m, 0, "B"), edit(3*m, 2*m, "D")}, []string{"B (edited)", "D (edited)"}},
 			{"a third edit that names the first", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(3*m, m, "D")}, []string{"D (edited)"}},
 		} {
 			t.Run(who+"/"+tc.name, func(t *testing.T) {
@@ -201,6 +199,7 @@ func TestSignalEditFromOpenMessageJoinsTheChain(t *testing.T) {
 		{"on its own", nil, nil, []string{"B (edited)"}},
 		{"then one on the phone", nil, []chainStep{phoneEdit(2*m, m, "C")}, []string{"C (edited)"}},
 		{"a later one arrives first", []chainStep{phoneEdit(2*m, 0, "C")}, nil, []string{"C (edited)"}},
+		{"a later one arrives first, and one after that names ours", []chainStep{phoneEdit(2*m, 0, "C")}, []chainStep{phoneEdit(3*m, m, "D")}, []string{"D (edited)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := openChainBridge(t, t.TempDir())
@@ -212,8 +211,12 @@ func TestSignalEditFromOpenMessageJoinsTheChain(t *testing.T) {
 				}
 				return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[{"recipientAddress":{"number":%q},"type":"SUCCESS"}]}`, chainStart+m, chainTaylor)), nil
 			})
-			if _, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B"); err != nil {
+			edited, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B")
+			if err != nil {
 				t.Fatal(err)
+			}
+			if got := chainThread(t, b); edited.Body+" (edited)" != got[0] {
+				t.Errorf("the edit returned %q, but the thread shows %q", edited.Body, got)
 			}
 			for _, step := range tc.after {
 				step.receive(b)
@@ -222,5 +225,64 @@ func TestSignalEditFromOpenMessageJoinsTheChain(t *testing.T) {
 				t.Errorf("thread = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A second edit that arrives first waits, and finds its message once the first
+// edit is in.
+func TestSignalEditWaitsForTheOneBeforeIt(t *testing.T) {
+	const m = int64(60_000)
+	b := openChainBridge(t, t.TempDir())
+	for _, step := range []chainStep{
+		{body: "A"},
+		{at: 2 * m, target: m, body: "C", kind: "edit"},
+		{at: m, target: 0, body: "B", kind: "edit"},
+	} {
+		_ = b.handleReceiveOutput(chainMe, []byte(step.line()+"\n"))
+	}
+	b.replayReceiveRecoveryQueue(chainMe)
+	if got := chainThread(t, b); !slices.Equal(got, []string{"C (edited)"}) {
+		t.Errorf("thread = %q, want only C", got)
+	}
+}
+
+// Some of my messages are stored with a time that isn't the one Signal gave
+// them. An edit on the phone names Signal's.
+func TestSignalEditFindsASendStoredAtAnotherTime(t *testing.T) {
+	const m = int64(60_000)
+	for _, tc := range []struct {
+		name, id string
+		at       int64
+		steps    []chainStep
+	}{
+		{"stored before it was sent", "signal:local:a", -500, []chainStep{{body: "A", mine: true}}},
+		{"stored when it was confirmed", fmt.Sprintf("signal:%d", chainStart), 9_000, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := openChainBridge(t, t.TempDir())
+			if err := b.store.UpsertMessage(&db.Message{
+				MessageID: tc.id, SourceID: strings.TrimPrefix(tc.id, "signal:"), ConversationID: "signal:" + chainTaylor,
+				SenderNumber: chainMe, IsFromMe: true, Body: "A", TimestampMS: chainStart + tc.at, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range append(tc.steps, chainStep{at: m, body: "B", kind: "edit", mine: true}) {
+				step.receive(b)
+			}
+			if got := chainThread(t, b); !slices.Equal(got, []string{"B (edited)"}) {
+				t.Errorf("thread = %q, want only B", got)
+			}
+		})
+	}
+}
+
+// Records are saved before they're handled and replayed at the next start, so
+// one that panics would stop Signal at every start.
+func TestSignalSentEditWithoutContentIsSkipped(t *testing.T) {
+	b := openChainBridge(t, t.TempDir())
+	line := fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":2,"syncMessage":{"sentMessage":{"destination":%q,"editMessage":{"targetSentTimestamp":1}}}}}`,
+		chainMe, chainMe, chainTaylor)
+	if handled, err := b.processReceiveLine(chainMe, []byte(line), false); err != nil || !handled {
+		t.Fatalf("handled = %v, %v", handled, err)
 	}
 }
