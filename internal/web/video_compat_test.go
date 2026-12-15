@@ -29,6 +29,8 @@ const encodeVideo = `printf '%s:h264' "$source" > "$out"`
 // the actual source. exec sleep keeps the same PID for cancellation tests.
 func fakeVideoEncoder(t *testing.T, script string) string {
 	t.Helper()
+	CleanupVideoCompatCache()
+	t.Cleanup(CleanupVideoCompatCache)
 	bin, dir := t.TempDir(), t.TempDir()
 	t.Setenv("PATH", bin)
 	t.Setenv("TMPDIR", dir)
@@ -87,6 +89,19 @@ func legacyVideoHandler(t *testing.T, blobs *blob.BlobStore) *v1RecorderHarness 
 func assertNoVideoTemps(t *testing.T, dir string) {
 	t.Helper()
 	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read video temp dir: %v", err)
+	}
+	for _, f := range files {
+		if !strings.HasPrefix(f.Name(), "openmessage-video-cache-") {
+			t.Fatalf("expected no per-request video temp directories, got %v", files)
+		}
+	}
+}
+
+func assertVideoTempDirEmpty(t *testing.T, dir string) {
+	t.Helper()
+	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("expected empty video directory, got %v, %v", files, err)
 	}
@@ -125,8 +140,7 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	if w.deadline.Before(start.Add(2*time.Minute)) || w.deadline.After(time.Now().Add(2*time.Minute)) {
 		t.Fatalf("write deadline = %v, expected conversion deadline", w.deadline)
 	}
-	assertMediaSecurityHeaders(t, w.Header(), "no-store", "video/mp4", "inline;")
-	assertNoVideoTemps(t, dir)
+	assertMediaSecurityHeaders(t, w.Header(), videoCompatCacheHeader, "video/mp4", "inline;")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -139,7 +153,8 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	}
 	const size = len(src + ":h264")
 	wantRange := fmt.Sprintf("bytes %d-%d/%d", size-5, size-1, size)
-	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange || part.Header().Get("X-Media-Converted") != "" {
+	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange ||
+		part.Header().Get("X-Media-Converted") != "" || part.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("range = %d %q %v, want converted tail at %s without X-Media-Converted", part.Code, part.Body, part.Header(), wantRange)
 	}
 	badRangeReq := httptest.NewRequest("GET", "http://127.0.0.1"+path+"&compat=h264", nil)
@@ -148,10 +163,9 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	if badRange.Code != 416 || badRange.Header().Get("X-Media-Converted") != "" {
 		t.Fatalf("unsatisfiable range = %d %v, want 416 without X-Media-Converted", badRange.Code, badRange.Header())
 	}
-	assertNoVideoTemps(t, dir)
 	calls, err := os.ReadFile(filepath.Join(os.Getenv("PATH"), "calls"))
-	if err != nil || strings.Count(string(calls), "\n") != 3 {
-		t.Fatalf("expected a fresh conversion on each request, calls = %q, %v", calls, err)
+	if err != nil || strings.Count(string(calls), "\n") != 1 {
+		t.Fatalf("expected cached reuse after initial conversion, calls = %q, %v", calls, err)
 	}
 	const args = "-nostdin -y -v error -protocol_whitelist file" +
 		" -format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav" +
@@ -160,9 +174,11 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 		" -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -movflags +faststart -fs 419430400 -f mp4 OUTPUT\n"
 	got := regexp.MustCompile(`\S*/input-\d+`).ReplaceAllString(string(calls), "INPUT")
 	got = regexp.MustCompile(`\S*/output-\d+`).ReplaceAllString(got, "OUTPUT")
-	if got != strings.Repeat(args, 3) {
-		t.Errorf("ffmpeg ran with\n%swant three times\n%s", got, args)
+	if got != args {
+		t.Errorf("ffmpeg ran with\n%swant once\n%s", got, args)
 	}
+	CleanupVideoCompatCache()
+	assertVideoTempDirEmpty(t, dir)
 }
 
 func TestVideoCompatLegacyAndOriginals(t *testing.T) {
@@ -548,4 +564,102 @@ func TestVideoCompatStagingCancellation(t *testing.T) {
 			assertNoVideoTemps(t, dir)
 		})
 	}
+}
+
+func TestVideoCompatShortLivedCache(t *testing.T) {
+	dir := fakeVideoEncoder(t, encodeVideo)
+	now := time.Unix(1700000000, 0)
+	origNow := videoCacheNow
+	t.Cleanup(func() { videoCacheNow = origNow })
+	videoCacheNow = func() time.Time { return now }
+
+	src := "first-clip"
+	h := newMediaGoneHandler(t, int64(len(src)), func(context.Context, string, bridge.MediaRef) (bridge.MediaStream, error) {
+		return bridge.MediaStream{ReadCloser: io.NopCloser(strings.NewReader(src)), MIME: "video/quicktime"}, nil
+	})
+	const path = "/api/media/" + mediaGoneMessageID + "?compat=h264"
+
+	first := serveMediaRequest(h, "GET", path, nil, nil)
+	if first.Code != 200 || first.Body.String() != "first-clip:h264" || first.Header().Get("X-Media-Converted") != "h264" {
+		t.Fatalf("first = %d %q %v", first.Code, first.Body, first.Header())
+	}
+	assertMediaSecurityHeaders(t, first.Header(), videoCompatCacheHeader, "video/mp4", "inline;")
+
+	// Cache hits bypass videoSlot even while another conversion holds it.
+	videoSlot.Lock()
+	second := serveMediaRequest(h, "GET", path, nil, nil)
+	videoSlot.Unlock()
+	if second.Code != 200 || second.Body.String() != "first-clip:h264" || second.Header().Get("X-Media-Converted") != "h264" {
+		t.Fatalf("second = %d %q %v", second.Code, second.Body, second.Header())
+	}
+	assertMediaSecurityHeaders(t, second.Header(), videoCompatCacheHeader, "video/mp4", "inline;")
+
+	// Different source content under the same URL misses the content-addressed cache.
+	src = "other-clip"
+	hOther := newMediaGoneHandler(t, int64(len(src)), func(context.Context, string, bridge.MediaRef) (bridge.MediaStream, error) {
+		return bridge.MediaStream{ReadCloser: io.NopCloser(strings.NewReader(src)), MIME: "video/quicktime"}, nil
+	})
+	other := serveMediaRequest(hOther, "GET", path, nil, nil)
+	if other.Code != 200 || other.Body.String() != "other-clip:h264" {
+		t.Fatalf("other = %d %q", other.Code, other.Body)
+	}
+
+	// Advancing past TTL expires cached entries and triggers re-conversion.
+	now = now.Add(videoCompatCacheTTL + time.Second)
+	expired := serveMediaRequest(hOther, "GET", path, nil, nil)
+	if expired.Code != 200 || expired.Body.String() != "other-clip:h264" {
+		t.Fatalf("expired = %d %q", expired.Code, expired.Body)
+	}
+
+	calls, err := os.ReadFile(filepath.Join(os.Getenv("PATH"), "calls"))
+	if err != nil || strings.Count(string(calls), "\n") != 3 {
+		t.Fatalf("expected 3 encoder calls (miss, content-change miss, TTL-expired miss), got %q, %v", calls, err)
+	}
+
+	// LRU eviction keeps an open reader readable until Close().
+	var openReader *cachedVideoFile
+	for i := 0; i < videoCompatCacheMaxEntries; i++ {
+		tmpFile, err := os.CreateTemp(dir, "seed-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := fmt.Sprintf("payload-%d", i)
+		if _, err := tmpFile.WriteString(payload); err != nil {
+			t.Fatal(err)
+		}
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		f, ok := videoCache.put(fmt.Sprintf("k-%d", i), tmpPath, int64(len(payload)))
+		if !ok {
+			t.Fatalf("put k-%d failed", i)
+		}
+		if i == 0 {
+			openReader = f
+		} else {
+			_ = f.Close()
+		}
+	}
+	overflowFile, err := os.CreateTemp(dir, "seed-overflow-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = overflowFile.WriteString("overflow")
+	overflowPath := overflowFile.Name()
+	_ = overflowFile.Close()
+	if f, ok := videoCache.put("k-overflow", overflowPath, int64(len("overflow"))); !ok {
+		t.Fatal("overflow put failed")
+	} else {
+		_ = f.Close()
+	}
+	if _, _, ok := videoCache.get("k-0"); ok {
+		t.Fatal("expected k-0 to be evicted by LRU capacity cap")
+	}
+	gotEvicted, err := io.ReadAll(openReader)
+	_ = openReader.Close()
+	if err != nil || string(gotEvicted) != "payload-0" {
+		t.Fatalf("evicted open reader = %q, %v, want %q", gotEvicted, err, "payload-0")
+	}
+
+	CleanupVideoCompatCache()
+	assertVideoTempDirEmpty(t, dir)
 }
