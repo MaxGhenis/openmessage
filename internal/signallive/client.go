@@ -3378,7 +3378,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction == nil || b == nil || b.store == nil {
 		return nil
 	}
-	targetMessage, match, err := b.findReactionTarget(conversationID, reaction, account, true)
+	targetMessage, _, err := b.findReactionTarget(conversationID, reaction, account, true)
 	if err != nil {
 		return err
 	}
@@ -3396,25 +3396,6 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	changed, err := b.store.UpdateMessageReactions(targetMessage.MessageID, update)
 	if err != nil {
 		return err
-	}
-	if !changed && reaction.IsRemove && match == signalTargetEdited {
-		// The reaction may have come before the edit's time was known, and then
-		// went where the nearest message was. Remove it from there, but only
-		// the same emoji, so a reaction to that message itself stays.
-		nearby, _, err := b.findReactionTarget(conversationID, reaction, account, false)
-		if err != nil || nearby == nil || nearby.MessageID == targetMessage.MessageID {
-			return err
-		}
-		targetMessage = nearby
-		sameEmoji := func(stored string) (string, bool, error) {
-			if !signalReactionBy(stored, actorID, reaction.Emoji) {
-				return stored, false, nil
-			}
-			return update(stored)
-		}
-		if changed, err = b.store.UpdateMessageReactions(targetMessage.MessageID, sameEmoji); err != nil {
-			return err
-		}
 	}
 	if !changed {
 		return nil
@@ -3458,13 +3439,6 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	}
 	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
 		return target, signalTargetSent, nil
-	}
-	// A message sent through the outbox is stored at the time it was confirmed,
-	// under an ID made from the time Signal sent it at.
-	if byID, err := b.store.GetMessageByID("signal:" + strconv.FormatInt(targetTimestamp, 10)); err == nil && byID != nil && byID.ConversationID == conversationID {
-		if target := pickReactionTargetMessage([]*db.Message{byID}, targetAuthor, targetTimestamp); target != nil {
-			return target, signalTargetSent, nil
-		}
 	}
 	if useEditTimes && targetAuthor != "" {
 		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
@@ -4367,20 +4341,6 @@ func signalGroupTitle(info *signalGroupInfo) string {
 		return ""
 	}
 	return firstNonEmpty(strings.TrimSpace(info.GroupName), strings.TrimSpace(info.Title))
-}
-
-// signalReactionBy says whether actorID's reaction in stored is emoji.
-func signalReactionBy(stored, actorID, emoji string) bool {
-	reactions, err := parseStoredReactions(stored)
-	if err != nil {
-		return false
-	}
-	for _, reaction := range reactions {
-		if strings.TrimSpace(reaction.Emoji) == strings.TrimSpace(emoji) && reactionActorIndex(reaction.Actors, strings.TrimSpace(actorID)) >= 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func signalReactionStoreEmoji(emoji, action string) string {
