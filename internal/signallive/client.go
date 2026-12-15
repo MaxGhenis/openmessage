@@ -175,11 +175,12 @@ func configureSignalCancel(cmd *exec.Cmd) {
 }
 
 type Callbacks struct {
-	OnConversationsChange func()
-	OnIncomingMessage     func(*db.Message)
-	OnMessagesChange      func(string)
-	OnStatusChange        func()
-	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
+	OnConversationsChange  func()
+	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnMessagesChange       func(string)
+	OnStatusChange         func()
+	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
 }
 
 // PollerFailureKind is the transport-local terminal classification emitted by
@@ -1173,7 +1174,10 @@ func (b *Bridge) callDaemon(timeout time.Duration, method string, params map[str
 }
 
 func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
-	daemon := b.activeDaemon()
+	return b.callDaemonContextWithDaemon(parent, b.activeDaemon(), timeout, method, params)
+}
+
+func (b *Bridge) callDaemonContextWithDaemon(parent context.Context, daemon SignalDaemon, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
 	if daemon == nil {
 		return nil, nil, errSignalDaemonNotRunning, false
 	}
@@ -1195,7 +1199,15 @@ func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration
 }
 
 func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
-	_, errData, err, _ := b.callDaemon(sendTimeout, method, params)
+	return b.callDaemonCommandContext(context.Background(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContext(ctx context.Context, op, method string, params map[string]any) error {
+	return b.callDaemonCommandContextWithDaemon(ctx, b.activeDaemon(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContextWithDaemon(ctx context.Context, daemon SignalDaemon, op, method string, params map[string]any) error {
+	_, errData, err, _ := b.callDaemonContextWithDaemon(ctx, daemon, sendTimeout, method, params)
 	if err == nil {
 		return nil
 	}
@@ -2478,6 +2490,16 @@ func (b *Bridge) processReceiveLineWithFailures(
 	allowRecovery bool,
 	failures attachmentDownloadFailures,
 ) (bool, error) {
+	return b.processReceiveLineWithOptions(account, rawLine, allowRecovery, failures, nil)
+}
+
+func (b *Bridge) processReceiveLineWithOptions(
+	account string,
+	rawLine []byte,
+	allowRecovery bool,
+	failures attachmentDownloadFailures,
+	liveDaemon SignalDaemon,
+) (bool, error) {
 	line := bytes.TrimSpace(rawLine)
 	if len(line) == 0 {
 		return true, nil
@@ -2530,7 +2552,7 @@ func (b *Bridge) processReceiveLineWithFailures(
 		}
 	}
 	if env.DataMessage != nil {
-		if err := b.handleDataMessage(payloadAccount, &env); err != nil {
+		if err := b.handleDataMessageWithDaemon(payloadAccount, &env, liveDaemon); err != nil {
 			if allowRecovery {
 				b.recordReceiveRecoveryIssue(payloadAccount, line, "handle_data_message_failed", err)
 			}
@@ -2824,6 +2846,10 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 }
 
 func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
+	return b.handleDataMessageWithDaemon(account, env, nil)
+}
+
+func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope, liveDaemon SignalDaemon) error {
 	if env == nil || env.DataMessage == nil {
 		return nil
 	}
@@ -2936,6 +2962,17 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
+		timestamp > 0 && source != "" && !bridge.IsReadReceiptPlaceholderBody(msg.Body) {
+		b.callbacks.OnReadReceiptCandidate(bridge.ReadReceiptCandidate{
+			Platform:             "signal",
+			RemoteConversationID: conversationID,
+			RemoteMessageID:      sourceID,
+			SenderID:             source,
+			TimestampMS:          timestamp,
+			Client:               liveDaemon,
+		})
+	}
 	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
