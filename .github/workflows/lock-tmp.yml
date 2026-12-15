@@ -1,0 +1,34 @@
+name: Go module locks (temporary)
+on:
+  push:
+    branches: ["test/om-266-lock"]
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+      - name: Go modules
+        run: |
+          go mod edit -toolchain=go1.26.12
+          go get github.com/mark3labs/mcp-go@v0.47.1 modernc.org/sqlite@v1.64.0 golang.org/x/net@v0.64.0
+          go mod tidy
+          go mod verify
+          go build ./...
+          git diff --stat
+          git diff go.mod
+      - name: Files
+        run: |
+          for f in go.mod go.sum; do
+            echo "FILE $f $(sha256sum < $f | cut -c1-64)"
+            gzip -9c $f | base64 -w 400 | sed 's/^/DATA /'
+            echo "END $f"
+          done
+      - name: Vulnerabilities
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest -show verbose ./... | tail -70
