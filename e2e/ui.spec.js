@@ -1285,6 +1285,53 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
 
+test('wraps favorite chips into multiple rows without horizontal overflow', async ({ page }) => {
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    const extraFavorites = Array.from({ length: 12 }, (_, idx) => ({
+      ConversationID: `fav-wrap-${idx + 1}`,
+      Name: `Favorite Contact ${idx + 1}`,
+      IsGroup: false,
+      Participants: JSON.stringify([{ name: `Favorite Contact ${idx + 1}`, number: `+15550109${String(idx).padStart(2, '0')}` }]),
+      LastMessageTS: 1738956600000 - idx * 1000,
+      UnreadCount: idx === 0 ? 3 : 0,
+      SourcePlatform: 'sms',
+      DisplayProtocol: 'RCS',
+      IsFavorite: true,
+      is_favorite: true,
+    }));
+    await route.fulfill({ response, json: [...conversations, ...extraFavorites] });
+  });
+  await page.reload();
+
+  const rail = page.locator('#favorites-rail');
+  await expect(rail).toBeVisible();
+  await expect(rail.locator('.favorite-chip')).toHaveCount(12);
+
+  const layout = await page.evaluate(() => {
+    const railEl = document.getElementById('favorites-rail');
+    const listEl = document.getElementById('conversation-list');
+    const railRect = railEl.getBoundingClientRect();
+    const listRect = listEl.getBoundingClientRect();
+    const chipRects = Array.from(railEl.querySelectorAll('.favorite-chip')).map(el => el.getBoundingClientRect());
+    const tops = chipRects.map(r => Math.round(r.top));
+    const distinctRows = new Set(tops).size;
+    return {
+      scrollWidth: railEl.scrollWidth,
+      clientWidth: railEl.clientWidth,
+      distinctRows,
+      allWithinHorizontalBounds: chipRects.every(r => r.left >= railRect.left - 1 && r.right <= railRect.right + 1),
+      listBelowRail: listRect.top >= railRect.bottom - 1,
+    };
+  });
+
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth + 1);
+  expect(layout.distinctRows).toBeGreaterThanOrEqual(2);
+  expect(layout.allWithinHorizontalBounds).toBe(true);
+  expect(layout.listBelowRail).toBe(true);
+});
+
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
   await request.post('/api/conversations/conv2/favorite', { data: { favorite: false } });
   await page.reload();

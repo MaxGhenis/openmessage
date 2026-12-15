@@ -4228,20 +4228,16 @@ body::after {
 
 .favorites-rail {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  flex-shrink: 0;
+  gap: 10px 8px;
   min-width: 0;
   min-height: 46px;
-  padding: 4px 20px 10px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  padding: 6px 20px 10px;
 }
 
 .favorites-rail[hidden] {
-  display: none;
-}
-
-.favorites-rail::-webkit-scrollbar {
   display: none;
 }
 
