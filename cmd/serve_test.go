@@ -16,13 +16,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	_ "modernc.org/sqlite"
 
+	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/googlecookies"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
@@ -416,6 +421,201 @@ func TestMacOSNotificationsEnabled(t *testing.T) {
 			t.Fatal("expected env override to disable notifications")
 		}
 	})
+}
+
+func newIncomingMessageApp(t *testing.T, path string, logger zerolog.Logger) *app.App {
+	t.Helper()
+	store, err := db.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return &app.App{Store: store, Logger: logger}
+}
+
+func recordIncomingDisplays(a *app.App) *atomic.Int32 {
+	var displays atomic.Int32
+	notifier := configureIncomingMessages(a, true, "", "Max Ghenis")
+	notifier.SetCommandRunner(func(string, ...string) error {
+		displays.Add(1)
+		return nil
+	})
+	return &displays
+}
+
+func TestServeIncomingMessageTabs(t *testing.T) {
+	a := newIncomingMessageApp(t, ":memory:", zerolog.Nop())
+	configureIncomingMessages(a, false, "", "Max Ghenis")
+	custom, err := a.Store.CreateTab("Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A delivery to one thread must leave every other archived thread alone.
+	mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: "bystander"})
+	if err := a.Store.SetConversationTab("bystander", db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, tab, mode string
+		body            string
+		mention         bool
+		wantTab         string
+		wantChanges     int
+	}{
+		{"archived", db.TabArchive, db.NotificationModeAll, "Hello", false, db.TabInbox, 1},
+		{"muted", db.TabArchive, db.NotificationModeMuted, "Hi Max", true, db.TabArchive, 0},
+		{"no mention", db.TabArchive, db.NotificationModeMentions, "Hello", false, db.TabArchive, 0},
+		{"mentioned", db.TabArchive, db.NotificationModeMentions, "Hello", true, db.TabInbox, 1},
+		{"by name", db.TabArchive, db.NotificationModeMentions, "Hi Max", false, db.TabInbox, 1},
+		{"custom", custom.TabID, db.NotificationModeAll, "Hello", false, custom.TabID, 0},
+		{"recent", db.TabInbox, db.NotificationModeAll, "Hello", false, db.TabInbox, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: tc.name, NotificationMode: tc.mode})
+			if err := a.Store.SetConversationTab(tc.name, tc.tab); err != nil {
+				t.Fatal(err)
+			}
+			changes := 0
+			a.OnConversationsChange = func() { changes++ }
+			a.OnIncomingMessage(&db.Message{
+				ConversationID: tc.name, MessageID: "msg-" + tc.name,
+				Body: tc.body, MentionsMe: tc.mention, TimestampMS: time.Now().UnixMilli(),
+			})
+			got, err := a.Store.GetConversation(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Tab != tc.wantTab || changes != tc.wantChanges {
+				t.Fatalf("tab = %q, changes = %d, want %q and %d", got.Tab, changes, tc.wantTab, tc.wantChanges)
+			}
+			other, err := a.Store.GetConversation("bystander")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if other.Tab != db.TabArchive {
+				t.Fatalf("delivery to %q moved an unrelated archived thread to %q", tc.name, other.Tab)
+			}
+		})
+	}
+}
+
+func TestServeIncomingMessageDisplays(t *testing.T) {
+	a := newIncomingMessageApp(t, ":memory:", zerolog.Nop())
+	displays := recordIncomingDisplays(a)
+	mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: "c1"})
+	if err := a.Store.SetConversationTab("c1", db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	custom, err := a.Store.CreateTab("Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: "c2"})
+	if err := a.Store.SetConversationTab("c2", custom.TabID); err != nil {
+		t.Fatal(err)
+	}
+	msg := &db.Message{ConversationID: "c1", MessageID: "incoming", Body: "hello"}
+	// c1 is in Recent after the first delivery, and c2 stays in its own tab.
+	// Neither moves, and both still display.
+	inRecent := &db.Message{ConversationID: "c1", MessageID: "incoming-recent", Body: "again"}
+	inCustom := &db.Message{ConversationID: "c2", MessageID: "incoming-custom", Body: "hi"}
+	synctest.Test(t, func(t *testing.T) {
+		for i, delivery := range []*db.Message{msg, inRecent, inCustom} {
+			a.OnIncomingMessage(delivery)
+			synctest.Wait()
+			if got := displays.Load(); got != int32(i+1) {
+				t.Fatalf("after accepted delivery %q, displays = %d, want %d", delivery.MessageID, got, i+1)
+			}
+		}
+		a.OnIncomingMessage(msg)
+		a.OnIncomingMessage(inRecent)
+		a.OnIncomingMessage(&db.Message{ConversationID: "c1", MessageID: "outgoing", IsFromMe: true})
+	})
+	if got := displays.Load(); got != 3 {
+		t.Fatalf("display count after duplicate and rejected deliveries = %d, want 3", got)
+	}
+	if got, err := a.Store.GetConversation("c1"); err != nil || got.Tab != db.TabInbox {
+		t.Fatalf("expected reopened conversation, got %+v, err = %v", got, err)
+	}
+}
+
+func TestServeGoogleIncomingMessageRearchive(t *testing.T) {
+	a := newIncomingMessageApp(t, ":memory:", zerolog.Nop())
+	configureIncomingMessages(a, false, "", "Max Ghenis")
+	mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: v2StackHistoryThread})
+	handler := a.BeginGoogleGeneration(nil).Handler
+	now := time.Now().UnixMilli()
+	// A prior backfill and an old timestamp alone do not suppress a live Google notification.
+	delayed := now - time.Hour.Milliseconds()
+	mustUpsertMsg(t, a.Store, &db.Message{
+		ConversationID: v2StackHistoryThread, MessageID: "delayed", Body: "hello", TimestampMS: delayed,
+	})
+	for _, tc := range []struct {
+		id          string
+		sentMS      int64
+		old, fromMe bool
+		wantTab     string
+	}{
+		{"old", now, true, false, db.TabArchive},
+		{"outgoing", now, false, true, db.TabArchive},
+		{"first", now, false, false, db.TabInbox},
+		{"first", now, false, false, db.TabArchive},
+		{"second", now, false, false, db.TabInbox},
+		{"delayed", delayed, false, false, db.TabInbox},
+	} {
+		if err := a.Store.SetConversationTab(v2StackHistoryThread, db.TabArchive); err != nil {
+			t.Fatal(err)
+		}
+		msg := v2StackHistoryMessage(tc.id, "hello", tc.sentMS)
+		msg.SenderParticipant.IsMe = tc.fromMe
+		handler.Handle(&libgm.WrappedMessage{Message: msg, IsOld: tc.old})
+		if stored, err := a.Store.GetMessageByID(tc.id); err != nil || stored == nil || stored.IsFromMe != tc.fromMe {
+			t.Fatalf("after %q, stored message = %+v, err = %v", tc.id, stored, err)
+		}
+		if got, err := a.Store.GetConversation(v2StackHistoryThread); err != nil || got.Tab != tc.wantTab {
+			t.Fatalf("after %q, conversation = %+v, err = %v, want tab %q", tc.id, got, err, tc.wantTab)
+		}
+	}
+}
+
+func TestServeUnarchiveFailureKeepsIncomingMessage(t *testing.T) {
+	var logs bytes.Buffer
+	path := filepath.Join(t.TempDir(), "messages.db")
+	a := newIncomingMessageApp(t, path, zerolog.New(&logs))
+	displays := recordIncomingDisplays(a)
+	mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: v2StackHistoryThread})
+	if err := a.Store.SetConversationTab(v2StackHistoryThread, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER fail_tab BEFORE UPDATE OF tab ON conversations
+		BEGIN SELECT RAISE(ABORT, 'injected tab failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := 0
+	a.OnConversationsChange = func() { changes++ }
+	msg := v2StackHistoryMessage("m1", "hello", time.Now().UnixMilli())
+	synctest.Test(t, func(t *testing.T) {
+		a.BeginGoogleGeneration(nil).Handler.Handle(&libgm.WrappedMessage{Message: msg})
+	})
+
+	if got := displays.Load(); got != 1 {
+		t.Fatalf("accepted delivery with failed tab update displayed %d times, want 1", got)
+	}
+	if stored, err := a.Store.GetMessageByID("m1"); err != nil || stored == nil || stored.Body != "hello" {
+		t.Fatalf("stored message = %+v, err = %v", stored, err)
+	}
+	if got, err := a.Store.GetConversation(v2StackHistoryThread); err != nil || got.Tab != db.TabArchive {
+		t.Fatalf("expected conversation to stay archived, got %+v, err = %v", got, err)
+	}
+	if changes != 1 || !strings.Contains(logs.String(), "injected tab failure") {
+		t.Fatalf("want only the ordinary message event and a logged tab failure, got %d changes, logs %s", changes, logs.String())
+	}
 }
 
 func TestIMessageSyncSupported(t *testing.T) {
