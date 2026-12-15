@@ -1,0 +1,151 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-423-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestPR328Round3|TestSignalKeeps|TestSignalTakesAPhoto|TestSignalDropsAKeptCopy|TestSignalEditsSwitch|TestSignalMisplacedEdit|TestSignalSentPhotoInAnotherChat|TestSignalEditedImport|TestSignalSwitchesBetween|TestSignalSentPhotosFromTheImport|TestSignalImportedMessageIDOfMine|TestMatchLocalOutgoing|TestSignal.*Outgoing.*Dedup|Attachment'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "main-replaces-always": [
+            "internal/signallive/client.go",
+            "\tif stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&\n",
+            "\tif 0*want != 0 && stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&\n"
+           ],
+           "unknown-size-keeps": [
+            "internal/signallive/client.go",
+            "\t\twant = *size\n\t}\n",
+            "\t\twant = *size\n\t} else {\n\t\twant = 1 << 62\n\t}\n"
+           ],
+           "unknown-size-takes-anything": [
+            "internal/signallive/client.go",
+            "\tif stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&\n",
+            "\tif stored != nil && attachments[0].Size != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&\n"
+           ],
+           "short-file-counts": [
+            "internal/signallive/client.go",
+            "\t\twant = *size\n\t}\n",
+            "\t\twant = 1\n\t}\n"
+           ],
+           "zero-size-is-a-size": [
+            "internal/signallive/client.go",
+            "size != nil && *size > 0 {",
+            "size != nil && *size >= 0 {"
+           ],
+           "wait-ends-without-a-size": [
+            "internal/signallive/daemon.go",
+            "(att.Size == nil || !signalAttachmentHas(c.configDir, id, *att.Size))",
+            "(att.Size != nil && !signalAttachmentHas(c.configDir, id, *att.Size))"
+           ],
+           "wait-takes-a-size-of-zero": [
+            "internal/signallive/daemon.go",
+            "\tif configDir == \"\" || id == \"\" || want <= 0 {",
+            "\tif configDir == \"\" || id == \"\" || want < 0 {"
+           ],
+           "only-local-copies-kept": [
+            "internal/signallive/client.go",
+            "\tif stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&\n",
+            "\tif stored != nil && strings.HasPrefix(stored.MediaID, signalLocalAttachmentPrefix) &&\n"
+           ],
+           "signal-cli-copies-kept-too": [
+            "internal/signallive/client.go",
+            "\tif stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&\n",
+            "\tif stored != nil && (true || !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix)) &&\n"
+           ],
+           "kept-copy-need-not-exist": [
+            "internal/signallive/client.go",
+            " && signalMediaFileThere(stored.MediaID) {",
+            " && stored.MediaID != \"\" {"
+           ],
+           "unknown-references-count-as-gone": [
+            "internal/signallive/client.go",
+            "\tpath, err := decodeSignalLocalAttachmentRef(mediaID)\n\tif err != nil {\n\t\treturn true\n\t}\n",
+            "\tpath, err := decodeSignalLocalAttachmentRef(mediaID)\n\tif err != nil {\n\t\treturn false\n\t}\n"
+           ],
+           "any-stat-error-is-gone": [
+            "internal/signallive/client.go",
+            "\treturn !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))\n",
+            "\treturn err == nil && info.Size() > 0\n"
+           ],
+           "a-folder-is-there": [
+            "internal/signallive/client.go",
+            "\treturn !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))\n",
+            "\treturn !os.IsNotExist(err) && (err != nil || info.Size() > 0)\n"
+           ],
+           "an-empty-file-is-there": [
+            "internal/signallive/client.go",
+            "\treturn !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))\n",
+            "\treturn !os.IsNotExist(err) && (err != nil || info.Mode().IsRegular())\n"
+           ],
+           "no-reference-is-there": [
+            "internal/signallive/client.go",
+            "\tif strings.TrimSpace(mediaID) == \"\" {\n\t\treturn false\n\t}\n\tpath, err",
+            "\tpath, err"
+           ],
+           "exact-match-only-in-recent": [
+            "internal/signallive/client.go",
+            "\tif exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&\n\t\texact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == \"signal\" {\n\t\treturn exact\n\t}\n",
+            "\trecent, _ := b.store.GetMessagesByConversation(conversationID, 25)\n\tfor _, exact := range recent {\n\t\tif exact != nil && exact.MessageID == timestampID && exact.IsFromMe && exact.SourcePlatform == \"signal\" {\n\t\t\treturn exact\n\t\t}\n\t}\n"
+           ],
+           "lookup-any-chat": [
+            "internal/signallive/client.go",
+            "err == nil && exact != nil &&\n\t\texact.ConversationID == conversationID && exact.IsFromMe",
+            "err == nil && exact != nil &&\n\t\texact.IsFromMe"
+           ],
+           "edits-skip-signalatt": [
+            "internal/signallive/client.go",
+            "\tif len(dataMessage.Attachments) > 0 {\n\t\tupdated.MimeType",
+            "\tif len(dataMessage.Attachments) > 0 && !strings.HasPrefix(updated.MediaID, signalAttachmentPrefix) {\n\t\tupdated.MimeType"
+           ],
+           "edits-keep-photos": [
+            "internal/signallive/client.go",
+            "\t\tupdated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)\n\t\tupdated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)\n\t}\n",
+            "\t\tb.setSignalAttachment(&updated, targetMessage, dataMessage.Attachments)\n\t}\n"
+           ],
+           "edit-removes-the-copy": [
+            "internal/signallive/client.go",
+            "\t\tupdated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)\n\t}\n",
+            "\t\tupdated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)\n\t}\n\tb.cleanupLocalSignalAttachment(targetMessage.MediaID)\n"
+           ],
+           "cleanup-without-reading-back": [
+            "internal/signallive/client.go",
+            "\tif stored, err := b.store.GetMessageByID(previous.MessageID); err == nil && stored != nil && stored.MediaID != previous.MediaID {",
+            "\tif true {"
+           ],
+           "sent-leaves-the-copy": [
+            "internal/signallive/client.go",
+            "\tif len(sent.Attachments) > 0 {\n\t\tb.cleanupReplacedSignalAttachment(existingMsg)\n\t}\n",
+            ""
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/signallive/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/signallive/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/signallive/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
