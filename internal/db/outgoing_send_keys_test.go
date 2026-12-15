@@ -1,6 +1,10 @@
 package db
 
-import "testing"
+import (
+	"path/filepath"
+	"sync"
+	"testing"
+)
 
 func TestOutgoingSendKeyClaimCompleteRelease(t *testing.T) {
 	store, err := New(":memory:")
@@ -93,4 +97,42 @@ func TestOutgoingSendKeyFailedClaimBlocksResend(t *testing.T) {
 	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_ambig", "conv1"); err != nil || !claimed {
 		t.Fatalf("post-release re-claim: claimed=%v err=%v", claimed, err)
 	}
+}
+
+// Two sends with one key take turns holding and releasing it. A refused claim
+// must always come with the send that holds the key: the HTTP handlers answer
+// SUCCESS when there is none.
+func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 2000 {
+				claimed, holder, err := store.ClaimOutgoingSendKey("tmp_shared", "conv1")
+				if err != nil {
+					t.Errorf("claim: %v", err)
+					return
+				}
+				if holder == nil {
+					t.Errorf("claimed = %v with no send", claimed)
+					return
+				}
+				if !claimed {
+					continue
+				}
+				if err := store.ReleaseOutgoingSendKey("tmp_shared"); err != nil {
+					t.Errorf("release: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
