@@ -38,7 +38,7 @@ async function queueFailedText(page, text) {
   await queueText(page, text);
   await expect(bubble(page, text).locator('.msg-retry-send')).toBeVisible();
   await page.unroute(SEND_TEXT);
-  expect(await savedStatuses(page)).toEqual(['failed']);
+  expect((await savedStatuses(page)).every(status => status === 'failed')).toBe(true);
 }
 
 // How many times the server has each text.
@@ -181,6 +181,123 @@ test('an in-flight retry survives another tab that finds the message already sen
   expect((await answered).ok()).toBe(true);
   await expect.poll(() => savedTexts(page)).toEqual([]);
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([2]);
+});
+
+test('an abandoned sending entry is removed once confirmed', async ({ page, context, request }) => {
+  const text = unique('abandoned mid-send');
+  await openThread(page);
+  await queueFailedText(page, text);
+  const other = await context.newPage();
+  await openThread(other);
+  await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
+
+  await other.evaluate(() => {
+    const origFetch = window.fetch;
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
+        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
+        return new Promise(() => {});
+      }
+      return origFetch.call(window, input, init);
+    };
+  });
+  await bubble(other, text).locator('.msg-retry-send').click();
+  await expect.poll(() => other.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
+  await other.close();
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: text,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+  expect(await savedTexts(page)).toEqual([]);
+
+  await page.reload();
+  await expect(bubble(page, text)).toHaveCount(1);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+  expect(await savedTexts(page)).toEqual([]);
+});
+
+test('one confirming fetch removes a failed message while keeping an in-flight retry', async ({ page, context, request }) => {
+  const texts = [unique('retried in flight'), unique('confirmed failed')];
+  const threadID = await openThread(page);
+  await queueFailedText(page, texts[0]);
+  await queueFailedText(page, texts[1]);
+  const [retriedItem] = await saved(page);
+  const retriedID = retriedItem.id;
+
+  const other = await context.newPage();
+  await openThread(other);
+  await expect(bubble(other, texts[0]).locator('.msg-retry-send')).toBeVisible();
+  await expect(bubble(other, texts[1]).locator('.msg-retry-send')).toBeVisible();
+
+  await other.route(/\/messages\?/, () => {});
+  let releaseSend;
+  const heldSend = new Promise(resolve => { releaseSend = resolve; });
+  await other.route(SEND_TEXT, async route => {
+    await heldSend;
+    await route.continue();
+  });
+  const inFlight = other.waitForRequest(SEND_TEXT);
+  await bubble(other, texts[0]).locator('.msg-retry-send').click();
+  await inFlight;
+  await expect.poll(() => savedStatuses(other)).toEqual(['sending', 'failed']);
+
+  let releaseFetch;
+  const heldFetch = new Promise(resolve => { releaseFetch = resolve; });
+  await page.route(/\/messages\?/, async route => {
+    await heldFetch;
+    await route.continue();
+  }, { times: 1 });
+  const fetchStarted = page.waitForRequest(/\/messages\?/);
+  await request.post('/_e2e/messages', {
+    data: {
+      body: texts[0],
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  await request.post('/_e2e/messages', {
+    data: {
+      body: texts[1],
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now() + 1,
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  await fetchStarted;
+  const fetchDone = page.waitForResponse(/\/messages\?/);
+  releaseFetch();
+  expect((await fetchDone).ok()).toBe(true);
+
+  await expect(bubble(page, texts[0]).locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble(page, texts[1]).locator('.msg-retry-send')).toHaveCount(0);
+  const remaining = await saved(page);
+  expect(remaining.map(item => ({ id: item.id, body: item.body, status: item.status }))).toEqual([
+    { id: retriedID, body: texts[0], status: 'sending' },
+  ]);
+
+  const answered = other.waitForResponse(SEND_TEXT);
+  releaseSend();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+  await expect.poll(() => delivered(page, threadID, texts)).toEqual([2, 1]);
 });
 
 test('a message that could not be saved goes with the next save', async ({ page }) => {
