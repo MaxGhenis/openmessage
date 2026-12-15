@@ -1,0 +1,40 @@
+name: Send key test proof (temporary)
+on:
+  push:
+    branches: ['test/om-send-key-test-proof']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [new-test, new-test-again, old-code]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: |
+          T=internal/db/outgoing_send_keys_test.go
+          case ${{ matrix.arm }} in
+            old-code-old-test) git checkout -q 101d1529f44a8a9992c6ad3d419a03ce8ab49c22 -- $T; git checkout -q 4d33d84399ce6317feb30dbcd629635288216afd -- internal/db/outgoing_send_keys.go ;;
+            old-code) git checkout -q 4d33d84399ce6317feb30dbcd629635288216afd -- internal/db/outgoing_send_keys.go ;;
+          esac
+          sed -i 's/^	if refused == 0 {$/	t.Logf("refused %d", refused)\n	if refused == 0 {/' $T
+          git diff HEAD --stat
+          go test -c -o /tmp/plain ./internal/db && go test -race -c -o /tmp/race ./internal/db
+          cd internal/db
+          for kind in plain race; do for load in 0 8; do
+            pids=""; for i in $(seq $load); do (while :; do :; done) & pids="$pids $!"; done
+            pass=0; fail=0; : > /tmp/out
+            for i in $(seq 25); do if /tmp/$kind -test.v -test.run 'TestRefusedClaimReturnsTheSendThatHoldsTheKey$' >> /tmp/out 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); fi; done
+            [ -z "$pids" ] || kill $pids
+            echo "PROBE ${{ matrix.arm }} $kind load=$load: $pass passed, $fail failed; refusals $(grep -o 'refused [0-9]*$' /tmp/out | awk '{print $2}' | sort -n | awk '{a[NR]=$1} END {print a[1]"-"a[NR]}'); times $(grep -oE '^--- [A-Z]+: .*\(([0-9.]+)s\)' /tmp/out | grep -oE '[0-9.]+s' | sort -n | sed -n '1p;$p' | tr '\n' ' '); $(grep -oE '_test.go:[0-9]+: (claim|release|claimed|no claim).{0,60}' /tmp/out | sed 's/after [0-9]* refusals//' | sort | uniq -c | head -4 | tr '\n' ' ')"
+          done; done
