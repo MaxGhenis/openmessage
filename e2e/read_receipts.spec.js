@@ -767,7 +767,7 @@ test('keeps all four 44px sidebar header buttons unclipped at 336px width and ga
     return { sidebar, header, title, buttons };
   });
   expect(Math.round(sidebarLayout.sidebar.width)).toBe(336);
-  expect(sidebarLayout.header.height).toBeLessThanOrEqual(72);
+  expect(sidebarLayout.header.height).toBeLessThanOrEqual(112);
   for (const btn of sidebarLayout.buttons) {
     expect(btn.display).not.toBe('none');
     expect(Math.round(btn.width)).toBe(44);
@@ -776,8 +776,9 @@ test('keeps all four 44px sidebar header buttons unclipped at 336px width and ga
     expect(btn.right).toBeLessThanOrEqual(sidebarLayout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(sidebarLayout.header.top);
     expect(btn.bottom).toBeLessThanOrEqual(sidebarLayout.header.bottom);
+    expect(btn.top).toBeGreaterThanOrEqual(sidebarLayout.title.bottom);
   }
-  expect(sidebarLayout.title.right).toBeLessThanOrEqual(sidebarLayout.buttons[0].left);
+  expect(sidebarLayout.title.right).toBeLessThanOrEqual(sidebarLayout.header.right);
 
   // 2. Pinch-zoomed visualViewport excluding the received bubble blocks receipts until panned back.
   const captured = await captureReadReceiptRequests(page);

@@ -3196,7 +3196,7 @@ body::after {
 }
 
 .app {
-  grid-template-columns: 336px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, 336px) minmax(0, 1fr);
   width: 100%;
   max-width: none;
   height: calc(100vh - 24px);
@@ -3217,6 +3217,42 @@ body::after {
   border-right: 1px solid var(--border);
 }
 
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 20;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebar-resizer:hover::after {
+  background: var(--border-accent);
+}
+
+body.sidebar-resizing .sidebar-resizer::after,
+.sidebar-resizer:focus-visible::after {
+  background: var(--accent);
+}
+
+body.sidebar-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
 .sidebar-header {
   align-items: center;
   gap: 8px;
@@ -3225,7 +3261,13 @@ body::after {
 }
 
 .sidebar-header-main {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
   width: 100%;
+  min-width: 0;
 }
 
 .sidebar-brand {
@@ -5911,6 +5953,10 @@ body::after {
     padding: 10px 16px;
   }
 
+  .sidebar-resizer {
+    display: none;
+  }
+
   .sidebar-header-main {
     gap: 10px;
   }
@@ -6320,6 +6366,7 @@ body::after {
         <button class="bulk-btn" id="bulk-cancel-btn" type="button">Cancel</button>
       </div>
     </div>
+    <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
     <div class="sidebar-source-filters" id="sidebar-source-filters"></div>
     <div class="conversation-list" id="conversation-list"></div>
 
@@ -6855,6 +6902,9 @@ body::after {
   const pdfPreviewObjectURLs = new WeakMap();
 
   // ─── DOM refs ───
+  const $app = document.getElementById('app');
+  const $sidebar = document.getElementById('sidebar');
+  const $sidebarResizer = document.getElementById('sidebar-resizer');
   const $convoList = document.getElementById('conversation-list');
   const $sourceFilters = document.getElementById('sidebar-source-filters');
   const $sidebarTabs = document.getElementById('sidebar-tabs');
@@ -21298,7 +21348,163 @@ body::after {
     });
   }
 
+  const SIDEBAR_DEFAULT_WIDTH = 336;
+  const SIDEBAR_MIN_WIDTH = 260;
+  const SIDEBAR_MAX_WIDTH = 560;
+  const SIDEBAR_WIDTH_STORAGE_KEY = 'openmessage:sidebar-width';
+  let activeSidebarResize = null;
+
+  function maxSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, halfViewport));
+  }
+
+  function clampSidebarWidth(width) {
+    const numeric = Number(width);
+    if (!Number.isFinite(numeric)) return SIDEBAR_DEFAULT_WIDTH;
+    return Math.round(Math.min(maxSidebarWidth(), Math.max(SIDEBAR_MIN_WIDTH, numeric)));
+  }
+
+  function readStoredSidebarWidth() {
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      if (raw === null || raw.trim() === '') return null;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStoredSidebarWidth(width) {
+    try {
+      if (width === null) {
+        window.localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
+      }
+    } catch {}
+  }
+
+  function applySidebarWidth(width) {
+    if (!$app) return;
+    if (width === null) {
+      $app.style.removeProperty('--sidebar-width');
+      if ($sidebarResizer) {
+        $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+        $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+        $sidebarResizer.setAttribute('aria-valuenow', String(SIDEBAR_DEFAULT_WIDTH));
+      }
+      return;
+    }
+    const clamped = clampSidebarWidth(width);
+    $app.style.setProperty('--sidebar-width', `${clamped}px`);
+    if ($sidebarResizer) {
+      $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+      $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+      $sidebarResizer.setAttribute('aria-valuenow', String(clamped));
+    }
+  }
+
+  function resetSidebarWidth() {
+    writeStoredSidebarWidth(null);
+    applySidebarWidth(null);
+  }
+
+  function initSidebarResizer() {
+    const stored = readStoredSidebarWidth();
+    applySidebarWidth(stored);
+
+    window.addEventListener('resize', () => {
+      if (activeSidebarResize) return;
+      const currentStored = readStoredSidebarWidth();
+      applySidebarWidth(currentStored);
+    });
+
+    if (!$sidebarResizer || !$sidebar) return;
+
+    const finishResize = (persist) => {
+      if (!activeSidebarResize) return;
+      const { pointerId, currentWidth } = activeSidebarResize;
+      activeSidebarResize = null;
+      document.body.classList.remove('sidebar-resizing');
+      try {
+        if ($sidebarResizer.hasPointerCapture(pointerId)) {
+          $sidebarResizer.releasePointerCapture(pointerId);
+        }
+      } catch {}
+      if (persist && Number.isFinite(currentWidth)) {
+        writeStoredSidebarWidth(currentWidth);
+      }
+    };
+
+    $sidebarResizer.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      e.preventDefault();
+      const startWidth = $sidebar.getBoundingClientRect().width || SIDEBAR_DEFAULT_WIDTH;
+      activeSidebarResize = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startWidth,
+        currentWidth: clampSidebarWidth(startWidth),
+      };
+      document.body.classList.add('sidebar-resizing');
+      try {
+        $sidebarResizer.setPointerCapture(e.pointerId);
+      } catch {}
+    });
+
+    $sidebarResizer.addEventListener('pointermove', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      const nextWidth = clampSidebarWidth(activeSidebarResize.startWidth + (e.clientX - activeSidebarResize.startX));
+      activeSidebarResize.currentWidth = nextWidth;
+      applySidebarWidth(nextWidth);
+    });
+
+    $sidebarResizer.addEventListener('pointerup', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(true);
+    });
+
+    $sidebarResizer.addEventListener('pointercancel', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      finishResize(false);
+      resetSidebarWidth();
+    });
+
+    $sidebarResizer.addEventListener('keydown', (e) => {
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      const currentWidth = $sidebar.getBoundingClientRect().width || SIDEBAR_DEFAULT_WIDTH;
+      let nextWidth = null;
+      if (e.key === 'ArrowLeft') {
+        nextWidth = clampSidebarWidth(currentWidth - 16);
+      } else if (e.key === 'ArrowRight') {
+        nextWidth = clampSidebarWidth(currentWidth + 16);
+      } else if (e.key === 'Home') {
+        nextWidth = SIDEBAR_MIN_WIDTH;
+      } else if (e.key === 'End') {
+        nextWidth = maxSidebarWidth();
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        resetSidebarWidth();
+        return;
+      }
+      if (nextWidth !== null) {
+        e.preventDefault();
+        applySidebarWidth(nextWidth);
+        writeStoredSidebarWidth(nextWidth);
+      }
+    });
+  }
+
   // ─── Init ───
+  initSidebarResizer();
   registerServiceWorker();
   syncReadReceiptsButton();
   syncNotificationButton();

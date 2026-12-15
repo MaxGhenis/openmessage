@@ -1222,7 +1222,7 @@ test('keeps sidebar search and tabs tightly stacked', async ({ page }) => {
     };
   });
 
-  expect(layout.headerHeight).toBeLessThanOrEqual(72);
+  expect(layout.headerHeight).toBeLessThanOrEqual(112);
   expect(layout.headerToSearch).toBeLessThanOrEqual(10);
   expect(layout.searchToTabs).toBeLessThanOrEqual(8);
 });
