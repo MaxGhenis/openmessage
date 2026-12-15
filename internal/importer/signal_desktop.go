@@ -116,6 +116,7 @@ type signalDesktopMessageRow struct {
 	AttachmentPath  string `json:"attachment_path"`
 	FileName        string `json:"file_name"`
 	Caption         string `json:"caption"`
+	MentionsMe      int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
 }
 
 type signalDesktopIdentity struct {
@@ -292,7 +293,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		} else {
 			result.MessagesDuplicate++
 		}
-		if err := store.UpsertMessage(msg); err != nil {
+		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 		}
 	}
@@ -488,6 +489,7 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		TimestampMS:    timestamp,
 		Status:         map[bool]string{true: "sent", false: "received"}[isOutgoing],
 		IsFromMe:       isOutgoing,
+		MentionsMe:     row.MentionsMe != 0,
 		Reactions:      reactionsJSON,
 		ReplyToID:      replyToID,
 		SourcePlatform: "signal",

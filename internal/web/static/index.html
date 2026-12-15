@@ -778,9 +778,12 @@ html, body {
   padding: 4px 8px;
 }
 
-.conversation-list::-webkit-scrollbar { width: 4px; }
-.conversation-list::-webkit-scrollbar-track { background: transparent; }
-.conversation-list::-webkit-scrollbar-thumb {
+.conversation-list::-webkit-scrollbar,
+.favorites-rail::-webkit-scrollbar { width: 4px; }
+.conversation-list::-webkit-scrollbar-track,
+.favorites-rail::-webkit-scrollbar-track { background: transparent; }
+.conversation-list::-webkit-scrollbar-thumb,
+.favorites-rail::-webkit-scrollbar-thumb {
   background: var(--text-muted);
   border-radius: 2px;
 }
@@ -4234,20 +4237,29 @@ body::after {
 
 .favorites-rail {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 10px 8px;
   min-width: 0;
   min-height: 46px;
-  padding: 4px 20px 10px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  max-height: 142px; /* three rows, then it scrolls */
+  padding: 4px 20px 6px;
+  border-bottom: 4px solid transparent; /* cuts off the next row's badges */
+  overflow-y: auto;
+}
+
+/* One row when the conversation list needs the room. */
+.outbox-tray:not([hidden]) ~ .favorites-rail {
+  max-height: 50px;
+}
+
+@media (max-height: 600px), (max-width: 768px) {
+  .favorites-rail {
+    max-height: 50px;
+  }
 }
 
 .favorites-rail[hidden] {
-  display: none;
-}
-
-.favorites-rail::-webkit-scrollbar {
   display: none;
 }
 
@@ -10997,7 +11009,7 @@ body::after {
     const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
     return [
       failedQueuedSend ? {
-        label: 'Retry send',
+        label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
         action: 'retry-queued-send',
       } : null,
       failedQueuedSend ? { type: 'divider' } : null,
@@ -11578,6 +11590,7 @@ body::after {
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
+      interrupted_at: Number(raw.interrupted_at || 0),
     };
   }
 
@@ -12061,6 +12074,7 @@ body::after {
   }
 
   const QUEUED_TRANSIENT_MAX_ATTEMPTS = 6;
+  const SEND_AGAIN_LABEL = 'Send again (may duplicate)';
 
   function queuedSendErrorRequiresReconnect(err) {
     const message = err instanceof Error ? err.message : String(err || '');
@@ -12075,9 +12089,18 @@ body::after {
   }
 
   function queuedSendErrorIsRetryable(err) {
+    if (err && err.interruptedAt) return false;
     const status = Number(err && err.status || 0);
     if (status === 503 || status === 504 || status === 408 || status === 429) return true;
     return queuedSendErrorRequiresReconnect(err);
+  }
+
+  async function queuedSendError(resp) {
+    const payload = await resp.clone().json().catch(() => null);
+    const err = new Error(await responseError(resp));
+    err.status = resp.status;
+    err.interruptedAt = (payload && payload.interrupted_at) || 0;
+    return err;
   }
 
   async function postQueuedJSON(url, body) {
@@ -12087,11 +12110,7 @@ body::after {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (!resp.ok) {
-        const err = new Error(await responseError(resp));
-        err.status = resp.status;
-        throw err;
-      }
+      if (!resp.ok) throw await queuedSendError(resp);
       const text = await resp.text();
       return text ? JSON.parse(text) : null;
     } catch (err) {
@@ -12117,6 +12136,7 @@ body::after {
         caption: item.body || undefined,
         reply_to_id: item.reply_to_id || undefined,
         idempotency_key: item.id,
+        send_again: item.interrupted_at || undefined,
       });
       return String((resp && (resp.message_id || resp.local_message_id)) || '');
     }
@@ -12125,15 +12145,12 @@ body::after {
       const form = new FormData();
       form.append('conversation_id', item.conversation_id);
       form.append('idempotency_key', item.id);
+      if (item.interrupted_at) form.append('send_again', String(item.interrupted_at));
       form.append('file', file, item.file_name || file.name || 'attachment');
       if (item.reply_to_id) form.append('reply_to_id', item.reply_to_id);
       if (item.body) form.append('caption', item.body);
       const resp = await fetch(API + '/api/send-media', { method: 'POST', body: form });
-      if (!resp.ok) {
-        const err = new Error(await responseError(resp));
-        err.status = resp.status;
-        throw err;
-      }
+      if (!resp.ok) throw await queuedSendError(resp);
       const respPayload = await resp.json().catch(() => null);
       return String((respPayload && (respPayload.message_id || respPayload.local_message_id)) || '');
     }
@@ -12142,6 +12159,7 @@ body::after {
       message: item.body,
       reply_to_id: item.reply_to_id || undefined,
       idempotency_key: item.id,
+      send_again: item.interrupted_at || undefined,
     });
     return String((resp && (resp.message_id || resp.local_message_id)) || '');
   }
@@ -12194,6 +12212,8 @@ body::after {
             wait_for_reconnect: requiresReconnect,
             next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
             last_error: message,
+            // Sending this back repeats that one send. A 409 says whether that's still possible.
+            interrupted_at: err.status === 409 ? err.interruptedAt : item.interrupted_at,
           });
           if (!keepPending && activeConvoId === item.conversation_id) {
             showThreadFeedback(message, 'send');
@@ -13644,7 +13664,8 @@ body::after {
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
-      failedQueuedSend: isFailedQueuedSend(message),
+      // Sending an interrupted message again needs a warning, and an icon can't show one.
+      retryShortcut: isFailedQueuedSend(message) && !message._pendingSendItem.interrupted_at,
     };
 
     return {
@@ -13760,7 +13781,7 @@ body::after {
   function messageTimeInnerHTML(message) {
     const failedQueuedSend = isFailedQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -13773,8 +13794,11 @@ body::after {
     button.addEventListener('click', (e) => {
       e.stopPropagation();
       closeMessageAndComposePopovers();
+      closeContextMenu();
       const currentMsg = (msgEl && msgEl._renderedMessage) || null;
       if (!currentMsg) return;
+      // The second click of a double-click on Retry isn't an answer to the warning.
+      if (e.detail > 1 && currentMsg._pendingSendItem?.interrupted_at) return;
       retryQueuedSend(currentMsg.MessageID).catch(err => {
         console.error('Failed to retry queued send:', err);
         showThreadFeedback(err.message || 'Failed to retry message.', 'send');
@@ -13831,11 +13855,11 @@ body::after {
       bindRetrySendClick(timeEl.querySelector('.msg-retry-send'), msgEl);
     }
 
-    const { failedQueuedSend, pendingSend, editable } = model.patchable;
+    const { retryShortcut, pendingSend, editable } = model.patchable;
     const existingRetryBtn = actionsEl.querySelector('.action-retry-send');
-    if (failedQueuedSend && !existingRetryBtn) {
+    if (retryShortcut && !existingRetryBtn) {
       actionsEl.insertBefore(createRetryActionButton(msgEl), actionsEl.firstElementChild);
-    } else if (!failedQueuedSend && existingRetryBtn) {
+    } else if (!retryShortcut && existingRetryBtn) {
       existingRetryBtn.remove();
     }
     const reactBtn = actionsEl.querySelector('.action-react');
@@ -13970,7 +13994,7 @@ body::after {
     html += `<div class="msg-time">${timeHTML}</div>`;
     const pendingActionDisabled = patchable.pendingSend ? 'disabled' : '';
     html += `<div class="msg-actions">`;
-    if (patchable.failedQueuedSend) {
+    if (patchable.retryShortcut) {
       html += retryActionButtonHTML();
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;

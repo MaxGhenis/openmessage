@@ -792,11 +792,13 @@ test('keeps all four 44px sidebar header buttons unclipped at 336px width and ga
 
   await openConversation(page, 'Lisa Rodriguez');
   await expect(page.locator('#messages-area')).toContainText(`VisualViewport zoom check ${baseTS}`);
-  const bubbleRight = await page.evaluate((id) => {
+  const bubble = await page.evaluate((id) => {
     const el = document.querySelector(`.msg[data-msg-id="${id}"] > .msg-body`);
-    return el ? el.getBoundingClientRect().right : null;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right };
   }, vvMsg.v2_message_id);
-  expect(bubbleRight).not.toBeNull();
+  expect(bubble).not.toBeNull();
 
   // Simulate pinch-zoom onto the right side of the pane beyond the received bubble's right edge.
   await page.evaluate((minLeft) => {
@@ -813,19 +815,19 @@ test('keeps all four 44px sidebar header buttons unclipped at 336px width and ga
       get: () => window.__vvWidthVal,
     });
     window.visualViewport.dispatchEvent(new Event('resize'));
-  }, bubbleRight);
+  }, bubble.right);
 
   await setLocalReadReceipts(page, true);
   await page.waitForTimeout(250);
   expect(askedMessageIDs(captured)).not.toContain(vvMsg.v2_message_id);
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 
-  // Panning visualViewport back over the received bubble triggers scroll check and sends the receipt.
-  await page.evaluate(() => {
-    window.__vvOffsetLeftVal = 0;
-    window.__vvWidthVal = window.innerWidth;
+  // Panning back over the received bubble, still zoomed in, sends the receipt. Only
+  // the offset changes, so a check that ignored it would still see the sidebar.
+  await page.evaluate((left) => {
+    window.__vvOffsetLeftVal = Math.floor(left) + 4;
     window.visualViewport.dispatchEvent(new Event('scroll'));
-  });
+  }, bubble.left);
   await expect.poll(() => askedMessageIDs(captured)).toContain(vvMsg.v2_message_id);
   expect(askedSourceIDs(captured)).toContain(vvMsg.source_id);
 });
