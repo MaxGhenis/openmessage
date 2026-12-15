@@ -778,9 +778,12 @@ html, body {
   padding: 4px 8px;
 }
 
-.conversation-list::-webkit-scrollbar { width: 4px; }
-.conversation-list::-webkit-scrollbar-track { background: transparent; }
-.conversation-list::-webkit-scrollbar-thumb {
+.conversation-list::-webkit-scrollbar,
+.favorites-rail::-webkit-scrollbar { width: 4px; }
+.conversation-list::-webkit-scrollbar-track,
+.favorites-rail::-webkit-scrollbar-track { background: transparent; }
+.conversation-list::-webkit-scrollbar-thumb,
+.favorites-rail::-webkit-scrollbar-thumb {
   background: var(--text-muted);
   border-radius: 2px;
 }
@@ -4228,20 +4231,29 @@ body::after {
 
 .favorites-rail {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 10px 8px;
   min-width: 0;
   min-height: 46px;
-  padding: 4px 20px 10px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  max-height: 142px; /* three rows, then it scrolls */
+  padding: 4px 20px 6px;
+  border-bottom: 4px solid transparent; /* cuts off the next row's badges */
+  overflow-y: auto;
+}
+
+/* One row when the conversation list needs the room. */
+.outbox-tray:not([hidden]) ~ .favorites-rail {
+  max-height: 50px;
+}
+
+@media (max-height: 600px), (max-width: 768px) {
+  .favorites-rail {
+    max-height: 50px;
+  }
 }
 
 .favorites-rail[hidden] {
-  display: none;
-}
-
-.favorites-rail::-webkit-scrollbar {
   display: none;
 }
 
