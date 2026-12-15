@@ -143,16 +143,17 @@ type App struct {
 	// sendTextOverride lets tests substitute the scheduler's send. Nil in prod.
 	sendTextOverride func(conversationID, body, replyToID string) (*db.Message, error)
 	// sendMediaOverride lets tests substitute the scheduler's media send. Nil in prod.
-	sendMediaOverride      func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	Connected              atomic.Bool
-	OnConversationsChange  func()
-	OnIncomingMessage      func(*db.Message)
-	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
-	OnMessagesChange       func(string)
-	OnStatusChange         func(bool)
-	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
-	OnWhatsAppStatusChange func()
-	OnSignalStatusChange   func()
+	sendMediaOverride        func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	Connected                atomic.Bool
+	OnConversationsChange    func()
+	OnIncomingMessage        func(*db.Message)
+	OnReadReceiptCandidate   func(bridge.ReadReceiptCandidate)
+	GoogleReadCursorObserver bridge.GoogleReadCursorObserver
+	OnMessagesChange         func(string)
+	OnStatusChange           func(bool)
+	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
+	OnWhatsAppStatusChange   func()
+	OnSignalStatusChange     func()
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
 	// Set this field directly in tests to inject a mock.
@@ -647,6 +648,7 @@ func (a *App) LoadAndConnect() error {
 		},
 		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		GoogleReadCursorObserver: a.GoogleReadCursorObserver,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},

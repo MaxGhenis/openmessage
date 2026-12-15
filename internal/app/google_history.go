@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/client"
 )
 
 var (
@@ -121,6 +123,11 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 		c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
 		if c.closed {
 			return ErrGoogleHistoryClosed
+		}
+	}
+	if c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && conversation != nil {
+		if snap, ok := client.GoogleConversationBoundaryFromProto(c.token, conversation); ok {
+			c.app.GoogleReadCursorObserver.ObserveConversationSnapshot(snap)
 		}
 	}
 	return c.app.storeConversation(conversation)

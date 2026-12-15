@@ -13,6 +13,34 @@ type ReadReceiptCandidate struct {
 	Client               any
 }
 
+// GoogleConversationBoundary records a Google Messages conversation snapshot
+// used to establish or invalidate a phone-confirmed read boundary.
+type GoogleConversationBoundary struct {
+	Client               any
+	RemoteConversationID string
+	Unread               bool
+	LatestMessageID      string
+	LastMessageTS        int64
+}
+
+// GoogleLiveMessageCandidate records one live incoming Google Messages
+// message received on a connected transport client.
+type GoogleLiveMessageCandidate struct {
+	Client               any
+	RemoteConversationID string
+	RemoteMessageID      string
+	TimestampMS          int64
+}
+
+// GoogleReadCursorObserver tracks phone-confirmed Google Messages read
+// boundaries and contiguous live incoming messages per connection generation.
+type GoogleReadCursorObserver interface {
+	ObserveClientReady(client any, conversations []GoogleConversationBoundary)
+	ObserveConversationSnapshot(snapshot GoogleConversationBoundary)
+	ObserveLiveMessage(msg GoogleLiveMessageCandidate)
+	ObserveRealtimeGap(client any, reason string)
+}
+
 var readReceiptPlaceholderBodies = map[string]struct{}{
 	"[photo]":                         {},
 	"[video]":                         {},

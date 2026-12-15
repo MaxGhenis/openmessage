@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -302,4 +303,32 @@ func (f *fakeReadSendClient) MarkRead(_ context.Context, conversationID, message
 	f.conversationID = conversationID
 	f.messageID = messageID
 	return f.err
+}
+
+func TestMarkReadWithClientRejectsStaleClientAndDelegatesCurrent(t *testing.T) {
+	fake := &fakeReadSendClient{}
+	host := newTestApp(t)
+	legacy := newLegacyClient(t)
+	legacy.GM = &libgm.Client{}
+	generation := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(generation.Release)
+	host.Connected.Store(true)
+	installReadSendClient(t, legacy, fake)
+	adapter := New("google-primary", host, func() bool { return true })
+
+	staleErr := adapter.MarkReadWithClient(context.Background(), &libgm.Client{}, "conv-1", "msg-1")
+	failure := requireMarkReadOpError(t, staleErr)
+	if failure.Class != bridge.FailureUnsupported || failure.Dispatch != bridge.DispatchNotCalled || !errors.Is(staleErr, ErrGoogleReadReceiptClientChanged) {
+		t.Fatalf("stale MarkReadWithClient() failure = %+v, want FailureUnsupported/DispatchNotCalled/ErrGoogleReadReceiptClientChanged", failure)
+	}
+	if fake.calls != 0 {
+		t.Fatalf("fake.calls = %d, want 0", fake.calls)
+	}
+
+	if err := adapter.MarkReadWithClient(context.Background(), legacy.GM, "conv-1", "msg-1"); err != nil {
+		t.Fatalf("current MarkReadWithClient() error = %v", err)
+	}
+	if fake.calls != 1 || fake.conversationID != "conv-1" || fake.messageID != "msg-1" {
+		t.Fatalf("fake = %+v, want 1 call for conv-1/msg-1", fake)
+	}
 }

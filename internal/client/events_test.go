@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/util/exhttp"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -1101,5 +1102,99 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 	h.handleMessage(mkMsg("18902", "", "dup", gmproto.MessageStatusType_OUTGOING_DELIVERED, 1300))
 	if m, _ := store.GetMessageByID("tmp_om_A"); m != nil {
 		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
+	}
+}
+
+type recordingGoogleCursorObserver struct {
+	readyCalls int
+	snapshots  []bridge.GoogleConversationBoundary
+	liveMsgs   []bridge.GoogleLiveMessageCandidate
+	gaps       []string
+}
+
+func (r *recordingGoogleCursorObserver) ObserveClientReady(_ any, conversations []bridge.GoogleConversationBoundary) {
+	r.readyCalls++
+	r.snapshots = append(r.snapshots, conversations...)
+}
+
+func (r *recordingGoogleCursorObserver) ObserveConversationSnapshot(snapshot bridge.GoogleConversationBoundary) {
+	r.snapshots = append(r.snapshots, snapshot)
+}
+
+func (r *recordingGoogleCursorObserver) ObserveLiveMessage(msg bridge.GoogleLiveMessageCandidate) {
+	r.liveMsgs = append(r.liveMsgs, msg)
+}
+
+func (r *recordingGoogleCursorObserver) ObserveRealtimeGap(_ any, reason string) {
+	r.gaps = append(r.gaps, reason)
+}
+
+func TestEventHandlerNotifiesGoogleReadCursorObserver(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	gm := &libgm.Client{}
+	obs := &recordingGoogleCursorObserver{}
+	h := &EventHandler{
+		Store:                    store,
+		Logger:                   zerolog.Nop(),
+		Client:                   &Client{GM: gm},
+		GoogleReadCursorObserver: obs,
+	}
+
+	h.Handle(&events.ClientReady{
+		Conversations: []*gmproto.Conversation{{
+			ConversationID:       "c1",
+			Unread:               false,
+			LatestMessageID:      "m0",
+			LastMessageTimestamp: 1000 * 1000,
+		}},
+	})
+	if obs.readyCalls != 1 || len(obs.snapshots) != 1 || obs.snapshots[0].LatestMessageID != "m0" || obs.snapshots[0].Client != gm {
+		t.Fatalf("ClientReady observer = %+v, want 1 snapshot for m0", obs)
+	}
+
+	// Old, outgoing, and empty-stub messages must NOT be observed as live incoming candidates.
+	h.Handle(&libgm.WrappedMessage{
+		IsOld: true,
+		Message: &gmproto.Message{
+			MessageID:      "m-old",
+			ConversationID: "c1",
+			Timestamp:      1100 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "old"}}}},
+		},
+	})
+	h.Handle(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "m-out",
+			ConversationID: "c1",
+			Timestamp:      1200 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "out"}}}},
+		},
+	})
+	h.Handle(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "m-live",
+			ConversationID: "c1",
+			Timestamp:      1300 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo:    []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "live"}}}},
+		},
+	})
+	if len(obs.liveMsgs) != 1 || obs.liveMsgs[0].RemoteMessageID != "m-live" || obs.liveMsgs[0].TimestampMS != 1300 {
+		t.Fatalf("liveMsgs = %+v, want only m-live", obs.liveMsgs)
+	}
+
+	h.Handle(&events.ListenRecovered{})
+	h.Handle(&events.PhoneRespondingAgain{})
+	if len(obs.gaps) != 2 {
+		t.Fatalf("gaps = %v, want 2 gap events", obs.gaps)
 	}
 }
