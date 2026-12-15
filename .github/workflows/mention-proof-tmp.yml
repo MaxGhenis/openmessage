@@ -1,0 +1,73 @@
+name: Mention proof (temporary)
+on:
+  push:
+    branches: ["test/om-signal-mention-proof*"]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Default node (the Go Test job uses this one)
+        run: node --version; node -e "require('node:sqlite')" && echo "NODE-SQLITE available" || echo "NODE-SQLITE missing"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: With the fix (must pass and not skip)
+        run: |
+          go test -count=1 -v -run "$TESTS" ./internal/db ./internal/importer ./internal/signallive | tee fix.log
+          for t in TestUpsertMessage_InsertAndUpdate TestSignalDesktopImportKeepsMentionFlags TestHandleReceiveOutputMergesMissingIncomingSignalEditAliasIntoRealMessage; do
+            grep -q -- "^--- PASS: $t" fix.log || { echo "PROBE $t did not pass"; exit 1; }
+          done
+          echo "PROBE fix passes"
+      - name: Broken versions (must fail)
+        run: |
+          cat > /tmp/break.py <<'PY'
+          import subprocess, sys
+          def swap(path, old, new):
+              text = open(path).read()
+              assert text.count(old) == 1, (text.count(old), old[:60])
+              open(path, "w").write(text.replace(old, new))
+          IMPORT = "internal/importer/signal_desktop.go"
+          EXPORT = "internal/importer/signal_desktop_export.cjs"
+          name = sys.argv[1]
+          if name == "main":
+              subprocess.run(["git", "checkout", "-q", "e76fc233838e0826ff023e19d8147fdf4697c35f", "--", IMPORT, EXPORT, "internal/db/messages.go", "internal/signallive/client.go"], check=True)
+          elif name == "desktop-only":
+              swap(IMPORT, "msg.MentionsMe = msg.MentionsMe || existing.MentionsMe", "_ = existing.MentionsMe")
+          elif name == "live-only":
+              swap(IMPORT, "msg.MentionsMe = msg.MentionsMe || existing.MentionsMe", "msg.MentionsMe = existing.MentionsMe")
+          elif name == "looks-up-desktops-id":
+              swap(IMPORT, "existing, _ := store.GetMessageByID(msg.MessageID)", "existing, _ := store.GetMessageByID(row.ID)")
+          elif name == "original-undoes-edit":
+              swap("internal/db/messages.go", "mentions_me=CASE WHEN messages.edited = 0 OR excluded.edited != 0 THEN excluded.mentions_me ELSE messages.mentions_me END", "mentions_me=excluded.mentions_me")
+          elif name == "edit-cannot-change-flag":
+              swap("internal/db/messages.go", "mentions_me=CASE WHEN messages.edited = 0 OR excluded.edited != 0 THEN", "mentions_me=CASE WHEN messages.edited = 0 THEN")
+          elif name == "malformed-value-fails-import":
+              swap(EXPORT, "m.mentionsMe IS 1 AS mentions_me", "COALESCE(m.mentionsMe, 0) AS mentions_me")
+          elif name == "late-original-keeps-mention":
+              swap("internal/signallive/client.go", "target.MentionsMe = placeholder.MentionsMe", "target.MentionsMe = target.MentionsMe || placeholder.MentionsMe")
+          else:
+              raise SystemExit("unknown " + name)
+          PY
+          bad=0
+          for v in main desktop-only live-only looks-up-desktops-id original-undoes-edit edit-cannot-change-flag malformed-value-fails-import late-original-keeps-mention; do
+            git checkout -q HEAD -- internal
+            python3 /tmp/break.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db ./internal/importer ./internal/signallive || { echo "PROBE $v DOES NOT BUILD"; bad=1; continue; }
+            if go test -count=1 -run "$TESTS" ./internal/db ./internal/importer ./internal/signallive > "/tmp/$v.log" 2>&1; then
+              echo "PROBE $v SURVIVED"; bad=1
+            else
+              echo "PROBE $v caught"; grep -E '_test.go:[0-9]+:' "/tmp/$v.log" | head -4
+            fi
+          done
+          exit $bad
+    env:
+      TESTS: '^(TestUpsertMessage_InsertAndUpdate|TestSignalDesktopImportKeepsMentionFlags|TestHandleReceiveOutputMergesMissingIncomingSignalEditAliasIntoRealMessage)$'
