@@ -13279,6 +13279,8 @@ body::after {
       transcript,
       transcriptModel,
       body: (message && message.Body) || '',
+      // Only while there's nothing to show, so a new status can't redraw a playing video.
+      downloading: !isFromMe && !message?.Body && !message?.MediaID && /DOWNLOADING/.test(message?.Status || ''),
       platform: sourcePlatformOf(message),
       showMixedSourceChips: !!context.showMixedSourceChips,
       isGroup: !!activeConvoIsGroup,
@@ -13612,7 +13614,10 @@ body::after {
       }
     }
     if (!content.body && !structural.mediaID) {
-      html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">Empty message</div>`;
+      const note = content.downloading
+        ? 'This message hasn’t downloaded yet. If it doesn’t arrive, check your phone.'
+        : 'Empty message';
+      html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">${note}</div>`;
     }
 
     const reactionsHTML = messageReactionsInnerHTML(message);

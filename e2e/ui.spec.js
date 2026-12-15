@@ -535,6 +535,61 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#chat-header-source')).toContainText('WhatsApp');
 });
 
+test('says a Google message is still downloading until its content arrives', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const at = Date.now();
+  const incoming = { ConversationID: threadID, Body: '', source_platform: 'sms', IsFromMe: false };
+  const download = { ...incoming, MessageID: 'google-auto-download', TimestampMS: at, Status: 'INCOMING_AUTO_DOWNLOADING' };
+  const manual = { ...incoming, MessageID: 'google-manual-download', TimestampMS: at + 1, Status: 'INCOMING_MANUAL_DOWNLOADING' };
+  const empty = { ...incoming, MessageID: 'google-empty', TimestampMS: at + 2, Status: 'INCOMING_COMPLETE' };
+  const clip = { ...download, MessageID: 'google-clip', TimestampMS: at + 3, MediaID: 'google-clip', MimeType: 'video/webm' };
+  const text = { ...download, MessageID: 'google-text', TimestampMS: at + 4, Body: 'The text came first' };
+  // A failed download with nothing in it is kept only when someone reacted to it.
+  const failed = { ...incoming, MessageID: 'google-failed', TimestampMS: at + 5, Status: 'INCOMING_DOWNLOAD_FAILED', Reactions: '[{"emoji":"👍","count":1}]' };
+  await page.route(/\/api\/media\/google-/, route => route.fulfill(
+    route.request().url().includes('google-clip')
+      ? { contentType: 'video/webm', body: tinyWebM }
+      : { contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="321" height="200"/>' },
+  ));
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: [failed, text, clip, empty, manual, download, ...await response.json()] });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  const body = id => page.locator(`#messages-area [data-msg-id="${id}"] .msg-body`);
+  for (const message of [download, manual]) {
+    await expect(body(message.MessageID)).toHaveText('This message hasn’t downloaded yet. If it doesn’t arrive, check your phone.');
+    await expect(body(message.MessageID)).toBeVisible();
+  }
+  for (const message of [empty, failed]) {
+    await expect(body(message.MessageID)).toHaveText('Empty message');
+  }
+  await expect(body(text.MessageID)).toHaveText('The text came first');
+  const video = page.locator(`#messages-area [data-msg-id="${clip.MessageID}"] video`);
+  await expect(video).toBeVisible();
+  await expect(body(clip.MessageID)).toHaveCount(0);
+  for (const drawn of [video, body(text.MessageID)]) {
+    await drawn.evaluate(el => { el.dataset.sameElement = 'yes'; });
+  }
+
+  // Google sends the content under the same ID, and the status may not change.
+  download.Body = 'The download finished';
+  Object.assign(manual, { MediaID: 'google-photo', MimeType: 'image/png' });
+  clip.Status = 'INCOMING_COMPLETE';
+  text.Status = 'INCOMING_COMPLETE';
+  await page.evaluate(id => window.__openMessageTestHooks.scheduleThreadRefresh(id), threadID);
+  await expect(body(download.MessageID)).toHaveText('The download finished');
+  const photo = page.locator(`#messages-area [data-msg-id="${manual.MessageID}"] .msg-media img`);
+  await expect.poll(() => photo.evaluate(el => el.naturalWidth)).toBe(321);
+  await expect(body(manual.MessageID)).toHaveCount(0);
+  // These two already had their content, so nothing redrew them.
+  for (const drawn of [video, body(text.MessageID)]) {
+    await expect(drawn).toHaveAttribute('data-same-element', 'yes');
+  }
+});
+
 test('opens the platforms screen from the empty-state onboarding CTA', async ({ page }) => {
   await page.route('**/api/status', async route => {
     await route.fulfill({
