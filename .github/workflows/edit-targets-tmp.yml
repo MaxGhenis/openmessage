@@ -1,0 +1,106 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-edit-targets-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestSignalEdit|TestSignalSendTimeIsNotAnEdit|TestSignalRecoveryReplay|TestSignalGroupEdit|TestStartupKeeps|TestASignalSendTime|TestSignalMessagesNamedBy|TestSignalDuplicateWouldBeDropped'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "send-time-counted-as-edit": [
+            "internal/signallive/client.go",
+            "\t// The row can keep the time it was stored with, but an edit names Signal's.\n",
+            "\tif messageTimestamp != timestamp {\n\t\teditTimes = append(editTimes, timestamp)\n\t}\n"
+           ],
+           "send-time-stored-as-edit": [
+            "internal/db/signal_edits.go",
+            "addSignalTimes(tx, \"signal_send_times\", m.MessageID, []int64{sentMS})",
+            "addSignalTimes(tx, \"signal_edit_times\", m.MessageID, []int64{sentMS})"
+           ],
+           "equal-edit-time-replaces": [
+            "internal/db/signal_edits.go",
+            "return slices.Max(editTimes) > slices.Max(stored), nil",
+            "return slices.Max(editTimes) >= slices.Max(stored), nil"
+           ],
+           "late-original-takes-only-latest-time": [
+            "internal/signallive/client.go",
+            "\treturn b.store.SignalEditTimes(placeholder.MessageID)\n",
+            "\ttimes, err := b.store.SignalEditTimes(placeholder.MessageID)\n\treturn times[:min(len(times), 1)], err\n"
+           ],
+           "rank-by-number-of-edits": [
+            "internal/db/signal_dedupe.go",
+            "` + signalLatestEdit + ` DESC",
+            "length(signal_edit_times) DESC"
+           ],
+           "rank-by-edit-time-text": [
+            "internal/db/signal_dedupe.go",
+            "` + signalLatestEdit + ` DESC",
+            "signal_edit_times DESC"
+           ],
+           "cleanup-drops-other-times": [
+            "internal/db/signal_dedupe.go",
+            "\tif err := keepSignalDuplicateTimes(tx); err != nil {\n\t\treturn err\n\t}\n",
+            ""
+           ],
+           "cleanup-drops-send-times": [
+            "internal/db/signal_dedupe.go",
+            "\t\tif err := addSignalTimes(tx, \"signal_send_times\", w.id, w.sends); err != nil {\n\t\t\treturn err\n\t\t}\n",
+            ""
+           ],
+           "replay-without-wal-lock": [
+            "internal/signallive/client.go",
+            "\tb.walMu.Lock()\n\tdefer b.walMu.Unlock()\n\tb.recoveryMu.Lock()\n\tdefer b.recoveryMu.Unlock()\n\n\traw, err := os.ReadFile(path)",
+            "\tb.recoveryMu.Lock()\n\tdefer b.recoveryMu.Unlock()\n\n\traw, err := os.ReadFile(path)"
+           ],
+           "edited-row-matches-a-send-by-text": [
+            "internal/signallive/client.go",
+            "\t\tif msg.Edited {\n\t\t\tcontinue\n\t\t}\n\t\ttrimmed := strings.TrimSpace(msg.Body)",
+            "\t\ttrimmed := strings.TrimSpace(msg.Body)"
+           ],
+           "authorless-edit-names-by-edit-time": [
+            "internal/signallive/client.go",
+            "\tif targetAuthor == \"\" {\n\t\t// Without an author, only",
+            "\tif false {\n\t\t// Without an author, only"
+           ],
+           "local-edit-returns-its-own-text": [
+            "internal/db/messages.go",
+            "\ttarget = stored\n",
+            "\ttarget.Body = newBody\n\ttarget.Edited = true\n\t_ = stored\n"
+           ],
+           "no-send-time-index": [
+            "internal/db/db.go",
+            "\ts.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_sends ON messages(conversation_id) WHERE signal_send_times != ''`)\n",
+            ""
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/db/ ./internal/signallive/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db/ ./internal/signallive/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/db/ ./internal/signallive/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
