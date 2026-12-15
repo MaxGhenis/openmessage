@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -35,15 +33,14 @@ type EventPublisher interface {
 // Blobs is retained in the wiring shape because v2blob references are owned by
 // that store, though projection itself needs only the attachment hash metadata.
 type Projector struct {
-	V2Store       *sqlite.Store
-	Outbox        *sqlite.OutboxRepository
-	Legacy        *db.Store
-	Blobs         *blob.BlobStore
-	Events        EventPublisher
-	Service       *messaging.MessageService
-	SignalAccount func() string
-	Logger        zerolog.Logger
-	Now           func() time.Time
+	V2Store *sqlite.Store
+	Outbox  *sqlite.OutboxRepository
+	Legacy  *db.Store
+	Blobs   *blob.BlobStore
+	Events  EventPublisher
+	Service *messaging.MessageService
+	Logger  zerolog.Logger
+	Now     func() time.Time
 }
 
 type projectorCursor struct {
@@ -279,11 +276,7 @@ func (p *Projector) projectMessageRow(
 		)
 	}
 
-	signalAccount := ""
-	if p.SignalAccount != nil {
-		signalAccount = strings.TrimSpace(p.SignalAccount())
-	}
-	legacyMessage, err := legacyProjection(row, message, signalAccount)
+	legacyMessage, err := legacyProjection(row, message)
 	if err != nil {
 		return err
 	}
@@ -318,7 +311,7 @@ func (p *Projector) projectMessageRow(
 	return nil
 }
 
-func legacyProjection(row sqlite.PendingRow, message sqlite.Message, signalAccount string) (*db.Message, error) {
+func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Message, error) {
 	resultRemoteID := ""
 	if row.ResultRemoteID != nil {
 		resultRemoteID = strings.TrimSpace(*row.ResultRemoteID)
@@ -346,19 +339,6 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message, signalAccou
 	case signalAccountID:
 		if resultRemoteID == "" {
 			return nil, fmt.Errorf("project confirmed outbox item %q: Signal remote id is missing", row.OutboxID)
-		}
-		// Signal identifies a sent message by the send timestamp returned by
-		// signal-cli (stored in resultRemoteID), not the outbox confirmation time.
-		if sentAtMS, parseErr := strconv.ParseInt(resultRemoteID, 10, 64); parseErr == nil && sentAtMS > 0 {
-			projected.TimestampMS = sentAtMS
-		}
-		if signalAccount != "" {
-			projected.SenderNumber = signalAccount
-			senderName := strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME"))
-			if senderName == "" {
-				senderName = "Me"
-			}
-			projected.SenderName = senderName
 		}
 		projected.MessageID = "signal:" + resultRemoteID
 		projected.Status = "sent"

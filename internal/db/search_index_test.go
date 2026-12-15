@@ -92,7 +92,7 @@ func signalDuplicateCount(t testing.TB, s *Store) int {
 // duplicate groups.
 type indexOp struct {
 	Kind, ID, Conv, Sender, Time, Body, Reactions, Platform int
-	IsFromMe, Edited                                        bool
+	Edited                                                  bool
 }
 
 const (
@@ -263,10 +263,9 @@ type signalDuplicateCase struct {
 }
 
 var (
-	storedSignalIDs     = []string{"signal:1", "signal:3", "signal:5", "signal:B", "signal:é", "signal:local:a"}
-	candidateSignalIDs  = []string{"signal:0", "signal:2", "signal:4", "signal:6", "signal:a", "signal:z", "signal:local:b"}
-	duplicateSenders    = []string{"", "+15550001", "+15550002"}
-	duplicateBodies     = []string{"", "[Photo]", "ab", "abc", "日本", "日本語語"}
+	storedSignalIDs     = []string{"signal:1", "signal:3", "signal:5", "signal:B", "signal:é"}
+	candidateSignalIDs  = []string{"signal:0", "signal:2", "signal:4", "signal:6", "signal:a", "signal:z"}
+	duplicateBodies     = []string{"", "ab", "abc", "日本", "日本語語"}
 	duplicateReactions  = []string{"", "x", "é", "xy", "日本語"}
 	duplicatePlatforms  = []string{"signal", "signal", "signal", "sms"}
 	duplicateTimestamps = []int64{0, 1000}
@@ -276,12 +275,11 @@ func (op indexOp) duplicateMessage(ids []string) *Message {
 	return &Message{
 		MessageID:      ids[op.ID%len(ids)],
 		ConversationID: indexOpConvs[op.Conv],
-		SenderNumber:   duplicateSenders[op.Sender%len(duplicateSenders)],
+		SenderNumber:   indexOpSenders[op.Sender],
 		Body:           duplicateBodies[op.Body%len(duplicateBodies)],
 		TimestampMS:    duplicateTimestamps[op.Time%len(duplicateTimestamps)],
 		Reactions:      duplicateReactions[op.Reactions%len(duplicateReactions)],
 		SourcePlatform: duplicatePlatforms[op.Platform%len(duplicatePlatforms)],
-		IsFromMe:       op.IsFromMe,
 		Edited:         op.Edited,
 	}
 }
@@ -289,15 +287,13 @@ func (op indexOp) duplicateMessage(ids []string) *Message {
 func (signalDuplicateCase) Generate(r *rand.Rand, _ int) reflect.Value {
 	randomOp := func() indexOp {
 		return indexOp{
-			ID: r.Intn(len(storedSignalIDs)), Conv: r.Intn(len(indexOpConvs)), Sender: r.Intn(len(duplicateSenders)),
+			ID: r.Intn(6), Conv: r.Intn(len(indexOpConvs)), Sender: r.Intn(len(indexOpSenders)),
 			Time: r.Intn(len(duplicateTimestamps)), Body: r.Intn(len(duplicateBodies)),
 			Reactions: r.Intn(len(duplicateReactions)), Platform: r.Intn(len(duplicatePlatforms)),
-			IsFromMe: r.Intn(2) == 1,
-			Edited:   r.Intn(2) == 1,
+			Edited: r.Intn(2) == 1,
 		}
 	}
 	c := signalDuplicateCase{Stored: make([]indexOp, r.Intn(9)), Candidate: randomOp()}
-	c.Candidate.ID = r.Intn(len(candidateSignalIDs))
 	for i := range c.Stored {
 		c.Stored[i] = randomOp()
 	}

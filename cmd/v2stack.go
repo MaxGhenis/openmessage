@@ -46,11 +46,10 @@ type v2Stack struct {
 	Sink     *ingest.Sink
 	Counters *ingest.Counters
 
-	outbox        *sqlite.OutboxRepository
-	worker        *ingest.Worker
-	signalAccount func() string
-	storePath     string
-	logger        zerolog.Logger
+	outbox    *sqlite.OutboxRepository
+	worker    *ingest.Worker
+	storePath string
+	logger    zerolog.Logger
 	// notifierFallbackInterval overrides the primary notifier's fallback
 	// period when positive; tests shorten it.
 	notifierFallbackInterval time.Duration
@@ -202,11 +201,6 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 			UpdatedAtMS: nowMS,
 		}); err != nil {
 			return fmt.Errorf("register v2 adapter %q: bootstrap account: %w", accountID, err)
-		}
-	}
-	if platform == bridge.PlatformSignal {
-		if accountProvider, ok := adapter.(interface{ Account() string }); ok {
-			s.signalAccount = accountProvider.Account
 		}
 	}
 	if err := s.Registry.Register(adapter); err != nil {
@@ -473,18 +467,14 @@ func (s *v2Stack) Start(
 		}
 	}()
 	if !v2Primary {
-		s.registerMu.Lock()
-		signalAccount := s.signalAccount
-		s.registerMu.Unlock()
 		projector := &v2wire.Projector{
-			V2Store:       s.Store,
-			Outbox:        s.outbox,
-			Legacy:        legacy,
-			Blobs:         s.Blobs,
-			Events:        events,
-			Service:       s.Service,
-			SignalAccount: signalAccount,
-			Logger:        s.logger,
+			V2Store: s.Store,
+			Outbox:  s.outbox,
+			Legacy:  legacy,
+			Blobs:   s.Blobs,
+			Events:  events,
+			Service: s.Service,
+			Logger:  s.logger,
 		}
 		go func() {
 			defer runWG.Done()

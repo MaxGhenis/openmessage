@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -1322,6 +1323,42 @@ func TestDrainReceiveWALReteesIngressReplay(t *testing.T) {
 	}
 	if len(messages) != 1 {
 		t.Fatalf("legacy messages after replay = %d, want one", len(messages))
+	}
+}
+
+func TestProcessReceiveLineTypingGroupIDFallback(t *testing.T) {
+	for _, tc := range []struct{ fields, want string }{
+		{"", "signal:+15551234567"},
+		{`"groupId":""`, "signal:+15551234567"},
+		{`"groupId":"fallback"`, "signal-group:fallback"},
+		{`"groupId":"fallback","groupInfo":{"groupId":"nested"}`, "signal-group:nested"},
+		{`"groupId":"fallback","groupInfo":{"groupId":" "}`, "signal-group:fallback"},
+		{`"groupInfo":{"groupId":"nested"}`, "signal-group:nested"},
+		{`"groupId":" ","groupInfo":{"groupId":""}`, "signal:+15551234567"},
+	} {
+		// A stop must reach the same thread as its start.
+		for _, action := range []struct {
+			name   string
+			typing bool
+		}{{"STARTED", true}, {"STOPPED", false}} {
+			var got []string
+			bridge := &Bridge{}
+			bridge.callbacks.OnTypingChange = func(conversationID, _, _ string, typing bool) {
+				got = append(got, fmt.Sprintf("%s typing=%v", conversationID, typing))
+			}
+			typing := `"action":"` + action.name + `"`
+			if tc.fields != "" {
+				typing += "," + tc.fields
+			}
+			line := `{"envelope":{"sourceNumber":"+15551234567","typingMessage":{` + typing + `}}}`
+			if ok, err := bridge.processReceiveLine("+15551230000", []byte(line), false); err != nil || !ok {
+				t.Fatalf("processReceiveLine() = %v, %v", ok, err)
+			}
+			// Exactly one event, in the group: never also in the sender's direct thread.
+			if want := fmt.Sprintf("%s typing=%v", tc.want, action.typing); len(got) != 1 || got[0] != want {
+				t.Errorf("%s with %s published %q, want only %q", action.name, tc.fields, got, want)
+			}
+		}
 	}
 }
 
@@ -2844,6 +2881,118 @@ func TestBridgeSendReactionTargetsNumericSignalIDTimestampAndAccount(t *testing.
 	}
 }
 
+func TestBridgeSendReactionKeepsStoredAuthorForOwnSignalRow(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := db.New(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const conversationID = "signal:+15551234567"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Friend",
+		LastMessageTS:  1700000005999,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Sent by an earlier linked account, which the row names as its sender. It
+	// stored confirmation time U (…5999), later than send time T (…0123).
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: conversationID,
+		SenderNumber:   "+15550009999",
+		Body:           "sent from the earlier account",
+		TimestampMS:    1700000005999,
+		IsFromMe:       true,
+		Status:         "sent",
+		SourcePlatform: "signal",
+		SourceID:       "1700000000123",
+	}); err != nil {
+		t.Fatalf("seed target message: %v", err)
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+		capturedParams = maps.Clone(params)
+		return json.RawMessage("{}"), nil
+	})
+
+	if err := bridge.SendReaction(conversationID, "signal:1700000000123", "❤️", "add"); err != nil {
+		t.Fatalf("SendReaction(): %v", err)
+	}
+	if got := capturedParams["targetAuthor"]; got != "+15550009999" {
+		t.Fatalf("targetAuthor = %#v, want the stored sender +15550009999", got)
+	}
+	if got := capturedParams["targetTimestamp"]; got != int64(1700000000123) {
+		t.Fatalf("targetTimestamp = %#v, want send time T 1700000000123", got)
+	}
+}
+
+func TestBridgeSendReactionRejectsSenderlessOwnRowWithoutSignalSendTime(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := db.New(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const conversationID = "signal:+15551234567"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Friend",
+		LastMessageTS:  1700000005999,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// A Desktop import made without its account: a local ID, no sender, and
+	// possibly the receipt time rather than the send time.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:local:0123456789abcdef",
+		ConversationID: conversationID,
+		Body:           "imported without an account",
+		TimestampMS:    1700000005999,
+		IsFromMe:       true,
+		Status:         "sent",
+		SourcePlatform: "signal",
+		SourceID:       "local:0123456789abcdef",
+	}); err != nil {
+		t.Fatalf("seed target message: %v", err)
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+	called := false
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		called = true
+		return json.RawMessage("{}"), nil
+	})
+
+	err = bridge.SendReaction(conversationID, "signal:local:0123456789abcdef", "❤️", "add")
+	if err == nil || !strings.Contains(err.Error(), "author is unavailable") {
+		t.Fatalf("SendReaction() error = %v, want the missing author named", err)
+	}
+	if called {
+		t.Fatal("SendReaction() reached signal-cli for a row with no known sender or send time")
+	}
+}
+
 func TestBridgeSendTextIncludesSignalQuoteArguments(t *testing.T) {
 	dataDir := t.TempDir()
 	store, err := db.New(filepath.Join(dataDir, "messages.db"))
@@ -3434,4 +3583,63 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met before timeout")
+}
+
+// TestBridgeSendReactionTargetsZeroTimeIncomingRowAsOnMain keeps main's
+// behaviour for an incoming row with no stored time: the reaction is sent with
+// the stored sender and time, not rejected.
+func TestBridgeSendReactionTargetsZeroTimeIncomingRowAsOnMain(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const conversationID = "signal:+15551234567"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Friend",
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: conversationID,
+		SenderNumber:   "+15551234567",
+		Body:           "incoming with no stored time",
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("seed target message: %v", err)
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage("{}"), nil
+	})
+
+	if err := bridge.SendReaction(conversationID, "signal:1700000000123", "👍", "add"); err != nil {
+		t.Fatalf("SendReaction(): %v", err)
+	}
+	wantParams := map[string]any{
+		"account":         "+15551230000",
+		"emoji":           "👍",
+		"targetAuthor":    "+15551234567",
+		"targetTimestamp": int64(0),
+		"recipients":      []string{"+15551234567"},
+	}
+	if capturedMethod != "sendReaction" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (sendReaction, %#v)", capturedMethod, capturedParams, wantParams)
+	}
 }

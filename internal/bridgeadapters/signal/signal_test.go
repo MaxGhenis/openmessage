@@ -2269,22 +2269,6 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_reply_target_missing")
 }
 
-func TestAdapterAccountTrimsConfiguredAddress(t *testing.T) {
-	var nilAdapter *Adapter
-	if got := nilAdapter.Account(); got != "" {
-		t.Fatalf("(*Adapter)(nil).Account() = %q, want empty", got)
-	}
-	if got := New("signal-primary", nil).Account(); got != "" {
-		t.Fatalf("New(..., nil).Account() = %q, want empty", got)
-	}
-	poller := newFakePoller()
-	poller.status = signallive.StatusSnapshot{Account: "  +15551230000  "}
-	adapter := &Adapter{accountID: "signal-primary", poller: poller}
-	if got := adapter.Account(); got != "+15551230000" {
-		t.Fatalf("adapter.Account() = %q, want +15551230000", got)
-	}
-}
-
 var (
 	_ poller                = (*fakePoller)(nil)
 	_ signallive.PollerRun  = (*fakePollerRun)(nil)

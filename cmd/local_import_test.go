@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 func TestLocalImportRunnerRespectsDisablePolicy(t *testing.T) {
 	tests := []struct {
 		name               string
+		goos               string // default darwin
 		envValue           string
 		sandboxed          bool
 		isDemo             bool
@@ -87,6 +89,16 @@ func TestLocalImportRunnerRespectsDisablePolicy(t *testing.T) {
 			wantIMessageCalls:  0,
 		},
 		{
+			name:               "linux never reads Signal Desktop by itself",
+			goos:               "linux",
+			wantStartInc:       true,
+			wantStartSigFull:   false,
+			wantWhatsAppCalls:  1,
+			wantSignalIncCalls: 0,
+			wantSignalFullCall: 0,
+			wantIMessageCalls:  1,
+		},
+		{
 			name:               "demo mode disables both incremental and full signal scan",
 			envValue:           "",
 			isDemo:             true,
@@ -99,8 +111,11 @@ func TestLocalImportRunnerRespectsDisablePolicy(t *testing.T) {
 		},
 	}
 
+	originalGOOS := runtimeGOOS
+	t.Cleanup(func() { runtimeGOOS = originalGOOS })
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			runtimeGOOS = func() string { return cmp.Or(tt.goos, "darwin") }
 			var waCalls, sigIncCalls, sigFullCalls, imsgCalls, publishes int
 			runner := &localImportRunner{
 				policy:            app.ParseLocalImportPolicy(tt.envValue),

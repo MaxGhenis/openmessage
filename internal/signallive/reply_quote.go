@@ -172,7 +172,9 @@ func legacySignalOutgoingTimestamp(target *db.Message) (int64, string, bool) {
 		return 0, "", false
 	}
 	rawID, ok := strings.CutPrefix(strings.TrimSpace(target.MessageID), "signal:")
-	if !ok {
+	if !ok || rawID != strings.TrimSpace(rawID) {
+		// Writers format "signal:<T>" with no spaces; anything else is not a
+		// send time.
 		return 0, "", false
 	}
 	ts, ok := signalTimestampID(rawID)
@@ -202,7 +204,6 @@ func legacyReplyTarget(target *db.Message) ReplyTarget {
 	return ReplyTarget{
 		RemoteID:       remoteID,
 		AuthorID:       authorID,
-		Outgoing:       target.IsFromMe,
 		SentAt:         sentAt,
 		Text:           target.Body,
 		HasAttachment:  target.MediaID != "",

@@ -335,8 +335,12 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	if conversationID == "" {
 		return
 	}
-	senderNumber := strings.TrimSpace(evt.GetUser().GetNumber())
-	senderName := h.typingSenderName(conversationID, senderNumber)
+	senderNumber := evt.GetUser().GetNumber()
+	senderName, isMe := h.typingSender(conversationID, senderNumber)
+	if isMe {
+		return
+	}
+	senderNumber = strings.TrimSpace(senderNumber)
 	typing := evt.GetType() == gmproto.TypingTypes_STARTED_TYPING
 	h.Logger.Debug().
 		Str("conv_id", conversationID).
@@ -346,10 +350,10 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	h.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
-func (h *EventHandler) typingSenderName(conversationID, senderNumber string) string {
+func (h *EventHandler) typingSender(conversationID, senderNumber string) (name string, isMe bool) {
 	conv, err := h.Store.GetConversation(conversationID)
 	if err != nil || conv == nil {
-		return ""
+		return "", false
 	}
 
 	type participant struct {
@@ -361,19 +365,16 @@ func (h *EventHandler) typingSenderName(conversationID, senderNumber string) str
 	if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
 		normalizedSender := normalizeTypingParticipant(senderNumber)
 		for _, participant := range participants {
-			if participant.IsMe {
-				continue
-			}
 			if normalizedSender != "" && normalizeTypingParticipant(participant.Number) == normalizedSender {
-				return strings.TrimSpace(participant.Name)
+				return strings.TrimSpace(participant.Name), participant.IsMe
 			}
 		}
 	}
 
 	if !conv.IsGroup {
-		return strings.TrimSpace(conv.Name)
+		return strings.TrimSpace(conv.Name), false
 	}
-	return ""
+	return "", false
 }
 
 func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bool {
@@ -390,13 +391,11 @@ func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bo
 	return body != "" && strings.HasSuffix(body, "from phone")
 }
 
+// Keep the international prefix distinct from a national number with the same digits.
+var typingNumberFormat = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "")
+
 func normalizeTypingParticipant(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	replacer := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "")
-	return replacer.Replace(value)
+	return typingNumberFormat.Replace(strings.TrimSpace(value))
 }
 
 func (h *EventHandler) handleAuthRefresh() {

@@ -76,23 +76,13 @@ func isTruncatedQuote(quoted string) bool {
 	return strings.HasSuffix(q, "…") || strings.HasSuffix(q, "...")
 }
 
-func isTapbackPlatform(platform string) bool {
-	switch strings.TrimSpace(platform) {
-	case "", "sms", "imessage":
-		return true
-	default:
-		return false
-	}
-}
-
 // ApplyTapback detects whether m is a tapback and, if so, applies it as an
 // emoji reaction on the message it refers to (instead of a standalone text).
 // It returns true when handled — the caller should then NOT store m as a
 // regular message. It returns false (so the caller stores m normally) when m
-// isn't a tapback, belongs to a platform with native reactions, or no matching
-// target message can be found.
+// isn't a tapback or no matching target message can be found.
 func (s *Store) ApplyTapback(m *Message) (bool, error) {
-	if m == nil || !isTapbackPlatform(m.SourcePlatform) {
+	if m == nil {
 		return false, nil
 	}
 	tb, ok := ParseTapback(m.Body)
@@ -234,19 +224,16 @@ func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool
 	return string(b), true, nil
 }
 
-// RepairTapbacks converts already-stored SMS/iMessage tapback text messages
-// into reactions on their referenced messages and removes the standalone
-// tapback rows. Platforms with native reactions (Signal, WhatsApp, etc.) are
-// excluded so literal texts such as `Loved "..."` are never deleted. Returns
+// RepairTapbacks converts already-stored tapback text messages into reactions
+// on their referenced messages and removes the standalone tapback rows. Returns
 // the number converted.
 func (s *Store) RepairTapbacks() (int, error) {
 	rows, err := s.db.Query(`
 		SELECT message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, is_from_me
 		FROM messages
-		WHERE source_platform IN ('', 'sms', 'imessage')
-		   AND (body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
-		        OR body LIKE 'Laughed at %' OR body LIKE 'Emphasized %' OR body LIKE 'Questioned %'
-		        OR body LIKE 'Removed a %' OR body LIKE 'Reacted %')
+		WHERE body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
+		   OR body LIKE 'Laughed at %' OR body LIKE 'Emphasized %' OR body LIKE 'Questioned %'
+		   OR body LIKE 'Removed a %' OR body LIKE 'Reacted %'
 	`)
 	if err != nil {
 		return 0, err

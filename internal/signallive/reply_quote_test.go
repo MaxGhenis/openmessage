@@ -561,3 +561,52 @@ func TestLegacyQuoteTargetsNumericSignalIDTimestamp(t *testing.T) {
 		t.Fatalf("signalQuoteArgs(incoming) = %q, %v; want %q", gotIn, err, want)
 	}
 }
+
+func TestLegacySignalOutgoingTimestampNeedsAnExactNumericID(t *testing.T) {
+	tests := []struct {
+		id     string
+		fromMe bool
+		want   int64
+		ok     bool
+	}{
+		{"signal:1700000000123", true, 1700000000123, true},
+		{" signal:1700000000123 ", true, 1700000000123, true},
+		{"signal: 1700000000123", true, 0, false},
+		{"signal:1700000000123 x", true, 0, false},
+		{"signal:local:abc", true, 0, false},
+		{"signal:0", true, 0, false},
+		{"signal:1700000000123", false, 0, false},
+	}
+	for _, tt := range tests {
+		got, _, ok := legacySignalOutgoingTimestamp(&db.Message{MessageID: tt.id, IsFromMe: tt.fromMe})
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("legacySignalOutgoingTimestamp(%q, fromMe=%v) = %d, %v; want %d, %v", tt.id, tt.fromMe, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+// TestLegacyQuoteOfZeroTimeNumericRowFailsAsOnMain keeps main's rule that a
+// legacy row with no stored time can't be quoted, even when its ID carries T.
+func TestLegacyQuoteOfZeroTimeNumericRowFailsAsOnMain(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: "signal:+15551234567",
+		Body:           "stored with no time",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000000123",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	bridge := &Bridge{account: replyQuoteTestAccount, connected: true, store: store, logger: zerolog.Nop()}
+	got, err := bridge.signalQuoteArgs("signal:1700000000123", replyQuoteTestAccount)
+	if err == nil || !strings.Contains(err.Error(), "timestamp is unavailable") {
+		t.Fatalf("signalQuoteArgs() = %q, %v; want the missing timestamp named", got, err)
+	}
+}
