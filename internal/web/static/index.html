@@ -3196,7 +3196,7 @@ body::after {
 }
 
 .app {
-  grid-template-columns: var(--sidebar-width, 336px) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, min(390px, 50vw)) minmax(0, 1fr);
   width: 100%;
   max-width: none;
   height: calc(100vh - 24px);
@@ -3220,7 +3220,7 @@ body::after {
 .sidebar-resizer {
   position: absolute;
   top: 0;
-  right: 0;
+  left: 0;
   bottom: 0;
   width: 6px;
   z-index: 20;
@@ -3232,7 +3232,7 @@ body::after {
   content: '';
   position: absolute;
   top: 0;
-  right: 0;
+  left: 0;
   bottom: 0;
   width: 2px;
   background: transparent;
@@ -3266,7 +3266,7 @@ body.sidebar-resizing {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
@@ -3419,19 +3419,20 @@ body.sidebar-resizing {
 /* ─── Tab bar (Recent / Archive / custom / +) ─── */
 .sidebar-tabs-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
+  gap: 8px;
   padding: 0 20px 8px;
 }
 
 .sidebar-tabs {
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
   flex: 1 1 auto;
-  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+
+.sidebar-tabs::-webkit-scrollbar { display: none; }
 
 .sidebar-tab {
   flex: 0 0 auto;
@@ -3841,9 +3842,14 @@ body.sidebar-resizing {
 
 .sidebar-source-filters {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px 8px;
+  gap: 8px;
   padding: 0 20px 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sidebar-source-filters::-webkit-scrollbar {
+  display: none;
 }
 
 .source-filter-btn {
@@ -6362,7 +6368,6 @@ body.sidebar-resizing {
         <button class="bulk-btn" id="bulk-cancel-btn" type="button">Cancel</button>
       </div>
     </div>
-    <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
     <div class="sidebar-source-filters" id="sidebar-source-filters"></div>
     <div class="conversation-list" id="conversation-list"></div>
 
@@ -6531,6 +6536,7 @@ body.sidebar-resizing {
 
   <!-- Right Pane -->
   <div class="chat-pane" id="chat-pane">
+    <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
     <div class="connection-banner" id="connection-banner">
       <span class="connection-banner-copy" id="connection-banner-copy">Not connected to Google Messages</span>
       <button class="connection-banner-action" id="connection-banner-action" type="button">Reconnect</button>
@@ -21344,7 +21350,7 @@ body.sidebar-resizing {
     });
   }
 
-  const SIDEBAR_DEFAULT_WIDTH = 336;
+  const SIDEBAR_DEFAULT_WIDTH = 390;
   const SIDEBAR_MIN_WIDTH = 260;
   const SIDEBAR_MAX_WIDTH = 560;
   const SIDEBAR_WIDTH_STORAGE_KEY = 'openmessage:sidebar-width';
@@ -21355,9 +21361,14 @@ body.sidebar-resizing {
     return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, halfViewport));
   }
 
+  function defaultSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_DEFAULT_WIDTH, halfViewport));
+  }
+
   function clampSidebarWidth(width) {
     const numeric = Number(width);
-    if (!Number.isFinite(numeric)) return SIDEBAR_DEFAULT_WIDTH;
+    if (!Number.isFinite(numeric)) return defaultSidebarWidth();
     return Math.round(Math.min(maxSidebarWidth(), Math.max(SIDEBAR_MIN_WIDTH, numeric)));
   }
 
@@ -21389,7 +21400,7 @@ body.sidebar-resizing {
       if ($sidebarResizer) {
         $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
         $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
-        $sidebarResizer.setAttribute('aria-valuenow', String(SIDEBAR_DEFAULT_WIDTH));
+        $sidebarResizer.setAttribute('aria-valuenow', String(defaultSidebarWidth()));
       }
       return;
     }
@@ -21429,8 +21440,12 @@ body.sidebar-resizing {
           $sidebarResizer.releasePointerCapture(pointerId);
         }
       } catch {}
-      if (persist && moved && Number.isFinite(currentWidth)) {
-        writeStoredSidebarWidth(currentWidth);
+      if (persist) {
+        if (moved && Number.isFinite(currentWidth)) {
+          writeStoredSidebarWidth(currentWidth);
+        }
+      } else {
+        applySidebarWidth(readStoredSidebarWidth());
       }
     };
 
@@ -21438,7 +21453,7 @@ body.sidebar-resizing {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (window.matchMedia('(max-width: 768px)').matches) return;
       e.preventDefault();
-      const startWidth = $sidebar.getBoundingClientRect().width || SIDEBAR_DEFAULT_WIDTH;
+      const startWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
       activeSidebarResize = {
         pointerId: e.pointerId,
         startX: e.clientX,
@@ -21485,7 +21500,7 @@ body.sidebar-resizing {
 
     $sidebarResizer.addEventListener('keydown', (e) => {
       if (window.matchMedia('(max-width: 768px)').matches) return;
-      const currentWidth = $sidebar.getBoundingClientRect().width || SIDEBAR_DEFAULT_WIDTH;
+      const currentWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
       let nextWidth = null;
       if (e.key === 'ArrowLeft') {
         nextWidth = clampSidebarWidth(currentWidth - 16);
