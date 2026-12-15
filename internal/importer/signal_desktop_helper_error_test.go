@@ -1,3 +1,5 @@
+//go:build unix
+
 package importer
 
 import (
@@ -117,7 +119,7 @@ func TestSignalDesktopUndecodableExportKeepsBodiesOutOfError(t *testing.T) {
 			importer, store := newSignalDesktopHelperRun(t, "")
 			original := runSignalDesktopHelper
 			t.Cleanup(func() { runSignalDesktopHelper = original })
-			runSignalDesktopHelper = func(context.Context, string, string, ...string) ([]byte, error) {
+			runSignalDesktopHelper = func(context.Context, string, string, string, ...string) ([]byte, error) {
 				return []byte(stdout), nil
 			}
 
