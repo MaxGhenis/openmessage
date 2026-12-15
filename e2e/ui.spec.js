@@ -4787,6 +4787,140 @@ test('shows and clears a typing indicator from live typing events', async ({ pag
   await expect(page.locator('#chat-header-status')).not.toHaveText('Typing...');
 });
 
+async function startPicnicTyping(page, request, senderName = 'Mia') {
+  // Keep real SSE delivery and capture the live source for the error test.
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args);
+        window.__typingStream = this;
+      }
+    };
+  });
+  await page.reload();
+  await openConversation(page, 'Dolores Park Picnic');
+  await page.waitForFunction(() => window.__typingStream?.readyState === EventSource.OPEN);
+
+  const status = page.locator('#chat-header-status');
+  await expect(status).toHaveText('12 members');
+  const fontFamily = await status.evaluate(el => getComputedStyle(el).fontFamily);
+  const startedAt = Date.now();
+  await expect(await request.post('/_e2e/typing', {
+    data: { conversation_id: 'wa4', sender_name: senderName, sender_number: '+12025550112', typing: true },
+  })).toBeOK();
+  await expect(status).toHaveText(`${senderName} is typing...`);
+  return { status, startedAt, fontFamily };
+}
+
+// The pulse runs and changes the color; a renamed or missing @keyframes leaves only the property.
+async function expectTypingPulse(status) {
+  const colors = await status.evaluate(el => {
+    const pulses = el.getAnimations().filter(a => a.animationName === 'typing-pulse' && a.playState === 'running');
+    if (pulses.length !== 1) return null;
+    const [pulse] = pulses;
+    const duration = pulse.effect.getComputedTiming().duration;
+    // Seek without pause() or play(), which would take the animation out of CSS control.
+    const resume = pulse.currentTime;
+    pulse.currentTime = 0;
+    const start = getComputedStyle(el).color;
+    pulse.currentTime = duration / 2;
+    const middle = getComputedStyle(el).color;
+    pulse.currentTime = resume;
+    return { duration, start, middle };
+  });
+  expect(colors).not.toBeNull();
+  expect(colors.duration).toBeGreaterThan(0);
+  expect(colors.middle).not.toBe(colors.start);
+}
+
+test('pulses the typing indicator without resizing or clipping the header status', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status, fontFamily } = await startPicnicTyping(page, request, 'a1a98e48-12ae-4d75-8b0c-30440f199cb3');
+  await expect(status).toBeVisible();
+  await expect(status).toHaveCSS('font-size', '10px');
+  await expect(status).toHaveCSS('font-family', fontFamily);
+  await expect(status).toHaveCSS('max-width', 'none');
+  await expect(status).toHaveCSS('clip-path', 'none');
+  await expectTypingPulse(status);
+  // The typing state may only recolor and pulse: the same text without the class lays out identically.
+  const box = () => status.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {
+      width: r.width, height: r.height,
+      scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+      scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+    };
+  });
+  const typingBox = await box();
+  // The whole "is typing..." text fits on one visible line: nothing is clipped at desktop width.
+  expect(typingBox.scrollWidth).toBeLessThanOrEqual(typingBox.clientWidth);
+  expect(typingBox.scrollHeight).toBeLessThanOrEqual(typingBox.clientHeight);
+  // No ancestor clips it, and the text is a single line.
+  await expect(status).toBeInViewport({ ratio: 1 });
+  const lineTops = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return new Set(Array.from(range.getClientRects(), r => Math.round(r.top))).size;
+  });
+  expect(lineTops).toBe(1);
+  // No header control covers any of the text, so the "is typing..." suffix is readable.
+  // The search box is the opaque wrapper with its icon, not the transparent input inside it.
+  const covered = await status.evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const text = Array.from(range.getClientRects());
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, .chat-header-tools .thread-search-input-wrap')).filter(control => {
+      const r = control.getBoundingClientRect();
+      return r.width > 0 && text.some(t => t.right > r.left && t.left < r.right && t.bottom > r.top && t.top < r.bottom);
+    }).map(control => control.id || control.className);
+  });
+  expect(covered).toEqual([]);
+  await status.evaluate(el => el.classList.remove('typing'));
+  expect(typingBox).toEqual(await box());
+  await status.evaluate(el => el.classList.add('typing'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(status).toHaveCSS('animation-name', 'none');
+  expect(await status.evaluate(el => el.getAnimations().filter(a => a.animationName === 'typing-pulse').length)).toBe(0);
+  await expect(status).toHaveClass(/\btyping\b/);
+});
+
+test('keeps header buttons clickable while a long typing status pulses over them', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { status } = await startPicnicTyping(page, request, 'W'.repeat(160));
+  await expectTypingPulse(status);
+  // The overflowing status must stay under every header control it crosses, as on main.
+  // Hit-test the search input itself: its wrapper is a plain div that cannot take focus.
+  const hits = await page.evaluate(() => {
+    const s = document.getElementById('chat-header-status').getBoundingClientRect();
+    return Array.from(document.querySelectorAll('.chat-header-tools .chat-header-action-btn, #thread-search-input')).flatMap(el => {
+      const r = el.getBoundingClientRect();
+      const left = Math.max(r.left, s.left), right = Math.min(r.right, s.right);
+      const top = Math.max(r.top, s.top), bottom = Math.min(r.bottom, s.bottom);
+      if (right - left < 2 || bottom - top < 2) return [];
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      return [{ id: el.id || el.className, actionButton: el.matches('.chat-header-action-btn'), onTop: el === hit || el.contains(hit) }];
+    });
+  });
+  expect(hits.filter(h => h.actionButton).length).toBeGreaterThan(0);
+  expect(hits.filter(h => !h.onTop)).toEqual([]);
+});
+
+// A dropped connection errors while the browser reconnects (CONNECTING); a refused one errors CLOSED.
+for (const state of ['CONNECTING', 'CLOSED']) {
+  test(`clears typing immediately when the event stream errors while ${state}`, async ({ page, request }) => {
+    const { status, startedAt } = await startPicnicTyping(page, request);
+    await page.evaluate(state => {
+      const stream = window.__typingStream;
+      if (state === 'CLOSED') stream.close();
+      else Object.defineProperty(stream, 'readyState', { configurable: true, get: () => EventSource.CONNECTING });
+      stream.dispatchEvent(new Event('error'));
+    }, state);
+    await expect(status).toHaveText('12 members', { timeout: 1000 });
+    // An idle timeout at six seconds must never pass as a live clear.
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  });
+}
+
 test('shows a desktop notification for an unseen inbound message when enabled', async ({ page, request }) => {
   const inbound = `Notification inbound ${Date.now()}`;
 
@@ -5594,284 +5728,6 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
 
-test('shows an acknowledged legacy text without retry until its canonical echo arrives', async ({ page }) => {
-  const body = 'Acknowledged legacy fixture';
-  const thread = 'conv1';
-  const pendingID = 'tmp_acknowledged_fixture';
-  let pending = true;
-  const sentAt = Date.now();
-  await page.route(`**/api/conversations/*/messages?*`, async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    const query = new URL(route.request().url()).searchParams;
-    if (query.has('include_pending')) {
-      rows.unshift({
-        MessageID: pending ? pendingID : 'google-canonical-fixture',
-        ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
-        Status: pending ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED',
-        acknowledged_pending: pending,
-      });
-    }
-    await route.fulfill({ response, json: rows });
-  });
-  await openConversation(page, 'Sarah Chen');
-  const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
-  await expect(bubble).toHaveCount(1);
-  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
-  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
-  await expect(bubble.locator('button.action-forward')).toBeDisabled();
-
-  pending = false;
-  const refresh = await page.request.post('/_e2e/messages', {
-    data: { conversation_id: thread, body: 'Trigger a thread refresh' },
-  });
-  // The e2e message injector publishes the same event the live sync emits.
-  expect(refresh.ok()).toBeTruthy();
-  await expect(bubble.getByTitle('Delivered')).toBeVisible({ timeout: 15000 });
-  await expect(bubble).toHaveCount(1);
-});
-
-test('removes a failed local retry when the server acknowledges the same send ID', async ({ page }) => {
-  const body = 'Lost response fixture';
-  const sentAt = Date.now();
-  const thread = await conversationIDNamed(page, 'Sarah Chen');
-  const id = 'queued-lost-response';
-  const storageKey = 'openmessage.pendingSends.v1';
-  let acknowledged = false;
-  // Persist the exact queue state left when the POST response was truncated.
-  await page.evaluate(({ storageKey, id, body, sentAt, thread }) => {
-    localStorage.setItem(storageKey, JSON.stringify([{
-      id, body, type: 'text', platform: 'sms', conversation_id: thread,
-      status: 'failed', timestamp_ms: sentAt, last_error: 'Unexpected end of JSON input',
-    }]));
-  }, { storageKey, id, body, sentAt, thread });
-  await page.reload();
-  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    if (acknowledged) rows.unshift({
-      MessageID: id, ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
-      Status: 'GOOGLE_ACK_PENDING', acknowledged_pending: true,
-    });
-    await route.fulfill({ response, json: rows });
-  });
-  await openConversation(page, 'Sarah Chen');
-  const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
-  await expect(bubble.locator('.msg-retry-send')).toBeVisible();
-  acknowledged = true;
-  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
-  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
-  await expect(bubble).toHaveCount(1);
-  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), storageKey)).toEqual([]);
-  await page.reload();
-  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
-  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
-});
-
-test('ignores a delayed pending refresh after displaying the canonical echo', async ({ page }) => {
-  const body = 'Out-of-order refresh fixture';
-  const sentAt = Date.now();
-  const thread = await conversationIDNamed(page, 'Sarah Chen');
-  let mode = 'baseline';
-  let releaseOld;
-  let oldStarted;
-  const waitForOld = new Promise(resolve => { oldStarted = resolve; });
-  const oldResponse = new Promise(resolve => { releaseOld = resolve; });
-  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
-    const captured = mode;
-    const response = await route.fetch();
-    const rows = await response.json();
-    if (captured !== 'baseline') {
-      const pending = captured === 'hold';
-      rows.unshift({
-        MessageID: pending ? 'tmp_late_fixture' : 'canonical_late_fixture',
-        ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
-        Status: pending ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED', acknowledged_pending: pending,
-      });
-      if (pending) {
-        oldStarted();
-        await oldResponse;
-      }
-    }
-    await route.fulfill({ response, json: rows });
-  });
-  await openConversation(page, 'Sarah Chen');
-  await page.locator('#messages-area .msg').first().waitFor();
-  mode = 'hold';
-  const first = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  await waitForOld;
-  try {
-    mode = 'canonical';
-    await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-    const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
-    await expect(bubble.getByTitle('Delivered')).toBeVisible();
-    releaseOld();
-    await first;
-    await expect(bubble).toHaveCount(1);
-    await expect(bubble.getByTitle('Delivered')).toBeVisible();
-  } finally {
-    releaseOld();
-  }
-});
-
-test('renders the first completed refresh while newer fallback polls are in flight', async ({ page }) => {
-  const body = 'Slow fallback poll fixture';
-  const thread = await conversationIDNamed(page, 'Sarah Chen');
-  let intercept = false;
-  let count = 0;
-  let release;
-  let reached;
-  const twoStarted = new Promise(resolve => { reached = resolve; });
-  const newerPending = new Promise(resolve => { release = resolve; });
-  let firstRelease;
-  const olderPending = new Promise(resolve => { firstRelease = resolve; });
-  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
-    if (!intercept) return route.continue();
-    const n = ++count;
-    if (n >= 2) reached();
-    const response = await route.fetch();
-    const rows = await response.json();
-    if (n === 1) {
-      await olderPending;
-      rows.unshift({ MessageID: 'canonical_poll_fixture', ConversationID: thread, Body: body,
-        IsFromMe: true, TimestampMS: Date.now(), Status: 'OUTGOING_DELIVERED' });
-    } else {
-      await newerPending;
-    }
-    await route.fulfill({ response, json: rows });
-  });
-  await openConversation(page, 'Sarah Chen');
-  await page.locator('#messages-area .msg').first().waitFor();
-  intercept = true;
-  const first = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  const second = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  try {
-    await twoStarted;
-    firstRelease();
-    await first;
-    await expect(page.locator('#messages-area .msg').filter({ hasText: body })).toBeVisible();
-  } finally {
-    firstRelease();
-    release();
-    await Promise.all([first, second]);
-  }
-});
-
-test('keeps edited draft and explains local save failure when draft send returns 202', async ({ page }) => {
-  const thread = await conversationIDNamed(page, 'Sarah Chen');
-  const draftID = 'draft-202-fixture';
-  const editedBody = 'Edited draft text that must survive 202';
-  await page.route(`**/api/drafts?*`, async route => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      json: [{ DraftID: draftID, ConversationID: thread, Body: 'Original draft text', CreatedAt: Date.now() }],
-    });
-  });
-  await page.route('**/api/drafts/send', async route => {
-    await route.fulfill({
-      status: 202,
-      contentType: 'application/json',
-      json: {
-        message_id: 'tmp_om_202',
-        status: 'SENT_LOCAL_STORE_FAILED',
-        success: true,
-        warning: 'message sent remotely but failed to update local store: disk full',
-      },
-    });
-  });
-  await openConversation(page, 'Sarah Chen');
-  const banner = page.locator(`.draft-banner[data-draft-id="${draftID}"]`);
-  await expect(banner).toBeVisible();
-  const textarea = banner.locator('.draft-text');
-  await textarea.fill(editedBody);
-  await banner.locator('button').filter({ hasText: /^Send$/ }).click();
-  await expect(banner).toBeVisible();
-  await expect(textarea).toHaveValue(editedBody);
-  const feedback = page.locator('#thread-feedback');
-  await expect(feedback).toBeVisible();
-  await expect(feedback).toContainText(/Google accepted/i);
-  await expect(feedback).toContainText(/saving it locally failed/i);
-  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  await expect(textarea).toHaveValue(editedBody);
-});
-
-test('schedules another read when overlapping old-daemon response commits before new daemon', async ({ page }) => {
-  await installControlledEventStream(page);
-  await page.goto('/');
-  const thread = await conversationIDNamed(page, 'Sarah Chen');
-  let phase = 'baseline';
-  let callCount = 0;
-  let releaseOld;
-  let releaseNew;
-  let bothStarted;
-  const waitBoth = new Promise(resolve => { bothStarted = resolve; });
-  const holdOld = new Promise(resolve => { releaseOld = resolve; });
-  const holdNew = new Promise(resolve => { releaseNew = resolve; });
-  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    if (phase === 'baseline') {
-      await route.fulfill({
-        status: 200,
-        headers: { ...response.headers(), 'x-openmessage-thread-epoch': 'epoch-0', 'x-openmessage-thread-snapshot': '1' },
-        json: rows,
-      });
-      return;
-    }
-    const n = ++callCount;
-    if (n === 1) {
-      await holdOld;
-      rows.unshift({
-        MessageID: 'old-daemon-msg', ConversationID: thread, Body: 'Old daemon stale body',
-        IsFromMe: true, TimestampMS: Date.now(), Status: 'OUTGOING_SENDING',
-      });
-      await route.fulfill({
-        status: 200,
-        headers: { ...response.headers(), 'x-openmessage-thread-epoch': 'epoch-old', 'x-openmessage-thread-snapshot': '5' },
-        json: rows,
-      });
-      return;
-    }
-    if (n === 2) {
-      bothStarted();
-      await holdNew;
-    }
-    rows.unshift({
-      MessageID: 'new-daemon-msg', ConversationID: thread, Body: 'New daemon fresh body',
-      IsFromMe: true, TimestampMS: Date.now() + 1000, Status: 'OUTGOING_DELIVERED',
-    });
-    await route.fulfill({
-      status: 200,
-      headers: { ...response.headers(), 'x-openmessage-thread-epoch': 'epoch-new', 'x-openmessage-thread-snapshot': '1' },
-      json: rows,
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  await page.locator('#messages-area .msg').first().waitFor();
-  phase = 'restart';
-  const reqOld = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  const reqNew = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  try {
-    await waitBoth;
-    // Commit old daemon's overlapping response first, then let new daemon's response arrive.
-    releaseOld();
-    await reqOld;
-    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Old daemon stale body' })).toBeVisible();
-    releaseNew();
-    await reqNew;
-    // The rejected new-daemon response must schedule a follow-up read that commits the fresh body.
-    await expect(page.locator('#messages-area .msg').filter({ hasText: 'New daemon fresh body' })).toBeVisible({ timeout: 10000 });
-    expect(callCount).toBeGreaterThanOrEqual(3);
-  } finally {
-    releaseOld();
-    releaseNew();
-    await Promise.all([reqOld, reqNew]);
-  }
-});
-
 // installControlledEventStream gives the page a healthy event stream that carries
 // only what the test emits, so the app refetches when the test says so and never
 // because the server published something. The app also refetches when the browser
@@ -5935,6 +5791,7 @@ async function emitStreamEvent(page, type, payload = {}) {
     handlers.forEach(fn => fn({ data: JSON.stringify(payload) }));
   }, { type, payload });
 }
+
 async function useLegacyPrimaryMode(page) {
   await page.route('**/api/status', async route => {
     try {
@@ -12986,71 +12843,6 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
 
-test('does not resurrect a receipt from a later request with an older server snapshot', async ({page}) => {
-  const id = await conversationIDNamed(page, 'Sarah Chen');
-  const body = 'Server snapshot ordering fixture';
-  const sentAt = Date.now();
-  let state = 'canonical';
-  let staleServed = false;
-  await page.route(`**/api/conversations/${id}/messages?*`, async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    const stale = state === 'stale';
-    rows.unshift({MessageID: stale ? 'tmp_snapshot_fixture' : 'canon_snapshot_fixture',
-      ConversationID: id, Body: body, IsFromMe: true, TimestampMS: sentAt,
-      Status: stale ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED', acknowledged_pending: stale});
-    await route.fulfill({response, json: rows, headers: {...response.headers(),
-      'x-openmessage-thread-snapshot': stale ? '100' : '200'}});
-    if (stale) staleServed = true;
-  });
-  await openConversation(page, 'Sarah Chen');
-  const bubbles = page.locator('#messages-area .msg').filter({hasText: body});
-  await expect(bubbles.getByTitle('Delivered')).toBeVisible();
-  state = 'stale';
-  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  expect(staleServed).toBeTruthy();
-  await expect(bubbles).toHaveCount(1);
-  await expect(bubbles.getByTitle('Delivered')).toBeVisible();
-});
-
-test('keeps the initial loading state busy while a newer refresh is pending', async ({page}) => {
-  const id = await conversationIDNamed(page, 'Sarah Chen');
-  let seen = 0;
-  let releaseFirst, releaseSecond;
-  const first = new Promise(resolve => {releaseFirst = resolve;});
-  const second = new Promise(resolve => {releaseSecond = resolve;});
-  await page.route(`**/api/conversations/${id}/messages?*`, async route => {
-    const n = ++seen;
-    if (n === 1) {
-      await first;
-      await route.fulfill({status: 500, body: 'fixture reset failure'});
-    } else {
-      await second;
-      await route.continue();
-    }
-  });
-  try {
-    await openConversation(page, 'Sarah Chen');
-    await expect.poll(() => seen).toBe(1);
-    const refresh = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-    await expect.poll(() => seen).toBeGreaterThanOrEqual(2);
-    const failed = page.waitForResponse(res => res.url().includes('/messages?') && res.status() === 500);
-    releaseFirst();
-    await failed;
-    // The catch/finally of the failed load has run before the next frame.
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await expect(page.locator('#messages-area')).toHaveAttribute('aria-busy', 'true');
-    releaseSecond();
-    await refresh;
-    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
-    await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
-  } finally {
-    releaseFirst();
-    releaseSecond();
-    await page.unrouteAll({behavior: 'ignoreErrors'});
-  }
-});
-
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {
   // 1. WhatsApp: seed a recent outgoing message, trigger ArrowUp in empty box, cancel with Escape, then edit and submit.
   const originalBody = `WhatsApp draft typo ${Date.now()}`;
@@ -13598,36 +13390,6 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
   await compose.press('Escape');
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
-});
-
-test('accepts a restarted snapshot sequence and ignores a response from the retired daemon', async ({page}) => {
-  const id = await conversationIDNamed(page, 'Sarah Chen');
-  const body = 'Receipt across daemon restart';
-  const sentAt = Date.now();
-  let state = 'old';
-  await page.route(`**/api/conversations/${id}/messages?*`, async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    const replaced = state === 'new';
-    rows.unshift({MessageID: replaced ? 'canon_epoch_fixture' : 'tmp_epoch_fixture',
-      ConversationID: id, Body: body, IsFromMe: true, TimestampMS: sentAt,
-      Status: replaced ? 'OUTGOING_DELIVERED' : 'GOOGLE_ACK_PENDING', acknowledged_pending: !replaced});
-    await route.fulfill({response, json: rows, headers: {...response.headers(),
-      'x-openmessage-thread-epoch': replaced ? 'fixture-restarted' : 'fixture-old',
-      'x-openmessage-thread-snapshot': replaced ? '1' : state === 'late' ? '201' : '200'}});
-  });
-  await openConversation(page, 'Sarah Chen');
-  const receipt = page.locator('[data-msg-id="tmp_epoch_fixture"]');
-  const canonical = page.locator('[data-msg-id="canon_epoch_fixture"]');
-  await expect(receipt).toBeVisible();
-  state = 'new';
-  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  await expect(canonical.getByTitle('Delivered')).toBeVisible();
-  await expect(receipt).toHaveCount(0);
-  state = 'late';
-  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
-  await expect(receipt).toHaveCount(0);
-  await expect(canonical).toBeVisible();
 });
 
 test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on latest refresh', async ({ page, request }) => {
@@ -14687,4 +14449,264 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     if (releaseDrafts) releaseDrafts();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
+});
+
+test('copies full-fidelity image from message context menu', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/');
+  await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
+
+  const { pngBase64, jpegBase64 } = await page.evaluate(async () => {
+    const makeImageBase64 = async (width, height, mimeType, color) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(40, 40, width - 80, height - 80);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, mimeType, 0.92));
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    };
+    return {
+      pngBase64: await makeImageBase64(960, 540, 'image/png', '#1d4ed8'),
+      jpegBase64: await makeImageBase64(800, 600, 'image/jpeg', '#047857'),
+    };
+  });
+
+  const pngBytes = Buffer.from(pngBase64, 'base64');
+  const jpegBytes = Buffer.from(jpegBase64, 'base64');
+
+  const pngMsgID = 'e2e-copy-full-png';
+  const jpegMsgID = 'e2e-copy-full-jpeg';
+  const textMsgID = 'e2e-copy-text-only';
+
+  await page.route(new RegExp(`/api/media/(?:${pngMsgID}|${jpegMsgID})(?:\\?.*)?$`), async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith(`/${pngMsgID}`)) {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: pngBytes });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: 'image/jpeg', body: jpegBytes });
+  });
+
+  await routeSarahThread(page, async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    const baseTS = Number(messages[0]?.TimestampMS || Date.now());
+    messages.unshift(
+      {
+        MessageID: jpegMsgID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '+15551234567',
+        Body: '',
+        TimestampMS: baseTS + 300,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        MediaID: 'media-copy-jpeg',
+        MimeType: 'image/jpeg',
+      },
+      {
+        MessageID: pngMsgID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '+15551234567',
+        Body: '',
+        TimestampMS: baseTS + 200,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        MediaID: 'media-copy-png',
+        MimeType: 'image/png',
+      },
+      {
+        MessageID: textMsgID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '+15551234567',
+        Body: 'No image here',
+        TimestampMS: baseTS + 100,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+      },
+    );
+    await route.fulfill({ response, json: messages });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+
+  const installClipboardReadWriteHelpers = async () => {
+    await page.evaluate(() => {
+      const origWrite = navigator.clipboard.write.bind(navigator.clipboard);
+      window.__copiedClipboardPngWrites = [];
+      navigator.clipboard.write = (items) => {
+        if (items && items[0]) {
+          window.__copiedClipboardPngWrites.push(
+            items[0].getType('image/png')
+              .then(blob => blob.arrayBuffer())
+              .then(buf => Array.from(new Uint8Array(buf))),
+          );
+        }
+        return origWrite(items);
+      };
+      window.__readClipboardPngImage = async () => {
+        const items = await navigator.clipboard.read();
+        const blob = await items[0].getType('image/png');
+        const bitmap = await createImageBitmap(blob);
+        const width = bitmap.width;
+        const height = bitmap.height;
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const borderPixel = Array.from(ctx.getImageData(10, 10, 1, 1).data);
+        const centerPixel = Array.from(ctx.getImageData(Math.floor(width / 2), Math.floor(height / 2), 1, 1).data);
+        return { type: blob.type, width, height, borderPixel, centerPixel };
+      };
+    });
+  };
+  await installClipboardReadWriteHelpers();
+
+  const textMsg = page.locator(`#messages-area .msg[data-msg-id="${textMsgID}"]`);
+  const pngMsg = page.locator(`#messages-area .msg[data-msg-id="${pngMsgID}"]`);
+  const jpegMsg = page.locator(`#messages-area .msg[data-msg-id="${jpegMsgID}"]`);
+  await expect(textMsg).toBeVisible();
+  await expect(pngMsg.locator('img')).toBeVisible();
+  await expect(jpegMsg.locator('img')).toBeVisible();
+
+  // Text-only message context menu must not show Copy image.
+  await textMsg.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Verify the inline thumbnail is visually smaller than the 960x540 original.
+  const pngThumbBox = await pngMsg.locator('img').boundingBox();
+  expect(pngThumbBox.width).toBeLessThan(960);
+
+  // Copy PNG image: clipboard must receive exact 960x540 PNG bytes (passthrough, not re-encoded).
+  await pngMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
+  const passedPngBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
+  expect(Buffer.from(passedPngBytes)).toEqual(pngBytes);
+
+  const copiedPng = await page.evaluate(() => window.__readClipboardPngImage());
+  expect(copiedPng).toEqual({
+    type: 'image/png',
+    width: 960,
+    height: 540,
+    borderPixel: [0x1d, 0x4e, 0xd8, 255],
+    centerPixel: [255, 255, 255, 255],
+  });
+
+  // Clear previous feedback before the JPEG copy so the feedback check cannot match the PNG copy.
+  await page.evaluate(() => {
+    const el = document.querySelector('#thread-feedback');
+    if (el) {
+      el.textContent = '';
+      el.classList.remove('active');
+    }
+  });
+
+  // Copy JPEG image: clipboard must receive full-resolution 800x600 PNG with drawn pixels (not blank).
+  const jpegThumbBox = await jpegMsg.locator('img').boundingBox();
+  expect(jpegThumbBox.width).toBeLessThan(800);
+
+  await jpegMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(2);
+  let copiedJpeg = null;
+  await expect.poll(async () => {
+    copiedJpeg = await page.evaluate(() => window.__readClipboardPngImage());
+    return { type: copiedJpeg.type, width: copiedJpeg.width, height: copiedJpeg.height };
+  }).toEqual({ type: 'image/png', width: 800, height: 600 });
+  expect(copiedJpeg.borderPixel[3]).toBe(255);
+  expect(Math.abs(copiedJpeg.borderPixel[0] - 0x04)).toBeLessThanOrEqual(15);
+  expect(Math.abs(copiedJpeg.borderPixel[1] - 0x78)).toBeLessThanOrEqual(15);
+  expect(Math.abs(copiedJpeg.borderPixel[2] - 0x57)).toBeLessThanOrEqual(15);
+  expect(copiedJpeg.centerPixel[3]).toBe(255);
+  expect(copiedJpeg.centerPixel[0]).toBeGreaterThanOrEqual(245);
+  expect(copiedJpeg.centerPixel[1]).toBeGreaterThanOrEqual(245);
+  expect(copiedJpeg.centerPixel[2]).toBeGreaterThanOrEqual(245);
+
+  // Queued picker GIF only has a small preview_url until sent, so Copy image must stay disabled
+  // alongside Download; queued local photo keeps Copy image enabled and copies full bytes.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        results: [{
+          id: 'gif-copy-disabled',
+          title: 'Happy Dance',
+          url: 'https://media.example.test/happy-full.gif',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        }],
+      }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+  await installClipboardReadWriteHelpers();
+
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel.show')).toBeVisible();
+  await page.locator('#compose-gif-panel .gif-tile').first().click();
+  const queuedGifMsg = page.locator('#messages-area .msg').last();
+  await expect(queuedGifMsg.locator('img[src^="data:"]')).toBeVisible();
+  await queuedGifMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="download-media"]')).toBeDisabled();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'queued-copy.png',
+    mimeType: 'image/png',
+    buffer: pngBytes,
+  });
+  await page.locator('#send-btn').click();
+  const queuedPhotoMsg = page.locator('#messages-area .msg').last();
+  await expect(queuedPhotoMsg.locator('img[src^="blob:"]')).toBeVisible();
+  await queuedPhotoMsg.locator('img').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-image"]')).toBeEnabled();
+  await page.locator('#context-menu .context-menu-item[data-action="copy-image"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Image copied.');
+  await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
+  const queuedPhotoBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
+  expect(Buffer.from(queuedPhotoBytes)).toEqual(pngBytes);
 });

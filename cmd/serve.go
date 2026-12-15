@@ -263,11 +263,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		publishOverallStatus()
 	}
 	identityName := app.LocalIdentityName()
-	macNotifier := notify.NewMacOSNotifier(logger, macOSNotificationsEnabled(interactiveTerminal), baseURL, a.Store, identityName)
-	if macNotifier.Enabled() {
-		logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
-	}
-	a.OnIncomingMessage = macNotifier.NotifyIncomingMessage
+	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
 
 	var googleLifecycle *googleadapter.Adapter
 	var googleSupervisor *bridge.Supervisor
@@ -616,25 +612,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 					return
 				case <-ticker.C:
 					localImports.safeSyncIncremental()
-				}
-			}
-		}()
-	}
-
-	// Legacy HTTP sends can be acknowledged while their live echo is lost.
-	// Recover just the affected threads; never resend an acknowledged text.
-	if transports && !v2Primary && opts.web {
-		stopPendingGoogle := make(chan struct{})
-		defer close(stopPendingGoogle)
-		go func() {
-			ticker := time.NewTicker(15 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopPendingGoogle:
-					return
-				case <-ticker.C:
-					a.RecoverGooglePendingTexts()
 				}
 			}
 		}()
@@ -1274,6 +1251,30 @@ func withEnvOverride(env []string, key, value string) []string {
 		out = append(out, entry)
 	}
 	return append(out, prefix+value)
+}
+
+func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string) *notify.MacOSNotifier {
+	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, a.Store, identityName)
+	if macNotifier.Enabled() {
+		a.Logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
+	}
+	installIncomingMessageHandler(a, macNotifier)
+	return macNotifier
+}
+
+func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier) {
+	a.OnIncomingMessage = func(message *db.Message) {
+		if !notifier.Accept(message) {
+			return
+		}
+		changed, err := a.Store.UnarchiveConversation(message.ConversationID)
+		if err != nil {
+			a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
+		} else if changed && a.OnConversationsChange != nil {
+			a.OnConversationsChange()
+		}
+		notifier.ShowAccepted(message)
+	}
 }
 
 func macOSNotificationsEnabled(interactive bool) bool {

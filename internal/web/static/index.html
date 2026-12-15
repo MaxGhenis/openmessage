@@ -4146,6 +4146,17 @@ body::after {
   color: var(--accent-strong);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .chat-header-status.typing {
+    animation: typing-pulse 1.8s ease-in-out infinite;
+  }
+  /* Pulse the color, not opacity: an opacity animation creates a stacking
+     context that paints a long status over the header buttons. */
+  @keyframes typing-pulse {
+    50% { color: color-mix(in srgb, var(--accent-strong) 90%, transparent); }
+  }
+}
+
 .chat-header-source {
   display: flex;
   align-items: center;
@@ -10187,6 +10198,10 @@ body::after {
     }
   }
 
+  function clearAllTyping() {
+    for (const id of typingStateByConversation.keys()) clearTypingState(id);
+  }
+
   function setTypingState(conversationID, typing, senderName, senderNumber) {
     if (!conversationID) return;
     clearTypingTimer(conversationID);
@@ -10579,6 +10594,111 @@ body::after {
     ta.remove();
   }
 
+  async function imageBlobToPng(blob) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          const width = bitmap.width || 0;
+          const height = bitmap.height || 0;
+          if (!width || !height) {
+            throw new Error('Could not decode image.');
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Could not prepare image canvas.');
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise((resolve, reject) => {
+            canvas.toBlob((result) => {
+              if (result) resolve(result);
+              else reject(new Error('Could not encode image for clipboard.'));
+            }, 'image/png');
+          });
+        } finally {
+          if (typeof bitmap.close === 'function') bitmap.close();
+        }
+      } catch (err) {
+        if (err && err.message && (err.message.includes('Could not encode') || err.message.includes('Could not prepare'))) {
+          throw err;
+        }
+        // Fall through to <img> decoding for formats createImageBitmap cannot decode (e.g. SVG).
+      }
+    }
+
+    const objectURL = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = 'sync';
+      await new Promise((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Could not decode image.'));
+        img.src = objectURL;
+      });
+      const width = img.naturalWidth || img.width || 0;
+      const height = img.naturalHeight || img.height || 0;
+      if (!width || !height) {
+        throw new Error('Could not decode image.');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Could not prepare image canvas.');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error('Could not encode image for clipboard.'));
+        }, 'image/png');
+      });
+    } finally {
+      URL.revokeObjectURL(objectURL);
+    }
+  }
+
+  async function copyImageToClipboard(source, fallbackMimeType = '') {
+    const isBlobSource = source instanceof Blob;
+    const isLazyBlobSource = typeof source === 'function';
+    const imageSrc = (isBlobSource || isLazyBlobSource) ? '' : String(source || '').trim();
+    if (!isBlobSource && !isLazyBlobSource && !imageSrc) {
+      throw new Error('Image unavailable.');
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem !== 'function') {
+      throw new Error('Copying images to the clipboard is not supported in this browser.');
+    }
+    // Pass a Promise<Blob> to ClipboardItem so clipboard.write() is invoked
+    // synchronously inside the user's click gesture (required by WebKit/Safari).
+    const pngBlobPromise = (async () => {
+      let blob;
+      if (isBlobSource) {
+        blob = source;
+      } else if (isLazyBlobSource) {
+        blob = await source();
+      } else {
+        const response = await fetch(imageSrc);
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        blob = await response.blob();
+      }
+      if (!(blob instanceof Blob) || blob.size <= 0) {
+        throw new Error('Image unavailable.');
+      }
+      const mime = String(blob.type || fallbackMimeType || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/png') {
+        return blob;
+      }
+      return await imageBlobToPng(blob);
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlobPromise })]);
+  }
+
   async function launchGooglePairing() {
     const nativeBridge = nativeAppBridge();
     if (nativeBridge && typeof nativeBridge.startGooglePairing === 'function') {
@@ -10772,7 +10892,7 @@ body::after {
       {
         label: 'Reply',
         action: 'reply-message',
-        disabled: !!(message && (message._pendingSend || message.acknowledged_pending)),
+        disabled: !!(message && message._pendingSend),
       },
       isMessageEditable(message, activeConversation) ? {
         label: 'Edit',
@@ -10781,7 +10901,7 @@ body::after {
       {
         label: 'Forward',
         action: 'forward-message',
-        disabled: !!(message && (message._pendingSend || message.acknowledged_pending)) || !messageHasForwardableContent(message),
+        disabled: !!(message && message._pendingSend) || !messageHasForwardableContent(message),
       },
       downloadInfo.isVisualMedia ? {
         label: 'View fullscreen',
@@ -10792,6 +10912,11 @@ body::after {
         label: `Download ${downloadInfo.kind}`,
         action: 'download-media',
         disabled: !downloadInfo.canDownload,
+      } : null,
+      downloadInfo.isVisualMedia && downloadInfo.kind === 'image' ? {
+        label: 'Copy image',
+        action: 'copy-image',
+        disabled: !downloadInfo.canDownload || loadUnavailable,
       } : null,
       {
         label: 'Copy text',
@@ -11075,9 +11200,6 @@ body::after {
   function formatStatusIndicator(status) {
     if (!status) return '';
     const s = String(status).toUpperCase();
-    if (s === 'GOOGLE_ACK_PENDING') {
-      return '<span class="msg-status status-sending" title="Accepted by Google; waiting to sync">⏳</span>';
-    }
     // Failed states (checked before sending/delivered so error text cannot misclassify)
     if (isFailedMessageStatus(s)) {
       return '<span class="msg-status status-failed" title="Failed">!</span>';
@@ -11188,10 +11310,6 @@ body::after {
     try {
       const r = await fetch(API + url, fetchOpts);
       if (!r.ok) throw new Error(await responseError(r));
-      if (options?.threadSnapshot) {
-        options.threadSnapshot.version = Number(r.headers.get('X-OpenMessage-Thread-Snapshot')) || 0;
-        options.threadSnapshot.epoch = r.headers.get('X-OpenMessage-Thread-Epoch') || '';
-      }
       return await r.json();
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
@@ -11618,16 +11736,12 @@ body::after {
   }
 
   function pruneQueuedSendsConfirmedByMessages(messages, conversationID) {
-    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && !message.acknowledged_pending && message.IsFromMe);
-    const acknowledgedIDs = new Set((messages || [])
-      .filter(message => message?.acknowledged_pending && message.IsFromMe && String(message.ConversationID) === conversationID)
-      .map(message => String(message.MessageID || '')));
-    if (!confirmedMessages.length && !acknowledgedIDs.size) return;
+    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && message.IsFromMe);
+    if (!confirmedMessages.length) return;
     const removed = [];
     pendingSendQueue = pendingSendQueue.filter(item => {
       if (!item || item.conversation_id !== conversationID) return true;
-      if (!(item.type === 'text' && acknowledgedIDs.has(item.id))
-          && !confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
+      if (!confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
       removed.push(item.id);
       return false;
     });
@@ -12093,6 +12207,7 @@ body::after {
   // delivers an event again (noteStreamHealthy).
   let streamBackoffAttempts = 0;
   function scheduleStreamReconnect(reason, delay) {
+    clearAllTyping();
     if (streamReconnectTimer) return;
     if (delay === undefined) {
       const backoff = STREAM_RECONNECT_DELAY_MS * Math.pow(2, Math.min(streamBackoffAttempts, 4));
@@ -12497,12 +12612,6 @@ body::after {
   let verifiedOlderTempMessageIDs = new Set();
   let prunedTempMessageIDs = new Set();
   let lastLatestThreadMessages = [];
-  let lastThreadSnapshotVersion = 0;
-  let lastThreadSnapshotEpoch = '';
-  // Counts epoch changes so a response from an older daemon that was already in
-  // flight when a newer daemon's epoch was recorded can be told apart.
-  let threadSnapshotEpochSeq = 0;
-  const retiredThreadSnapshotEpochs = new Set();
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
   let pendingBottomScrollFrame = 0;
@@ -12554,9 +12663,6 @@ body::after {
     verifiedOlderTempMessageIDs = new Set();
     prunedTempMessageIDs = new Set();
     lastLatestThreadMessages = [];
-    lastThreadSnapshotVersion = 0;
-    lastThreadSnapshotEpoch = '';
-    retiredThreadSnapshotEpochs.clear();
     activeThreadCommittedGeneration = 0;
     activeThreadHasCommitted = false;
     activeThreadPendingLoads = 0;
@@ -12791,7 +12897,7 @@ body::after {
   }
 
   function isTemporaryOutgoingMessage(message) {
-    if (!message || message._pendingSend || message.acknowledged_pending) return false;
+    if (!message || message._pendingSend) return false;
     const id = messageIDString(message);
     if (id.startsWith('tmp_')) return true;
     const platform = String(message.SourcePlatform || 'sms').toLowerCase();
@@ -12856,7 +12962,7 @@ body::after {
 
   function pruneMissingLatestTempMessages(existing, latest) {
     if (!Array.isArray(existing) || !existing.length) return existing;
-    const latestList = Array.isArray(latest) ? latest.filter(m => !m.acknowledged_pending) : [];
+    const latestList = Array.isArray(latest) ? latest : [];
     const latestIDs = new Set(latestList.map(messageIDString));
     const oldestLatest = latestList[0] || null;
     const oldestLatestTS = oldestLatest ? Number(oldestLatest.TimestampMS || 0) : 0;
@@ -12887,12 +12993,11 @@ body::after {
   }
 
   function updateLoadedMessageBounds() {
-    const timeline = loadedMessages.filter(m => m && !m.acknowledged_pending);
-    const oldestServer = timeline.find(m => !m._pendingSend) || null;
+    const oldestServer = loadedMessages.find(m => m && !m._pendingSend) || null;
     oldestLoadedTS = oldestServer ? oldestServer.TimestampMS : 0;
     oldestLoadedID = oldestServer ? messageIDString(oldestServer) : '';
-    newestLoadedTS = timeline.length ? timeline[timeline.length - 1].TimestampMS : 0;
-    newestLoadedID = timeline.length ? messageIDString(timeline[timeline.length - 1]) : '';
+    newestLoadedTS = loadedMessages.length ? loadedMessages[loadedMessages.length - 1].TimestampMS : 0;
+    newestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[loadedMessages.length - 1]) : '';
   }
 
   function threadRenderItemsSignature(renderItems, renderWindow, totalCount) {
@@ -13391,14 +13496,13 @@ body::after {
     const replyBtn = actionsEl.querySelector('.action-reply');
     const editBtn = actionsEl.querySelector('.action-edit');
     const forwardBtn = actionsEl.querySelector('.action-forward');
-    const pendingActions = pendingSend || !!message.acknowledged_pending;
-    if (reactBtn) reactBtn.disabled = pendingActions;
-    if (replyBtn) replyBtn.disabled = pendingActions;
+    if (reactBtn) reactBtn.disabled = pendingSend;
+    if (replyBtn) replyBtn.disabled = pendingSend;
     if (editBtn) {
-      editBtn.hidden = !editable || pendingActions;
-      editBtn.disabled = !editable || pendingActions;
+      editBtn.hidden = !editable;
+      editBtn.disabled = !editable;
     }
-    if (forwardBtn) forwardBtn.disabled = pendingActions || !messageHasForwardableContent(message);
+    if (forwardBtn) forwardBtn.disabled = !(!pendingSend && messageHasForwardableContent(message));
     syncMessageDownloadActionState(msgEl, message);
 
     return existing;
@@ -13518,15 +13622,15 @@ body::after {
 
     const timeHTML = messageTimeInnerHTML(message);
     html += `<div class="msg-time">${timeHTML}</div>`;
-    const pendingActionDisabled = (patchable.pendingSend || message.acknowledged_pending) ? 'disabled' : '';
+    const pendingActionDisabled = patchable.pendingSend ? 'disabled' : '';
     html += `<div class="msg-actions">`;
     if (patchable.failedQueuedSend) {
       html += retryActionButtonHTML();
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
     html += `<button class="action-reply" title="Reply" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></button>`;
-    html += `<button type="button" class="action-edit" title="Edit" aria-label="Edit message" ${patchable.editable && !pendingActionDisabled ? '' : 'hidden disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>`;
-    html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!patchable.pendingSend && !message.acknowledged_pending && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
+    html += `<button type="button" class="action-edit" title="Edit" aria-label="Edit message" ${patchable.editable ? '' : 'hidden disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>`;
+    html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!patchable.pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
     html += downloadActionButtonHTML(downloadInfo);
     html += `</div>`;
 
@@ -14264,46 +14368,8 @@ body::after {
     if (trackPendingLoad) activeThreadPendingLoads += 1;
 
     let trackedPendingLoadCleared = false;
-    const threadSnapshot = { version: 0, epoch: '' };
-    const epochSeqAtStart = threadSnapshotEpochSeq;
-    const isAmbiguousEpochConflict = () => {
-      const { epoch } = threadSnapshot;
-      return Boolean(
-        epoch
-        && !retiredThreadSnapshotEpochs.has(epoch)
-        && epoch !== lastThreadSnapshotEpoch
-        && threadSnapshotEpochSeq !== epochSeqAtStart
-      );
-    };
-    const maybeRefreshAfterEpochConflict = () => {
-      if (threadToken === activeThreadToken && activeConvoId === convoId && isAmbiguousEpochConflict()) {
-        scheduleThreadRefresh(convoId, 0);
-      }
-    };
-    const canCommitSnapshot = () => {
-      const { epoch, version } = threadSnapshot;
-      if (epoch && retiredThreadSnapshotEpochs.has(epoch)) return false;
-      // Another daemon's epoch was recorded after this request started, so a
-      // different epoch here could be a delayed response from the older daemon
-      // or a fresh response from the new daemon arriving after the old one.
-      if (isAmbiguousEpochConflict()) return false;
-      return !version || (epoch && epoch !== lastThreadSnapshotEpoch) || version >= lastThreadSnapshotVersion;
-    };
-    const recordSnapshot = () => {
-      const { epoch, version } = threadSnapshot;
-      if (epoch && epoch !== lastThreadSnapshotEpoch) {
-        if (lastThreadSnapshotEpoch) retiredThreadSnapshotEpochs.add(lastThreadSnapshotEpoch);
-        lastThreadSnapshotEpoch = epoch;
-        lastThreadSnapshotVersion = 0;
-        threadSnapshotEpochSeq += 1;
-      }
-      if (version) {
-        lastThreadSnapshotVersion = Math.max(lastThreadSnapshotVersion, version);
-      }
-    };
     const canCommitThreadFetch = (gen) => (
-      canCommitSnapshot()
-      && threadToken === activeThreadToken
+      threadToken === activeThreadToken
       && activeConvoId === convoId
       && gen > activeThreadCommittedGeneration
     );
@@ -14319,19 +14385,13 @@ body::after {
         const latestRequestSeq = ++threadTimelineSeq;
         const startInvalidationSeq = threadInvalidationSeq;
         const msgs = await fetchJSON(
-          `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`,
-          { timeoutMs: REFRESH_FETCH_TIMEOUT_MS, threadSnapshot }
+          `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`,
+          { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
         );
         msgs.reverse();
-        if (!canCommitThreadFetch(fetchGeneration)) {
-          maybeRefreshAfterEpochConflict();
-          return;
-        }
+        if (!canCommitThreadFetch(fetchGeneration)) return;
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
-        if (!canCommitThreadFetch(fetchGeneration)) {
-          maybeRefreshAfterEpochConflict();
-          return;
-        }
+        if (!canCommitThreadFetch(fetchGeneration)) return;
         msgs.forEach(m => {
           const id = messageIDString(m);
           if (id) {
@@ -14351,12 +14411,11 @@ body::after {
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
-        hasOlderMessages = msgs.filter(m => !m.acknowledged_pending).length === MESSAGE_PAGE_SIZE;
+        hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
         lastLatestThreadMessages = msgs.slice();
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
         verifiedOlderTempMessageIDs = new Set();
         prunedTempMessageIDs = new Set();
-        recordSnapshot();
         prunedTempSeqByID = new Map();
         activeThreadHasCommitted = true;
         activeThreadCommittedGeneration = fetchGeneration;
@@ -14442,14 +14501,11 @@ body::after {
         const startInvalidationSeq = threadInvalidationSeq;
         const wasThreadInvalidated = threadMessagesInvalidated;
         const latestMsgs = await fetchJSON(
-          `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`,
-          { timeoutMs: REFRESH_FETCH_TIMEOUT_MS, threadSnapshot }
+          `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`,
+          { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
         );
         latestMsgs.reverse();
-        if (!canCommitThreadFetch(fetchGeneration)) {
-          maybeRefreshAfterEpochConflict();
-          return;
-        }
+        if (!canCommitThreadFetch(fetchGeneration)) return;
 
         const latestPageChanged = latestMessagesPageChanged(lastLatestThreadMessages, latestMsgs);
         if (wasThreadInvalidated || latestPageChanged) {
@@ -14473,14 +14529,10 @@ body::after {
           deletedIDs: deletedBoundaryIDs,
           stale: boundaryCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, threadToken, missingCandidates, isStaleRequest);
-        if (boundaryCheckStale) {
-          maybeRefreshAfterEpochConflict();
-          return;
-        }
+        if (boundaryCheckStale) return;
 
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
-          maybeRefreshAfterEpochConflict();
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
             const stillDeletedBoundaryIDs = new Set(
               Array.from(deletedBoundaryIDs).filter(id => confirmedDeletedTempMessageIDs.has(id))
@@ -14508,7 +14560,7 @@ body::after {
         // Recheck live confirmedDeletedTempMessageIDs at commit instead of the
         // pre-drafts deletedBoundaryIDs snapshot so an older-page restore during
         // fetchDrafts survives.
-        const prunedBase = pruneMissingLatestTempMessages(loadedMessages.filter(m => !m.acknowledged_pending), latestMsgs)
+        const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
           .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
@@ -14531,9 +14583,8 @@ body::after {
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         if (!hadCommitted || pendingInitialThreadLoad) {
-          hasOlderMessages = latestMsgs.filter(m => !m.acknowledged_pending).length === MESSAGE_PAGE_SIZE;
+          hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
         }
-        recordSnapshot();
         activeThreadHasCommitted = true;
         activeThreadCommittedGeneration = fetchGeneration;
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
@@ -14820,22 +14871,7 @@ body::after {
     btn.disabled = true;
     clearThreadFeedback();
     try {
-      const resp = await fetch(API + '/api/drafts/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({draft_id: draftId, body: msgText}),
-      });
-      if (!resp.ok) throw new Error(await responseError(resp));
-      const text = await resp.text();
-      const data = text ? JSON.parse(text) : null;
-      if (resp.status === 202) {
-        draftEdits.set(String(draftId), msgText);
-        btn.disabled = false;
-        const baseMsg = 'Google accepted this draft, but saving it locally failed.';
-        const warning = data && typeof data.warning === 'string' ? data.warning.trim() : '';
-        showThreadFeedback(warning ? `${baseMsg} ${warning}` : baseMsg, 'send');
-        return;
-      }
+      await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
       draftEdits.delete(String(draftId));
       banner.remove();
       await loadMessages(activeConvoId, {poll: true});
@@ -18464,6 +18500,7 @@ body::after {
     };
 
     source.onopen = () => {
+      clearAllTyping();
       markHealthy();
       refreshFromStreamReconnect();
     };
@@ -18817,6 +18854,21 @@ body::after {
           }
           if (action === 'download-media') {
             triggerMessageMediaDownload(message, context.msgEl || null);
+            return;
+          }
+          if (action === 'copy-image') {
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
+            if (!info.canDownload || !info.src) {
+              throw new Error(info.reason || 'Image unavailable.');
+            }
+            // Read queued media files directly from pendingSendFiles/IndexedDB instead of
+            // fetching blob: URLs, which CSP connect-src 'self' blocks.
+            const source = (message._pendingSend && message._pendingSendItem && message._pendingSendItem.type === 'media')
+              ? () => pendingSendFile(message._pendingSendItem)
+              : info.src;
+            await copyImageToClipboard(source, message.MimeType || '');
+            showThreadFeedback('Image copied.');
             return;
           }
           if (action === 'copy-message') {
@@ -20634,9 +20686,6 @@ body::after {
 
   if (navigator.webdriver) {
     window.__openMessageTestHooks = {
-      refreshActiveThread() {
-        return loadMessages(activeConvoId);
-      },
       updateLoadedMessage(messageID, patch = {}) {
         const target = loadedMessages.find((msg) => String(msg.MessageID || '') === String(messageID || ''));
         if (!target) return false;
