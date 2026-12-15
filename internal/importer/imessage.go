@@ -13,8 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/maxghenis/openmessage/internal/db"
-
-	_ "modernc.org/sqlite"
+	"github.com/maxghenis/openmessage/internal/whatsapplid"
 )
 
 const (
@@ -63,12 +62,11 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	chatDB, err := sql.Open("sqlite", dbPath+"?mode=ro")
+	chatDB, err := whatsapplid.OpenReadOnly(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open iMessage db: %w", err)
 	}
 	defer chatDB.Close()
-	chatDB.SetMaxOpenConns(1)
 
 	result := &ImportResult{}
 
