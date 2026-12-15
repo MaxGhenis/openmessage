@@ -17,8 +17,8 @@ import (
 const (
 	gmessagesModule            = "go.mau.fi/mautrix-gmessages"
 	gmessagesFork              = "github.com/MaxGhenis/gmessages"
-	minimumGMessagesFork       = "v0.2611.1-0.20261204221859-e9eecc33d04a"
-	minimumGMessagesForkTime   = "20261204221859"
+	minimumGMessagesFork       = "v0.2611.1-0.20261215110437-c3d7347e53fa"
+	minimumGMessagesForkTime   = "20261215110437"
 	gmessagesAuthRetryContract = "mautrix-gmessages v0.2611.0 base, payload-less response guard, configurable ResponseHardTimeout, and relay/phone-wait outcome preservation"
 )
 
@@ -169,6 +169,20 @@ func TestGMessagesForkRejectsPayloadlessResponses(t *testing.T) {
 	}
 
 	runPinnedForkTests(t, gmessagesAcceptanceTests, "payload-less response patch")
+}
+
+// TestGMessagesForkEventHandling pins the two patches a rebase could drop
+// without breaking the build: a logout reaches the handler before its ack, and
+// the handler can change while the client's own goroutines read it.
+func TestGMessagesForkEventHandling(t *testing.T) {
+	runPinnedForkTests(t, []string{
+		"TestGaiaLoggedOutBeforeAck",
+		"TestGaiaLogoutDoesNotSignalPhoneRecovery",
+		"TestNormalDataAckQueuedBeforeRouting",
+		"TestSetEventHandlerReplacesAndClears",
+		"TestSetEventHandlerFromTheHandler",
+		"TestSetEventHandlerDuringEvents",
+	}, "event handling")
 }
 
 // runPinnedForkTests runs the named tests of the pinned fork's libgm package
