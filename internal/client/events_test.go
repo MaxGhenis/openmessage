@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,6 +318,7 @@ func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			authData := libgm.NewAuthData()
 			authData.SetCookies(map[string]string{"SID": "initial"})
+			authData.TachyonAuthToken = []byte("token")
 			// A file where the session's directory belongs fails each save before
 			// it reaches the disk, so many rounds stay fast.
 			blocker := filepath.Join(t.TempDir(), "blocked")
@@ -332,9 +334,11 @@ func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
 				Now: func() time.Time { now = now.Add(time.Hour); return now },
 			}
 
-			stop := make(chan struct{})
-			defer close(stop)
+			stop, stopped := make(chan struct{}), make(chan struct{})
+			stopWriting := sync.OnceFunc(func() { close(stop) })
+			defer stopWriting()
 			go func() {
+				defer close(stopped)
 				for i := 0; ; i++ {
 					select {
 					case <-stop:
@@ -356,6 +360,29 @@ func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
 			case <-done:
 			case <-time.After(30 * time.Second):
 				t.Fatal("saving the session deadlocked with a cookie update")
+			}
+
+			// With nothing in the way, the same event saves the session. A second
+			// one, with the same cookies, must not keep the lock either.
+			stopWriting()
+			<-stopped
+			handler.SessionPath = filepath.Join(t.TempDir(), "session.json")
+			handler.Handle(tc.event)
+			handler.Handle(tc.event)
+			if !authData.CookiesLock.TryLock() {
+				t.Fatal("saving the session left the cookies locked")
+			}
+			authData.CookiesLock.Unlock()
+			session, err := LoadSession(handler.SessionPath)
+			if err != nil {
+				t.Fatalf("the session wasn't saved: %v", err)
+			}
+			var saved libgm.AuthData
+			if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+				t.Fatalf("unmarshal saved auth data: %v", err)
+			}
+			if string(saved.TachyonAuthToken) != "token" || saved.Cookies["SID"] != authData.Cookies["SID"] {
+				t.Fatalf("saved token %q and SID %q, want %q and %q", saved.TachyonAuthToken, saved.Cookies["SID"], "token", authData.Cookies["SID"])
 			}
 		})
 	}

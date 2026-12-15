@@ -444,27 +444,23 @@ func (h *EventHandler) maybePersistRotatedCookies() {
 	h.nextCookieSaveAt = now.Add(interval)
 	retryAt := now.Add(interval / cookieSaveRetryDivisor)
 
-	authData := h.Client.GM.AuthData
-	authData.CookiesLock.RLock()
-	cookiesJSON, err := json.Marshal(authData.Cookies)
-	authData.CookiesLock.RUnlock()
-	if err != nil {
-		// Keeps the full interval on purpose: a marshal failure is deterministic
-		// for these cookies, so an early retry only repeats it.
-		h.Logger.Warn().Err(err).Msg("Failed to marshal rotated Google cookies")
-		return
-	}
-	cookieHash := sha256.Sum256(cookiesJSON)
-	if cookieHash == h.lastCookieHash {
-		return
-	}
-	// CookiesLock is free again here, because SessionData takes it itself. If the
-	// cookies change in between, the saved session is newer than this hash and
-	// the next check saves once more.
+	// One snapshot supplies both the cookies to compare and the session to save,
+	// so the hash always describes what was saved. SessionData takes CookiesLock
+	// itself, so nothing here may hold it.
 	sessionData, err := h.Client.SessionData()
+	var auth struct {
+		Cookies json.RawMessage `json:"cookies"`
+	}
+	if err == nil {
+		err = json.Unmarshal(sessionData.AuthDataJSON, &auth)
+	}
 	if err != nil {
 		h.nextCookieSaveAt = retryAt
 		h.Logger.Warn().Err(err).Msg("Failed to get session data for rotated cookie save")
+		return
+	}
+	cookieHash := sha256.Sum256(auth.Cookies)
+	if cookieHash == h.lastCookieHash {
 		return
 	}
 	if err := SaveSession(h.SessionPath, sessionData); err != nil {
