@@ -21421,7 +21421,7 @@ body.sidebar-resizing {
 
     const finishResize = (persist) => {
       if (!activeSidebarResize) return;
-      const { pointerId, currentWidth } = activeSidebarResize;
+      const { pointerId, currentWidth, moved } = activeSidebarResize;
       activeSidebarResize = null;
       document.body.classList.remove('sidebar-resizing');
       try {
@@ -21429,7 +21429,7 @@ body.sidebar-resizing {
           $sidebarResizer.releasePointerCapture(pointerId);
         }
       } catch {}
-      if (persist && Number.isFinite(currentWidth)) {
+      if (persist && moved && Number.isFinite(currentWidth)) {
         writeStoredSidebarWidth(currentWidth);
       }
     };
@@ -21444,6 +21444,7 @@ body.sidebar-resizing {
         startX: e.clientX,
         startWidth,
         currentWidth: clampSidebarWidth(startWidth),
+        moved: false,
       };
       document.body.classList.add('sidebar-resizing');
       try {
@@ -21454,6 +21455,9 @@ body.sidebar-resizing {
     $sidebarResizer.addEventListener('pointermove', (e) => {
       if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
       const nextWidth = clampSidebarWidth(activeSidebarResize.startWidth + (e.clientX - activeSidebarResize.startX));
+      if (nextWidth !== activeSidebarResize.currentWidth) {
+        activeSidebarResize.moved = true;
+      }
       activeSidebarResize.currentWidth = nextWidth;
       applySidebarWidth(nextWidth);
     });
@@ -21464,6 +21468,11 @@ body.sidebar-resizing {
     });
 
     $sidebarResizer.addEventListener('pointercancel', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('lostpointercapture', (e) => {
       if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
       finishResize(false);
     });
