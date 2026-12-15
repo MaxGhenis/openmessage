@@ -991,7 +991,15 @@ func (s *recordingSink) ephemeralEvents() []bridge.EphemeralEvent {
 	return append([]bridge.EphemeralEvent(nil), s.ephemeral...)
 }
 
-func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
+func startGaiaLoggedOutInFlight(t *testing.T) (
+	*app.App,
+	*Adapter,
+	*fakeTransport,
+	bridge.Run,
+	context.CancelFunc,
+	chan struct{},
+) {
+	t.Helper()
 	host := newTestApp(t)
 	fake := &fakeTransport{}
 	a := newTestAdapter(t, host, fake)
@@ -1010,7 +1018,7 @@ func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 	run, err := a.Start(ctx, bridge.StartRequest{
 		AccountID:  "google-primary",
 		Generation: 1,
@@ -1027,6 +1035,11 @@ func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("GaiaLoggedOut handler never entered SessionInvalid")
 	}
+	return host, a, fake, run, cancel, release
+}
+
+func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
+	host, _, fake, run, cancel, release := startGaiaLoggedOutInFlight(t)
 
 	// Match production retirement order: cancel the run context first, wait for
 	// coordinate() to observe ctx.Done() and call Disconnect(), then let the
@@ -1045,6 +1058,27 @@ func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
 	terminalError(t, run.Done(), bridge.FailureReauthRequired)
 	if got := host.GoogleStatus().LastError; got != "Google Messages session invalidated; pair again" {
 		t.Fatalf("LastError = %q, want session invalidated message", got)
+	}
+}
+
+func TestGaiaLoggedOutInFlightBeatsConcurrentReportError(t *testing.T) {
+	host, a, _, run, _, release := startGaiaLoggedOutInFlight(t)
+
+	// Report a real HTTP 401 failure while GaiaLoggedOut is still inside
+	// SessionInvalid, then release the logout handler and verify logout wins.
+	if !a.ReportError(errors.New("HTTP 401: invalid authentication credentials")) {
+		t.Fatal("ReportError() = false while GaiaLoggedOut was in flight, want true")
+	}
+	close(release)
+	stopRun(t, run)
+
+	terminalError(t, run.Done(), bridge.FailureReauthRequired)
+	status := host.GoogleStatus()
+	if status.Paired || !status.NeedsPairing || status.NeedsRepair || status.AuthExpired {
+		t.Fatalf("status = %+v, want unpaired + needs_pairing only", status)
+	}
+	if status.LastError != "Google Messages session invalidated; pair again" {
+		t.Fatalf("LastError = %q, want session invalidated message", status.LastError)
 	}
 }
 

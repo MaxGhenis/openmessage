@@ -165,16 +165,18 @@ func TestSupervisorProbeFailureYieldsOnlyToConcurrentLogout(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		probeErr   error
-		stopErr    error
-		timeOut    bool
-		preFill    bool
-		wantRepair bool
+		name            string
+		probeErr        error
+		stopErr         error
+		timeOut         bool
+		waitCancelFirst bool
+		preFill         bool
+		wantRepair      bool
 	}{
 		{name: "probe 401 while logout buffered", probeErr: authErr, stopErr: logoutErr, preFill: true},
 		{name: "probe 401 while logout finishes in Stop", probeErr: authErr, stopErr: logoutErr},
 		{name: "probe timeout while logout finishes in Stop", stopErr: logoutErr, timeOut: true},
+		{name: "probe 401 at deadline while logout finishes in Stop", probeErr: authErr, stopErr: logoutErr, timeOut: true, waitCancelFirst: true},
 		{name: "passing probe while logout buffered", stopErr: logoutErr, preFill: true},
 		{name: "probe 401 still repairs when run also parked", probeErr: authErr, stopErr: parkErr, wantRepair: true},
 	}
@@ -183,13 +185,14 @@ func TestSupervisorProbeFailureYieldsOnlyToConcurrentLogout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newSupervisorManualClock(supervisorTestEpoch)
 			run := &terminalProbeRun{
-				ready:       make(chan struct{}),
-				done:        make(chan error, 1),
-				probeHit:    make(chan struct{}, 1),
-				probeCancel: make(chan struct{}, 1),
-				releaseCh:   make(chan struct{}),
-				probeErr:    tc.probeErr,
-				stopErr:     tc.stopErr,
+				ready:           make(chan struct{}),
+				done:            make(chan error, 1),
+				waitCancelFirst: tc.waitCancelFirst,
+				probeHit:        make(chan struct{}, 1),
+				probeCancel:     make(chan struct{}, 1),
+				releaseCh:       make(chan struct{}),
+				probeErr:        tc.probeErr,
+				stopErr:         tc.stopErr,
 			}
 			close(run.ready)
 
@@ -234,6 +237,9 @@ func TestSupervisorProbeFailureYieldsOnlyToConcurrentLogout(t *testing.T) {
 				case <-run.probeCancel:
 				case <-time.After(supervisorTestTimeout):
 					t.Fatal("supervisor never canceled probe context at ProbeTimeout")
+				}
+				if tc.waitCancelFirst {
+					close(run.releaseCh)
 				}
 			} else {
 				close(run.releaseCh)
