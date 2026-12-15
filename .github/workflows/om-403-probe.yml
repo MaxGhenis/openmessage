@@ -1,0 +1,183 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/queued-send-storage.spec.js e2e/ui.spec.js -g "queued-send-storage|prunes a stale failed queued bubble" --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "saves-only-its-own": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    const list = storedQueuedSends()\n",
+              "    const list = []\n"
+             ]
+            ]
+           ],
+           "saves-everything-it-holds": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    const changed = new Map(pendingSendQueue\n      .filter(item => unsavedQueuedSendIDs.has(item.id))\n",
+              "    const changed = new Map(pendingSendQueue\n"
+             ]
+            ]
+           ],
+           "brings-back-a-sent-one": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      .filter(item => changed.has(item.id) || !unsavedQueuedSendIDs.has(item.id))\n",
+              ""
+             ]
+            ]
+           ],
+           "keeps-the-first-save": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      .map(item => changed.get(item.id) || item);",
+              "      .map(item => item);"
+             ]
+            ]
+           ],
+           "new-ones-first": [
+            "internal/web/static/index.html",
+            [
+             [
+              "list.concat(...changed.values())",
+              "[...changed.values()].concat(list)"
+             ]
+            ]
+           ],
+           "loads-backwards": [
+            "internal/web/static/index.html",
+            [
+             [
+              "parsed.map(normalizeQueuedSend).filter(Boolean)",
+              "parsed.map(normalizeQueuedSend).filter(Boolean).reverse()"
+             ]
+            ]
+           ],
+           "forgets-a-failed-save": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    } catch (err) {\n      console.warn('Failed to save pending sends:', err);\n",
+              "    } catch (err) {\n      unsavedQueuedSendIDs.clear();\n      console.warn('Failed to save pending sends:', err);\n"
+             ]
+            ]
+           ],
+           "undoes-a-retry": [
+            "internal/web/static/index.html",
+            [
+             [
+              "saveQueuedSends(...removed.filter(id => !retried.has(id)));",
+              "saveQueuedSends(...removed);"
+             ]
+            ]
+           ],
+           "keeps-a-confirmed-one": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    saveQueuedSends(...removed.filter(id => !retried.has(id)));\n",
+              ""
+             ]
+            ]
+           ],
+           "a-failure-is-not-saved": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    Object.assign(item, patch);\n    saveQueuedSends(id);\n",
+              "    Object.assign(item, patch);\n    if (patch.status !== 'failed') saveQueuedSends(id);\n"
+             ]
+            ]
+           ],
+           "a-retry-is-not-saved": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    Object.assign(item, patch);\n    saveQueuedSends(id);\n",
+              "    Object.assign(item, patch);\n    if (patch.status !== 'pending') saveQueuedSends(id);\n"
+             ]
+            ]
+           ],
+           "damaged-entries-stay": [
+            "internal/web/static/index.html",
+            [
+             [
+              "parsed.filter(item => item && typeof item.id === 'string')",
+              "parsed"
+             ]
+            ]
+           ],
+           "a-damaged-list-stops-saving": [
+            "internal/web/static/index.html",
+            [
+             [
+              "parsed.filter(item => item && typeof item.id === 'string') : [];\n    } catch (_) {\n      return [];",
+              "parsed.filter(item => item && typeof item.id === 'string') : [];\n    } catch (_) {\n      throw _;"
+             ]
+            ]
+           ],
+           "a-new-key-per-tab": [
+            "internal/web/static/index.html",
+            [
+             [
+              "item.body, item.reply_to_id, item.id);\n      return String((resp && (resp.local_message_id || resp.message_id)) || '');\n    }\n    if (item.type === 'gif')",
+              "item.body, item.reply_to_id, freshV2IdempotencyKey());\n      return String((resp && (resp.local_message_id || resp.message_id)) || '');\n    }\n    if (item.type === 'gif')"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/queued-send-storage.spec.js e2e/ui.spec.js -g "queued-send-storage|prunes a stale failed queued bubble" --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/queued-send-storage.spec.js e2e/ui.spec.js -g "queued-send-storage|prunes a stale failed queued bubble" --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
