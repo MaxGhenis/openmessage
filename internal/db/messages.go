@@ -923,6 +923,98 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 	return tx.Commit()
 }
 
+// ReconcileGoogleMessagesWindow removes canonical Google (sms) messages in
+// conversationID within [minTS, maxTS] that are no longer present in presentIDs
+// (for example, an original RCS message replaced on the phone by an edit).
+// When triggerMsgID is non-empty and a removed message was within 10ms of
+// triggerTimestampMS with the same is_from_me, triggerMsgID is marked edited=1.
+func (s *Store) ReconcileGoogleMessagesWindow(conversationID string, presentIDs []string, minTS, maxTS int64, triggerMsgID string, triggerTimestampMS int64, triggerIsFromMe bool) ([]string, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" || len(presentIDs) == 0 || maxTS <= 0 {
+		return nil, nil
+	}
+
+	presentSet := make(map[string]struct{}, len(presentIDs))
+	for _, id := range presentIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			presentSet[id] = struct{}{}
+		}
+	}
+	if len(presentSet) == 0 {
+		return nil, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`
+		SELECT message_id, timestamp_ms, is_from_me
+		FROM messages
+		WHERE conversation_id = ?
+			AND message_id NOT LIKE 'tmp\_%' ESCAPE '\'
+			AND (source_platform = '' OR source_platform = 'sms')
+			AND timestamp_ms BETWEEN ? AND ?
+	`, conversationID, minTS, maxTS)
+	if err != nil {
+		return nil, err
+	}
+
+	var toDelete []string
+	replacedNearTrigger := false
+	triggerMsgID = strings.TrimSpace(triggerMsgID)
+	for rows.Next() {
+		var msgID string
+		var tsMS int64
+		var isFromMeInt int
+		if err := rows.Scan(&msgID, &tsMS, &isFromMeInt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if _, keep := presentSet[msgID]; keep {
+			continue
+		}
+		toDelete = append(toDelete, msgID)
+		if triggerMsgID != "" && triggerTimestampMS > 0 && (isFromMeInt != 0) == triggerIsFromMe {
+			diff := tsMS - triggerTimestampMS
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= googleEditTimestampWindowMS {
+				replacedNearTrigger = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+
+	for _, msgID := range toDelete {
+		if _, err := s.deleteMessages(tx, `conversation_id = ? AND message_id = ?`, conversationID, msgID); err != nil {
+			return nil, err
+		}
+	}
+
+	if replacedNearTrigger {
+		if _, err := tx.Exec(`UPDATE messages SET edited = 1 WHERE message_id = ?`, triggerMsgID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return toDelete, nil
+}
+
 // MessageCount returns the total number of messages, optionally filtered by source platform.
 func (s *Store) MessageCount(sourcePlatform string) (int, error) {
 	var count int

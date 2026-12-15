@@ -2102,3 +2102,36 @@ func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileEditReplacementPrunesReplacedGoogleMessage(t *testing.T) {
+	mock := singleInboxMock("423", "Lisa")
+	mock.messages = map[string][][]*gmproto.Message{
+		"423": {{
+			makeMsg("18227", "423", "good luck with pat duty today.", 1797338607291),
+			makeMsg("18225", "423", "earlier", 1797287859338),
+		}},
+	}
+	a := newTestApp(t, mock)
+
+	for _, m := range []*db.Message{
+		{MessageID: "18225", ConversationID: "423", Body: "earlier", TimestampMS: 1797287859338, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+		{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+	} {
+		if err := a.Store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+
+	a.reconcileEditReplacement("423", "18227", 1797338607291, true)
+
+	if gone, _ := a.Store.GetMessageByID("18226"); gone != nil {
+		t.Fatalf("18226 should be pruned after edit reconcile, got %+v", gone)
+	}
+	if kept, _ := a.Store.GetMessageByID("18227"); kept == nil || !kept.Edited {
+		t.Fatalf("18227 = %+v, want non-nil with Edited=true", kept)
+	}
+	if earlier, _ := a.Store.GetMessageByID("18225"); earlier == nil {
+		t.Fatal("18225 should remain untouched")
+	}
+}

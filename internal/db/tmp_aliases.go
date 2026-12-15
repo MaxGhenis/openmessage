@@ -116,11 +116,12 @@ const (
 // GoogleReconcileResult reports what StoreGoogleMessageAndReconcile removed,
 // claimed, or restored while reconciling an incoming Google message.
 type GoogleReconcileResult struct {
-	DeletedPlaceholderIDs []string
-	MatchedAlias          bool
-	MatchedFallback       bool
-	RecordedEarlyAlias    bool
-	RestoredPlaceholderID string
+	DeletedPlaceholderIDs   []string
+	MatchedAlias            bool
+	MatchedFallback         bool
+	RecordedEarlyAlias      bool
+	RestoredPlaceholderID   string
+	PossibleEditReplacement bool
 }
 
 // GoogleV2ProjectionResult summarizes an atomic V2 Google outbox projection
@@ -1143,10 +1144,50 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 		}
 	}
 
+	if !state.Existed && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_") &&
+		m.TimestampMS > 0 && (wireTmpID == "" || wireTmpID == m.MessageID) &&
+		len(res.DeletedPlaceholderIDs) == 0 && !res.MatchedAlias {
+		nearby, nerr := hasNearbyGoogleMessageTx(tx, m, googleEditTimestampWindowMS)
+		if nerr != nil {
+			return nil, nerr
+		}
+		res.PossibleEditReplacement = nearby
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+const googleEditTimestampWindowMS int64 = 10
+
+func hasNearbyGoogleMessageTx(tx *sql.Tx, m *Message, windowMS int64) (bool, error) {
+	if tx == nil || m == nil || strings.TrimSpace(m.ConversationID) == "" || m.TimestampMS <= 0 {
+		return false, nil
+	}
+	isFromMeInt := 0
+	if m.IsFromMe {
+		isFromMeInt = 1
+	}
+	var found int
+	err := tx.QueryRow(`
+		SELECT 1 FROM messages
+		WHERE conversation_id = ?
+			AND message_id != ?
+			AND message_id NOT LIKE 'tmp\_%' ESCAPE '\'
+			AND (source_platform = '' OR source_platform = 'sms')
+			AND is_from_me = ?
+			AND timestamp_ms BETWEEN ? AND ?
+		LIMIT 1
+	`, m.ConversationID, m.MessageID, isFromMeInt, m.TimestampMS-windowMS, m.TimestampMS+windowMS).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func loadMessageByIDTx(tx *sql.Tx, messageID string) (*Message, error) {

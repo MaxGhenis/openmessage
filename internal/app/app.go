@@ -200,6 +200,8 @@ type App struct {
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
+	editReconcileMu           sync.Mutex
+	editReconcile             map[string]struct{}
 }
 
 type GoogleStatusSnapshot struct {
@@ -648,6 +650,9 @@ func (a *App) LoadAndConnect() error {
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
+		OnPossibleEditReplacement: func(conversationID, messageID string, timestampMS int64, isFromMe bool) {
+			a.StartEditReplacementReconcile(conversationID, messageID, timestampMS, isFromMe)
+		},
 		OnPhoneRespondingChange: func(responding bool) {
 			a.RecordGooglePhoneResponding(responding)
 			if !responding {
@@ -825,6 +830,39 @@ func (a *App) StartPendingMediaRefresh(conversationID, messageID string) bool {
 			a.pendingMediaMu.Unlock()
 		}()
 		a.refreshPendingMediaMessageWithSchedule(conversationID, messageID, pendingMediaRefreshSchedule)
+	}()
+	return true
+}
+
+// StartEditReplacementReconcile schedules a targeted FetchMessages window
+// reconcile when an incoming Google message looks like an edit replacement
+// (untagged arrival within a few ms of an existing message).
+func (a *App) StartEditReplacementReconcile(conversationID, messageID string, timestampMS int64, isFromMe bool) bool {
+	conversationID = strings.TrimSpace(conversationID)
+	messageID = strings.TrimSpace(messageID)
+	if conversationID == "" || messageID == "" || a.backfillRunning.Load() {
+		return false
+	}
+
+	key := conversationID + "|" + messageID
+	a.editReconcileMu.Lock()
+	if a.editReconcile == nil {
+		a.editReconcile = make(map[string]struct{})
+	}
+	if _, exists := a.editReconcile[key]; exists {
+		a.editReconcileMu.Unlock()
+		return false
+	}
+	a.editReconcile[key] = struct{}{}
+	a.editReconcileMu.Unlock()
+
+	go func() {
+		defer func() {
+			a.editReconcileMu.Lock()
+			delete(a.editReconcile, key)
+			a.editReconcileMu.Unlock()
+		}()
+		a.reconcileEditReplacement(conversationID, messageID, timestampMS, isFromMe)
 	}()
 	return true
 }

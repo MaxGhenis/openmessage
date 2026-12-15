@@ -1753,3 +1753,74 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
 	}
 }
+
+func TestGoogleEditReplacementDetectionAndWindowPrune(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	// Seed an older message, the original outgoing message, a tmp placeholder, and a WhatsApp message.
+	seed := []*Message{
+		{MessageID: "18225", ConversationID: "423", Body: "earlier", TimestampMS: 1797287859338, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+		{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "tmp_pending", ConversationID: "423", Body: "still sending", TimestampMS: 1797338607290, Status: "OUTGOING_SENDING", IsFromMe: true, SourcePlatform: "sms"},
+		{MessageID: "whatsapp:keep", ConversationID: "423", Body: "wa", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "whatsapp"},
+	}
+	for _, m := range seed {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+
+	// Normal message well after 18226 does NOT trigger PossibleEditReplacement.
+	normalRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "18230", ConversationID: "423", Body: "later msg", TimestampMS: 1797339047481, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcile(normal): %v", err)
+	}
+	if normalRes.PossibleEditReplacement {
+		t.Fatal("normal message unexpectedly flagged PossibleEditReplacement=true")
+	}
+
+	// Edited message arrives untagged at original timestamp + 1ms -> PossibleEditReplacement=true.
+	editRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcile(edit): %v", err)
+	}
+	if !editRes.PossibleEditReplacement {
+		t.Fatal("edited message PossibleEditReplacement = false, want true")
+	}
+
+	// Re-delivering the same message_id (status update) does NOT re-trigger.
+	repeatRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_READ", IsFromMe: true, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcile(repeat): %v", err)
+	}
+	if repeatRes.PossibleEditReplacement {
+		t.Fatal("repeat delivery of 18227 unexpectedly flagged PossibleEditReplacement=true")
+	}
+
+	// Window prune removes 18226, keeps 18225/18227/18230/tmp_pending/whatsapp:keep, and marks 18227 edited=true.
+	deleted, err := store.ReconcileGoogleMessagesWindow("423", []string{"18230", "18227", "18225"}, 1797287859338, 1797339047481, "18227", 1797338607291, true)
+	if err != nil {
+		t.Fatalf("ReconcileGoogleMessagesWindow: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "18226" {
+		t.Fatalf("deleted = %v, want [18226]", deleted)
+	}
+	if gone, _ := store.GetMessageByID("18226"); gone != nil {
+		t.Fatalf("18226 still present after prune: %+v", gone)
+	}
+	if editedMsg, _ := store.GetMessageByID("18227"); editedMsg == nil || !editedMsg.Edited {
+		t.Fatalf("18227 = %+v, want edited=true", editedMsg)
+	}
+	for _, keepID := range []string{"18225", "18230", "tmp_pending", "whatsapp:keep"} {
+		if m, _ := store.GetMessageByID(keepID); m == nil {
+			t.Fatalf("%s was unexpectedly pruned", keepID)
+		}
+	}
+}
