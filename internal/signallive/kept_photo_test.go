@@ -142,7 +142,7 @@ func (k *keptPhoto) wantReplaced() {
 // Signal's copy of a message replaces a photo we already have only when
 // signal-cli has the whole file. It downloads each file once.
 func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
-	for _, kind := range []string{"sent", "received", "edited"} {
+	for _, kind := range []string{"sent", "sent-edit", "received", "edited"} {
 		for _, tc := range []struct{ name, file, size string }{
 			{"the download failed", "", `,"size":10`},
 			{"half a file", "half!", `,"size":10`},
@@ -151,12 +151,7 @@ func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
 			{"a size of zero and an empty file", " ", `,"size":0`},
 		} {
 			t.Run(kind+", "+tc.name, func(t *testing.T) {
-				var k *keptPhoto
-				if kind == "sent" {
-					k = newSentPhoto(t, keptPhotoTime)
-				} else {
-					k = newImportedPhoto(t)
-				}
+				k := newPhotoFor(t, kind)
 				switch tc.file {
 				case "":
 				case " ":
@@ -165,7 +160,7 @@ func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
 					k.download(tc.file)
 				}
 				k.receive(kind, tc.size)
-				if msg := k.wantKept(); kind == "edited" && msg.Body != "new caption" {
+				if msg := k.wantKept(); strings.Contains(kind, "edit") && msg.Body != "new caption" {
 					t.Fatalf("body = %q, want the edit", msg.Body)
 				}
 
@@ -179,6 +174,15 @@ func TestSignalKeepsAPhotoUntilSignalCLIHasIt(t *testing.T) {
 			})
 		}
 	}
+}
+
+// newPhotoFor stores the photo that a message of this kind is a copy of.
+func newPhotoFor(t *testing.T, kind string) *keptPhoto {
+	t.Helper()
+	if strings.HasPrefix(kind, "sent") {
+		return newSentPhoto(t, keptPhotoTime)
+	}
+	return newImportedPhoto(t)
 }
 
 // The kept file goes only after the message that replaces it is saved.
@@ -226,61 +230,130 @@ func TestSignalTakesAPhotoOfUnknownSize(t *testing.T) {
 		gone bool
 	}{{"our copy is there", false}, {"our copy has gone", true}} {
 		for _, kind := range []string{"sent", "received", "edited"} {
-			t.Run(kind+", "+tc.name, func(t *testing.T) {
-				var k *keptPhoto
-				if kind == "sent" {
-					k = newSentPhoto(t, keptPhotoTime)
-				} else {
-					k = newImportedPhoto(t)
-				}
-				if tc.gone {
-					if err := os.Remove(k.path); err != nil {
-						t.Fatal(err)
+			for _, size := range []string{"", `,"size":0`} {
+				t.Run(kind+", "+tc.name+", size "+size, func(t *testing.T) {
+					k := newPhotoFor(t, kind)
+					if tc.gone {
+						if err := os.Remove(k.path); err != nil {
+							t.Fatal(err)
+						}
 					}
-				}
-				k.download("all of it!")
-				k.receive(kind, "")
-				k.wantReplaced()
-				if _, err := os.Stat(k.path); kind == "sent" && !os.IsNotExist(err) {
-					t.Fatalf("our copy of the sent photo is still there: %v", err)
-				}
-			})
+					k.download("all of it!")
+					k.receive(kind, size)
+					k.wantReplaced()
+					if _, err := os.Stat(k.path); kind == "sent" && !os.IsNotExist(err) {
+						t.Fatalf("our copy of the sent photo is still there: %v", err)
+					}
+				})
+			}
 		}
 	}
 }
 
-// A photo that signal-cli already has stays when a copy of the message names
-// a file it doesn't have.
-func TestSignalKeepsSignalCLIsOwnPhoto(t *testing.T) {
-	k := newKeptPhoto(t)
-	storeSignalAttachmentForTest(t, k.bridge.configDir, "old.jpg", "my photo")
-	source := signalIncomingSourceID(keptPhotoChat, keptPhotoContact, keptPhotoTime, "")
-	k.id = "signal:" + source
-	if err := k.store.UpsertMessage(&db.Message{
-		MessageID: k.id, ConversationID: keptPhotoChat, SourcePlatform: "signal", SourceID: source,
-		SenderNumber: keptPhotoContact, TimestampMS: keptPhotoTime, Status: "received",
-		Body: "[Photo]", MimeType: "image/png", MediaID: "signalatt:old.jpg",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	k.receive("received", `,"size":10`)
-	if msg := k.wantKept(); msg.MediaID != "signalatt:old.jpg" {
-		t.Fatalf("media = %q, want signal-cli's own copy", msg.MediaID)
+// A stored copy whose file has gone doesn't hold back signal-cli's, even
+// before signal-cli has it, so a file put back later is found, as before.
+func TestSignalDropsAKeptCopyThatHasGone(t *testing.T) {
+	for _, kind := range []string{"sent", "sent-edit", "received", "edited"} {
+		t.Run(kind, func(t *testing.T) {
+			k := newPhotoFor(t, kind)
+			if err := os.Remove(k.path); err != nil {
+				t.Fatal(err)
+			}
+			k.receive(kind, `,"size":10`)
+			k.wantReplaced()
+		})
 	}
 }
 
-// An edit from my other device that brings the whole photo removes the copy
-// kept from the send, once it's saved.
-func TestSignalSentEditRemovesTheKeptCopy(t *testing.T) {
+// A photo that signal-cli already has stays when a copy of the message names
+// a file it doesn't have, while signal-cli's earlier file is there.
+func TestSignalKeepsSignalCLIsOwnPhoto(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("earlier file gone %v", gone), func(t *testing.T) {
+			k := newKeptPhoto(t)
+			if !gone {
+				storeSignalAttachmentForTest(t, k.bridge.configDir, "old.jpg", "my photo")
+			}
+			source := signalIncomingSourceID(keptPhotoChat, keptPhotoContact, keptPhotoTime, "")
+			k.id = "signal:" + source
+			if err := k.store.UpsertMessage(&db.Message{
+				MessageID: k.id, ConversationID: keptPhotoChat, SourcePlatform: "signal", SourceID: source,
+				SenderNumber: keptPhotoContact, TimestampMS: keptPhotoTime, Status: "received",
+				Body: "[Photo]", MimeType: "image/png", MediaID: "signalatt:old.jpg",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			k.receive("received", `,"size":10`)
+			if gone {
+				k.wantReplaced()
+			} else if msg := k.wantKept(); msg.MediaID != "signalatt:old.jpg" {
+				t.Fatalf("media = %q, want signal-cli's own copy", msg.MediaID)
+			}
+		})
+	}
+}
+
+// A stored reference that can't be checked stays when signal-cli's download
+// failed: another kind of reference, or a file whose folder can't be read.
+func TestSignalKeepsAPhotoItCantCheck(t *testing.T) {
+	t.Run("a v2 blob", func(t *testing.T) {
+		k := newImportedPhoto(t)
+		if err := k.store.UpsertMessage(&db.Message{
+			MessageID: k.id, ConversationID: keptPhotoChat, SourcePlatform: "signal", SourceID: strings.TrimPrefix(k.id, "signal:"),
+			SenderNumber: keptPhotoContact, TimestampMS: keptPhotoTime, Status: "received",
+			Body: "[Photo]", MimeType: "image/png", MediaID: "v2blob:0123abcd",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		k.receive("received", `,"size":10`)
+		if msg, err := k.store.GetMessageByID(k.id); err != nil || msg == nil || msg.MediaID != "v2blob:0123abcd" {
+			t.Fatalf("message = %+v, %v; want the v2 blob kept", msg, err)
+		}
+	})
+	t.Run("a folder it can't read", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads any folder")
+		}
+		k := newImportedPhoto(t)
+		dir := filepath.Dir(k.path)
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		k.receive("received", `,"size":10`)
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		k.wantKept()
+	})
+}
+
+// A transcript replayed after newer messages still finds the message it's a
+// copy of, and keeps its photo until signal-cli has the file.
+func TestSignalKeepsASentPhotoBehindNewerMessages(t *testing.T) {
 	k := newSentPhoto(t, keptPhotoTime)
-	k.download("half!")
+	for i := int64(1); i <= 30; i++ {
+		if err := k.store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:%d", keptPhotoTime+i*1_000), ConversationID: keptPhotoChat, SourcePlatform: "signal",
+			SenderNumber: keptPhotoContact, TimestampMS: keptPhotoTime + i*1_000, Status: "received", Body: fmt.Sprintf("reply %d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	k.receive("sent", `,"size":10`)
 	k.wantKept()
+}
+
+// An edit can land on a nearby message when its own isn't stored, so it
+// never removes a file. Here it lands on the right message, takes signal-cli's
+// copy, and the kept file stays on disk, as before.
+func TestSignalEditsLeaveTheKeptFile(t *testing.T) {
+	k := newSentPhoto(t, keptPhotoTime)
 	k.download("all of it!")
 	k.receive("sent-edit", `,"size":10`)
 	k.wantReplaced()
-	if _, err := os.Stat(k.path); !os.IsNotExist(err) {
-		t.Fatalf("our copy of the photo is still there: %v", err)
+	if _, err := os.Stat(k.path); err != nil {
+		t.Fatalf("the edit removed the kept file: %v", err)
 	}
 }
 

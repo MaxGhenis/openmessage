@@ -3219,10 +3219,11 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		updated.ReplyToID = replyToID
 	}
 	b.setSignalAttachment(&updated, targetMessage, dataMessage.Attachments)
+	// An edit can land on a nearby message when its own isn't stored, so it
+	// never removes a file, as before.
 	if err := b.store.UpsertMessage(&updated); err != nil {
 		return err
 	}
-	b.cleanupReplacedSignalAttachment(targetMessage)
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)
 	}
@@ -4083,23 +4084,17 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if b == nil || b.store == nil {
 		return nil
 	}
-	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
-	if err != nil {
-		return nil
-	}
 	// Exact identity first: web-sent media rows persist the transport timestamp
 	// as their MessageID ("signal:<ts>"), and a SentMessage sync transcript
 	// carries that same sender timestamp — a deterministic match, stronger than
 	// the body+drift heuristic below and immune to caption/placeholder drift.
 	// Without this, every web-sent media message duplicates on history sync.
+	// It's looked up directly, so a transcript replayed after newer messages
+	// still finds its message and the photo kept for it.
 	timestampID := "signal:" + strconv.FormatInt(timestamp, 10)
-	for _, msg := range msgs {
-		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
-			continue
-		}
-		if msg.MessageID == timestampID {
-			return msg
-		}
+	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
+		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" {
+		return exact
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
@@ -4107,11 +4102,18 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	}
 	// The Signal Desktop import names a message of mine by its chat and send
 	// time. Two photos sent seconds apart have the same text, so a message
-	// with that name and the same text comes before the nearest one.
+	// with that name comes before the nearest one. If its text differs, it was
+	// edited since, and a nearby message with this text is another one.
 	if imported, err := b.store.GetMessageByID(localOutgoingMessageID(conversationID, timestamp, "")); err == nil && imported != nil &&
-		imported.ConversationID == conversationID && imported.IsFromMe && imported.SourcePlatform == "signal" &&
-		strings.TrimSpace(imported.Body) == body {
-		return imported
+		imported.ConversationID == conversationID && imported.IsFromMe && imported.SourcePlatform == "signal" {
+		if strings.TrimSpace(imported.Body) == body {
+			return imported
+		}
+		return nil
+	}
+	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
+	if err != nil {
+		return nil
 	}
 	var nearestDriftMS int64 = -1
 	bodyMismatchSample := ""
@@ -4474,8 +4476,9 @@ const signalLocalAttachmentPrefix = "signallocal:"
 
 // setSignalAttachment points msg at the first attachment. signal-cli downloads
 // an attachment once, while receiving it. If its file is missing, or shorter
-// than Signal says, a copy that the stored message already names stays in use.
-// Without a size from Signal, a file that isn't empty counts, as before.
+// than Signal says, a copy that the stored message already names stays in use
+// while that copy's file is there. Without a size from Signal, a file that
+// isn't empty counts, as before.
 func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []signalAttachment) {
 	if len(attachments) == 0 {
 		return
@@ -4484,12 +4487,43 @@ func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []sign
 	if size := attachments[0].Size; size != nil && *size > 0 {
 		want = *size
 	}
-	if stored != nil && stored.MediaID != "" && !signalAttachmentHas(b.configDir, attachments[0].ID, want) {
+	if stored != nil && !signalAttachmentHas(b.configDir, attachments[0].ID, want) && b.signalMediaFileThere(stored.MediaID) {
 		msg.MimeType, msg.MediaID = stored.MimeType, stored.MediaID
 		return
 	}
 	msg.MimeType = strings.TrimSpace(attachments[0].ContentType)
 	msg.MediaID = encodeSignalAttachmentRef(attachments[0].ID)
+}
+
+// signalMediaFileThere says whether a stored reference may still have its
+// file. Only one of signal-cli's files or a local file that is missing or
+// empty counts as gone. Other references, and a file that can't be checked,
+// are kept, as before.
+func (b *Bridge) signalMediaFileThere(mediaID string) bool {
+	if strings.TrimSpace(mediaID) == "" {
+		return false
+	}
+	var paths []string
+	if id, err := decodeSignalAttachmentRef(mediaID); err == nil && b.configDir != "" {
+		for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
+			if base := filepath.Base(candidate); base == candidate && base != "." && base != ".." {
+				paths = append(paths, filepath.Join(b.configDir, "attachments", base))
+			}
+		}
+	} else if path, err := decodeSignalLocalAttachmentRef(mediaID); err == nil {
+		paths = []string{path}
+	}
+	if len(paths) == 0 {
+		return true
+	}
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		gone := os.IsNotExist(err) || (err == nil && info.Mode().IsRegular() && info.Size() == 0)
+		if !gone {
+			return true
+		}
+	}
+	return false
 }
 
 func encodeSignalAttachmentRef(id string) string {
@@ -4858,14 +4892,6 @@ func removeStagedSignalAttachment(path string) {
 	_ = os.Remove(path)
 }
 
-// cleanupLocalSignalAttachment removes the retained copy of a legacy web
-// send once its sync echo serves the attachment from Signal. The path comes
-// from a stored MediaID, which is not always one this bridge staged: the
-// Signal Desktop importer stores signallocal: references to Signal Desktop's
-// own attachment files, and its rows can match a sync echo. So only a file
-// this bridge staged is removed: one directly in outgoing-attachments (rows
-// written before per-send directories) or one inside a signal-* per-send
-// directory there, whose directory is then removed if it is empty.
 // cleanupReplacedSignalAttachment removes the copy kept from a send once the
 // saved message names another file. It reads the message back, so a save that
 // didn't happen keeps the copy.
@@ -4878,6 +4904,14 @@ func (b *Bridge) cleanupReplacedSignalAttachment(previous *db.Message) {
 	}
 }
 
+// cleanupLocalSignalAttachment removes the retained copy of a legacy web
+// send once its sync echo serves the attachment from Signal. The path comes
+// from a stored MediaID, which is not always one this bridge staged: the
+// Signal Desktop importer stores signallocal: references to Signal Desktop's
+// own attachment files, and its rows can match a sync echo. So only a file
+// this bridge staged is removed: one directly in outgoing-attachments (rows
+// written before per-send directories) or one inside a signal-* per-send
+// directory there, whose directory is then removed if it is empty.
 func (b *Bridge) cleanupLocalSignalAttachment(mediaID string) {
 	path, err := decodeSignalLocalAttachmentRef(mediaID)
 	if err != nil || path == "" || b == nil || strings.TrimSpace(b.configDir) == "" {

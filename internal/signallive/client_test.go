@@ -3403,7 +3403,7 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 		{"body mismatch", "hello signal extra", 500 * time.Millisecond, false, true},
 		{"timestamp drift beyond 15s", "hello signal", 20 * time.Second, false, true},
 		{"no local candidate at all", "", 0, false, false},
-		{"another text at the same time", "hello signal, edited", 0, false, true},
+		{"an edited copy at the same time", "hello signal, edited", 0, false, false},
 	}
 
 	for _, tc := range cases {
@@ -3460,6 +3460,34 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 				t.Fatalf("warn logged=%v want=%v (log=%q)", gotWarn, tc.wantWarn, logged)
 			}
 		})
+	}
+}
+
+// A sent message whose imported copy has since been edited isn't matched to
+// a nearby message that still has its old text.
+func TestMatchLocalOutgoingMessageStopsAtAnEditedImport(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	conversationID := "signal:+15551234567"
+	sentAt := int64(1700000000000)
+	for _, row := range []struct {
+		at   int64
+		body string
+	}{{sentAt, "hello signal, edited"}, {sentAt - 5_000, "hello signal"}} {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: localOutgoingMessageID(conversationID, row.at, ""), ConversationID: conversationID,
+			SenderNumber: "+15551230000", Body: row.body, TimestampMS: row.at, Status: "sent",
+			IsFromMe: true, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(): %v", err)
+		}
+	}
+	bridge := &Bridge{store: store, logger: zerolog.Nop()}
+	if hit := bridge.matchLocalOutgoingMessage(conversationID, "hello signal", sentAt); hit != nil {
+		t.Fatalf("matched %s (%q), want no match", hit.MessageID, hit.Body)
 	}
 }
 
