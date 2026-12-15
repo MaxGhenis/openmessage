@@ -51,6 +51,8 @@ func resolvedLinuxSignalHome(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Keep profile discovery and the expected paths on the same spelling.
+	t.Setenv("HOME", home)
 	return home
 }
 
