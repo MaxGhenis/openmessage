@@ -194,6 +194,7 @@ type App struct {
 	googleRepairPaceMu        sync.RWMutex
 	googlePull                googlePullHealth
 	googleRepairPaceCount     func() uint64
+	googleCanRepair           func() bool
 	googleSupervisorStatus    func() (GoogleSupervisorStatus, bool)
 	signalLifecycleMu         sync.RWMutex
 	signalLifecycleNotifier   SignalLifecycleNotifier
@@ -845,6 +846,15 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
 	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing)
+	cannotAutoRefresh := a.googleAutoRefreshUnavailableWith(supervisor)
+	authExpired := a.googleAuthExpired.Load() && !blocked && !cannotAutoRefresh
+	if blocked || cannotAutoRefresh {
+		if lastError == googleAuthExpiredStatusMessage ||
+			(blocked && isAuthExpiredBlock(supervisor) &&
+				(lastError == "" || lastError == googleConnectionLostStatusMessage || lastError == googleSyncInterruptedStatusMessage)) {
+			lastError = googleExpiredLastError(supervisor)
+		}
+	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,
 		Paired:       paired,
@@ -859,7 +869,7 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		// it needs a person, though not a re-pair.
 		NeedsRepair:     needsRepair,
 		LastError:       lastError,
-		AuthExpired:     a.googleAuthExpired.Load(),
+		AuthExpired:     authExpired,
 		PhoneResponding: a.GooglePhoneResponding(),
 		RepairsPaced:    a.GoogleRepairsPaced(),
 		Reconnecting: paired && !connected && !needsRepair &&
@@ -868,6 +878,14 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		Supervisor:    supervisor,
 		PullHealth:    a.GooglePullHealth(),
 	}
+}
+
+// SetGoogleCanRepair installs the predicate reporting whether automatic Google
+// cookie refresh is configured on this host.
+func (a *App) SetGoogleCanRepair(canRepair func() bool) {
+	a.googleRepairPaceMu.Lock()
+	a.googleCanRepair = canRepair
+	a.googleRepairPaceMu.Unlock()
 }
 
 // SetGoogleSupervisorStatus installs the reader of the Google supervisor's

@@ -114,6 +114,9 @@ func isPhoneWaitDeadline(callCtx, parentCtx context.Context, err error) bool {
 func New(accountID string, host *app.App, canRepair func() bool) *Adapter {
 	a := &Adapter{accountID: accountID, host: host, canRepair: canRepair}
 	a.newClient = a.loadClient
+	if host != nil {
+		host.SetGoogleCanRepair(a.repairAvailable)
+	}
 	return a
 }
 
@@ -407,6 +410,10 @@ type run struct {
 	readyOnce  sync.Once
 	finishOnce sync.Once
 
+	finishMu    sync.Mutex
+	terminalSet bool
+	terminalErr error
+
 	admissionMu sync.Mutex
 	admitting   bool
 	callbacks   sync.WaitGroup
@@ -550,13 +557,18 @@ func (r *run) coordinate(ctx context.Context) {
 	select {
 	case terminal = <-r.finish:
 	case <-ctx.Done():
-		terminal = ctx.Err()
+		select {
+		case terminal = <-r.finish:
+		default:
+			terminal = ctx.Err()
+		}
 	}
 
 	r.closeAdmission()
 	r.transport.SetEventHandler(nil)
 	r.transport.Disconnect()
 	r.callbacks.Wait()
+	terminal = r.takeTerminal(terminal)
 	if terminal == nil || errors.Is(terminal, context.Canceled) {
 		r.generation.ConnectionLost()
 	}
@@ -568,6 +580,7 @@ func (r *run) coordinate(ctx context.Context) {
 }
 
 func (r *run) requestFinish(err error) {
+	r.recordTerminal(err)
 	r.finishOnce.Do(func() {
 		// Make the terminal decision close callback admission immediately. This
 		// prevents a second libgm or legacy-operation callback from racing in
@@ -575,6 +588,54 @@ func (r *run) requestFinish(err error) {
 		r.closeAdmission()
 		r.finish <- err
 	})
+}
+
+func (r *run) recordTerminal(err error) {
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
+	if !r.terminalSet {
+		r.terminalSet = true
+		r.terminalErr = err
+		return
+	}
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	if r.terminalErr == nil || errors.Is(r.terminalErr, context.Canceled) ||
+		terminalFailureRank(err) > terminalFailureRank(r.terminalErr) {
+		r.terminalErr = err
+	}
+}
+
+func (r *run) takeTerminal(fallback error) error {
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
+	if r.terminalSet && (r.terminalErr != nil || fallback == nil || errors.Is(fallback, context.Canceled)) {
+		if r.terminalErr == nil && fallback != nil {
+			return fallback
+		}
+		return r.terminalErr
+	}
+	return fallback
+}
+
+func terminalFailureRank(err error) int {
+	failure, ok := asOpError(err)
+	if !ok {
+		return 0
+	}
+	switch failure.Class {
+	case bridge.FailureReauthRequired, bridge.FailureUnpaired,
+		bridge.FailureUpgradeRequired, bridge.FailureMisconfigured,
+		bridge.FailureUnsupported:
+		return 3
+	case bridge.FailureCredentialsExpired:
+		return 2
+	case bridge.FailureRateLimited:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (r *run) closeAdmission() {
@@ -822,7 +883,7 @@ func (r *run) applyFailureStatus(failure bridge.OpError) {
 		r.generation.AuthExpired(failure.Cause)
 	case bridge.FailureUpgradeRequired, bridge.FailureMisconfigured, bridge.FailureUnsupported:
 		if app.IsGoogleAuthExpiredError(failure.Cause) {
-			r.generation.AuthExpired(failure.Cause)
+			r.generation.AuthExpiredManual(failure.Cause)
 		}
 		r.adapter.host.FlagGoogleNeedsRepair()
 	case bridge.FailureReauthRequired:

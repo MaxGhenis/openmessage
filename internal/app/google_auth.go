@@ -2,7 +2,42 @@ package app
 
 import "strings"
 
-const googleAuthExpiredStatusMessage = "Google Messages session cookie expired; refreshing and reconnecting..."
+const (
+	googleAuthExpiredStatusMessage     = "Google Messages session cookie expired; refreshing and reconnecting..."
+	googleAuthExpiredManualMessage     = "Google Messages session cookie expired; pair again"
+	googleAuthExpiredRetryMessage      = "Google Messages session cookie expired; reconnect or pair again"
+	googleConnectionLostStatusMessage  = "Google Messages connection lost; reconnecting…"
+	googleSyncInterruptedStatusMessage = "Google Messages sync interrupted; reconnecting…"
+)
+
+func (a *App) googleAutoRefreshUnavailableWith(supervisor *GoogleSupervisorStatus) bool {
+	a.googleRepairPaceMu.RLock()
+	canRepair := a.googleCanRepair
+	a.googleRepairPaceMu.RUnlock()
+	if canRepair != nil && !canRepair() {
+		return true
+	}
+	return supervisor != nil && supervisor.State == "blocked"
+}
+
+func isAuthExpiredBlock(supervisor *GoogleSupervisorStatus) bool {
+	if supervisor == nil || supervisor.State != "blocked" {
+		return false
+	}
+	return supervisor.ErrorClass == "credentials_expired" ||
+		supervisor.ErrorFingerprint == "google_auth_expired" ||
+		supervisor.BlockReason == "repair_failed" ||
+		supervisor.BlockReason == "repair_unavailable"
+}
+
+func googleExpiredLastError(supervisor *GoogleSupervisorStatus) string {
+	if supervisor != nil && supervisor.State == "blocked" &&
+		supervisor.BlockReason == "repeated_failure" &&
+		supervisor.ErrorClass == "credentials_expired" {
+		return googleAuthExpiredRetryMessage
+	}
+	return googleAuthExpiredManualMessage
+}
 
 // IsGoogleAuthExpiredError reports whether a Google Messages API error means
 // the linked-device web cookies/session are no longer accepted by Google.
@@ -30,7 +65,13 @@ func (a *App) HandleGoogleAuthExpiredError(err error) bool {
 	}
 	a.Connected.Store(false)
 	firstNotification := a.googleAuthExpired.CompareAndSwap(false, true)
-	a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	supervisor := a.googleSupervisorSnapshot()
+	if a.googleAutoRefreshUnavailableWith(supervisor) {
+		a.googleNeedsRepair.Store(true)
+		a.setGoogleLastError(googleExpiredLastError(supervisor))
+	} else {
+		a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	}
 	a.emitStatusChange(false)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
 	if firstNotification {

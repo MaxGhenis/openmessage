@@ -114,7 +114,7 @@ func (g *GoogleGeneration) ConnectionLost() {
 	}
 	a := g.app
 	a.Connected.Store(false)
-	a.setGoogleLastError("Google Messages connection lost; reconnecting…")
+	a.setGoogleLastError(googleConnectionLostStatusMessage)
 	a.emitStatusChange(false)
 	a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
 }
@@ -125,10 +125,31 @@ func (g *GoogleGeneration) AuthExpired(err error) {
 	}
 	a := g.app
 	a.Connected.Store(false)
-	a.googleAuthExpired.Store(true)
-	a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	supervisor := a.googleSupervisorSnapshot()
+	if a.googleAutoRefreshUnavailableWith(supervisor) {
+		a.googleNeedsRepair.Store(true)
+		a.setGoogleLastError(googleExpiredLastError(supervisor))
+	} else {
+		a.googleAuthExpired.Store(true)
+		a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	}
 	a.emitStatusChange(false)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
+}
+
+// AuthExpiredManual records an expired Google session when automatic
+// credential repair is unavailable, surfacing needs_repair without promising a
+// refresh.
+func (g *GoogleGeneration) AuthExpiredManual(err error) {
+	if !g.current() || !IsGoogleAuthExpiredError(err) {
+		return
+	}
+	a := g.app
+	a.Connected.Store(false)
+	a.googleNeedsRepair.Store(true)
+	a.setGoogleLastError(googleAuthExpiredManualMessage)
+	a.emitStatusChange(false)
+	a.Logger.Warn().Err(err).Msg("Google auth expired without automatic refresh; marking needs repair")
 }
 
 func (g *GoogleGeneration) SessionInvalid() {
@@ -157,7 +178,7 @@ func (g *GoogleGeneration) SyncInterrupted() {
 	}
 	a := g.app
 	a.Connected.Store(false)
-	a.setGoogleLastError("Google Messages sync interrupted; reconnecting…")
+	a.setGoogleLastError(googleSyncInterruptedStatusMessage)
 	a.emitStatusChange(false)
 }
 

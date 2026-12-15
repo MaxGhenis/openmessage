@@ -861,6 +861,7 @@ type fakeTransport struct {
 	disconnects   int
 	probeResponse chan *libgm.IncomingRPCMessage
 	probeErr      error
+	probeFn       func(context.Context) error
 	probes        int
 }
 
@@ -881,8 +882,11 @@ func (f *fakeTransport) Disconnect() {
 func (f *fakeTransport) Probe(ctx context.Context) error {
 	f.mu.Lock()
 	f.probes++
-	response, err := f.probeResponse, f.probeErr
+	response, err, probeFn := f.probeResponse, f.probeErr, f.probeFn
 	f.mu.Unlock()
+	if probeFn != nil {
+		return probeFn(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -984,4 +988,65 @@ func (s *recordingSink) ephemeralEvents() []bridge.EphemeralEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]bridge.EphemeralEvent(nil), s.ephemeral...)
+}
+
+func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
+	host := newTestApp(t)
+	fake := &fakeTransport{}
+	a := newTestAdapter(t, host, fake)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	host.OnStatusChange = func(connected bool) {
+		if !connected && !host.GooglePaired() {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+		}
+	}
+
+	run, err := a.Start(context.Background(), bridge.StartRequest{
+		AccountID:  "google-primary",
+		Generation: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	fake.emit(&gmproto.Conversation{ConversationID: "ready"})
+	<-run.Ready()
+
+	go fake.emit(&events.GaiaLoggedOut{})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("GaiaLoggedOut handler never entered SessionInvalid")
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		stopDone <- run.Stop(ctx)
+	}()
+
+	// Give Stop a moment to call requestFinish(nil) and block on callbacks.Wait().
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop() timed out waiting for in-flight GaiaLoggedOut")
+	}
+
+	terminalError(t, run.Done(), bridge.FailureReauthRequired)
+	if got := host.GoogleStatus().LastError; got != "Google Messages session invalidated; pair again" {
+		t.Fatalf("LastError = %q, want session invalidated message", got)
+	}
 }

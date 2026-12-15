@@ -926,28 +926,39 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	l.clearTimer()
 
 	if timedOut {
-		if result.err != nil {
-			failure := classifyFailure(result.err, "probe", "probe_failed")
-			switch failure.Class {
-			case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
-				l.retireCurrent()
-				l.routeFailure(failure)
-				return
-			}
-		}
-		l.retireCurrent()
-		l.routeFailure(OpError{
+		failure := OpError{
 			Class:       FailureTransient,
 			Operation:   "probe",
 			Fingerprint: "probe_timeout",
 			Cause:       errors.New("liveness probe deadline exceeded"),
-		})
+		}
+		if result.err != nil {
+			classified := classifyFailure(result.err, "probe", "probe_failed")
+			switch classified.Class {
+			case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
+				failure = classified
+			}
+		}
+		l.retireAndRouteProbeFailure(failure)
 		return
 	}
 	if result.err != nil {
-		l.retireCurrent()
-		l.routeFailure(classifyFailure(result.err, "probe", "probe_failed"))
+		l.retireAndRouteProbeFailure(classifyFailure(result.err, "probe", "probe_failed"))
 		return
+	}
+	// If the run already terminated (e.g. server logout) in the same select
+	// cycle as a passing probe, let the terminal run completion win instead of
+	// briefly returning to StateOnline.
+	if l.done != nil {
+		select {
+		case err, ok := <-l.done:
+			if !ok {
+				err = nil
+			}
+			l.handleRunDone(err)
+			return
+		default:
+		}
 	}
 	if l.run == nil || l.snapshot.State != StateDegraded {
 		return
@@ -1493,6 +1504,42 @@ func (l *supervisorLoop) retireCurrent() error {
 	l.probeFailure = nil
 	l.probeTimedOut = false
 	return l.retireCurrentPreservingProbe()
+}
+
+// retireAndRouteProbeFailure retires the active generation and ensures a
+// stronger run-chosen terminal failure (such as FailureReauthRequired from a
+// server logout) is not lost to a concurrent probe failure (such as 401 or
+// probe timeout).
+func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
+	done := l.done
+	_ = l.retireCurrent()
+	if done != nil {
+		select {
+		case runErr, ok := <-done:
+			if ok && runErr != nil && !errors.Is(runErr, context.Canceled) {
+				runFailure := classifyFailure(runErr, "run", "run_completed")
+				if failurePrecedence(runFailure.Class) >= failurePrecedence(probeFailure.Class) {
+					probeFailure = runFailure
+				}
+			}
+		default:
+		}
+	}
+	l.routeFailure(probeFailure)
+}
+
+func failurePrecedence(class FailureClass) int {
+	switch class {
+	case FailureUnpaired, FailureReauthRequired, FailureUpgradeRequired,
+		FailureMisconfigured, FailureUnsupported, FailureRecipientMismatch:
+		return 3
+	case FailureCredentialsExpired:
+		return 2
+	case FailureRateLimited:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (l *supervisorLoop) retireCurrentPreservingProbe() error {
