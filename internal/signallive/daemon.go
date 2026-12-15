@@ -2045,30 +2045,33 @@ func (c *jsonRPCConn) missingOrIncompleteAttachments(atts []signalAttachment) []
 	if c.configDir == "" {
 		return envelopeAttachmentIDs(&signalEnvelope{DataMessage: &signalDataMessage{Attachments: atts}})
 	}
-	attachmentsDir := filepath.Join(c.configDir, "attachments")
 	var missing []string
 	for _, att := range atts {
-		id := strings.TrimSpace(att.ID)
-		if id == "" {
-			continue
-		}
-		complete := false
-		for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
-			base := filepath.Base(candidate)
-			if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
-				continue
-			}
-			info, err := os.Stat(filepath.Join(attachmentsDir, base))
-			if err == nil && info.Mode().IsRegular() && info.Size() > 0 && att.Size != nil && *att.Size > 0 && info.Size() >= *att.Size {
-				complete = true
-				break
-			}
-		}
-		if !complete {
+		if id := strings.TrimSpace(att.ID); id != "" && !signalAttachmentStored(c.configDir, att) {
 			missing = append(missing, id)
 		}
 	}
 	return slices.Clip(missing)
+}
+
+// signalAttachmentStored reports whether signal-cli has the whole file. It can't
+// tell without the size the sender declared, and then it says no.
+func signalAttachmentStored(configDir string, att signalAttachment) bool {
+	id := strings.TrimSpace(att.ID)
+	if configDir == "" || id == "" || att.Size == nil || *att.Size <= 0 {
+		return false
+	}
+	for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
+		base := filepath.Base(candidate)
+		if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(configDir, "attachments", base))
+		if err == nil && info.Mode().IsRegular() && info.Size() >= *att.Size {
+			return true
+		}
+	}
+	return false
 }
 
 func extractRPCResponseData(err error) []byte {
