@@ -3403,7 +3403,7 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 		{"body mismatch", "hello signal extra", 500 * time.Millisecond, false, true},
 		{"timestamp drift beyond 15s", "hello signal", 20 * time.Second, false, true},
 		{"no local candidate at all", "", 0, false, false},
-		{"an edited copy at the same time", "hello signal, edited", 0, false, false},
+		{"an edited copy at the same time", "hello signal, edited", 0, true, false},
 	}
 
 	for _, tc := range cases {
@@ -3465,7 +3465,7 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 
 // A sent message whose imported copy has since been edited isn't matched to
 // a nearby message that still has its old text.
-func TestMatchLocalOutgoingMessageStopsAtAnEditedImport(t *testing.T) {
+func TestMatchLocalOutgoingMessageFindsAnEditedImport(t *testing.T) {
 	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
@@ -3486,8 +3486,8 @@ func TestMatchLocalOutgoingMessageStopsAtAnEditedImport(t *testing.T) {
 		}
 	}
 	bridge := &Bridge{store: store, logger: zerolog.Nop()}
-	if hit := bridge.matchLocalOutgoingMessage(conversationID, "hello signal", sentAt); hit != nil {
-		t.Fatalf("matched %s (%q), want no match", hit.MessageID, hit.Body)
+	if hit := bridge.matchLocalOutgoingMessage(conversationID, "hello signal", sentAt); hit == nil || hit.MessageID != localOutgoingMessageID(conversationID, sentAt, "") {
+		t.Fatalf("matched %+v, want the edited import at that time", hit)
 	}
 }
 
