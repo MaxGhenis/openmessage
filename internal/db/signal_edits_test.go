@@ -42,16 +42,17 @@ func TestStartupKeepsTheCopyWithTheLatestSignalEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const start = int64(1_700_000_000_000)
 	for id, edit := range map[string]struct {
 		body  string
 		times []int64
 	}{
-		"signal:a": {"a longer text from an earlier edit", []int64{9_000, 1_000}},
-		"signal:b": {"the latest", []int64{10_000}},
+		"signal:a": {"a longer text from an earlier edit", []int64{start + 2_000}},
+		"signal:b": {"the latest", []int64{start + 1_000, start + 3_000}},
 		"signal:c": {"the longest text, from an edit whose time isn't known", nil},
 	} {
 		if err := store.UpsertSignalMessage(&Message{
-			MessageID: id, ConversationID: "signal:+1", SenderNumber: "+1", TimestampMS: 500, SourcePlatform: "signal", Body: edit.body, Edited: true,
+			MessageID: id, ConversationID: "signal:+1", SenderNumber: "+1", TimestampMS: start, SourcePlatform: "signal", Body: edit.body, Edited: true,
 		}, edit.times...); err != nil {
 			t.Fatal(err)
 		}
