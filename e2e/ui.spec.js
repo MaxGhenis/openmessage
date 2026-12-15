@@ -1289,6 +1289,11 @@ test('wraps favorite chips into multiple rows without horizontal overflow', asyn
   await page.route(url => url.pathname === '/api/conversations', async route => {
     const response = await route.fetch();
     const conversations = await response.json();
+    const baseConversations = conversations.map(convo => ({
+      ...convo,
+      IsFavorite: false,
+      is_favorite: false,
+    }));
     const extraFavorites = Array.from({ length: 12 }, (_, idx) => ({
       ConversationID: `fav-wrap-${idx + 1}`,
       Name: `Favorite Contact ${idx + 1}`,
@@ -1301,7 +1306,7 @@ test('wraps favorite chips into multiple rows without horizontal overflow', asyn
       IsFavorite: true,
       is_favorite: true,
     }));
-    await route.fulfill({ response, json: [...conversations, ...extraFavorites] });
+    await route.fulfill({ response, json: [...baseConversations, ...extraFavorites] });
   });
   await page.reload();
 
