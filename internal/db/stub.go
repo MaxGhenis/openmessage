@@ -61,7 +61,7 @@ const emptyStubSQLPredicate = `
 // (e.g. legitimately ahead from metadata) are left alone. Returns the count.
 func (s *Store) RepairEmptyStubMessages() (int, error) {
 	// Affected conversations and the newest stub timestamp in each, BEFORE delete.
-	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms) FROM messages WHERE ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
+	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms) FROM messages WHERE hidden = 0 AND ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
 	if err != nil {
 		return 0, err
 	}
@@ -86,7 +86,7 @@ func (s *Store) RepairEmptyStubMessages() (int, error) {
 	}
 	defer tx.Rollback()
 
-	res, err := s.deleteMessages(tx, emptyStubSQLPredicate)
+	res, err := s.deleteMessages(tx, `hidden = 0 AND `+emptyStubSQLPredicate)
 	if err != nil {
 		return 0, err
 	}
@@ -106,7 +106,7 @@ func recomputeConversationLastMessageTSIfAtMostTx(tx *sql.Tx, maxRemovedTSByConv
 	for conv, maxRemovedTS := range maxRemovedTSByConv {
 		if _, err := tx.Exec(`
 			UPDATE conversations
-			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?), 0)
+			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ? AND hidden = 0), 0)
 			WHERE conversation_id = ? AND last_message_ts <= ?
 		`, conv, conv, maxRemovedTS); err != nil {
 			return err

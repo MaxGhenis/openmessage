@@ -888,6 +888,111 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	return true, false
 }
 
+func (a *App) reconcileEditReplacement(convID, messageID string, timestampMS int64, isFromMe bool) {
+	if timestampMS <= 0 || strings.TrimSpace(convID) == "" || strings.TrimSpace(messageID) == "" {
+		return
+	}
+	catchUp := a.beginGoogleCatchUp("edit_replacement_reconcile")
+	if catchUp == nil {
+		return
+	}
+	defer catchUp.finish()
+
+	presentIDs := make([]string, 0, recentReconcileMessageLimit)
+	seen := make(map[string]struct{}, recentReconcileMessageLimit)
+	seenCursors := make(map[string]struct{})
+	var cursor *gmproto.Cursor
+	var minFetchedTS, maxFetchedTS int64
+	reachedEnd := false
+
+	for page := 0; page < recentReconcileMaxPages; page++ {
+		if !catchUp.stillCurrent() {
+			return
+		}
+		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
+		if err != nil {
+			if a.HandleGoogleAuthExpiredError(err) {
+				return
+			}
+			a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Int("page", page).Msg("Edit replacement reconcile: fetch failed")
+			return
+		}
+		msgs := msgResp.GetMessages()
+		if len(msgs) == 0 {
+			reachedEnd = true
+			break
+		}
+
+		fresh := make([]*gmproto.Message, 0, len(msgs))
+		for _, msg := range msgs {
+			if msg == nil {
+				continue
+			}
+			id := strings.TrimSpace(msg.GetMessageID())
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			fresh = append(fresh, msg)
+			presentIDs = append(presentIDs, id)
+			if ts := msg.GetTimestamp() / 1000; ts > 0 {
+				if minFetchedTS == 0 || ts < minFetchedTS {
+					minFetchedTS = ts
+				}
+				if ts > maxFetchedTS {
+					maxFetchedTS = ts
+				}
+			}
+		}
+		if len(fresh) == 0 {
+			break
+		}
+
+		if minFetchedTS > 0 && minFetchedTS < timestampMS-db.GoogleEditTimestampWindowMS {
+			break
+		}
+
+		nextCursor := msgResp.GetCursor()
+		if nextCursor != nil && nextCursor.GetLastItemID() == "" && nextCursor.GetLastItemTimestamp() == 0 {
+			nextCursor = nil
+		}
+		if nextCursor == nil {
+			if oldest := oldestCursorAnchor(msgs, fresh); oldest != nil {
+				nextCursor = &gmproto.Cursor{
+					LastItemID:        oldest.GetMessageID(),
+					LastItemTimestamp: oldest.GetTimestamp() / 1000,
+				}
+			}
+		}
+		if nextCursor == nil {
+			break
+		}
+		cursorKey := fmt.Sprintf("%s@%d", nextCursor.GetLastItemID(), nextCursor.GetLastItemTimestamp())
+		if _, dup := seenCursors[cursorKey]; dup {
+			break
+		}
+		seenCursors[cursorKey] = struct{}{}
+		cursor = nextCursor
+	}
+
+	if a.Store == nil || len(presentIDs) == 0 {
+		return
+	}
+	replacedID, err := a.Store.ReconcileGoogleEditReplacement(convID, messageID, timestampMS, isFromMe, presentIDs, minFetchedTS, maxFetchedTS, reachedEnd)
+	if err != nil {
+		a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Msg("Edit replacement reconcile: update failed")
+		return
+	}
+	if replacedID != "" {
+		a.Logger.Info().Str("conv_id", convID).Str("msg_id", messageID).Str("replaced_id", replacedID).Msg("Hid replaced Google message after edit")
+		a.emitMessagesChange(convID)
+		a.emitConversationsChange()
+	}
+}
+
 func (a *App) refreshPendingMediaMessageWithSchedule(convID, messageID string, schedule []time.Duration) {
 	for idx, delay := range schedule {
 		if idx > 0 && delay > 0 {

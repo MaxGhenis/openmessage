@@ -24,7 +24,8 @@ type Person struct {
 func (s *Store) realMessageCountsByConversation() (map[string]int, error) {
 	rows, err := s.db.Query(`
 		SELECT conversation_id, COUNT(*) FROM messages
-		WHERE (TRIM(body) != '' OR TRIM(COALESCE(media_id,'')) != '')
+		WHERE hidden = 0
+		  AND (TRIM(body) != '' OR TRIM(COALESCE(media_id,'')) != '')
 		  AND lower(body) NOT LIKE 'rcs chat with%'
 		  AND lower(body) NOT LIKE 'this rcs chat is now%'
 		  AND lower(body) NOT LIKE 'you created this rcs%'

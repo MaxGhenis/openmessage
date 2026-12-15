@@ -1103,3 +1103,73 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
 	}
 }
+
+func TestHandleMessageTriggersPossibleEditReplacement(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	type editCall struct {
+		convID, msgID string
+		tsMS          int64
+		isFromMe      bool
+	}
+	var calls []editCall
+	h := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+		OnPossibleEditReplacement: func(convID, msgID string, tsMS int64, isFromMe bool) {
+			calls = append(calls, editCall{convID, msgID, tsMS, isFromMe})
+		},
+	}
+
+	mkLiveMsg := func(id, tmpID, body string, tsMS int64, isOld bool) *libgm.WrappedMessage {
+		return &libgm.WrappedMessage{
+			IsOld: isOld,
+			Message: &gmproto.Message{
+				MessageID:      id,
+				TmpID:          tmpID,
+				ConversationID: "423",
+				Timestamp:      tsMS * 1000,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: body},
+					},
+				}},
+			},
+		}
+	}
+
+	h.Handle(mkLiveMsg("18226", "tmp-1", "good luck with pat due today.", 1797338607290, false))
+	if len(calls) != 0 {
+		t.Fatalf("unexpected edit callback on initial send: %+v", calls)
+	}
+
+	// Old history replay should not trigger live edit reconcile.
+	h.Handle(mkLiveMsg("18226_old", "", "old", 1797338607290, true))
+	if len(calls) != 0 {
+		t.Fatalf("unexpected edit callback on IsOld event: %+v", calls)
+	}
+
+	// Live untagged edit arrival at +1ms triggers callback once.
+	h.Handle(mkLiveMsg("18227", "", "good luck with pat duty today.", 1797338607291, false))
+	if len(calls) != 1 || calls[0].convID != "423" || calls[0].msgID != "18227" || calls[0].tsMS != 1797338607291 || !calls[0].isFromMe {
+		t.Fatalf("edit callbacks = %+v, want single call for 18227", calls)
+	}
+
+	// Pending incoming MMS placeholder within 10ms must NOT trigger edit replacement
+	// (nor lock body updates when the real caption arrives later).
+	incomingOrig := mkLiveMsg("18240", "", "incoming text", 1797338608000, false)
+	incomingOrig.Message.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE}
+	h.Handle(incomingOrig)
+	pendingMMS := mkLiveMsg("18241", "", "Image from phone", 1797338608001, false)
+	pendingMMS.Message.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE}
+	pendingMMS.Message.Type = 3
+	h.Handle(pendingMMS)
+	if len(calls) != 1 {
+		t.Fatalf("pending MMS unexpectedly triggered edit callback: %+v", calls)
+	}
+}

@@ -253,6 +253,10 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	if msgCols["edited"] {
 		editedExpr = "COALESCE(edited, 0)"
 	}
+	hiddenWhere := ""
+	if msgCols["hidden"] {
+		hiddenWhere = " WHERE COALESCE(hidden, 0) = 0"
+	}
 
 	// COALESCE every scanned column: a real legacy store can carry NULLs in
 	// columns the clean-slate schema treats as non-null (observed: SMS rows with
@@ -268,7 +272,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
 		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
 		       `+editedExpr+`
-		FROM messages
+		FROM messages`+hiddenWhere+`
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
 	if err != nil {
