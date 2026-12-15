@@ -1,0 +1,96 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-keep-photo-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'Signal|SentMessage|Attachment'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "main-trusts-every-download": [
+            "internal/signallive/client.go",
+            "stored.MediaID != \"\" && !signalAttachmentStored(b.configDir, attachments[0])",
+            "stored.MediaID != \"\" && false"
+           ],
+           "half-a-file-will-do": [
+            "internal/signallive/daemon.go",
+            "info.Size() >= *att.Size",
+            "info.Size() > 0"
+           ],
+           "an-unknown-size-will-do": [
+            "internal/signallive/daemon.go",
+            "\tif configDir == \"\" || id == \"\" || att.Size == nil || *att.Size <= 0 {\n\t\treturn false\n\t}\n",
+            "\tif configDir == \"\" || id == \"\" {\n\t\treturn false\n\t}\n\tif att.Size == nil {\n\t\treturn true\n\t}\n"
+           ],
+           "removed-before-the-save": [
+            "internal/signallive/client.go",
+            "\tb.setSignalAttachment(msg, existingMsg, sent.Attachments)\n",
+            "\tb.setSignalAttachment(msg, existingMsg, sent.Attachments)\n\tif existingMsg != nil && msg.MediaID != existingMsg.MediaID {\n\t\tb.cleanupLocalSignalAttachment(existingMsg.MediaID)\n\t}\n"
+           ],
+           "removed-though-not-saved": [
+            "internal/signallive/client.go",
+            "stored != nil && stored.MediaID != existingMsg.MediaID {",
+            "stored != nil && msg.MediaID != existingMsg.MediaID {"
+           ],
+           "never-removed": [
+            "internal/signallive/client.go",
+            "stored != nil && stored.MediaID != existingMsg.MediaID {",
+            "stored == nil && existingMsg.MediaID != \"\" {"
+           ],
+           "received-photos-not-kept": [
+            "internal/signallive/client.go",
+            "\tb.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)\n",
+            "\tb.setSignalAttachment(msg, nil, env.DataMessage.Attachments)\n"
+           ],
+           "edited-photos-not-kept": [
+            "internal/signallive/client.go",
+            "\tb.setSignalAttachment(&updated, targetMessage, dataMessage.Attachments)\n",
+            "\tb.setSignalAttachment(&updated, nil, dataMessage.Attachments)\n"
+           ],
+           "kept-forever": [
+            "internal/signallive/client.go",
+            "stored.MediaID != \"\" && !signalAttachmentStored(b.configDir, attachments[0])",
+            "stored.MediaID != \"\""
+           ],
+           "wrong-file-type": [
+            "internal/signallive/client.go",
+            "\t\tmsg.MimeType, msg.MediaID = stored.MimeType, stored.MediaID\n",
+            "\t\tmsg.MimeType, msg.MediaID = strings.TrimSpace(attachments[0].ContentType), stored.MediaID\n"
+           ],
+           "removes-desktops-file": [
+            "internal/signallive/client.go",
+            "\tcacheDir := filepath.Join(b.configDir, signalOutgoingAttachmentDir)\n\trel, err := filepath.Rel(",
+            "\t_ = os.Remove(path)\n\tcacheDir := filepath.Join(b.configDir, signalOutgoingAttachmentDir)\n\trel, err := filepath.Rel("
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/signallive > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/signallive > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/signallive > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
