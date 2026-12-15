@@ -1,0 +1,54 @@
+name: Claim race proof (temporary)
+on:
+  push:
+    branches: ["test/om-claim-race-proof*"]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: With the fix (must pass every time)
+        run: |
+          go test -count=50 -run "$TESTS" ./internal/db && echo "PROBE fix passes 50 times"
+          go test -race -count=10 -run "$TESTS" ./internal/db && echo "PROBE fix passes 10 times with -race"
+      - name: Broken versions (must fail)
+        run: |
+          cat > /tmp/break.py <<'PY'
+          import subprocess, sys
+          P = "internal/db/outgoing_send_keys.go"
+          def swap(old, new):
+              text = open(P).read()
+              assert text.count(old) == 1, (text.count(old), old[:60])
+              open(P, "w").write(text.replace(old, new))
+          name = sys.argv[1]
+          if name == "main":
+              subprocess.run(["git", "checkout", "-q", "4d33d84399ce6317feb30dbcd629635288216afd", "--", P], check=True)
+          elif name == "looked-up-after-commit":
+              swap("	item, err := scanOutgoingSendKey(tx.QueryRow(selectOutgoingSendKey, key))\n	if err != nil {\n		return false, nil, err\n	}\n	return rows > 0, item, tx.Commit()\n", "	if err := tx.Commit(); err != nil {\n		return false, nil, err\n	}\n	if rows > 0 {\n		return true, &OutgoingSendKey{Key: key, Status: OutgoingSendStatusSending}, nil\n	}\n	item, err := s.GetOutgoingSendKey(key)\n	return false, item, err\n")
+          else:
+              raise SystemExit("unknown " + name)
+          PY
+          bad=0
+          for v in main looked-up-after-commit; do
+            git checkout -q HEAD -- internal
+            python3 /tmp/break.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db || { echo "PROBE $v DOES NOT BUILD"; bad=1; continue; }
+            for n in 1 2 3 4 5; do
+              if go test -count=1 -run "$TESTS" ./internal/db > "/tmp/$v.log" 2>&1; then
+                echo "PROBE $v SURVIVED run $n"; bad=1
+              else
+                echo "PROBE $v caught run $n"; grep -E -- '--- FAIL|_test.go:[0-9]+:' "/tmp/$v.log" | head -4
+              fi
+            done
+          done
+          exit $bad
+    env:
+      TESTS: '^TestRefusedClaimReturnsTheSendThatHoldsTheKey$'
