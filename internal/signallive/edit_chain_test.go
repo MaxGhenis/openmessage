@@ -17,7 +17,9 @@ import (
 )
 
 // Each edit of a message names the time of the edit before it, and a reaction
-// to an edited message names the time of its latest edit.
+// to an edited message names the time of its latest edit. Edits find their
+// message by those times. Reactions still go where they go on main: to the
+// author's message sent at that time, else to the author's nearest message.
 const (
 	chainMe     = "+15551230000"
 	chainTaylor = "+15551234567"
@@ -128,7 +130,7 @@ func runEditChain(t *testing.T, steps []chainStep) []string {
 	return chainThread(t, openChainBridge(t, dir))
 }
 
-func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
+func TestSignalEditsReachTheMessageTheyName(t *testing.T) {
 	const s, m = int64(1000), int64(60_000)
 	for _, mine := range []bool{false, true} {
 		who := "theirs"
@@ -156,20 +158,27 @@ func TestSignalEditsAndReactionsReachTheMessageTheyName(t *testing.T) {
 			{"a second edit that names a time near another message", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+10*s, "X"), edit(2*m, m, "C")}, []string{"C (edited)", "X"}},
 			{"a third edit that names the first", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), edit(3*m, m, "D")}, []string{"D (edited)"}},
 			{"the message again between edits", []chainStep{say(0, "A"), edit(m, 0, "B"), say(0, "A"), edit(2*m, m, "C")}, []string{"C (edited)"}},
+			// A send time comes before an edit time, as on main.
+			{"an edit of a message sent at the time of another edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m, "X"), edit(2*m, m, "Y")}, []string{"B (edited)", "Y (edited)"}},
 			{"a reaction", []chainStep{say(0, "A"), react(m, 0)}, []string{"A 👍1"}},
-			{"a reaction to an edited message", []chainStep{say(0, "A"), edit(m, 0, "B"), react(2*m, m)}, []string{"B (edited) 👍1"}},
-			{"a reaction to an edit near another message", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+10*s, "X"), react(2*m, m)}, []string{"B (edited) 👍1", "X"}},
-			{"a reaction to the text before the last edit", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), react(3*m, m)}, []string{"C (edited) 👍1"}},
-			{"a reaction to a second edit near another message", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(m+10*s, m, "C"), say(m+23*s, "X"), react(2*m, m+10*s)}, []string{"C (edited) 👍1", "X"}},
+			// Reactions to edits, as on main: the edited message isn't found, so
+			// the reaction goes to the author's message within 15 seconds, if any.
+			{"a reaction to an edited message", []chainStep{say(0, "A"), edit(m, 0, "B"), react(2*m, m)}, []string{"B (edited)"}},
+			{"a reaction to an edit near another message", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+10*s, "X"), react(2*m, m)}, []string{"B (edited)", "X 👍1"}},
+			{"a reaction to the text before the last edit", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(2*m, m, "C"), react(3*m, m)}, []string{"C (edited)"}},
+			{"a reaction to a second edit near another message", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(m+10*s, m, "C"), say(m+23*s, "X"), react(2*m, m+10*s)}, []string{"C (edited)", "X 👍1"}},
 			{"a reaction to a message sent at the time of an edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m, "X"), react(2*m, m)}, []string{"B (edited)", "X 👍1"}},
 			{"an edit that arrives after a later one", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(4*m, 2*m, "E")}, []string{"E (edited)"}},
 			{"an edit that arrives after a later one, alone", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C")}, []string{"D (edited)"}},
 			{"a late edit of a message that isn't stored", []chainStep{say(10*s, "A"), edit(m, 10*s, "B"), edit(2*m, m, "C"), edit(20*s, 0, "Y")}, []string{"C (edited)"}},
 			{"an edit that arrives after a later one, twice", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(2*m, m, "C")}, []string{"D (edited)"}},
 			{"a reaction taken back after its edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+5*s, "X"), react(2*m, m), unreact(3*m, m, "👍")}, []string{"B (edited)", "X"}},
-			// A batch that stops before it's done is delivered again. X is the
-			// nearest message to the edit's time, and keeps its own reaction.
-			{"a reaction taken back twice beside another", []chainStep{say(0, "A"), edit(20*s, 0, "B"), say(27*s, "X"), react(m, 20*s), react(m+s, 27*s), unreact(2*m, 20*s, "👍"), unreact(2*m, 20*s, "👍")}, []string{"B (edited)", "X 👍1"}},
+			// The reason reactions don't use edit times: one that arrives before
+			// its edit goes to X, and so does its removal after the edit.
+			{"a reaction before its edit, taken back after", []chainStep{say(0, "A"), say(55*s, "X"), react(m+5*s, m), edit(m, 0, "B"), unreact(2*m, m, "👍")}, []string{"B (edited)", "X"}},
+			// As on main, both reactions go to X, the nearest message to the edit's
+			// time, and the removal takes X's away.
+			{"a reaction taken back twice beside another", []chainStep{say(0, "A"), edit(20*s, 0, "B"), say(27*s, "X"), react(m, 20*s), react(m+s, 27*s), unreact(2*m, 20*s, "👍"), unreact(2*m, 20*s, "👍")}, []string{"B (edited)", "X"}},
 		} {
 			t.Run(who+"/"+tc.name, func(t *testing.T) {
 				if got := runEditChain(t, tc.steps); !slices.Equal(got, tc.want) {
@@ -209,7 +218,8 @@ func TestSignalEditFromOpenMessageJoinsTheChain(t *testing.T) {
 	}{
 		{"on its own", nil, []string{"B (edited)"}},
 		{"then one on the phone", []chainStep{{at: 2 * m, target: m, body: "C", kind: "edit", mine: true}}, []string{"C (edited)"}},
-		{"then a reaction to it", []chainStep{{at: 2 * m, target: m, body: "👍", kind: "react", mine: true}}, []string{"B (edited) 👍1"}},
+		// As on main, a reaction that names the edit's time finds no message.
+		{"then a reaction to it", []chainStep{{at: 2 * m, target: m, body: "👍", kind: "react", mine: true}}, []string{"B (edited)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

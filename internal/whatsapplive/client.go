@@ -326,12 +326,13 @@ type storedMediaRef struct {
 type StoredMediaRef = storedMediaRef
 
 type Callbacks struct {
-	OnConversationsChange func()
-	OnIncomingMessage     func(*db.Message)
-	OnMessagesChange      func(string)
-	OnConnectionError     func(error)
-	OnStatusChange        func()
-	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
+	OnConversationsChange  func()
+	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnMessagesChange       func(string)
+	OnConnectionError      func(error)
+	OnStatusChange         func()
+	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
 }
 
 // TemporaryBanError prevents every connection and pairing entry point from
@@ -1960,6 +1961,10 @@ func (e preDispatchCancelError) Is(target error) bool {
 // receipt is not sent.
 var ErrReadReceiptSenderUnknown = errors.New("whatsapp read receipt sender is not a user's JID or phone number")
 
+// ErrReadReceiptClientChanged reports that the WhatsApp client that received
+// the message is no longer the active client on the bridge.
+var ErrReadReceiptClientChanged = errors.New("whatsapp read receipt client is no longer current")
+
 // readReceiptAddressingTimeout bounds the group fetch a read receipt's
 // addressing lookup makes when whatsmeow's cache does not hold the group, so
 // an unanswered query leaves the receipt most of its deadline to go out naming
@@ -1980,15 +1985,62 @@ var readReceiptAddressingTimeout = 10 * time.Second
 // participant in a 1:1 chat either way; in other chats an unparseable sender
 // is left out, as a missing one is.
 func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	return b.MarkReadRequestContext(context.Background(), conversationID, messageIDs, senderID, readAt)
+}
+
+// MarkReadRequestContext is MarkReadRequest bound to caller ctx so opt-out or
+// request cancellation aborts in-flight group addressing and transport calls.
+func (b *Bridge) MarkReadRequestContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	chatJID, ids, senderJID, err := b.validateMarkReadRequest(ctx, conversationID, messageIDs, senderID, b.normalizeConversationJID)
+	if err != nil {
+		return err
+	}
+	cli, err := b.ensureSendClient()
+	if err != nil {
+		return markSendNotDispatched(err, true)
+	}
+	return b.sendMarkReadWithClient(ctx, cli, chatJID, ids, senderJID, readAt)
+}
+
+// MarkReadWithClient sends read receipts strictly through client and only when
+// client is still the current WhatsApp client on b. Unlike MarkReadRequest, it
+// uses canonicalJID without merging conversation records in b.store.
+func (b *Bridge) MarkReadWithClient(ctx context.Context, client *whatsmeow.Client, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	chatJID, ids, senderJID, err := b.validateMarkReadRequest(ctx, conversationID, messageIDs, senderID, b.canonicalJID)
+	if err != nil {
+		return err
+	}
+	b.mu.RLock()
+	current := b.client
+	connected := b.connected
+	b.mu.RUnlock()
+	if client == nil || current != client {
+		return markSendNotDispatched(ErrReadReceiptClientChanged, true)
+	}
+	if !connected || !clientIsConnected(client) {
+		return markSendNotDispatched(whatsmeow.ErrNotConnected, true)
+	}
+	return b.sendMarkReadWithClient(ctx, client, chatJID, ids, senderJID, readAt)
+}
+
+func (b *Bridge) validateMarkReadRequest(ctx context.Context, conversationID string, messageIDs []string, senderID string, resolveChat func(watypes.JID) watypes.JID) (watypes.JID, []watypes.MessageID, watypes.JID, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return watypes.EmptyJID, nil, watypes.EmptyJID, markSendNotDispatched(err, true)
+	}
 	if len(messageIDs) == 0 {
-		return markSendNotDispatched(errors.New("at least one WhatsApp message ID is required"), true)
+		return watypes.EmptyJID, nil, watypes.EmptyJID, markSendNotDispatched(errors.New("at least one WhatsApp message ID is required"), true)
 	}
 
 	chatJID, err := parseConversationJID(conversationID)
 	if err != nil {
-		return markSendNotDispatched(err, true)
+		return watypes.EmptyJID, nil, watypes.EmptyJID, markSendNotDispatched(err, true)
 	}
-	chatJID = b.normalizeConversationJID(chatJID)
+	if resolveChat != nil {
+		chatJID = resolveChat(chatJID)
+	}
 
 	ids := make([]watypes.MessageID, len(messageIDs))
 	for i, messageID := range messageIDs {
@@ -1996,20 +2048,25 @@ func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, sen
 	}
 	senderJID, named := storedSenderJID(senderID)
 	if !named && strings.TrimSpace(senderID) != "" && chatJID.Server == watypes.GroupServer {
-		return markSendNotDispatched(ErrReadReceiptSenderUnknown, true)
+		return watypes.EmptyJID, nil, watypes.EmptyJID, markSendNotDispatched(ErrReadReceiptSenderUnknown, true)
 	}
+	return chatJID, ids, senderJID, nil
+}
 
-	cli, err := b.ensureSendClient()
-	if err != nil {
-		return markSendNotDispatched(err, true)
+func (b *Bridge) sendMarkReadWithClient(ctx context.Context, cli *whatsmeow.Client, chatJID watypes.JID, ids []watypes.MessageID, senderJID watypes.JID, readAt time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, readReceiptAddressingTimeout)
+	lookupCtx, cancelLookup := context.WithTimeout(opCtx, readReceiptAddressingTimeout)
 	senderJID = b.groupSenderParticipant(cli, lookupCtx, chatJID, senderJID)
 	cancelLookup()
-	if err := markReadMessages(cli, ctx, ids, readAt, chatJID, senderJID); err != nil {
+	if err := opCtx.Err(); err != nil {
+		return markSendNotDispatched(err, true)
+	}
+	if err := markReadMessages(cli, opCtx, ids, readAt, chatJID, senderJID); err != nil {
 		b.reportConnectionError(err)
 		return fmt.Errorf("mark WhatsApp messages read: %w", err)
 	}
@@ -2536,7 +2593,7 @@ func (b *Bridge) handleClientEvent(source *whatsmeow.Client, generation uint64, 
 		retryAt, persistenceErr = b.persistTemporaryBan(at, event.Expire)
 	}
 
-	handled := b.applyEvent(raw)
+	handled := b.applyEventWithSource(source, raw)
 
 	b.mu.RLock()
 	// Re-check after applying the event because a concurrent explicit unpair
@@ -2858,6 +2915,10 @@ func (b *Bridge) logIngressCaptureError(kind string, err error) {
 // applyEvent returns false only for a message whose ingress frame was not
 // committed and can be on a later delivery.
 func (b *Bridge) applyEvent(raw any) bool {
+	return b.applyEventWithSource(nil, raw)
+}
+
+func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 	switch evt := raw.(type) {
 	case *waevents.Connected:
 		b.handleConnected()
@@ -2893,7 +2954,7 @@ func (b *Bridge) applyEvent(raw any) bool {
 	case *waevents.QRScannedWithoutMultidevice:
 		b.handlePairError(fmt.Errorf("scan the QR code again after enabling multi-device support in WhatsApp"))
 	case *waevents.Message:
-		return b.handleMessage(evt)
+		return b.handleMessageWithSource(source, evt)
 	case *waevents.Receipt:
 		b.handleReceipt(evt)
 	case *waevents.ChatPresence:
@@ -3047,10 +3108,15 @@ func (b *Bridge) handleProtocolMessage(evt *waevents.Message) bool {
 // already stored without a v2 commit skips the legacy write (see
 // legacyAhead).
 func (b *Bridge) handleMessage(evt *waevents.Message) bool {
+	return b.handleMessageWithSource(nil, evt)
+}
+
+func (b *Bridge) handleMessageWithSource(source *whatsmeow.Client, evt *waevents.Message) bool {
 	if evt == nil || evt.Message == nil {
 		return true
 	}
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
+	b.recordReadReceiptCandidate(source, chatJID, evt)
 	dedupeKey, err := b.captureMessageIngress(evt, chatJID)
 	committed := err == nil
 	if !committed {
@@ -3066,6 +3132,52 @@ func (b *Bridge) handleMessage(evt *waevents.Message) bool {
 		}
 	}
 	return committed
+}
+
+func (b *Bridge) recordReadReceiptCandidate(source *whatsmeow.Client, chatJID watypes.JID, evt *waevents.Message) {
+	if b.callbacks.OnReadReceiptCandidate == nil || evt == nil || evt.Message == nil {
+		return
+	}
+	if evt.Info.IsFromMe {
+		return
+	}
+	convID := waConversationID(chatJID)
+	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(convID) {
+		return
+	}
+	if extractReactionMessage(evt.Message) != nil || extractProtocolMessage(evt.Message) != nil || hasEncryptedReactionMessage(evt.Message) {
+		return
+	}
+	body := extractMessageBody(evt.Message)
+	if bridge.IsReadReceiptPlaceholderBody(body) {
+		return
+	}
+	msgID := strings.TrimSpace(string(evt.Info.ID))
+	tsMS := evt.Info.Timestamp.UnixMilli()
+	if msgID == "" || tsMS <= 0 {
+		return
+	}
+	cli := source
+	if cli == nil {
+		b.mu.RLock()
+		cli = b.client
+		b.mu.RUnlock()
+	}
+	if cli == nil {
+		return
+	}
+	senderID := ""
+	if !evt.Info.Sender.IsEmpty() {
+		senderID = b.canonicalJID(evt.Info.Sender).String()
+	}
+	b.callbacks.OnReadReceiptCandidate(bridge.ReadReceiptCandidate{
+		Platform:             "whatsapp",
+		RemoteConversationID: convID,
+		RemoteMessageID:      msgID,
+		SenderID:             senderID,
+		TimestampMS:          tsMS,
+		Client:               cli,
+	})
 }
 
 // handleLegacyMessageRecovering contains a panic in legacy handling. Left to

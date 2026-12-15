@@ -10,9 +10,8 @@ import (
 
 // A Signal edit names the message it changes by a time: when the message was
 // sent or, for a message that was edited before, when its last edit was made.
-// A reaction to an edited message names it the same way. So each Signal message
-// keeps the times of its edits in signal_edit_times, latest first, with a comma
-// before and after each one.
+// So each Signal message keeps the times of its edits in signal_edit_times,
+// latest first, with a comma before and after each one.
 
 const signalMessagesEditedAtQuery = `
 	SELECT ` + messageColumns + `

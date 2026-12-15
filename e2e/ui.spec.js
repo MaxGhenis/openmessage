@@ -12695,8 +12695,13 @@ const tinyMP4 = Buffer.from(
 test('downloads images from hover actions, keyboard focus, and fullscreen viewer, and omits download on text messages', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
   const textMsg = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
-  await textMsg.hover();
-  await expect(textMsg.locator('.action-forward')).toBeVisible();
+  // Earlier specs leave photos at the end of this thread. One that finishes
+  // loading after the hover takes the thread back to the bottom, away from the
+  // pointer, so hover again until the message keeps it.
+  await expect(async () => {
+    await textMsg.hover();
+    await expect(textMsg.locator('.action-forward')).toBeVisible({ timeout: 500 });
+  }).toPass();
   await expect(textMsg.locator('.action-download')).toHaveCount(0);
 
   await openConversation(page, 'Taylor Price');

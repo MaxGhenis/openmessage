@@ -26,7 +26,7 @@ func TestSignalMessagesEditedAtUsesItsIndex(t *testing.T) {
 		}
 		plan = append(plan, detail)
 	}
-	// Without it, an edit or reaction that names an edit reads the whole chat.
+	// Without it, an edit that names an edit reads the whole chat.
 	if !strings.Contains(strings.Join(plan, "\n"), "idx_messages_signal_edits (conversation_id=?)") {
 		t.Errorf("query plan doesn't use idx_messages_signal_edits:\n%s", strings.Join(plan, "\n"))
 	}
