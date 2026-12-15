@@ -3,6 +3,7 @@ package signallive
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -1301,7 +1302,8 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		onMessages = b.callbacks.OnMessagesChange
 		onConversations = b.callbacks.OnConversationsChange
 	}
-	return store.EditPlatformMessage(db.PlatformEditParams{
+	var editedMS int64
+	edited, err := store.EditPlatformMessage(db.PlatformEditParams{
 		ConversationID:        conversationID,
 		TargetMessageID:       targetMessageID,
 		NewBody:               newBody,
@@ -1323,12 +1325,22 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			return strconv.FormatInt(targetTS, 10), true
 		},
 		SendEdit: func(target *db.Message, remoteID, body string) error {
-			_, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			ms, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			editedMS = ms
 			return err
 		},
 		OnMessagesChange:      onMessages,
 		OnConversationsChange: onConversations,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// A later edit on the phone names this one by Signal's time for it. If that
+	// can't be stored, the later edit looks for a nearby message, as before.
+	if err := store.AddSignalEditTime(edited.MessageID, editedMS); err != nil {
+		b.logger.Warn().Err(err).Str("message_id", edited.MessageID).Msg("Failed to store the time of a Signal edit")
+	}
+	return edited, nil
 }
 
 func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
@@ -3007,7 +3019,8 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account)
+	editedMS := cmp.Or(env.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editedMS, source, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3178,7 +3191,11 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	if sent.EditMessage.DataMessage == nil {
+		return nil
+	}
+	editedMS := cmp.Or(sent.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3237,11 +3254,11 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversation(convo)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedMS int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	targetMessage, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor))
+	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), true)
 	if err != nil {
 		return err
 	}
@@ -3259,7 +3276,10 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
 		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
 	}
-	if err := b.store.UpsertMessage(&updated); err != nil {
+	// The next edit names the message by this time. A guess at the nearest
+	// message doesn't keep it: the message the edit names may not be stored yet.
+	err = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)
+	if err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3412,32 +3432,58 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	return nil
 }
 
+// findReactionTarget doesn't use edit times. A reaction can arrive before the
+// edit it names and go to the author's nearest message; its removal, after the
+// edit, would then go to the edited message and leave the reaction behind.
 func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReaction, account string) (*db.Message, error) {
 	targetTimestamp := signalReactionTargetTimestamp(reaction)
 	if reaction == nil || targetTimestamp == 0 {
 		return nil, nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	return b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor)
+	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)
+	return target, err
 }
 
-func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string) (*db.Message, error) {
+// signalTargetMatch says how findTimestampTarget found a message.
+type signalTargetMatch int
+
+const (
+	signalTargetSent   signalTargetMatch = iota // sent at the named time
+	signalTargetEdited                          // edited at the named time
+	signalTargetNearby                          // the author's nearest message, a guess
+)
+
+// findTimestampTarget returns the message that an edit or a reaction names by
+// targetTimestamp: the author's message sent then, else, with useEditTimes, the
+// author's message edited then, else the author's nearest message. A payload
+// that names no author can't use edit times, which could be anyone's in a group.
+func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
-		return nil, nil
+		return nil, signalTargetNearby, nil
 	}
 	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
 	if err != nil {
-		return nil, err
+		return nil, signalTargetNearby, err
 	}
 	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
-		return target, nil
+		return target, signalTargetSent, nil
+	}
+	if useEditTimes && targetAuthor != "" {
+		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
+		if err != nil {
+			return nil, signalTargetNearby, err
+		}
+		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp); target != nil {
+			return target, signalTargetEdited, nil
+		}
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
 	if err != nil {
-		return nil, err
+		return nil, signalTargetNearby, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), nil
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), signalTargetNearby, nil
 }
 
 func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {
