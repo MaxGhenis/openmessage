@@ -1687,16 +1687,14 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 
-	nextReactions, changed, err := updateStoredReactions(target.Reactions, account, signalReactionStoreEmoji(emoji, action))
+	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, account, signalReactionStoreEmoji(emoji, action))
+	})
 	if err != nil {
-		return fmt.Errorf("update local Signal reaction state: %w", err)
+		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if !changed {
 		return nil
-	}
-	target.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(target.MessageID, nextReactions); err != nil {
-		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(target.ConversationID)
@@ -3340,9 +3338,7 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	if placeholder.Edited {
 		target.Edited = true
 	}
-	if placeholder.MentionsMe {
-		target.MentionsMe = true
-	}
+	target.MentionsMe = placeholder.MentionsMe // the edited text's, like Body
 	if strings.TrimSpace(target.MediaID) == "" {
 		target.MediaID = strings.TrimSpace(placeholder.MediaID)
 	}
@@ -3373,15 +3369,10 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	nextReactions, changed, err := updateStoredReactions(targetMessage.Reactions, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	targetMessage.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(targetMessage.MessageID, nextReactions); err != nil {
+	changed, err := b.store.UpdateMessageReactions(targetMessage.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+	})
+	if err != nil || !changed {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {

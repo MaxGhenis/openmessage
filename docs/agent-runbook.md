@@ -2160,7 +2160,7 @@ historical `ListConversationsWithCursor` patch (now upstream via
 `ListConversations(ctx, *ListConversationsRequest)`), and builds on upstream's
 hard timeout, disconnect waiter cancellation, and context-first API.
 
-The fork carries **five linear commits** over `v0.2611.0`:
+The fork carries **eight linear commits** over `v0.2611.0`:
 
 1. `libgm: don't complete data requests with payload-less frames`. A read
    (list/get conversations, messages, contacts, thumbnails, full-size images)
@@ -2194,6 +2194,17 @@ The fork carries **five linear commits** over `v0.2611.0`:
    Ensures timer/deadline ties never discard buffered `*ResponsePayloadError`,
    explicit cancellation takes deterministic precedence over grace errors, and
    HTTP 401 surfaces immediately before reading an optional error body.
+6. `libgm: scope fast-fail 401 to relay RPCs and guard nil waiter in tie test`.
+   Only relay calls fail at once on a 401; every other request still reads the
+   error body.
+7. `libgm: dispatch GaiaLoggedOut before queueing its ack`
+   ([MaxGhenis/gmessages#2](https://github.com/MaxGhenis/gmessages/pull/2)).
+   The handler sees a logout before the ack can fail with a 401 and start a
+   credential repair. A logout frame no longer counts as phone activity.
+8. `libgm: make the event handler safe to replace`
+   ([MaxGhenis/gmessages#3](https://github.com/MaxGhenis/gmessages/pull/3)).
+   `SetEventHandler` can run while the ping and long-poll goroutines read the
+   handler, as OpenMessage does when it stops a connection.
 
 **Keep the fork rebased on upstream.** The weekly `gmessages-fork-drift.yml`
 workflow records the upstream base (`3c3a87849d0a`), tag `v0.2611.0` on the
@@ -2203,10 +2214,10 @@ upstream `main` advances. When rebasing, replay the carried patches, push the
 matching upstream base tag on `MaxGhenis/gmessages`, verify the auth-refresh
 retry (`0b54a8fe6520`) is still present, and update the fork pin,
 `EXPECTED_PATCHES`, and recorded SHAs together.
-`TestGMessagesForkContract` and `TestGMessagesForkRejectsPayloadlessResponses`
-in `gmessages_fork_contract_test.go` pin the `go.mod` replacement and run the
-fork's behavioural, race, timeout, and relay-outcome tests under `-race` by
-name. The durable architectural fix (move SMS/RCS onto an Android companion) is
+`TestGMessagesForkContract`, `TestGMessagesForkRejectsPayloadlessResponses` and
+`TestGMessagesForkEventHandling` in `gmessages_fork_contract_test.go` pin the
+`go.mod` replacement and run the fork's behavioural, race, timeout,
+relay-outcome and event tests under `-race` by name. The durable architectural fix (move SMS/RCS onto an Android companion) is
 issue #75.
 
 **Historical note (pre-`v0.2611.0` fork era):** earlier builds pinned

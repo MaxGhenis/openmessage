@@ -2148,16 +2148,15 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return fmt.Errorf("send WhatsApp reaction: %w", err)
 	}
 
-	nextReactions, changed, err := updateStoredReactions(target.Reactions, b.reactionActorIDForClient(cli), reactionText)
+	actorID := b.reactionActorIDForClient(cli)
+	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, actorID, reactionText)
+	})
 	if err != nil {
-		return fmt.Errorf("update local WhatsApp reaction state: %w", err)
+		return fmt.Errorf("store WhatsApp reaction update: %w", err)
 	}
 	if !changed {
 		return nil
-	}
-	target.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(target.MessageID, nextReactions); err != nil {
-		return fmt.Errorf("store WhatsApp reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(target.ConversationID)
@@ -3261,18 +3260,15 @@ func (b *Bridge) handleReactionMessage(evt *waevents.Message) bool {
 		return true
 	}
 
-	nextReactions, changed, err := updateStoredReactions(msg.Reactions, b.reactionActorID(evt), reaction.GetText())
+	actorID := b.reactionActorID(evt)
+	changed, err := b.store.UpdateMessageReactions(msg.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, actorID, reaction.GetText())
+	})
 	if err != nil {
-		b.logger.Warn().Err(err).Str("target_msg_id", targetID).Msg("Failed to apply WhatsApp reaction")
+		b.logger.Warn().Err(err).Str("target_msg_id", targetID).Msg("Failed to store WhatsApp reaction update")
 		return true
 	}
 	if !changed {
-		return true
-	}
-
-	msg.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(msg.MessageID, nextReactions); err != nil {
-		b.logger.Warn().Err(err).Str("target_msg_id", targetID).Msg("Failed to store WhatsApp reaction update")
 		return true
 	}
 	if b.callbacks.OnMessagesChange != nil {
