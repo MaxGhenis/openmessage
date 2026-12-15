@@ -23,9 +23,18 @@ type OutgoingSendKey struct {
 	UpdatedAtMS    int64
 }
 
+// ClaimOutgoingSendKey reserves key for one send. If another send already has
+// it, the result is false and that send. Both statements share a transaction:
+// a send that released the key between them would leave nothing to return, and
+// the caller would report a message that never went out as sent.
 func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *OutgoingSendKey, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, nil, err
+	}
+	defer tx.Rollback()
 	now := time.Now().UnixMilli()
-	res, err := s.db.Exec(`
+	res, err := tx.Exec(`
 		INSERT OR IGNORE INTO outgoing_send_keys
 			(idempotency_key, conversation_id, message_id, status, created_at, updated_at)
 		VALUES (?, ?, '', ?, ?, ?)
@@ -33,25 +42,28 @@ func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *Outgoin
 	if err != nil {
 		return false, nil, err
 	}
-	if rows, err := res.RowsAffected(); err == nil && rows > 0 {
-		return true, &OutgoingSendKey{
-			Key:            key,
-			ConversationID: conversationID,
-			Status:         OutgoingSendStatusSending,
-			CreatedAtMS:    now,
-			UpdatedAtMS:    now,
-		}, nil
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, nil, err
 	}
-	existing, err := s.GetOutgoingSendKey(key)
-	return false, existing, err
+	item, err := scanOutgoingSendKey(tx.QueryRow(selectOutgoingSendKey, key))
+	if err != nil {
+		return false, nil, err
+	}
+	return rows > 0, item, tx.Commit()
 }
 
 func (s *Store) GetOutgoingSendKey(key string) (*OutgoingSendKey, error) {
-	row := s.db.QueryRow(`
+	return scanOutgoingSendKey(s.db.QueryRow(selectOutgoingSendKey, key))
+}
+
+const selectOutgoingSendKey = `
 		SELECT idempotency_key, conversation_id, message_id, status, created_at, updated_at
 		FROM outgoing_send_keys
 		WHERE idempotency_key = ?
-	`, key)
+	`
+
+func scanOutgoingSendKey(row *sql.Row) (*OutgoingSendKey, error) {
 	var item OutgoingSendKey
 	if err := row.Scan(&item.Key, &item.ConversationID, &item.MessageID, &item.Status, &item.CreatedAtMS, &item.UpdatedAtMS); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

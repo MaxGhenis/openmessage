@@ -1254,70 +1254,48 @@ html, body {
   gap: 6px;
 }
 
-.messages-pane-wrap {
+/* An empty strip under the thread. The button hangs above it, so it takes no
+   space from the messages, and it stays below a message's action bar. */
+.scroll-to-latest {
   position: relative;
-  flex: 1 1 0%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+  z-index: 15;
+  flex: none;
+  height: 0;
 }
 
-.scroll-to-bottom-btn {
+.scroll-to-latest-btn {
   position: absolute;
   left: 50%;
   bottom: 14px;
-  z-index: 25;
   width: 38px;
   height: 38px;
   padding: 0;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--panel-glass);
-  color: var(--text-primary);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-glass);
+  color: var(--text-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  transform: translateX(-50%);
   cursor: pointer;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translateX(-50%) translateY(10px);
-  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0s linear 0.18s, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.scroll-to-bottom-btn.is-visible {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transform: translateX(-50%) translateY(0);
-  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0s, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+.scroll-to-latest-btn[hidden] {
+  display: none;
 }
 
-.scroll-to-bottom-btn.is-visible:hover,
-.scroll-to-bottom-btn.is-visible:focus-visible {
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
   background: var(--bg-elevated);
   border-color: var(--border-accent);
   color: var(--accent-strong);
-  transform: translateX(-50%) translateY(-1px);
 }
 
-.scroll-to-bottom-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.scroll-to-bottom-btn.is-visible:active {
-  transform: translateX(-50%) translateY(0);
-}
-
-.scroll-to-bottom-btn svg {
+.scroll-to-latest-btn svg {
   width: 18px;
   height: 18px;
-  display: block;
 }
 
 .messages-area::-webkit-scrollbar { width: 4px; }
@@ -6576,19 +6554,10 @@ body::after {
       </div>
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
-    <div class="messages-pane-wrap" id="messages-pane-wrap" style="display:none">
-      <div class="messages-area" id="messages-area" style="display:none"></div>
-      <button
-        type="button"
-        class="scroll-to-bottom-btn"
-        id="scroll-to-bottom-btn"
-        aria-label="Scroll to latest messages"
-        title="Scroll to bottom"
-        aria-hidden="true"
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="6 9 12 15 18 9"/>
-        </svg>
+    <div class="messages-area" id="messages-area" style="display:none"></div>
+    <div class="scroll-to-latest">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
     </div>
     <div class="compose-accessories" id="compose-accessories">
@@ -6933,9 +6902,8 @@ body::after {
   const $threadSearchClear = document.getElementById('thread-search-clear');
   const $threadSearchResults = document.getElementById('thread-search-results');
   const $contactPopover = document.getElementById('contact-popover');
-  const $messagesPaneWrap = document.getElementById('messages-pane-wrap');
   const $messagesArea = document.getElementById('messages-area');
-  const $scrollToBottomBtn = document.getElementById('scroll-to-bottom-btn');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
@@ -10676,6 +10644,111 @@ body::after {
     ta.remove();
   }
 
+  async function imageBlobToPng(blob) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          const width = bitmap.width || 0;
+          const height = bitmap.height || 0;
+          if (!width || !height) {
+            throw new Error('Could not decode image.');
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Could not prepare image canvas.');
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise((resolve, reject) => {
+            canvas.toBlob((result) => {
+              if (result) resolve(result);
+              else reject(new Error('Could not encode image for clipboard.'));
+            }, 'image/png');
+          });
+        } finally {
+          if (typeof bitmap.close === 'function') bitmap.close();
+        }
+      } catch (err) {
+        if (err && err.message && (err.message.includes('Could not encode') || err.message.includes('Could not prepare'))) {
+          throw err;
+        }
+        // Fall through to <img> decoding for formats createImageBitmap cannot decode (e.g. SVG).
+      }
+    }
+
+    const objectURL = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = 'sync';
+      await new Promise((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Could not decode image.'));
+        img.src = objectURL;
+      });
+      const width = img.naturalWidth || img.width || 0;
+      const height = img.naturalHeight || img.height || 0;
+      if (!width || !height) {
+        throw new Error('Could not decode image.');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Could not prepare image canvas.');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error('Could not encode image for clipboard.'));
+        }, 'image/png');
+      });
+    } finally {
+      URL.revokeObjectURL(objectURL);
+    }
+  }
+
+  async function copyImageToClipboard(source, fallbackMimeType = '') {
+    const isBlobSource = source instanceof Blob;
+    const isLazyBlobSource = typeof source === 'function';
+    const imageSrc = (isBlobSource || isLazyBlobSource) ? '' : String(source || '').trim();
+    if (!isBlobSource && !isLazyBlobSource && !imageSrc) {
+      throw new Error('Image unavailable.');
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem !== 'function') {
+      throw new Error('Copying images to the clipboard is not supported in this browser.');
+    }
+    // Pass a Promise<Blob> to ClipboardItem so clipboard.write() is invoked
+    // synchronously inside the user's click gesture (required by WebKit/Safari).
+    const pngBlobPromise = (async () => {
+      let blob;
+      if (isBlobSource) {
+        blob = source;
+      } else if (isLazyBlobSource) {
+        blob = await source();
+      } else {
+        const response = await fetch(imageSrc);
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        blob = await response.blob();
+      }
+      if (!(blob instanceof Blob) || blob.size <= 0) {
+        throw new Error('Image unavailable.');
+      }
+      const mime = String(blob.type || fallbackMimeType || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/png') {
+        return blob;
+      }
+      return await imageBlobToPng(blob);
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlobPromise })]);
+  }
+
   async function launchGooglePairing() {
     const nativeBridge = nativeAppBridge();
     if (nativeBridge && typeof nativeBridge.startGooglePairing === 'function') {
@@ -10889,6 +10962,11 @@ body::after {
         label: `Download ${downloadInfo.kind}`,
         action: 'download-media',
         disabled: !downloadInfo.canDownload,
+      } : null,
+      downloadInfo.isVisualMedia && downloadInfo.kind === 'image' ? {
+        label: 'Copy image',
+        action: 'copy-image',
+        disabled: !downloadInfo.canDownload || loadUnavailable,
       } : null,
       {
         label: 'Copy text',
@@ -12530,7 +12608,6 @@ body::after {
     // Show chat UI
     $emptyState.style.display = 'none';
     $chatHeader.style.display = 'flex';
-    if ($messagesPaneWrap) $messagesPaneWrap.style.display = 'flex';
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
@@ -12556,7 +12633,7 @@ body::after {
       restoreComposeText(convo.ConversationID);
     }
     refreshConversationChrome();
-    resetLoadedThreadState({ preserveDraftEdits: !isConversationSwitch });
+    resetLoadedThreadState();
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading messages...');
     await loadMessages(convo.ConversationID, {reset: true});
@@ -12579,7 +12656,6 @@ body::after {
   let hasOlderMessages = true;
   let loadingOlderMessages = false;
   let activeThreadToken = 0;
-  let threadOlderAnchorGeneration = 0;
   let pendingInitialThreadLoad = false;
   let pendingForceBottom = false;
   let latestKnownTempMessageIDs = new Set();
@@ -12598,12 +12674,11 @@ body::after {
   let lastRenderedWindowStart = 0;
   let lastRenderedWindowEnd = 0;
 
-  function resetLoadedThreadState({ preserveThreadSearch = false, preserveDraftEdits = false } = {}) {
+  function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
     for (const pending of pendingReactions.values()) {
       if (pending.conversationId !== activeConvoId) removePendingReaction(pending, false);
     }
     activeThreadToken += 1;
-    threadOlderAnchorGeneration += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     threadRefreshTimerIsRetry = false;
@@ -12654,9 +12729,7 @@ body::after {
     }
     loadedMessages = [];
     loadedDrafts = [];
-    if (!preserveDraftEdits) {
-      draftEdits = new Map();
-    }
+    draftEdits = new Map();
     oldestLoadedTS = 0;
     newestLoadedTS = 0;
     oldestLoadedID = '';
@@ -12677,7 +12750,6 @@ body::after {
       threadSearchAnchorMessageID = '';
     }
     clearThreadFeedback();
-    syncScrollToBottomButton();
   }
 
   function renderThreadPlaceholder(message, modifier = '') {
@@ -12689,7 +12761,7 @@ body::after {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
-    syncScrollToBottomButton();
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -12702,41 +12774,15 @@ body::after {
     return threadDistanceFromBottom() <= threshold;
   }
 
-  function shouldShowScrollToBottomButton() {
-    if (!$scrollToBottomBtn || !$messagesArea || !activeConvoId) return false;
-    if ($messagesArea.style.display === 'none') return false;
-    if ($messagesArea.clientHeight < 64) return false;
-    if (threadSearchMode === 'centered') return true;
-    if (!loadedMessages.length) return false;
-    if (lastRenderedWindowEnd < loadedMessages.length) return true;
-    const maxScrollTop = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
-    if (maxScrollTop <= 2) return false;
-    return !isThreadNearBottom();
-  }
-
-  function syncScrollToBottomButton() {
-    if (!$scrollToBottomBtn) return;
-    const visible = shouldShowScrollToBottomButton();
-    $scrollToBottomBtn.classList.toggle('is-visible', visible);
-    $scrollToBottomBtn.setAttribute('aria-hidden', visible ? 'false' : 'true');
-  }
-
-  async function jumpThreadToEnd() {
-    if (!activeConvoId || !$messagesArea) return;
-    threadOlderAnchorGeneration += 1;
-    if (threadSearchMode === 'centered') {
-      await clearThreadSearch({ restoreLatest: true });
-      syncScrollToBottomButton();
-      return;
-    }
-    holdThreadBottomFollow();
-    if (lastRenderedWindowEnd < loadedMessages.length) {
-      renderLoadedMessages({ stickToBottom: true });
-    } else {
-      scrollThreadToBottom(true);
-      scheduleThreadBottomScroll(true);
-    }
-    syncScrollToBottomButton();
+  // Shown while the end of the thread is out of view. A search result has its own
+  // way back, the search box's clear button. In a very short thread the button
+  // would cover the messages. The resize observers run after every render, so
+  // renders don't need to call this.
+  function syncScrollToLatestButton() {
+    $scrollToLatestBtn.hidden = threadSearchMode === 'centered'
+      || $messagesArea.clientHeight < 120
+      || (threadShouldFollowBottom && !!pendingBottomScrollFrame)
+      || (isThreadNearBottom(24) && lastRenderedWindowEnd >= loadedMessages.length);
   }
 
   function syncThreadBottomFollowState() {
@@ -12771,7 +12817,6 @@ body::after {
       lastNode.scrollIntoView({block: 'end'});
     }
     $messagesArea.scrollTop = $messagesArea.scrollHeight;
-    syncScrollToBottomButton();
   }
 
   function scheduleThreadBottomScroll(forceFollow = false) {
@@ -12798,7 +12843,7 @@ body::after {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
-        syncScrollToBottomButton();
+        syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -12814,7 +12859,7 @@ body::after {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
-        syncScrollToBottomButton();
+        syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -13901,7 +13946,6 @@ body::after {
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
       }
-      syncScrollToBottomButton();
       return;
     }
     lastThreadSignature = sig;
@@ -14170,7 +14214,6 @@ body::after {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
-    syncScrollToBottomButton();
   }
 
   function olderMessagesURL(convoId, beforeTS, beforeID) {
@@ -14379,17 +14422,6 @@ body::after {
     const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
-    const previousScrollTop = $messagesArea.scrollTop;
-    const previousScrollHeight = $messagesArea.scrollHeight;
-    const startAnchorGeneration = threadOlderAnchorGeneration;
-    const previousAnchor = older ? captureThreadViewportAnchor() : null;
-    const previousWindowStart = threadRenderWindowStart;
-    const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
-    let olderAnchorCancelled = false;
-    let olderFollowBottom = false;
-    let olderCancelledAnchor = null;
-    let olderCancelledScrollTop = previousScrollTop;
-    let olderCancelledScrollHeight = previousScrollHeight;
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -14407,6 +14439,7 @@ body::after {
     );
 
     const draftsOutcome = { failed: false };
+    let previousAnchor = null;
     try {
       if (reset) {
         const latestRequestSeq = ++threadTimelineSeq;
@@ -14437,9 +14470,7 @@ body::after {
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
-        if (!draftsOutcome.failed) {
-          syncDraftEditCache(drafts);
-        }
+        syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
         lastLatestThreadMessages = msgs.slice();
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
@@ -14518,33 +14549,11 @@ body::after {
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
-        const prevLoadedCount = loadedMessages.length;
-        const prevWindowFirstID = prevLoadedCount > 0 && threadRenderWindowStart < prevLoadedCount
-          ? messageIDString(loadedMessages[threadRenderWindowStart])
-          : '';
-        olderAnchorCancelled = startAnchorGeneration !== threadOlderAnchorGeneration;
-        olderFollowBottom = olderAnchorCancelled && threadShouldFollowBottom;
-        if (olderAnchorCancelled && !olderFollowBottom) {
-          olderCancelledAnchor = captureThreadViewportAnchor();
-          olderCancelledScrollTop = $messagesArea.scrollTop;
-          olderCancelledScrollHeight = $messagesArea.scrollHeight;
-        }
         loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
-        if (olderAnchorCancelled) {
-          if (!olderFollowBottom) {
-            const shiftedIndex = prevWindowFirstID
-              ? loadedMessages.findIndex(m => messageIDString(m) === prevWindowFirstID)
-              : -1;
-            threadRenderWindowStart = clampThreadRenderWindowStart(
-              shiftedIndex >= 0
-                ? shiftedIndex
-                : threadRenderWindowStart + Math.max(0, loadedMessages.length - prevLoadedCount)
-            );
-          }
-        } else if (olderMsgs.length > 0) {
-          threadRenderWindowStart = clampThreadRenderWindowStart(
-            previousWindowStart + Math.max(0, olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)
-          );
+        previousAnchor = captureThreadViewportAnchor();
+        const anchorIndex = loadedMessages.findIndex(m => previousAnchor && messageIDString(m) === previousAnchor.messageID);
+        if (olderMsgs.length > 0 && anchorIndex >= 0) {
+          threadRenderWindowStart = clampThreadRenderWindowStart(anchorIndex - THREAD_RENDER_WINDOW_OVERSCAN);
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
@@ -14632,9 +14641,7 @@ body::after {
         ]);
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId);
         loadedDrafts = drafts;
-        if (!draftsOutcome.failed) {
-          syncDraftEditCache(drafts);
-        }
+        syncDraftEditCache(drafts);
         if (!hadCommitted || pendingInitialThreadLoad) {
           hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
         }
@@ -14643,13 +14650,15 @@ body::after {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
-      const jumpOccurredDuringLoad = startAnchorGeneration !== threadOlderAnchorGeneration;
+      // The thread hasn't been redrawn yet, so this is where the reader is now.
+      // They may have scrolled or jumped to the latest message during the load.
+      const previousScrollTop = $messagesArea.scrollTop;
+      const previousScrollHeight = $messagesArea.scrollHeight;
+      const wasNearBottom = threadShouldFollowBottom || isThreadNearBottom();
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll)
-        || (!older && wasNearBottom)
-        || (!older && jumpOccurredDuringLoad && threadShouldFollowBottom)
-        || (older && olderFollowBottom);
+        || (!older && wasNearBottom);
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -14672,17 +14681,11 @@ body::after {
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({
-        older: older && !olderAnchorCancelled,
-        previousScrollTop: older
-          ? (olderAnchorCancelled ? olderCancelledScrollTop : previousScrollTop)
-          : (jumpOccurredDuringLoad && !shouldStickToBottom ? $messagesArea.scrollTop : previousScrollTop),
-        previousScrollHeight: older
-          ? (olderAnchorCancelled ? olderCancelledScrollHeight : previousScrollHeight)
-          : previousScrollHeight,
+        older,
+        previousScrollTop,
+        previousScrollHeight,
         stickToBottom: shouldStickToBottom,
-        preserveAnchor: older
-          ? (olderAnchorCancelled ? olderCancelledAnchor : previousAnchor)
-          : null,
+        preserveAnchor: previousAnchor,
       });
       scheduleThreadDateDividerRefresh();
     } catch (err) {
@@ -14736,10 +14739,9 @@ body::after {
     const shouldReload = restoreLatest && activeConvoId && threadSearchMode === 'centered';
     clearThreadSearchUI();
     if (shouldReload) {
-      captureDraftEdits();
       $messagesArea.setAttribute('aria-busy', 'true');
       renderThreadPlaceholder('Loading latest messages...');
-      resetLoadedThreadState({ preserveDraftEdits: true });
+      resetLoadedThreadState();
       loadScheduledMessages(activeConvoId);
       await loadMessages(activeConvoId, { reset: true, forceBottom: true });
     }
@@ -14827,8 +14829,7 @@ body::after {
     if (!activeConvoId || !messageID) return;
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
-    captureDraftEdits();
-    resetLoadedThreadState({ preserveThreadSearch: true, preserveDraftEdits: true });
+    resetLoadedThreadState({ preserveThreadSearch: true });
     loadScheduledMessages(activeConvoId);
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
@@ -14844,13 +14845,10 @@ body::after {
       const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(activeConvoId)}/messages-around?${params.toString()}`);
       if (threadToken !== activeThreadToken) return;
       loadedMessages = Array.isArray(msgs) ? msgs : [];
-      const draftsOutcome = { failed: false };
-      const drafts = await fetchDrafts(activeConvoId, threadToken, null, draftsOutcome);
+      const drafts = await fetchDrafts(activeConvoId, threadToken);
       if (threadToken !== activeThreadToken) return;
       loadedDrafts = drafts;
-      if (!draftsOutcome.failed) {
-        syncDraftEditCache(loadedDrafts);
-      }
+      syncDraftEditCache(loadedDrafts);
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
@@ -14861,7 +14859,6 @@ body::after {
         if (threadToken === activeThreadToken) scrollToMessage(messageID);
       });
     } catch (err) {
-      if (threadToken !== activeThreadToken) return;
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
     } finally {
@@ -14871,11 +14868,18 @@ body::after {
     }
   }
 
+  $scrollToLatestBtn.addEventListener('click', (event) => {
+    renderLoadedMessages({ stickToBottom: true });
+    scrollThreadToBottom(true);
+    // The button hides now, so a keyboard user goes on to the next control.
+    if (event.detail === 0) $composeInput.focus({ preventScroll: true });
+  });
+
   $messagesArea.addEventListener('scroll', () => {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
-    syncScrollToBottomButton();
+    syncScrollToLatestButton();
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -14888,12 +14892,6 @@ body::after {
       shiftThreadRenderWindow(THREAD_RENDER_WINDOW_STEP);
     }
   });
-
-  if ($scrollToBottomBtn) {
-    $scrollToBottomBtn.addEventListener('click', () => {
-      jumpThreadToEnd();
-    });
-  }
 
   ['wheel', 'touchstart', 'touchmove'].forEach((eventName) => {
     $messagesArea.addEventListener(eventName, () => {
@@ -18931,6 +18929,21 @@ body::after {
             triggerMessageMediaDownload(message, context.msgEl || null);
             return;
           }
+          if (action === 'copy-image') {
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
+            if (!info.canDownload || !info.src) {
+              throw new Error(info.reason || 'Image unavailable.');
+            }
+            // Read queued media files directly from pendingSendFiles/IndexedDB instead of
+            // fetching blob: URLs, which CSP connect-src 'self' blocks.
+            const source = (message._pendingSend && message._pendingSendItem && message._pendingSendItem.type === 'media')
+              ? () => pendingSendFile(message._pendingSendItem)
+              : info.src;
+            await copyImageToClipboard(source, message.MimeType || '');
+            showThreadFeedback('Image copied.');
+            return;
+          }
           if (action === 'copy-message') {
             await copyTextToClipboard(message.Body || '');
             showThreadFeedback('Message copied.');
@@ -20156,7 +20169,6 @@ body::after {
     syncSidebarSelectionState();
     $emptyState.style.display = '';
     $chatHeader.style.display = 'none';
-    if ($messagesPaneWrap) $messagesPaneWrap.style.display = 'none';
     $messagesArea.style.display = 'none';
     $composeBar.style.display = 'none';
     if (pendingBottomScrollFrame) {
@@ -20168,6 +20180,7 @@ body::after {
     }
     cleanupPDFPreviewURLs($messagesArea);
     $messagesArea.innerHTML = '';
+    syncScrollToLatestButton();
     clearThreadFeedback();
     refreshConversationChrome();
     renderEmptyState();

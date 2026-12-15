@@ -1,285 +1,300 @@
 const { test, expect } = require('@playwright/test');
 
-test.use({
-  colorScheme: 'dark',
-  viewport: { width: 1280, height: 800 },
-});
+test.use({ viewport: { width: 1280, height: 800 } });
 
-function makeMessages(startIndex, count, conversationID = 'conv1') {
-  return Array.from({ length: count }, (_, idx) => {
-    const num = startIndex + idx;
+const area = page => page.locator('#messages-area');
+const button = page => page.getByRole('button', { name: 'Scroll to latest messages' });
+
+function makeMessages(first, last) {
+  return Array.from({ length: last - first + 1 }, (_, index) => {
+    const n = first + index;
     return {
-      MessageID: `scroll-msg-${num}`,
-      ConversationID: conversationID,
-      SenderName: num % 2 === 1 ? 'Sarah Chen' : 'You',
-      SenderNumber: num % 2 === 1 ? '+15550000001' : '+15550000000',
-      Body: `Scroll test message ${num} with enough text to ensure the thread overflows vertically.`,
-      TimestampMS: 1700000000000 + num * 60000,
-      Status: num % 2 === 1 ? 'RECEIVED' : 'SENT',
-      IsFromMe: num % 2 === 0,
-      SourcePlatform: 'sms',
+      MessageID: `jump-${n}`,
+      SenderName: 'Sarah Chen',
+      SenderNumber: '+14155550105',
+      Body: `Jump message ${n}. It has enough text to fill a line of the thread.`,
+      TimestampMS: 1_700_000_000_000 + n * 60_000,
+      Status: 'RECEIVED',
+      IsFromMe: false,
+      source_platform: 'sms',
     };
   });
 }
 
-async function expectSettledAtBottom(page, expectedLatestBody) {
-  const messagesArea = page.locator('#messages-area');
-  const scrollBtn = page.locator('#scroll-to-bottom-btn');
+const isThreadRead = path => url => /^\/api\/conversations\/[^/]+\//.test(url.pathname) && url.pathname.endsWith(`/${path}`);
 
-  await expect(scrollBtn).toBeHidden();
-  await expect(messagesArea.locator('.msg').last()).toContainText(expectedLatestBody);
-  await expect
-    .poll(async () => messagesArea.evaluate(
-      el => Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
-    ))
-    .toBeLessThanOrEqual(2);
-  await expect
-    .poll(async () => messagesArea.evaluate(container => {
-      const messages = container.querySelectorAll('.msg');
-      const last = messages[messages.length - 1];
-      if (!last) return false;
-      const containerRect = container.getBoundingClientRect();
-      const lastRect = last.getBoundingClientRect();
-      return lastRect.bottom <= containerRect.bottom + 1 && lastRect.top >= containerRect.top;
-    }))
-    .toBe(true);
+// Opens Sarah Chen's thread with thread.latest() as its newest page and
+// thread.older() as every page before it.
+async function openThread(page, thread) {
+  await page.goto('/');
+  const row = name => page.locator('#conversation-list .convo-name').getByText(name, { exact: true }).first();
+  await row('Marcus Johnson').click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  const id = await row('Sarah Chen').evaluate(name => name.closest('.convo-item').dataset.id);
+  await page.route(isThreadRead('messages'), async route => {
+    const url = new URL(route.request().url());
+    if (decodeURIComponent(url.pathname.split('/')[3]) !== id) return route.fallback();
+    const messages = url.searchParams.has('before') ? await thread.older() : await thread.latest();
+    await route.fulfill({ json: messages.map(message => ({ ...message, ConversationID: id })).reverse() });
+  });
+  await row('Sarah Chen').click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+  await expect(area(page).locator('.msg').last()).toBeInViewport();
+  // The first scroll to the bottom ignores the reader for 180 ms.
+  await page.waitForTimeout(400);
 }
 
-test('scroll-to-bottom button appears when scrolled up, jumps to end of chat, and avoids header overlap at 340x200', async ({ page }) => {
-  const messages = makeMessages(1, 60);
-
-  await page.route(/\/api\/conversations\/[^/]+\/messages(\?|$)/, async route => {
-    const url = new URL(route.request().url());
-    const before = Number(url.searchParams.get('before') || '0');
-    if (before > 0) {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([]),
-      });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(messages.slice().reverse()),
-    });
-  });
-
-  await page.goto('/');
-  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
-  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
-
-  const messagesArea = page.locator('#messages-area');
-  const scrollBtn = page.locator('#scroll-to-bottom-btn');
-
-  await expect(messagesArea.locator('.msg')).toHaveCount(60);
-  await expect(scrollBtn).toBeHidden();
-  // Let initial holdThreadBottomFollow(180ms) settle so user wheel intent isn't ignored.
-  await page.waitForTimeout(250);
-
-  // Scroll up far enough that we are no longer near the bottom.
-  await messagesArea.evaluate(el => {
+async function scrollTo(page, top) {
+  await area(page).evaluate((el, value) => {
     el.dispatchEvent(new WheelEvent('wheel', { deltaY: -500 }));
-    el.scrollTop = 0;
-    el.dispatchEvent(new Event('scroll'));
-  });
+    el.scrollTop = value;
+  }, top);
+}
 
-  await expect(scrollBtn).toBeVisible();
+// The last message is fully in view, the thread is at its end, and it stays so.
+async function expectAtLatest(page, n) {
+  const settled = () => area(page).evaluate((el, id) => {
+    const last = Array.from(el.querySelectorAll('.msg')).at(-1);
+    if (last?.dataset.msgId !== id) return `last message is ${last?.dataset.msgId}`;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (gap > 2) return `${gap} px from the end`;
+    const box = last.getBoundingClientRect();
+    const view = el.getBoundingClientRect();
+    return box.top >= view.top && box.bottom <= view.bottom + 1 ? 'latest' : 'last message is cut off';
+  }, `jump-${n}`);
+  await expect.poll(settled).toBe('latest');
+  await page.waitForTimeout(300);
+  expect(await settled()).toBe('latest');
+  await expect(button(page)).toBeHidden();
+}
 
-  const [areaBox, btnBox] = await Promise.all([
-    messagesArea.boundingBox(),
-    scrollBtn.boundingBox(),
-  ]);
-  expect(areaBox).not.toBeNull();
-  expect(btnBox).not.toBeNull();
-  expect(btnBox.y + btnBox.height).toBeLessThanOrEqual(areaBox.y + areaBox.height);
-  expect(btnBox.y).toBeGreaterThan(areaBox.y + areaBox.height - 90);
-  const areaCenterX = areaBox.x + areaBox.width / 2;
-  const btnCenterX = btnBox.x + btnBox.width / 2;
-  expect(Math.abs(btnCenterX - areaCenterX)).toBeLessThanOrEqual(2);
-
-  // Narrow short viewport (340x200) hides the button instead of letting it overlap #thread-search-input.
-  await page.setViewportSize({ width: 340, height: 200 });
-  const searchInput = page.locator('#thread-search-input');
-  await expect(searchInput).toBeVisible();
-  await messagesArea.evaluate(el => {
-    el.scrollTop = 0;
-    el.dispatchEvent(new Event('scroll'));
-  });
-  await expect(scrollBtn).toBeHidden();
-
-  // At 340x360 (narrow short viewport) the pane is tall enough to show the button below the header search input.
-  await page.setViewportSize({ width: 340, height: 360 });
-  await expect(scrollBtn).toBeVisible();
-  const [searchBox360, btnBox360] = await Promise.all([
-    searchInput.boundingBox(),
-    scrollBtn.boundingBox(),
-  ]);
-  expect(btnBox360.y).toBeGreaterThanOrEqual(searchBox360.y + searchBox360.height);
-
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await expect(scrollBtn).toBeVisible();
-
-  // Clicking the button settles tightly at the bottom with the latest message visible.
-  await scrollBtn.click();
-  await expectSettledAtBottom(page, 'Scroll test message 60 ');
+// The message at the top of the view and how far down it starts.
+const placeOf = page => area(page).evaluate(el => {
+  const top = el.getBoundingClientRect().top;
+  const first = Array.from(el.querySelectorAll('.msg')).find(msg => msg.getBoundingClientRect().bottom >= top);
+  return { id: first.dataset.msgId, offset: Math.round(first.getBoundingClientRect().top - top) };
 });
 
-test('scroll-to-bottom jump stays at bottom when a pending older-page load completes', async ({ page }) => {
-  const latestPage = makeMessages(101, 100);
-  const olderPage = makeMessages(1, 100);
+async function expectPlace(page, place) {
+  await page.waitForTimeout(300);
+  const now = await placeOf(page);
+  expect(now.id).toBe(place.id);
+  expect(Math.abs(now.offset - place.offset)).toBeLessThanOrEqual(1);
+}
 
-  let markOlderStarted;
-  const olderStarted = new Promise(resolve => { markOlderStarted = resolve; });
-  let releaseOlder;
-  const olderGate = new Promise(resolve => { releaseOlder = resolve; });
+const loadedCount = page => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages);
+const message = (page, n) => area(page).locator(`.msg[data-msg-id="jump-${n}"]`);
 
-  await page.route(/\/api\/conversations\/[^/]+\/messages(\?|$)/, async route => {
-    const url = new URL(route.request().url());
-    const before = Number(url.searchParams.get('before') || '0');
-    if (before > 0) {
-      markOlderStarted();
-      await olderGate;
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(olderPage.slice().reverse()),
-      });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(latestPage.slice().reverse()),
-    });
-  });
+// Starts a refresh that doesn't finish until the returned function is called.
+async function holdRefresh(page, thread, latest) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  thread.latest = () => held.then(() => latest);
+  const started = page.waitForRequest(request => isThreadRead('messages')(new URL(request.url())));
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await started;
+  return release;
+}
 
-  await page.goto('/');
-  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
-  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+test('the button appears while the latest message is out of view and jumps to it', async ({ page }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60), older: () => [] });
+  await expect(button(page)).toBeHidden();
+  const end = await area(page).evaluate(el => el.scrollHeight - el.clientHeight);
+  await scrollTo(page, end - 25);
+  await expect(button(page)).toBeVisible();
+  await scrollTo(page, end - 24);
+  await expect(button(page)).toBeHidden();
 
-  const messagesArea = page.locator('#messages-area');
-  const scrollBtn = page.locator('#scroll-to-bottom-btn');
-  await expect(messagesArea.locator('.msg')).toHaveCount(100);
+  await scrollTo(page, 300);
+  await expect(button(page)).toBeVisible();
+  const view = await area(page).boundingBox();
+  const box = await button(page).boundingBox();
+  expect(box.y + box.height).toBeLessThanOrEqual(view.y + view.height);
+  expect(Math.abs(box.x + box.width / 2 - view.x - view.width / 2)).toBeLessThanOrEqual(2);
 
-  // Scroll to top to kick off an older-page fetch, then jump to bottom while it is still pending.
-  await messagesArea.evaluate(el => {
-    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -500 }));
-    el.scrollTop = 0;
-    el.dispatchEvent(new Event('scroll'));
-  });
-  await olderStarted;
-  await expect(scrollBtn).toBeVisible();
+  // In a very short thread the button would cover the messages.
+  const setThreadHeight = flex => area(page).evaluate((el, value) => { el.style.flex = value; }, flex);
+  await setThreadHeight('0 0 110px');
+  await expect(button(page)).toBeHidden();
+  await setThreadHeight('0 0 130px');
+  await expect(button(page)).toBeVisible();
+  await setThreadHeight('');
 
-  await scrollBtn.click();
-  await expectSettledAtBottom(page, 'Scroll test message 200 ');
+  await button(page).click();
+  await expectAtLatest(page, 60);
 
-  // Completing the older-page fetch must merge older messages without pulling the viewport back up.
-  releaseOlder();
-  await expect
-    .poll(async () => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages))
-    .toBe(200);
-  await expectSettledAtBottom(page, 'Scroll test message 200 ');
+  // By keyboard, it comes just before the composer and hands over to it.
+  await scrollTo(page, 300);
+  await expect(button(page)).toBeVisible();
+  await page.getByRole('button', { name: 'Attach media' }).focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(button(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expectAtLatest(page, 60);
+  await expect(page.locator('#compose-input')).toBeFocused();
+
+  // It doesn't cover the action bar that a message shows on hover.
+  const layer = selector => page.locator(selector).first().evaluate(el => Number(getComputedStyle(el).zIndex));
+  expect(await layer('.scroll-to-latest')).toBeLessThan(await layer('.msg-actions'));
+
+  // It doesn't stay behind while another conversation loads.
+  await scrollTo(page, 0);
+  await expect(button(page)).toBeVisible();
+  await page.route(isThreadRead('messages'), () => {});
+  await page.locator('#conversation-list .convo-name').getByText('Marcus Johnson', { exact: true }).first().click();
+  await expect(area(page)).toHaveText('Loading messages...');
+  await expect(button(page)).toBeHidden();
 });
 
-test('scroll-to-bottom from centered search preserves AI draft edits and ignores stale search errors', async ({ page }) => {
-  const allMessages = makeMessages(1, 40);
-  const olderHit = allMessages[0];
-  const centeredSlice = allMessages.slice(0, 15);
-  const draftBody = 'Original AI draft reply';
+test('the button goes away with the conversation', async ({ page }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60), older: () => [] });
+  await scrollTo(page, 0);
+  await expect(button(page)).toBeVisible();
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#empty-state')).toBeVisible();
+  await expect(button(page)).toBeHidden();
+});
 
-  let failPendingSearch = false;
-  let markPendingSearchStarted;
-  const pendingSearchStarted = new Promise(resolve => { markPendingSearchStarted = resolve; });
-  let releasePendingSearch;
-  const pendingSearchGate = new Promise(resolve => { releasePendingSearch = resolve; });
-
-  await page.route(/\/api\/conversations\/[^/]+\/messages(\?|$)/, async route => {
-    const url = new URL(route.request().url());
-    const before = Number(url.searchParams.get('before') || '0');
-    if (before > 0) {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([]),
-      });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(allMessages.slice().reverse()),
-    });
+test('the button follows a message that changes height without a scroll', async ({ page }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60), older: () => [] });
+  await message(page, 60).evaluate(el => {
+    const spacer = document.createElement('div');
+    spacer.id = 'late-content';
+    spacer.style.height = '140px';
+    el.appendChild(spacer);
   });
+  await page.waitForTimeout(400);
+  const end = await area(page).evaluate(el => el.scrollHeight - el.clientHeight);
+  await scrollTo(page, end - 150);
+  await expect(button(page)).toBeVisible();
+  await page.evaluate(() => { document.getElementById('late-content').style.height = '0'; });
+  await expect(button(page)).toBeHidden();
+  await page.evaluate(() => { document.getElementById('late-content').style.height = '140px'; });
+  await expect(button(page)).toBeVisible();
+});
 
-  await page.route(/\/api\/conversations\/[^/]+\/search(\?|$)/, async route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify([olderHit]),
-  }));
-
-  await page.route(/\/api\/conversations\/[^/]+\/messages-around(\?|$)/, async route => {
-    if (failPendingSearch) {
-      markPendingSearchStarted();
-      await pendingSearchGate;
-      return route.fulfill({
-        status: 500,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'boom' }),
-      });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(centeredSlice),
-    });
+test('the button stays away while the thread follows a smaller window', async ({ page }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60), older: () => [] });
+  await page.evaluate(() => {
+    const el = document.getElementById('scroll-to-latest-btn');
+    window.__shown = 0;
+    new MutationObserver(() => { if (!el.hidden) window.__shown += 1; }).observe(el, { attributes: true });
   });
+  for (const height of [750, 600]) {
+    await page.setViewportSize({ width: 1280, height });
+    await expectAtLatest(page, 60);
+  }
+  expect(await page.evaluate(() => window.__shown)).toBe(0);
+});
 
-  await page.route(/\/api\/drafts(\?|$)/, async route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify([{
-      DraftID: 'draft-scroll-1',
-      ConversationID: 'conv1',
-      Body: draftBody,
-    }]),
-  }));
+// Opens the thread with messages 101 to 300 loaded and 1 to 100 still on the
+// way. Returns the function that lets them arrive.
+async function holdOlderPage(page) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let olderReads = 0;
+  await openThread(page, {
+    latest: () => makeMessages(201, 300),
+    older: () => {
+      olderReads += 1;
+      return olderReads === 1 ? makeMessages(101, 200) : held;
+    },
+  });
+  await expect.poll(async () => {
+    await scrollTo(page, 0);
+    return olderReads;
+  }).toBe(2);
+  expect(await loadedCount(page)).toBe(200);
+  return async () => {
+    expect(olderReads).toBe(2);
+    release(makeMessages(1, 100));
+    await expect.poll(() => loadedCount(page)).toBe(300);
+  };
+}
 
-  await page.goto('/');
-  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
-  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+test('an older page keeps a reader who jumped at the latest message', async ({ page }) => {
+  const release = await holdOlderPage(page);
+  // The latest messages aren't drawn this far up, so even the end of what is
+  // drawn isn't the end of the thread.
+  await expect(message(page, 300)).toHaveCount(0);
+  await scrollTo(page, 1_000_000);
+  await expect(button(page)).toBeVisible();
 
-  const draftTextarea = page.locator('#messages-area textarea.draft-text');
-  await expect(draftTextarea).toHaveValue(draftBody);
-  await draftTextarea.fill('Draft edited before search');
+  await button(page).click();
+  await expectAtLatest(page, 300);
+  // Going back to the top, however often, doesn't ask for the same page twice:
+  // release() checks. The first times may only draw messages further up.
+  await page.waitForTimeout(400);
+  for (let i = 0; i < 5; i += 1) {
+    for (const top of [200, 0]) {
+      await scrollTo(page, top);
+      await page.waitForTimeout(60);
+    }
+  }
+  await expect(button(page)).toBeVisible();
+  await button(page).click();
+  await release();
+  await expectAtLatest(page, 300);
+});
 
-  // Enter centered search mode and keep editing the AI draft.
+test('an older page keeps the place of a reader who jumped and scrolled back up', async ({ page }) => {
+  const release = await holdOlderPage(page);
+  await button(page).click();
+  await expectAtLatest(page, 300);
+  const end = await area(page).evaluate(el => el.scrollHeight - el.clientHeight);
+  await scrollTo(page, end - 400);
+  const place = await placeOf(page);
+  await release();
+  await expectPlace(page, place);
+  await expect(button(page)).toBeVisible();
+});
+
+test('a refresh follows a reader at the latest message and leaves others alone', async ({ page }) => {
+  const thread = { latest: () => makeMessages(1, 60), older: () => [] };
+  await openThread(page, thread);
+
+  // Still up in the thread.
+  await scrollTo(page, 300);
+  let place = await placeOf(page);
+  let release = await holdRefresh(page, thread, makeMessages(1, 61));
+  release();
+  await expect.poll(() => loadedCount(page)).toBe(61);
+  await expectPlace(page, place);
+
+  // Jumped while it loaded, and then stayed there for the next one.
+  release = await holdRefresh(page, thread, makeMessages(1, 62));
+  await button(page).click();
+  await expect(button(page)).toBeHidden();
+  release();
+  await expectAtLatest(page, 62);
+  release = await holdRefresh(page, thread, makeMessages(1, 63));
+  release();
+  await expectAtLatest(page, 63);
+
+  // Scrolled up while it loaded.
+  await page.waitForTimeout(400);
+  release = await holdRefresh(page, thread, makeMessages(1, 64));
+  await scrollTo(page, 300);
+  place = await placeOf(page);
+  release();
+  await expect.poll(() => loadedCount(page)).toBe(64);
+  await expectPlace(page, place);
+});
+
+test('a search result keeps its own way back to the latest messages', async ({ page }) => {
+  await page.route(isThreadRead('search'), route => route.fulfill({ json: makeMessages(1, 1) }));
+  await page.route(isThreadRead('messages-around'), route => route.fulfill({ json: makeMessages(1, 40) }));
+  await openThread(page, { latest: () => makeMessages(41, 140), older: () => [] });
   await page.locator('#thread-search-input').fill('message 1');
-  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
   await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(message(page, 1)).toBeInViewport();
+  await expect(button(page)).toBeHidden();
 
-  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Scroll test message 40 ' })).toHaveCount(0);
-  await expect(draftTextarea).toHaveValue('Draft edited before search');
-  await draftTextarea.fill('Draft edited inside search view');
-
-  const scrollBtn = page.locator('#scroll-to-bottom-btn');
-  await expect(scrollBtn).toBeVisible();
-  await scrollBtn.click();
-
-  await expectSettledAtBottom(page, 'Scroll test message 40 ');
-  await expect(draftTextarea).toHaveValue('Draft edited inside search view');
-
-  // If a pending centered-search request fails after jumping back to latest, latest stays intact.
-  failPendingSearch = true;
-  await page.locator('#thread-search-input').fill('message 1');
-  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
-  await page.locator('#thread-search-results .thread-search-result').first().click();
-  await pendingSearchStarted;
-  await expect(scrollBtn).toBeVisible();
-  await scrollBtn.click();
-  await expectSettledAtBottom(page, 'Scroll test message 40 ');
-
-  releasePendingSearch();
-  await page.waitForTimeout(100);
-  await expectSettledAtBottom(page, 'Scroll test message 40 ');
-  await expect(page.locator('#messages-area .thread-placeholder.is-error')).toHaveCount(0);
-  await expect(draftTextarea).toHaveValue('Draft edited inside search view');
+  await page.locator('#thread-search-clear').click();
+  await expectAtLatest(page, 140);
+  await page.waitForTimeout(400);
+  await scrollTo(page, 300);
+  await button(page).click();
+  await expectAtLatest(page, 140);
 });
