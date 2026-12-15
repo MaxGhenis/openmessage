@@ -1,0 +1,92 @@
+package db
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+// The cleanup at startup keeps one of several copies of a Signal message. The
+// photo can be on a copy that it removes.
+func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
+	row := func(id, body string, edited bool, media string) Message {
+		m := Message{MessageID: "signal:" + id, Body: body, Edited: edited}
+		if media != "" {
+			m.MediaID, m.MimeType, m.DecryptionKey = media, "type of "+media, "key of "+media
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		name            string
+		stored          []Message
+		wantID, wantPic string
+	}{
+		{"on the copy that goes", []Message{row("a", "[Photo]", false, ""), row("b", "[Photo]", false, "photo")}, "signal:a", "photo"},
+		{"on the original of an edited caption", []Message{row("a", "old caption", false, "photo"), row("b", "new", true, "")}, "signal:b", "photo"},
+		{"on both", []Message{row("a", "[Photo]", false, "first"), row("b", "[Photo]", false, "second")}, "signal:a", "first"},
+		{"on two copies that go", []Message{row("a", "longest", false, ""), row("b", "long", false, "best"), row("c", "lon", false, "other")}, "signal:a", "best"},
+		{"on two copies that go, worst first", []Message{row("a", "lon", false, "other"), row("b", "long", false, "best"), row("c", "longest", false, "")}, "signal:c", "best"},
+		{"on none", []Message{row("a", "hello", false, ""), row("b", "hello", false, "")}, "signal:a", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { store.Close() }()
+			save := func(m Message) {
+				t.Helper()
+				if m.SourcePlatform == "" {
+					m.SourcePlatform = "signal"
+				}
+				if err := store.UpsertMessage(&m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, m := range tc.stored {
+				m.ConversationID, m.SenderNumber, m.TimestampMS = "signal:chat", "+1555", 1700000000123
+				save(m)
+			}
+			// Each of these differs from the duplicates in one way, and has no photo.
+			others := []Message{
+				{MessageID: "other chat", ConversationID: "signal:other", SenderNumber: "+1555", TimestampMS: 1700000000123},
+				{MessageID: "other sender", ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000000123},
+				{MessageID: "other time", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000124},
+				{MessageID: "other app", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000123, SourcePlatform: "whatsapp"},
+			}
+			for _, m := range others {
+				m.Body = "text"
+				save(m)
+			}
+
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if store, err = New(path); err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range tc.stored {
+				got, err := store.GetMessageByID(m.MessageID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (got != nil) != (m.MessageID == tc.wantID) {
+					t.Fatalf("%s kept = %v, want only %s", m.MessageID, got != nil, tc.wantID)
+				}
+				if got == nil {
+					continue
+				}
+				want := row("", "", false, tc.wantPic)
+				if got.MediaID != want.MediaID || got.MimeType != want.MimeType || got.DecryptionKey != want.DecryptionKey || got.Body != m.Body {
+					t.Fatalf("kept %+v, want its own text and the photo %q", got, tc.wantPic)
+				}
+			}
+			for _, m := range others {
+				got, err := store.GetMessageByID(m.MessageID)
+				if err != nil || got == nil || got.MediaID != "" || got.MimeType != "" {
+					t.Fatalf("%s = %+v, %v; want it unchanged", m.MessageID, got, err)
+				}
+			}
+		})
+	}
+}
