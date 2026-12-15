@@ -1,0 +1,63 @@
+name: Cookie lock proof (temporary)
+on:
+  push:
+    branches: ["test/om-cookie-lock-proof*"]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: With the fix (must pass every time)
+        run: |
+          go test -count=50 -run "$TESTS" ./internal/client && echo "PROBE fix passes 50 times"
+          go test -race -count=10 -run "$TESTS" ./internal/client && echo "PROBE fix passes 10 times with -race"
+          go test -race -count=1 ./internal/client && echo "PROBE package passes with -race"
+      - name: Broken versions (must fail)
+        run: |
+          cat > /tmp/break.py <<'PY'
+          import subprocess, sys
+          P = "internal/client/events.go"
+          def swap(old, new):
+              text = open(P).read()
+              assert text.count(old) == 1, (text.count(old), old[:60])
+              open(P, "w").write(text.replace(old, new))
+          name = sys.argv[1]
+          if name == "main":
+              subprocess.run(["git", "checkout", "-q", "4d33d84399ce6317feb30dbcd629635288216afd", "--", P], check=True)
+          elif name == "refresh-holds-lock":
+              swap("between the two reads.\n\tsessionData, err := h.Client.SessionData()\n", "between the two reads.\n\th.Client.GM.AuthData.CookiesLock.RLock()\n\tsessionData, err := h.Client.SessionData()\n\th.Client.GM.AuthData.CookiesLock.RUnlock()\n")
+          elif name == "rotation-holds-lock":
+              swap("so nothing here may hold it.\n\tsessionData, err := h.Client.SessionData()\n", "so nothing here may hold it.\n\th.Client.GM.AuthData.CookiesLock.RLock()\n\tsessionData, err := h.Client.SessionData()\n\th.Client.GM.AuthData.CookiesLock.RUnlock()\n")
+          elif name == "unchanged-keeps-lock":
+              swap("\tif cookieHash == h.lastCookieHash {\n\t\treturn\n\t}\n", "\th.Client.GM.AuthData.CookiesLock.RLock()\n\tif cookieHash == h.lastCookieHash {\n\t\treturn\n\t}\n\th.Client.GM.AuthData.CookiesLock.RUnlock()\n")
+          elif name == "refresh-never-saved":
+              swap("\t\th.handleAuthRefresh()\n", "")
+          elif name == "rotation-never-saved":
+              swap("\tif cookieHash == h.lastCookieHash {\n", "\tif cookieHash != h.lastCookieHash {\n")
+          else:
+              raise SystemExit("unknown " + name)
+          PY
+          bad=0
+          for v in main refresh-holds-lock rotation-holds-lock unchanged-keeps-lock refresh-never-saved rotation-never-saved; do
+            git checkout -q HEAD -- internal
+            python3 /tmp/break.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/client || { echo "PROBE $v DOES NOT BUILD"; bad=1; continue; }
+            for n in 1 2 3 4 5; do
+              if go test -count=1 -run "$TESTS" ./internal/client > "/tmp/$v.log" 2>&1; then
+                echo "PROBE $v SURVIVED run $n"; bad=1
+              else
+                echo "PROBE $v caught run $n"; grep -E -- '--- FAIL|_test.go:[0-9]+:' "/tmp/$v.log" | head -4
+              fi
+            done
+          done
+          exit $bad
+    env:
+      TESTS: '^TestSavingSessionWhileCookiesChangeDoesNotDeadlock$'
