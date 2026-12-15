@@ -1,6 +1,10 @@
 package db
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 func TestOutgoingSendKeyClaimCompleteRelease(t *testing.T) {
 	store, err := New(":memory:")
@@ -92,5 +96,71 @@ func TestOutgoingSendKeyFailedClaimBlocksResend(t *testing.T) {
 	}
 	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_ambig", "conv1"); err != nil || !claimed {
 		t.Fatalf("post-release re-claim: claimed=%v err=%v", claimed, err)
+	}
+}
+
+// A refused claim must come with the send that holds the key: the HTTP handlers
+// answer SUCCESS when there is none. Here another process keeps taking the key
+// and releasing it. It retries without waiting, so its release lands as soon as
+// a refused claim lets go of the database.
+func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	other, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.db.Exec("PRAGMA busy_timeout = 0"); err != nil {
+		t.Fatal(err)
+	}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	defer func() {
+		close(stop)
+		<-stopped
+	}()
+	go func() {
+		defer close(stopped)
+		for {
+			for claimed := false; !claimed; {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				claimed, _, _ = other.ClaimOutgoingSendKey("tmp_shared", "conv1")
+			}
+			for other.ReleaseOutgoingSendKey("tmp_shared") != nil {
+			}
+		}
+	}()
+
+	refused := 0
+	for deadline := time.Now().Add(10 * time.Second); refused < 300 && time.Now().Before(deadline); {
+		claimed, holder, err := store.ClaimOutgoingSendKey("tmp_shared", "conv2")
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		want := "conv1"
+		if claimed {
+			want = "conv2"
+			if err := store.ReleaseOutgoingSendKey("tmp_shared"); err != nil {
+				t.Fatalf("release: %v", err)
+			}
+		} else {
+			refused++
+		}
+		if holder == nil || holder.Key != "tmp_shared" || holder.ConversationID != want ||
+			holder.Status != OutgoingSendStatusSending || holder.MessageID != "" {
+			t.Fatalf("claimed = %v after %d refusals, with send %+v; want the one for %s", claimed, refused, holder, want)
+		}
+	}
+	if refused == 0 {
+		t.Fatal("no claim was refused")
 	}
 }
