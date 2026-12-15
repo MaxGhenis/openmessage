@@ -118,6 +118,11 @@ func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
 	if _, err := other.db.Exec("PRAGMA busy_timeout = 0"); err != nil {
 		t.Fatal(err)
 	}
+	// SQLite doesn't queue its callers, so the other connection can hold the
+	// store off for longer than its usual 5 seconds. That isn't a failure here.
+	if _, err := store.db.Exec("PRAGMA busy_timeout = 60000"); err != nil {
+		t.Fatal(err)
+	}
 
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	defer func() {
@@ -133,7 +138,12 @@ func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
 					return
 				default:
 				}
-				claimed, _, _ = other.ClaimOutgoingSendKey("tmp_shared", "conv1")
+				var holder *OutgoingSendKey
+				claimed, holder, _ = other.ClaimOutgoingSendKey("tmp_shared", "conv1")
+				if !claimed && holder != nil {
+					// The store has the key and needs the lock to release it.
+					time.Sleep(time.Millisecond)
+				}
 			}
 			for other.ReleaseOutgoingSendKey("tmp_shared") != nil {
 			}
