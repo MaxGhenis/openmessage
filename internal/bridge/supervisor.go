@@ -1518,7 +1518,7 @@ func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
 		case runErr, ok := <-done:
 			if ok && runErr != nil && !errors.Is(runErr, context.Canceled) {
 				runFailure := classifyFailure(runErr, "run", "run_completed")
-				if failurePrecedence(runFailure.Class) >= failurePrecedence(probeFailure.Class) {
+				if FailurePrecedence(runFailure.Class) >= FailurePrecedence(probeFailure.Class) {
 					probeFailure = runFailure
 				}
 			}
@@ -1528,7 +1528,9 @@ func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
 	l.routeFailure(probeFailure)
 }
 
-func failurePrecedence(class FailureClass) int {
+// FailurePrecedence ranks failure classes so terminal/reauth errors outrank
+// recoverable credential expiry, rate limits, and transient errors.
+func FailurePrecedence(class FailureClass) int {
 	switch class {
 	case FailureUnpaired, FailureReauthRequired, FailureUpgradeRequired,
 		FailureMisconfigured, FailureUnsupported, FailureRecipientMismatch:

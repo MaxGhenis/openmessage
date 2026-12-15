@@ -52,6 +52,21 @@ func IsGoogleAuthExpiredError(err error) bool {
 		strings.Contains(msg, "invalid authentication credentials")
 }
 
+func (a *App) applyGoogleAuthExpiredStatus(setAuthExpired bool) {
+	a.Connected.Store(false)
+	supervisor := a.googleSupervisorSnapshot()
+	if a.googleAutoRefreshUnavailableWith(supervisor) {
+		a.googleNeedsRepair.Store(true)
+		a.setGoogleLastError(googleExpiredLastError(supervisor))
+	} else {
+		if setAuthExpired {
+			a.googleAuthExpired.Store(true)
+		}
+		a.setGoogleLastError(googleAuthExpiredStatusMessage)
+	}
+	a.emitStatusChange(false)
+}
+
 // HandleGoogleAuthExpiredError marks Google disconnected for auth-expiry errors
 // so the reconnect watchdog can refresh cookies and reconnect. It deliberately
 // does NOT clear the needs-repair flag: whether an expired session is
@@ -63,16 +78,8 @@ func (a *App) HandleGoogleAuthExpiredError(err error) bool {
 	if !IsGoogleAuthExpiredError(err) {
 		return false
 	}
-	a.Connected.Store(false)
 	firstNotification := a.googleAuthExpired.CompareAndSwap(false, true)
-	supervisor := a.googleSupervisorSnapshot()
-	if a.googleAutoRefreshUnavailableWith(supervisor) {
-		a.googleNeedsRepair.Store(true)
-		a.setGoogleLastError(googleExpiredLastError(supervisor))
-	} else {
-		a.setGoogleLastError(googleAuthExpiredStatusMessage)
-	}
-	a.emitStatusChange(false)
+	a.applyGoogleAuthExpiredStatus(false)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
 	if firstNotification {
 		a.reportGoogleLifecycleError(err)

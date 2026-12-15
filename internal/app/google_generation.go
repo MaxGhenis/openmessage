@@ -124,16 +124,7 @@ func (g *GoogleGeneration) AuthExpired(err error) {
 		return
 	}
 	a := g.app
-	a.Connected.Store(false)
-	supervisor := a.googleSupervisorSnapshot()
-	if a.googleAutoRefreshUnavailableWith(supervisor) {
-		a.googleNeedsRepair.Store(true)
-		a.setGoogleLastError(googleExpiredLastError(supervisor))
-	} else {
-		a.googleAuthExpired.Store(true)
-		a.setGoogleLastError(googleAuthExpiredStatusMessage)
-	}
-	a.emitStatusChange(false)
+	a.applyGoogleAuthExpiredStatus(true)
 	a.Logger.Warn().Err(err).Msg("Google auth expired; marking disconnected")
 }
 

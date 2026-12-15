@@ -624,18 +624,7 @@ func terminalFailureRank(err error) int {
 	if !ok {
 		return 0
 	}
-	switch failure.Class {
-	case bridge.FailureReauthRequired, bridge.FailureUnpaired,
-		bridge.FailureUpgradeRequired, bridge.FailureMisconfigured,
-		bridge.FailureUnsupported:
-		return 3
-	case bridge.FailureCredentialsExpired:
-		return 2
-	case bridge.FailureRateLimited:
-		return 1
-	default:
-		return 0
-	}
+	return bridge.FailurePrecedence(failure.Class)
 }
 
 func (r *run) closeAdmission() {

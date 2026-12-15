@@ -845,9 +845,10 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	blocked := supervisor != nil && supervisor.State == "blocked"
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
-	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing)
 	cannotAutoRefresh := a.googleAutoRefreshUnavailableWith(supervisor)
-	authExpired := a.googleAuthExpired.Load() && !blocked && !cannotAutoRefresh
+	rawAuthExpired := a.googleAuthExpired.Load()
+	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing || (rawAuthExpired && cannotAutoRefresh))
+	authExpired := rawAuthExpired && !blocked && !cannotAutoRefresh
 	if blocked || cannotAutoRefresh {
 		if lastError == googleAuthExpiredStatusMessage ||
 			(blocked && isAuthExpiredBlock(supervisor) &&

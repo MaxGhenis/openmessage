@@ -389,11 +389,11 @@ func TestScheduledProbe401DoesNotBeatGaiaLoggedOutToRepair(t *testing.T) {
 func TestExpiredAuthWithoutRepairDoesNotPromiseRefresh(t *testing.T) {
 	cases := []struct {
 		name    string
-		trigger func(t *testing.T, transport *fakeTransport)
+		trigger func(t *testing.T, transport *fakeTransport, releaseProbe chan struct{})
 	}{
 		{
 			name: "ping 401",
-			trigger: func(t *testing.T, transport *fakeTransport) {
+			trigger: func(t *testing.T, transport *fakeTransport, _ chan struct{}) {
 				t.Helper()
 				transport.emit(&events.PingFailed{
 					ErrorCount: 1,
@@ -403,9 +403,9 @@ func TestExpiredAuthWithoutRepairDoesNotPromiseRefresh(t *testing.T) {
 		},
 		{
 			name: "scheduled probe 401",
-			trigger: func(t *testing.T, transport *fakeTransport) {
+			trigger: func(t *testing.T, _ *fakeTransport, releaseProbe chan struct{}) {
 				t.Helper()
-				// Handled via transport.probeErr when ProbeEvery fires.
+				close(releaseProbe)
 			},
 		},
 	}
@@ -413,9 +413,17 @@ func TestExpiredAuthWithoutRepairDoesNotPromiseRefresh(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			host := newTestApp(t)
+			releaseProbe := make(chan struct{})
 			transport := &fakeTransport{}
 			if tc.name == "scheduled probe 401" {
-				transport.probeErr = errors.New("HTTP 401: invalid authentication credentials")
+				transport.probeFn = func(ctx context.Context) error {
+					select {
+					case <-releaseProbe:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return errors.New("HTTP 401: invalid authentication credentials")
+				}
 			}
 
 			adapter := New("google-primary", host, func() bool { return false })
@@ -482,7 +490,7 @@ func TestExpiredAuthWithoutRepairDoesNotPromiseRefresh(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 
-			tc.trigger(t, transport)
+			tc.trigger(t, transport, releaseProbe)
 
 			deadline = time.Now().Add(repairHealTimeout)
 			for supervisor.Snapshot().State != bridge.StateBlocked {
