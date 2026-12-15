@@ -1655,6 +1655,19 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 	targetAuthor := b.resolveContactAddress(target.SenderNumber)
+	targetTimestamp := target.TimestampMS
+	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
+		// Signal names a send by its send time, which a "signal:<T>" ID
+		// carries; the row may store a later confirmation time.
+		targetTimestamp = ts
+		if targetAuthor == "" {
+			// A v2-projected send stores no sender; this account sent it. A
+			// stored sender stays the author, so a relinked account does not
+			// claim an older account's sends. Other senderless rows, such as a
+			// Desktop import made without its account, still fail below.
+			targetAuthor = account
+		}
+	}
 	if targetAuthor == "" {
 		return errors.New("signal reaction target author is unavailable")
 	}
@@ -1663,7 +1676,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		"account":         account,
 		"emoji":           emoji,
 		"targetAuthor":    targetAuthor,
-		"targetTimestamp": target.TimestampMS,
+		"targetTimestamp": targetTimestamp,
 	}
 	if action == "remove" {
 		params["remove"] = true
