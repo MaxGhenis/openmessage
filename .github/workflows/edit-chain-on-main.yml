@@ -1,0 +1,18 @@
+name: Signal edit chain on main (temporary)
+on:
+  push:
+    branches: ['test/om-edit-chain-main']
+permissions:
+  contents: read
+jobs:
+  on-main:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Which cases main gets wrong
+        run: go test -count=1 -v -run 'TestSignalEditsAndReactionsReachTheMessageTheyName' ./internal/signallive 2>&1 | grep -E -- '^ *--- |_test.go:|^(ok|FAIL|#)'
