@@ -569,7 +569,7 @@ test('stale Google download placeholders remain visible and recent ones expire w
   const conversations = await (await request.get('/api/conversations?limit=200')).json();
   const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
   const now = new Date('2026-12-01T12:00:00Z');
-  await page.clock.install({ time: new Date(now.getTime() - 1000) });
+  await page.clock.install({ time: new Date(now.getTime() - 60_000) });
   await page.clock.pauseAt(now);
   await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), route => route.fulfill({ json: [
     { MessageID: 'recent-download', ConversationID: threadID, Body: '', SourcePlatform: 'sms',
