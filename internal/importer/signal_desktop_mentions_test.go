@@ -33,6 +33,7 @@ func TestSignalDesktopImportKeepsMentionFlags(t *testing.T) {
 		{"an edit removed the mention", &live{edited: true}, "1", true, false},
 		{"an edit removed it and Desktop hasn't seen that yet", &live{edited: true}, "1", false, false},
 		{"an edit added the mention", &live{mentionsMe: true, edited: true}, "0", true, true},
+		{"an edit kept it and Desktop hasn't seen that yet", &live{mentionsMe: true, edited: true}, "1", false, true},
 		{"Desktop has the only copy", nil, "1", false, true},
 		{"Desktop has the only copy, no mention", nil, "0", false, false},
 		{"Desktop has the only copy, edited", nil, "1", true, false},
