@@ -287,8 +287,15 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 	}
 	defer tx.Rollback()
 
+	targetID := messageID
 	var stored string
-	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, targetID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		if foldedID, ferr := resolveSignalFoldedIDQuery(tx, messageID); ferr == nil && foldedID != "" && foldedID != messageID {
+			targetID = foldedID
+			err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, targetID).Scan(&stored)
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -299,7 +306,7 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 	if err != nil || !changed {
 		return false, err
 	}
-	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, targetID); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -424,6 +431,8 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	if m == nil {
 		return "", errors.New("record outgoing message: nil message")
 	}
+	msgCopy := *m
+	m = &msgCopy
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -458,10 +467,28 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 	}
 
+	var foldedTranscript messageTranscriptSnapshot
+	if m.SourcePlatform == "signal" && m.IsFromMe {
+		var ferr error
+		foldedTranscript, ferr = s.foldMatchingSignalLocalOnOutgoingTx(tx, m)
+		if ferr != nil {
+			return "", ferr
+		}
+	}
+
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+	if foldedTranscript.hasValue() {
+		if _, err := tx.Exec(`
+			UPDATE messages
+			SET transcript = ?, transcribed_at = ?, transcript_model = ?
+			WHERE message_id = ? AND trim(transcript) = ''
+		`, foldedTranscript.transcript, foldedTranscript.transcribedAtMS, foldedTranscript.transcriptModel, m.MessageID); err != nil {
+			return "", err
+		}
+	}
+	if err := advanceConversationRecencyTx(tx, m); err != nil {
 		return "", err
 	}
 	if deleteDraftID != "" {
@@ -1213,6 +1240,15 @@ func (s *Store) SetMessageTranscript(messageID, transcript string, model *string
 		return fmt.Errorf("SetMessageTranscript: get message: %w", err)
 	}
 	if msg == nil {
+		if foldedID, ferr := resolveSignalFoldedIDQuery(s.db, messageID); ferr == nil && foldedID != "" && foldedID != messageID {
+			messageID = foldedID
+			msg, err = s.GetMessageByID(messageID)
+			if err != nil {
+				return fmt.Errorf("SetMessageTranscript: get message: %w", err)
+			}
+		}
+	}
+	if msg == nil {
 		return ErrMessageNotFound
 	}
 
@@ -1249,6 +1285,19 @@ func (s *Store) SetMessageTranscript(messageID, transcript string, model *string
 		return fmt.Errorf("SetMessageTranscript: rows affected: %w", err)
 	}
 	if n == 0 {
+		if foldedID, ferr := resolveSignalFoldedIDQuery(s.db, messageID); ferr == nil && foldedID != "" && foldedID != messageID {
+			res2, err2 := s.db.Exec(`
+				UPDATE messages
+				   SET transcript = ?, transcribed_at = ?, transcript_model = ?
+				 WHERE message_id = ?
+			`, transcript, nowMS, modelToSave, foldedID)
+			if err2 != nil {
+				return fmt.Errorf("SetMessageTranscript: %w", err2)
+			}
+			if n2, rerr := res2.RowsAffected(); rerr == nil && n2 > 0 {
+				return nil
+			}
+		}
 		return ErrMessageNotFound
 	}
 	return nil
@@ -1299,6 +1348,9 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, 
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
+	if _, err := tx.Exec(`DELETE FROM signal_sync_state WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
+	}
 	var hasIngestSeq bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM message_ingest_seq)`).Scan(&hasIngestSeq); err != nil {
 		return nil, err

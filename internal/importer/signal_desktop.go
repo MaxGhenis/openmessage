@@ -254,6 +254,22 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	resolveAccount := func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return ""
+		}
+		if id, ok := byServiceID[trimmed]; ok && strings.TrimSpace(id.Address) != "" {
+			return strings.TrimSpace(id.Address)
+		}
+		for svcID, id := range byServiceID {
+			if strings.EqualFold(svcID, trimmed) && strings.TrimSpace(id.Address) != "" {
+				return strings.TrimSpace(id.Address)
+			}
+		}
+		return trimmed
+	}
+
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -267,34 +283,23 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if msg == nil {
 			continue
 		}
-		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
-			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
-			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
-				canon.ConversationID == msg.ConversationID &&
-				canon.SourcePlatform == "signal" &&
-				canon.IsFromMe {
-				existing = canon
-				msg.MessageID = canon.MessageID
-				msg.SourceID = canon.SourceID
-			}
+		imported, updated, err := store.ReconcileSignalDesktopMessage(db.SignalDesktopReconcileParams{
+			Message:          msg,
+			DesktopMessageID: strings.TrimSpace(row.ID),
+			HasSentAt:        row.SentAt > 0,
+			ResolveAccount:   resolveAccount,
+		})
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			continue
 		}
-		if existing == nil {
-			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-				continue
-			}
-			if dropped {
-				result.MessagesDuplicate++
-				continue
-			}
+		if imported {
 			result.MessagesImported++
 		} else {
 			result.MessagesDuplicate++
-		}
-		if err := store.UpsertArchivedMessage(msg); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			if updated {
+				result.MessagesUpdated++
+			}
 		}
 	}
 
@@ -471,14 +476,18 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 	}
 
 	messageID, sourceID := signalDesktopMessageIDs(conversationID, senderAddress, timestamp, body, isOutgoing)
-	if !isOutgoing && row.SentAt <= 0 {
+	if row.SentAt <= 0 {
 		// The Desktop row has no sent time, so timestamp is when it was
 		// received. Signal names a message by its sender and sent timestamp;
 		// a hash of the received time is not that name, and a reaction sent to
 		// it would target nothing. The source ID says so. The message ID stays
 		// as it was, so a re-import rewrites the row an earlier import stored
 		// under the unmarked hash instead of adding a second one.
-		sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
+		receivedSource := senderAddress
+		if isOutgoing {
+			receivedSource = "me"
+		}
+		sourceID = v2keys.SignalReceivedSourceID(conversationID, receivedSource, timestamp)
 	}
 	msg := &db.Message{
 		MessageID:      messageID,

@@ -697,6 +697,10 @@ func (s *Store) migrate() error {
 	// so its check on every open scans this index instead of sorting every
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_conv_ts ON messages(conversation_id, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_id) WHERE reply_to_id != ''`); err != nil {
+		return fmt.Errorf("create messages reply_to_id index: %w", err)
+	}
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 	if hadAliasesTable {
 		var echoedIdxSQL string
@@ -793,6 +797,42 @@ func (s *Store) migrate() error {
 		summary_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`)
+
+	// Shared Signal sync/dedupe metadata across Desktop imports, live bridge,
+	// and v2 projections. Declare all columns upfront and add missing columns
+	// idempotently so stores touched by older schemas upgrade cleanly.
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS signal_sync_state (
+		message_id TEXT PRIMARY KEY,
+		live_edited_at_ms INTEGER NOT NULL DEFAULT 0,
+		edit_count INTEGER NOT NULL DEFAULT 0,
+		sent_at_verified INTEGER NOT NULL DEFAULT 0,
+		body_synthesized INTEGER NOT NULL DEFAULT 0,
+		body_synthesized_known INTEGER NOT NULL DEFAULT 0,
+		desktop_message_id TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		return fmt.Errorf("create signal_sync_state table: %w", err)
+	}
+	for _, col := range []string{
+		`ALTER TABLE signal_sync_state ADD COLUMN live_edited_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE signal_sync_state ADD COLUMN edit_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE signal_sync_state ADD COLUMN sent_at_verified INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE signal_sync_state ADD COLUMN body_synthesized INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE signal_sync_state ADD COLUMN body_synthesized_known INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE signal_sync_state ADD COLUMN desktop_message_id TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := s.db.Exec(col); err != nil && !isDuplicateColumnError(err) {
+			return fmt.Errorf("alter signal_sync_state: %w", err)
+		}
+	}
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS signal_folded_ids (
+		old_id TEXT PRIMARY KEY,
+		canonical_id TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("create signal_folded_ids table: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_folded_canonical ON signal_folded_ids(canonical_id)`); err != nil {
+		return fmt.Errorf("create signal_folded_ids canonical index: %w", err)
+	}
 
 	if err := s.enableFTS(); err != nil {
 		return err
@@ -1135,4 +1175,8 @@ func isRecoverableFTSError(err error) bool {
 		strings.Contains(msg, "vtable constructor failed") ||
 		strings.Contains(msg, "invalid fts5 file format") ||
 		strings.Contains(msg, "database disk image is malformed")
+}
+
+func isDuplicateColumnError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column")
 }

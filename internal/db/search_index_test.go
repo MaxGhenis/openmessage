@@ -80,8 +80,8 @@ func searchIndexRowIDs(t testing.TB, s *Store) map[int64]string {
 
 func signalDuplicateCount(t testing.TB, s *Store) int {
 	t.Helper()
-	var n int
-	if err := s.db.QueryRow(`SELECT count(*) FROM (` + signalDuplicateRanks + `) WHERE rn > 1`).Scan(&n); err != nil {
+	n, err := s.countFoldableSignalDuplicates()
+	if err != nil {
 		t.Fatalf("count Signal duplicates: %v", err)
 	}
 	return n

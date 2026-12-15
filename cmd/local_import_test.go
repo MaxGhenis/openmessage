@@ -224,6 +224,35 @@ func TestLocalImportRunnerPublishesOnConversationUpdates(t *testing.T) {
 	}
 }
 
+func TestLocalImportRunnerPublishesOnMessageUpdates(t *testing.T) {
+	originalGOOS := runtimeGOOS
+	t.Cleanup(func() { runtimeGOOS = originalGOOS })
+	runtimeGOOS = func() string { return "darwin" }
+
+	incPublishes := 0
+	runner := &localImportRunner{
+		policy:           app.ParseLocalImportPolicy(""),
+		logger:           zerolog.Nop(),
+		usesWhatsAppLive: func() bool { return true },
+		signalAccount:    func() (string, bool) { return "+14155550123", true },
+		importSignalIncremental: func(string) (*importer.ImportResult, error) {
+			return &importer.ImportResult{MessagesUpdated: 1, MessagesDuplicate: 1}, nil
+		},
+		importSignalFull: func(string) (*importer.ImportResult, error) {
+			return &importer.ImportResult{MessagesUpdated: 1, MessagesDuplicate: 1}, nil
+		},
+		publish: func() { incPublishes++ },
+	}
+	runner.safeSyncIncremental()
+	if incPublishes != 1 {
+		t.Fatalf("incremental publish calls = %d, want 1 when MessagesUpdated > 0", incPublishes)
+	}
+	runner.safeSyncSignalFull()
+	if incPublishes != 2 {
+		t.Fatalf("full rescan publish calls = %d, want 2 when MessagesUpdated > 0", incPublishes)
+	}
+}
+
 func TestIMessageSyncScheduler(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	s := &imessageSyncScheduler{

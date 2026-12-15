@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -340,6 +341,11 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Messag
 		if resultRemoteID == "" {
 			return nil, fmt.Errorf("project confirmed outbox item %q: Signal remote id is missing", row.OutboxID)
 		}
+		// Signal identifies a sent message by the send timestamp returned by
+		// signal-cli (stored in resultRemoteID), not the outbox confirmation time.
+		if sentAtMS, ok := parseSignalSendTimestamp(resultRemoteID); ok {
+			projected.TimestampMS = sentAtMS
+		}
 		projected.MessageID = "signal:" + resultRemoteID
 		projected.Status = "sent"
 		projected.SourcePlatform = "signal"
@@ -373,6 +379,23 @@ func legacyReplyID(accountID string, replyToRemoteID *string) string {
 		}
 	}
 	return remoteID
+}
+
+func parseSignalSendTimestamp(remoteID string) (int64, bool) {
+	remoteID = strings.TrimSpace(remoteID)
+	if remoteID == "" || remoteID[0] < '1' || remoteID[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(remoteID); i++ {
+		if remoteID[i] < '0' || remoteID[i] > '9' {
+			return 0, false
+		}
+	}
+	ts, err := strconv.ParseInt(remoteID, 10, 64)
+	if err != nil || ts <= 0 {
+		return 0, false
+	}
+	return ts, true
 }
 
 func (c *projectorCursor) alreadyProcessed(row sqlite.PendingRow) bool {

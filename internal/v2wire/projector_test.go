@@ -15,6 +15,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
@@ -75,9 +76,13 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				},
 			)
 
+			wantTS := confirmedAtMS
+			if test.accountID == signalAccountID {
+				wantTS = 1_700_000_000_123
+			}
 			want := &db.Message{
 				MessageID: test.messageID, ConversationID: test.conversationID,
-				Body: "projected body", TimestampMS: confirmedAtMS,
+				Body: "projected body", TimestampMS: wantTS,
 				Status: test.status, IsFromMe: true, ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
 			}
@@ -190,9 +195,13 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetMessageByID(): %v", err)
 			}
+			wantTS := confirmedAtMS
+			if test.accountID == signalAccountID {
+				wantTS = 1_700_000_000_456
+			}
 			want := &db.Message{
 				MessageID: test.messageID, ConversationID: test.conversationID,
-				Body: "media caption", TimestampMS: confirmedAtMS,
+				Body: "media caption", TimestampMS: wantTS,
 				Status: test.status, IsFromMe: true,
 				MediaID: "v2blob:" + blobHash, MimeType: "image/jpeg", ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
@@ -770,5 +779,93 @@ func TestProjectorRound2BareUpgradeAndEarlyExpectedRemote(t *testing.T) {
 	convAfter, err := legacy.GetConversation(convPrimary)
 	if err != nil || convAfter.LastMessageTS < now.UnixMilli() {
 		t.Fatalf("conversation LastMessageTS rewound unexpectedly: %+v, err=%v", convAfter, err)
+	}
+}
+
+func TestProjectorSignalSendTimestampDoesNotRegressConversationRecencyAndFoldsDesktopLocal(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const conv = "signal:+15551230000"
+	const sendTS = int64(1_900_000_005_000)
+	const newerReplyTS = int64(1_900_000_007_000)
+	seedLegacyConversation(t, legacy, conv, "signal", false)
+	if _, _, err := MirrorConversation(legacy, v2, conv); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	// Pre-import a Desktop signal:local: copy at sendTS with sender, reaction, and transcript,
+	// plus a newer incoming reply at newerReplyTS before outbox confirmation runs.
+	localAlias := v2keys.SignalLocalAlias(conv, sendTS)
+	localID := "signal:" + localAlias
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      localID,
+		ConversationID: conv,
+		SenderName:     "Me",
+		SenderNumber:   "+14155550123",
+		Body:           "sent from signal",
+		TimestampMS:    sendTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		Reactions:      `[{"emoji":"❤️","count":1,"actors":["+15551230000"]}]`,
+		SourcePlatform: "signal",
+		SourceID:       localAlias,
+	}); err != nil {
+		t.Fatalf("seed Desktop local copy: %v", err)
+	}
+	model := "whisper-1"
+	if err := legacy.SetMessageTranscript(localID, "desktop transcript", &model); err != nil {
+		t.Fatalf("SetMessageTranscript: %v", err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      "signal:reply",
+		ConversationID: conv,
+		SenderName:     "Peer",
+		SenderNumber:   "+15551230000",
+		Body:           "fast reply before confirmation",
+		TimestampMS:    newerReplyTS,
+		Status:         "received",
+		ReplyToID:      localID,
+		SourcePlatform: "signal",
+		SourceID:       "reply",
+	}); err != nil {
+		t.Fatalf("seed newer reply: %v", err)
+	}
+	if err := legacy.BumpConversationTimestamp(conv, newerReplyTS); err != nil {
+		t.Fatalf("BumpConversationTimestamp: %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_009_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-sig-fold", AccountID: signalAccountID,
+			ConversationID: conv, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-sig-fold", RequestID: "req-sig-fold",
+			RemoteID: "1900000005000", Body: "sent from signal",
+		},
+	)
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop()}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+
+	canon, err := legacy.GetMessageByID("signal:1900000005000")
+	if err != nil || canon == nil {
+		t.Fatalf("GetMessageByID(signal:1900000005000) = %+v, err=%v", canon, err)
+	}
+	if canon.TimestampMS != sendTS || canon.SenderNumber != "+14155550123" || canon.Reactions == "" || canon.Transcript != "desktop transcript" {
+		t.Fatalf("projected canonical row = %+v, want sendTS=%d, preserved sender/reactions/transcript", canon, sendTS)
+	}
+	if oldLocal, err := legacy.GetMessageByID(localID); err != nil || oldLocal != nil {
+		t.Fatalf("pre-imported Desktop local row not folded = %+v, err=%v", oldLocal, err)
+	}
+	replyAfter, err := legacy.GetMessageByID("signal:reply")
+	if err != nil || replyAfter == nil || replyAfter.ReplyToID != "signal:1900000005000" {
+		t.Fatalf("reply ReplyToID = %+v, want retargeted signal:1900000005000", replyAfter)
+	}
+	convAfter, err := legacy.GetConversation(conv)
+	if err != nil || convAfter == nil || convAfter.LastMessageTS != newerReplyTS {
+		t.Fatalf("conversation LastMessageTS = %+v, want %d (must not regress to %d)", convAfter, newerReplyTS, sendTS)
 	}
 }

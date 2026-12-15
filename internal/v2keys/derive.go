@@ -121,3 +121,117 @@ func SignalReceivedSourceID(conversationID, source string, receivedAt int64) str
 func SignalLocalAlias(conversationID string, timestamp int64) string {
 	return "local:" + SignalIncomingSourceID(conversationID, "me", timestamp)
 }
+
+func parseSignalPhoneDigits(trimmed string) (digits string, hasPlus bool, ok bool) {
+	if trimmed == "" {
+		return "", false, false
+	}
+	hasPlus = strings.HasPrefix(trimmed, "+")
+	body := trimmed
+	if hasPlus {
+		body = trimmed[1:]
+	}
+	var b strings.Builder
+	for _, r := range body {
+		switch {
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		default:
+			return "", hasPlus, false
+		}
+	}
+	n := b.Len()
+	if (hasPlus && n >= 1 && n <= 15) || (!hasPlus && n >= 7 && n <= 15) {
+		return b.String(), hasPlus, true
+	}
+	return "", hasPlus, false
+}
+
+func classifySignalAccountKind(trimmed string) string {
+	if signalACI.MatchString(trimmed) {
+		return "aci"
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "pni:") && signalACI.MatchString(trimmed[4:]) {
+		return "pni"
+	}
+	if _, _, ok := parseSignalPhoneDigits(trimmed); ok {
+		return "phone"
+	}
+	return "other"
+}
+
+// NormalizeSignalAccount normalizes a Signal account or sender identifier into
+// canonical form for comparison. Phone numbers with or without a leading "+"
+// (including common formatting characters) normalize to "+<digits>", while
+// Signal ACIs/UUIDs and non-phone identifiers (such as "pni:<uuid>" or
+// usernames) are lowercased.
+func NormalizeSignalAccount(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	if signalACI.MatchString(trimmed) {
+		return strings.ToLower(trimmed)
+	}
+	if digits, _, ok := parseSignalPhoneDigits(trimmed); ok {
+		return "+" + digits
+	}
+	return strings.ToLower(trimmed)
+}
+
+// SignalAccountsMatch reports whether two Signal account/sender identifiers
+// refer to the same non-empty normalized account. Two empty values never match.
+func SignalAccountsMatch(a, b string) bool {
+	na := NormalizeSignalAccount(a)
+	nb := NormalizeSignalAccount(b)
+	return na != "" && nb != "" && na == nb
+}
+
+// SignalPhoneNationalSuffixMatch reports whether one identifier is an explicit
+// "+"-prefixed E.164 number and the other is a national phone number typed
+// without "+" (e.g. "4155550123" or "07911123456") that matches the E.164
+// number's trailing subscriber digits after a 1..3 digit country code.
+func SignalPhoneNationalSuffixMatch(a, b string) bool {
+	da, plusA, okA := parseSignalPhoneDigits(strings.TrimSpace(a))
+	db, plusB, okB := parseSignalPhoneDigits(strings.TrimSpace(b))
+	if !okA || !okB || plusA == plusB {
+		return false
+	}
+	e164Digits, nationalDigits := da, db
+	if plusB {
+		e164Digits, nationalDigits = db, da
+	}
+	matchSuffix := func(nat string) bool {
+		if len(nat) < 7 || len(e164Digits) <= len(nat) || len(e164Digits)-len(nat) > 3 {
+			return false
+		}
+		return strings.HasSuffix(e164Digits, nat)
+	}
+	if matchSuffix(nationalDigits) {
+		return true
+	}
+	if strings.HasPrefix(nationalDigits, "0") && len(nationalDigits)-1 >= 7 {
+		return matchSuffix(nationalDigits[1:])
+	}
+	return false
+}
+
+// SignalSendersDefinitelyConflict reports whether two Signal sender identifiers
+// provably belong to different accounts from their string values alone (for
+// example, two different phone numbers or two different ACIs). Empty values,
+// matching normalized accounts, missing-country-code national suffixes, and
+// cross-namespace pairs (an ACI against a phone number without a contact lookup)
+// return false.
+func SignalSendersDefinitelyConflict(a, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	if SignalAccountsMatch(ta, tb) || SignalPhoneNationalSuffixMatch(ta, tb) {
+		return false
+	}
+	return classifySignalAccountKind(ta) == classifySignalAccountKind(tb)
+}

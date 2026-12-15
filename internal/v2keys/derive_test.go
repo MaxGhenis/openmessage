@@ -144,6 +144,76 @@ func TestSignalLocalAlias(t *testing.T) {
 	}
 }
 
+func TestNormalizeSignalAccountAndMatching(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "   ", want: ""},
+		{in: "+15550001111", want: "+15550001111"},
+		{in: "15550001111", want: "+15550001111"},
+		{in: " 1 (555) 000-1111 ", want: "+15550001111"},
+		{in: "+44 7700 900123", want: "+447700900123"},
+		{in: "447700900123", want: "+447700900123"},
+		{in: "000A58A9-E8CC-4204-BF5E-E52C3D5B234C", want: "000a58a9-e8cc-4204-bf5e-e52c3d5b234c"},
+		{in: "12345678-1234-1234-1234-123456789012", want: "12345678-1234-1234-1234-123456789012"},
+		{in: "PNI:000A58A9-E8CC-4204-BF5E-E52C3D5B234C", want: "pni:000a58a9-e8cc-4204-bf5e-e52c3d5b234c"},
+	}
+	for _, tt := range tests {
+		if got := NormalizeSignalAccount(tt.in); got != tt.want {
+			t.Errorf("NormalizeSignalAccount(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+
+	if !SignalAccountsMatch("+15550001111", "15550001111") {
+		t.Error("SignalAccountsMatch(+15550001111, 15550001111) = false, want true")
+	}
+	if !SignalAccountsMatch("+15550001111", "1 (555) 000-1111") {
+		t.Error("SignalAccountsMatch(+15550001111, formatted) = false, want true")
+	}
+	if !SignalAccountsMatch("PNI:000A58A9-E8CC-4204-BF5E-E52C3D5B234C", "pni:000a58a9-e8cc-4204-bf5e-e52c3d5b234c") {
+		t.Error("SignalAccountsMatch(PNI uppercase, pni lowercase) = false, want true")
+	}
+	if SignalAccountsMatch("+15550001111", "+15550002222") {
+		t.Error("SignalAccountsMatch(+15550001111, +15550002222) = true, want false")
+	}
+	if SignalAccountsMatch("", "") {
+		t.Error("SignalAccountsMatch(\"\", \"\") = true, want false")
+	}
+
+	if !SignalPhoneNationalSuffixMatch("+14155550123", "4155550123") {
+		t.Error("SignalPhoneNationalSuffixMatch(+14155550123, 4155550123) = false, want true")
+	}
+	if !SignalPhoneNationalSuffixMatch("07911123456", "+447911123456") {
+		t.Error("SignalPhoneNationalSuffixMatch(07911123456, +447911123456) = false, want true")
+	}
+	if SignalPhoneNationalSuffixMatch("+4155550123", "+14155550123") {
+		t.Error("SignalPhoneNationalSuffixMatch(two explicit + numbers) = true, want false")
+	}
+	if SignalPhoneNationalSuffixMatch("+15550001111", "5559992222") {
+		t.Error("SignalPhoneNationalSuffixMatch(different numbers) = true, want false")
+	}
+
+	if !SignalSendersDefinitelyConflict("+15550001111", "+15559992222") {
+		t.Error("SignalSendersDefinitelyConflict(two distinct E.164s) = false, want true")
+	}
+	if !SignalSendersDefinitelyConflict("000a58a9-e8cc-4204-bf5e-e52c3d5b234c", "12345678-1234-1234-1234-123456789012") {
+		t.Error("SignalSendersDefinitelyConflict(two distinct ACIs) = false, want true")
+	}
+	if SignalSendersDefinitelyConflict("000a58a9-e8cc-4204-bf5e-e52c3d5b234c", "+14155550123") {
+		t.Error("SignalSendersDefinitelyConflict(ACI vs phone) = true, want false")
+	}
+	if SignalSendersDefinitelyConflict("+14155550123", "4155550123") {
+		t.Error("SignalSendersDefinitelyConflict(+E.164 vs national suffix) = true, want false")
+	}
+	if SignalSendersDefinitelyConflict("", "+14155550123") {
+		t.Error("SignalSendersDefinitelyConflict(empty vs phone) = true, want false")
+	}
+}
+
 func TestSignalReceivedSourceIDIsNotAnIncomingSourceID(t *testing.T) {
 	t.Parallel()
 
