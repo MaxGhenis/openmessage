@@ -581,7 +581,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID)
 		return err
 	}
-	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey) {
+	// The send keys this process has claimed. Only this handler claims them, and
+	// serve holds the instance lock. So a send in progress that isn't here belongs
+	// to a process that died, and its message may or may not have gone out.
+	var claimedSendsMu sync.Mutex
+	claimedSends := map[string]bool{}
+	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey, interrupted bool) {
 		w.Header().Set("Content-Type", "application/json")
 		payload := map[string]any{
 			"deduplicated": true,
@@ -597,6 +602,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				payload["success"] = false
 				payload["status"] = "SENDING"
 				payload["error"] = "message send already in progress for this idempotency key"
+				if interrupted {
+					payload["status"] = "INTERRUPTED"
+					payload["interrupted_at"] = item.UpdatedAtMS
+					payload["error"] = "OpenMessage stopped while this was sending, so it may already have been sent. Check the conversation before you send it again."
+				}
 				w.WriteHeader(http.StatusConflict)
 			case db.OutgoingSendStatusFailed:
 				payload["success"] = false
@@ -610,17 +620,27 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		writeJSON(w, payload)
 	}
-	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string) (bool, bool) {
+	// sendAgain is the interrupted_at of a send the person chose to repeat, or 0.
+	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string, sendAgain int64) (bool, bool) {
 		if key == "" {
 			return true, true
 		}
+		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
+		if err == nil && !claimed && sendAgain > 0 && !claimedSends[key] {
+			claimed, err = store.ReclaimOutgoingSendKey(key, sendAgain)
+		}
+		if err == nil && claimed {
+			claimedSends[key] = true
+		}
+		interrupted := !claimedSends[key]
+		claimedSendsMu.Unlock()
 		if err != nil {
 			httpError(w, "claim idempotency key: "+err.Error(), 500)
 			return false, false
 		}
 		if !claimed {
-			writeIdempotentSendResponse(w, existing)
+			writeIdempotentSendResponse(w, existing, interrupted)
 			return false, true
 		}
 		return true, true
@@ -742,8 +762,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if fetchLinkPreviewImage == nil {
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
-	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
+	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string, sendAgain int64) {
+		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID, sendAgain)
 		if !handled || !proceed {
 			return
 		}
@@ -1850,6 +1870,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Message        string `json:"message"`
 			ReplyToID      string `json:"reply_to_id,omitempty"`
 			IdempotencyKey string `json:"idempotency_key,omitempty"`
+			SendAgain      int64  `json:"send_again,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -1864,7 +1885,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID)
+		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID, req.SendAgain)
 		if !handled || !proceed {
 			return
 		}
@@ -2126,6 +2147,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Caption        string `json:"caption"`
 			ReplyToID      string `json:"reply_to_id"`
 			IdempotencyKey string `json:"idempotency_key"`
+			SendAgain      int64  `json:"send_again"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -2201,7 +2223,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled", http.StatusRequestTimeout)
 			return
 		}
-		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey, req.SendAgain)
 	})
 
 	mux.HandleFunc("/api/send-media", func(w http.ResponseWriter, r *http.Request) {
@@ -2238,7 +2260,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
 			return
 		}
-		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
+		sendAgain, _ := strconv.ParseInt(r.FormValue("send_again"), 10, 64)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey, sendAgain)
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
@@ -3036,7 +3059,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// detached send is in flight (or after an ambiguous timeout) gets
 		// 409 Conflict instead of sending twice.
 		draftSendKey := "internal/draft/" + req.DraftID
-		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID, 0)
 		if !handled || !proceed {
 			return
 		}
