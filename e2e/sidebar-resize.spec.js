@@ -56,7 +56,7 @@ async function readSidebarLayout(page) {
   }, HEADER_BTN_IDS);
 }
 
-function expectHeaderUnclippedAndStacked(layout) {
+function expectHeaderUnclipped(layout, mode = 'any') {
   expect(layout.titleScrollWidth).toBeLessThanOrEqual(layout.titleClientWidth);
   expect(layout.title.right).toBeLessThanOrEqual(layout.header.right);
   for (let i = 0; i < layout.buttons.length; i++) {
@@ -68,7 +68,11 @@ function expectHeaderUnclippedAndStacked(layout) {
     expect(btn.right).toBeLessThanOrEqual(layout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(layout.header.top);
     expect(btn.bottom).toBeLessThanOrEqual(layout.header.bottom);
-    expect(btn.top).toBeGreaterThanOrEqual(layout.title.bottom);
+    const stacked = btn.top >= layout.title.bottom;
+    const inline = btn.left >= layout.title.right && btn.top < layout.title.bottom;
+    expect(stacked || inline).toBe(true);
+    if (mode === 'stacked') expect(stacked).toBe(true);
+    if (mode === 'inline') expect(inline).toBe(true);
     if (i > 0) {
       expect(btn.left).toBeGreaterThanOrEqual(layout.buttons[i - 1].right);
     }
@@ -92,7 +96,7 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     expect(initial.resizerDisplay).not.toBe('none');
     expect(initial.resizerCursor).toBe('col-resize');
     expect(Math.round(initial.resizer.width)).toBe(6);
-    expectHeaderUnclippedAndStacked(initial);
+    expectHeaderUnclipped(initial, 'stacked');
 
     // Drag right by +114px -> 450px.
     const handleX = initial.resizer.left + initial.resizer.width / 2;
@@ -113,7 +117,7 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     const widened = await readSidebarLayout(page);
     expect(Math.round(widened.sidebar.width)).toBe(450);
     expect(widened.storedWidth).toBe('450');
-    expectHeaderUnclippedAndStacked(widened);
+    expectHeaderUnclipped(widened, 'inline');
 
     const afterDragBodyClass = await page.evaluate(() => document.body.classList.contains('sidebar-resizing'));
     expect(afterDragBodyClass).toBe(false);
@@ -123,7 +127,7 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     await expect(page.locator('#new-msg-btn')).toBeVisible();
     const afterReload = await readSidebarLayout(page);
     expect(Math.round(afterReload.sidebar.width)).toBe(450);
-    expectHeaderUnclippedAndStacked(afterReload);
+    expectHeaderUnclipped(afterReload, 'inline');
 
     // Drag far left -> clamps to 260px and keeps all 4 buttons unclipped.
     const minDragX = afterReload.resizer.left + afterReload.resizer.width / 2;
@@ -135,7 +139,7 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     const narrowed = await readSidebarLayout(page);
     expect(Math.round(narrowed.sidebar.width)).toBe(260);
     expect(narrowed.storedWidth).toBe('260');
-    expectHeaderUnclippedAndStacked(narrowed);
+    expectHeaderUnclipped(narrowed, 'stacked');
 
     // Drag far right -> clamps to min(560px, 50vw) = 560px at 1280px viewport.
     const maxDragX = narrowed.resizer.left + narrowed.resizer.width / 2;
@@ -147,13 +151,13 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     const maxed = await readSidebarLayout(page);
     expect(Math.round(maxed.sidebar.width)).toBe(560);
     expect(maxed.storedWidth).toBe('560');
-    expectHeaderUnclippedAndStacked(maxed);
+    expectHeaderUnclipped(maxed, 'inline');
 
     // Narrower desktop viewport (900px) clamps max width to 50vw (450px).
     await page.setViewportSize({ width: 900, height: 800 });
     const clampedAt900 = await readSidebarLayout(page);
     expect(Math.round(clampedAt900.sidebar.width)).toBe(450);
-    expectHeaderUnclippedAndStacked(clampedAt900);
+    expectHeaderUnclipped(clampedAt900, 'inline');
 
     // Restore 1280px and double-click handle -> resets to 336px and clears storage.
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -164,7 +168,7 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     expect(Math.round(afterReset.sidebar.width)).toBe(336);
     expect(afterReset.storedWidth).toBeNull();
     expect(beforeReset.sidebar.width).not.toBe(afterReset.sidebar.width);
-    expectHeaderUnclippedAndStacked(afterReset);
+    expectHeaderUnclipped(afterReset, 'stacked');
 
     await page.reload();
     const afterResetReload = await readSidebarLayout(page);
@@ -184,6 +188,6 @@ test.describe('Desktop sidebar header stacking and resize handle', () => {
     expect(mobile.resizerDisplay).toBe('none');
     expect(mobile.gridTemplateColumns.trim().split(/\s+/)).toHaveLength(1);
     expect(Math.round(mobile.sidebar.width)).toBe(mobile.appClientWidth);
-    expectHeaderUnclippedAndStacked(mobile);
+    expectHeaderUnclipped(mobile);
   });
 });

@@ -3262,10 +3262,11 @@ body.sidebar-resizing {
 
 .sidebar-header-main {
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-start;
-  gap: 8px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
   width: 100%;
   min-width: 0;
 }
@@ -3275,8 +3276,9 @@ body.sidebar-resizing {
   flex-direction: row;
   align-items: center;
   gap: 0;
-  max-width: none;
+  max-width: 100%;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .sidebar-actions {
