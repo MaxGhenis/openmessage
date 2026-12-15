@@ -6883,6 +6883,7 @@ body::after {
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
   let pendingSendQueue = [];
+  const unsavedQueuedSendIDs = new Set();
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
   let pendingSendsDBPromise = null;
@@ -11477,18 +11478,18 @@ body::after {
     return Number.isFinite(ts) && ts > 0 ? ts : 0;
   }
 
-  function storedQueuedSendIDs() {
-    const ids = new Set();
+  function storedQueuedSends() {
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
-      if (Array.isArray(parsed)) {
-        parsed.forEach(item => {
-          const id = item && typeof item.id === 'string' ? item.id.trim() : '';
-          if (id) ids.add(id);
-        });
-      }
-    } catch (_) {}
+      return Array.isArray(parsed) ? parsed.filter(item => item && typeof item.id === 'string') : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function storedQueuedSendIDs() {
+    const ids = new Set(storedQueuedSends().map(item => item.id.trim()));
     pendingSendQueue.forEach(item => {
       if (item && item.id) ids.add(item.id);
     });
@@ -11554,9 +11555,21 @@ body::after {
     pruneOrphanedPendingSendFiles().catch(() => {});
   }
 
-  function saveQueuedSends() {
+  // Every tab saves to one list, so a save writes only the messages this tab just
+  // changed. It leaves alone what other tabs queued, retried or sent. A message
+  // that couldn't be saved goes with the next save.
+  function saveQueuedSends(...ids) {
+    ids.forEach(id => unsavedQueuedSendIDs.add(id));
+    const changed = new Map(pendingSendQueue
+      .filter(item => unsavedQueuedSendIDs.has(item.id))
+      .map(item => [item.id, item]));
+    const list = storedQueuedSends()
+      .filter(item => changed.has(item.id) || !unsavedQueuedSendIDs.has(item.id))
+      .map(item => changed.get(item.id) || item);
+    list.forEach(item => changed.delete(item.id));
     try {
-      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(pendingSendQueue));
+      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(list.concat(...changed.values())));
+      unsavedQueuedSendIDs.clear();
     } catch (err) {
       console.warn('Failed to save pending sends:', err);
     }
@@ -11746,7 +11759,11 @@ body::after {
       return false;
     });
     if (!removed.length) return;
-    saveQueuedSends();
+    // Another tab may have retried one of these, and its newer copy stays.
+    const retried = new Set(storedQueuedSends()
+      .filter(item => normalizeQueuedSend(item)?.status === 'pending')
+      .map(item => item.id));
+    saveQueuedSends(...removed.filter(id => !retried.has(id)));
     removed.forEach(id => {
       deletePendingSendFile(id).catch(err => console.warn('Failed to delete confirmed queued send attachment:', err));
     });
@@ -11809,7 +11826,7 @@ body::after {
     const item = findQueuedSend(id);
     if (!item) return null;
     Object.assign(item, patch);
-    saveQueuedSends();
+    saveQueuedSends(id);
     if (activeConvoId === item.conversation_id) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
@@ -11819,7 +11836,7 @@ body::after {
   async function removeQueuedSend(id, { preserveVisible = false, acceptedMessageID = '' } = {}) {
     const item = findQueuedSend(id);
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
-    saveQueuedSends();
+    saveQueuedSends(id);
     const resolvedID = String(acceptedMessageID || '').trim();
     const isActiveItem = !!(item && activeConvoId === item.conversation_id);
     if (resolvedID && resolvedID !== id && isActiveItem) {
@@ -11863,7 +11880,7 @@ body::after {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
     pendingSendQueue.push(normalized);
-    saveQueuedSends();
+    saveQueuedSends(normalized.id);
     if (file) {
       await storePendingSendFile(normalized.id, file);
     }
@@ -11896,17 +11913,17 @@ body::after {
   }
 
   function resetQueuedSendsWaitingForReconnect(platform) {
-    let changed = false;
+    const changed = [];
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
-      changed = true;
+      changed.push(item.id);
       if (activeConvoId === item.conversation_id) activeConversationChanged = true;
     });
-    if (!changed) return false;
-    saveQueuedSends();
+    if (!changed.length) return false;
+    saveQueuedSends(...changed);
     if (activeConversationChanged) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
