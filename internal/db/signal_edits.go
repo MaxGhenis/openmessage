@@ -32,15 +32,22 @@ func (s *Store) SignalMessagesEditedAt(conversationID string, timeMS int64) ([]*
 }
 
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and
-// remembers that time.
+// remembers that time. If the message already has a later edit, an edit that
+// arrives late only adds its time, so a later edit can still name it.
 func (s *Store) UpsertSignalEdit(m *Message, editedMS int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+	var stored string
+	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, m.MessageID).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if times := parseSignalEditTimes(stored); editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {
+		if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+			return err
+		}
 	}
 	if err := addSignalEditTime(tx, m.MessageID, editedMS); err != nil {
 		return err
