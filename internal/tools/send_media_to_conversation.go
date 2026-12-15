@@ -21,11 +21,12 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/v2wire"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 var (
-	sendWhatsAppMediaMessage = func(a *app.App, conversationID string, data []byte, filename, mimeType, caption, replyToID string) (*db.Message, error) {
-		return a.SendWhatsAppMedia(conversationID, data, filename, mimeType, caption, replyToID)
+	sendWhatsAppMediaMessage = func(ctx context.Context, a *app.App, conversationID string, data []byte, filename, mimeType, caption, replyToID string) (*db.Message, error) {
+		return a.SendWhatsAppMediaContext(ctx, conversationID, data, filename, mimeType, caption, replyToID)
 	}
 	sendSignalMediaMessage = func(a *app.App, conversationID string, data []byte, filename, mimeType, caption, replyToID string) (*db.Message, error) {
 		return a.SendSignalMedia(conversationID, data, filename, mimeType, caption, replyToID)
@@ -35,21 +36,21 @@ var (
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.UploadMedia(data, filename, mimeType)
+		return cli.GM.UploadMedia(context.Background(), data, filename, mimeType)
 	}
 	getGoogleConversation = func(a *app.App, conversationID string) (*gmproto.Conversation, error) {
 		cli := a.GetClient()
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.GetConversation(conversationID)
+		return cli.GM.GetConversation(context.Background(), conversationID)
 	}
 	sendGoogleMediaMessage = func(a *app.App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 		cli := a.GetClient()
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.SendMessage(payload)
+		return cli.GM.SendMessage(context.Background(), payload)
 	}
 )
 
@@ -112,7 +113,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult(fmt.Sprintf("file too large (%d bytes; limit %d MB)", info.Size(), maxMediaUploadBytes>>20)), nil
 		}
 		if v2 != nil {
-			return submitV2MediaFile(ctx, a, v2, args, filePath, mimeType, caption, replyToID), nil
+			return submitV2MediaFile(ctx, a, v2, args, conv.SourcePlatform, filePath, mimeType, caption, replyToID), nil
 		}
 		data, err := os.ReadFile(filePath)
 		if err != nil {
@@ -126,7 +127,13 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 
 		switch conv.SourcePlatform {
 		case "whatsapp":
-			msg, err := sendWhatsAppMediaMessage(a, conversationID, data, filename, mimeType, caption, replyToID)
+			if whatsapplive.RequiresGIFTranscoder(mimeType, data) && !whatsapplive.HasMediaTranscoder(mimeType, data) {
+				return errorResult("ffmpeg is required on the host to send animated GIFs on WhatsApp"), nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return errorResult(fmt.Sprintf("failed to send media: %v", ctxErr)), nil
+			}
+			msg, err := sendWhatsAppMediaMessage(ctx, a, conversationID, data, filename, mimeType, caption, replyToID)
 			if err != nil {
 				return errorResult(fmt.Sprintf("failed to send media: %v", err)), nil
 			}
@@ -159,8 +166,10 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(gmConv)
-			payload := app.BuildSendMediaPayload(conversationID, media, myParticipantID, simPayload)
-			resp, err := sendGoogleMediaMessage(a, payload)
+			dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+				return sendGoogleMediaMessage(a, payload)
+			})
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
@@ -174,7 +183,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			a.RecordGoogleSendOutcome(true)
 			now := time.Now().UnixMilli()
 			msg := &db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: conversationID,
 				Body:           "",
 				IsFromMe:       true,
@@ -184,7 +193,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				MimeType:       media.MimeType,
 				DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
 			}
-			if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
+			if _, err := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist sent message: %v", err)), nil
 			}
 			return textResult(fmt.Sprintf("Media sent to %s (%s): %s", conversationName(conv), conversationID, filename)), nil
@@ -199,6 +208,7 @@ func submitV2MediaFile(
 	a *app.App,
 	v2 *V2Dependencies,
 	args map[string]any,
+	sourcePlatform string,
 	filePath string,
 	mimeType string,
 	caption string,
@@ -223,6 +233,9 @@ func submitV2MediaFile(
 		return errorResult(fmt.Sprintf("read file: %v", err))
 	}
 	mimeType = detectMediaMimeType(filename, sniff[:n], mimeType)
+	if sourcePlatform == "whatsapp" && whatsapplive.RequiresGIFTranscoder(mimeType, sniff[:n]) && !whatsapplive.HasMediaTranscoder(mimeType, sniff[:n]) {
+		return errorResult("ffmpeg is required on the host to send animated GIFs on WhatsApp")
+	}
 
 	key, err := v2IdempotencyKey(args)
 	if err != nil {

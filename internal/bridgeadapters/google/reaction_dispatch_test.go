@@ -40,6 +40,8 @@ func (r reactionDispatchRegistry) Acquire(
 		lease.Reaction = r.adapter
 	case bridge.CapabilityTextSend:
 		lease.Text = r.adapter
+	case bridge.CapabilityMediaSend:
+		lease.Media = r.adapter
 	default:
 		return nil, bridge.ErrCapabilityUnavailable
 	}
@@ -47,7 +49,11 @@ func (r reactionDispatchRegistry) Acquire(
 }
 
 func (r reactionDispatchRegistry) Capabilities(accountID string) bridge.CapabilitySet {
-	return bridge.CapabilitySet{Reactions: accountID == r.accountID, TextSend: accountID == r.accountID}
+	return bridge.CapabilitySet{
+		Reactions: accountID == r.accountID,
+		TextSend:  accountID == r.accountID,
+		MediaSend: accountID == r.accountID,
+	}
 }
 
 // reactionDispatchClock is a wall clock the test moves by hand.

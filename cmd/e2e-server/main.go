@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
+	"github.com/maxghenis/openmessage/internal/storage/dataversion"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/v2read"
@@ -59,10 +61,94 @@ type e2eServer struct {
 type e2eAdapter struct {
 	*scripted.Adapter
 	reactions *e2eReactionScript
+	nextID    *atomic.Int64
+}
+
+type e2eEditableAdapter struct {
+	e2eAdapter
+	edits *e2eEditScript
 }
 
 func (e2eAdapter) DeclaredCapabilities() bridge.CapabilitySet {
 	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true}
+}
+
+func (e2eEditableAdapter) DeclaredCapabilities() bridge.CapabilitySet {
+	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true, EditMessage: true}
+}
+
+type e2eEditCall struct {
+	AccountID      string `json:"account_id"`
+	ConversationID string `json:"conversation_id"`
+	TargetRemoteID string `json:"target_remote_id"`
+	Body           string `json:"body"`
+}
+
+type e2eEditScript struct {
+	mu    sync.Mutex
+	calls []e2eEditCall
+}
+
+func (s *e2eEditScript) record(call e2eEditCall) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, call)
+}
+
+func (s *e2eEditScript) snapshot() []e2eEditCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]e2eEditCall(nil), s.calls...)
+}
+
+func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
+	window := bridge.SignalEditWindow
+	if a.Platform() == bridge.PlatformWhatsApp {
+		window = bridge.WhatsAppEditWindow
+	}
+	if req.Target.SentAt.IsZero() || time.Since(req.Target.SentAt) > window {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "e2e_edit_window_expired",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       fmt.Errorf("edit window expired"),
+		}
+	}
+	a.edits.record(e2eEditCall{
+		AccountID:      req.AccountID,
+		ConversationID: req.Conversation.RemoteID,
+		TargetRemoteID: req.Target.RemoteID,
+		Body:           req.Body,
+	})
+	return bridge.SendResult{
+		RemoteMessageID: req.Target.RemoteID,
+		AcceptedAt:      time.Now(),
+	}, nil
+}
+
+// SendText accepts each text unless a test queued a result for the next one.
+// The scripted adapter answers an unscripted text with a transient failure, and
+// the outbox retries those every few seconds for good. Each retry makes every
+// open page refetch its thread, so the first plain send in the suite would
+// leave every later test racing background refetches.
+func (a e2eAdapter) SendText(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+	result, err := a.Adapter.SendText(ctx, req)
+	var failure bridge.OpError
+	if errors.As(err, &failure) && failure.Fingerprint == "scripted_text_queue_empty" {
+		return a.acceptedText(), nil
+	}
+	return result, err
+}
+
+// acceptedText is a successful text result with a remote ID the platform could
+// have assigned. Signal's are send timestamps, so they must be numbers.
+func (a e2eAdapter) acceptedText() bridge.SendResult {
+	remoteID := strconv.FormatInt(a.nextID.Add(1), 10)
+	if a.Platform() != bridge.PlatformSignal {
+		remoteID = "e2e-remote-" + remoteID
+	}
+	return bridge.SendResult{RemoteMessageID: remoteID, AcceptedAt: time.Now()}
 }
 
 // SendReaction gives a scripted account the reaction sender the scripted
@@ -112,6 +198,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	if err != nil {
 		return nil, nil, err
 	}
+	// Playwright puts this fixed test token in its contexts' cookie jar, so
+	// the suite runs against the same enforced auth as a real daemon.
+	if token := strings.TrimSpace(os.Getenv("OPENMESSAGES_E2E_CONTROL_TOKEN")); token != "" {
+		if err := os.WriteFile(filepath.Join(dataDir, web.ControlTokenFile), []byte(token+"\n"), 0o600); err != nil {
+			_ = os.RemoveAll(dataDir)
+			return nil, nil, err
+		}
+	}
 	controlAuth, err := web.NewControlAuth(dataDir, logger)
 	if err != nil {
 		_ = os.RemoveAll(dataDir)
@@ -157,6 +251,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		return nil, nil, err
 	}
 
+	var nextID atomic.Int64
+	nextID.Store(time.Now().UnixNano())
 	events := web.NewEventBroker()
 	registry := bridge.NewRegistry()
 	adapters := map[string]*scripted.Adapter{
@@ -164,7 +260,9 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		"whatsapp-primary": scripted.New("whatsapp-primary", bridge.PlatformWhatsApp),
 		"signal-primary":   scripted.New("signal-primary", bridge.PlatformSignal),
 	}
+	accounts := map[string]e2eAdapter{}
 	reactionScripts := map[string]*e2eReactionScript{}
+	editScript := &e2eEditScript{}
 	for _, adapter := range adapters {
 		for i := 0; i < 128; i++ {
 			adapter.EnqueueMediaResult(bridge.SendResult{
@@ -173,7 +271,13 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			})
 		}
 		reactionScripts[adapter.AccountID()] = &e2eReactionScript{}
-		if err := registry.Register(e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}); err != nil {
+		baseAdapter := e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()], nextID: &nextID}
+		accounts[adapter.AccountID()] = baseAdapter
+		var regAdapter bridge.Adapter = baseAdapter
+		if adapter.Platform() == bridge.PlatformWhatsApp || adapter.Platform() == bridge.PlatformSignal {
+			regAdapter = e2eEditableAdapter{e2eAdapter: baseAdapter, edits: editScript}
+		}
+		if err := registry.Register(regAdapter); err != nil {
 			_ = v2Store.Close()
 			_ = store.Close()
 			_ = os.RemoveAll(dataDir)
@@ -197,6 +301,16 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	e2eChanges := make(chan struct{}, 1)
+	// Every /_e2e route that writes a store must call signalE2EChange after the
+	// write. Otherwise the notifier finds the moved revision on its next
+	// five-second tick, and the app refetches the open thread at a random point
+	// in whichever test is running.
+	signalE2EChange := func() {
+		select {
+		case e2eChanges <- struct{}{}:
+		default:
+		}
+	}
 	var runWG sync.WaitGroup
 	runWG.Add(2)
 	go func() {
@@ -205,14 +319,21 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	}()
 	go func() {
 		defer runWG.Done()
+		// Same revision gate as production (cmd/v2stack.go), so the suite
+		// runs against a notifier that publishes only for real changes.
+		v2Revision := dataversion.New(v2StorePath)
+		defer v2Revision.Close()
+		legacyRevision := dataversion.New(legacyPath)
+		defer legacyRevision.Close()
 		notifier := &v2wire.PrimaryNotifier{Sources: []func() <-chan struct{}{
 			messageService.Changes,
 			func() <-chan struct{} { return e2eChanges },
+		}, Revisions: []v2wire.PrimaryNotifierRevision{
+			{Name: "v2", Read: v2Revision.Read},
+			{Name: "legacy", Read: legacyRevision.Read},
 		}, Events: events, Logger: logger}
 		_ = notifier.Run(runCtx)
 	}()
-	var nextID atomic.Int64
-	nextID.Store(time.Now().UnixNano())
 	type mediaBlob struct {
 		data []byte
 		mime string
@@ -418,10 +539,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		events.PublishMessages(v2ConversationID)
 		events.PublishConversations()
-		select {
-		case e2eChanges <- struct{}{}:
-		default:
-		}
+		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"message_id":      msg.MessageID,
 			"conversation_id": v2ConversationID,
@@ -460,6 +578,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return
 		}
 		events.PublishDrafts(v2ConversationIDForLegacy(store, req.ConversationID))
+		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"draft_id": req.DraftID,
 			"success":  true,
@@ -540,12 +659,13 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		signalE2EChange()
 		writeJSON(w, map[string]any{"success": true, "image_hash": imageHash})
 	})
 
 	mux.HandleFunc("POST /_e2e/bridges/{account}/next-result", func(w http.ResponseWriter, r *http.Request) {
-		adapter := adapters[r.PathValue("account")]
-		if adapter == nil {
+		adapter, ok := accounts[r.PathValue("account")]
+		if !ok {
 			http.Error(w, "unknown bridge account", http.StatusNotFound)
 			return
 		}
@@ -560,7 +680,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		case "uncertain":
 			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Fingerprint: "e2e_uncertain", Dispatch: bridge.DispatchUncertain, Cause: fmt.Errorf("scripted uncertain result")})
 		case "success":
-			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: fmt.Sprintf("e2e-remote-%d", nextID.Add(1)), AcceptedAt: time.Now()})
+			adapter.EnqueueTextResult(adapter.acceptedText())
 		default:
 			http.Error(w, "next_result must be success or uncertain", http.StatusBadRequest)
 			return
@@ -601,11 +721,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		writeJSON(w, map[string]any{"success": true})
 	})
 
+	mux.HandleFunc("GET /_e2e/edits", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, editScript.snapshot())
+	})
+
 	mux.Handle("/", withPrimaryFixtureProjection(
-		withConfirmedMediaProjection(
-			withSyntheticReadReceipts(base, &syntheticReadReceipts),
-			v2Store,
-		),
+		withSyntheticReadReceipts(base, &syntheticReadReceipts),
 		store,
 	))
 
@@ -618,76 +739,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		_ = os.RemoveAll(dataDir)
 	}
 	return server, cleanup, nil
-}
-
-// withConfirmedMediaProjection closes the e2e adapter's confirmation seam.
-// The production media outbox durably owns the uploaded blob, but a confirmed
-// outgoing message is not yet given a message_attachments row. V2-primary
-// reads therefore cannot produce the final /api/media URL. Project the already
-// confirmed durable attachment before serving a thread; no transport result or
-// state is fabricated here.
-func withConfirmedMediaProjection(next http.Handler, store *sqlite.Store) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages") {
-			if err := projectConfirmedMediaAttachments(r.Context(), store); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func projectConfirmedMediaAttachments(ctx context.Context, store *sqlite.Store) error {
-	outbox, err := sqlite.NewOutboxRepository(store, time.Now)
-	if err != nil {
-		return err
-	}
-	messages, err := sqlite.NewMessageRepository(store, time.Now)
-	if err != nil {
-		return err
-	}
-	attachments, err := sqlite.NewMessageAttachmentRepository(store, time.Now)
-	if err != nil {
-		return err
-	}
-	rows, err := outbox.ListConfirmedSince(ctx, -1, 1000)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if row.Kind != sqlite.OutboxKindMedia || row.LocalMessageID == nil {
-			continue
-		}
-		message, err := messages.GetMessage(ctx, *row.LocalMessageID)
-		if err != nil {
-			return fmt.Errorf("project confirmed media %q: get message: %w", row.OutboxID, err)
-		}
-		attachment, err := outbox.GetOutboxAttachment(ctx, row.OutboxID)
-		if err != nil {
-			return fmt.Errorf("project confirmed media %q: get attachment: %w", row.OutboxID, err)
-		}
-		size := attachment.SizeBytes
-		if err := messages.ImportMessage(ctx, sqlite.MessageProjection{
-			Message: message,
-			Attachments: []sqlite.MessageAttachment{{
-				MessageID: message.MessageID,
-				Ordinal:   attachment.Ordinal,
-				Filename:  attachment.Filename,
-				MIME:      attachment.MIME,
-				SizeBytes: &size,
-			}},
-		}); err != nil {
-			return fmt.Errorf("project confirmed media %q: import attachment: %w", row.OutboxID, err)
-		}
-		if err := attachments.MarkDownloaded(
-			ctx, message.MessageID, attachment.Ordinal, attachment.BlobHash,
-			attachment.SizeBytes, attachment.MIME,
-		); err != nil {
-			return fmt.Errorf("project confirmed media %q: publish blob: %w", row.OutboxID, err)
-		}
-	}
-	return nil
 }
 
 func v2ConversationIDForLegacy(store *db.Store, legacyID string) string {
@@ -936,7 +987,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv9",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  1738959300000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -944,7 +995,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m9a",
 			ConversationID: "conv9",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Can you text me the gate code when you get a chance?",
 			TimestampMS:    1738958400000,
 			Status:         "delivered",
@@ -967,7 +1018,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "wa1",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  1738960200000,
 		UnreadCount:    1,
 		SourcePlatform: "whatsapp",
@@ -976,7 +1027,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10a",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Sent the menu here too in case WhatsApp is easier.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -986,7 +1037,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10b",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Also, do you want me to bring dessert?",
 			TimestampMS:    1738959900000,
 			Status:         "delivered",
@@ -996,7 +1047,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10media",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Lisbon photo",
 			TimestampMS:    1738960200000,
 			Status:         "delivered",
@@ -1010,7 +1061,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv11",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14155550999"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14155550114"}]`,
 		LastMessageTS:  1738959000000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -1018,7 +1069,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m11a",
 			ConversationID: "conv11",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14155550999",
+			SenderNumber:   "+14155550114",
 			Body:           "Wrong Jordan, different line.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -1028,18 +1079,18 @@ func seedFixture(store *db.Store) error {
 		return err
 	}
 	if err := seedSyntheticConversation(store, &db.Conversation{
-		ConversationID: "signal:+14155550333",
+		ConversationID: "signal:+14155550115",
 		Name:           "Taylor Price",
-		Participants:   `[{"name":"Taylor Price","number":"+14155550333"}]`,
+		Participants:   `[{"name":"Taylor Price","number":"+14155550115"}]`,
 		LastMessageTS:  1738959605000,
 		UnreadCount:    0,
 		SourcePlatform: "signal",
 	}, []*db.Message{
 		{
 			MessageID:      "signal:seed-1",
-			ConversationID: "signal:+14155550333",
+			ConversationID: "signal:+14155550115",
 			SenderName:     "Taylor Price",
-			SenderNumber:   "+14155550333",
+			SenderNumber:   "+14155550115",
 			Body:           "Signal is easier for me if you want to reply here.",
 			TimestampMS:    1738959605000,
 			Status:         "received",
@@ -1112,12 +1163,26 @@ func seedSyntheticConversation(store *db.Store, convo *db.Conversation, msgs []*
 }
 
 func upsertSyntheticMessage(store *db.Store, conversationID, body string, timestampMS int64, isFromMe, mentionsMe bool, senderName, senderNumber, status string, id int64) (*db.Message, error) {
-	platform := "sms"
-	if conv, err := store.GetConversation(conversationID); err == nil && conv != nil && conv.SourcePlatform != "" {
-		platform = conv.SourcePlatform
+	// Refuse an unknown conversation before writing anything. The v2 import would
+	// fail on it later, after the legacy store had already gained a stray row.
+	conv, err := store.GetConversation(conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("get synthetic conversation %q: %w", conversationID, err)
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("synthetic conversation %q not found", conversationID)
+	}
+	platform := conv.SourcePlatform
+	if platform == "" {
+		platform = "sms"
 	}
 	if strings.TrimSpace(status) == "" {
 		status = syntheticStatus(isFromMe)
+	}
+	sourceID := ""
+	if platform == "signal" {
+		// Signal edits require a positive base-10 timestamp-style remote ID.
+		sourceID = fmt.Sprintf("%d", id)
 	}
 	msg := &db.Message{
 		MessageID:      fmt.Sprintf("e2e-%d", id),
@@ -1130,20 +1195,12 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 		IsFromMe:       isFromMe,
 		MentionsMe:     mentionsMe,
 		SourcePlatform: platform,
+		SourceID:       sourceID,
 	}
 	if err := store.UpsertMessage(msg); err != nil {
 		return nil, err
 	}
 
-	conv, err := store.GetConversation(conversationID)
-	if err != nil {
-		conv = &db.Conversation{
-			ConversationID: conversationID,
-			Name:           senderName,
-			Participants:   "[]",
-			SourcePlatform: platform,
-		}
-	}
 	conv.LastMessageTS = timestampMS
 	if !isFromMe {
 		conv.UnreadCount++

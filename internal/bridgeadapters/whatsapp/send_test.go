@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -730,6 +731,27 @@ func TestSendMediaTransportErrorClassification(t *testing.T) {
 			wantDispatch:    "",
 			wantFingerprint: "whatsapp_send_media_failed",
 		},
+		{
+			name:            "unsupported media before dispatch is terminal",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaUnsupported),
+			wantClass:       bridge.FailureUnsupported,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_unsupported",
+		},
+		{
+			name:            "missing transcoder before dispatch is misconfigured",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaTranscoderUnavailable),
+			wantClass:       bridge.FailureMisconfigured,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_transcoder_unavailable",
+		},
+		{
+			name:            "transient transcode error before dispatch stays retryable",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaTranscodeTransient),
+			wantClass:       bridge.FailureTransient,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_transcode_transient",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -810,4 +832,116 @@ type errorReader struct {
 
 func (r errorReader) Read([]byte) (int, error) {
 	return 0, r.err
+}
+
+func TestNewWiresSendMediaRequestContextAndPropagatesContext(t *testing.T) {
+	wired := New("whatsapp-primary", &whatsapplive.Bridge{})
+	if wired.sendMediaRequestContext == nil {
+		t.Fatal("New() did not wire the retained SendMediaRequestContext method")
+	}
+
+	type ctxKey string
+	const testKey ctxKey = "trace-id"
+	wantCtx := context.WithValue(context.Background(), testKey, "media-ctx-42")
+	acceptedAt := time.Date(2026, time.July, 13, 15, 4, 5, 0, time.UTC)
+
+	var gotCtxVal any
+	legacyCalled := false
+	a := &Adapter{
+		accountID:  "whatsapp-primary",
+		mediaReady: func() bool { return true },
+		sendMediaRequest: func(string, []byte, string, string, string, string, string) (string, time.Time, error) {
+			legacyCalled = true
+			return "", time.Time{}, errors.New("legacy seam must not be called when context seam is wired")
+		},
+		sendMediaRequestContext: func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (string, time.Time, error) {
+			gotCtxVal = ctx.Value(testKey)
+			if conversationID != "whatsapp:15551234567@s.whatsapp.net" || string(data) != "gif-data" || mime != "image/gif" || requestID != "req-ctx-1" {
+				return "", time.Time{}, fmt.Errorf("unexpected args: conv=%q data=%q mime=%q req=%q", conversationID, data, mime, requestID)
+			}
+			return "wa-ctx-id", acceptedAt, nil
+		},
+	}
+
+	res, err := a.SendMedia(wantCtx, bridge.MediaRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Reader:       strings.NewReader("gif-data"),
+		Size:         8,
+		Filename:     "anim.gif",
+		MIME:         "image/gif",
+		RequestID:    "req-ctx-1",
+	})
+	if err != nil {
+		t.Fatalf("SendMedia(): %v", err)
+	}
+	if legacyCalled {
+		t.Fatal("legacy sendMediaRequest was called instead of sendMediaRequestContext")
+	}
+	if gotCtxVal != "media-ctx-42" {
+		t.Fatalf("ctx value = %v, want media-ctx-42", gotCtxVal)
+	}
+	if res.RemoteMessageID != "wa-ctx-id" {
+		t.Fatalf("RemoteMessageID = %q, want wa-ctx-id", res.RemoteMessageID)
+	}
+}
+
+func TestEditMessageValidatesTargetWindowAndForwardsRequest(t *testing.T) {
+	wired := New("whatsapp-primary", &whatsapplive.Bridge{})
+	if wired.sendEditRequest == nil {
+		t.Fatal("New() did not wire SendEditRequest")
+	}
+	if !wired.DeclaredCapabilities().EditMessage {
+		t.Fatal("DeclaredCapabilities().EditMessage = false, want true")
+	}
+
+	fixedNow := time.Date(2026, time.December, 7, 12, 0, 0, 0, time.UTC)
+	var gotArgs []string
+	a := &Adapter{
+		accountID:  "whatsapp-primary",
+		mediaReady: func() bool { return true },
+		now:        func() time.Time { return fixedNow },
+		sendEditRequest: func(conversationID, targetRemoteID, replyToID, body, requestID string) (time.Time, error) {
+			gotArgs = []string{conversationID, targetRemoteID, replyToID, body, requestID}
+			return fixedNow, nil
+		},
+	}
+
+	res, err := a.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Target: bridge.MessageRef{
+			RemoteID: "wa-msg-1",
+			Outgoing: true,
+			SentAt:   fixedNow.Add(-5 * time.Minute),
+		},
+		ReplyTo:   &bridge.MessageRef{RemoteID: "wa-reply-1"},
+		Body:      "edited text",
+		RequestID: "req-edit-1",
+	})
+	if err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+	if res.RemoteMessageID != "wa-msg-1" || !res.AcceptedAt.Equal(fixedNow) {
+		t.Fatalf("result = %+v", res)
+	}
+	want := []string{"whatsapp:15551234567@s.whatsapp.net", "wa-msg-1", "wa-reply-1", "edited text", "req-edit-1"}
+	if !reflect.DeepEqual(gotArgs, want) {
+		t.Fatalf("sendEditRequest args = %v, want %v", gotArgs, want)
+	}
+
+	_, err = a.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Target: bridge.MessageRef{
+			RemoteID: "wa-msg-old",
+			Outgoing: true,
+			SentAt:   fixedNow.Add(-16 * time.Minute),
+		},
+		Body: "too late",
+	})
+	var opErr bridge.OpError
+	if !errors.As(err, &opErr) || opErr.Class != bridge.FailureUnsupported || opErr.Dispatch != bridge.DispatchNotCalled {
+		t.Fatalf("expired EditMessage() err = %+v, want unsupported not-dispatched OpError", err)
+	}
 }

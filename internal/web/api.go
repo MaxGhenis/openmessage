@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -26,6 +27,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/freshness"
@@ -33,10 +35,22 @@ import (
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/readsource"
+	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
+	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
+
+var getOrCreateGoogleConversationWeb = func(ctx context.Context, cli *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return cli.GM.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
+		Numbers: app.NewContactNumbers([]string{phone}),
+	})
+}
 
 //go:embed static/*
 var staticFS embed.FS
@@ -48,7 +62,25 @@ var staticFS embed.FS
 // production.
 var maxUploadBytes int64 = messaging.DefaultMaxMediaBytes
 
-const maxTranscriptRequestBytes = db.MaxTranscriptBytes + db.MaxTranscriptModelBytes + 4096
+// maxEditRequestBytes bounds an /api/edit JSON body cleanly below any
+// reasonable text message limit while preventing unbounded memory allocation.
+const maxEditRequestBytes = 1 << 20
+
+// maxTranscriptRequestBytes bounds an /api/transcript body. JSON escaping can
+// spend 6 bytes on one byte of text (Go's encoder writes "<" as \u003c), so
+// the bound leaves room for that on a transcript and model at their limits,
+// plus the message ID and the JSON around them. The handler checks the limits
+// themselves against the decoded text.
+const maxTranscriptRequestBytes = 6*(db.MaxTranscriptBytes+db.MaxTranscriptModelBytes) + 4096
+
+// transcriptsUnavailableInV2Primary is /api/transcript's refusal on a
+// v2-primary daemon. The v2 store keeps no transcripts (the legacy->v2
+// migration counts and drops them). This route writes the legacy store, but
+// the message reads that show transcripts (the conversation view and the MCP
+// read tools) serve v2, so none would show it, and they hand out v2 message
+// IDs.
+const transcriptsUnavailableInV2Primary = "transcripts are not available while v2 is the serving store: " +
+	"message reads come from the v2 store, which keeps no transcripts"
 
 const sseWriteTimeout = 5 * time.Second
 
@@ -87,46 +119,51 @@ type UnpairFunc func() error
 
 // APIOptions holds optional callbacks for the API handler.
 type APIOptions struct {
-	Auth                  *ControlAuth
-	V2                    *V2Options
-	V2IngestCounters      func() map[string]ingest.CounterSnapshot
-	Reads                 readsource.ReadSource
-	V2Primary             bool
-	Client                func() *client.Client
-	Events                *EventBroker
-	EventHeartbeat        time.Duration
-	IdentityName          string
-	IsConnected           StatusChecker
-	GoogleStatus          func() any
-	RecordGoogleSend      func(success bool) // tracks Google send outcomes for stuck-session detection
-	RecordGoogleSendError func(error)        // tracks auth/dead-session send errors for needs_repair
-	GooglePhoneResponding func() bool
-	MarkGoogleAuthExpired func(error) bool
-	ReconnectGoogle       func() error
-	Unpair                UnpairFunc
-	WhatsAppStatus        func() any
-	ConnectWhatsApp       func() error
-	PairWhatsAppPhone     func(phone string) (string, error)
-	UnpairWhatsApp        func() error
-	SignalStatus          func() any
-	ConnectSignal         func() error
-	ReplaySignalRecovery  func() error
-	UnpairSignal          func() error
-	LeaveWhatsAppGroup    func(conversationID string) error
-	WhatsAppQRCode        func() (any, error)
-	SignalQRCode          func() (any, error)
-	WhatsAppAvatar        func(conversationID string) ([]byte, string, error)
-	FetchLinkPreview      LinkPreviewFetcher
-	FetchLinkPreviewImage LinkPreviewImageFetcher
-	SendWhatsAppText      func(conversationID, body, replyToID string) (*db.Message, error)
-	SendWhatsAppReaction  func(conversationID, messageID, emoji, action string) error
-	SendSignalText        func(conversationID, body, replyToID string) (*db.Message, error)
-	SendSignalMedia       func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	SendSignalReaction    func(conversationID, messageID, emoji, action string) error
-	SendWhatsAppMedia     func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	DownloadWhatsAppMedia func(msg *db.Message) ([]byte, string, error)
-	DownloadSignalMedia   func(msg *db.Message) ([]byte, string, error)
-	StartDeepBackfill     func() bool
+	Auth                                *ControlAuth
+	V2                                  *V2Options
+	V2IngestCounters                    func() map[string]ingest.CounterSnapshot
+	Reads                               readsource.ReadSource
+	V2Primary                           bool
+	Client                              func() *client.Client
+	Events                              *EventBroker
+	EventHeartbeat                      time.Duration
+	IdentityName                        string
+	IsConnected                         StatusChecker
+	GoogleStatus                        func() any
+	RecordGoogleSend                    func(success bool) // tracks Google send outcomes for stuck-session detection
+	RecordGoogleSendError               func(error)        // tracks auth/dead-session send errors for needs_repair
+	GooglePhoneResponding               func() bool
+	MarkGoogleAuthExpired               func(error) bool
+	ReconnectGoogle                     func() error
+	Unpair                              UnpairFunc
+	WhatsAppStatus                      func() any
+	ConnectWhatsApp                     func() error
+	PairWhatsAppPhone                   func(phone string) (string, error)
+	UnpairWhatsApp                      func() error
+	SignalStatus                        func() any
+	ConnectSignal                       func() error
+	ReplaySignalRecovery                func() error
+	UnpairSignal                        func() error
+	LeaveWhatsAppGroup                  func(conversationID string) error
+	WhatsAppQRCode                      func() (any, error)
+	SignalQRCode                        func() (any, error)
+	WhatsAppAvatar                      func(conversationID string) ([]byte, string, error)
+	FetchLinkPreview                    LinkPreviewFetcher
+	FetchLinkPreviewImage               LinkPreviewImageFetcher
+	SendWhatsAppText                    func(conversationID, body, replyToID string) (*db.Message, error)
+	EditWhatsAppMessage                 func(conversationID, messageID, body string) (*db.Message, error)
+	SendWhatsAppReaction                func(conversationID, messageID, emoji, action string) error
+	SendSignalText                      func(conversationID, body, replyToID string) (*db.Message, error)
+	EditSignalMessage                   func(conversationID, messageID, body string) (*db.Message, error)
+	SendSignalMedia                     func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	SendSignalReaction                  func(conversationID, messageID, emoji, action string) error
+	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	WhatsAppGIFTranscoderReady          func() bool
+	WhatsAppAnimatedWebPTranscoderReady func() bool
+	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
+	DownloadSignalMedia                 func(msg *db.Message) ([]byte, string, error)
+	StartDeepBackfill                   func() bool
 	// StartWindowBackfill re-fetches every Google message from the given time
 	// onward (POST /api/backfill with {"since": ...}); false means busy.
 	StartWindowBackfill func(since time.Time) bool
@@ -142,6 +179,36 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
+}
+
+func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
+	gifReady = o.WhatsAppGIFTranscoderReady
+	if gifReady == nil {
+		gifReady = whatsapplive.HasGIFTranscoder
+	}
+	animatedWebPReady = o.WhatsAppAnimatedWebPTranscoderReady
+	if animatedWebPReady == nil {
+		if o.WhatsAppGIFTranscoderReady != nil {
+			animatedWebPReady = o.WhatsAppGIFTranscoderReady
+		} else {
+			animatedWebPReady = whatsapplive.HasAnimatedWebPTranscoder
+		}
+	}
+	return gifReady, animatedWebPReady
+}
+
+func (o APIOptions) whatsAppMediaTranscoderReady(data []byte) bool {
+	gifReady, animatedWebPReady := o.whatsAppMediaReady()
+	if whatsapplive.IsAnimatedWebP(data) {
+		if o.WhatsAppAnimatedWebPTranscoderReady == nil && o.WhatsAppGIFTranscoderReady == nil {
+			return true
+		}
+		return animatedWebPReady()
+	}
+	if o.WhatsAppGIFTranscoderReady == nil {
+		return true
+	}
+	return gifReady()
 }
 
 type SearchResult struct {
@@ -371,6 +438,73 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if f := computeFreshness(); f != nil {
 			payload["freshness"] = f
 		}
+		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
+		canSendWhatsAppMedia := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || (opts.V2 != nil && opts.V2Primary)
+		v2SupportsEdit := func(platform bridge.Platform) bool {
+			if opts.V2 == nil || !opts.V2Primary || opts.V2.V2Store == nil || opts.V2.Registry == nil {
+				return false
+			}
+			accounts, err := opts.V2.V2Store.ListAccounts()
+			if err != nil {
+				return false
+			}
+			for _, acct := range accounts {
+				if !acct.Enabled || acct.Mode != sqlite.AccountModeLive {
+					continue
+				}
+				snap, ok := opts.V2.Registry.Snapshot(acct.AccountID)
+				if ok && snap.Platform == platform && opts.V2.Registry.Capabilities(acct.AccountID).EditMessage {
+					return true
+				}
+			}
+			return false
+		}
+		payload["capabilities"] = map[string]any{
+			"google": map[string]bool{
+				"status":       opts.GoogleStatus != nil,
+				"reconnect":    opts.ReconnectGoogle != nil,
+				"unpair":       opts.Unpair != nil,
+				"edit_message": false,
+			},
+			"whatsapp": map[string]bool{
+				"status":         opts.WhatsAppStatus != nil,
+				"connect":        opts.ConnectWhatsApp != nil,
+				"unpair":         opts.UnpairWhatsApp != nil,
+				"qr":             opts.WhatsAppQRCode != nil,
+				"avatar":         opts.WhatsAppAvatar != nil,
+				"send_text":      opts.SendWhatsAppText != nil,
+				"edit_message":   (!opts.V2Primary && opts.EditWhatsAppMessage != nil) || v2SupportsEdit(bridge.PlatformWhatsApp),
+				"send_media":     opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil,
+				"send_gif":       canSendWhatsAppMedia && whatsAppGIFReady(),
+				"animated_webp":  canSendWhatsAppMedia && whatsAppAnimatedWebPReady(),
+				"send_reaction":  opts.SendWhatsAppReaction != nil,
+				"download_media": opts.DownloadWhatsAppMedia != nil,
+				"leave_group":    opts.LeaveWhatsAppGroup != nil,
+			},
+			"signal": map[string]bool{
+				"status":         opts.SignalStatus != nil,
+				"connect":        opts.ConnectSignal != nil,
+				"unpair":         opts.UnpairSignal != nil,
+				"qr":             opts.SignalQRCode != nil,
+				"send_text":      opts.SendSignalText != nil,
+				"edit_message":   (!opts.V2Primary && opts.EditSignalMessage != nil) || v2SupportsEdit(bridge.PlatformSignal),
+				"send_media":     opts.SendSignalMedia != nil,
+				"send_reaction":  opts.SendSignalReaction != nil,
+				"download_media": opts.DownloadSignalMedia != nil,
+			},
+			"backfill": map[string]bool{
+				"status":   opts.BackfillStatus != nil,
+				"deep":     opts.StartDeepBackfill != nil,
+				"targeted": opts.BackfillPhone != nil,
+			},
+			"link_preview": map[string]bool{
+				"fetch": opts.FetchLinkPreview != nil,
+			},
+			"events": map[string]bool{
+				"sse":       opts.Events != nil,
+				"heartbeat": opts.EventHeartbeat > 0,
+			},
+		}
 		return payload
 	}
 	diagnosticsPayload := func() map[string]any {
@@ -400,47 +534,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			"next_gc_bytes":       mem.NextGC,
 			"last_gc_unix_ms":     int64(mem.LastGC / uint64(time.Millisecond)),
 			"gc_count":            mem.NumGC,
-		}
-		payload["capabilities"] = map[string]any{
-			"google": map[string]bool{
-				"status":    opts.GoogleStatus != nil,
-				"reconnect": opts.ReconnectGoogle != nil,
-				"unpair":    opts.Unpair != nil,
-			},
-			"whatsapp": map[string]bool{
-				"status":         opts.WhatsAppStatus != nil,
-				"connect":        opts.ConnectWhatsApp != nil,
-				"unpair":         opts.UnpairWhatsApp != nil,
-				"qr":             opts.WhatsAppQRCode != nil,
-				"avatar":         opts.WhatsAppAvatar != nil,
-				"send_text":      opts.SendWhatsAppText != nil,
-				"send_media":     opts.SendWhatsAppMedia != nil,
-				"send_reaction":  opts.SendWhatsAppReaction != nil,
-				"download_media": opts.DownloadWhatsAppMedia != nil,
-				"leave_group":    opts.LeaveWhatsAppGroup != nil,
-			},
-			"signal": map[string]bool{
-				"status":         opts.SignalStatus != nil,
-				"connect":        opts.ConnectSignal != nil,
-				"unpair":         opts.UnpairSignal != nil,
-				"qr":             opts.SignalQRCode != nil,
-				"send_text":      opts.SendSignalText != nil,
-				"send_media":     opts.SendSignalMedia != nil,
-				"send_reaction":  opts.SendSignalReaction != nil,
-				"download_media": opts.DownloadSignalMedia != nil,
-			},
-			"backfill": map[string]bool{
-				"status":   opts.BackfillStatus != nil,
-				"deep":     opts.StartDeepBackfill != nil,
-				"targeted": opts.BackfillPhone != nil,
-			},
-			"link_preview": map[string]bool{
-				"fetch": opts.FetchLinkPreview != nil,
-			},
-			"events": map[string]bool{
-				"sse":       opts.Events != nil,
-				"heartbeat": opts.EventHeartbeat > 0,
-			},
 		}
 
 		platforms := []string{"sms", "whatsapp", "imessage", "gchat", "signal", "telegram"}
@@ -472,16 +565,21 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		payload["latest_message_ts"] = latestByPlatform
 		return payload
 	}
-	recordOutgoingMessage := func(message *db.Message, deleteDraftID string) error {
-		if err := store.RecordOutgoingMessage(message, deleteDraftID); err != nil {
+	recordOutgoingMessageResolved := func(message *db.Message, wireTmpID, deleteDraftID string) (string, error) {
+		resolvedID, err := store.RecordOutgoingMessageForWireTmpID(message, wireTmpID, deleteDraftID)
+		if err != nil {
 			logger.Error().
 				Err(err).
 				Str("conv_id", message.ConversationID).
 				Str("msg_id", message.MessageID).
 				Msg("Failed to persist outgoing message locally")
-			return err
+			return "", err
 		}
-		return nil
+		return resolvedID, nil
+	}
+	recordOutgoingMessage := func(message *db.Message, deleteDraftID string) error {
+		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID)
+		return err
 	}
 	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey) {
 		w.Header().Set("Content-Type", "application/json")
@@ -588,11 +686,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return msg, nil
 	}
-	sendWhatsAppMedia := func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
-		if opts.SendWhatsAppMedia == nil {
+	sendWhatsAppMedia := func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+		var (
+			msg *db.Message
+			err error
+		)
+		switch {
+		case opts.SendWhatsAppMediaContext != nil:
+			msg, err = opts.SendWhatsAppMediaContext(ctx, conversationID, data, filename, mime, caption, replyToID)
+		case opts.SendWhatsAppMedia != nil:
+			msg, err = opts.SendWhatsAppMedia(conversationID, data, filename, mime, caption, replyToID)
+		default:
 			return nil, errWhatsAppMediaUnavailable
 		}
-		msg, err := opts.SendWhatsAppMedia(conversationID, data, filename, mime, caption, replyToID)
 		if err != nil {
 			return nil, err
 		}
@@ -636,9 +742,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if fetchLinkPreviewImage == nil {
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
-	sendMediaBytes := func(w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
+	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
 		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
 		if !handled || !proceed {
+			return
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled", http.StatusRequestTimeout)
 			return
 		}
 		if isSignalConversation(convID) {
@@ -672,11 +783,27 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		if isWhatsAppConversation(convID) {
-			msg, err := sendWhatsAppMedia(convID, data, filename, mimeType, caption, replyToID)
+			msg, err := sendWhatsAppMedia(ctx, convID, data, filename, mimeType, caption, replyToID)
 			switch {
 			case errors.Is(err, errWhatsAppMediaUnavailable):
 				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), 501)
+				return
+			case errors.Is(err, whatsapplive.ErrMediaTranscoderUnavailable):
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, err.Error(), 501)
+				return
+			case errors.Is(err, whatsapplive.ErrMediaTranscodeTransient):
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			case errors.Is(err, whatsapplive.ErrMediaCanceledPreDispatch):
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, err.Error(), http.StatusRequestTimeout)
+				return
+			case errors.Is(err, whatsapplive.ErrMediaUnsupported):
+				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				httpError(w, err.Error(), http.StatusUnprocessableEntity)
 				return
 			case errors.Is(err, errWhatsAppLocalStore):
 				messageID := ""
@@ -708,7 +835,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		media, err := cli.GM.UploadMedia(data, filename, mimeType)
+		media, err := cli.GM.UploadMedia(ctx, data, filename, mimeType)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -718,7 +845,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		conv, err := cli.GM.GetConversation(convID)
+		conv, err := cli.GM.GetConversation(ctx, convID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -729,7 +856,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
-		payload := app.BuildSendMediaPayloadWithTmpID(convID, media, myParticipantID, simPayload, idempotencyKey)
 
 		logger.Info().
 			Str("conv_id", convID).
@@ -738,8 +864,26 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Int("size", len(data)).
 			Msg("Sending media message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := ctx.Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		// Finish a committed send under a bounded detached context so a client
+		// disconnect after Google's relay accepts the POST does not abort
+		// recording the outgoing message or finalizing the idempotency claim.
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, convID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := app.BuildSendMediaPayloadWithTmpID(convID, media, myParticipantID, simPayload, wireTmpID)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.GM.SendMessage(sendCtx, payload)
+		})
 		if err != nil {
+			if app.IsGooglePreDispatchError(err) {
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, "failed to prepare message send: "+err.Error(), 500)
+				return
+			}
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
 				recordGoogleSendError(err)
@@ -752,7 +896,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if authExpired {
 				releaseIdempotentSend(idempotencyKey)
 			} else {
-				completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -761,7 +905,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !success {
 			now := time.Now().UnixMilli()
 			_ = recordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: convID,
 				Body:           "",
 				IsFromMe:       true,
@@ -776,14 +920,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		now := time.Now().UnixMilli()
-		if err := recordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
+		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: convID,
 			Body:           "",
 			IsFromMe:       true,
@@ -792,12 +936,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			MediaID:        media.MediaID,
 			MimeType:       media.MimeType,
 			DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
-		}, ""); err != nil {
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
-			writeLocalStoreFailedSend(w, payload.TmpID, err)
+		}, dispatch.WireTmpID, "")
+		if err != nil {
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
-		completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusSent)
+		completeIdempotentSend(idempotencyKey, resolvedMsgID, db.OutgoingSendStatusSent)
 		publishMessages(convID)
 		publishConversations()
 		writeJSON(w, map[string]any{
@@ -1790,7 +1935,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		// Fetch conversation to get SIM and participant info
-		conv, err := cli.GM.GetConversation(req.ConversationID)
+		conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -1802,16 +1947,29 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, idempotencyKey)
-
 		logger.Info().
 			Str("conv_id", req.ConversationID).
 			Str("participant_id", myParticipantID).
 			Bool("has_sim", simPayload != nil).
 			Msg("Sending message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := r.Context().Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, req.ConversationID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, wireTmpID)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.GM.SendMessage(sendCtx, payload)
+		})
 		if err != nil {
+			if app.IsGooglePreDispatchError(err) {
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, "failed to prepare message send: "+err.Error(), 500)
+				return
+			}
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
 				recordGoogleSendError(err)
@@ -1824,7 +1982,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if authExpired {
 				releaseIdempotentSend(idempotencyKey)
 			} else {
-				completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -1838,7 +1996,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			// to the UI instead of silently swallowing the failure.
 			now := time.Now().UnixMilli()
 			_ = recordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: req.ConversationID,
 				Body:           req.Message,
 				IsFromMe:       true,
@@ -1851,27 +2009,28 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		// Store sent message in DB immediately so UI shows it
 		now := time.Now().UnixMilli()
-		if err := recordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
+		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: req.ConversationID,
 			Body:           req.Message,
 			IsFromMe:       true,
 			TimestampMS:    now,
 			Status:         "OUTGOING_SENDING",
 			ReplyToID:      req.ReplyToID,
-		}, ""); err != nil {
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
-			writeLocalStoreFailedSend(w, payload.TmpID, err)
+		}, dispatch.WireTmpID, "")
+		if err != nil {
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
-		completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusSent)
+		completeIdempotentSend(idempotencyKey, resolvedMsgID, db.OutgoingSendStatusSent)
 		publishMessages(req.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
@@ -1887,7 +2046,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		limit := queryIntClamped(r, "limit", defaultGIFSearchLimit, maxGIFSearchResults)
 		page := queryIntClamped(r, "page", 1, 1000)
-		results, err := searchKlipyGIFs(r.Context(), r.URL.Query().Get("q"), limit, page)
+		results, hasMore, err := searchKlipyGIFs(r.Context(), r.URL.Query().Get("q"), limit, page)
 		if err != nil {
 			if errors.Is(err, errGIFProviderNotConfigured) {
 				httpError(w, err.Error(), 501)
@@ -1902,7 +2061,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, map[string]any{
 			"results":  results,
 			"page":     page,
-			"has_more": len(results) >= limit,
+			"has_more": hasMore,
 		})
 	})
 
@@ -1913,7 +2072,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		limit := queryIntClamped(r, "limit", defaultGIFSearchLimit, maxGIFSearchResults)
 		page := queryIntClamped(r, "page", 1, 1000)
-		results, err := searchKlipyGIFs(r.Context(), defaultGIFSearchQuery, limit, page)
+		results, hasMore, err := searchKlipyGIFs(r.Context(), defaultGIFSearchQuery, limit, page)
 		if err != nil {
 			if errors.Is(err, errGIFProviderNotConfigured) {
 				httpError(w, err.Error(), 501)
@@ -1928,7 +2087,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, map[string]any{
 			"results":  results,
 			"page":     page,
-			"has_more": len(results) >= limit,
+			"has_more": hasMore,
 		})
 	})
 
@@ -1939,11 +2098,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		data, _, mimeType, err := downloadGIFMedia(r.Context(), r.URL.Query().Get("url"), maxGIFPreviewBytes)
 		if err != nil {
-			httpError(w, err.Error(), 400)
+			httpError(w, err.Error(), gifDownloadHTTPStatus(err))
 			return
 		}
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		_, _ = w.Write(data)
 	})
 
@@ -1959,6 +2121,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		var req struct {
 			ConversationID string `json:"conversation_id"`
 			URL            string `json:"url"`
+			FallbackGIFURL string `json:"fallback_gif_url"`
+			GIFURL         string `json:"gif_url"`
 			Caption        string `json:"caption"`
 			ReplyToID      string `json:"reply_to_id"`
 			IdempotencyKey string `json:"idempotency_key"`
@@ -1977,12 +2141,67 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		data, filename, mimeType, err := downloadGIFMedia(r.Context(), req.URL, maxGIFSendBytes)
-		if err != nil {
-			httpError(w, err.Error(), 400)
+		isWhatsApp := isWhatsAppConversation(convID)
+		if isWhatsApp && opts.WhatsAppGIFTranscoderReady != nil && !opts.WhatsAppGIFTranscoderReady() {
+			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
 			return
 		}
-		sendMediaBytes(w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
+
+		fallbackGIFURL := strings.TrimSpace(req.FallbackGIFURL)
+		if fallbackGIFURL == "" {
+			fallbackGIFURL = strings.TrimSpace(req.GIFURL)
+		}
+		targetURL := req.URL
+		usedFallbackFirst := false
+		if isWhatsApp && fallbackGIFURL != "" {
+			if parsed, parseErr := validateKlipyMediaURL(targetURL); parseErr == nil && isKlipyWebPURL(parsed.String()) {
+				targetURL = fallbackGIFURL
+				usedFallbackFirst = true
+			}
+		}
+
+		data, filename, mimeType, err := downloadGIFMedia(r.Context(), targetURL, maxGIFSendBytes)
+		if isWhatsApp && usedFallbackFirst {
+			if err != nil {
+				if r.Context().Err() != nil || isTransientGIFDownloadError(err) {
+					httpError(w, err.Error(), gifDownloadHTTPStatus(err))
+					return
+				}
+				data, filename, mimeType, err = downloadGIFMedia(r.Context(), req.URL, maxGIFSendBytes)
+			} else if !strings.EqualFold(mimeType, "image/gif") {
+				httpError(w, "fallback GIF URL did not return image/gif media", http.StatusUnprocessableEntity)
+				return
+			}
+		} else if err == nil && isWhatsApp && strings.EqualFold(mimeType, "image/webp") && fallbackGIFURL != "" && targetURL != fallbackGIFURL {
+			fbData, fbFilename, fbMIME, fbErr := downloadGIFMedia(r.Context(), fallbackGIFURL, maxGIFSendBytes)
+			switch {
+			case fbErr == nil:
+				if !strings.EqualFold(fbMIME, "image/gif") {
+					httpError(w, "fallback GIF URL did not return image/gif media", http.StatusUnprocessableEntity)
+					return
+				}
+				data, filename, mimeType = fbData, fbFilename, fbMIME
+			case r.Context().Err() != nil || isTransientGIFDownloadError(fbErr):
+				httpError(w, fbErr.Error(), gifDownloadHTTPStatus(fbErr))
+				return
+			}
+		}
+		if err != nil {
+			httpError(w, err.Error(), gifDownloadHTTPStatus(err))
+			return
+		}
+		if isWhatsApp && whatsapplive.IsAnimatedWebP(data) {
+			_, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
+			if (opts.WhatsAppAnimatedWebPTranscoderReady != nil || opts.WhatsAppGIFTranscoderReady != nil) && !whatsAppAnimatedWebPReady() {
+				httpError(w, "ffmpeg with WebP decoding is required on the host to send animated WebPs on WhatsApp", http.StatusNotImplemented)
+				return
+			}
+		}
+		if r.Context().Err() != nil {
+			httpError(w, "request canceled", http.StatusRequestTimeout)
+			return
+		}
+		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
 	})
 
 	mux.HandleFunc("/api/send-media", func(w http.ResponseWriter, r *http.Request) {
@@ -2015,7 +2234,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !ok {
 			return
 		}
-		sendMediaBytes(w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
+		if isWhatsAppConversation(convID) && whatsapplive.RequiresGIFTranscoder(mime, data) && !opts.whatsAppMediaTranscoderReady(data) {
+			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
+			return
+		}
+		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
@@ -2049,7 +2272,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 media not available", 404)
 				return
 			}
-			if err := writeV2BlobMediaResponse(w, opts.V2.Blobs, msg); err != nil {
+			if err := writeV2BlobMediaResponse(w, r, opts.V2.Blobs, msg); err != nil {
 				httpError(w, "v2 media not available", 404)
 			}
 			return
@@ -2067,7 +2290,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if mimeType == "" {
 				mimeType = msg.MimeType
 			}
-			writeMediaResponse(w, data, "", mimeType)
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
@@ -2083,7 +2306,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if mimeType == "" {
 				mimeType = msg.MimeType
 			}
-			writeMediaResponse(w, data, "", mimeType)
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		cli := getClient()
@@ -2097,13 +2320,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "invalid decryption key", 500)
 			return
 		}
-		data, err := cli.GM.DownloadMedia(msg.MediaID, key)
+		rc, err := cli.GM.DownloadMedia(r.Context(), msg.MediaID, key)
+		var data []byte
+		if err == nil {
+			data, err = io.ReadAll(rc)
+			rc.Close()
+		}
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("download media", err), 502)
 			return
 		}
-		writeMediaResponse(w, data, "", msg.MimeType)
+		writeMediaResponse(w, r, data, "", msg.MimeType)
 	})
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
@@ -2163,7 +2391,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Get SIM payload from conversation
 		var sim *gmproto.SIMPayload
 		if req.ConversationID != "" {
-			if conv, err := cli.GM.GetConversation(req.ConversationID); err == nil {
+			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
 				_, sim = app.ExtractSIMAndParticipant(conv)
 			} else if markGoogleAuthExpired(err) {
 				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
@@ -2171,8 +2399,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		}
 
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before reaction", 499)
+			return
+		}
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
-		resp, err := cli.GM.SendReaction(payload)
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendReaction(sendCtx, payload)
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
@@ -2183,9 +2417,104 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		})
 	})
 
+	mux.HandleFunc("/api/edit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxEditRequestBytes)
+		var req editRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				httpError(w, fmt.Sprintf("edit request too large (limit %d bytes)", maxEditRequestBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+			httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.ConversationID = strings.TrimSpace(req.ConversationID)
+		req.MessageID = strings.TrimSpace(req.MessageID)
+		req.Body = strings.TrimSpace(req.Body)
+		if req.MessageID == "" || req.Body == "" {
+			httpError(w, "message_id and body are required", http.StatusBadRequest)
+			return
+		}
+		if opts.V2Primary {
+			if convID, ok := v1.edit(w, r, req); ok && convID != "" {
+				publishMessages(convID)
+				publishConversations()
+			}
+			return
+		}
+		isWA := isWhatsAppConversation(req.ConversationID) || strings.HasPrefix(req.MessageID, "whatsapp:")
+		isSig := isSignalConversation(req.ConversationID) || strings.HasPrefix(req.MessageID, "signal:")
+		if !isWA && !isSig && store != nil {
+			if target, err := store.GetMessageByID(req.MessageID); err == nil && target != nil {
+				switch target.SourcePlatform {
+				case "whatsapp":
+					isWA = true
+				case "signal":
+					isSig = true
+				}
+				if req.ConversationID == "" {
+					req.ConversationID = target.ConversationID
+				}
+			}
+		}
+		writeLegacyEditError := func(err error) {
+			switch {
+			case errors.Is(err, whatsapplive.ErrEditTargetNotFound), errors.Is(err, signallive.ErrEditTargetNotFound):
+				httpError(w, err.Error(), http.StatusNotFound)
+			case errors.Is(err, whatsapplive.ErrEditNotEditable), errors.Is(err, signallive.ErrEditNotEditable),
+				errors.Is(err, whatsapplive.ErrEditWindowExpired), errors.Is(err, signallive.ErrEditWindowExpired),
+				errors.Is(err, signallive.ErrReplyTargetNotFound):
+				httpError(w, err.Error(), http.StatusBadRequest)
+			default:
+				httpError(w, "edit message: "+err.Error(), http.StatusBadGateway)
+			}
+		}
+		dispatchLegacyEdit := func(unavailableMsg string, fn func(string, string, string) (*db.Message, error)) {
+			if fn == nil {
+				httpError(w, unavailableMsg, http.StatusNotImplemented)
+				return
+			}
+			updated, err := fn(req.ConversationID, req.MessageID, req.Body)
+			if err != nil {
+				writeLegacyEditError(err)
+				return
+			}
+			convID := req.ConversationID
+			if updated != nil && updated.ConversationID != "" {
+				convID = updated.ConversationID
+			}
+			if convID != "" {
+				publishMessages(convID)
+			}
+			publishConversations()
+			writeJSON(w, map[string]any{
+				"success": true,
+				"message": updated,
+			})
+		}
+		if isWA {
+			dispatchLegacyEdit("whatsapp message editing is not available", opts.EditWhatsAppMessage)
+			return
+		}
+		if isSig {
+			dispatchLegacyEdit("signal message editing is not available", opts.EditSignalMessage)
+			return
+		}
+		httpError(w, "editing messages is not supported on this platform", http.StatusNotImplemented)
+	})
+
 	mux.HandleFunc("/api/transcript", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			httpError(w, "method not allowed", 405)
+			return
+		}
+		if opts.V2Primary {
+			httpError(w, transcriptsUnavailableInV2Primary, http.StatusConflict)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxTranscriptRequestBytes)
@@ -2228,14 +2557,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "load message: "+err.Error(), 500)
 			return
 		}
-		if msg != nil {
-			publishMessages(msg.ConversationID)
-		}
-		writeJSON(w, map[string]any{
+		response := map[string]any{
 			"success":           true,
 			"message_id":        req.MessageID,
 			"transcript_length": utf8.RuneCountInString(*req.Transcript),
-		})
+		}
+		if msg != nil {
+			response["transcript_model"] = msg.TranscriptModel
+			publishMessages(msg.ConversationID)
+		}
+		writeJSON(w, response)
 	})
 
 	mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
@@ -2245,13 +2576,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			PhoneNumber string `json:"phone_number"`
+			Recipient   string `json:"recipient"`
 			Platform    string `json:"platform"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
-		if req.PhoneNumber == "" {
+		rawRecipient := strings.TrimSpace(req.Recipient)
+		if rawRecipient == "" {
+			rawRecipient = strings.TrimSpace(req.PhoneNumber)
+		}
+		if rawRecipient == "" {
 			httpError(w, "phone_number is required", 400)
 			return
 		}
@@ -2260,50 +2596,103 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			platform = "sms"
 		}
 
-		// WhatsApp and Signal route by explicit identifier (JID / E.164
-		// account), so the thread can be created locally without the platform
-		// being connected; the first send resolves the recipient. SMS goes
-		// through Google Messages, which owns conversation creation.
+		// WhatsApp and Signal route by explicit identifier (JID / LID / group /
+		// E.164 / Signal ACI), so the thread can be created locally without the
+		// platform being connected; the first send resolves the recipient. SMS
+		// goes through Google Messages, which owns conversation creation.
 		if platform == "whatsapp" || platform == "signal" {
-			number, err := normalizeInternationalNumber(req.PhoneNumber)
+			target, err := resolveLocalNewConversationTarget(platform, rawRecipient)
 			if err != nil {
 				httpError(w, err.Error(), 400)
 				return
 			}
-			convoID := "signal:" + number
-			if platform == "whatsapp" {
-				convoID = "whatsapp:" + strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+			name := ""
+			if target.lookupNumber != "" {
+				name = contactNameForNumber(store, target.lookupNumber)
 			}
-			if existing, err := store.GetConversation(convoID); err == nil && existing != nil {
+			if name == "" {
+				name = target.defaultName
+			}
+			if opts.V2Primary {
+				if opts.V2 == nil || opts.V2.V2Store == nil {
+					httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				var participants []v2wire.ParticipantSeed
+				if !target.isGroup && target.peerRaw != "" {
+					participants = append(participants, v2wire.ParticipantSeed{
+						Raw:  target.peerRaw,
+						Name: name,
+					})
+				}
+				ensured, err := v2wire.EnsureConversationContext(r.Context(), opts.V2.V2Store, v2wire.ConversationSeed{
+					Platform:             platform,
+					RemoteConversationID: target.convoID,
+					Title:                name,
+					IsGroup:              target.isGroup,
+					Participants:         participants,
+				})
+				if err != nil {
+					httpError(w, "create conversation: "+err.Error(), 500)
+					return
+				}
+				publishConversations()
+				displayName := ensured.Title
+				if displayName == "" {
+					displayName = name
+				}
 				writeJSON(w, map[string]any{
-					"conversation_id": existing.ConversationID,
-					"name":            existing.Name,
+					"conversation_id": ensured.ConversationID,
+					"name":            displayName,
+					"source_platform": platform,
 				})
 				return
 			}
-			name := contactNameForNumber(store, number)
-			if name == "" {
-				name = number
-			}
-			participants, err := json.Marshal([]map[string]any{{"name": name, "number": number}})
-			if err != nil {
-				httpError(w, "encode participants: "+err.Error(), 500)
+			if existing, err := store.GetConversation(target.convoID); err == nil && existing != nil {
+				existingPlatform := existing.SourcePlatform
+				if existingPlatform == "" {
+					existingPlatform = platform
+				}
+				writeJSON(w, map[string]any{
+					"conversation_id": existing.ConversationID,
+					"name":            existing.Name,
+					"source_platform": existingPlatform,
+				})
 				return
 			}
-			if err := store.UpsertConversation(&db.Conversation{
-				ConversationID: convoID,
+			participantsJSON := "[]"
+			if !target.isGroup && target.peerRaw != "" {
+				encoded, err := json.Marshal([]map[string]any{{"name": name, "number": target.peerRaw}})
+				if err != nil {
+					httpError(w, "encode participants: "+err.Error(), 500)
+					return
+				}
+				participantsJSON = string(encoded)
+			}
+			inserted, err := store.InsertConversationIfAbsent(&db.Conversation{
+				ConversationID: target.convoID,
 				Name:           name,
-				Participants:   string(participants),
+				IsGroup:        target.isGroup,
+				Participants:   participantsJSON,
 				LastMessageTS:  time.Now().UnixMilli(),
 				SourcePlatform: platform,
-			}); err != nil {
+			})
+			if err != nil {
 				httpError(w, "create conversation: "+err.Error(), 500)
 				return
 			}
-			publishConversations()
+			displayName := name
+			if !inserted {
+				if existing, err := store.GetConversation(target.convoID); err == nil && existing != nil && existing.Name != "" {
+					displayName = existing.Name
+				}
+			} else {
+				publishConversations()
+			}
 			writeJSON(w, map[string]any{
-				"conversation_id": convoID,
-				"name":            name,
+				"conversation_id": target.convoID,
+				"name":            displayName,
+				"source_platform": platform,
 			})
 			return
 		}
@@ -2318,9 +2707,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convResp, err := cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
-			Numbers: app.NewContactNumbers([]string{req.PhoneNumber}),
-		})
+		lookupCtx, cancelLookup := context.WithTimeout(r.Context(), client.WholeCallTimeout)
+		defer cancelLookup()
+		convResp, err := getOrCreateGoogleConversationWeb(lookupCtx, cli, rawRecipient)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2334,31 +2723,144 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convoID := conv.GetConversationID()
-		name := req.PhoneNumber
-		// Try to get a name from participants
+		convoID := strings.TrimSpace(conv.GetConversationID())
+		if convoID == "" {
+			httpError(w, fmt.Sprintf("Google Messages returned no conversation ID (status: %s)", convResp.GetStatus().String()), 502)
+			return
+		}
+		name := rawRecipient
+		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
+		hasProviderPeer := false
+		ambiguousPeer := false
+		// Match live Google ingest's exact wire-field precedence (raw ID.Number
+		// != "" before FormattedNumber) and fail closed on any ambiguous
+		// local-format non-self participant or whitespace ID so seeded keys
+		// always match live ingest without dropping the country code.
 		for _, p := range conv.GetParticipants() {
+			if p == nil {
+				continue
+			}
+			rawIDNumber := ""
+			if id := p.GetID(); id != nil {
+				rawIDNumber = id.GetNumber()
+			}
+			rawFormatted := p.GetFormattedNumber()
+			formatted := strings.TrimSpace(rawFormatted)
 			if !p.GetIsMe() {
-				if fn := p.GetFormattedNumber(); fn != "" {
-					name = fn
+				if formatted != "" {
+					name = formatted
 				}
-				if cn := p.GetFullName(); cn != "" {
+				if cn := strings.TrimSpace(p.GetFullName()); cn != "" {
 					name = cn
 				}
 			}
+			wireRaw := rawIDNumber
+			if wireRaw == "" {
+				wireRaw = rawFormatted
+			}
+			if wireRaw == "" {
+				if !p.GetIsMe() && conv.GetIsGroupChat() {
+					ambiguousPeer = true
+				}
+				continue
+			}
+			_, formattedIsE164 := canonicalGoogleE164(formatted)
+			canonical, ok := canonicalGoogleSeedNumber(wireRaw, !p.GetIsMe() && !formattedIsE164)
+			if !ok {
+				if !p.GetIsMe() {
+					ambiguousPeer = true
+				}
+				continue
+			}
+			if !p.GetIsMe() {
+				hasProviderPeer = true
+			}
+			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+				Raw:    canonical,
+				Name:   p.GetFullName(),
+				IsSelf: p.GetIsMe(),
+			})
+		}
+		// When Google returns no usable peer participants (and no ambiguous
+		// local-format peer), fall back to the caller's recipient only if it
+		// normalizes to canonical E.164. Caller fallback marks the seed
+		// incomplete so it can never reactivate a displaced binding.
+		hasPeerParticipant := hasProviderPeer
+		if !hasPeerParticipant && !ambiguousPeer {
+			if canonicalFallback, ok := canonicalGoogleE164(rawRecipient); ok {
+				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+					Raw:  canonicalFallback,
+					Name: name,
+				})
+				hasPeerParticipant = true
+			}
 		}
 
-		// Upsert into local DB so it shows in the sidebar
-		store.UpsertConversation(&db.Conversation{
+		if opts.V2Primary {
+			if opts.V2 == nil || opts.V2.V2Store == nil {
+				httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if ambiguousPeer || !hasPeerParticipant {
+				httpError(w, "Google Messages returned no verified participant identity", http.StatusBadGateway)
+				return
+			}
+			ensured, err := v2wire.EnsureConversationContext(r.Context(), opts.V2.V2Store, v2wire.ConversationSeed{
+				Platform:             "sms",
+				RemoteConversationID: convoID,
+				Title:                name,
+				IsGroup:              conv.GetIsGroupChat(),
+				RosterIncomplete:     !hasProviderPeer,
+				Participants:         seedParticipants,
+			})
+			if err != nil {
+				if errors.Is(err, sqlite.ErrConversationBindingConflict) {
+					httpError(w, "create conversation: "+err.Error(), http.StatusConflict)
+					return
+				}
+				httpError(w, "create conversation: "+err.Error(), 500)
+				return
+			}
+			publishConversations()
+			displayName := ensured.Title
+			if displayName == "" {
+				displayName = name
+			}
+			writeJSON(w, map[string]any{
+				"conversation_id": ensured.ConversationID,
+				"name":            displayName,
+				"source_platform": "sms",
+			})
+			return
+		}
+
+		// Insert into local DB only when absent so an existing thread outside
+		// a bounded lookup retains its participants, unread count, and recency.
+		inserted, err := store.InsertConversationIfAbsent(&db.Conversation{
 			ConversationID: convoID,
 			Name:           name,
+			IsGroup:        conv.GetIsGroupChat(),
+			Participants:   "[]",
 			LastMessageTS:  time.Now().UnixMilli(),
+			SourcePlatform: "sms",
 		})
-		publishConversations()
+		if err != nil {
+			httpError(w, "create conversation: "+err.Error(), 500)
+			return
+		}
+		displayName := name
+		if !inserted {
+			if existing, err := store.GetConversation(convoID); err == nil && existing != nil && existing.Name != "" {
+				displayName = existing.Name
+			}
+		} else {
+			publishConversations()
+		}
 
 		writeJSON(w, map[string]any{
 			"conversation_id": convoID,
-			"name":            name,
+			"name":            displayName,
+			"source_platform": "sms",
 		})
 	})
 
@@ -2382,7 +2884,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "mark read: "+err.Error(), 500)
 			return
 		}
-		if opts.V2 != nil {
+		// The legacy mirror is the legacy-primary dual-write seam, like the
+		// /api/v1 send split on V2Primary. A v2-primary UI sends v2
+		// conversation ids, which the mirror cannot resolve against the
+		// legacy store, and a legacy id for a thread the v2 store lacks
+		// would add a legacy-keyed conversation row to the primary store.
+		if opts.V2 != nil && !opts.V2Primary {
 			nowMS := time.Now().UnixMilli()
 			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, nowMS); err != nil {
 				logger.Warn().
@@ -2496,8 +3003,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		// Use the same send logic as /api/send
-		conv, err := cli.GM.GetConversation(draft.ConversationID)
+		// Perform read-only SIM lookup before taking the durable draft claim so
+		// a daemon exit during lookup cannot leave a stranded "sending" claim
+		// returning 409 indefinitely.
+		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2508,17 +3017,52 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		payload := app.BuildSendPayload(draft.ConversationID, req.Body, "", myParticipantID, simPayload)
-
+		// Use a stable tmp_-prefixed message ID independent of the internal
+		// claim namespace ("internal/draft/...", which caller-supplied
+		// /api/send idempotency keys cannot enter because '/' is rejected by
+		// normalizeSendIdempotencyKey) so incremental polling prunes the
+		// placeholder once Google's canonical echo arrives.
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
 			Msg("Sending draft message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+
+		// Claim the draft immediately before dispatch so a retry while a
+		// detached send is in flight (or after an ambiguous timeout) gets
+		// 409 Conflict instead of sending twice.
+		draftSendKey := "internal/draft/" + req.DraftID
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		if !handled || !proceed {
+			return
+		}
+		// Finish a committed draft send under a bounded detached context so a
+		// browser disconnect after relay acceptance still deletes the draft and
+		// records the outgoing message instead of leaving the draft retryable.
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, draft.ConversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, wireTmpID)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.GM.SendMessage(sendCtx, payload)
+		})
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			if app.IsGooglePreDispatchError(err) {
+				releaseIdempotentSend(draftSendKey)
+				httpError(w, "failed to prepare message send: "+err.Error(), 500)
+				return
+			}
+			authExpired := markGoogleAuthExpired(err)
+			if !authExpired {
 				recordGoogleSendError(err)
+			}
+			if authExpired {
+				releaseIdempotentSend(draftSendKey)
+			} else {
+				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -2527,7 +3071,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !success {
 			now := time.Now().UnixMilli()
 			_ = recordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: draft.ConversationID,
 				Body:           req.Body,
 				IsFromMe:       true,
@@ -2539,22 +3083,28 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
+			// Confirmed phone rejection means non-delivery is certain: release
+			// the claim so the user can retry after resolving the rejection.
+			releaseIdempotentSend(draftSendKey)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		now := time.Now().UnixMilli()
-		if err := recordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
+		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: draft.ConversationID,
 			Body:           req.Body,
 			IsFromMe:       true,
 			TimestampMS:    now,
 			Status:         "OUTGOING_SENDING",
-		}, req.DraftID); err != nil {
+		}, dispatch.WireTmpID, req.DraftID)
+		if err != nil {
+			completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
 			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
 			return
 		}
+		completeIdempotentSend(draftSendKey, resolvedMsgID, db.OutgoingSendStatusSent)
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		publishConversations()
@@ -2728,6 +3278,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishConversations()
 		publishMessages("")
 		writeJSON(w, map[string]string{"status": "ok"})
+	})
+
+	// /healthz is liveness only: it answers without the control token and
+	// says nothing beyond "a daemon is listening", which a 401 already says.
+	// Supervisors (the Docker healthcheck) probe it; anything that needs
+	// state reads /api/status with the token.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, "ok\n")
 	})
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -3082,16 +3642,19 @@ func isProtectedLocalPath(path string) bool {
 	return strings.HasPrefix(path, "/api/") || path == "/mcp" || strings.HasPrefix(path, "/mcp/")
 }
 
-// setSecurityHeaders adds defense-in-depth headers. The UI relies on
-// disciplined manual escaping against XSS; the CSP doesn't stop inline-
-// handler injection (the app uses inline scripts/handlers throughout) but
-// it does contain a missed sink's blast radius: scripts, fetches, images,
-// and media can't reach non-loopback origins, so message history can't be
-// exfiltrated to an attacker host. Fonts are the one external dependency.
+// setSecurityHeaders adds defense-in-depth headers. script-src allows only
+// same-origin files and the UI's one inline script, by hash (see csp.go): the
+// UI attaches every event handler from script, so injected markup cannot run
+// code even if an escaping bug lets it in. The rest of the policy contains a
+// missed sink's blast radius: fetches, images and media can't reach
+// non-loopback origins, so message history can't be exfiltrated to an
+// attacker host. Fonts are the one external dependency. style-src keeps
+// 'unsafe-inline' for the UI's style attributes; styles cannot run script.
 func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'self'; "+
-			"script-src 'self' 'unsafe-inline'; "+
+			scriptSrcDirective+"; "+
+			"script-src-attr 'none'; "+
 			"worker-src 'self'; "+
 			"manifest-src 'self'; "+
 			"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "+
@@ -3102,6 +3665,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 			"frame-src 'self' blob:; "+
 			"object-src 'none'; "+
 			"base-uri 'self'; "+
+			"form-action 'self'; "+
 			"frame-ancestors 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -3582,39 +4146,208 @@ func httpError(w http.ResponseWriter, msg string, code int) {
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func normalizeMIME(mimeType string) string {
-	m := strings.ToLower(strings.TrimSpace(mimeType))
-	if i := strings.IndexByte(m, ';'); i >= 0 {
-		m = strings.TrimSpace(m[:i])
+func setMediaSecurityHeaders(
+	w http.ResponseWriter,
+	cacheControl string,
+	contentType string,
+	disposition media.Disposition,
+	filename string,
+) {
+	safeType := media.NormalizeMIME(contentType)
+	if safeType == "" || !media.IsPassiveInlineMIME(safeType) {
+		safeType = "application/octet-stream"
+		disposition = media.DispositionForcedDownload
+	} else if disposition != media.DispositionInline {
+		disposition = media.DispositionForcedDownload
 	}
-	return m
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Content-Type", safeType)
+	w.Header().Set(
+		"Content-Disposition",
+		string(disposition)+`; filename="`+media.SanitizeFilename(filename)+`"`,
+	)
 }
 
-// sanitizeMediaFilename strips path components, control characters, and
-// header-breaking characters so a filename can be placed in a quoted
-// Content-Disposition value. Non-ASCII bytes are replaced to keep the header
-// well-formed; the result is never empty.
-func sanitizeMediaFilename(name string) string {
-	name = strings.TrimSpace(name)
-	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
-		name = name[i+1:]
+func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
+	if r == nil {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
+		_, _ = io.Copy(w, rs)
+		return
 	}
-	var b strings.Builder
-	for _, r := range name {
-		switch {
-		case r < 0x20 || r == 0x7f, r == '"' || r == '\\':
-			// drop
-		case r > 0x7f:
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
+	req := prepareMediaRangeRequest(r, rs, size)
+	http.ServeContent(w, req, "", time.Time{}, rs)
+}
+
+func prepareMediaRangeRequest(r *http.Request, rs io.ReadSeeker, size int64) *http.Request {
+	if r.Method == http.MethodHead {
+		if r.Header.Get("Range") == "" && len(r.Header.Values("Range")) == 0 {
+			return r
+		}
+		req := *r
+		req.Header = r.Header.Clone()
+		req.Header.Del("Range")
+		return &req
+	}
+	rangeHeader := r.Header.Get("Range")
+	if !strings.HasPrefix(rangeHeader, "bytes=") {
+		return r
+	}
+	parts := strings.Split(rangeHeader[len("bytes="):], ",")
+	hasZeroSuffix := false
+	for _, part := range parts {
+		if isZeroSuffixRange(part) {
+			hasZeroSuffix = true
+			break
 		}
 	}
-	out := strings.TrimSpace(b.String())
-	if out == "" {
-		return "attachment"
+	if !hasZeroSuffix {
+		return r
 	}
-	return out
+	if size < 0 {
+		if end, err := rs.Seek(0, io.SeekEnd); err == nil {
+			size = end
+			_, _ = rs.Seek(0, io.SeekStart)
+		}
+	}
+	if size < 0 {
+		return r
+	}
+	unsatisfiable := strconv.FormatInt(size, 10) + "-"
+	for i, part := range parts {
+		if isZeroSuffixRange(part) {
+			parts[i] = unsatisfiable
+		}
+	}
+	req := *r
+	req.Header = r.Header.Clone()
+	req.Header.Set("Range", "bytes="+strings.Join(parts, ","))
+	return &req
+}
+
+func isZeroSuffixRange(part string) bool {
+	trimmed := strings.Trim(part, " \t")
+	if len(trimmed) < 2 || trimmed[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func requestForcesDownload(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.TrimSpace(r.URL.Query().Get("download"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func extensionForMediaMIME(mimeType string) string {
+	switch media.NormalizeMIME(mimeType) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
+	case "image/avif":
+		return ".avif"
+	case "image/bmp":
+		return ".bmp"
+	case "image/tiff":
+		return ".tiff"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "video/webm":
+		return ".webm"
+	case "video/3gpp":
+		return ".3gp"
+	case "video/x-matroska":
+		return ".mkv"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/aac":
+		return ".aac"
+	case "audio/mp4", "audio/m4a":
+		return ".m4a"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/amr":
+		return ".amr"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	}
+	m := media.NormalizeMIME(mimeType)
+	switch {
+	case strings.HasPrefix(m, "image/"):
+		return ".img"
+	case strings.HasPrefix(m, "video/"):
+		return ".video"
+	case strings.HasPrefix(m, "audio/"):
+		return ".audio"
+	case m == "application/pdf":
+		return ".pdf"
+	case m == "text/plain":
+		return ".txt"
+	default:
+		return ""
+	}
+}
+
+func defaultDownloadFilename(contentType string) string {
+	m := media.NormalizeMIME(contentType)
+	if m == "" || !media.IsPassiveInlineMIME(m) {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(m, "image/"):
+		return "image" + extensionForMediaMIME(m)
+	case strings.HasPrefix(m, "video/"):
+		return "video" + extensionForMediaMIME(m)
+	case strings.HasPrefix(m, "audio/"):
+		return "audio" + extensionForMediaMIME(m)
+	case m == "application/pdf":
+		return "document.pdf"
+	case m == "text/plain":
+		return "attachment.txt"
+	default:
+		return ""
+	}
+}
+
+func resolveDownloadDisposition(
+	r *http.Request,
+	contentType string,
+	disposition media.Disposition,
+	filename string,
+) (media.Disposition, string) {
+	if !requestForcesDownload(r) {
+		return disposition, filename
+	}
+	resolvedName := strings.TrimSpace(filename)
+	if resolvedName == "" || resolvedName == "attachment" {
+		if fallback := defaultDownloadFilename(contentType); fallback != "" {
+			resolvedName = fallback
+		}
+	}
+	return media.DispositionForcedDownload, resolvedName
 }
 
 // writeMediaResponse serves attachment bytes so a sender-controlled file cannot
@@ -3623,27 +4356,11 @@ func sanitizeMediaFilename(name string) string {
 // else — HTML, SVG, XML, unknown — is forced to an inert octet-stream download.
 // nosniff, a sandbox CSP, and same-origin CORP apply to every media response as
 // defense in depth. This is the single choke point for /api/media/ serving.
-func writeMediaResponse(w http.ResponseWriter, data []byte, filename, declaredMIME string) {
-	resolved := normalizeMIME(declaredMIME)
-	if resolved == "" {
-		resolved = "application/octet-stream"
-	}
-	inline := media.ServingDisposition(resolved, data) == media.DispositionInline
-
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
-	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-
-	safe := sanitizeMediaFilename(filename)
-	if inline {
-		w.Header().Set("Content-Type", resolved)
-		w.Header().Set("Content-Disposition", `inline; filename="`+safe+`"`)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+safe+`"`)
-	}
-	_, _ = w.Write(data)
+func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
+	contentType, disposition := media.ResolveServing(declaredMIME, data)
+	disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
+	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
+	serveMediaReadSeeker(w, r, bytes.NewReader(data), int64(len(data)))
 }
 
 // parseBoundedMultipartForm caps the request body before parsing a multipart
@@ -3698,7 +4415,7 @@ func readFormFile(w http.ResponseWriter, r *http.Request, field string) (data []
 func normalizeInternationalNumber(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "+") {
-		return "", errors.New("include the country code, e.g. +14155551234")
+		return "", errors.New("include the country code, e.g. +14155550105")
 	}
 	var digits strings.Builder
 	for _, r := range trimmed[1:] {
@@ -3712,9 +4429,177 @@ func normalizeInternationalNumber(raw string) (string, error) {
 	}
 	number := digits.String()
 	if len(number) < 8 || len(number) > 15 {
-		return "", errors.New("include the country code, e.g. +14155551234")
+		return "", errors.New("include the country code, e.g. +14155550105")
 	}
 	return "+" + number, nil
+}
+
+// canonicalGoogleE164 validates an international E.164 number (7-15 digits
+// after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
+func canonicalGoogleE164(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "+") {
+		return "", false
+	}
+	var digits strings.Builder
+	for _, r := range trimmed[1:] {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		default:
+			return "", false
+		}
+	}
+	if digits.Len() < 7 || digits.Len() > 15 {
+		return "", false
+	}
+	return "+" + digits.String(), true
+}
+
+// canonicalGoogleSeedNumber accepts unambiguous canonical Google wire
+// addresses (E.164 phone numbers, emails, or short codes <= 6 digits when no
+// conflicting international FormattedNumber is present). Local-format phone
+// strings lacking a country code (e.g. "555-0104" or a 4-digit national number
+// alongside an E.164 FormattedNumber) return false so v2-primary fails closed.
+func canonicalGoogleSeedNumber(raw string, allowShortCode bool) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if canonical, ok := canonicalGoogleE164(trimmed); ok {
+		return canonical, true
+	}
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), true
+	}
+	if allowShortCode {
+		var digits strings.Builder
+		allDigits := true
+		for _, r := range trimmed {
+			if r >= '0' && r <= '9' {
+				digits.WriteRune(r)
+			} else {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits && digits.Len() > 0 && digits.Len() <= 6 {
+			return digits.String(), true
+		}
+	}
+	return "", false
+}
+
+type localNewConversationTarget struct {
+	convoID      string
+	peerRaw      string
+	lookupNumber string
+	defaultName  string
+	isGroup      bool
+}
+
+func resolveLocalNewConversationTarget(platform, rawRecipient string) (localNewConversationTarget, error) {
+	raw := strings.TrimSpace(rawRecipient)
+	if raw == "" {
+		return localNewConversationTarget{}, errors.New("phone_number is required")
+	}
+	switch platform {
+	case "whatsapp":
+		stripped := strings.TrimSpace(strings.TrimPrefix(raw, "whatsapp:"))
+		if stripped == "" {
+			return localNewConversationTarget{}, errors.New("whatsapp recipient is required")
+		}
+		if strings.Contains(stripped, "@") {
+			normalized := v2wire.NormalizeWhatsAppSeedPeer(stripped)
+			if strings.HasPrefix(normalized, "+") {
+				number, err := normalizeInternationalNumber(normalized)
+				if err != nil {
+					return localNewConversationTarget{}, err
+				}
+				jid := strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+				return localNewConversationTarget{
+					convoID:      "whatsapp:" + jid,
+					peerRaw:      number,
+					lookupNumber: number,
+					defaultName:  number,
+				}, nil
+			}
+			lower := strings.ToLower(normalized)
+			if strings.HasSuffix(lower, "@g.us") {
+				return localNewConversationTarget{
+					convoID:     "whatsapp:" + lower,
+					defaultName: lower,
+					isGroup:     true,
+				}, nil
+			}
+			if strings.HasSuffix(lower, "@lid") {
+				return localNewConversationTarget{
+					convoID:     "whatsapp:" + lower,
+					peerRaw:     lower,
+					defaultName: lower,
+				}, nil
+			}
+			return localNewConversationTarget{}, fmt.Errorf("unsupported WhatsApp recipient %q", raw)
+		}
+		number, err := normalizeInternationalNumber(stripped)
+		if err != nil {
+			return localNewConversationTarget{}, err
+		}
+		jid := strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+		return localNewConversationTarget{
+			convoID:      "whatsapp:" + jid,
+			peerRaw:      number,
+			lookupNumber: number,
+			defaultName:  number,
+		}, nil
+	case "signal":
+		switch {
+		case strings.HasPrefix(raw, "signal-group:"):
+			groupID := strings.TrimSpace(strings.TrimPrefix(raw, "signal-group:"))
+			if groupID == "" {
+				return localNewConversationTarget{}, errors.New("signal group id is required")
+			}
+			return localNewConversationTarget{
+				convoID:     "signal-group:" + groupID,
+				defaultName: groupID,
+				isGroup:     true,
+			}, nil
+		case strings.HasPrefix(raw, "group:"):
+			groupID := strings.TrimSpace(strings.TrimPrefix(raw, "group:"))
+			if groupID == "" {
+				return localNewConversationTarget{}, errors.New("signal group id is required")
+			}
+			return localNewConversationTarget{
+				convoID:     "signal-group:" + groupID,
+				defaultName: groupID,
+				isGroup:     true,
+			}, nil
+		}
+		address := strings.TrimSpace(strings.TrimPrefix(raw, "signal:"))
+		if address == "" {
+			return localNewConversationTarget{}, errors.New("signal recipient is required")
+		}
+		if key, err := v2keys.IdentityKey("", "signal", address); err == nil && key.Kind == "signal_aci" {
+			return localNewConversationTarget{
+				convoID:     "signal:" + key.Canonical,
+				peerRaw:     key.Canonical,
+				defaultName: key.Canonical,
+			}, nil
+		}
+		number, err := normalizeInternationalNumber(address)
+		if err != nil {
+			return localNewConversationTarget{}, err
+		}
+		return localNewConversationTarget{
+			convoID:      "signal:" + number,
+			peerRaw:      number,
+			lookupNumber: number,
+			defaultName:  number,
+		}, nil
+	default:
+		return localNewConversationTarget{}, fmt.Errorf("unsupported platform: %s", platform)
+	}
 }
 
 // contactNameForNumber resolves a display name for a number from the contacts
@@ -3801,7 +4686,7 @@ func isGoogleNetworkError(err error) bool {
 
 // normalizeContactKey returns a stable dedup key for a contact entry. We
 // fold names case-insensitively and reduce phone numbers to digits-only so
-// that "+1 (650) 555-1234", "16505551234", and "650-555-1234" all collide.
+// that "+1 (650) 555-0116", "16505550116", and "650-555-0116" all collide.
 func normalizeContactKey(name, number string) string {
 	digits := make([]byte, 0, len(number))
 	for i := 0; i < len(number); i++ {
@@ -3925,6 +4810,7 @@ func addProjectionLag(
 		return
 	}
 	legacyLatest := map[string]int64{}
+	legacyLatestRecv := map[string]int64{}
 	for _, st := range legacyStats {
 		key := keyFor[st.Platform]
 		if key == "" {
@@ -3933,34 +4819,65 @@ func addProjectionLag(
 		if st.LatestMS > legacyLatest[key] {
 			legacyLatest[key] = st.LatestMS
 		}
+		if st.LatestRecvMS > legacyLatestRecv[key] {
+			legacyLatestRecv[key] = st.LatestRecvMS
+		}
 	}
+	nowMS := time.Now().UnixMilli()
 	stalled := false
 	for key, latest := range legacyLatest {
+		latestRecv := legacyLatestRecv[key]
 		entry, ok := out[key].(map[string]any)
 		if !ok {
 			// The read source has no rows at all for a platform the legacy store
 			// does have — the most severe form of the stall, so surface it rather
 			// than dropping it.
-			if latest > 0 {
+			lag := latest
+			if latestRecv > lag {
+				lag = latestRecv
+			}
+			if lag > 0 {
 				out[key] = map[string]any{
-					"latest_ms":          int64(0),
-					"latest_received_ms": int64(0),
-					"behind_days":        0,
-					"stale":              false,
-					"legacy_latest_ms":   latest,
-					"projection_lag_ms":  latest,
-					"projection_stalled": true,
+					"latest_ms":                 int64(0),
+					"latest_received_ms":        int64(0),
+					"behind_days":               0,
+					"stale":                     false,
+					"legacy_latest_ms":          latest,
+					"legacy_latest_received_ms": latestRecv,
+					"projection_lag_ms":         lag,
+					"projection_stalled":        true,
 				}
 				stalled = true
 			}
 			continue
 		}
 		readsLatest, _ := entry["latest_ms"].(int64)
+		readsLatestRecv, _ := entry["latest_received_ms"].(int64)
 		lag := latest - readsLatest
 		if lag < 0 {
 			lag = 0
 		}
+		// Compare inbound recency independently so an outgoing or failed local
+		// outbox message in v2 cannot mask a stalled inbound projection. When
+		// v2 has outgoing rows but no inbound rows yet (readsLatestRecv == 0),
+		// measure how long the legacy inbound message has gone unprojected
+		// rather than subtracting the zero sentinel and reporting decades of lag.
+		if latestRecv > 0 {
+			var recvLag int64
+			if readsLatestRecv > 0 {
+				recvLag = latestRecv - readsLatestRecv
+			} else {
+				recvLag = nowMS - latestRecv
+			}
+			if recvLag < 0 {
+				recvLag = 0
+			}
+			if recvLag > lag {
+				lag = recvLag
+			}
+		}
 		entry["legacy_latest_ms"] = latest
+		entry["legacy_latest_received_ms"] = latestRecv
 		entry["projection_lag_ms"] = lag
 		entry["projection_stalled"] = lag > projectionLagFloorMS
 		if lag > projectionLagFloorMS {

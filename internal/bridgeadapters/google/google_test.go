@@ -870,7 +870,7 @@ func (f *fakeTransport) SetEventHandler(handler libgm.EventHandler) {
 	f.mu.Unlock()
 }
 
-func (f *fakeTransport) Connect() error { return f.connectErr }
+func (f *fakeTransport) Connect(_ context.Context) error { return f.connectErr }
 
 func (f *fakeTransport) Disconnect() {
 	f.mu.Lock()
@@ -878,12 +878,27 @@ func (f *fakeTransport) Disconnect() {
 	f.mu.Unlock()
 }
 
-func (f *fakeTransport) NotifyDittoActivity() (<-chan *libgm.IncomingRPCMessage, error) {
+func (f *fakeTransport) Probe(ctx context.Context) error {
 	f.mu.Lock()
 	f.probes++
 	response, err := f.probeResponse, f.probeErr
 	f.mu.Unlock()
-	return response, err
+	if err != nil {
+		return err
+	}
+	if response == nil {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	select {
+	case _, ok := <-response:
+		if !ok {
+			return libgm.ErrConnectionClosed
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (f *fakeTransport) emit(event any) {

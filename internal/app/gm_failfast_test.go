@@ -11,12 +11,13 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"github.com/maxghenis/openmessage/internal/client"
 )
 
 func unanswered(reason error) error {
-	return &libgm.UnansweredRequestError{Action: gmproto.ActionType_LIST_MESSAGES, Reason: reason}
+	return fmt.Errorf("unanswered request: %w", reason)
 }
 
 // scriptedGMClient returns the next scripted error from every method and
@@ -250,7 +251,7 @@ func TestEveryCatchUpFailsFast(t *testing.T) {
 	catchUp.finish()
 
 	a.gmClient = nil
-	a.Client = &client.Client{GM: libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop())}
+	a.Client = &client.Client{GM: libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop(), exhttp.ClientSettings{})}
 	catchUp = a.beginGoogleCatchUp("test")
 	if catchUp == nil {
 		t.Fatal("no catch-up for a connected libgm client")

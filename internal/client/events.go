@@ -151,11 +151,6 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 	body := ExtractMessageBody(msg)
 	senderName, senderNumber := ExtractSenderInfo(msg)
 
-	status := "unknown"
-	if ms := msg.GetMessageStatus(); ms != nil {
-		status = ms.GetStatus().String()
-	}
-
 	dbMsg := &db.Message{
 		MessageID:      msg.GetMessageID(),
 		ConversationID: msg.GetConversationID(),
@@ -163,7 +158,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		SenderNumber:   senderNumber,
 		Body:           body,
 		TimestampMS:    msg.GetTimestamp() / 1000, // proto timestamp is microseconds
-		Status:         status,
+		Status:         MessageStatusString(msg),
 		IsFromMe:       MessageIsFromMe(msg),
 	}
 
@@ -204,25 +199,9 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	if err := h.Store.UpsertMessage(dbMsg); err != nil {
+	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
-	}
-	// Only real content advances inbox recency. A contentless stub (e.g. an
-	// emoji reaction made in a group that arrives as an empty message in the
-	// reactor's 1:1 thread) must not float that conversation to the top.
-	if err := h.Store.AdvanceConversationRecency(dbMsg); err != nil {
-		h.Logger.Warn().Err(err).Str("conv_id", dbMsg.ConversationID).Msg("Failed to update conversation timestamp from message")
-	}
-
-	// When our sent message echoes back with a real server ID, clean up the
-	// exact tmp_ placeholder we stored at send time to avoid duplicates.
-	if dbMsg.IsFromMe {
-		if tmpID := msg.GetTmpID(); tmpID != "" && tmpID != dbMsg.MessageID {
-			if err := h.Store.DeleteMessageByID(tmpID); err == nil {
-				h.Logger.Debug().Str("tmp_id", tmpID).Str("conv_id", dbMsg.ConversationID).Msg("Cleaned up tmp message")
-			}
-		}
 	}
 
 	h.Logger.Debug().
@@ -246,6 +225,30 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 	if h.OnConversationsChange != nil {
 		h.OnConversationsChange()
 	}
+}
+
+// StoreAndReconcileGoogleMessage atomically upserts dbMsg, optionally advances
+// conversation recency, and reconciles any matching Google tmp_ placeholder in
+// the same SQLite transaction.
+func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) error {
+	if store == nil || dbMsg == nil {
+		return nil
+	}
+	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
+	if err != nil {
+		return err
+	}
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	switch {
+	case res.MatchedFallback && len(res.DeletedPlaceholderIDs) > 0:
+		logger.Debug().Str("tmp_id", res.DeletedPlaceholderIDs[0]).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Cleaned up unmatched tmp placeholder by content")
+	case len(res.DeletedPlaceholderIDs) > 0 || res.MatchedAlias:
+		logger.Debug().Str("tmp_id", wireTmpID).Str("conv_id", dbMsg.ConversationID).Msg("Cleaned up tmp message")
+	}
+	if res.RestoredPlaceholderID != "" {
+		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
+	}
+	return nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
@@ -332,8 +335,12 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	if conversationID == "" {
 		return
 	}
-	senderNumber := strings.TrimSpace(evt.GetUser().GetNumber())
-	senderName := h.typingSenderName(conversationID, senderNumber)
+	senderNumber := evt.GetUser().GetNumber()
+	senderName, isMe := h.typingSender(conversationID, senderNumber)
+	if isMe {
+		return
+	}
+	senderNumber = strings.TrimSpace(senderNumber)
 	typing := evt.GetType() == gmproto.TypingTypes_STARTED_TYPING
 	h.Logger.Debug().
 		Str("conv_id", conversationID).
@@ -343,10 +350,10 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	h.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
-func (h *EventHandler) typingSenderName(conversationID, senderNumber string) string {
+func (h *EventHandler) typingSender(conversationID, senderNumber string) (name string, isMe bool) {
 	conv, err := h.Store.GetConversation(conversationID)
 	if err != nil || conv == nil {
-		return ""
+		return "", false
 	}
 
 	type participant struct {
@@ -358,19 +365,16 @@ func (h *EventHandler) typingSenderName(conversationID, senderNumber string) str
 	if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
 		normalizedSender := normalizeTypingParticipant(senderNumber)
 		for _, participant := range participants {
-			if participant.IsMe {
-				continue
-			}
 			if normalizedSender != "" && normalizeTypingParticipant(participant.Number) == normalizedSender {
-				return strings.TrimSpace(participant.Name)
+				return strings.TrimSpace(participant.Name), participant.IsMe
 			}
 		}
 	}
 
 	if !conv.IsGroup {
-		return strings.TrimSpace(conv.Name)
+		return strings.TrimSpace(conv.Name), false
 	}
-	return ""
+	return "", false
 }
 
 func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bool {
@@ -387,13 +391,11 @@ func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bo
 	return body != "" && strings.HasSuffix(body, "from phone")
 }
 
+// Keep the international prefix distinct from a national number with the same digits.
+var typingNumberFormat = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "")
+
 func normalizeTypingParticipant(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	replacer := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "")
-	return replacer.Replace(value)
+	return typingNumberFormat.Replace(strings.TrimSpace(value))
 }
 
 func (h *EventHandler) handleAuthRefresh() {

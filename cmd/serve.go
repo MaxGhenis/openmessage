@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -192,7 +191,32 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 	transports := opts.transportsEnabled()
 
-	v2Mode, err := resolveV2RuntimeMode(isDemo, app.DefaultDataDir())
+	dataDir := app.DefaultDataDir()
+	// Demo gets a private temporary store. Every shared-store daemon must
+	// hold the instance lock before opening either database and through cleanup.
+	if !isDemo {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			return fmt.Errorf("secure data dir: %w", err)
+		}
+		lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
+			PID:       os.Getpid(),
+			Process:   "openmessage serve",
+			StartedAt: time.Now().UTC().Format(time.RFC3339),
+			BuildID:   buildVersion,
+		})
+		if errors.Is(err, errInstanceLockHeld) {
+			return fmt.Errorf("OpenMessage state is in use. Stop the other backend or wait for maintenance to finish: %w", err)
+		}
+		if err != nil {
+			return fmt.Errorf("acquire OpenMessage instance lock: %w", err)
+		}
+		defer lock.Close()
+	}
+
+	v2Mode, err := resolveV2RuntimeMode(isDemo, dataDir)
 	if err != nil {
 		return err
 	}
@@ -239,11 +263,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		publishOverallStatus()
 	}
 	identityName := app.LocalIdentityName()
-	macNotifier := notify.NewMacOSNotifier(logger, macOSNotificationsEnabled(interactiveTerminal), baseURL, a.Store, identityName)
-	if macNotifier.Enabled() {
-		logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
-	}
-	a.OnIncomingMessage = macNotifier.NotifyIncomingMessage
+	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
 
 	var googleLifecycle *googleadapter.Adapter
 	var googleSupervisor *bridge.Supervisor
@@ -512,77 +532,87 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			Msg("V2 stack enabled")
 	}
 
-	// Sync WhatsApp and iMessage periodically (every 30s, incremental)
-	lastImportErr := map[string]string{}
-	syncLocalPlatforms := func() {
-		if app.Sandboxed() || isDemo {
-			return
-		}
-		changed := false
-		syncPlatform := func(platform, successMsg string, importFromDB func(*db.Store) (*importer.ImportResult, error)) {
-			result, err := importFromDB(a.Store)
-			if err != nil {
-				logSyncError(logger, lastImportErr, platform, err)
-				return
+	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
+	// incremental), plus Signal Desktop's belt-and-suspenders 30m full rescan.
+	// Both respect OPENMESSAGES_DISABLE_LOCAL_IMPORT, sandbox mode, and demo mode.
+	imessageSync := &imessageSyncScheduler{}
+	localImports := &localImportRunner{
+		policy:           app.LocalImportPolicyFromEnv(),
+		sandboxed:        app.Sandboxed(),
+		isDemo:           isDemo,
+		logger:           logger,
+		lastImportErr:    map[string]string{},
+		usesWhatsAppLive: a.UsesWhatsAppLiveBridge,
+		signalAccount: func() (string, bool) {
+			status := a.SignalStatus()
+			return status.Account, status.Paired
+		},
+		iMessageSupported: iMessageSyncSupported,
+		importWhatsApp: func() (*importer.ImportResult, error) {
+			return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(a.Store)
+		},
+		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
+			return (&importer.SignalDesktop{
+				MyName:    identityName,
+				MyAddress: account,
+			}).ImportFromDB(a.Store)
+		},
+		importSignalFull: func(account string) (*importer.ImportResult, error) {
+			return (&importer.SignalDesktop{
+				MyName:    strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
+				MyAddress: account,
+				SinceMS:   -1, // explicit full scan, ignore incremental window
+			}).ImportFromDB(a.Store)
+		},
+		importIMessage: func() (*importer.ImportResult, error) {
+			incremental := imessageSync.shouldUseIncremental()
+			result, err := (&importer.IMessage{
+				MyName:      identityName,
+				Incremental: incremental,
+			}).ImportFromDB(a.Store)
+			if err == nil && !incremental {
+				imessageSync.recordFullSync()
 			}
-			if result.MessagesImported == 0 {
-				return
-			}
-
-			lastImportErr[platform] = ""
-			changed = true
-			logger.Info().
-				Int("messages", result.MessagesImported).
-				Int("conversations", result.ConversationsCreated).
-				Msg(successMsg)
-		}
-
-		if !a.UsesWhatsAppLiveBridge() {
-			syncPlatform("whatsapp", "WhatsApp sync complete", func(store *db.Store) (*importer.ImportResult, error) {
-				return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(store)
-			})
-		}
-		if signalStatus := a.SignalStatus(); signalStatus.Paired {
-			syncPlatform("signal", "Signal desktop sync complete", func(store *db.Store) (*importer.ImportResult, error) {
-				return (&importer.SignalDesktop{
-					MyName:    identityName,
-					MyAddress: signalStatus.Account,
-				}).ImportFromDB(store)
-			})
-		}
-		if iMessageSyncSupported() {
-			syncPlatform("imessage", "iMessage sync complete", func(store *db.Store) (*importer.ImportResult, error) {
-				return (&importer.IMessage{MyName: identityName}).ImportFromDB(store)
-			})
-		}
-		if changed {
+			return result, err
+		},
+		publish: func() {
 			events.PublishConversations()
 			events.PublishMessages("")
-		}
+		},
 	}
+
+	localImportCtx, stopLocalImports := context.WithCancel(context.Background())
+	var localImportWG sync.WaitGroup
+	defer func() {
+		stopLocalImports()
+		if !waitForWaitGroup(&localImportWG, localImportStopTimeout) {
+			logger.Warn().Msg("Timed out waiting for local import loops to stop; continuing shutdown")
+		}
+	}()
 
 	// Run once immediately, then every 30 seconds. Each tick is wrapped in a
 	// recover() so a panic from one bad row (corrupt iMessage chat.db entry,
 	// nil map in an importer, etc.) can't take down the entire backend — we
 	// just log, skip this tick, and try again next interval.
-	safeSync := func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logger.Error().
-					Interface("panic", r).
-					Bytes("stack", debug.Stack()).
-					Msg("local platform sync panicked; skipping this tick")
-			}
-		}()
-		syncLocalPlatforms()
-	}
-	if transports {
+	if transports && localImports.shouldStartIncremental() {
+		localImportWG.Add(1)
 		go func() {
-			safeSync()
+			defer localImportWG.Done()
+			select {
+			case <-localImportCtx.Done():
+				return
+			default:
+			}
+			localImports.safeSyncIncremental()
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
-				safeSync()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncIncremental()
+				}
 			}
 		}()
 	}
@@ -594,47 +624,47 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// out-of-window losses depend on this wider sweep. 30 minutes balances
 	// recovery lag against the cost of a full scan (~1–2s on a typical
 	// archive of a few thousand rows).
-	safeFullSignalSync := func() {
+	if !isDemo && transports {
+		// Cancelled and joined before a.Close and instance-lock release
+		// (deferred calls run LIFO), so no pass stays open past shutdown.
+		// ReclaimFreePages returns only after its transaction has rolled
+		// back (and, with this driver, its maintenance connection has
+		// closed), so the join also waits out a pass that the cancel
+		// interrupts mid-transaction.
+		reclaimCtx, cancelReclaim := context.WithCancel(context.Background())
+		reclaimDone := make(chan struct{})
 		defer func() {
-			if r := recover(); r != nil {
-				logger.Error().
-					Interface("panic", r).
-					Bytes("stack", debug.Stack()).
-					Msg("periodic Signal full rescan panicked; will retry next interval")
-			}
+			cancelReclaim()
+			<-reclaimDone
 		}()
-		if !a.SignalStatus().Paired {
-			return
-		}
-		identityName := strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME"))
-		imp := &importer.SignalDesktop{
-			MyName:    identityName,
-			MyAddress: a.SignalStatus().Account,
-			SinceMS:   -1, // explicit full scan, ignore incremental window
-		}
-		result, err := imp.ImportFromDB(a.Store)
-		if err != nil {
-			logger.Debug().Err(err).Msg("Periodic Signal full rescan failed")
-			return
-		}
-		if result.MessagesImported > 0 {
-			logger.Info().
-				Int("recovered", result.MessagesImported).
-				Msg("Periodic Signal full rescan recovered drifted messages")
-			events.PublishConversations()
-			events.PublishMessages("")
-		}
-	}
-	if transports {
 		go func() {
+			defer close(reclaimDone)
+			newLegacyFreePageReclaimer(a.Store, logger).run(reclaimCtx, legacyReclaimFirstDelay, legacyReclaimInterval)
+		}()
+	}
+	if transports && localImports.shouldStartSignalFull() {
+		localImportWG.Add(1)
+		go func() {
+			defer localImportWG.Done()
 			// First full rescan 2 minutes after startup so a crash-restart
 			// cycle doesn't hammer the DB immediately, then every 30 minutes.
-			time.Sleep(2 * time.Minute)
-			safeFullSignalSync()
+			timer := time.NewTimer(2 * time.Minute)
+			select {
+			case <-localImportCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			localImports.safeSyncSignalFull()
 			ticker := time.NewTicker(30 * time.Minute)
 			defer ticker.Stop()
-			for range ticker.C {
-				safeFullSignalSync()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncSignalFull()
+				}
 			}
 		}()
 	}
@@ -766,25 +796,33 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SignalQRCode: func() (any, error) {
 					return a.SignalQRCode()
 				},
-				SendWhatsAppText:      a.SendWhatsAppText,
-				SendWhatsAppReaction:  a.SendWhatsAppReaction,
-				SendSignalText:        a.SendSignalText,
-				SendSignalMedia:       a.SendSignalMedia,
-				SendSignalReaction:    a.SendSignalReaction,
-				SendWhatsAppMedia:     a.SendWhatsAppMedia,
-				WhatsAppAvatar:        a.WhatsAppAvatar,
-				DownloadWhatsAppMedia: a.DownloadWhatsAppMedia,
-				DownloadSignalMedia:   a.DownloadSignalMedia,
-				StartDeepBackfill:     a.StartDeepBackfill,
-				StartWindowBackfill:   a.StartGoogleWindowBackfill,
-				BackfillStatus:        func() any { return a.GetBackfillProgress() },
-				BackfillPhone:         a.BackfillConversationByPhone,
-				SyncGoogleContacts:    a.SyncGoogleContacts,
+				SendWhatsAppText:                    a.SendWhatsAppText,
+				EditWhatsAppMessage:                 a.EditWhatsAppMessage,
+				SendWhatsAppReaction:                a.SendWhatsAppReaction,
+				SendSignalText:                      a.SendSignalText,
+				EditSignalMessage:                   a.EditSignalMessage,
+				SendSignalMedia:                     a.SendSignalMedia,
+				SendSignalReaction:                  a.SendSignalReaction,
+				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
+				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
+				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
+				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
+				WhatsAppAvatar:                      a.WhatsAppAvatar,
+				DownloadWhatsAppMedia:               a.DownloadWhatsAppMedia,
+				DownloadSignalMedia:                 a.DownloadSignalMedia,
+				StartDeepBackfill:                   a.StartDeepBackfill,
+				StartWindowBackfill:                 a.StartGoogleWindowBackfill,
+				BackfillStatus:                      func() any { return a.GetBackfillProgress() },
+				BackfillPhone:                       a.BackfillConversationByPhone,
+				SyncGoogleContacts:                  a.SyncGoogleContacts,
 			})
 		} else {
 			httpHandler = web.ProtectLocalControl(controlAuth.Handler(mcpHTTPHandler))
 		}
 
+		if !isLoopbackListenHost(host) {
+			logger.Warn().Str("addr", listenAddr).Msg("Listening beyond loopback: every API and MCP request needs the control token, and the web UI needs a loopback Host, so reach it through a loopback port forward")
+		}
 		ln, err := net.Listen("tcp", listenAddr)
 		if err != nil {
 			return fmt.Errorf("listen on %s: %w", listenAddr, err)
@@ -824,7 +862,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 
 	// Send anonymous heartbeat (opt-in only, off by default).
 	// Enable with `OPENMESSAGE_TELEMETRY=1`. Skipped in demo mode and in
-	// transportless processes (one heartbeat per install, not per client).
+	// transportless processes (at most one best-effort attempt per daemon
+	// launch that gets this far, not per MCP client process). The stdio-only
+	// shape never gets here: with --transports it returned at ServeStdio above.
 	if !isDemo && transports && os.Getenv("OPENMESSAGE_TELEMETRY") == "1" {
 		go func() {
 			tc := telemetry.New(app.DefaultDataDir(), buildVersion, true)
@@ -845,6 +885,26 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 // clientProbeTimeout bounds the startup daemon probe in MCP client mode so a
 // hung daemon cannot stall MCP initialization.
 const clientProbeTimeout = 3 * time.Second
+
+// localImportStopTimeout bounds RunServe shutdown waiting for active local
+// import loops so a slow or hung external DB import cannot wedge exit.
+const localImportStopTimeout = 3 * time.Second
+
+func waitForWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
 
 // runServeMCPClient serves the MCP-stdio-only shape as a transportless client
 // of the running OpenMessage daemon. It never starts transport supervisors,
@@ -972,6 +1032,17 @@ func initializeWhatsAppForServe(
 		return nil, false
 	}
 	return whatsappBridge, true
+}
+
+// isLoopbackListenHost reports whether OPENMESSAGES_HOST binds only this
+// machine's loopback interface.
+func isLoopbackListenHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func newMCPHTTPHandler(mcpSrv *mcpserver.MCPServer, baseURL string) http.Handler {
@@ -1102,9 +1173,10 @@ const googleCookieRefreshTimeout = 20 * time.Second
 
 // canRefreshGoogleCookies reports whether an expired Google session can be
 // recovered automatically — either via a configured external refresh script or
-// the built-in native refresh (macOS with a Chrome profile). When neither is
-// available, the adapter classifies auth expiry as a blocked condition and the
-// existing needs_repair status prompts a manual re-pair instead of spinning.
+// the built-in native refresh (macOS or Linux with a Chrome profile). When
+// neither is available, the adapter classifies auth expiry as a blocked
+// condition and the existing needs_repair status prompts a manual re-pair
+// instead of spinning.
 func canRefreshGoogleCookies() bool {
 	if strings.TrimSpace(os.Getenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT")) != "" {
 		return true
@@ -1124,12 +1196,20 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 			return fmt.Errorf("refresh script unavailable at %s: %w", script, err)
 		}
 		cmd := exec.CommandContext(ctx, script, "--quiet", "--no-backup")
-		cmd.Env = os.Environ()
-		output, err := cmd.CombinedOutput()
-		if ctx.Err() != nil {
-			return fmt.Errorf("refresh Google cookies timed out after %s", googleCookieRefreshTimeout)
+		cmd.WaitDelay = 500 * time.Millisecond
+		env := os.Environ()
+		if sessionPath != "" {
+			env = withEnvOverride(env, "OPENMESSAGE_SESSION_PATH", sessionPath)
 		}
+		cmd.Env = env
+		output, err := cmd.CombinedOutput()
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.DeadlineExceeded) {
+					return fmt.Errorf("refresh Google cookies timed out after %s: %w", googleCookieRefreshTimeout, ctxErr)
+				}
+				return fmt.Errorf("refresh Google cookies: %w", ctxErr)
+			}
 			detail := strings.TrimSpace(string(output))
 			if detail == "" {
 				return fmt.Errorf("refresh Google cookies: %w", err)
@@ -1144,8 +1224,11 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 	}
 	stats, err := googlecookies.RefreshWithStats(ctx, googlecookies.DefaultChromeProfile(), sessionPath)
 	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("refresh Google cookies timed out after %s", googleCookieRefreshTimeout)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return fmt.Errorf("refresh Google cookies timed out after %s: %w", googleCookieRefreshTimeout, ctxErr)
+			}
+			return fmt.Errorf("refresh Google cookies: %w", ctxErr)
 		}
 		return fmt.Errorf("refresh Google cookies: %w", err)
 	}
@@ -1156,6 +1239,42 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 		Int("changed", stats.Changed).
 		Msg("Refreshed Google session cookies from Chrome")
 	return nil
+}
+
+func withEnvOverride(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
+}
+
+func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string) *notify.MacOSNotifier {
+	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, a.Store, identityName)
+	if macNotifier.Enabled() {
+		a.Logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
+	}
+	installIncomingMessageHandler(a, macNotifier)
+	return macNotifier
+}
+
+func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier) {
+	a.OnIncomingMessage = func(message *db.Message) {
+		if !notifier.Accept(message) {
+			return
+		}
+		changed, err := a.Store.UnarchiveConversation(message.ConversationID)
+		if err != nil {
+			a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
+		} else if changed && a.OnConversationsChange != nil {
+			a.OnConversationsChange()
+		}
+		notifier.ShowAccepted(message)
+	}
 }
 
 func macOSNotificationsEnabled(interactive bool) bool {

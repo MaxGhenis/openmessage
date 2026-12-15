@@ -29,10 +29,13 @@ final class BackendManager: ObservableObject {
 
     private var launcher: BackendLauncherCore?
     private let processSpawner: any BackendProcessSpawning
-    /// PID of a backend we adopted instead of spawning (launcher == nil). Tracked
-    /// so stop()/quit can still terminate it — otherwise an orphan adopted on a
-    /// later launch would be unkillable by the app.
-    private var reusedBackendPID: pid_t?
+    /// Identity of a backend we adopted instead of spawning (launcher == nil).
+    /// Tracking kernel start time and command alongside PID ensures stop()/quit
+    /// never signal or wait on an unrelated process if macOS reuses the PID.
+    private var adoptedBackend: AdoptedBackendIdentity?
+    private var stopErrorMessage: String?
+    private var stoppingBackend = false
+    private var gracefulQuitRequested = false
     private let logger = Logger(subsystem: "com.openmessage.app", category: "Backend")
     private var healthCheckTask: Task<Void, Never>?
     private var connectionMonitorTask: Task<Void, Never>?
@@ -147,6 +150,36 @@ final class BackendManager: ObservableObject {
     /// the auto-restart path, so a restart doesn't trip `start()`'s running/
     /// starting guard.
     private func launchBackend() {
+        if let stopErrorMessage {
+            self.stopErrorMessage = nil
+            stoppingBackend = false
+            state = .error(stopErrorMessage)
+            return
+        }
+        if !backendProcessIsDead() {
+            guard stoppingBackend else { return }
+            state = .starting
+            pendingRestartTask = Task { @MainActor [weak self] in
+                for _ in 0..<20 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard let self, !Task.isCancelled else { return }
+                    if self.backendProcessIsDead() {
+                        self.pendingRestartTask = nil
+                        self.launchBackend()
+                        return
+                    }
+                }
+                self?.pendingRestartTask = nil
+                self?.state = .error("Previous backend is still shutting down. Try again after it exits.")
+            }
+            return
+        }
+        stoppingBackend = false
+        gracefulQuitRequested = false
+        stopErrorMessage = nil
+        launcher = nil
+        adoptedBackend = nil
+
         migrateOldDataIfNeeded()
 
         state = .starting
@@ -207,15 +240,16 @@ final class BackendManager: ObservableObject {
                         guard manager.launcher?.process === proc else { return }
                         manager.launcher = nil
                         // Only react to crashes while we believed the backend was up. A
-                        // deliberate stop()/quit clears ownership first, so this won't
-                        // fight an intentional shutdown.
+                        // deliberate stop keeps ownership until exit, so a retry
+                        // can wait without racing the still-running process.
+                        guard !manager.stoppingBackend else { return }
                         if manager.state == .running || manager.state == .starting {
                             manager.handleUnexpectedTermination(code: code)
                         }
                     }
                 }
             }
-            reusedBackendPID = nil
+            adoptedBackend = nil
             startHealthCheck()
         } catch {
             if self.launcher === launcher {
@@ -231,10 +265,12 @@ final class BackendManager: ObservableObject {
         guard !pids.isEmpty else { return false }
         for pid in pids {
             guard pid > 0 else { continue }
-            guard let command = commandLine(for: pid), commandMatcher.isReusableBackendCommand(command) else { continue }
-            logger.info("Reusing existing backend pid \(pid): \(command, privacy: .public)")
+            guard let identity = adoptedController.inspect(pid),
+                  commandMatcher.isReusableBackendCommand(identity.command)
+            else { continue }
+            logger.info("Reusing existing backend pid \(pid): \(identity.command, privacy: .public)")
             launcher = nil
-            reusedBackendPID = pid
+            adoptedBackend = identity
             startHealthCheck()
             return true
         }
@@ -270,6 +306,14 @@ final class BackendManager: ObservableObject {
 
     private var commandMatcher: BackendCommandMatcher {
         BackendCommandMatcher(binaryPath: binaryPath)
+    }
+
+    private var adoptedController: AdoptedBackendController {
+        let matcher = commandMatcher
+        return AdoptedBackendController.live(
+            commandLine: { [weak self] pid in self?.commandLine(for: pid) },
+            matchesCommand: { matcher.isOpenMessageBackendCommand($0) }
+        )
     }
 
     private func waitForPortRelease() {
@@ -342,16 +386,37 @@ final class BackendManager: ObservableObject {
         healthCheckTask = nil
         connectionMonitorTask?.cancel()
         connectionMonitorTask = nil
+        stoppingBackend = true
+        stopErrorMessage = nil
         if let launcher {
             launcher.terminate()
-        } else if let pid = reusedBackendPID {
-            // We adopted this backend rather than spawning it, so there's no
-            // Process handle — signal it by PID so it can still be stopped.
-            _ = Darwin.kill(pid, SIGTERM)
+        } else if let adopted = adoptedBackend {
+            // Revalidate identity before signaling so PID reuse never hits an
+            // unrelated process, and record EPERM instead of masking it as a timeout.
+            switch adoptedController.terminate(adopted) {
+            case .terminated:
+                break
+            case .alreadyExited:
+                adoptedBackend = nil
+                stoppingBackend = false
+            case .permissionDenied:
+                stopErrorMessage = "Could not stop existing backend (pid \(adopted.pid)): permission denied."
+                logger.error("Failed to stop adopted backend pid \(adopted.pid): permission denied")
+            case .signalFailed(let code):
+                stopErrorMessage = "Could not stop existing backend (pid \(adopted.pid)): signal error \(code)."
+                logger.error("Failed to stop adopted backend pid \(adopted.pid): errno \(code)")
+            }
         }
-        launcher = nil
-        reusedBackendPID = nil
         state = .stopped
+    }
+
+    /// Initiates a graceful SIGTERM shutdown for the menu-bar Quit button so
+    /// the subsequent app-termination hook preserves main's graceful shutdown
+    /// without escalating to SIGKILL, while direct Cmd+Q (including after a
+    /// timed-out "Try again" restart) keeps bounded termination.
+    func stopForGracefulQuit() {
+        stop()
+        gracefulQuitRequested = true
     }
 
     /// Synchronously terminate the backend on app quit, briefly waiting for the
@@ -361,16 +426,21 @@ final class BackendManager: ObservableObject {
         cancelPendingRestart()
         healthCheckTask?.cancel()
         connectionMonitorTask?.cancel()
-        if let launcher, launcher.process?.isRunning == true {
-            let result = launcher.terminateAndWait(timeout: 2)
-            if case .timedOut = result {
-                _ = launcher.forceTerminateAndWait(timeout: 0.5)
+        if !gracefulQuitRequested {
+            if let launcher, launcher.process?.isRunning == true {
+                let result = launcher.terminateAndWait(timeout: 2)
+                if case .timedOut = result {
+                    _ = launcher.forceTerminateAndWait(timeout: 0.5)
+                }
+            } else if let adopted = adoptedBackend {
+                _ = adoptedController.terminate(adopted)
             }
-        } else if let pid = reusedBackendPID {
-            _ = Darwin.kill(pid, SIGTERM)
         }
+        stoppingBackend = false
+        gracefulQuitRequested = false
         launcher = nil
-        reusedBackendPID = nil
+        adoptedBackend = nil
+        stopErrorMessage = nil
     }
 
     // ── Auto-restart plumbing ──
@@ -430,7 +500,7 @@ final class BackendManager: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(500))
                 do {
                     let url = baseURL.appendingPathComponent("api/status")
-                    let (data, response) = try await URLSession.shared.data(from: url)
+                    let (data, response) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDir))
                     if let http = response as? HTTPURLResponse, http.statusCode == 200,
                        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                         _ = json
@@ -460,7 +530,7 @@ final class BackendManager: ObservableObject {
                 if Task.isCancelled { return }
                 do {
                     let url = baseURL.appendingPathComponent("api/status")
-                    let (data, response) = try await URLSession.shared.data(from: url)
+                    let (data, response) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDir))
                     if let http = response as? HTTPURLResponse, http.statusCode == 200 {
                         consecutiveFailures = 0
                         self.updatePlatformAlert(from: data)
@@ -495,8 +565,13 @@ final class BackendManager: ObservableObject {
         if let process = launcher?.process {
             return !process.isRunning
         }
-        // Adopted backend (no Process handle): dead if nothing is listening.
-        return listeningPIDs(on: port).isEmpty
+        if let adopted = adoptedBackend {
+            // Stop may close the listener before the process releases its lock.
+            // Re-verify PID + kernel start time + command so PID reuse is never
+            // mistaken for the original backend still running.
+            return !adoptedController.isSameProcessRunning(adopted)
+        }
+        return true
     }
 
     /// Inspect the /api/status body for a paired platform that has silently
@@ -516,9 +591,9 @@ final class BackendManager: ObservableObject {
     private func handleDisconnect() {
         // Tell the backend to clean up (capture URL before stopping)
         let unpairURL = baseURL.appendingPathComponent("api/unpair")
+        let dataDirectory = dataDir
         Task.detached {
-            var request = URLRequest(url: unpairURL)
-            request.httpMethod = "POST"
+            let request = LocalControlAuth.request(unpairURL, method: "POST", dataDirectory: dataDirectory)
             _ = try? await URLSession.shared.data(for: request)
         }
 
@@ -533,11 +608,6 @@ final class BackendManager: ObservableObject {
 
     func beginGooglePairing() {
         handleDisconnect()
-    }
-
-    /// Run the pairing flow. Returns the QR code URL for display.
-    func startPairing() async -> AsyncStream<PairingEvent> {
-        pairingEvents(arguments: ["pair"], stdinText: nil)
     }
 
     func startGooglePairing(cookieInput: String) async -> AsyncStream<PairingEvent> {
@@ -582,26 +652,19 @@ final class BackendManager: ObservableObject {
                     let data = handle.availableData
                     guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
 
-                    // Output may contain multiple lines (QR art + URL)
+                    // Output may contain multiple status lines.
                     for line in text.components(separatedBy: .newlines) {
                         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { continue }
 
-                        // Extract URL from lines like "URL: https://..." or bare URLs
-                        if let range = trimmed.range(of: "https://", options: .caseInsensitive) {
-                            let url = String(trimmed[range.lowerBound...])
-                            continuation.yield(.qrURL(url))
-                        } else if trimmed.hasPrefix("EMOJI:") {
+                        if trimmed.hasPrefix("EMOJI:") {
                             let emoji = trimmed.replacingOccurrences(of: "EMOJI:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
                             continuation.yield(.emoji(emoji))
-                        } else if trimmed.hasPrefix("http://") {
-                            continuation.yield(.qrURL(trimmed))
                         } else if trimmed.lowercased().contains("success") || trimmed.lowercased().contains("paired") {
                             continuation.yield(.success)
                         } else if !trimmed.contains("█") && !trimmed.contains("▀") && !trimmed.contains("▄") {
                             continuation.yield(.log(trimmed))
                         }
-                        // Skip QR art and other log lines to avoid noisy status updates
                     }
                 }
 
@@ -652,7 +715,6 @@ private final class ProcBox: @unchecked Sendable {
 }
 
 enum PairingEvent {
-    case qrURL(String)
     case emoji(String)
     case log(String)
     case success

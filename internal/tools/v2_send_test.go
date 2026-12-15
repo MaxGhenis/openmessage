@@ -30,7 +30,7 @@ func TestV2SendToConversationReturnsConfirmedDelivery(t *testing.T) {
 	}})
 	handler := sendToConversationHandler(harness.app, &harness.deps)
 
-	result, err := handler(context.Background(), v2ToolCall(map[string]any{
+	result, err := handler(harness.ctx, v2ToolCall(map[string]any{
 		"conversation_id": v2ToolConversationID,
 		"message":         "settle this send",
 		"idempotency_key": "mcp-confirmed-key",
@@ -71,7 +71,7 @@ func TestV2SendToConversationReturnsHonestUncertainDelivery(t *testing.T) {
 	}})
 	handler := sendToConversationHandler(harness.app, &harness.deps)
 
-	result, err := handler(context.Background(), v2ToolCall(map[string]any{
+	result, err := handler(harness.ctx, v2ToolCall(map[string]any{
 		"conversation_id": v2ToolConversationID,
 		"message":         "the outcome may be ambiguous",
 		"idempotency_key": "mcp-uncertain-key",
@@ -112,14 +112,14 @@ func TestV2SendToConversationDuplicateKeyReturnsSameOutboxAndDispatchesOnce(t *t
 		"idempotency_key": "mcp-duplicate-key",
 	})
 
-	first, err := handler(context.Background(), request)
+	first, err := handler(harness.ctx, request)
 	if err != nil {
 		t.Fatalf("first handler call: %v", err)
 	}
 	if first.IsError {
 		t.Fatalf("first handler result is error: %v", first.Content)
 	}
-	second, err := handler(context.Background(), request)
+	second, err := handler(harness.ctx, request)
 	if err != nil {
 		t.Fatalf("second handler call: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestV2SendMediaRejectsMaxPlusOneWithoutOutbox(t *testing.T) {
 	}
 
 	handler := sendMediaToConversationHandler(harness.app, &harness.deps)
-	result, err := handler(context.Background(), v2ToolCall(map[string]any{
+	result, err := handler(harness.ctx, v2ToolCall(map[string]any{
 		"conversation_id": v2ToolConversationID,
 		"file_path":       filePath,
 		"idempotency_key": "mcp-media-too-large",
@@ -231,7 +231,7 @@ func TestV2SendMessageGoogleKeepsLegacyConversationLookupButUsesV2Transport(t *t
 	})
 
 	result, err := sendMessageHandler(harness.app, &harness.deps)(
-		context.Background(),
+		harness.ctx,
 		v2ToolCall(map[string]any{
 			"phone_number":    "+15551230000",
 			"message":         "direct through v2",
@@ -297,7 +297,7 @@ func TestV2SendGroupMessageKeepsLegacyConversationLookupButUsesV2Transport(t *te
 	t.Cleanup(func() { getOrCreateGoogleGroupConversationV2 = originalLookup })
 
 	result, err := sendGroupMessageHandler(harness.app, &harness.deps)(
-		context.Background(),
+		harness.ctx,
 		v2ToolCall(map[string]any{
 			"phone_numbers":   `["+15551230000","+15551230001"]`,
 			"message":         "group through v2",
@@ -366,7 +366,7 @@ func TestV2SendMediaToConversationStreamsAndReturnsConfirmedDelivery(t *testing.
 	})
 
 	result, err := sendMediaToConversationHandler(harness.app, &harness.deps)(
-		context.Background(),
+		harness.ctx,
 		v2ToolCall(map[string]any{
 			"conversation_id": v2ToolConversationID,
 			"file_path":       filePath,
@@ -410,6 +410,10 @@ const (
 )
 
 type v2ToolHarness struct {
+	// ctx is canceled when a dispatch pass fails or Run stops before the
+	// test ends. A tool call made with it then returns at once, instead of
+	// polling Wait with no deadline while nothing dispatches.
+	ctx      context.Context
 	app      *app.App
 	deps     V2Dependencies
 	sender   *v2ToolTextSender
@@ -417,9 +421,17 @@ type v2ToolHarness struct {
 	ids      *v2ToolIDs
 	clock    messaging.SystemClock
 	blobRoot string
+	// v2Path is the v2 store's file, for a second connection in tests.
+	v2Path         string
+	recoveryFailed chan struct{}
 }
 
 func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
+	t.Helper()
+	return newV2ToolHarnessWithSetup(t, nil, steps...)
+}
+
+func newV2ToolHarnessWithSetup(t *testing.T, beforeStart func(*v2ToolHarness), steps ...v2ToolSendStep) *v2ToolHarness {
 	t.Helper()
 	a := testApp(t)
 	if err := a.Store.UpsertConversation(&db.Conversation{
@@ -431,7 +443,8 @@ func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
 		t.Fatalf("seed legacy conversation: %v", err)
 	}
 
-	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	v2Path := filepath.Join(t.TempDir(), "v2.sqlite3")
+	v2Store, err := sqlite.Open(v2Path)
 	if err != nil {
 		t.Fatalf("sqlite.Open(): %v", err)
 	}
@@ -456,20 +469,33 @@ func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
 		t.Fatalf("NewMessageService(): %v", err)
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- service.Run(runCtx) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-			t.Errorf("MessageService.Run(): %v", err)
+	harnessCtx, failHarness := context.WithCancelCause(context.Background())
+	recoveryFailed := make(chan struct{}, 1)
+	service.OnPassFailure(func(err error, _ messaging.FailedDispatchPass) {
+		t.Errorf("MessageService dispatch pass failed: %v", err)
+		failHarness(err)
+	})
+	// A lease that fails on its row sets the row aside and the send returns
+	// as retrying, so without this a tool test would pass over it.
+	service.OnLeaseFailure(func(lease messaging.FailedLease) {
+		err := fmt.Errorf("lease outbox item %s: %s", lease.OutboxID, lease.Error)
+		t.Errorf("MessageService could not %v", err)
+		failHarness(err)
+	})
+	// A lease whose recovery fails leaves its row dispatching and the pass
+	// goes on, so without this a tool test would pass over it too.
+	service.OnRecoveryFailure(func(recovery messaging.FailedRecovery) {
+		err := fmt.Errorf("recover expired lease of outbox item %s: %s", recovery.OutboxID, recovery.Error)
+		t.Errorf("MessageService could not %v", err)
+		select {
+		case recoveryFailed <- struct{}{}:
+		default:
 		}
-		if err := v2Store.Close(); err != nil {
-			t.Errorf("close v2 store: %v", err)
-		}
+		failHarness(err)
 	})
 
-	return &v2ToolHarness{
+	harness := &v2ToolHarness{
+		ctx: harnessCtx,
 		app: a,
 		deps: V2Dependencies{
 			Enabled:  true,
@@ -477,12 +503,42 @@ func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
 			V2Store:  v2Store,
 			Registry: registry,
 		},
-		sender:   sender,
-		media:    mediaSender,
-		ids:      ids,
-		clock:    clock,
-		blobRoot: blobRoot,
+		sender:         sender,
+		media:          mediaSender,
+		ids:            ids,
+		clock:          clock,
+		blobRoot:       blobRoot,
+		v2Path:         v2Path,
+		recoveryFailed: recoveryFailed,
 	}
+	if beforeStart != nil {
+		beforeStart(harness)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err := service.Run(runCtx)
+		if runCtx.Err() == nil {
+			t.Errorf("MessageService.Run() stopped before the test ended: %v", err)
+			failHarness(fmt.Errorf("message dispatcher stopped: %w", err))
+			return
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("MessageService.Run(): %v", err)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		failHarness(context.Canceled)
+		if err := v2Store.Close(); err != nil {
+			t.Errorf("close v2 store: %v", err)
+		}
+	})
+
+	return harness
 }
 
 func v2ToolCall(arguments map[string]any) mcp.CallToolRequest {

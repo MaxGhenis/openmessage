@@ -55,17 +55,33 @@ func (n *MacOSNotifier) Enabled() bool {
 	return n != nil && n.enabled
 }
 
+// SetCommandRunner overrides the native command runner before the first delivery.
+func (n *MacOSNotifier) SetCommandRunner(run func(string, ...string) error) {
+	n.run = run
+}
+
 func (n *MacOSNotifier) NotifyIncomingMessage(message *db.Message) {
-	if n == nil || !n.enabled || message == nil || message.IsFromMe {
-		return
+	if n.Enabled() && n.Accept(message) {
+		n.ShowAccepted(message)
 	}
-	if !n.notificationAllowed(message) {
+}
+
+// Accept checks notification eligibility and remembers the ID even when
+// desktop notifications are off. Call it once per delivery.
+func (n *MacOSNotifier) Accept(message *db.Message) bool {
+	if n == nil || message == nil || message.IsFromMe || !n.notificationAllowed(message) {
+		return false
+	}
+	messageID := strings.TrimSpace(message.MessageID)
+	return messageID != "" && n.remember(messageID)
+}
+
+// ShowAccepted displays a message already accepted by Accept.
+func (n *MacOSNotifier) ShowAccepted(message *db.Message) {
+	if !n.Enabled() {
 		return
 	}
 	messageID := strings.TrimSpace(message.MessageID)
-	if messageID == "" || !n.remember(messageID) {
-		return
-	}
 
 	title := strings.TrimSpace(message.SenderName)
 	if title == "" {

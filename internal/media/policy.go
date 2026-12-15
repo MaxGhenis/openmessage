@@ -1,6 +1,7 @@
 package media
 
 import (
+	"mime"
 	"net/http"
 	"strings"
 )
@@ -13,29 +14,66 @@ const (
 	DispositionForcedDownload Disposition = "attachment"
 )
 
+// ResolveServing validates declaredMIME and inspects sniffed bytes, returning
+// a safe Content-Type and Content-Disposition. Malformed, control-bearing,
+// unknown, or active types fall back to application/octet-stream with
+// DispositionForcedDownload.
+func ResolveServing(declaredMIME string, sniff []byte) (string, Disposition) {
+	resolved := NormalizeMIME(declaredMIME)
+	if resolved == "" {
+		return "application/octet-stream", DispositionForcedDownload
+	}
+	disposition := ServingDisposition(resolved, sniff)
+	if disposition != DispositionInline {
+		return "application/octet-stream", disposition
+	}
+	return resolved, disposition
+}
+
 // ServingDisposition returns inline only for a passive declared media type
 // whose sniffed bytes are not active markup.
 func ServingDisposition(declaredMIME string, sniff []byte) Disposition {
-	if isPassiveInlineMIME(declaredMIME) && !isActiveMIME(http.DetectContentType(sniff)) {
+	if IsPassiveInlineMIME(declaredMIME) && !isActiveMIME(http.DetectContentType(sniff)) {
 		return DispositionInline
 	}
 	return DispositionForcedDownload
 }
 
-func normalizeMIME(mimeType string) string {
-	m := strings.ToLower(strings.TrimSpace(mimeType))
-	if i := strings.IndexByte(m, ';'); i >= 0 {
-		m = strings.TrimSpace(m[:i])
+// NormalizeMIME validates mimeType via mime.ParseMediaType while rejecting any
+// ASCII control characters (except horizontal tab outside the core media type),
+// returning lowercased "type/subtype" or "" if invalid.
+func NormalizeMIME(mimeType string) string {
+	trimmed := strings.TrimSpace(mimeType)
+	if trimmed == "" || containsControlBytes(trimmed, true) {
+		return ""
 	}
-	return m
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return ""
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if mediaType == "" || containsControlBytes(mediaType, false) || !strings.ContainsRune(mediaType, '/') {
+		return ""
+	}
+	return mediaType
 }
 
-// isPassiveInlineMIME reports whether a media type can be rendered inline in a
+func containsControlBytes(s string, allowTab bool) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == 0x7f || (b < 0x20 && !(allowTab && b == '\t')) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPassiveInlineMIME reports whether a media type can be rendered inline in a
 // browser with no risk of executing script. SVG and the HTML/XML family are
 // excluded because they can carry <script>; anything not positively recognized
 // is treated as unsafe and downloaded instead.
-func isPassiveInlineMIME(mimeType string) bool {
-	m := normalizeMIME(mimeType)
+func IsPassiveInlineMIME(mimeType string) bool {
+	m := NormalizeMIME(mimeType)
 	switch {
 	case m == "image/svg+xml":
 		return false
@@ -55,18 +93,18 @@ func isPassiveInlineMIME(mimeType string) bool {
 // bytes actually sniff as active content (a spoofed image/png that is really
 // HTML).
 func isActiveMIME(mimeType string) bool {
-	switch normalizeMIME(mimeType) {
+	switch NormalizeMIME(mimeType) {
 	case "text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml":
 		return true
 	}
 	return false
 }
 
-// sanitizeMediaFilename strips path components, control characters, and
+// SanitizeFilename strips path components, control characters, and
 // header-breaking characters so a filename can be placed in a quoted
 // Content-Disposition value. Non-ASCII bytes are replaced to keep the header
 // well-formed; the result is never empty.
-func sanitizeMediaFilename(name string) string {
+func SanitizeFilename(name string) string {
 	name = strings.TrimSpace(name)
 	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
 		name = name[i+1:]

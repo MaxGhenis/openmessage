@@ -926,6 +926,15 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	l.clearTimer()
 
 	if timedOut {
+		if result.err != nil {
+			failure := classifyFailure(result.err, "probe", "probe_failed")
+			switch failure.Class {
+			case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
+				l.retireCurrent()
+				l.routeFailure(failure)
+				return
+			}
+		}
 		l.retireCurrent()
 		l.routeFailure(OpError{
 			Class:       FailureTransient,
