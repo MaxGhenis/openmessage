@@ -3340,9 +3340,7 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	if placeholder.Edited {
 		target.Edited = true
 	}
-	if placeholder.MentionsMe {
-		target.MentionsMe = true
-	}
+	target.MentionsMe = placeholder.MentionsMe // the edited text's, like Body
 	if strings.TrimSpace(target.MediaID) == "" {
 		target.MediaID = strings.TrimSpace(placeholder.MediaID)
 	}

@@ -58,6 +58,30 @@ func (s *Store) UpsertMessage(m *Message) error {
 	return tx.Commit()
 }
 
+// UpsertArchivedMessage stores a copy read from another app's archive. The
+// archive can add a mention of you to a stored message but never remove one:
+// the live connection may have seen a mention that the archive didn't record,
+// and once a message is edited only the live connection's flag is current.
+func (s *Store) UpsertArchivedMessage(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var mentionsMe, edited bool
+	err = tx.QueryRow(`SELECT mentions_me, edited FROM messages WHERE message_id = ?`, m.MessageID).Scan(&mentionsMe, &edited)
+	if err == nil {
+		m.MentionsMe = mentionsMe || (m.MentionsMe && !edited)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type messageUpsertState struct {
 	Existed           bool
 	NewlyReconcilable bool
