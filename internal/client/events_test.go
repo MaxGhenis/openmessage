@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -299,6 +300,64 @@ func TestMaybePersistRotatedCookies(t *testing.T) {
 	}
 	if !info.ModTime().Equal(secondSentinel) {
 		t.Fatalf("unchanged cookies rewrote session: mtime = %v, want %v", info.ModTime(), secondSentinel)
+	}
+}
+
+// Both saves read the cookies through SessionData, which takes libgm's cookie
+// lock itself. Holding that lock around the call hangs the event handler as
+// soon as a response is waiting to write new cookies.
+func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event any
+	}{
+		{"token refresh", &events.AuthTokenRefreshed{}},
+		{"rotated cookies", &events.ListenRecovered{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authData := libgm.NewAuthData()
+			authData.SetCookies(map[string]string{"SID": "initial"})
+			// A file where the session's directory belongs fails each save before
+			// it reaches the disk, so many rounds stay fast.
+			blocker := filepath.Join(t.TempDir(), "blocked")
+			if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+				t.Fatalf("write blocker: %v", err)
+			}
+			now := time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)
+			handler := &EventHandler{
+				Logger:      zerolog.Nop(),
+				SessionPath: filepath.Join(blocker, "session.json"),
+				Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+				// Each event is past the last one's throttle window.
+				Now: func() time.Time { now = now.Add(time.Hour); return now },
+			}
+
+			stop := make(chan struct{})
+			defer close(stop)
+			go func() {
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+						authData.SetCookies(map[string]string{"SID": strconv.Itoa(i)})
+					}
+				}
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for range 2000 {
+					handler.Handle(tc.event)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("saving the session deadlocked with a cookie update")
+			}
+		})
 	}
 }
 
