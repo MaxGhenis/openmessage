@@ -351,96 +351,6 @@ func TestGoogleRefreshThatKeepsFailingAsksForAttentionAndStillHeals(t *testing.T
 	}
 }
 
-func TestGoogleStatusStaysReconnectingIfRefreshBecomesUnavailableDuringBackoffAfterRepair(t *testing.T) {
-	t.Setenv(googleCredentialRepairMinIntervalEnv, "1ms")
-	a := &app.App{SessionPath: filepath.Join(t.TempDir(), "session.json"), Logger: zerolog.Nop()}
-	if err := os.WriteFile(a.SessionPath, []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var canRepair atomic.Bool
-	canRepair.Store(true)
-	a.SetGoogleCanRepair(canRepair.Load)
-
-	repairer := newGoogleCredentialRepairer(
-		a.SessionPath,
-		canRepair.Load,
-		func(context.Context, string) error { return nil },
-		a.FlagGoogleNeedsRepair,
-		a.ClearGoogleRepairFlag,
-		zerolog.Nop(),
-	)
-
-	policy := googleSupervisorPolicy()
-	policy.MinBackoff = time.Hour
-	policy.MaxBackoff = time.Hour
-	lifecycle := &googleRepairTestLifecycle{
-		startFn: func(attempt int) error {
-			if attempt == 2 {
-				return bridge.OpError{
-					Class:       bridge.FailureTransient,
-					Operation:   "connect",
-					Fingerprint: "dial_timeout",
-					Cause:       errors.New("dial tcp: i/o timeout"),
-				}
-			}
-			return nil
-		},
-	}
-
-	supervisor, err := bridge.NewSupervisor(
-		googleAccountID,
-		bridge.PlatformGoogle,
-		lifecycle,
-		policy,
-		googleWallClock{},
-		googleFixedRandom{value: int64(30 * time.Minute)},
-		bridge.WithCredentialRepairer(repairer),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = supervisor.Stop(ctx)
-	})
-	a.SetGoogleSupervisorStatus(func() (app.GoogleSupervisorStatus, bool) {
-		return googleSupervisorStatus(supervisor.Snapshot()), true
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err = supervisor.Start(ctx, bridge.StartRequest{})
-	cancel()
-	if err != nil {
-		t.Fatal(err)
-	}
-	awaitGoogleSupervisorState(t, supervisor, bridge.StateOnline)
-
-	a.HandleGoogleAuthExpiredError(errors.New("HTTP 401: invalid authentication credentials"))
-	lifecycle.Run(0).Fail(bridge.OpError{
-		Class:       bridge.FailureCredentialsExpired,
-		Operation:   "listen",
-		Fingerprint: "google_auth_expired",
-		Cause:       errors.New("HTTP 401: invalid authentication credentials"),
-	})
-
-	// Wait until the repair succeeds and the post-repair connect attempt fails
-	// into backoff, then simulate refresh becoming unavailable (e.g. Chrome
-	// profile removed) before the next reconnect attempt succeeds.
-	awaitGoogleSupervisorState(t, supervisor, bridge.StateBackoff)
-	canRepair.Store(false)
-
-	status := a.GoogleStatus()
-	if !status.Reconnecting || status.NeedsRepair || status.AuthExpired {
-		t.Fatalf("status during post-repair backoff with refresh unavailable = %+v, want reconnecting=true, needs_repair=false, auth_expired=false", status)
-	}
-	if strings.Contains(strings.ToLower(status.LastError), "pair again") ||
-		strings.Contains(strings.ToLower(status.LastError), "refreshing") {
-		t.Fatalf("LastError = %q, must not ask to pair again or promise refresh", status.LastError)
-	}
-}
-
 func TestGoogleSupervisorTransitionLoggerRecordsEveryRepairAttemptAndResult(t *testing.T) {
 	var logs bytes.Buffer
 	var logsMu sync.Mutex
@@ -978,10 +888,8 @@ func TestGoogleSupervisorControlReconnectAfterUnpairRebuildsSupervisor(t *testin
 }
 
 type googleRepairTestLifecycle struct {
-	mu       sync.Mutex
-	attempts int
-	runs     []*googleRepairTestRun
-	startFn  func(attempt int) error
+	mu   sync.Mutex
+	runs []*googleRepairTestRun
 }
 
 func (l *googleRepairTestLifecycle) Start(
@@ -989,31 +897,12 @@ func (l *googleRepairTestLifecycle) Start(
 	_ bridge.StartRequest,
 	_ bridge.ConnectionSink,
 ) (bridge.Run, error) {
-	l.mu.Lock()
-	l.attempts++
-	attempt := l.attempts
-	startFn := l.startFn
-	l.mu.Unlock()
-	if startFn != nil {
-		if err := startFn(attempt); err != nil {
-			return nil, err
-		}
-	}
 	run := &googleRepairTestRun{ready: make(chan struct{}), done: make(chan error, 1)}
 	close(run.ready)
 	l.mu.Lock()
 	l.runs = append(l.runs, run)
 	l.mu.Unlock()
 	return run, nil
-}
-
-type googleFixedRandom struct{ value int64 }
-
-func (r googleFixedRandom) Int63n(n int64) int64 {
-	if r.value >= n {
-		return n - 1
-	}
-	return r.value
 }
 
 func (l *googleRepairTestLifecycle) StartCount() int {

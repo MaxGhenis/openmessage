@@ -332,14 +332,11 @@ func (a *App) RecordGoogleSendError(err error) {
 	}
 }
 
-// ClearGoogleRepairFlag resets the stuck-session state, e.g. after a
-// credential repair, fresh (re)connect, or pairing where sends haven't been
-// attempted yet.
+// ClearGoogleRepairFlag resets the stuck-session state, e.g. after a fresh
+// (re)connect or pairing where sends haven't been attempted yet.
 func (a *App) ClearGoogleRepairFlag() {
 	a.googleSendFailures.Store(0)
 	a.googleNeedsRepair.Store(false)
-	a.googleAuthExpired.Store(false)
-	a.clearGoogleLastErrorIf(googleAuthExpiredStatusMessage)
 }
 
 // FlagGoogleNeedsRepair marks the Google Messages session as needing a manual

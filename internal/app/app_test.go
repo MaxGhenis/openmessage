@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/client"
@@ -533,30 +532,6 @@ func TestGoogleStatusDoesNotPromiseRefreshWhenUnavailableOrBlocked(t *testing.T)
 		}
 		if status.LastError != googleAuthExpiredManualMessage {
 			t.Fatalf("probe-blocked LastError = %q, want %q", status.LastError, googleAuthExpiredManualMessage)
-		}
-	})
-
-	t.Run("refresh unavailable during backoff after successful repair stays reconnecting", func(t *testing.T) {
-		a := &App{SessionPath: sessionPath, Logger: zerolog.Nop()}
-		var canRepair atomic.Bool
-		canRepair.Store(true)
-		a.SetGoogleCanRepair(canRepair.Load)
-		sup := GoogleSupervisorStatus{State: "repairing_credentials"}
-		a.SetGoogleSupervisorStatus(func() (GoogleSupervisorStatus, bool) { return sup, true })
-
-		a.HandleGoogleAuthExpiredError(errors.New("HTTP 401: invalid authentication credentials"))
-		// Repair succeeds before the replacement generation connects, and
-		// then refresh stops being available during reconnect backoff.
-		a.ClearGoogleRepairFlag()
-		sup = GoogleSupervisorStatus{State: "backoff"}
-		canRepair.Store(false)
-
-		status := a.GoogleStatus()
-		if !status.Reconnecting || status.NeedsRepair || status.AuthExpired {
-			t.Fatalf("post-repair backoff status = %+v, want reconnecting=true, needs_repair=false, auth_expired=false", status)
-		}
-		if status.LastError != "" {
-			t.Fatalf("post-repair backoff LastError = %q, want empty", status.LastError)
 		}
 	})
 }

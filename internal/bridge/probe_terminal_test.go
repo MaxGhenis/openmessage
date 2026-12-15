@@ -78,8 +78,8 @@ func TestSupervisorPreservesDeliveredCredentialFailureAtProbeDeadline(t *testing
 		done:            make(chan error, 1),
 		waitCancelFirst: true,
 		probeHit:        make(chan struct{}, 1),
-		probeCancel: make(chan struct{}, 1),
-		releaseCh:   make(chan struct{}),
+		probeCancel:     make(chan struct{}, 1),
+		releaseCh:       make(chan struct{}),
 		probeErr: OpError{
 			Class:       FailureCredentialsExpired,
 			Operation:   "probe",

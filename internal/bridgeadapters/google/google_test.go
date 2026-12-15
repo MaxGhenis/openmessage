@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1079,6 +1080,61 @@ func TestGaiaLoggedOutInFlightBeatsConcurrentReportError(t *testing.T) {
 	}
 	if status.LastError != "Google Messages session invalidated; pair again" {
 		t.Fatalf("LastError = %q, want session invalidated message", status.LastError)
+	}
+}
+
+// A 401 that came in before a logout, but whose repair check finishes after
+// the logout has ended the run, doesn't replace the logout.
+func TestGaiaLoggedOutBeatsAn401ThatFinishesAfterIt(t *testing.T) {
+	host := newTestApp(t)
+	fake := &fakeTransport{}
+	var hold atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	// Released on every path, so a failure below can't leave the check blocked.
+	releaseHold := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseHold)
+	a := New("google-primary", host, func() bool {
+		if hold.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return true
+	})
+	a.newClient = func() (*client.Client, transportClient, error) {
+		return newLegacyClient(t), fake, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	run, err := a.Start(ctx, bridge.StartRequest{AccountID: "google-primary", Generation: 1}, nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	fake.emit(&gmproto.Conversation{ConversationID: "ready"})
+	<-run.Ready()
+
+	hold.Store(true)
+	reported := make(chan bool, 1)
+	go func() { reported <- a.ReportError(errors.New("HTTP 401: invalid authentication credentials")) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the 401 never reached the repair check")
+	}
+	go fake.emit(&events.GaiaLoggedOut{})
+	deadline := time.Now().Add(time.Second)
+	for fake.disconnectCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the logout never ended the run")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseHold()
+	if !<-reported {
+		t.Fatal("ReportError() = false, want the 401 that came in first reported")
+	}
+	terminalError(t, run.Done(), bridge.FailureReauthRequired)
+	if status := host.GoogleStatus(); status.Paired || status.NeedsRepair {
+		t.Fatalf("status = %+v, want unpaired with no repair", status)
 	}
 }
 

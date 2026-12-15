@@ -1285,6 +1285,133 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
 
+async function showFavorites(page, count) {
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    const baseConversations = conversations.map(convo => ({
+      ...convo,
+      IsFavorite: false,
+      is_favorite: false,
+    }));
+    const extraFavorites = Array.from({ length: count }, (_, idx) => ({
+      ConversationID: `fav-wrap-${idx + 1}`,
+      Name: `Favorite Contact ${idx + 1}`,
+      IsGroup: false,
+      Participants: JSON.stringify([{ name: `Favorite Contact ${idx + 1}`, number: `+15550109${String(idx).padStart(2, '0')}` }]),
+      LastMessageTS: 1738956600000 - idx * 1000,
+      UnreadCount: 3,
+      SourcePlatform: 'sms',
+      DisplayProtocol: 'RCS',
+      IsFavorite: true,
+      is_favorite: true,
+    }));
+    await route.fulfill({ response, json: [...baseConversations, ...extraFavorites] });
+  });
+  await page.reload();
+  const rail = page.locator('#favorites-rail');
+  await expect(rail.locator('.favorite-chip')).toHaveCount(count);
+  return rail;
+}
+
+test('wraps favorite chips into multiple rows without horizontal overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  const one = await showFavorites(page, 1);
+  expect(await one.evaluate(el => el.getBoundingClientRect().height)).toBe(50);
+  await showFavorites(page, 12);
+
+  const layout = await page.evaluate(() => {
+    const railEl = document.getElementById('favorites-rail');
+    const listEl = document.getElementById('conversation-list');
+    const railRect = railEl.getBoundingClientRect();
+    const listRect = listEl.getBoundingClientRect();
+    const chipRects = Array.from(railEl.querySelectorAll('.favorite-chip')).map(el => el.getBoundingClientRect());
+    const badgeRects = Array.from(railEl.querySelectorAll('.favorite-unread')).map(el => el.getBoundingClientRect());
+    const tops = chipRects.map(r => Math.round(r.top));
+    const distinctRows = new Set(tops).size;
+    return {
+      scrollWidth: railEl.scrollWidth,
+      clientWidth: railEl.clientWidth,
+      distinctRows,
+      badges: badgeRects.length,
+      allWithinRail: [...chipRects, ...badgeRects].every(r => r.left >= railRect.left - 1 && r.right <= railRect.right + 1
+        && r.top >= railRect.top - 1 && r.bottom <= railRect.bottom + 1),
+      listBelowRail: listRect.top >= railRect.bottom - 1,
+    };
+  });
+
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth + 1);
+  expect(layout.distinctRows).toBeGreaterThanOrEqual(2);
+  expect(layout.badges).toBe(12);
+  expect(layout.allWithinRail).toBe(true);
+  expect(layout.listBelowRail).toBe(true);
+});
+
+test('many favorites scroll inside the rail and leave room for conversations', async ({ page }) => {
+  await page.route(url => url.pathname === '/api/v1/outbox', route => route.fulfill({
+    json: Array.from({ length: 12 }, (_, idx) => ({
+      outbox_id: `waiting-${idx}`,
+      kind: 'text',
+      state: 'not_dispatched',
+      conversation_id: 'conv1',
+    })),
+  }));
+  const rail = await showFavorites(page, 40);
+  const scrollbar = () => rail.evaluate(el => {
+    const bar = getComputedStyle(el, '::-webkit-scrollbar');
+    return [getComputedStyle(el).scrollbarWidth, bar.display, bar.width];
+  });
+
+  const railHeight = () => rail.evaluate(el => el.getBoundingClientRect().height);
+  const visibleListHeight = () => page.evaluate(() => {
+    const list = document.getElementById('conversation-list').getBoundingClientRect();
+    const sidebar = document.getElementById('sidebar').getBoundingClientRect();
+    return Math.min(list.bottom, sidebar.bottom) - Math.max(list.top, sidebar.top);
+  });
+  const lastChipIsInRail = () => rail.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    const chip = el.lastElementChild.getBoundingClientRect();
+    return chip.top >= box.top && chip.bottom <= box.bottom;
+  });
+  const badgesCutThrough = () => rail.evaluate(el => {
+    const edge = el.getBoundingClientRect().top + el.clientTop + el.clientHeight;
+    return Array.from(el.querySelectorAll('.favorite-unread'))
+      .map(badge => badge.getBoundingClientRect())
+      .filter(box => box.top < edge - 0.5 && box.bottom > edge + 0.5).length;
+  });
+  const oneRow = 50;
+  const threeRows = 142;
+  const expectLayout = async (width, height, expectedRail, minList) => {
+    await page.setViewportSize({ width, height });
+    await expect.poll(railHeight).toBe(expectedRail);
+    await expect.poll(visibleListHeight).toBeGreaterThanOrEqual(minList);
+    expect(await scrollbar()).toEqual(['auto', 'block', '4px']);
+    await rail.evaluate(el => { el.scrollTop = 0; });
+    expect(await badgesCutThrough()).toBe(0);
+    await expect.poll(lastChipIsInRail).toBe(false);
+    await rail.hover();
+    await page.mouse.wheel(0, 2000);
+    await expect.poll(lastChipIsInRail).toBe(true);
+  };
+
+  await expectLayout(1100, 1200, threeRows, 600);
+  await expectLayout(1100, 800, threeRows, 350);
+  await expectLayout(1100, 601, threeRows, 200);
+  await expectLayout(1100, 600, oneRow, 300);
+  await expectLayout(820, 360, oneRow, 45);
+  // On a phone, an open thread covers the list.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('#chat-back-btn').click();
+  await expectLayout(390, 844, oneRow, 500);
+
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(page.locator('#outbox-tray .outbox-row')).toHaveCount(12);
+  await expectLayout(1100, 800, oneRow, 45);
+  await page.locator('#outbox-tray-close').click();
+  await expectLayout(1100, 800, threeRows, 350);
+});
+
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
   await request.post('/api/conversations/conv2/favorite', { data: { favorite: false } });
   await page.reload();
@@ -4557,6 +4684,19 @@ test('shows a failed outgoing bubble when send is rejected', async ({ page }) =>
   await expect(latestMessage.locator('.msg-retry-send')).toBeVisible();
 });
 
+const queuedSendCount = page => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+
+// The default server sends through the v2 outbox, which has no send keys.
+const serveLegacySends = page => page.route('**/api/status', route => route.fulfill({
+  json: {
+    v2_primary: false,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: false, paired: true },
+  },
+}));
+
 test('retries a failed queued message from the bubble', async ({ page }) => {
   const outbound = `Retry failed send ${Date.now()}`;
 
@@ -4582,6 +4722,128 @@ test('retries a failed queued message from the bubble', async ({ page }) => {
   const retriedMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
   await expect(retriedMessage.locator('.msg-status.status-failed')).toHaveCount(0);
   await expect(retriedMessage.locator('.msg-retry-send')).toHaveCount(0);
+});
+
+// The app stopped mid-send, so the message may already have gone out. Only a
+// press of "Send again" resends it, and the press names the send it repeats.
+test('asks before resending a message whose send was interrupted', async ({ page }) => {
+  const outbound = `Interrupted send ${Date.now()}`;
+  const first = Date.now() - 60_000;
+  const second = first + 30_000;
+  const interrupted = at => ({
+    status: 409,
+    json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'OpenMessage disconnected while this was sending.' },
+  });
+  const answers = [
+    { status: 409, json: { success: false, status: 'SENDING', error: 'message send already in progress' } },
+    interrupted(first),
+    { status: 503, json: { error: 'temporarily unavailable' } },
+    interrupted(second),
+    { status: 409, json: { success: false, status: 'FAILED', error: 'message send failed for this idempotency key' } },
+    { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-sent-again' } },
+  ];
+  const asked = [];
+  const keys = new Set();
+  await serveLegacySends(page);
+  await page.route('**/api/send', route => {
+    const body = route.request().postDataJSON();
+    asked.push(body.send_again || 0);
+    keys.add(body.idempotency_key);
+    return route.fulfill(answers[asked.length - 1]);
+  });
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const retry = bubble.locator('.msg-retry-send');
+  const menu = page.locator('#context-menu');
+  const shortcut = bubble.locator('.action-retry-send');
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect(retry).toHaveText('Retry');
+  await expect(shortcut).toHaveCount(1);
+
+  // A menu left open would still say "Retry send" after the answer changes. It
+  // covers the button here, but not on a wide message.
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await expect(menu).toContainText('Retry send');
+  await retry.dispatchEvent('click');
+  await expect(menu).toBeHidden();
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await expect(shortcut).toHaveCount(0);
+
+  // The answer can come between the two clicks of a double-click on Retry.
+  await retry.hover();
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.up({ clickCount: 2 });
+  await page.waitForTimeout(300);
+  expect(asked).toEqual([0, 0]);
+
+  const key = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1'))[0].id);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await expect(shortcut).toHaveCount(0);
+
+  // The retry after the 503 still repeats the first send. Another crash is a
+  // new question.
+  await retry.click();
+  await expect.poll(() => asked, { timeout: 15_000 }).toEqual([0, 0, first, first]);
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await menu.getByText('Send again (may duplicate)').click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second]);
+
+  // That send failed for good, so there's nothing left to repeat.
+  await expect(retry).toHaveText('Retry');
+  await retry.click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect([...keys]).toEqual([key]);
+});
+
+test('an interrupted photo or GIF names the send it repeats', async ({ page }) => {
+  const asked = [];
+  const keys = [];
+  const at = Date.now() - 60_000;
+  const answer = (route, key, sendAgain) => {
+    keys.push(key);
+    asked.push(sendAgain);
+    return route.fulfill(sendAgain
+      ? { status: 200, json: { success: true, status: 'SUCCESS', message_id: `e2e-again-${asked.length}` } }
+      : { status: 409, json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'It may already have been sent.' } });
+  };
+  await serveLegacySends(page);
+  await page.route('**/api/send-gif', route => {
+    const body = route.request().postDataJSON();
+    return answer(route, body.idempotency_key, body.send_again || 0);
+  });
+  await page.route('**/api/send-media', route => {
+    const form = route.request().postDataBuffer().toString('latin1');
+    const field = name => (form.match(new RegExp(`name="${name}"\\r\\n\\r\\n([^\\r]+)`)) || [])[1];
+    return answer(route, field('idempotency_key'), Number(field('send_again') || 0));
+  });
+  const retry = page.locator('#messages-area .msg-retry-send');
+
+  const threadID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.evaluate(id => localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+    id: 'tmp_gif', conversation_id: id, platform: 'sms', type: 'gif', status: 'pending',
+    gif_url: 'https://media.klipy.com/fake/again.gif', timestamp_ms: Date.now(),
+  }])), threadID);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await retry.click();
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+
+  await page.locator('#file-input').setInputFiles({ name: 'again.png', mimeType: 'image/png', buffer: Buffer.from('png') });
+  await page.locator('#send-btn').click();
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  // From the keyboard. Its click has no click count, unlike a mouse's.
+  await retry.press('Enter');
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(asked).toEqual([0, at, 0, at]);
+  expect(keys).toEqual(['tmp_gif', 'tmp_gif', expect.stringMatching(/^tmp_/), keys[2]]);
 });
 
 test('prunes a stale failed queued bubble when the retry is already sent', async ({ page, request }) => {
