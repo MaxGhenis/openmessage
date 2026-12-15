@@ -1,0 +1,246 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/photo-viewer.spec.js --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "failed-photos-not-remembered": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (kind === 'image' && photoKeyFor(el)) unavailablePhotos.add(photoKeyFor(el));\n",
+              ""
+             ]
+            ]
+           ],
+           "a-later-load-is-ignored": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (unavailablePhotos.delete(photoKeyFor(el))) syncFullscreenPhotoNav();\n",
+              ""
+             ]
+            ]
+           ],
+           "failed-photos-not-skipped": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (unavailablePhotos.has(photoKey(message))) continue;\n",
+              ""
+             ]
+            ]
+           ],
+           "failure-outlives-its-version": [
+            "internal/web/static/index.html",
+            [
+             [
+              ", String(message.media_version || '')]);",
+              "]);"
+             ]
+            ]
+           ],
+           "unchanged-render-skips-buttons": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (!older && sig === lastThreadSignature) {\n      syncFullscreenPhotoNav();\n",
+              "    if (!older && sig === lastThreadSignature) {\n"
+             ]
+            ]
+           ],
+           "focus-helper-unused": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (restoreFocus && !vid && overlay._triggerMsgID && overlay._restoreFocusOnClose) {",
+              "    if (false && restoreFocus && !vid && overlay._triggerMsgID && overlay._restoreFocusOnClose) {"
+             ]
+            ]
+           ],
+           "mouse-opens-focus-the-thumbnail": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (restoreFocus && !vid && overlay._triggerMsgID && overlay._restoreFocusOnClose) {",
+              "    if (restoreFocus && !vid && overlay._triggerMsgID) {"
+             ]
+            ]
+           ],
+           "no-redraw-on-close": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (message && !triggerEl?.isConnected && tryFocus(revealFullscreenPhoto(message))) return;\n",
+              ""
+             ]
+            ]
+           ],
+           "no-thread-fallback": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    row.tabIndex = -1;\n    tryFocus(row);\n",
+              ""
+             ]
+            ]
+           ],
+           "focus-unchecked": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      return document.activeElement === el;\n",
+              "      return true;\n"
+             ]
+            ]
+           ],
+           "offers-failed-sends": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (message.IsFromMe && isFailedMessageStatus(message.Status)) continue;\n",
+              ""
+             ]
+            ]
+           ],
+           "no-rebind-by-media": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (at >= 0 || !overlay._triggerMediaID) return at;\n",
+              "    return at;\n"
+             ]
+            ]
+           ],
+           "arrows-in-text-fields": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        if (e.target.matches?.('input, textarea, select') || e.target.isContentEditable) return;\n",
+              ""
+             ]
+            ]
+           ],
+           "never-shown": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (photos.some(Boolean)) button.hidden = false;\n",
+              ""
+             ]
+            ]
+           ],
+           "offers-videos": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (messageMediaDownloadInfo(message).kind !== 'image') continue;\n",
+              ""
+             ]
+            ]
+           ],
+           "offers-missing-photos": [
+            "internal/web/static/index.html",
+            [
+             [
+              "messageElementByID(message.MessageID)).canDownload) return message;",
+              "messageElementByID(message.MessageID))) return message;"
+             ]
+            ]
+           ],
+           "right-arrow-dead": [
+            "internal/web/static/index.html",
+            [
+             [
+              "moveFullscreenPhoto(overlay, e.key === 'ArrowLeft' ? -1 : 1);",
+              "if (e.key === 'ArrowLeft') moveFullscreenPhoto(overlay, -1);"
+             ]
+            ]
+           ],
+           "arrows-ignore-zoom": [
+            "internal/web/static/index.html",
+            [
+             [
+              "!e.altKey && !overlay.classList.contains('is-zoomed');",
+              "!e.altKey;"
+             ]
+            ]
+           ],
+           "focus-not-kept": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (button) opened.querySelector(`.${button.className}`).focus({ preventScroll: true });\n",
+              ""
+             ]
+            ]
+           ],
+           "focus-not-returned": [
+            "internal/web/static/index.html",
+            [
+             [
+              "openMediaElementFullscreen(revealFullscreenPhoto(message), { fromKeyboard: true });",
+              "openMediaElementFullscreen(revealFullscreenPhoto(message), { fromKeyboard: false });"
+             ]
+            ]
+           ],
+           "thread-stays-put": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    window.scrollToMessage(message.MessageID);\n",
+              ""
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/photo-viewer.spec.js --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/photo-viewer.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
