@@ -3026,11 +3026,6 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	}
 
 	existingMsg := b.matchLocalOutgoingMessage(conversationID, body, timestamp)
-	// The import has the text Signal Desktop showed, edits included, which is
-	// at least as new as the text Signal sent.
-	if existingMsg != nil && existingMsg.MessageID == localOutgoingMessageID(conversationID, timestamp, "") && strings.TrimSpace(existingMsg.Body) != "" {
-		body = existingMsg.Body
-	}
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
 	if existingMsg == nil && timestamp > 0 {
 		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
@@ -3223,11 +3218,9 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 	if replyToID := signalQuoteReplyID(conversationID, dataMessage.Quote); replyToID != "" {
 		updated.ReplyToID = replyToID
 	}
-	// An edit only fills in a photo the message doesn't have. It can land on
-	// a nearby message when its own isn't stored, and mustn't bring that one
-	// another photo or remove a file.
-	if !b.signalMediaFileThere(targetMessage.MediaID) {
-		b.setSignalAttachment(&updated, targetMessage, dataMessage.Attachments)
+	if len(dataMessage.Attachments) > 0 {
+		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
+		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
 	}
 	if err := b.store.UpsertMessage(&updated); err != nil {
 		return err
@@ -4109,11 +4102,11 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 		return nil
 	}
 	// The Signal Desktop import names a message of mine by its chat and send
-	// time, as Signal does, so a message with that name is this one, whatever
-	// its text. Two photos sent seconds apart have the same text, so it comes
-	// before the nearest one.
+	// time. Two photos sent seconds apart have the same text, so a message
+	// with that name and the same text comes before the nearest one.
 	if imported, err := b.store.GetMessageByID(localOutgoingMessageID(conversationID, timestamp, "")); err == nil && imported != nil &&
-		imported.ConversationID == conversationID && imported.IsFromMe && imported.SourcePlatform == "signal" {
+		imported.ConversationID == conversationID && imported.IsFromMe && imported.SourcePlatform == "signal" &&
+		strings.TrimSpace(imported.Body) == body {
 		return imported
 	}
 	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
@@ -4481,9 +4474,9 @@ const signalLocalAttachmentPrefix = "signallocal:"
 
 // setSignalAttachment points msg at the first attachment. signal-cli downloads
 // an attachment once, while receiving it. If its file is missing, or shorter
-// than Signal says, a copy that the stored message already names stays in use
-// while that copy's file is there. Without a size from Signal, a file that
-// isn't empty counts, as before.
+// than Signal says, a copy that the stored message already names, other than
+// one of signal-cli's own, stays in use while that copy's file is there.
+// Without a size from Signal, a file that isn't empty counts, as before.
 func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []signalAttachment) {
 	if len(attachments) == 0 {
 		return
@@ -4492,7 +4485,8 @@ func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []sign
 	if size := attachments[0].Size; size != nil && *size > 0 {
 		want = *size
 	}
-	if stored != nil && !signalAttachmentHas(b.configDir, attachments[0].ID, want) && b.signalMediaFileThere(stored.MediaID) {
+	if stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&
+		!signalAttachmentHas(b.configDir, attachments[0].ID, want) && signalMediaFileThere(stored.MediaID) {
 		msg.MimeType, msg.MediaID = stored.MimeType, stored.MediaID
 		return
 	}
@@ -4501,34 +4495,19 @@ func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []sign
 }
 
 // signalMediaFileThere says whether a stored reference may still have its
-// file. Only one of signal-cli's files or a local file that is missing, empty
-// or not a regular file counts as gone. Other references, and a file that
-// can't be checked, are kept, as before.
-func (b *Bridge) signalMediaFileThere(mediaID string) bool {
+// file. A local file that is missing, empty or not a regular file counts as
+// gone, as does no reference. Other references, and a file that can't be
+// checked, are kept, as before.
+func signalMediaFileThere(mediaID string) bool {
 	if strings.TrimSpace(mediaID) == "" {
 		return false
 	}
-	var paths []string
-	if id, err := decodeSignalAttachmentRef(mediaID); err == nil && b.configDir != "" {
-		for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
-			if base := filepath.Base(candidate); base == candidate && base != "." && base != ".." {
-				paths = append(paths, filepath.Join(b.configDir, "attachments", base))
-			}
-		}
-	} else if path, err := decodeSignalLocalAttachmentRef(mediaID); err == nil {
-		paths = []string{path}
-	}
-	if len(paths) == 0 {
+	path, err := decodeSignalLocalAttachmentRef(mediaID)
+	if err != nil {
 		return true
 	}
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		gone := os.IsNotExist(err) || (err == nil && (!info.Mode().IsRegular() || info.Size() == 0))
-		if !gone {
-			return true
-		}
-	}
-	return false
+	info, err := os.Stat(path)
+	return !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))
 }
 
 func encodeSignalAttachmentRef(id string) string {
