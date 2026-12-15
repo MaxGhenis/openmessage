@@ -27,6 +27,16 @@ async function readSidebarLayout(page) {
         bottom: r.bottom,
       };
     });
+    const filterPills = Array.from(document.querySelectorAll('#sidebar-tabs .sidebar-tab, #sidebar-tab-add, #select-toggle-btn, #sidebar-source-filters .source-filter-btn')).map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        text: (el.textContent || '').trim(),
+        left: r.left,
+        right: r.right,
+        width: r.width,
+        height: r.height,
+      };
+    });
     return {
       appClientWidth: app.clientWidth,
       gridTemplateColumns: window.getComputedStyle(app).gridTemplateColumns,
@@ -39,6 +49,7 @@ async function readSidebarLayout(page) {
       resizerCursor: resizerStyle.cursor,
       resizer,
       buttons,
+      filterPills,
       cssVar: app.style.getPropertyValue('--sidebar-width'),
       storedWidth: window.localStorage.getItem('openmessage:sidebar-width'),
     };
@@ -61,6 +72,11 @@ function expectHeaderUnclippedAndStacked(layout) {
     if (i > 0) {
       expect(btn.left).toBeGreaterThanOrEqual(layout.buttons[i - 1].right);
     }
+  }
+  for (const pill of layout.filterPills) {
+    if (pill.width === 0 && pill.height === 0) continue;
+    expect(pill.left).toBeGreaterThanOrEqual(layout.sidebar.left);
+    expect(pill.right).toBeLessThanOrEqual(layout.sidebar.right);
   }
 }
 

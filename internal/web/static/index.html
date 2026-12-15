@@ -3417,20 +3417,19 @@ body.sidebar-resizing {
 /* ─── Tab bar (Recent / Archive / custom / +) ─── */
 .sidebar-tabs-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 0 20px 8px;
 }
 
 .sidebar-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   flex: 1 1 auto;
-  overflow-x: auto;
-  scrollbar-width: none;
+  min-width: 0;
 }
-
-.sidebar-tabs::-webkit-scrollbar { display: none; }
 
 .sidebar-tab {
   flex: 0 0 auto;
@@ -3840,14 +3839,9 @@ body.sidebar-resizing {
 
 .sidebar-source-filters {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 0 20px 12px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.sidebar-source-filters::-webkit-scrollbar {
-  display: none;
 }
 
 .source-filter-btn {
