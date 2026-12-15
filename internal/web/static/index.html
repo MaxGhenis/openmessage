@@ -15202,39 +15202,6 @@ body::after {
     const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
     const initialScheduleSessionID = scheduleCustomSessionID;
-    const entries = [];
-    if (hasMedia) {
-      entries.push({
-        item: {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'media',
-          body: sendsCaptionedMedia ? text : '',
-          reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
-          file_name: file.name || 'attachment',
-          mime_type: file.type || 'application/octet-stream',
-          file_size: file.size || 0,
-          timestamp_ms: Date.now(),
-          status: 'pending',
-        },
-        file,
-      });
-    }
-    if (text && !sendsCaptionedMedia) {
-      entries.push({
-        item: {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'text',
-          body: text,
-          reply_to_id: replyToID,
-          timestamp_ms: Date.now() + (entries.length ? 1 : 0),
-          status: 'pending',
-        },
-      });
-    }
     composeSendInFlight = true;
     clearThreadFeedback();
     $composeInput.value = '';
@@ -15247,6 +15214,39 @@ body::after {
     autoResize();
 
     try {
+      const entries = [];
+      if (hasMedia) {
+        entries.push({
+          item: {
+            id: queuedSendID(),
+            conversation_id: sendConvoId,
+            platform: activePlatform,
+            type: 'media',
+            body: sendsCaptionedMedia ? text : '',
+            reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
+            file_name: file.name || 'attachment',
+            mime_type: file.type || 'application/octet-stream',
+            file_size: file.size || 0,
+            timestamp_ms: Date.now(),
+            status: 'pending',
+          },
+          file,
+        });
+      }
+      if (text && !sendsCaptionedMedia) {
+        entries.push({
+          item: {
+            id: queuedSendID(),
+            conversation_id: sendConvoId,
+            platform: activePlatform,
+            type: 'text',
+            body: text,
+            reply_to_id: replyToID,
+            timestamp_ms: Date.now() + (entries.length ? 1 : 0),
+            status: 'pending',
+          },
+        });
+      }
       const queuedItems = await enqueueQueuedSends(entries);
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
@@ -17158,43 +17158,43 @@ body::after {
 	    clearThreadFeedback();
 	    gifSending = true;
 	    const initialScheduleSessionID = scheduleCustomSessionID;
-	    const entries = [{
-	      item: {
-	        id: queuedSendID(),
-	        conversation_id: sendConvoId,
-	        platform: activePlatform,
-	        type: 'gif',
-	        body: supportsMediaCaption ? text : '',
-	        reply_to_id: supportsMediaCaption ? replyToID : '',
-	        gif_url: result.url,
-	        fallback_gif_url: result.gif_url || '',
-	        preview_url: result.preview_url,
-	        file_name: result.title || 'GIF',
-	        mime_type: result.mime_type || 'image/gif',
-	        timestamp_ms: Date.now(),
-	        status: 'pending',
-	      },
-	    }];
-	    if (text && !supportsMediaCaption) {
-	      entries.push({
-	        item: {
-	          id: queuedSendID(),
-	          conversation_id: sendConvoId,
-	          platform: activePlatform,
-	          type: 'text',
-	          body: text,
-	          reply_to_id: replyToID,
-	          timestamp_ms: Date.now() + 1,
-	          status: 'pending',
-	        },
-	      });
-	    }
 	    $composeInput.value = '';
 	    forgetComposeText(sendConvoId);
 	    clearReply();
 	    autoResize();
 
 	    try {
+	      const entries = [{
+	        item: {
+	          id: queuedSendID(),
+	          conversation_id: sendConvoId,
+	          platform: activePlatform,
+	          type: 'gif',
+	          body: supportsMediaCaption ? text : '',
+	          reply_to_id: supportsMediaCaption ? replyToID : '',
+	          gif_url: result.url,
+	          fallback_gif_url: result.gif_url || '',
+	          preview_url: result.preview_url,
+	          file_name: result.title || 'GIF',
+	          mime_type: result.mime_type || 'image/gif',
+	          timestamp_ms: Date.now(),
+	          status: 'pending',
+	        },
+	      }];
+	      if (text && !supportsMediaCaption) {
+	        entries.push({
+	          item: {
+	            id: queuedSendID(),
+	            conversation_id: sendConvoId,
+	            platform: activePlatform,
+	            type: 'text',
+	            body: text,
+	            reply_to_id: replyToID,
+	            timestamp_ms: Date.now() + 1,
+	            status: 'pending',
+	          },
+	        });
+	      }
 	      const queuedItems = await enqueueQueuedSends(entries);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();

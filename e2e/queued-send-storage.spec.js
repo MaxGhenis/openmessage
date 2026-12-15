@@ -399,17 +399,17 @@ test('a photo with text writes both items together before waiting on attachment 
   const photo = newPhoto();
   const threadID = await openThread(page);
 
-  await page.evaluate(({ key, body }) => {
+  await page.evaluate(key => {
     const setItem = Storage.prototype.setItem;
     const idbPut = IDBObjectStore.prototype.put;
     window.__setItemCalls = 0;
     window.__idbPutCalls = 0;
+    window.__rejectedWrites = [];
     Storage.prototype.setItem = function (name, value) {
       if (name === key) {
         window.__setItemCalls += 1;
-        if (String(value).includes(body)) {
-          throw new DOMException('full', 'QuotaExceededError');
-        }
+        window.__rejectedWrites.push(String(value));
+        throw new DOMException('full', 'QuotaExceededError');
       }
       return setItem.call(this, name, value);
     };
@@ -421,7 +421,7 @@ test('a photo with text writes both items together before waiting on attachment 
       Storage.prototype.setItem = setItem;
       IDBObjectStore.prototype.put = idbPut;
     };
-  }, { key: LIST, body: text });
+  }, LIST);
 
   let sendRequests = 0;
   await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
@@ -434,10 +434,23 @@ test('a photo with text writes both items together before waiting on attachment 
   await page.locator('#send-btn').click();
 
   await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  expect(await page.evaluate(() => ({ setItemCalls: window.__setItemCalls, idbPutCalls: window.__idbPutCalls }))).toEqual({
-    setItemCalls: 1,
-    idbPutCalls: 0,
-  });
+  const attempted = await page.evaluate(() => ({
+    setItemCalls: window.__setItemCalls,
+    idbPutCalls: window.__idbPutCalls,
+    writes: window.__rejectedWrites.map(raw => JSON.parse(raw)),
+  }));
+  expect(attempted.setItemCalls).toBe(1);
+  expect(attempted.idbPutCalls).toBe(0);
+  expect(attempted.writes).toHaveLength(1);
+  expect(attempted.writes[0].map(item => ({
+    type: item.type,
+    body: item.body,
+    file_name: item.file_name || '',
+    conversation_id: item.conversation_id,
+  }))).toEqual([
+    { type: 'media', body: '', file_name: 'photo.png', conversation_id: threadID },
+    { type: 'text', body: text, file_name: '', conversation_id: threadID },
+  ]);
   expect(sendRequests).toBe(0);
   expect(await saved(page)).toEqual([]);
   await expect(bubble(page, text)).toHaveCount(0);
