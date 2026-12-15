@@ -3324,11 +3324,10 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
 	target.ReplyToID = firstNonEmpty(strings.TrimSpace(placeholder.ReplyToID), strings.TrimSpace(target.ReplyToID))
+	// The placeholder is the edit, so it decides whether you're still mentioned.
 	if placeholder.Edited {
 		target.Edited = true
-	}
-	if placeholder.MentionsMe {
-		target.MentionsMe = true
+		target.MentionsMe = placeholder.MentionsMe
 	}
 	if strings.TrimSpace(target.MediaID) == "" {
 		target.MediaID = strings.TrimSpace(placeholder.MediaID)

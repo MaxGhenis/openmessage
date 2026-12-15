@@ -199,6 +199,8 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// one is empty (an edit carries a non-empty body and still updates).
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
+	// Once a message is edited, a copy of the original can't bring back its
+	// body or its mentions_me.
 	_, err := tx.Exec(`
 		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -210,7 +212,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			timestamp_ms=CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE messages.timestamp_ms END,
 			status=excluded.status,
 			is_from_me=excluded.is_from_me,
-			mentions_me=excluded.mentions_me,
+			mentions_me=CASE WHEN messages.edited = 0 OR excluded.edited != 0 THEN excluded.mentions_me ELSE messages.mentions_me END,
 			media_id=CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
 			mime_type=CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
 			decryption_key=CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,

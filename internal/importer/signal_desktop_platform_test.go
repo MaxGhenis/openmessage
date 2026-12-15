@@ -825,9 +825,11 @@ const signalTestSchema = `
 	CREATE TABLE message_attachments (messageId TEXT, contentType TEXT, path TEXT, fileName TEXT, caption TEXT);
 	INSERT INTO conversations (id, type, profileFullName, e164, active_at) VALUES ('ann', 'private', 'Ann', '+15551230001', 4000);`
 
-const signalTestMessages = `
+const signalTestMessagesTable = `
 	CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at INTEGER, received_at INTEGER,
-		source TEXT, sourceServiceId TEXT, json TEXT);
+		source TEXT, sourceServiceId TEXT, json TEXT, mentionsMe INTEGER);`
+
+const signalTestMessages = signalTestMessagesTable + `
 	INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
 		('1', 'ann', 'text', 'old row with a nonstandard type', 1000, '{"quote":false}'),
 		('2', 'ann', 'incoming', 'malformed json', 2000, '{broken'),
@@ -921,9 +923,7 @@ func TestSignalDesktopLinuxImportsHistory(t *testing.T) {
 // SQLite resolves symlinks to keep -wal beside the target file. Snapshotting a
 // symlinked db.sqlite must therefore resolve the target before checking for -wal.
 func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
-	initial := signalTestSchema + `
-		CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at INTEGER, received_at INTEGER,
-			source TEXT, sourceServiceId TEXT, json TEXT);
+	initial := signalTestSchema + signalTestMessagesTable + `
 		INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
 			('1', 'ann', 'incoming', 'checkpointed', 1000, '{}');
 		PRAGMA wal_checkpoint(TRUNCATE);
@@ -991,9 +991,7 @@ func TestSignalDesktopLinuxSymlinkedDatabaseSnapshotsWAL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := decoyDB.Exec(signalTestSchema + `
-			CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at INTEGER, received_at INTEGER,
-				source TEXT, sourceServiceId TEXT, json TEXT);
+		if _, err := decoyDB.Exec(signalTestSchema + signalTestMessagesTable + `
 			INSERT INTO messages (id, conversationId, type, body, sent_at, json) VALUES
 				('decoy', 'ann', 'incoming', 'stale decoy', 500, '{}');`); err != nil {
 			decoyDB.Close()
@@ -1089,7 +1087,7 @@ func TestSignalDesktopDarwinFullImportIncludesOlderProfile(t *testing.T) {
 func TestSignalDesktopFractionalSentAtConsistentAcrossImportModes(t *testing.T) {
 	const fractionalSchema = signalTestSchema + `
 		CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at REAL, received_at INTEGER,
-			source TEXT, sourceServiceId TEXT, json TEXT);
+			source TEXT, sourceServiceId TEXT, json TEXT, mentionsMe INTEGER);
 		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, json) VALUES
 			('frac', 'ann', 'incoming', 'fractional sent_at', 0.5, 3000, '{}');`
 

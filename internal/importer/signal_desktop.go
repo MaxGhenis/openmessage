@@ -293,9 +293,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		} else {
 			result.MessagesDuplicate++
 			// The live connection may have seen a mention that Desktop didn't
-			// record. Desktop also doesn't update its flag when a message is
-			// edited, so an edited row keeps the live value.
-			msg.MentionsMe = existing.MentionsMe || (msg.MentionsMe && !existing.Edited)
+			// record. UpsertMessage keeps an edited row's own value.
+			msg.MentionsMe = msg.MentionsMe || existing.MentionsMe
 		}
 		if err := store.UpsertMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))

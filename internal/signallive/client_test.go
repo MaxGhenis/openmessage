@@ -2036,6 +2036,7 @@ func TestHandleReceiveOutputMergesMissingIncomingSignalEditAliasIntoRealMessage(
 		TimestampMS:    1700000000123,
 		Status:         "received",
 		IsFromMe:       false,
+		Edited:         true,
 		SourcePlatform: "signal",
 		SourceID:       signalMissingEditSourceID(conversationID, "+15551234567", 1700000000123),
 	}); err != nil {
@@ -2048,9 +2049,16 @@ func TestHandleReceiveOutputMergesMissingIncomingSignalEditAliasIntoRealMessage(
 		configDir: t.TempDir(),
 	}
 
-	payload := `{"account":"+15551230000","envelope":{"source":"+15551234567","sourceName":"Taylor","timestamp":1700000001123,"dataMessage":{"timestamp":1700000000123,"message":"before edit"}}}`
-	if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
-		t.Fatalf("handleReceiveOutput(): %v", err)
+	// The original mentioned you and the edit doesn't. It arrives late, then again.
+	payload := `{"account":"+15551230000","envelope":{"source":"+15551234567","sourceName":"Taylor","timestamp":1700000001123,"dataMessage":{"timestamp":1700000000123,"message":"before edit","mentions":[{"number":"+15551230000"}]}}}`
+	for delivery := 1; delivery <= 2; delivery++ {
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		msgs, err := store.GetMessagesByConversation(conversationID, 10)
+		if err != nil || len(msgs) != 1 || msgs[0].MentionsMe || !msgs[0].Edited {
+			t.Fatalf("delivery %d left %+v, %v; want one edited message that doesn't mention you", delivery, msgs, err)
+		}
 	}
 
 	msgs, err := store.GetMessagesByConversation(conversationID, 10)
