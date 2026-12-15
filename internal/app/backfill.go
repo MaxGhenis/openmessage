@@ -923,14 +923,30 @@ func (a *App) reconcileEditReplacement(convID, messageID string, timestampMS int
 				minPageTS = ts
 			}
 		}
-		cursor = msgResp.GetCursor()
-		if cursor == nil {
-			reachedEnd = true
+		if timestampMS > 0 && minPageTS > 0 && minPageTS <= timestampMS-db.GoogleEditTimestampWindowMS {
 			break
 		}
-		if timestampMS > 0 && minPageTS > 0 && minPageTS <= timestampMS-10 {
+
+		nextCursor := msgResp.GetCursor()
+		if nextCursor != nil && nextCursor.GetLastItemID() == "" && nextCursor.GetLastItemTimestamp() == 0 {
+			nextCursor = nil
+		}
+		if nextCursor == nil {
+			if len(msgs) < recentReconcileMessageLimit {
+				reachedEnd = true
+				break
+			}
+			if oldest := oldestCursorAnchor(msgs, msgs); oldest != nil {
+				nextCursor = &gmproto.Cursor{
+					LastItemID:        oldest.GetMessageID(),
+					LastItemTimestamp: oldest.GetTimestamp() / 1000,
+				}
+			}
+		}
+		if nextCursor == nil || (cursor != nil && nextCursor.GetLastItemID() == cursor.GetLastItemID() && nextCursor.GetLastItemTimestamp() == cursor.GetLastItemTimestamp()) {
 			break
 		}
+		cursor = nextCursor
 	}
 
 	if len(fetched) == 0 {
@@ -973,9 +989,17 @@ func (a *App) pruneMissingGoogleMessages(convID string, fetched []*gmproto.Messa
 			}
 		}
 	}
-	if reachedEnd {
-		minTS = 0
-	} else if len(presentIDs) < 2 || minTS >= maxTS {
+	if triggerTimestampMS > 0 {
+		if upper := triggerTimestampMS + db.GoogleEditTimestampWindowMS; upper > maxTS {
+			maxTS = upper
+		}
+		if reachedEnd {
+			if lower := triggerTimestampMS - db.GoogleEditTimestampWindowMS; minTS == 0 || lower < minTS {
+				minTS = lower
+			}
+		}
+	}
+	if (!reachedEnd && len(presentIDs) < 2) || minTS >= maxTS {
 		return nil, nil
 	}
 	return a.Store.ReconcileGoogleMessagesWindow(convID, presentIDs, minTS, maxTS, triggerMsgID, triggerTimestampMS, triggerIsFromMe)

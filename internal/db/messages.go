@@ -982,7 +982,7 @@ func (s *Store) ReconcileGoogleMessagesWindow(conversationID string, presentIDs 
 			if diff < 0 {
 				diff = -diff
 			}
-			if diff <= googleEditTimestampWindowMS {
+			if diff <= GoogleEditTimestampWindowMS {
 				replacedNearTrigger = true
 			}
 		}

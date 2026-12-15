@@ -2104,34 +2104,129 @@ func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
 }
 
 func TestReconcileEditReplacementPrunesReplacedGoogleMessage(t *testing.T) {
-	mock := singleInboxMock("423", "Lisa")
-	mock.messages = map[string][][]*gmproto.Message{
-		"423": {{
-			makeMsg("18227", "423", "good luck with pat duty today.", 1797338607291),
-			makeMsg("18225", "423", "earlier", 1797287859338),
-		}},
-	}
-	a := newTestApp(t, mock)
-
-	for _, m := range []*db.Message{
-		{MessageID: "18225", ConversationID: "423", Body: "earlier", TimestampMS: 1797287859338, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
-		{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
-		{MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
-	} {
-		if err := a.Store.UpsertMessage(m); err != nil {
-			t.Fatalf("seed %s: %v", m.MessageID, err)
+	t.Run("cursor nil preserves older history below fetched window", func(t *testing.T) {
+		mock := singleInboxMock("423", "Lisa")
+		mock.messages = map[string][][]*gmproto.Message{
+			"423": {{
+				makeMsg("18227", "423", "good luck with pat duty today.", 1797338607291),
+				makeMsg("18225", "423", "earlier", 1797287859338),
+			}},
 		}
-	}
+		a := newTestApp(t, mock)
 
-	a.reconcileEditReplacement("423", "18227", 1797338607291, true)
+		for _, m := range []*db.Message{
+			{MessageID: "18220", ConversationID: "423", Body: "older history", TimestampMS: 1797287000000, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+			{MessageID: "18225", ConversationID: "423", Body: "earlier", TimestampMS: 1797287859338, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+			{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+			{MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		} {
+			if err := a.Store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
 
-	if gone, _ := a.Store.GetMessageByID("18226"); gone != nil {
-		t.Fatalf("18226 should be pruned after edit reconcile, got %+v", gone)
-	}
-	if kept, _ := a.Store.GetMessageByID("18227"); kept == nil || !kept.Edited {
-		t.Fatalf("18227 = %+v, want non-nil with Edited=true", kept)
-	}
-	if earlier, _ := a.Store.GetMessageByID("18225"); earlier == nil {
-		t.Fatal("18225 should remain untouched")
-	}
+		a.reconcileEditReplacement("423", "18227", 1797338607291, true)
+
+		if gone, _ := a.Store.GetMessageByID("18226"); gone != nil {
+			t.Fatalf("18226 should be pruned after edit reconcile, got %+v", gone)
+		}
+		if kept, _ := a.Store.GetMessageByID("18227"); kept == nil || !kept.Edited {
+			t.Fatalf("18227 = %+v, want non-nil with Edited=true", kept)
+		}
+		for _, keepID := range []string{"18220", "18225"} {
+			if m, _ := a.Store.GetMessageByID(keepID); m == nil {
+				t.Fatalf("%s should remain untouched when cursor is nil", keepID)
+			}
+		}
+	})
+
+	t.Run("multi-page fetch reaches edit target", func(t *testing.T) {
+		mock := singleInboxMock("423", "Lisa")
+		mock.messages = map[string][][]*gmproto.Message{
+			"423": {
+				{makeMsg("18230", "423", "newer", 1797339047481)},
+				{
+					makeMsg("18227", "423", "good luck with pat duty today.", 1797338607291),
+					makeMsg("18225", "423", "earlier", 1797287859338),
+				},
+			},
+		}
+		a := newTestApp(t, mock)
+
+		for _, m := range []*db.Message{
+			{MessageID: "18225", ConversationID: "423", Body: "earlier", TimestampMS: 1797287859338, Status: "INCOMING_COMPLETE", IsFromMe: false, SourcePlatform: "sms"},
+			{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+			{MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+			{MessageID: "18230", ConversationID: "423", Body: "newer", TimestampMS: 1797339047481, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		} {
+			if err := a.Store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		a.reconcileEditReplacement("423", "18227", 1797338607291, true)
+
+		if gone, _ := a.Store.GetMessageByID("18226"); gone != nil {
+			t.Fatalf("18226 should be pruned after multi-page edit reconcile, got %+v", gone)
+		}
+		if kept, _ := a.Store.GetMessageByID("18227"); kept == nil || !kept.Edited {
+			t.Fatalf("18227 = %+v, want non-nil with Edited=true", kept)
+		}
+	})
+
+	t.Run("single-message thread prunes bounded window", func(t *testing.T) {
+		mock := singleInboxMock("423", "Lisa")
+		mock.messages = map[string][][]*gmproto.Message{
+			"423": {{makeMsg("18227", "423", "good luck with pat duty today.", 1797338607291)}},
+		}
+		a := newTestApp(t, mock)
+
+		for _, m := range []*db.Message{
+			{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+			{MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		} {
+			if err := a.Store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		a.reconcileEditReplacement("423", "18227", 1797338607291, true)
+
+		if gone, _ := a.Store.GetMessageByID("18226"); gone != nil {
+			t.Fatalf("18226 should be pruned in single-message thread, got %+v", gone)
+		}
+		if kept, _ := a.Store.GetMessageByID("18227"); kept == nil || !kept.Edited {
+			t.Fatalf("18227 = %+v, want non-nil with Edited=true", kept)
+		}
+	})
+
+	t.Run("oldest message in multi-message thread at reachedEnd prunes replaced original", func(t *testing.T) {
+		mock := singleInboxMock("423", "Lisa")
+		mock.messages = map[string][][]*gmproto.Message{
+			"423": {{
+				makeMsg("18230", "423", "newer", 1797339047481),
+				makeMsg("18227", "423", "good luck with pat duty today.", 1797338607291),
+			}},
+		}
+		a := newTestApp(t, mock)
+
+		for _, m := range []*db.Message{
+			{MessageID: "18226", ConversationID: "423", Body: "good luck with pat due today.", TimestampMS: 1797338607290, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+			{MessageID: "18227", ConversationID: "423", Body: "good luck with pat duty today.", TimestampMS: 1797338607291, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+			{MessageID: "18230", ConversationID: "423", Body: "newer", TimestampMS: 1797339047481, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms"},
+		} {
+			if err := a.Store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		a.reconcileEditReplacement("423", "18227", 1797338607291, true)
+
+		if gone, _ := a.Store.GetMessageByID("18226"); gone != nil {
+			t.Fatalf("18226 should be pruned when 18227 is oldest at reachedEnd, got %+v", gone)
+		}
+		if kept, _ := a.Store.GetMessageByID("18227"); kept == nil || !kept.Edited {
+			t.Fatalf("18227 = %+v, want non-nil with Edited=true", kept)
+		}
+	})
 }

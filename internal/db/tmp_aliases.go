@@ -1147,7 +1147,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	if !state.Existed && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_") &&
 		m.TimestampMS > 0 && (wireTmpID == "" || wireTmpID == m.MessageID) &&
 		len(res.DeletedPlaceholderIDs) == 0 && !res.MatchedAlias {
-		nearby, nerr := hasNearbyGoogleMessageTx(tx, m, googleEditTimestampWindowMS)
+		nearby, nerr := hasNearbyGoogleMessageTx(tx, m, GoogleEditTimestampWindowMS)
 		if nerr != nil {
 			return nil, nerr
 		}
@@ -1160,7 +1160,9 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	return res, nil
 }
 
-const googleEditTimestampWindowMS int64 = 10
+// GoogleEditTimestampWindowMS is the +/- timestamp window (ms) used to detect
+// and reconcile Google Messages RCS edits that arrive with a new messageID.
+const GoogleEditTimestampWindowMS int64 = 10
 
 func hasNearbyGoogleMessageTx(tx *sql.Tx, m *Message, windowMS int64) (bool, error) {
 	if tx == nil || m == nil || strings.TrimSpace(m.ConversationID) == "" || m.TimestampMS <= 0 {
