@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>OpenMessage</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
@@ -6115,6 +6115,12 @@ html[data-theme="light"] .theme-icon-moon {
 }
 
 @media (max-width: 768px) {
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
   body {
     padding: 0;
   }
@@ -6125,9 +6131,49 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   .app {
+    position: fixed;
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    width: 100%;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     height: 100vh;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
     border-radius: 0;
+  }
+
+  .sidebar {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
+  }
+
+  .chat-pane {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .new-msg-input-area {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
+  .compose-input,
+  #search-input,
+  #thread-search-input,
+  .new-msg-phone,
+  .gif-search input,
+  .forward-search,
+  #contacts-search-input {
+    font-size: 16px;
   }
 
   .sidebar-header {
@@ -6205,8 +6251,18 @@ html[data-theme="light"] .theme-icon-moon {
 
   .compose-bar {
     margin-top: 16px;
-    margin-bottom: 16px;
+    margin-bottom: max(16px, env(safe-area-inset-bottom));
     border-radius: 16px;
+  }
+
+  :where(html.keyboard-open) .compose-bar {
+    margin: 6px 10px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  :where(html.keyboard-open) .compose-input {
+    max-height: min(96px, 24vh);
   }
 
   .empty-state {
@@ -22111,8 +22167,131 @@ html[data-theme="light"] .theme-icon-moon {
     });
   }
 
+  function initMobileViewportSync() {
+    const root = document.documentElement;
+    const baselineByOrientation = { portrait: 0, landscape: 0 };
+    let lastMessagesClientHeight = 0;
+    let rafId = 0;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+    }
+
+    function isEditableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+      if (tag === 'INPUT') {
+        const type = String(el.type || 'text').toLowerCase();
+        const nonText = new Set([
+          'button', 'checkbox', 'color', 'file', 'hidden',
+          'image', 'radio', 'range', 'reset', 'submit',
+        ]);
+        return !nonText.has(type) && !el.disabled && !el.readOnly;
+      }
+      return !!el.isContentEditable;
+    }
+
+    function syncViewport() {
+      rafId = 0;
+      if (!isMobileViewport()) {
+        root.style.removeProperty('--vvh');
+        root.style.removeProperty('--vv-top');
+        root.classList.remove('keyboard-open');
+        lastMessagesClientHeight = 0;
+        return;
+      }
+
+      const layoutW = window.innerWidth || root.clientWidth || 0;
+      const layoutH = window.innerHeight || root.clientHeight || 0;
+      const vv = window.visualViewport;
+      if (vv && ((vv.scale && vv.scale > 1.05) || (layoutW > 0 && vv.width > 0 && vv.width < layoutW * 0.95))) {
+        return;
+      }
+
+      const vvH = vv && vv.height > 0 ? Math.round(vv.height) : layoutH;
+      const vvTop = vv && vv.offsetTop > 0 ? Math.round(vv.offsetTop) : 0;
+      if (!vvH) return;
+
+      const orientKey = layoutW > layoutH ? 'landscape' : 'portrait';
+      const editableFocused = isEditableElement(document.activeElement);
+      if (!editableFocused || vvH > baselineByOrientation[orientKey]) {
+        baselineByOrientation[orientKey] = Math.max(baselineByOrientation[orientKey], layoutH, vvH);
+      }
+      const baselineH = Math.max(baselineByOrientation[orientKey], layoutH);
+      const keyboardOpen = (layoutH - vvH > 100) || (editableFocused && (baselineH - vvH > 100));
+
+      const msgArea = document.getElementById('messages-area');
+      const threadVisible = !!(
+        msgArea &&
+        document.body &&
+        document.body.classList.contains('thread-open') &&
+        msgArea.style.display !== 'none'
+      );
+      const prevMsgH = threadVisible ? (lastMessagesClientHeight || msgArea.clientHeight) : 0;
+
+      root.style.setProperty('--vvh', `${vvH}px`);
+      root.style.setProperty('--vv-top', `${vvTop}px`);
+      root.classList.toggle('keyboard-open', keyboardOpen);
+
+      if (keyboardOpen && vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
+        document.scrollingElement.scrollTop = 0;
+      }
+
+      if (threadVisible) {
+        const nextMsgH = msgArea.clientHeight;
+        if (prevMsgH > 0 && nextMsgH > 0 && Math.abs(prevMsgH - nextMsgH) > 4) {
+          const delta = prevMsgH - nextMsgH;
+          if (delta > 0) {
+            msgArea.scrollTop += delta;
+          } else if (msgArea.scrollTop > 0) {
+            msgArea.scrollTop = Math.max(0, msgArea.scrollTop + delta);
+          }
+        }
+        lastMessagesClientHeight = nextMsgH;
+      } else {
+        lastMessagesClientHeight = 0;
+      }
+    }
+
+    function scheduleViewportSync() {
+      if (rafId) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(syncViewport);
+      } else {
+        syncViewport();
+      }
+    }
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleViewportSync, { passive: true });
+      window.visualViewport.addEventListener('scroll', scheduleViewportSync, { passive: true });
+    }
+    window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    window.addEventListener('orientationchange', () => {
+      baselineByOrientation.portrait = 0;
+      baselineByOrientation.landscape = 0;
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    }, { passive: true });
+
+    document.addEventListener('focusin', (ev) => {
+      if (!isEditableElement(ev.target)) return;
+      scheduleViewportSync();
+      window.setTimeout(syncViewport, 100);
+      window.setTimeout(syncViewport, 280);
+    });
+    document.addEventListener('focusout', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    });
+
+    syncViewport();
+  }
+
   // ─── Init ───
   initSidebarResizer();
+  initMobileViewportSync();
   registerServiceWorker();
   syncReadReceiptsButton();
   syncNotificationButton();
