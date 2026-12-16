@@ -24,10 +24,11 @@ func main() {
 
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "Usage: openmessage <pair|serve|demo|backup|migrate|read|thread|threads|send|import>")
-		fmt.Fprintln(os.Stderr, "  pair [--google|--google-file path]       - Pair with your phone via QR or Google account cookies")
+		fmt.Fprintln(os.Stderr, "  pair --google|--google-stdin|--google-file path|--google-chrome [profile] - Pair via Google Account and emoji confirmation")
 		fmt.Fprintln(os.Stderr, "  serve [--demo] [--web|--no-web] [--mcp-sse|--no-mcp-sse] [--mcp-stdio] - Start explicit web/MCP transports")
 		fmt.Fprintln(os.Stderr, "  demo                                     - Start a seeded fake-data UI with live transports disabled")
 		fmt.Fprintln(os.Stderr, "  backup [--to dir] [--json]               - Create a verified legacy migration backup and manifest")
+		fmt.Fprintln(os.Stderr, "  compact [--apply] [--backup-dir dir] [--json] - Return the legacy store's free pages to disk (dry run by default; quit the app before --apply)")
 		fmt.Fprintln(os.Stderr, "  migrate [--check] [--from dir] [--to dir] [--json] - Transform the legacy store into a validated v2 store")
 		fmt.Fprintln(os.Stderr, "  repair google-idspace --since <RFC3339|unix-ms> [--apply] [--json] - Re-file v2 rows misrouted by a Google device id-space reset (dry run by default)")
 		fmt.Fprintln(os.Stderr, "  read <query> [--limit N] [--phone X] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json] - Search the local store")
@@ -41,6 +42,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  import imessage [db-path]                 - Import iMessage (needs Full Disk Access)")
 		fmt.Fprintln(os.Stderr, "  import whatsapp <chat.txt> [--name You]   - Import WhatsApp text export")
 		fmt.Fprintln(os.Stderr, "  import signal [support-dir]               - Import Signal Desktop history")
+		fmt.Fprintln(os.Stderr, "  media import <message-id|v2msg:<id>:<n>> <file> [--ordinal N] [--sha256 HEX] [--replace] [--json] - Give the running app a local copy of an attachment its platform can no longer deliver")
 		os.Exit(1)
 	}
 
@@ -54,6 +56,8 @@ func main() {
 		err = cmd.RunDemo(logger)
 	case "backup":
 		err = cmd.RunBackup(logger, os.Args[2:]...)
+	case "compact":
+		err = cmd.RunCompact(logger, os.Args[2:]...)
 	case "migrate":
 		err = cmd.RunMigrate(logger, os.Args[2:]...)
 	case "repair":
@@ -122,6 +126,8 @@ func main() {
 			os.Exit(1)
 		}
 		err = cmd.RunImport(logger, os.Args[2], os.Args[3:])
+	case "media":
+		err = cmd.RunMedia(os.Args[2:])
 	case "debug-media":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "Usage: openmessage debug-media <conversation_id>")

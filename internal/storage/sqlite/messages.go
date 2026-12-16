@@ -52,6 +52,7 @@ type Message struct {
 	Direction        MessageDirection
 	Body             string
 	ReplyToRemoteID  *string
+	LegacySendStatus *string
 	State            MessageState
 	OccurredAtMS     int64
 	CreatedAtMS      int64
@@ -295,6 +296,32 @@ func (r *MessageRepository) GetMessageByRemote(
 	return message, nil
 }
 
+// Keyset pages compare (occurred_at_ms, message_id) as one row value, which
+// SQLite turns into a range on messages_conversation_time_idx and so reads only
+// the page. The equivalent OR form,
+// occurred_at_ms < ? OR (occurred_at_ms = ? AND message_id < ?), bounds only
+// conversation_id: each page then walks every row between the conversation's
+// newest message and the cursor, and walking a whole thread is quadratic.
+// Both columns are NOT NULL, so the two forms select the same rows.
+const (
+	messagesBeforeCursorQuery = `
+		SELECT ` + messageColumns + `
+		FROM messages
+		WHERE conversation_id = ?
+		  AND (occurred_at_ms, message_id) < (?, ?)
+		ORDER BY occurred_at_ms DESC, message_id DESC
+		LIMIT ?
+	`
+	messagesAfterCursorQuery = `
+		SELECT ` + messageColumns + `
+		FROM messages
+		WHERE conversation_id = ?
+		  AND (occurred_at_ms, message_id) > (?, ?)
+		ORDER BY occurred_at_ms ASC, message_id ASC
+		LIMIT ?
+	`
+)
+
 // ListMessagesByConversation returns a newest-first page. beforeMS == 0
 // selects the latest page; otherwise beforeID is the deterministic tie cursor.
 func (r *MessageRepository) ListMessagesByConversation(
@@ -325,15 +352,8 @@ func (r *MessageRepository) ListMessagesByConversation(
 		`
 		args = []any{conversationID, beforeMS, limit}
 		if beforeID != "" {
-			query = `
-				SELECT ` + messageColumns + `
-				FROM messages
-				WHERE conversation_id = ?
-				  AND (occurred_at_ms < ? OR (occurred_at_ms = ? AND message_id < ?))
-				ORDER BY occurred_at_ms DESC, message_id DESC
-				LIMIT ?
-			`
-			args = []any{conversationID, beforeMS, beforeMS, beforeID, limit}
+			query = messagesBeforeCursorQuery
+			args = []any{conversationID, beforeMS, beforeID, limit}
 		}
 	}
 	rows, err := r.store.db.QueryContext(ctx, query, args...)
@@ -368,15 +388,8 @@ func (r *MessageRepository) ListMessagesByConversationAfter(
 	`
 	args := []any{conversationID, afterMS, limit}
 	if afterID != "" {
-		query = `
-			SELECT ` + messageColumns + `
-			FROM messages
-			WHERE conversation_id = ?
-			  AND (occurred_at_ms > ? OR (occurred_at_ms = ? AND message_id > ?))
-			ORDER BY occurred_at_ms ASC, message_id ASC
-			LIMIT ?
-		`
-		args = []any{conversationID, afterMS, afterMS, afterID, limit}
+		query = messagesAfterCursorQuery
+		args = []any{conversationID, afterMS, afterID, limit}
 	}
 	rows, err := r.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -420,14 +433,10 @@ func (r *MessageRepository) ListMessagesAroundMessage(
 		return nil, fmt.Errorf("message %q in conversation %q: %w", messageID, conversationID, ErrNotFound)
 	}
 
-	beforeRows, err := r.store.db.QueryContext(ctx, `
-		SELECT `+messageColumns+`
-		FROM messages
-		WHERE conversation_id = ?
-		  AND (occurred_at_ms < ? OR (occurred_at_ms = ? AND message_id < ?))
-		ORDER BY occurred_at_ms DESC, message_id DESC
-		LIMIT ?
-	`, conversationID, anchor.OccurredAtMS, anchor.OccurredAtMS, anchor.MessageID, before)
+	beforeRows, err := r.store.db.QueryContext(
+		ctx, messagesBeforeCursorQuery,
+		conversationID, anchor.OccurredAtMS, anchor.MessageID, before,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("list messages before %q: %w", messageID, err)
 	}
@@ -436,14 +445,10 @@ func (r *MessageRepository) ListMessagesAroundMessage(
 		return nil, fmt.Errorf("list messages before %q: %w", messageID, err)
 	}
 
-	afterRows, err := r.store.db.QueryContext(ctx, `
-		SELECT `+messageColumns+`
-		FROM messages
-		WHERE conversation_id = ?
-		  AND (occurred_at_ms > ? OR (occurred_at_ms = ? AND message_id > ?))
-		ORDER BY occurred_at_ms ASC, message_id ASC
-		LIMIT ?
-	`, conversationID, anchor.OccurredAtMS, anchor.OccurredAtMS, anchor.MessageID, after)
+	afterRows, err := r.store.db.QueryContext(
+		ctx, messagesAfterCursorQuery,
+		conversationID, anchor.OccurredAtMS, anchor.MessageID, after,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("list messages after %q: %w", messageID, err)
 	}
@@ -476,10 +481,36 @@ func (r *MessageRepository) SearchMessages(
 		filter.SinceMS, filter.UntilMS = filter.UntilMS, filter.SinceMS
 	}
 
+	statement, args := searchMessagesStatement(query, filter)
+	rows, err := r.store.db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	messages, err := collectRows(rows, scanMessage)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	return messages, nil
+}
+
+// searchMessagesStatement builds SearchMessages' SQL for an already
+// normalized filter.
+//
+// The sender filter selects the sender's identity IDs in a subquery so the
+// planner can seek messages_sender_time_idx per identity. Joining identities
+// and filtering on i.canonical_value instead walked that whole index, every
+// attributed message, because no identities index leads with canonical_value.
+// The subquery needs no account_id match: the composite foreign key
+// messages(account_id, sender_identity_id) -> identities(account_id,
+// identity_id) already makes a sender identity belong to the message's account.
+func searchMessagesStatement(query string, filter SearchQuery) (string, []any) {
 	conditions := []string{"m.body LIKE '%' || ? || '%'"}
 	args := []any{query}
 	if filter.AccountID != "" {
-		conditions = append(conditions, "m.account_id = ?")
+		// direction's CHECK allows exactly these two values, so the IN changes
+		// no result; it lets messages_account_direction_time_idx bound a date
+		// window per direction instead of reading the account's every row.
+		conditions = append(conditions, "m.account_id = ? AND m.direction IN ('incoming', 'outgoing')")
 		args = append(args, filter.AccountID)
 	}
 	if filter.ConversationID != "" {
@@ -487,7 +518,9 @@ func (r *MessageRepository) SearchMessages(
 		args = append(args, filter.ConversationID)
 	}
 	if filter.SenderCanonicalValue != "" {
-		conditions = append(conditions, "i.canonical_value = ?")
+		conditions = append(conditions, `m.sender_identity_id IN (
+			SELECT identity_id FROM identities WHERE canonical_value = ?
+		)`)
 		args = append(args, filter.SenderCanonicalValue)
 	}
 	if filter.SinceMS > 0 {
@@ -500,28 +533,31 @@ func (r *MessageRepository) SearchMessages(
 	}
 	args = append(args, filter.Limit)
 
+	// A listing with no substring walks messages_time_idx from the newest end
+	// (of the window, if any) and stops after limit rows; filtered by account
+	// it reads that account's rows inside the window. A substring search that
+	// no conversation or sender bounds must not use an index: for a rare or
+	// absent term the planner would walk messages_time_idx and fetch each row
+	// out of rowid order, several times slower than one sequential scan. Pin
+	// that scan (with its top-N sort) until full-text search replaces LIKE.
+	from := "messages AS m"
+	if query != "" && filter.ConversationID == "" && filter.SenderCanonicalValue == "" {
+		from = "messages AS m NOT INDEXED"
+	}
 	statement := `
 		SELECT ` + prefixedMessageColumns("m") + `
-		FROM messages AS m
-		LEFT JOIN identities AS i
-		  ON i.account_id = m.account_id AND i.identity_id = m.sender_identity_id
+		FROM ` + from + `
 		WHERE ` + strings.Join(conditions, " AND ") + `
 		ORDER BY m.occurred_at_ms DESC, m.message_id DESC
 		LIMIT ?
 	`
-	rows, err := r.store.db.QueryContext(ctx, statement, args...)
-	if err != nil {
-		return nil, fmt.Errorf("search messages: %w", err)
-	}
-	messages, err := collectRows(rows, scanMessage)
-	if err != nil {
-		return nil, fmt.Errorf("search messages: %w", err)
-	}
-	return messages, nil
+	return statement, args
 }
 
 // ImportMessage atomically upserts a historical normalized message by remote
 // ID and records its attachments without requiring or modifying an inbox row.
+// Like ProjectMessage, it leaves a sent image's caption alone
+// (keepSentCaption).
 func (r *MessageRepository) ImportMessage(
 	ctx context.Context,
 	projection MessageProjection,
@@ -537,43 +573,14 @@ func (r *MessageRepository) ImportMessage(
 	if err != nil {
 		return err
 	}
+	if err := keepSentCaption(ctx, tx, &message); err != nil {
+		return fmt.Errorf("import message %q: %w", message.MessageID, err)
+	}
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
-	attachmentMessageID := message.MessageID
-	if len(projection.Attachments) > 0 {
-		// upsertMessage preserves the first local message_id on a natural-key
-		// conflict. Resolve that effective parent inside this transaction so a
-		// repeated import cannot point attachments at a discarded ID.
-		if err := tx.QueryRowContext(ctx, `
-			SELECT message_id
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
-			&attachmentMessageID,
-		); err != nil {
-			return fmt.Errorf(
-				"import message %q: resolve attachment parent: %w",
-				message.MessageID,
-				err,
-			)
-		}
-	}
-	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
-	for _, attachment := range projection.Attachments {
-		// Historical bridge attachments do not carry a trusted v2 message ID.
-		// Bind every row to the parent selected by this import.
-		attachment.MessageID = attachmentMessageID
-		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
-			return fmt.Errorf(
-				"import message %q: record attachment ordinal %d: %w",
-				message.MessageID,
-				attachment.Ordinal,
-				err,
-			)
-		}
+	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -585,9 +592,97 @@ func (r *MessageRepository) ImportMessage(
 	return nil
 }
 
+// InsertHistoricalMessage inserts a message recovered from fetched history,
+// with its attachments, only when no row already holds its primary key or its
+// (account, conversation, remote message) natural key. It never updates an
+// existing row: ProjectMessage and ImportMessage overwrite body, state,
+// occurrence time, sender and reply target unconditionally (but for a sent
+// image's caption, see keepSentCaption), which would let a fetched copy
+// resurrect a deleted row, revert an edit, or regress newer content. inserted
+// reports whether this call created the row; attachments are recorded only
+// then. Like ImportMessage it does not touch the inbox.
+func (r *MessageRepository) InsertHistoricalMessage(
+	ctx context.Context,
+	projection MessageProjection,
+) (inserted bool, err error) {
+	message := projection.Message
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("insert historical message %q: begin transaction: %w", message.MessageID, err)
+	}
+	defer tx.Rollback()
+
+	nowMS, err := r.nowMS("insert historical message")
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO messages (
+			message_id,
+			conversation_id,
+			account_id,
+			remote_message_id,
+			sender_identity_id,
+			direction,
+			body,
+			reply_to_remote_id,
+			legacy_send_status,
+			state,
+			occurred_at_ms,
+			created_at_ms,
+			updated_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT DO NOTHING
+	`,
+		message.MessageID,
+		message.ConversationID,
+		message.AccountID,
+		message.RemoteMessageID,
+		message.SenderIdentityID,
+		message.Direction,
+		message.Body,
+		message.ReplyToRemoteID,
+		nullableTrimmedString(message.LegacySendStatus),
+		message.State,
+		message.OccurredAtMS,
+		nowMS,
+		nowMS,
+	)
+	if err != nil {
+		return false, r.mapMessageWriteError(ctx, tx, message, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("insert historical message %q: read rows affected: %w", message.MessageID, err)
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
+	for _, attachment := range projection.Attachments {
+		attachment.MessageID = message.MessageID
+		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
+			return false, fmt.Errorf(
+				"insert historical message %q: record attachment ordinal %d: %w",
+				message.MessageID,
+				attachment.Ordinal,
+				err,
+			)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if isSQLiteConstraint(err) {
+			return false, invalidMessageConstraintError(nil, err, "commit historical message insert")
+		}
+		return false, fmt.Errorf("insert historical message %q: commit: %w", message.MessageID, err)
+	}
+	return true, nil
+}
+
 // ProjectMessage atomically upserts a normalized message by remote ID and
 // marks its source inbox row processed. A replay of an already-processed inbox
-// row returns without writing either timestamp.
+// row returns without writing either timestamp. A frame with no text leaves a
+// sent image's caption and quote alone (keepSentCaption).
 func (r *MessageRepository) ProjectMessage(
 	ctx context.Context,
 	projection MessageProjection,
@@ -635,6 +730,11 @@ func (r *MessageRepository) ProjectMessage(
 		)
 	}
 	message := projection.Message
+	// Before the replay check, so that a replayed image frame is compared with
+	// the row as its first projection left it.
+	if err := keepSentCaption(ctx, tx, &message); err != nil {
+		return fmt.Errorf("project message %q: %w", message.MessageID, err)
+	}
 	if processedAtMS.Valid {
 		existing, err := scanMessage(tx.QueryRowContext(ctx, `
 			SELECT `+messageColumns+`
@@ -684,41 +784,8 @@ func (r *MessageRepository) ProjectMessage(
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
-	attachmentMessageID := message.MessageID
-	if len(projection.Attachments) > 0 {
-		// upsertMessage preserves the first local message_id on a natural-key
-		// conflict. Resolve that effective parent inside this transaction so a
-		// duplicate inbound frame cannot point attachments at a discarded ID.
-		if err := tx.QueryRowContext(ctx, `
-			SELECT message_id
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
-			&attachmentMessageID,
-		); err != nil {
-			return fmt.Errorf(
-				"project message %q: resolve attachment parent: %w",
-				message.MessageID,
-				err,
-			)
-		}
-	}
-	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
-	for _, attachment := range projection.Attachments {
-		// Normalized bridge attachments do not carry a local message ID. Bind
-		// every row to the parent selected by this projection rather than
-		// trusting caller-supplied attachment ownership.
-		attachment.MessageID = attachmentMessageID
-		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
-			return fmt.Errorf(
-				"project message %q: record attachment ordinal %d: %w",
-				message.MessageID,
-				attachment.Ordinal,
-				err,
-			)
-		}
+	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
+		return err
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -776,6 +843,9 @@ func (r *MessageRepository) upsertMessage(
 	message Message,
 	nowMS int64,
 ) error {
+	// Edited rows must not revert when a delayed or redelivered original frame
+	// arrives with state='active'. (Deleted-row live re-delivery semantics are
+	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -786,25 +856,31 @@ func (r *MessageRepository) upsertMessage(
 			direction,
 			body,
 			reply_to_remote_id,
+			legacy_send_status,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
+			legacy_send_status = excluded.legacy_send_status,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
-			updated_at_ms = excluded.updated_at_ms
-		WHERE messages.sender_identity_id IS NOT excluded.sender_identity_id
-		   OR messages.direction IS NOT excluded.direction
-		   OR messages.body IS NOT excluded.body
-		   OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
-		   OR messages.state IS NOT excluded.state
-		   OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
+		WHERE (messages.state != 'edited' OR excluded.state != 'active')
+		  AND (
+			messages.sender_identity_id IS NOT excluded.sender_identity_id
+			OR messages.direction IS NOT excluded.direction
+			OR messages.body IS NOT excluded.body
+			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR messages.state IS NOT excluded.state
+			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+		  )
 	`,
 		message.MessageID,
 		message.ConversationID,
@@ -814,12 +890,101 @@ func (r *MessageRepository) upsertMessage(
 		message.Direction,
 		message.Body,
 		message.ReplyToRemoteID,
+		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
 		nowMS,
 	); err != nil {
 		return r.mapMessageWriteError(ctx, tx, message, err)
+	}
+	return nil
+}
+
+// keepSentCaption keeps the caption and quote of a Google media send's own
+// message through the frames of its image. The Google adapter sends the image
+// with no text and no quote, and the caption, with the quote, as a message of
+// its own (google.Adapter.SendMedia), so no frame of the image speaks for
+// either. Once the image's echo has bound the sent message to its remote ID,
+// a frame with no text that lands on that message takes the message's body,
+// and its quote unless the frame quotes something. That message is the only
+// copy of both: the dispatcher sends the caption from it, and SendAgain
+// copies it. They leave it only when the caption's own echo is paired
+// (OutboxRepository.splitCaptionTx); until then, and for good if that echo
+// never comes, the message shows them. Other platforms' frames overwrite the
+// message as before.
+func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
+	if message.Direction != MessageDirectionOutgoing || strings.TrimSpace(message.Body) != "" {
+		return nil
+	}
+	var (
+		body    string
+		replyTo sql.NullString
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT m.body, m.reply_to_remote_id
+		FROM messages AS m
+		JOIN accounts AS a ON a.account_id = m.account_id
+		WHERE m.account_id = ?
+		  AND m.conversation_id = ?
+		  AND m.remote_message_id = ?
+		  AND m.direction = 'outgoing'
+		  AND a.bridge_key = 'google_messages'
+		  AND EXISTS (
+		      SELECT 1 FROM outbox AS o
+		      WHERE o.local_message_id = m.message_id AND o.kind = 'media'
+		  )
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&body, &replyTo)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the caption of sent message %q: %w", message.RemoteMessageID, err)
+	}
+	message.Body = body
+	if message.ReplyToRemoteID == nil && replyTo.Valid {
+		message.ReplyToRemoteID = &replyTo.String
+	}
+	return nil
+}
+
+func (r *MessageRepository) recordProjectionAttachments(
+	ctx context.Context,
+	tx *sql.Tx,
+	message Message,
+	attachments []MessageAttachment,
+	op string,
+) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	// upsertMessage preserves the first local message_id on a natural-key
+	// conflict. Resolve that effective parent inside this transaction so a
+	// duplicate inbound frame cannot point attachments at a discarded ID.
+	var attachmentMessageID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT message_id
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND remote_message_id = ?
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
+		&attachmentMessageID,
+	); err != nil {
+		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
+	}
+	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
+	for _, attachment := range attachments {
+		attachment.MessageID = attachmentMessageID
+		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
+			return fmt.Errorf(
+				"%s %q: record attachment ordinal %d: %w",
+				op,
+				message.MessageID,
+				attachment.Ordinal,
+				err,
+			)
+		}
 	}
 	return nil
 }
@@ -860,6 +1025,7 @@ const messageColumns = `
 	direction,
 	body,
 	reply_to_remote_id,
+	legacy_send_status,
 	state,
 	occurred_at_ms,
 	created_at_ms,
@@ -874,6 +1040,7 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.direction,
 	` + alias + `.body,
 	` + alias + `.reply_to_remote_id,
+	` + alias + `.legacy_send_status,
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
@@ -891,6 +1058,7 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.Direction,
 		&message.Body,
 		&message.ReplyToRemoteID,
+		&message.LegacySendStatus,
 		&message.State,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
@@ -904,8 +1072,20 @@ func sameProjectedMessage(existing Message, candidate Message) bool {
 		existing.Direction == candidate.Direction &&
 		existing.Body == candidate.Body &&
 		optionalStringEqual(existing.ReplyToRemoteID, candidate.ReplyToRemoteID) &&
+		optionalStringEqual(nullableTrimmedString(existing.LegacySendStatus), nullableTrimmedString(candidate.LegacySendStatus)) &&
 		existing.State == candidate.State &&
 		existing.OccurredAtMS == candidate.OccurredAtMS
+}
+
+func nullableTrimmedString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 func optionalStringEqual(left, right *string) bool {

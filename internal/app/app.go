@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/user"
@@ -13,9 +14,9 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
-	"github.com/maxghenis/openmessage/internal/importer"
 	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -44,6 +45,13 @@ type BackfillSnapshot struct {
 	ContactsChecked    int           `json:"contacts_checked"`
 	Errors             int           `json:"errors"`
 	ErrorDetails       []string      `json:"error_details,omitempty"`
+	// HistoryTeed counts fetched conversations and messages handed to v2
+	// ingest; HistoryTeeFailed counts hand-offs v2 refused. A refused item is
+	// still written to the legacy store unless the refusal was the generation
+	// closing, which stops the catch-up. Both stay zero when v2 ingest is not
+	// running.
+	HistoryTeed      int `json:"history_teed"`
+	HistoryTeeFailed int `json:"history_tee_failed"`
 }
 
 // BackfillProgress tracks the current state of a deep backfill operation.
@@ -64,6 +72,8 @@ func (p *BackfillProgress) reset() {
 	p.ContactsChecked = 0
 	p.Errors = 0
 	p.ErrorDetails = nil
+	p.HistoryTeed = 0
+	p.HistoryTeeFailed = 0
 }
 
 // setPhase updates the current phase.
@@ -89,6 +99,14 @@ func (p *BackfillProgress) addError(detail string) {
 	if detail != "" && len(p.ErrorDetails) < maxErrorDetails {
 		p.ErrorDetails = append(p.ErrorDetails, detail)
 	}
+}
+
+// addHistory counts hand-offs of fetched history to v2 ingest.
+func (p *BackfillProgress) addHistory(teed, failed int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.HistoryTeed += teed
+	p.HistoryTeeFailed += failed
 }
 
 // add increments the given counters atomically.
@@ -129,6 +147,7 @@ type App struct {
 	Connected              atomic.Bool
 	OnConversationsChange  func()
 	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
 	OnMessagesChange       func(string)
 	OnStatusChange         func(bool)
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
@@ -137,7 +156,10 @@ type App struct {
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
 	// Set this field directly in tests to inject a mock.
-	gmClient                  GMClient
+	gmClient GMClient
+	// gmHistory pairs with gmClient in tests: the history ingress catch-ups
+	// hand fetched history to while the mock client is installed.
+	gmHistory                 GoogleHistoryIngress
 	BackfillProgress          BackfillProgress
 	backfillRunning           atomic.Bool
 	reconcileRunning          atomic.Bool
@@ -147,6 +169,11 @@ type App struct {
 	avatarSyncClosed          bool
 	avatarSyncQueue           chan db.ContactAvatarCandidate
 	avatarSyncStop            chan struct{}
+	schedulerMu               sync.Mutex
+	schedulerOnce             sync.Once
+	schedulerStop             chan struct{}
+	schedulerClosed           bool
+	schedulerWG               sync.WaitGroup
 	whatsAppMu                sync.Mutex
 	WhatsApp                  *whatsapplive.Bridge
 	whatsAppLifecycleMu       sync.RWMutex
@@ -167,7 +194,10 @@ type App struct {
 	googleLifecycleMu         sync.RWMutex
 	googleLifecycleNotifier   GoogleLifecycleNotifier
 	googleRepairPaceMu        sync.RWMutex
+	googlePull                googlePullHealth
 	googleRepairPaceCount     func() uint64
+	googleCanRepair           func() bool
+	googleSupervisorStatus    func() (GoogleSupervisorStatus, bool)
 	signalLifecycleMu         sync.RWMutex
 	signalLifecycleNotifier   SignalLifecycleNotifier
 	tempDataDir               string
@@ -179,9 +209,17 @@ type GoogleStatusSnapshot struct {
 	Connected    bool `json:"connected"`
 	Paired       bool `json:"paired"`
 	NeedsPairing bool `json:"needs_pairing"`
-	// NeedsRepair is set when the session reports connected but sends keep
-	// failing — the phone has likely unlinked the device. The UI should
-	// offer re-pairing even though Connected is true.
+	// ClientLoaded is set while the backend holds a Google Messages client.
+	// Paired only says session.json exists: a client that is still loaded
+	// keeps rewriting that file on token refresh and cookie rotation even
+	// after it is deleted. Unpair drops the client.
+	ClientLoaded bool `json:"client_loaded"`
+	// NeedsRepair is set when automatic recovery has stopped and a person
+	// must act: sends keep failing while connected (the phone has likely
+	// unlinked the device), or the supervisor has parked the account
+	// (Supervisor.State "blocked"), or the cookie refresh keeps failing
+	// (RepairFailing). An expired cookie that is still being refreshed is
+	// not this: see AuthExpired and Reconnecting.
 	NeedsRepair bool   `json:"needs_repair,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
 	// AuthExpired is set when Google rejects the web session cookies. Unlike a
@@ -195,6 +233,67 @@ type GoogleStatusSnapshot struct {
 	// heal cycle; a climbing count means cookies are being revoked within
 	// minutes, which the pacing floor is throttling rather than hiding.
 	RepairsPaced uint64 `json:"repairs_paced,omitempty"`
+	// Reconnecting is set while the supervisor is working its way back to a
+	// connection (connecting, backing off, or refreshing credentials) and
+	// nothing needs a person yet.
+	Reconnecting bool `json:"reconnecting,omitempty"`
+	// RepairFailing is set once the cookie refresh has failed
+	// GoogleRepairAttentionAfter times in a row. The supervisor keeps
+	// retrying, but a refresh that keeps failing (Chrome signed out of
+	// Google, keychain access denied) needs a person, so it also sets
+	// NeedsRepair. It is never a reason to re-pair.
+	RepairFailing bool `json:"repair_failing,omitempty"`
+	// Supervisor is the connection supervisor's own view, including the last
+	// credential repair. Absent outside the transport-owning daemon.
+	Supervisor *GoogleSupervisorStatus `json:"supervisor,omitempty"`
+	// PullHealth reports recent catch-up pulls (conversation listings and
+	// targeted lookups). Its empty_with_local_history flag is set when pulls
+	// return no data while the store holds this account's conversations, the
+	// state push-only health checks can't see. Absent before the first pull.
+	PullHealth *GooglePullHealthSnapshot `json:"pull_health,omitempty"`
+}
+
+// GoogleSupervisorStatus is the Google connection supervisor's state as
+// /api/status reports it. Times are Unix milliseconds; zero means never.
+type GoogleSupervisorStatus struct {
+	State            string `json:"state"`
+	Generation       uint64 `json:"generation"`
+	ErrorClass       string `json:"error_class,omitempty"`
+	ErrorFingerprint string `json:"error_fingerprint,omitempty"`
+	// BlockReason says why State is "blocked" (bridge.BlockReason*).
+	BlockReason string `json:"block_reason,omitempty"`
+	// RetryAtMS is when the next reconnect or repair attempt is due.
+	RetryAtMS int64              `json:"retry_at_ms,omitempty"`
+	Repair    GoogleRepairStatus `json:"repair"`
+}
+
+// GoogleRepairStatus describes credential repair: the attempts in the
+// current expiry episode and how the newest attempt went.
+type GoogleRepairStatus struct {
+	Attempts int `json:"attempts"`
+	// ConsecutiveFailures counts failed attempts since the last success.
+	ConsecutiveFailures int    `json:"consecutive_failures"`
+	LastStartedMS       int64  `json:"last_started_ms,omitempty"`
+	LastFinishedMS      int64  `json:"last_finished_ms,omitempty"`
+	LastOutcome         string `json:"last_outcome,omitempty"`
+	LastError           string `json:"last_error,omitempty"`
+}
+
+// GoogleRepairAttentionAfter is how many consecutive failed cookie
+// refreshes make status ask for a person (repair_failing, needs_repair). With
+// the 90 s repair pace and backoff, the third failure lands 3 to 4.5 minutes
+// after the expiry when each refresh fails fast, and up to a minute later if
+// every attempt runs into the 20 s refresh timeout: past the healthy heal
+// time of under 2.5 minutes. A single hiccup heals on its first retry without
+// anyone seeing it.
+const GoogleRepairAttentionAfter = 3
+
+// googleSupervisorWorking lists the states in which the supervisor is still
+// trying on its own.
+var googleSupervisorWorking = map[string]bool{
+	"connecting":            true,
+	"backoff":               true,
+	"repairing_credentials": true,
 }
 
 // googleRepairThreshold is how many consecutive failed Google sends (with no
@@ -227,6 +326,9 @@ func (a *App) RecordGoogleSendOutcomeWithPhone(success bool, phoneResponding boo
 // returns a SendMessageResponse status. Only auth/dead-session failures mark
 // the session for re-pair; transient network errors should remain recoverable.
 func (a *App) RecordGoogleSendError(err error) {
+	// An account-switch answer (IsGoogleAccountSwitchError) is deliberately not
+	// counted here: needs_repair parks the transport, and in that state push
+	// is the only delivery still working. pull_health.account_switch reports it.
 	if isGoogleAuthInvalid(err) {
 		a.markGoogleNeedsRepairAndPark(err)
 	}
@@ -362,6 +464,7 @@ func newApp(logger zerolog.Logger, runRepairSweeps bool) (*App, error) {
 		}
 		return nil, fmt.Errorf("open db: %w", err)
 	}
+	store.SetLogger(logger)
 	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		if err := chmodIfExists(path, 0600); err != nil {
 			store.Close()
@@ -458,8 +561,13 @@ func repairStartupArtifacts(logger zerolog.Logger, store *db.Store) {
 	} else if removed > 0 {
 		logger.Info().Int("removed", removed).Msg("Removed empty stub messages")
 	}
-	if !Sandboxed() {
-		if mediaRepair, err := (&importer.WhatsAppNative{}).RepairLegacyMediaPlaceholders(store); err != nil {
+	if removed, err := store.RepairOrphanTmpMessages(); err != nil {
+		logger.Warn().Err(err).Msg("Failed to remove orphaned tmp outgoing placeholders")
+	} else if removed > 0 {
+		logger.Info().Int("removed", removed).Msg("Removed orphaned tmp outgoing placeholders")
+	}
+	if !Sandboxed() && LocalImportEnabled("whatsapp") {
+		if mediaRepair, err := repairLegacyWhatsAppMedia(store); err != nil {
 			logger.Warn().Err(err).Msg("Failed to repair legacy WhatsApp media placeholders")
 		} else if mediaRepair.MessagesRepaired > 0 {
 			logger.Info().
@@ -591,7 +699,7 @@ func (a *App) LoadAndConnect() error {
 		a.EventHandler.Handle(evt)
 	})
 
-	if err := cli.GM.Connect(); err != nil {
+	if err := cli.GM.Connect(context.Background()); err != nil {
 		a.setGoogleLastError(err.Error())
 		// A 401/UNAUTHENTICATED on connect or token refresh means the session
 		// is genuinely dead — the phone unlinked this device. Retrying can't
@@ -656,16 +764,6 @@ func (a *App) getGMClient() GMClient {
 		return newRealGMClient(cli.GM)
 	}
 	return nil
-}
-
-func (a *App) currentBackfillClient() (GMClient, any) {
-	if a.gmClient != nil {
-		return a.gmClient, a.gmClient
-	}
-	if cli := a.GetClient(); cli != nil {
-		return newRealGMClient(cli.GM), cli.GM
-	}
-	return nil, nil
 }
 
 func (a *App) backfillClientStillCurrent(token any) bool {
@@ -745,21 +843,73 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	a.statusMu.Unlock()
 	connected := a.Connected.Load()
 	paired := a.GooglePaired()
+	supervisor := a.googleSupervisorSnapshot()
+	blocked := supervisor != nil && supervisor.State == "blocked"
+	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
+		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
+	a.googleRepairPaceMu.RLock()
+	canRepair := a.googleCanRepair
+	a.googleRepairPaceMu.RUnlock()
+	cannotAutoRefresh := (canRepair != nil && !canRepair()) || blocked
+	rawAuthExpired := a.googleAuthExpired.Load()
+	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing || (rawAuthExpired && cannotAutoRefresh))
+	authExpired := rawAuthExpired && !cannotAutoRefresh
+	if cannotAutoRefresh {
+		lastError = googleExpiredLastError(lastError, supervisor)
+	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,
 		Paired:       paired,
 		NeedsPairing: !connected && !paired,
-		// needs_repair surfaces whenever the session is known-bad and a session
-		// file still exists — whether that's a zombie (connected, sends fail)
-		// or a dead-credentials disconnect (auth 401). Either way the fix is
-		// re-pair, not reconnect; gating on `connected` alone would hide the
-		// 401 case (which is disconnected).
-		NeedsRepair:     paired && a.googleNeedsRepair.Load(),
+		ClientLoaded: a.GetClient() != nil,
+		// needs_repair surfaces whenever automatic recovery has given up and
+		// a session file still exists: a zombie (connected, sends fail), a
+		// terminal failure, or a parked supervisor. An expired cookie that the
+		// supervisor is still refreshing is auth_expired + reconnecting, not
+		// this; telling the user to re-pair then risks pairing throttles for
+		// nothing. A refresh that keeps failing counts too (repair_failing):
+		// it needs a person, though not a re-pair.
+		NeedsRepair:     needsRepair,
 		LastError:       lastError,
-		AuthExpired:     a.googleAuthExpired.Load(),
+		AuthExpired:     authExpired,
 		PhoneResponding: a.GooglePhoneResponding(),
 		RepairsPaced:    a.GoogleRepairsPaced(),
+		Reconnecting: paired && !connected && !needsRepair &&
+			supervisor != nil && googleSupervisorWorking[supervisor.State],
+		RepairFailing: repairFailing,
+		Supervisor:    supervisor,
+		PullHealth:    a.GooglePullHealth(),
 	}
+}
+
+// SetGoogleCanRepair installs the predicate reporting whether automatic Google
+// cookie refresh is configured on this host.
+func (a *App) SetGoogleCanRepair(canRepair func() bool) {
+	a.googleRepairPaceMu.Lock()
+	a.googleCanRepair = canRepair
+	a.googleRepairPaceMu.Unlock()
+}
+
+// SetGoogleSupervisorStatus installs the reader of the Google supervisor's
+// state for status surfaces. Only the transport-owning daemon has one.
+func (a *App) SetGoogleSupervisorStatus(read func() (GoogleSupervisorStatus, bool)) {
+	a.googleRepairPaceMu.Lock()
+	a.googleSupervisorStatus = read
+	a.googleRepairPaceMu.Unlock()
+}
+
+func (a *App) googleSupervisorSnapshot() *GoogleSupervisorStatus {
+	a.googleRepairPaceMu.RLock()
+	read := a.googleSupervisorStatus
+	a.googleRepairPaceMu.RUnlock()
+	if read == nil {
+		return nil
+	}
+	status, ok := read()
+	if !ok {
+		return nil
+	}
+	return &status
 }
 
 // SetGoogleRepairPaceCounter installs the supervisor's paced-repair counter so
@@ -870,6 +1020,7 @@ func (a *App) GetBackfillProgress() BackfillSnapshot {
 }
 
 func (a *App) Close() {
+	a.StopScheduler()
 	a.StopGoogleAvatarSync()
 	if cli := a.GetClient(); cli != nil {
 		cli.GM.Disconnect()

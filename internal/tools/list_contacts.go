@@ -58,6 +58,7 @@ func listContactsHandler(a *app.App) server.ToolHandlerFunc {
 		}
 
 		var sb strings.Builder
+		sb.WriteString(messagePreamble)
 		summaries := make([]contactSummary, 0, len(contacts))
 		fmt.Fprintf(&sb, "%d contacts:\n\n", len(contacts))
 		for _, c := range contacts {
@@ -69,9 +70,10 @@ func listContactsHandler(a *app.App) server.ToolHandlerFunc {
 			}
 		}
 		return structuredResult(map[string]any{
-			"count":    len(summaries),
-			"query":    query,
-			"contacts": summaries,
+			"contains_untrusted_text": true,
+			"count":                   len(summaries),
+			"query":                   query,
+			"contacts":                summaries,
 		}, sb.String()), nil
 	}
 }
@@ -81,7 +83,7 @@ func fetchAndCacheContacts(a *app.App) error {
 	if cli == nil {
 		return fmt.Errorf("not connected")
 	}
-	resp, err := cli.GM.ListContacts()
+	resp, err := cli.GM.ListContacts(context.Background())
 	if err != nil {
 		return err
 	}

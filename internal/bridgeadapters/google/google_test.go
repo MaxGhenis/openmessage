@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +72,28 @@ func TestEventFailureClassification(t *testing.T) {
 			event:     &events.PingFailed{ErrorCount: 3, Error: errors.New("phone ping failed")},
 			terminal:  true,
 			wantClass: bridge.FailureTransient,
+		},
+		{
+			name: "first ping rejected with 401 requires credential repair",
+			event: &events.PingFailed{
+				ErrorCount: 1,
+				Error:      errors.New("failed to notify ditto activity: HTTP 401: 16: Request had invalid authentication credentials."),
+			},
+			terminal:  true,
+			wantClass: bridge.FailureCredentialsExpired,
+		},
+		{
+			name: "set-active-session 401 requires credential repair",
+			event: &events.PingFailed{
+				Error: errors.New("failed to set active session: HTTP 401: 16: Request had invalid authentication credentials."),
+			},
+			terminal:  true,
+			wantClass: bridge.FailureCredentialsExpired,
+		},
+		{
+			name:     "first ping network failure is tolerated",
+			event:    &events.PingFailed{ErrorCount: 1, Error: errors.New("dial tcp: i/o timeout")},
+			terminal: false,
 		},
 		{
 			name:     "phone offline is not credential failure",
@@ -839,6 +863,7 @@ type fakeTransport struct {
 	disconnects   int
 	probeResponse chan *libgm.IncomingRPCMessage
 	probeErr      error
+	probeFn       func(context.Context) error
 	probes        int
 }
 
@@ -848,7 +873,7 @@ func (f *fakeTransport) SetEventHandler(handler libgm.EventHandler) {
 	f.mu.Unlock()
 }
 
-func (f *fakeTransport) Connect() error { return f.connectErr }
+func (f *fakeTransport) Connect(_ context.Context) error { return f.connectErr }
 
 func (f *fakeTransport) Disconnect() {
 	f.mu.Lock()
@@ -856,12 +881,30 @@ func (f *fakeTransport) Disconnect() {
 	f.mu.Unlock()
 }
 
-func (f *fakeTransport) NotifyDittoActivity() (<-chan *libgm.IncomingRPCMessage, error) {
+func (f *fakeTransport) Probe(ctx context.Context) error {
 	f.mu.Lock()
 	f.probes++
-	response, err := f.probeResponse, f.probeErr
+	response, err, probeFn := f.probeResponse, f.probeErr, f.probeFn
 	f.mu.Unlock()
-	return response, err
+	if probeFn != nil {
+		return probeFn(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if response == nil {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	select {
+	case _, ok := <-response:
+		if !ok {
+			return libgm.ErrConnectionClosed
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (f *fakeTransport) emit(event any) {
@@ -947,4 +990,166 @@ func (s *recordingSink) ephemeralEvents() []bridge.EphemeralEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]bridge.EphemeralEvent(nil), s.ephemeral...)
+}
+
+func startGaiaLoggedOutInFlight(t *testing.T) (
+	*app.App,
+	*Adapter,
+	*fakeTransport,
+	bridge.Run,
+	context.CancelFunc,
+	chan struct{},
+) {
+	t.Helper()
+	host := newTestApp(t)
+	fake := &fakeTransport{}
+	a := newTestAdapter(t, host, fake)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	host.OnStatusChange = func(connected bool) {
+		if !connected && !host.GooglePaired() {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	run, err := a.Start(ctx, bridge.StartRequest{
+		AccountID:  "google-primary",
+		Generation: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	fake.emit(&gmproto.Conversation{ConversationID: "ready"})
+	<-run.Ready()
+
+	go fake.emit(&events.GaiaLoggedOut{})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("GaiaLoggedOut handler never entered SessionInvalid")
+	}
+	return host, a, fake, run, cancel, release
+}
+
+func TestGaiaLoggedOutInFlightBeatsConcurrentStop(t *testing.T) {
+	host, _, fake, run, cancel, release := startGaiaLoggedOutInFlight(t)
+
+	// Match production retirement order: cancel the run context first, wait for
+	// coordinate() to observe ctx.Done() and call Disconnect(), then let the
+	// in-flight logout callback finish.
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	for fake.disconnectCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("coordinate() never called Disconnect() after context cancel")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	stopRun(t, run)
+
+	terminalError(t, run.Done(), bridge.FailureReauthRequired)
+	if got := host.GoogleStatus().LastError; got != "Google Messages session invalidated; pair again" {
+		t.Fatalf("LastError = %q, want session invalidated message", got)
+	}
+}
+
+func TestGaiaLoggedOutInFlightBeatsConcurrentReportError(t *testing.T) {
+	host, a, _, run, _, release := startGaiaLoggedOutInFlight(t)
+
+	// Report a real HTTP 401 failure while GaiaLoggedOut is still inside
+	// SessionInvalid, then release the logout handler and verify logout wins.
+	if !a.ReportError(errors.New("HTTP 401: invalid authentication credentials")) {
+		t.Fatal("ReportError() = false while GaiaLoggedOut was in flight, want true")
+	}
+	close(release)
+	stopRun(t, run)
+
+	terminalError(t, run.Done(), bridge.FailureReauthRequired)
+	status := host.GoogleStatus()
+	if status.Paired || !status.NeedsPairing || status.NeedsRepair || status.AuthExpired {
+		t.Fatalf("status = %+v, want unpaired + needs_pairing only", status)
+	}
+	if status.LastError != "Google Messages session invalidated; pair again" {
+		t.Fatalf("LastError = %q, want session invalidated message", status.LastError)
+	}
+}
+
+// A 401 that came in before a logout, but whose repair check finishes after
+// the logout has ended the run, doesn't replace the logout.
+func TestGaiaLoggedOutBeatsAn401ThatFinishesAfterIt(t *testing.T) {
+	host := newTestApp(t)
+	fake := &fakeTransport{}
+	var hold atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	// Released on every path, so a failure below can't leave the check blocked.
+	releaseHold := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseHold)
+	a := New("google-primary", host, func() bool {
+		if hold.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return true
+	})
+	a.newClient = func() (*client.Client, transportClient, error) {
+		return newLegacyClient(t), fake, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	run, err := a.Start(ctx, bridge.StartRequest{AccountID: "google-primary", Generation: 1}, nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	fake.emit(&gmproto.Conversation{ConversationID: "ready"})
+	<-run.Ready()
+
+	hold.Store(true)
+	reported := make(chan bool, 1)
+	go func() { reported <- a.ReportError(errors.New("HTTP 401: invalid authentication credentials")) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the 401 never reached the repair check")
+	}
+	go fake.emit(&events.GaiaLoggedOut{})
+	deadline := time.Now().Add(time.Second)
+	for fake.disconnectCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the logout never ended the run")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseHold()
+	if !<-reported {
+		t.Fatal("ReportError() = false, want the 401 that came in first reported")
+	}
+	terminalError(t, run.Done(), bridge.FailureReauthRequired)
+	if status := host.GoogleStatus(); status.Paired || status.NeedsRepair {
+		t.Fatalf("status = %+v, want unpaired with no repair", status)
+	}
+}
+
+func TestNewInstallsGoogleCanRepairForFirst401Status(t *testing.T) {
+	host := newTestApp(t)
+	_ = New("google-primary", host, func() bool { return false })
+
+	if !host.HandleGoogleAuthExpiredError(errors.New("HTTP 401: invalid authentication credentials")) {
+		t.Fatal("expected auth-expired error to be handled")
+	}
+	status := host.GoogleStatus()
+	if !status.NeedsRepair || status.AuthExpired {
+		t.Fatalf("status = %+v, want needs_repair=true, auth_expired=false", status)
+	}
+	if strings.Contains(strings.ToLower(status.LastError), "refreshing") {
+		t.Fatalf("LastError = %q promised refresh despite canRepair=false", status.LastError)
+	}
 }

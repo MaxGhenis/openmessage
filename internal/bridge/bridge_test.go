@@ -1,8 +1,10 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -122,6 +124,24 @@ func TestOpErrorError(t *testing.T) {
 	}
 }
 
+func TestOpErrorUnwrap(t *testing.T) {
+	wrapped := fmt.Errorf("download: %w", OpError{
+		Class:     FailureTransient,
+		Operation: "download_media",
+		Cause:     context.Canceled,
+	})
+	if !errors.Is(wrapped, context.Canceled) {
+		t.Fatalf("errors.Is(wrapped, context.Canceled) = false, want true")
+	}
+	var opErr OpError
+	if !errors.As(wrapped, &opErr) || opErr.Operation != "download_media" {
+		t.Fatalf("errors.As(wrapped, &OpError) = %+v, want download_media", opErr)
+	}
+	if got := (OpError{Class: FailureUnsupported, Operation: "send_text"}).Unwrap(); got != nil {
+		t.Fatalf("Unwrap() with nil cause = %v, want nil", got)
+	}
+}
+
 func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 	want := CapabilitySet{
 		StartConversation: true,
@@ -132,6 +152,7 @@ func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 		PairQR:            true,
 		PairPhone:         true,
 		MediaDownload:     true,
+		EditMessage:       true,
 	}
 
 	encoded, err := json.Marshal(want)
@@ -139,7 +160,7 @@ func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
 
-	const wantJSON = `{"start_conversation":true,"text_send":true,"media_send":true,"reactions":true,"read_receipts":true,"pair_qr":true,"pair_phone":true,"media_download":true}`
+	const wantJSON = `{"start_conversation":true,"text_send":true,"media_send":true,"reactions":true,"read_receipts":true,"pair_qr":true,"pair_phone":true,"media_download":true,"edit_message":true}`
 	if string(encoded) != wantJSON {
 		t.Fatalf("json.Marshal() = %s, want %s", encoded, wantJSON)
 	}

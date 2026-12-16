@@ -23,11 +23,12 @@ import (
 )
 
 type poller interface {
-	ObserveIngress(func(account string, line []byte, resolvedSource string, resolvedDestination string)) func()
+	ObserveIngressLine(func(signallive.IngressLine)) func()
 	StartPoller(context.Context) (signallive.PollerRun, error)
-	SendTextRequest(string, string, string) (int64, error)
-	SendReactionRequest(string, string, string, string, string) error
-	SendMediaRequest(string, io.Reader, int64, string, string, string, string) (int64, error)
+	SendTextRequest(string, string, signallive.ReplyTarget) (int64, error)
+	SendEditRequest(string, string, string, signallive.ReplyTarget) (int64, error)
+	SendReactionRequest(string, signallive.ReactionTarget, string, string) error
+	SendMediaRequest(string, io.Reader, int64, string, string, string, signallive.ReplyTarget) (int64, error)
 	DownloadMediaRef(string, string, string, string, string, bool) ([]byte, string, error)
 	Status() signallive.StatusSnapshot
 	ApplyPollerFailure(signallive.PollerExit)
@@ -60,6 +61,7 @@ type decodedSignalDownloadRef struct {
 type Adapter struct {
 	accountID       string
 	poller          poller
+	now             func() time.Time
 	ingressFailures atomic.Uint64
 
 	mu       sync.Mutex
@@ -89,6 +91,7 @@ func (a *Adapter) DeclaredCapabilities() bridge.CapabilitySet {
 		Reactions:     true,
 		PairQR:        true,
 		MediaDownload: true,
+		EditMessage:   true,
 	}
 }
 
@@ -126,14 +129,10 @@ func (a *Adapter) SendText(
 		return bridge.SendResult{}, signalNotConnectedError("send_text")
 	}
 
-	replyToID := ""
-	if req.ReplyTo != nil {
-		replyToID = req.ReplyTo.RemoteID
-	}
 	timestampMS, err := a.poller.SendTextRequest(
 		req.Conversation.RemoteID,
 		req.Body,
-		replyToID,
+		ReplyTarget(req.ReplyTo),
 	)
 	if err != nil {
 		a.ReportError(err)
@@ -153,6 +152,40 @@ func (a *Adapter) SendText(
 		RemoteMessageID: strconv.FormatInt(timestampMS, 10),
 		EchoExpected:    false,
 	}, nil
+}
+
+// ReplyTarget carries a durable reply reference to signallive unchanged. The
+// dispatcher's description of the quoted message (author, occurred time,
+// body, first attachment) lets signallive quote it without a legacy row; a
+// reference without one (zero SentAt) is still resolved from the legacy store
+// by RemoteID. A nil reference is no reply.
+func ReplyTarget(ref *bridge.MessageRef) signallive.ReplyTarget {
+	if ref == nil {
+		return signallive.ReplyTarget{}
+	}
+	return signallive.ReplyTarget{
+		RemoteID:            ref.RemoteID,
+		AuthorID:            ref.AuthorID,
+		Outgoing:            ref.Outgoing,
+		ProvisionalRemoteID: ref.ProvisionalRemoteID,
+		SentAt:              ref.SentAt,
+		Text:                ref.Text,
+		HasAttachment:       ref.HasAttachment,
+		AttachmentMIME:      ref.AttachmentMIME,
+	}
+}
+
+// ReactionTarget carries a durable reaction's target to signallive. Signal
+// names the target by author and sent timestamp, so the dispatcher's
+// description (author, direction, occurred time) travels with the remote ID;
+// signallive decides whether those name a message (ReactionTargetArgs).
+func ReactionTarget(ref bridge.MessageRef) signallive.ReactionTarget {
+	return signallive.ReactionTarget{
+		RemoteID: ref.RemoteID,
+		AuthorID: ref.AuthorID,
+		Outgoing: ref.Outgoing,
+		SentAt:   ref.SentAt,
+	}
 }
 
 // SendReaction adapts a durable reaction request to Signal's store-free
@@ -189,8 +222,7 @@ func (a *Adapter) SendReaction(
 
 	err := a.poller.SendReactionRequest(
 		req.Conversation.RemoteID,
-		req.Target.RemoteID,
-		req.Target.AuthorID,
+		ReactionTarget(req.Target),
 		req.Emoji,
 		string(req.Action),
 	)
@@ -210,6 +242,110 @@ func (a *Adapter) SendReaction(
 
 	return bridge.SendResult{}, nil
 }
+
+// EditMessage adapts an edit request to Signal's --edit-timestamp command path.
+func (a *Adapter) EditMessage(
+	ctx context.Context,
+	req bridge.EditRequest,
+) (bridge.SendResult, error) {
+	if ctx == nil {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_context_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("Signal edit context is nil"),
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_context_done",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if a == nil || a.poller == nil {
+		return bridge.SendResult{}, signalNotConnectedError("edit_message")
+	}
+	status := a.poller.Status()
+	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		return bridge.SendResult{}, signalNotConnectedError("edit_message")
+	}
+	if !req.Target.Outgoing || req.Target.HasAttachment || strings.TrimSpace(req.Target.RemoteID) == "" {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_target_invalid",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       signallive.ErrEditNotEditable,
+		}
+	}
+	now := time.Now
+	if a.now != nil {
+		now = a.now
+	}
+	if req.Target.SentAt.IsZero() || now().Sub(req.Target.SentAt) > signallive.SignalEditWindow {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_window_expired",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       signallive.ErrEditWindowExpired,
+		}
+	}
+
+	timestampMS, err := a.poller.SendEditRequest(
+		req.Conversation.RemoteID,
+		req.Target.RemoteID,
+		req.Body,
+		ReplyTarget(req.ReplyTo),
+	)
+	if errors.Is(err, signallive.ErrEditNotEditable) {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_target_invalid",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if errors.Is(err, signallive.ErrReplyTargetNotFound) {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_reply_target_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if err != nil {
+		a.ReportError(err)
+		failure := bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_failed",
+			Cause:       err,
+		}
+		if !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err) {
+			failure.Dispatch = bridge.DispatchNotCalled
+		}
+		return bridge.SendResult{}, failure
+	}
+
+	acceptedAt := time.Time{}
+	if timestampMS > 0 {
+		acceptedAt = time.UnixMilli(timestampMS)
+	}
+	return bridge.SendResult{
+		RemoteMessageID: req.Target.RemoteID,
+		AcceptedAt:      acceptedAt,
+		EchoExpected:    false,
+	}, nil
+}
+
+var _ bridge.EditSender = (*Adapter)(nil)
 
 func (a *Adapter) SendMedia(
 	ctx context.Context,
@@ -241,10 +377,6 @@ func (a *Adapter) SendMedia(
 		return bridge.SendResult{}, signalNotConnectedError("send_media")
 	}
 
-	replyToID := ""
-	if req.ReplyTo != nil {
-		replyToID = req.ReplyTo.RemoteID
-	}
 	timestampMS, err := a.poller.SendMediaRequest(
 		req.Conversation.RemoteID,
 		req.Reader,
@@ -252,7 +384,7 @@ func (a *Adapter) SendMedia(
 		req.Filename,
 		req.MIME,
 		req.Caption,
-		replyToID,
+		ReplyTarget(req.ReplyTo),
 	)
 	if err != nil {
 		a.ReportError(err)
@@ -304,13 +436,18 @@ func (a *Adapter) DownloadMedia(
 	}
 	status := a.poller.Status()
 	account := strings.TrimSpace(status.Account)
-	if !status.Connected || account == "" {
-		return bridge.MediaStream{}, signalDownloadNotConnectedError()
+	decoded, decodeErr := decodeSignalDownloadOpaque(ref.Opaque)
+	if decodeErr != nil {
+		if !status.Connected || account == "" {
+			return bridge.MediaStream{}, signalDownloadNotConnectedError()
+		}
+		return bridge.MediaStream{}, decodeErr
 	}
-
-	decoded, err := decodeSignalDownloadOpaque(ref.Opaque)
-	if err != nil {
-		return bridge.MediaStream{}, err
+	// Preserve local-disk attachment reads (both signallocal paths and locally
+	// cached attachments stored under configDir/attachments) even when receive is stopped.
+	canReadOfflineLocal := status.Paired && account != ""
+	if (!status.Connected && !canReadOfflineLocal) || (decoded.payload.Kind != "local" && account == "") {
+		return bridge.MediaStream{}, signalDownloadNotConnectedError()
 	}
 	data, transportMIME, err := a.poller.DownloadMediaRef(
 		account,
@@ -321,6 +458,17 @@ func (a *Adapter) DownloadMedia(
 		decoded.isGroup,
 	)
 	if err != nil {
+		if errors.Is(err, signallive.ErrAttachmentNotStored) {
+			// signal-cli only serves attachments its receive already stored,
+			// and it never retries a receive-time download, so this is final
+			// for the transport. It says nothing about the account's health.
+			return bridge.MediaStream{}, fmt.Errorf(
+				"%w: signal-cli has no copy of attachment %s (its download failed when the message arrived, or its attachment store was cleared since) and cannot fetch it again: %w",
+				bridge.ErrMediaGone,
+				decoded.payload.AttachmentID,
+				err,
+			)
+		}
 		// Preserve C6: ReportError only acts on unambiguous local-account
 		// CommandErrors and never widens recipient/network failures into receive
 		// lifecycle transitions.
@@ -504,42 +652,42 @@ func (a *Adapter) Start(
 		a.mu.Unlock()
 	}()
 
-	unregisterIngress = a.poller.ObserveIngress(func(
-		account string,
-		line []byte,
-		resolvedSource string,
-		resolvedDestination string,
-	) {
-		if sink == nil {
-			return
-		}
-		record, ephemeral, err := ingest.BuildSignalIngress(
-			req.AccountID,
-			req.Generation,
-			account,
-			line,
-			resolvedSource,
-			resolvedDestination,
-			time.Now(),
-		)
-		if err != nil {
-			a.recordIngressFailure(err)
-			return
-		}
-		if ephemeral != nil {
-			if err := sink.EmitEphemeral(context.Background(), *ephemeral); err != nil {
+	durableIngress := sink != nil
+	if durability, ok := sink.(bridge.IngressDurability); ok {
+		durableIngress = durability.DurableIngress()
+	}
+	unregisterIngress = func() {}
+	if durableIngress {
+		unregisterIngress = a.poller.ObserveIngressLine(func(captured signallive.IngressLine) {
+			record, ephemeral, err := ingest.BuildSignalIngressWithAttachmentErrors(
+				req.AccountID,
+				req.Generation,
+				captured.Account,
+				captured.Line,
+				captured.ResolvedSource,
+				captured.ResolvedDestination,
+				captured.AttachmentErrors,
+				time.Now(),
+			)
+			if err != nil {
 				a.recordIngressFailure(err)
+				return
 			}
-			return
-		}
-		if record != nil {
-			if err := sink.AppendIngress(context.Background(), *record); err != nil {
-				a.recordIngressFailure(err)
+			if ephemeral != nil {
+				if err := sink.EmitEphemeral(context.Background(), *ephemeral); err != nil {
+					a.recordIngressFailure(err)
+				}
+				return
 			}
+			if record != nil {
+				if err := sink.AppendIngress(context.Background(), *record); err != nil {
+					a.recordIngressFailure(err)
+				}
+			}
+		})
+		if unregisterIngress == nil {
+			unregisterIngress = func() {}
 		}
-	})
-	if unregisterIngress == nil {
-		unregisterIngress = func() {}
 	}
 
 	pollerRun, err := a.poller.StartPoller(ctx)
@@ -579,7 +727,13 @@ func (a *Adapter) Start(
 }
 
 func (a *Adapter) recordIngressFailure(err error) {
-	if a == nil || err == nil || errors.Is(err, bridge.ErrStaleGeneration) {
+	if a == nil || err == nil {
+		return
+	}
+	if errors.Is(err, bridge.ErrStaleGeneration) {
+		if reporter, ok := a.poller.(interface{ ReportIngressStale() }); ok {
+			reporter.ReportIngressStale()
+		}
 		return
 	}
 	a.ingressFailures.Add(1)

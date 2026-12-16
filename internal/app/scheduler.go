@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/signallive"
 )
 
 const (
@@ -17,27 +18,107 @@ const (
 	scheduleMaxAttempts   = 5
 )
 
+// errScheduledSendUnconfirmed marks a scheduled SMS/RCS send whose SendMessage
+// request may have reached Google: the phone never answered it, a disconnect
+// cut it off, or a network or server error ended it after it went out. The
+// phone may still deliver it, so sending it again could deliver it twice,
+// with a new TmpID each time.
+var errScheduledSendUnconfirmed = errors.New("Google Messages did not confirm the send, so it may have gone out; not retried")
+
+// googleSendStepError wraps an error from a scheduled send's SendMessage step.
+// Only an auth rejection, or no client to send with, proves the request was
+// not accepted; any other error is marked errScheduledSendUnconfirmed, as the
+// legacy HTTP send treats it (it keeps its idempotency claim). A failed
+// conversation lookup or upload before it sent nothing and stays retryable.
+func googleSendStepError(err error) error {
+	if IsGooglePreDispatchError(err) || IsGoogleAuthExpiredError(err) || isGoogleAuthInvalid(err) || strings.Contains(err.Error(), ErrNotConnected) {
+		return fmt.Errorf("send message: %w", err)
+	}
+	return fmt.Errorf("send message: %w: %w", errScheduledSendUnconfirmed, err)
+}
+
 // StartScheduler launches the background loop that sends due scheduled messages.
 // It catches up immediately on startup (for messages whose time passed while the
-// app was closed), then ticks.
+// app was closed), then ticks. StopScheduler stops the loop and waits for it
+// to exit.
 func (a *App) StartScheduler() {
-	go func() {
-		a.processDueScheduledMessages()
-		ticker := time.NewTicker(schedulerTickInterval)
-		defer ticker.Stop()
-		for range ticker.C {
-			a.processDueScheduledMessages()
+	if a == nil {
+		return
+	}
+	a.schedulerMu.Lock()
+	if a.schedulerClosed {
+		a.schedulerMu.Unlock()
+		return
+	}
+	a.schedulerOnce.Do(func() {
+		stop := make(chan struct{})
+		a.schedulerStop = stop
+		a.schedulerWG.Add(1)
+		go func() {
+			defer a.schedulerWG.Done()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			a.processDueScheduledMessagesWithStop(stop)
+			ticker := time.NewTicker(schedulerTickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					a.processDueScheduledMessagesWithStop(stop)
+				}
+			}
+		}()
+	})
+	a.schedulerMu.Unlock()
+}
+
+// StopScheduler stops the background scheduler loop and waits for it to exit.
+// It is safe to call multiple times or before StartScheduler.
+func (a *App) StopScheduler() {
+	if a == nil {
+		return
+	}
+	a.schedulerMu.Lock()
+	if !a.schedulerClosed {
+		a.schedulerClosed = true
+		if a.schedulerStop != nil {
+			select {
+			case <-a.schedulerStop:
+			default:
+				close(a.schedulerStop)
+			}
 		}
-	}()
+	}
+	a.schedulerMu.Unlock()
+	a.schedulerWG.Wait()
 }
 
 func (a *App) processDueScheduledMessages() {
+	a.processDueScheduledMessagesWithStop(nil)
+}
+
+func (a *App) processDueScheduledMessagesWithStop(stop <-chan struct{}) {
 	due, err := a.Store.GetDueScheduledMessages(time.Now().UnixMilli())
 	if err != nil {
 		a.Logger.Warn().Err(err).Msg("Scheduler: failed to load due messages")
 		return
 	}
 	for _, sm := range due {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		a.sendScheduledMessage(sm)
 	}
 }
@@ -68,6 +149,12 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 	}
 	if err != nil {
 		a.Logger.Warn().Err(err).Str("scheduled_id", sm.ID).Msg("Scheduler: send failed")
+		if errors.Is(err, errScheduledSendUnconfirmed) ||
+			(signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
+			_ = a.Store.MarkScheduledMessageFailed(sm.ID, err.Error())
+			a.emitConversationsChange()
+			return
+		}
 		a.retryOrFail(sm, err.Error())
 		return
 	}
@@ -159,41 +246,40 @@ func (a *App) recordScheduledSend(msg *db.Message, err error) (*db.Message, erro
 // and records it locally. The SMS media payload carries no caption, so a
 // non-empty caption is sent as a follow-up text (lossless).
 func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
-	cli := a.GetClient()
-	if cli == nil {
-		return nil, errors.New(ErrNotConnected)
-	}
-	media, err := cli.GM.UploadMedia(data, filename, mime)
+	media, err := uploadGoogleMedia(a, data, filename, mime)
 	if err != nil {
 		return nil, fmt.Errorf("upload media: %w", err)
 	}
-	conv, err := cli.GM.GetConversation(conversationID)
+	conv, err := getGoogleConversationForSend(a, conversationID)
 	if err != nil {
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	payload := BuildSendMediaPayload(conversationID, media, myParticipantID, simPayload)
-	resp, err := cli.GM.SendMessage(payload)
+	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		payload := BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+		return sendGoogleTextPayload(a, payload)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("send message: %w", err)
+		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
-		MessageID:      payload.TmpID,
+		MessageID:      dispatch.LocalMessageID,
 		ConversationID: conversationID,
 		Body:           "",
 		IsFromMe:       true,
 		TimestampMS:    time.Now().UnixMilli(),
 		Status:         "OUTGOING_SENDING",
-		ReplyToID:      replyToID,
 		MediaID:        media.MediaID,
 		MimeType:       media.MimeType,
 		DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
 	}
-	if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
-		a.Logger.Warn().Err(err).Msg("Scheduler: sent SMS media but failed to record locally")
+	if resolvedID, rerr := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); rerr != nil {
+		a.Logger.Warn().Err(rerr).Msg("Scheduler: sent SMS media but failed to record locally")
+	} else if resolvedID != "" {
+		msg.MessageID = resolvedID
 	}
 	// Caption can't ride on the SMS media payload — send it as a follow-up text.
 	if c := strings.TrimSpace(caption); c != "" {
@@ -235,25 +321,23 @@ func (a *App) routeReady(conversationID string) bool {
 
 // sendSMSText sends a Google Messages (SMS/RCS) text and records it locally.
 func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, error) {
-	cli := a.GetClient()
-	if cli == nil {
-		return nil, errors.New(ErrNotConnected)
-	}
-	conv, err := cli.GM.GetConversation(conversationID)
+	conv, err := getGoogleConversationForSend(a, conversationID)
 	if err != nil {
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	payload := BuildSendPayload(conversationID, body, replyToID, myParticipantID, simPayload)
-	resp, err := cli.GM.SendMessage(payload)
+	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		payload := BuildSendPayloadWithTmpID(conversationID, body, replyToID, myParticipantID, simPayload, wireTmpID)
+		return sendGoogleTextPayload(a, payload)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("send message: %w", err)
+		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
-		MessageID:      payload.TmpID,
+		MessageID:      dispatch.LocalMessageID,
 		ConversationID: conversationID,
 		Body:           body,
 		IsFromMe:       true,
@@ -261,8 +345,10 @@ func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, 
 		Status:         "OUTGOING_SENT",
 		ReplyToID:      replyToID,
 	}
-	if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
-		a.Logger.Warn().Err(err).Msg("Scheduler: sent SMS but failed to record locally")
+	if resolvedID, rerr := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); rerr != nil {
+		a.Logger.Warn().Err(rerr).Msg("Scheduler: sent SMS but failed to record locally")
+	} else if resolvedID != "" {
+		msg.MessageID = resolvedID
 	}
 	return msg, nil
 }

@@ -6,9 +6,9 @@ package google
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -28,9 +28,13 @@ import (
 
 type transportClient interface {
 	SetEventHandler(libgm.EventHandler)
-	Connect() error
+	Connect(ctx context.Context) error
 	Disconnect()
-	NotifyDittoActivity() (<-chan *libgm.IncomingRPCMessage, error)
+	Probe(ctx context.Context) error
+}
+
+type relayAwareTransport interface {
+	ProbeWithRelayHook(ctx context.Context, onRelayAccepted func()) error
 }
 
 type clientFactory func() (*client.Client, transportClient, error)
@@ -48,11 +52,71 @@ type Adapter struct {
 	starting bool
 
 	ingressErrors atomic.Uint64
+
+	// silence holds Google intents while the phone is not answering them
+	// (phone_silence.go).
+	silence phoneSilence
+
+	// Test seam for deterministic whole-call deadline tests without sleeping.
+	lookupTimeoutOverride time.Duration
+}
+
+func (a *Adapter) lookupTimeout() time.Duration {
+	if a != nil && a.lookupTimeoutOverride > 0 {
+		return a.lookupTimeoutOverride
+	}
+	return client.WholeCallTimeout
+}
+
+// isHTTPTransportError reports whether err came from the HTTP relay leg
+// (TCP/TLS/header/body failure or an HTTP error status) rather than from
+// waiting for the phone after Google's relay accepted the request.
+func isHTTPTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) {
+		return true
+	}
+	var reqErr events.RequestError
+	if errors.As(err, &reqErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "failed to read response body")
+}
+
+// isPhoneWaitCanceled reports whether err came from libgm's explicit
+// post-relay phone wait exiting via context cancellation or deadline (after
+// Google's relay already returned 200 OK).
+func isPhoneWaitCanceled(err error) bool {
+	var waitErr *libgm.PhoneWaitCanceledError
+	return errors.As(err, &waitErr)
+}
+
+// isPhoneWaitDeadline reports whether a child context deadline expired while
+// waiting for the phone after Google's relay accepted the HTTP POST (never
+// firing on HTTP 401, 5xx retry backoff, stalled bodies, *url.Error, or
+// payload-less response errors).
+func isPhoneWaitDeadline(callCtx, parentCtx context.Context, err error) bool {
+	return err != nil &&
+		callCtx.Err() == context.DeadlineExceeded &&
+		parentCtx.Err() == nil &&
+		isPhoneWaitCanceled(err) &&
+		errors.Is(err, context.DeadlineExceeded) &&
+		!isHTTPTransportError(err)
 }
 
 func New(accountID string, host *app.App, canRepair func() bool) *Adapter {
 	a := &Adapter{accountID: accountID, host: host, canRepair: canRepair}
 	a.newClient = a.loadClient
+	if host != nil {
+		host.SetGoogleCanRepair(a.repairAvailable)
+	}
 	return a
 }
 
@@ -90,7 +154,7 @@ func (a *Adapter) loadClient() (*client.Client, transportClient, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("create Google client: %w", err)
 	}
-	return legacy, legacy.GM, nil
+	return legacy, gmTransport{legacy.GM}, nil
 }
 
 func (a *Adapter) Start(
@@ -169,28 +233,33 @@ func (a *Adapter) Start(
 			Cause:       errors.New("Google client factory returned a nil client"),
 		}
 	}
-	generation := a.host.BeginGoogleGeneration(legacy)
 	r := &run{
-		adapter:    a,
-		request:    req,
-		sink:       sink,
-		transport:  transport,
-		generation: generation,
-		ready:      make(chan struct{}),
-		done:       make(chan error, 1),
-		stopped:    make(chan struct{}),
-		finish:     make(chan error, 1),
-		activity:   make(chan struct{}),
-		admitting:  true,
+		adapter:   a,
+		request:   req,
+		sink:      sink,
+		transport: transport,
+		ready:     make(chan struct{}),
+		done:      make(chan error, 1),
+		stopped:   make(chan struct{}),
+		finish:    make(chan error, 1),
+		activity:  make(chan struct{}),
+		admitting: true,
 	}
+	// Catch-ups that fetch with this generation's client hand their history to
+	// this run, which commits it under this generation's fence.
+	r.generation = a.host.BeginGoogleGenerationWithHistory(legacy, r)
+	generation := r.generation
 	transport.SetEventHandler(r.handleEvent)
 	a.mu.Lock()
 	a.current = r
 	a.starting = false
 	installed = true
 	a.mu.Unlock()
+	// A new client may well reach a phone the old one could not; don't hold
+	// its first sends for the rest of the old probe window.
+	a.phoneRecovered("new_generation")
 
-	if err := transport.Connect(); err != nil {
+	if err := transport.Connect(ctx); err != nil {
 		failure := a.classifyTransportError(err, "connect", "connect_failed")
 		r.applyFailureStatus(failure)
 		r.closeAdmission()
@@ -341,6 +410,9 @@ type run struct {
 	readyOnce  sync.Once
 	finishOnce sync.Once
 
+	finishMu    sync.Mutex
+	terminalErr error
+
 	admissionMu sync.Mutex
 	admitting   bool
 	callbacks   sync.WaitGroup
@@ -360,41 +432,106 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 	if ctx == nil {
 		return bridge.Liveness{}, errors.New("google probe: nil context")
 	}
-	response, err := r.transport.NotifyDittoActivity()
-	if err != nil {
+	_, initialActivity := r.probeActivity()
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	relayAware, hasRelayHook := r.transport.(relayAwareTransport)
+	relayAcceptedCh := make(chan struct{})
+	var relayAccepted atomic.Bool
+	var activityCh <-chan struct{}
+	if !hasRelayHook {
+		// Non-relay-aware test fakes do not run a real HTTP relay leg.
+		relayAccepted.Store(true)
+		close(relayAcceptedCh)
+		activityCh = initialActivity
+	}
+
+	probeDone := make(chan error, 1)
+	go func() {
+		if hasRelayHook {
+			var once sync.Once
+			probeDone <- relayAware.ProbeWithRelayHook(probeCtx, func() {
+				once.Do(func() {
+					relayAccepted.Store(true)
+					close(relayAcceptedCh)
+				})
+			})
+			return
+		}
+		probeDone <- r.transport.Probe(probeCtx)
+	}()
+
+	handleProbeResult := func(err error) (bridge.Liveness, error) {
+		if err == nil {
+			return bridge.Liveness{AliveAt: time.Now(), Detail: "is_bugle_default"}, nil
+		}
+		if errors.Is(err, libgm.ErrPhoneNotResponding) {
+			// libgm only returns ErrPhoneNotResponding after Google's relay
+			// accepted the probe HTTP POST (200 OK) and the phone failed to
+			// answer within ResponseHardTimeout (35 s). Keep the healthy
+			// linked-device generation alive even if libgm's 4-minute pinger
+			// has not emitted PhoneNotResponding yet.
+			return bridge.Liveness{AliveAt: time.Now(), Detail: "phone_not_responding"}, nil
+		}
+		if ctx.Err() != nil && (isPhoneWaitCanceled(err) || (!hasRelayHook && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)))) && !isHTTPTransportError(err) {
+			if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
+				return cur, nil
+			}
+			return bridge.Liveness{}, ctx.Err()
+		}
+		// Surface underlying RPC errors (including HTTP 401, stalled 401
+		// bodies, 5xx retry timeouts, and stalled relay dial/TLS/header
+		// timeouts) intact so classifyTransportError routes expired cookies
+		// to credential repair and retires dead relay connections.
 		failure := r.adapter.classifyTransportError(err, "probe", "google_probe_send_failed")
 		return bridge.Liveness{}, failure
 	}
-	if liveness, activity := r.probeActivity(); liveness.Detail == "phone_not_responding" {
-		// NotifyDittoActivity is answered by the Android phone, not by the
-		// Google long-poll service. Once libgm's own pinger has established
-		// that the phone is offline, an absent response is expected and must
-		// not turn a healthy linked-device generation into reconnect churn.
-		return liveness, nil
-	} else {
+
+	var waitRelay <-chan struct{}
+	if hasRelayHook {
+		waitRelay = relayAcceptedCh
+	}
+	return r.awaitProbe(ctx, probeDone, waitRelay, activityCh, initialActivity, &relayAccepted, handleProbeResult)
+}
+
+func (r *run) awaitProbe(
+	ctx context.Context,
+	probeDone <-chan error,
+	waitRelay <-chan struct{},
+	activityCh <-chan struct{},
+	initialActivity <-chan struct{},
+	relayAccepted *atomic.Bool,
+	handleProbeResult func(error) (bridge.Liveness, error),
+) (bridge.Liveness, error) {
+	for {
 		select {
-		case _, ok := <-response:
-			if !ok {
-				return bridge.Liveness{}, bridge.OpError{
-					Class:       bridge.FailureTransient,
-					Operation:   "probe",
-					Fingerprint: "google_probe_response_closed",
-					Cause:       errors.New("Google liveness response closed"),
-				}
-			}
-			return bridge.Liveness{AliveAt: time.Now(), Detail: "notify_ditto_activity"}, nil
-		case <-activity:
-			// A pinger or long-poll event racing the probe is direct evidence
-			// that the client machinery is still running. In particular, a
-			// PhoneNotResponding event proves the missing probe response is a
-			// phone-reachability condition rather than a dead Google link.
-			liveness, _ := r.probeActivity()
-			return liveness, nil
+		case err := <-probeDone:
+			return handleProbeResult(err)
+		case <-waitRelay:
+			// Google's relay returned 200 OK for our probe POST, so auth and
+			// the relay link are verified; concurrent pinger or long-poll
+			// activity may now safely shortcut waiting for the phone.
+			waitRelay = nil
+			activityCh = initialActivity
+		case <-activityCh:
+			cur, _ := r.probeActivity()
+			return cur, nil
 		case <-r.stopped:
 			return bridge.Liveness{}, errors.New("Google generation ended during liveness probe")
 		case <-ctx.Done():
-			if liveness, _ := r.probeActivity(); liveness.Detail == "phone_not_responding" {
-				return liveness, nil
+			// Prefer any already-delivered terminal probe error (e.g. HTTP 401)
+			// over context expiry.
+			select {
+			case err := <-probeDone:
+				return handleProbeResult(err)
+			default:
+			}
+			if relayAccepted != nil && relayAccepted.Load() {
+				if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
+					return cur, nil
+				}
 			}
 			return bridge.Liveness{}, ctx.Err()
 		}
@@ -419,13 +556,18 @@ func (r *run) coordinate(ctx context.Context) {
 	select {
 	case terminal = <-r.finish:
 	case <-ctx.Done():
-		terminal = ctx.Err()
+		select {
+		case terminal = <-r.finish:
+		default:
+			terminal = ctx.Err()
+		}
 	}
 
 	r.closeAdmission()
 	r.transport.SetEventHandler(nil)
 	r.transport.Disconnect()
 	r.callbacks.Wait()
+	terminal = r.takeTerminal(terminal)
 	if terminal == nil || errors.Is(terminal, context.Canceled) {
 		r.generation.ConnectionLost()
 	}
@@ -437,6 +579,7 @@ func (r *run) coordinate(ctx context.Context) {
 }
 
 func (r *run) requestFinish(err error) {
+	r.recordTerminal(err)
 	r.finishOnce.Do(func() {
 		// Make the terminal decision close callback admission immediately. This
 		// prevents a second libgm or legacy-operation callback from racing in
@@ -444,6 +587,32 @@ func (r *run) requestFinish(err error) {
 		r.closeAdmission()
 		r.finish <- err
 	})
+}
+
+func (r *run) recordTerminal(err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
+	if r.terminalErr == nil || errors.Is(r.terminalErr, context.Canceled) ||
+		(!isReauthRequired(r.terminalErr) && isReauthRequired(err)) {
+		r.terminalErr = err
+	}
+}
+
+func (r *run) takeTerminal(fallback error) error {
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
+	if r.terminalErr != nil {
+		return r.terminalErr
+	}
+	return fallback
+}
+
+func isReauthRequired(err error) bool {
+	failure, ok := asOpError(err)
+	return ok && failure.Class == bridge.FailureReauthRequired
 }
 
 func (r *run) closeAdmission() {
@@ -527,32 +696,16 @@ func (r *run) teeIngress(evt any, receivedAt time.Time) {
 	var err error
 	switch event := evt.(type) {
 	case *libgm.WrappedMessage:
-		var payload, protoBytes []byte
-		payload, protoBytes, err = ingest.MarshalGoogleMessageFrame(event)
+		var record bridge.RawIngressRecord
+		record, err = ingest.GoogleMessageRecord(r.request.AccountID, r.request.Generation, event, receivedAt)
 		if err == nil {
-			err = r.sink.AppendIngress(context.Background(), bridge.RawIngressRecord{
-				AccountID:    r.request.AccountID,
-				Generation:   r.request.Generation,
-				DedupeKey:    googleIngressDedupeKey("msg", event.GetMessageID(), protoBytes),
-				Codec:        ingest.GoogleCodec,
-				CodecVersion: ingest.GoogleCodecVersion,
-				ReceivedAt:   receivedAt,
-				Payload:      payload,
-			})
+			err = r.sink.AppendIngress(context.Background(), record)
 		}
 	case *gmproto.Conversation:
-		var payload, protoBytes []byte
-		payload, protoBytes, err = ingest.MarshalGoogleConversationFrame(event)
+		var record bridge.RawIngressRecord
+		record, err = ingest.GoogleConversationRecord(r.request.AccountID, r.request.Generation, event, receivedAt)
 		if err == nil {
-			err = r.sink.AppendIngress(context.Background(), bridge.RawIngressRecord{
-				AccountID:    r.request.AccountID,
-				Generation:   r.request.Generation,
-				DedupeKey:    googleIngressDedupeKey("conv", event.GetConversationID(), protoBytes),
-				Codec:        ingest.GoogleCodec,
-				CodecVersion: ingest.GoogleCodecVersion,
-				ReceivedAt:   receivedAt,
-				Payload:      payload,
-			})
+			err = r.sink.AppendIngress(context.Background(), record)
 		}
 	case *gmproto.TypingData:
 		number := event.GetUser().GetNumber()
@@ -590,9 +743,76 @@ func (r *run) recordIngressError(evt any, err error) {
 		Msg("Google ingest tee failed; continuing legacy event handling")
 }
 
-func googleIngressDedupeKey(kind, remoteID string, protoBytes []byte) string {
-	digest := sha256.Sum256(protoBytes)
-	return fmt.Sprintf("%s:%s:%x", kind, remoteID, digest[:4])
+// AppendHistoryConversation commits one conversation a catch-up listed with
+// this generation's client, as a history frame (app.GoogleHistoryIngress).
+func (r *run) AppendHistoryConversation(ctx context.Context, conversation *gmproto.Conversation) error {
+	return r.appendHistory(ctx, func(receivedAt time.Time) (bridge.RawIngressRecord, error) {
+		return ingest.GoogleHistoryConversationRecord(
+			r.request.AccountID,
+			r.request.Generation,
+			conversation,
+			receivedAt,
+		)
+	})
+}
+
+// AppendHistoryMessage commits one message a catch-up fetched from
+// conversationID with this generation's client, as a history frame carrying
+// the conversation snapshot it was fetched under (app.GoogleHistoryIngress).
+func (r *run) AppendHistoryMessage(
+	ctx context.Context,
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+) error {
+	return r.appendHistory(ctx, func(receivedAt time.Time) (bridge.RawIngressRecord, error) {
+		return ingest.GoogleHistoryMessageRecord(
+			r.request.AccountID,
+			r.request.Generation,
+			conversationID,
+			conversation,
+			message,
+			receivedAt,
+		)
+	})
+}
+
+// appendHistory admits the hand-off like a libgm callback, so Stop joins it
+// and nothing commits once the generation has closed admission; the supervisor
+// fence rejects a late commit again. History goes through the sink's history
+// path, which records no connection activity.
+func (r *run) appendHistory(
+	ctx context.Context,
+	build func(time.Time) (bridge.RawIngressRecord, error),
+) error {
+	if ctx == nil {
+		return errors.New("google history: nil context")
+	}
+	if !r.admitCallback() {
+		return fmt.Errorf("google generation %d ended: %w", r.request.Generation, app.ErrGoogleHistoryClosed)
+	}
+	defer r.callbacks.Done()
+	if r.sink == nil {
+		return nil
+	}
+	history, ok := r.sink.(bridge.HistoryIngressSink)
+	if !ok {
+		return bridge.ErrHistoryIngressMissing
+	}
+	record, err := build(time.Now())
+	if err != nil {
+		return err
+	}
+	if err := history.AppendHistoryIngress(ctx, record); err != nil {
+		if errors.Is(err, bridge.ErrStaleGeneration) {
+			return fmt.Errorf("google generation %d retired: %w: %w", r.request.Generation, app.ErrGoogleHistoryClosed, err)
+		}
+		if errors.Is(err, bridge.ErrHistoryIngressDisabled) {
+			return fmt.Errorf("%w: %w", app.ErrGoogleHistoryDisabled, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *run) classifyEvent(evt any) (bridge.OpError, bool) {
@@ -614,6 +834,14 @@ func (r *run) classifyEvent(evt any) (bridge.OpError, bool) {
 			Cause:       errors.New("Google account logged out server-side"),
 		}, true
 	case *events.PingFailed:
+		// A ping (or set-active-session) rejected with HTTP 401 means Google
+		// no longer accepts the session cookies. That is one answer, not a
+		// flaky phone: route it to credential repair now. Waiting for three
+		// failures kept SMS dead for minutes, then spent a transient reconnect
+		// only to learn the same thing from the new generation's long poll.
+		if app.IsGoogleAuthExpiredError(event.Error) {
+			return r.adapter.classifyTransportError(event.Error, "ping", "google_ping_auth_expired"), true
+		}
 		if event.ErrorCount >= 3 {
 			return bridge.OpError{
 				Class:       bridge.FailureTransient,
@@ -678,6 +906,9 @@ func (r *run) recordActivity(evt any, at time.Time, detail string) {
 		r.phoneNotResponding = true
 	case *events.PhoneRespondingAgain:
 		r.phoneNotResponding = false
+		// libgm's pinger got an answer: release intents held while the phone
+		// was silent instead of waiting out the probe window.
+		r.adapter.phoneRecovered("phone_responding_again")
 	}
 	close(r.activity)
 	r.activity = make(chan struct{})
@@ -706,4 +937,5 @@ var (
 	_ bridge.Adapter            = (*Adapter)(nil)
 	_ bridge.CapabilityDeclarer = (*Adapter)(nil)
 	_ bridge.Run                = (*run)(nil)
+	_ app.GoogleHistoryIngress  = (*run)(nil)
 )

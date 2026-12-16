@@ -2,19 +2,20 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 	"github.com/rs/zerolog"
 )
 
@@ -24,12 +25,31 @@ type EchoObserver interface {
 	ObserveTransportEcho(context.Context, messaging.TransportEcho) (messaging.EchoOutcome, error)
 }
 
+// UncorrelatedEchoObserver is an optional EchoObserver capability: it
+// correlates an outgoing Google echo that carries no TmpID to its send by
+// content. Observers without it leave such echoes uncorrelated.
+type UncorrelatedEchoObserver interface {
+	ObserveUncorrelatedEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
+}
+
 // DecoderRegistration binds a durable codec to both its pure decoder and the
 // platform needed for shared key derivation.
+//
+// History marks a codec whose frames were fetched on request (catch-up
+// replies) rather than received live. History frames only fill gaps and never
+// move a thread binding: a snapshot creates a conversation only when its
+// remote ID is unbound and no existing thread already answers to its roster;
+// a message is inserted only when v2 lacks it, and only into the thread its
+// remote conversation ID is bound to, unless its sender contradicts that
+// thread's direct peer. Reactions apply only to messages a frame inserted, and
+// no existing row is updated. What history cannot place without moving a
+// binding is skipped (history_skipped); the live channel owns the #176
+// id-space repairs. History is supported for Google only.
 type DecoderRegistration struct {
 	Codec    string
 	Platform bridge.Platform
 	Decoder  bridge.Decoder
+	History  bool
 }
 
 // WorkerConfig configures the single-goroutine projection worker.
@@ -46,15 +66,30 @@ type WorkerConfig struct {
 	Decoders []DecoderRegistration
 }
 
+// errHistoryUnplaceable marks a history snapshot or message that v2 could only
+// place by moving an existing thread binding, which history never does.
+var errHistoryUnplaceable = errors.New("history frame cannot be placed without moving a thread binding")
+
+// errHistoryContradicted marks a history snapshot whose bound thread is a
+// different thread on the phone now (a stale binding after a device ID-space
+// reset): the frame must not file anything under that remote ID.
+var errHistoryContradicted = errors.New("history snapshot contradicts the thread its remote ID is bound to")
+
 type registeredDecoder struct {
 	platform bridge.Platform
 	decoder  bridge.Decoder
+	history  bool
+}
+
+type syncRequest struct {
+	done chan error
 }
 
 type workItem struct {
 	inboxID string
 	record  bridge.RawIngressRecord
 	replay  bool
+	sync    *syncRequest
 }
 
 type googleReactionSnapshot struct {
@@ -76,10 +111,25 @@ type Worker struct {
 	now       func() time.Time
 	decoders  map[string]registeredDecoder
 	work      chan workItem
-	running   atomic.Bool
+
+	runMu     sync.Mutex
+	runActive bool
+	runStop   chan struct{}
 
 	changeMu sync.Mutex
 	changed  chan struct{}
+
+	// fault lets tests inject a storage failure at a named point between two
+	// of a frame's commits (see faultAt). Nil outside tests.
+	fault func(point string) error
+}
+
+// faultAt returns the injected failure for point, if a test set one.
+func (w *Worker) faultAt(point string) error {
+	if w.fault == nil {
+		return nil
+	}
+	return w.fault(point)
 }
 
 // NewWorker validates and copies its explicitly configured decoder
@@ -125,9 +175,17 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 		if _, exists := decoders[codec]; exists {
 			return nil, fmt.Errorf("create ingest worker: duplicate decoder codec %q", codec)
 		}
+		if registration.History && registration.Platform != bridge.PlatformGoogle {
+			return nil, fmt.Errorf(
+				"create ingest worker: history codec %q is only supported for %q",
+				codec,
+				bridge.PlatformGoogle,
+			)
+		}
 		decoders[codec] = registeredDecoder{
 			platform: registration.Platform,
 			decoder:  registration.Decoder,
+			history:  registration.History,
 		}
 	}
 
@@ -154,10 +212,22 @@ func (w *Worker) Run(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("run ingest worker: context is nil")
 	}
-	if !w.running.CompareAndSwap(false, true) {
+	w.runMu.Lock()
+	if w.runActive {
+		w.runMu.Unlock()
 		return fmt.Errorf("run ingest worker: already running")
 	}
-	defer w.running.Store(false)
+	stop := make(chan struct{})
+	w.runActive = true
+	w.runStop = stop
+	w.runMu.Unlock()
+	defer func() {
+		w.runMu.Lock()
+		w.runActive = false
+		w.runStop = nil
+		w.runMu.Unlock()
+		close(stop)
+	}()
 
 	w.drain(ctx)
 	for {
@@ -165,6 +235,17 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case item := <-w.work:
+			if item.sync != nil {
+				err := w.drainWithError(ctx)
+				if err == nil && ctx.Err() != nil {
+					err = ctx.Err()
+				}
+				item.sync.done <- err
+				if ctx.Err() != nil {
+					return nil
+				}
+				continue
+			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
 			// dedupe-equivalent frame to exercise stale-replay classification.
@@ -174,6 +255,65 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.drain(ctx)
 		}
 	}
+}
+
+// Running reports whether Run is currently active.
+func (w *Worker) Running() bool {
+	w.runMu.Lock()
+	active := w.runActive
+	w.runMu.Unlock()
+	return active
+}
+
+// Sync waits until Run has processed all currently queued work items and
+// completed an unprocessed inbox drain. It returns an error if the worker is
+// not running, stops without a later Run completing the drain, or ctx ends.
+func (w *Worker) Sync(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("sync ingest worker: context is nil")
+	}
+	w.runMu.Lock()
+	if !w.runActive {
+		w.runMu.Unlock()
+		return fmt.Errorf("sync ingest worker: worker is not running")
+	}
+	stop := w.runStop
+	w.runMu.Unlock()
+
+	req := &syncRequest{done: make(chan error, 1)}
+	select {
+	case w.work <- workItem{sync: req}:
+	case <-stop:
+		return fmt.Errorf("sync ingest worker: worker stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return awaitSync(ctx, stop, req)
+}
+
+func awaitSync(ctx context.Context, stop <-chan struct{}, req *syncRequest) error {
+	select {
+	case err := <-req.done:
+		return syncOutcome(err)
+	case <-stop:
+		// If Run wrote req.done just before exiting, prefer its drain outcome
+		// over reporting a spurious stop error.
+		select {
+		case err := <-req.done:
+			return syncOutcome(err)
+		default:
+		}
+		return fmt.Errorf("sync ingest worker: worker stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func syncOutcome(err error) error {
+	if err != nil {
+		return fmt.Errorf("sync ingest worker: %w", err)
+	}
+	return nil
 }
 
 func (w *Worker) enqueue(item workItem) {
@@ -203,6 +343,10 @@ func (w *Worker) Changes() <-chan struct{} {
 }
 
 func (w *Worker) drain(ctx context.Context) {
+	_ = w.drainWithError(ctx)
+}
+
+func (w *Worker) drainWithError(ctx context.Context) error {
 	var records []sqlite.InboxRecord
 	err := retryTransient(ctx, func() error {
 		var err error
@@ -213,12 +357,15 @@ func (w *Worker) drain(ctx context.Context) {
 		if ctx.Err() == nil {
 			w.logger.Warn().Err(err).Msg("Failed to list unprocessed ingest frames")
 		}
-		return
+		return err
 	}
 	changed := false
 	for _, record := range records {
 		if ctx.Err() != nil {
-			return
+			if changed {
+				w.signalChange()
+			}
+			return ctx.Err()
 		}
 		if w.handleRecord(ctx, record.InboxID, rawIngressRecord(record)) {
 			changed = true
@@ -227,6 +374,10 @@ func (w *Worker) drain(ctx context.Context) {
 	if changed {
 		w.signalChange()
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 func rawIngressRecord(record sqlite.InboxRecord) bridge.RawIngressRecord {
@@ -257,9 +408,11 @@ func (w *Worker) handleRecord(
 		}
 	}()
 
+	// One progress record spans every retry of this frame.
+	progress := &historyFrameProgress{}
 	err := retryTransient(ctx, func() error {
 		var err error
-		changed, err = w.processRecordResult(ctx, inboxID, record)
+		changed, err = w.processRecordAttempt(ctx, inboxID, record, progress)
 		return err
 	})
 	if err == nil || ctx.Err() != nil {
@@ -344,6 +497,65 @@ func (w *Worker) processRecordResult(
 	inboxID string,
 	record bridge.RawIngressRecord,
 ) (bool, error) {
+	return w.processRecordAttempt(ctx, inboxID, record, nil)
+}
+
+// historyFrameProgress remembers what earlier attempts of one history frame
+// already committed. History's writes are separate commits (the thread, its
+// roster, the message, its reactions, the inbox mark), and history skips
+// whatever v2 already holds; without this, a retry after a transient storage
+// error would find its own half-finished thread or message, skip it as
+// existing, and never write the roster or reactions that follow.
+type historyFrameProgress struct {
+	// conversations maps a remote conversation ID this frame began creating
+	// to whether its creation finished.
+	conversations map[string]bool
+	// messages holds the messages this frame inserted, by remote target key.
+	messages map[string]sqlite.Message
+}
+
+func (p *historyFrameProgress) conversationState(remoteID string) (started, finished bool) {
+	if p == nil {
+		return false, false
+	}
+	finished, started = p.conversations[remoteID]
+	return started, finished
+}
+
+func (p *historyFrameProgress) setConversation(remoteID string, finished bool) {
+	if p == nil {
+		return
+	}
+	if p.conversations == nil {
+		p.conversations = make(map[string]bool)
+	}
+	p.conversations[remoteID] = finished
+}
+
+func (p *historyFrameProgress) insertedMessage(key string) (sqlite.Message, bool) {
+	if p == nil {
+		return sqlite.Message{}, false
+	}
+	message, ok := p.messages[key]
+	return message, ok
+}
+
+func (p *historyFrameProgress) setInsertedMessage(key string, message sqlite.Message) {
+	if p == nil {
+		return
+	}
+	if p.messages == nil {
+		p.messages = make(map[string]sqlite.Message)
+	}
+	p.messages[key] = message
+}
+
+func (w *Worker) processRecordAttempt(
+	ctx context.Context,
+	inboxID string,
+	record bridge.RawIngressRecord,
+	progress *historyFrameProgress,
+) (bool, error) {
 	registration, exists := w.decoders[record.Codec]
 	if !exists {
 		return false, quarantine(fmt.Errorf("unknown ingress codec %q", record.Codec))
@@ -360,7 +572,7 @@ func (w *Worker) processRecordResult(
 		}
 	}
 	w.counters.account(record.AccountID).decodedEvents.Add(uint64(len(events)))
-	changed, err := w.applyEvents(ctx, registration.platform, record, inboxID, events)
+	changed, err := w.applyEvents(ctx, registration.platform, registration.history, record, inboxID, events, progress)
 	return changed, classifyApplyError(err)
 }
 
@@ -428,22 +640,66 @@ func validateDecodedEvent(event bridge.Event) error {
 func (w *Worker) applyEvents(
 	ctx context.Context,
 	platform bridge.Platform,
+	history bool,
 	record bridge.RawIngressRecord,
 	inboxID string,
 	events []bridge.Event,
+	progress *historyFrameProgress,
 ) (bool, error) {
 	accountID := record.AccountID
 	changed := false
 	googleSnapshots := make(map[string]*googleReactionSnapshot)
 	googleSnapshotOrder := make([]string, 0)
+	// contradicted holds remote conversation IDs whose snapshot in this frame
+	// says the bound thread is a different thread now; history files nothing
+	// under them.
+	contradicted := make(map[string]bool)
 	for _, event := range events {
 		if event.Kind != bridge.EventConversation {
 			continue
 		}
-		if _, err := w.refreshConversation(accountID, platform, *event.Conversation); err != nil {
+		if history {
+			created, err := w.applyHistoryConversation(accountID, platform, *event.Conversation, progress)
+			switch {
+			case err == nil:
+				if created {
+					w.counters.account(accountID).historyConversations.Add(1)
+					changed = true
+				}
+			case isTransientDBError(err):
+				return false, err
+			case errors.Is(err, errHistoryContradicted):
+				contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Conversation.RemoteConversationID)] = true
+				w.counters.account(accountID).historySkipped.Add(1)
+				// Debug: after a phone swap a deep backfill can hit this once
+				// per fetched message of every stale thread; history_skipped
+				// carries the count.
+				w.logger.Debug().
+					Str("account_id", accountID).
+					Str("inbox_id", inboxID).
+					Str("remote_conversation_id", event.Conversation.RemoteConversationID).
+					Msg("ingest: history snapshot contradicts its bound thread (stale binding); left to the live channel")
+			default:
+				// Unplaceable, or unusable (for example a participant with no
+				// valid address): skip the snapshot, never the frame. The
+				// frame's message then needs a bound thread to be placed.
+				w.counters.account(accountID).historySkipped.Add(1)
+				w.logger.Debug().
+					Err(err).
+					Str("account_id", accountID).
+					Str("inbox_id", inboxID).
+					Str("remote_conversation_id", event.Conversation.RemoteConversationID).
+					Msg("ingest: skipped history conversation snapshot")
+			}
+			continue
+		}
+		refreshed, err := w.refreshConversation(accountID, platform, *event.Conversation, true)
+		if err != nil {
 			return false, err
 		}
-		changed = true
+		if refreshed.ConversationID != "" {
+			changed = true
+		}
 	}
 
 	messageCount := 0
@@ -452,49 +708,77 @@ func (w *Worker) applyEvents(
 		if event.Kind != bridge.EventMessage {
 			continue
 		}
-		projection, duplicateOf, err := w.messageProjection(
-			ctx,
-			accountID,
-			platform,
-			inboxID,
-			*event.Message,
-			messageCount == 0,
-		)
-		if err != nil {
-			return false, err
-		}
-		if duplicateOf != nil {
-			// A re-delivery under a re-keyed remote ID: the message already
-			// exists in its thread under the old ID. Do not project a second
-			// row, but let the frame's reaction snapshot refresh the original.
-			if platform == bridge.PlatformGoogle {
-				key := reactionRemoteTargetKey(
-					platform,
-					event.Message.RemoteConversationID,
-					event.Message.RemoteMessageID,
-				)
-				if _, exists := googleSnapshots[key]; !exists {
-					googleSnapshotOrder = append(googleSnapshotOrder, key)
-				}
-				googleSnapshots[key] = &googleReactionSnapshot{
-					accountID:      duplicateOf.AccountID,
-					conversationID: duplicateOf.ConversationID,
-					messageID:      duplicateOf.MessageID,
-				}
-			}
+		var projection sqlite.MessageProjection
+		if history && contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Message.RemoteConversationID)] {
+			w.counters.account(accountID).historySkipped.Add(1)
 			continue
 		}
-		if messageCount == 0 {
-			if err := w.messages.ProjectMessage(ctx, projection); err != nil {
+		if history {
+			message, inserted, err := w.historyMessage(
+				ctx,
+				accountID,
+				platform,
+				inboxID,
+				*event.Message,
+				messageCount == 0,
+				progress,
+			)
+			if err != nil {
 				return false, err
 			}
-			projected = true
-			w.counters.account(accountID).projected.Add(1)
+			if !inserted {
+				continue
+			}
+			projection.Message = message
 		} else {
-			if err := w.messages.ImportMessage(ctx, projection); err != nil {
+			var duplicateOf *sqlite.Message
+			var err error
+			projection, duplicateOf, err = w.messageProjection(
+				ctx,
+				accountID,
+				platform,
+				inboxID,
+				*event.Message,
+				messageCount == 0,
+				false,
+				record.ReceivedAt,
+			)
+			if err != nil {
 				return false, err
 			}
-			w.counters.account(accountID).imported.Add(1)
+			if duplicateOf != nil {
+				// A re-delivery under a re-keyed remote ID: the message already
+				// exists in its thread under the old ID. Do not project a second
+				// row, but let the frame's reaction snapshot refresh the original.
+				if platform == bridge.PlatformGoogle {
+					key := reactionRemoteTargetKey(
+						platform,
+						event.Message.RemoteConversationID,
+						event.Message.RemoteMessageID,
+					)
+					if _, exists := googleSnapshots[key]; !exists {
+						googleSnapshotOrder = append(googleSnapshotOrder, key)
+					}
+					googleSnapshots[key] = &googleReactionSnapshot{
+						accountID:      duplicateOf.AccountID,
+						conversationID: duplicateOf.ConversationID,
+						messageID:      duplicateOf.MessageID,
+					}
+				}
+				continue
+			}
+			if messageCount == 0 {
+				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
+					return false, err
+				}
+				projected = true
+				w.counters.account(accountID).projected.Add(1)
+			} else {
+				if err := w.messages.ImportMessage(ctx, projection); err != nil {
+					return false, err
+				}
+				w.counters.account(accountID).imported.Add(1)
+			}
 		}
 		if platform == bridge.PlatformGoogle {
 			// Message upserts preserve the first local primary key on a remote-key
@@ -598,10 +882,16 @@ func (w *Worker) applyEvents(
 			)
 			snapshot, exists := googleSnapshots[key]
 			if strings.TrimSpace(reaction.TargetRemoteMessageID) == "" || !exists {
+				if history {
+					// The target was skipped because v2 already had it (or the
+					// reaction is a tapback with no resolvable target); either
+					// way history has nothing to apply and nothing is lost.
+					continue
+				}
 				w.countOrphanReaction(accountID, inboxID, reaction)
 				continue
 			}
-			entry, ok, err := w.prepareReactionSnapshotEntry(accountID, platform, reaction)
+			entry, ok, err := w.prepareReactionSnapshotEntryFor(accountID, platform, reaction, history)
 			if err != nil {
 				return changed, err
 			}
@@ -726,6 +1016,7 @@ func (w *Worker) refreshConversation(
 	accountID string,
 	platform bridge.Platform,
 	event bridge.ConversationEvent,
+	rebind bool,
 ) (sqlite.Conversation, error) {
 	remoteID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 	if strings.TrimSpace(remoteID) == "" {
@@ -786,7 +1077,7 @@ func (w *Worker) refreshConversation(
 	}
 
 	conversation, err := w.store.GetConversationByRemote(accountID, remoteID)
-	if platform == bridge.PlatformGoogle {
+	if platform == bridge.PlatformGoogle && rebind {
 		// Google remote IDs are device-local and re-key on a phone swap or
 		// restore; trust the event's roster over the stored numeric binding.
 		conversation, err = w.googleConversationEventTarget(
@@ -798,7 +1089,28 @@ func (w *Worker) refreshConversation(
 			err,
 		)
 	}
+	if err == nil && isStaleWhatsAppRevision(conversation.RemoteRevision, event.RemoteRevision) {
+		return conversation, nil
+	}
+	existed := err == nil
+	var existingParticipants []sqlite.ConversationParticipant
+	var existingTitleDerived bool
+	var existingHasLiveWaState bool
+	if existed && platform == bridge.PlatformWhatsApp {
+		existingHasLiveWaState = whatsAppConversationHasLiveState(conversation)
+		if event.TitleProvenance == "history" || event.TitleProvenance == "derived" {
+			var listErr error
+			if existingParticipants, listErr = w.store.ListParticipants(conversation.ConversationID); listErr == nil {
+				if whatsAppSubjectProvenance(conversation.MetadataJSON) == "" {
+					existingTitleDerived = w.isUnannotatedDerivedWhatsAppTitle(conversation.Title, existingParticipants)
+				}
+			}
+		}
+	}
 	if errors.Is(err, sqlite.ErrNotFound) {
+		if event.UpdateOnlyIfExists {
+			return sqlite.Conversation{}, nil
+		}
 		kind, kindErr := conversationKind(event.Kind, sqlite.ConversationKindDirect)
 		if kindErr != nil {
 			return sqlite.Conversation{}, kindErr
@@ -807,15 +1119,23 @@ func (w *Worker) refreshConversation(
 		if mintErr != nil {
 			return sqlite.Conversation{}, mintErr
 		}
+		title, metadataJSON := mergeConversationTitleAndMetadata(
+			remoteID,
+			"",
+			"{}",
+			event.Title,
+			event.TitleProvenance,
+			false,
+		)
 		conversation = sqlite.Conversation{
 			ConversationID:       conversationID,
 			AccountID:            accountID,
 			RemoteConversationID: remoteID,
 			Kind:                 kind,
-			Title:                event.Title,
+			Title:                title,
 			RemoteRevision:       optionalTrimmed(event.RemoteRevision),
 			NotificationMode:     sqlite.NotificationModeAll,
-			MetadataJSON:         "{}",
+			MetadataJSON:         metadataJSON,
 			CreatedAtMS:          nowMS,
 			UpdatedAtMS:          nowMS,
 		}
@@ -829,11 +1149,27 @@ func (w *Worker) refreshConversation(
 			}
 			conversation.Kind = kind
 		}
-		conversation.Title = event.Title
-		conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+		title, metadataJSON := mergeConversationTitleAndMetadata(
+			remoteID,
+			conversation.Title,
+			conversation.MetadataJSON,
+			event.Title,
+			event.TitleProvenance,
+			existingTitleDerived,
+		)
+		conversation.Title = title
+		conversation.MetadataJSON = metadataJSON
+		if event.TitleProvenance == "" {
+			conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+		} else if rev := optionalTrimmed(event.RemoteRevision); rev != nil {
+			conversation.RemoteRevision = rev
+		}
 		conversation.UpdatedAtMS = nowMS
 	}
 	if err := w.store.UpsertConversation(conversation); err != nil {
+		return sqlite.Conversation{}, err
+	}
+	if err := w.faultAt("conversation-upserted"); err != nil {
 		return sqlite.Conversation{}, err
 	}
 	conversation, err = w.store.GetConversationByRemote(accountID, remoteID)
@@ -841,25 +1177,168 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
-	participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
-	for _, item := range prepared {
-		identity, identityErr := w.resolveIdentity(accountID, platform, item.participant.Identity)
-		if identityErr != nil {
-			return sqlite.Conversation{}, identityErr
+	isHistorySnapshot := event.TitleProvenance == "history" &&
+		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
+	skipHistoryParticipants := existed &&
+		isHistorySnapshot &&
+		(len(existingParticipants) > 0 || existingHasLiveWaState)
+	if !skipHistoryParticipants {
+		participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
+		createOnlyIdentity := !rebind || isHistorySnapshot
+		for _, item := range prepared {
+			// rebind is false for history mints and delayed HistorySync snapshots
+			// never overwrite live identity names or self flags.
+			identity, identityErr := w.resolveIdentityFor(accountID, platform, item.participant.Identity, createOnlyIdentity)
+			if identityErr != nil {
+				return sqlite.Conversation{}, identityErr
+			}
+			participants = append(participants, sqlite.ConversationParticipant{
+				AccountID:      accountID,
+				ConversationID: conversation.ConversationID,
+				IdentityID:     identity.IdentityID,
+				Role:           item.role,
+				DisplayName:    item.participant.Identity.Name,
+				IsActive:       item.participant.Active,
+			})
 		}
-		participants = append(participants, sqlite.ConversationParticipant{
-			AccountID:      accountID,
-			ConversationID: conversation.ConversationID,
-			IdentityID:     identity.IdentityID,
-			Role:           item.role,
-			DisplayName:    item.participant.Identity.Name,
-			IsActive:       item.participant.Active,
-		})
-	}
-	if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
-		return sqlite.Conversation{}, err
+		if !event.KeepParticipantsIfEmpty || len(participants) > 0 {
+			if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
+				return sqlite.Conversation{}, err
+			}
+		}
 	}
 	return conversation, nil
+}
+
+const waSubjectProvenanceKey = "wa_subject_provenance"
+
+func whatsAppSubjectProvenance(metadataJSON string) string {
+	raw := strings.TrimSpace(metadataJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	meta := map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return ""
+	}
+	prov, _ := meta[waSubjectProvenanceKey].(string)
+	return prov
+}
+
+func whatsAppConversationHasLiveState(conversation sqlite.Conversation) bool {
+	if conversation.RemoteRevision != nil && strings.HasPrefix(strings.TrimSpace(*conversation.RemoteRevision), "wa:") {
+		return true
+	}
+	switch whatsAppSubjectProvenance(conversation.MetadataJSON) {
+	case "explicit", "cleared", "derived":
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Worker) isUnannotatedDerivedWhatsAppTitle(
+	existingTitle string,
+	existingParticipants []sqlite.ConversationParticipant,
+) bool {
+	if strings.TrimSpace(existingTitle) == "" || len(existingParticipants) == 0 {
+		return false
+	}
+	inputs := make([]whatsapplive.GroupParticipantTitleInput, 0, len(existingParticipants))
+	for _, participant := range existingParticipants {
+		if !participant.IsActive {
+			continue
+		}
+		var name, raw string
+		var isSelf bool
+		if identity, err := w.store.GetIdentity(participant.IdentityID); err == nil {
+			name = strings.TrimSpace(identity.DisplayName)
+			raw = strings.TrimSpace(identity.RawValue)
+			if raw == "" {
+				raw = strings.TrimSpace(identity.CanonicalValue)
+			}
+			isSelf = identity.IsSelf
+		}
+		if disp := strings.TrimSpace(participant.DisplayName); disp != "" && (name == "" || disp != raw) {
+			name = disp
+		}
+		inputs = append(inputs, whatsapplive.GroupParticipantTitleInput{
+			Name:   name,
+			Raw:    raw,
+			IsSelf: isSelf,
+		})
+	}
+	return whatsapplive.IsDerivedWhatsAppGroupTitle(existingTitle, inputs)
+}
+
+func isStaleWhatsAppRevision(existing *string, incoming string) bool {
+	if existing == nil {
+		return false
+	}
+	cur := strings.TrimSpace(*existing)
+	next := strings.TrimSpace(incoming)
+	if !strings.HasPrefix(cur, "wa:") || !strings.HasPrefix(next, "wa:") {
+		return false
+	}
+	return next < cur
+}
+
+func mergeConversationTitleAndMetadata(
+	remoteID string,
+	existingTitle string,
+	existingMeta string,
+	incomingTitle string,
+	provenance string,
+	existingTitleDerived bool,
+) (string, string) {
+	if strings.TrimSpace(provenance) == "" {
+		return incomingTitle, existingMeta
+	}
+	meta := map[string]any{}
+	if raw := strings.TrimSpace(existingMeta); raw != "" && raw != "{}" {
+		_ = json.Unmarshal([]byte(raw), &meta)
+	}
+	existingProv, _ := meta[waSubjectProvenanceKey].(string)
+	nextTitle := existingTitle
+	nextProv := existingProv
+	rawOrEmpty := whatsapplive.IsRawGroupIDTitle(remoteID, existingTitle)
+
+	switch provenance {
+	case "explicit", "cleared":
+		nextTitle = incomingTitle
+		nextProv = provenance
+	case "history":
+		alreadyKnown := existingProv == "explicit" ||
+			existingProv == "cleared" ||
+			(existingProv == "history" && !rawOrEmpty) ||
+			(existingProv == "" && !rawOrEmpty && !existingTitleDerived)
+		if !alreadyKnown && strings.TrimSpace(incomingTitle) != "" {
+			nextTitle = incomingTitle
+			nextProv = "history"
+		}
+	case "derived":
+		keepExisting := existingProv == "explicit" ||
+			(existingProv == "history" && !rawOrEmpty) ||
+			(existingProv == "" && !rawOrEmpty && !existingTitleDerived)
+		if !keepExisting && strings.TrimSpace(incomingTitle) != "" {
+			nextTitle = incomingTitle
+			if existingProv != "cleared" {
+				nextProv = "derived"
+			}
+		}
+	default:
+		nextTitle = incomingTitle
+	}
+
+	if nextProv == existingProv {
+		return nextTitle, existingMeta
+	}
+	meta[waSubjectProvenanceKey] = nextProv
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return nextTitle, existingMeta
+	}
+	return nextTitle, string(encoded)
 }
 
 func (w *Worker) ensureMessageConversation(
@@ -923,10 +1402,294 @@ func (w *Worker) existingConversation(
 	return conversation, remoteID, err
 }
 
+// applyHistoryConversation applies a fetched conversation snapshot only when
+// it creates a thread without moving any binding. A bound remote ID is left to
+// the live channel. An unbound one whose roster an existing thread already
+// answers to is ambiguous: #176 would rebind that thread, which takes its live
+// remote ID away when the phone simply holds two threads with the same people
+// (an old and a new one, or an SMS and an RCS thread), so the snapshot is
+// skipped (errHistoryUnplaceable). Otherwise a fresh thread is minted from the
+// participants that carry a usable address; one without (which libgm does
+// deliver), or with one that cannot be keyed (such as a bare "+"), is left off
+// the roster instead of making the whole snapshot unusable. That also keeps the
+// stale-binding check from failing open on such an entry: an error there would
+// skip the snapshot without marking its remote ID contradicted.
+func (w *Worker) applyHistoryConversation(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	progress *historyFrameProgress,
+) (bool, error) {
+	usable := make([]bridge.Participant, 0, len(event.Participants))
+	for _, participant := range event.Participants {
+		raw := identityRaw(participant.Identity)
+		if raw == "" {
+			continue
+		}
+		if _, err := v2keys.IdentityKey(accountID, string(platform), raw); err != nil {
+			continue
+		}
+		usable = append(usable, participant)
+	}
+	event.Participants = usable
+	remoteID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
+
+	started, finished := progress.conversationState(remoteID)
+	if finished {
+		return false, nil
+	}
+	if !started {
+		bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
+		if err == nil {
+			contradicts, err := w.historySnapshotContradicts(accountID, platform, event, bound)
+			if err != nil {
+				return false, err
+			}
+			if contradicts {
+				return false, errHistoryContradicted
+			}
+			return false, nil
+		}
+		if !errors.Is(err, sqlite.ErrNotFound) {
+			return false, err
+		}
+		peers, err := w.resolveEventPeers(accountID, platform, event, true)
+		if err != nil {
+			return false, err
+		}
+		if len(peers) > 0 {
+			direct := event.Kind != string(sqlite.ConversationKindGroup)
+			_, findErr := w.findThreadByRoster(accountID, direct, peers)
+			if findErr == nil {
+				return false, errHistoryUnplaceable
+			}
+			if !errors.Is(findErr, sqlite.ErrNotFound) {
+				return false, findErr
+			}
+		}
+		progress.setConversation(remoteID, false)
+	}
+	// Either a fresh mint, or an earlier attempt of this frame committed the
+	// thread row and failed before its roster: write both again.
+	if _, err := w.refreshConversation(accountID, platform, event, false); err != nil {
+		return false, err
+	}
+	progress.setConversation(remoteID, true)
+	return true, nil
+}
+
+// historySnapshotContradicts reports whether a fetched snapshot names a
+// different thread than the one its remote ID is bound to in v2. That is the
+// signature of a stale binding after a phone swap or restore, which the live
+// channel repairs by rebinding (#176) and history must not file into. A bound
+// thread with no known peers proves nothing either way. Otherwise the kinds
+// must agree and the rosters must pass #176's consistency rule (a direct
+// thread's sole peer must match; group membership may change but a fully
+// disjoint roster is a different group). Peers are looked up, not created.
+func (w *Worker) historySnapshotContradicts(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	bound sqlite.Conversation,
+) (bool, error) {
+	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, bound.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	if len(storedPeers) == 0 {
+		return false, nil
+	}
+	kind := sqlite.ConversationKindDirect
+	if event.Kind == string(sqlite.ConversationKindGroup) {
+		kind = sqlite.ConversationKindGroup
+	}
+	if kind != bound.Kind {
+		return true, nil
+	}
+	eventPeers := make([]sqlite.Identity, 0, len(event.Participants))
+	seen := make(map[string]struct{}, len(event.Participants))
+	for _, participant := range event.Participants {
+		if participant.Identity.IsSelf || identityRaw(participant.Identity) == "" {
+			continue
+		}
+		key, err := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
+		if err != nil {
+			return false, err
+		}
+		identityID := v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical)
+		identity, err := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
+		switch {
+		case err == nil:
+			if identity.IsSelf {
+				continue
+			}
+			identityID = identity.IdentityID
+		case !errors.Is(err, sqlite.ErrNotFound):
+			return false, err
+		}
+		if _, duplicate := seen[identityID]; duplicate {
+			continue
+		}
+		seen[identityID] = struct{}{}
+		eventPeers = append(eventPeers, sqlite.Identity{IdentityID: identityID})
+	}
+	if len(eventPeers) == 0 {
+		return false, nil
+	}
+	return !rostersConsistent(kind == sqlite.ConversationKindDirect, eventPeers, storedPeers), nil
+}
+
+// historyMessage places and inserts one fetched message under the history
+// rules. inserted reports that this frame inserted the message, now or in an
+// earlier attempt, so the caller finishes its reactions and recency; anything
+// history must not or need not insert is counted here and reported false.
+func (w *Worker) historyMessage(
+	ctx context.Context,
+	accountID string,
+	platform bridge.Platform,
+	inboxID string,
+	event bridge.MessageEvent,
+	routeEcho bool,
+	progress *historyFrameProgress,
+) (sqlite.Message, bool, error) {
+	key := reactionRemoteTargetKey(platform, event.RemoteConversationID, event.RemoteMessageID)
+	if message, ok := progress.insertedMessage(key); ok {
+		return message, true, nil
+	}
+	exists, err := w.historyMessageExists(ctx, accountID, platform, event)
+	if err != nil {
+		return sqlite.Message{}, false, err
+	}
+	if exists {
+		// Skip before projection so a re-fetch has no side effects: no
+		// identity rewrite, no echo reconcile.
+		w.counters.account(accountID).historyExisting.Add(1)
+		return sqlite.Message{}, false, nil
+	}
+	projection, duplicateOf, err := w.messageProjection(ctx, accountID, platform, inboxID, event, routeEcho, true, time.Time{})
+	if errors.Is(err, errHistoryUnplaceable) {
+		w.counters.account(accountID).historySkipped.Add(1)
+		w.logger.Debug().
+			Str("account_id", accountID).
+			Str("inbox_id", inboxID).
+			Str("remote_conversation_id", event.RemoteConversationID).
+			Str("remote_message_id", event.RemoteMessageID).
+			Msg("ingest: skipped history message whose thread binding is missing or contradicts its sender")
+		return sqlite.Message{}, false, nil
+	}
+	if err != nil {
+		return sqlite.Message{}, false, err
+	}
+	if duplicateOf != nil {
+		// History never refreshes an existing row, including its reactions;
+		// the stored copy stays as the live channel left it.
+		w.counters.account(accountID).historyExisting.Add(1)
+		return sqlite.Message{}, false, nil
+	}
+	inserted, err := w.messages.InsertHistoricalMessage(ctx, projection)
+	if err != nil {
+		return sqlite.Message{}, false, err
+	}
+	if !inserted {
+		// Another row already holds this message's primary or natural key
+		// (for example under a thread a repair moved it to).
+		w.counters.account(accountID).historyExisting.Add(1)
+		return sqlite.Message{}, false, nil
+	}
+	w.counters.account(accountID).historyImported.Add(1)
+	progress.setInsertedMessage(key, projection.Message)
+	if err := w.faultAt("history-message-inserted"); err != nil {
+		return sqlite.Message{}, false, err
+	}
+	return projection.Message, true, nil
+}
+
+// historyMessageConversation returns the thread a fetched message belongs to
+// without moving any binding: the thread its remote conversation ID is bound
+// to (by an earlier live frame or by the snapshot in the same history frame).
+// An unbound ID, or an incoming sender who is not the bound direct thread's
+// peer (a binding #176 would move), is errHistoryUnplaceable.
+func (w *Worker) historyMessageConversation(
+	accountID string,
+	platform bridge.Platform,
+	remoteConversationID string,
+	sender *sqlite.Identity,
+) (sqlite.Conversation, string, error) {
+	conversation, remoteID, err := w.existingConversation(accountID, platform, remoteConversationID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return sqlite.Conversation{}, "", errHistoryUnplaceable
+	}
+	if err != nil {
+		return sqlite.Conversation{}, "", err
+	}
+	if sender != nil && conversation.Kind == sqlite.ConversationKindDirect {
+		peers, err := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
+		if err != nil {
+			return sqlite.Conversation{}, "", err
+		}
+		if len(peers) > 0 && !identitiesContain(peers, sender.IdentityID) {
+			return sqlite.Conversation{}, "", errHistoryUnplaceable
+		}
+	}
+	return conversation, remoteID, nil
+}
+
+// historyMessageExists reports whether v2 already holds the message a history
+// frame carries: under the message ID derived from its wire identity (wherever
+// a rebind or repair has since moved that row), or under its remote ID in the
+// thread its wire conversation ID is bound to (an outbox echo re-keys a local
+// send row to the remote ID while keeping its own message ID). A malformed
+// event reports false so messageProjection rejects it exactly as it would a
+// live frame.
+func (w *Worker) historyMessageExists(
+	ctx context.Context,
+	accountID string,
+	platform bridge.Platform,
+	event bridge.MessageEvent,
+) (bool, error) {
+	remoteMessageID := strings.TrimSpace(event.RemoteMessageID)
+	remoteConversationID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
+	if remoteMessageID == "" || strings.TrimSpace(remoteConversationID) == "" {
+		return false, nil
+	}
+	derivedID := v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID)
+	if _, err := w.messages.GetMessage(ctx, derivedID); err == nil {
+		return true, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return false, err
+	}
+	conversation, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
+		return true, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return false, err
+	}
+	return false, nil
+}
+
 func (w *Worker) resolveIdentity(
 	accountID string,
 	platform bridge.Platform,
 	reference bridge.IdentityRef,
+) (sqlite.Identity, error) {
+	return w.resolveIdentityFor(accountID, platform, reference, false)
+}
+
+// resolveIdentityFor resolves (creating if needed) the identity a reference
+// names. With createOnly, an identity that already exists is returned as
+// stored: history frames use this so a fetched copy never rewrites a known
+// contact's name, raw value or update time.
+func (w *Worker) resolveIdentityFor(
+	accountID string,
+	platform bridge.Platform,
+	reference bridge.IdentityRef,
+	createOnly bool,
 ) (sqlite.Identity, error) {
 	raw := identityRaw(reference)
 	key, err := v2keys.IdentityKey(accountID, string(platform), raw)
@@ -939,6 +1702,9 @@ func (w *Worker) resolveIdentity(
 	}
 	kind := sqlite.IdentityKind(key.Kind)
 	identity, err := w.store.GetIdentityByCanonical(accountID, kind, key.Canonical)
+	if err == nil && createOnly {
+		return identity, nil
+	}
 	if errors.Is(err, sqlite.ErrNotFound) {
 		identity = sqlite.Identity{
 			IdentityID:     v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical),
@@ -988,12 +1754,13 @@ func (w *Worker) prepareReactionActor(
 	platform bridge.Platform,
 	reference bridge.IdentityRef,
 	emoji string,
+	createOnly bool,
 ) (preparedReactionActor, error) {
 	if reference.IsSelf {
 		return preparedReactionActor{
-			key:    "self",
+			key:    sqlite.SelfReactorKey,
 			isSelf: true,
-			label:  "me",
+			label:  sqlite.SelfReactorLabel,
 		}, nil
 	}
 	if identityRaw(reference) == "" {
@@ -1003,7 +1770,7 @@ func (w *Worker) prepareReactionActor(
 		// Google snapshots remove absent reactors without using this key.
 		return preparedReactionActor{key: "anon:" + emoji}, nil
 	}
-	identity, err := w.resolveIdentity(accountID, platform, reference)
+	identity, err := w.resolveIdentityFor(accountID, platform, reference, createOnly)
 	if err != nil {
 		return preparedReactionActor{}, err
 	}
@@ -1019,11 +1786,22 @@ func (w *Worker) prepareReactionSnapshotEntry(
 	platform bridge.Platform,
 	reaction bridge.ReactionEvent,
 ) (sqlite.ReactionSnapshotEntry, bool, error) {
+	return w.prepareReactionSnapshotEntryFor(accountID, platform, reaction, false)
+}
+
+// prepareReactionSnapshotEntryFor is prepareReactionSnapshotEntry with the
+// reactor's identity resolved create-only when the frame is history.
+func (w *Worker) prepareReactionSnapshotEntryFor(
+	accountID string,
+	platform bridge.Platform,
+	reaction bridge.ReactionEvent,
+	createOnly bool,
+) (sqlite.ReactionSnapshotEntry, bool, error) {
 	emoji := strings.TrimSpace(reaction.Emoji)
 	if emoji == "" {
 		return sqlite.ReactionSnapshotEntry{}, false, nil
 	}
-	actor, err := w.prepareReactionActor(accountID, platform, reaction.Actor, emoji)
+	actor, err := w.prepareReactionActor(accountID, platform, reaction.Actor, emoji, createOnly)
 	if err != nil {
 		return sqlite.ReactionSnapshotEntry{}, false, err
 	}
@@ -1043,7 +1821,7 @@ func (w *Worker) prepareReactionApply(
 	reaction bridge.ReactionEvent,
 	sourceSeqMS int64,
 ) (sqlite.ReactionApply, error) {
-	actor, err := w.prepareReactionActor(accountID, platform, reaction.Actor, reaction.Emoji)
+	actor, err := w.prepareReactionActor(accountID, platform, reaction.Actor, reaction.Emoji, false)
 	if err != nil {
 		return sqlite.ReactionApply{}, err
 	}
@@ -1145,6 +1923,65 @@ func reactionRemoteTargetKey(
 		"\x1f" + strings.TrimSpace(remoteMessageID)
 }
 
+// echoSeenAt is when this machine first had an echo frame: its inbox receipt,
+// or now for a record that carries none.
+func (w *Worker) echoSeenAt(receivedAt time.Time) time.Time {
+	if receivedAt.IsZero() {
+		return w.now()
+	}
+	return receivedAt
+}
+
+// observeUncorrelatedEcho correlates an outgoing Google echo whose TmpID is
+// empty to its send (see sqlite.ReconcileUncorrelatedEcho): a text echo, or
+// the echo of an image, which carries an attachment and no text. The
+// attachment's type goes with it, so an attachment of another kind sent from
+// the phone is never taken for a send's echo. Like a TmpID echo, it is
+// best-effort: a fault is counted and the frame projects anyway. Echoes of
+// messages sent from the phone itself match nothing and are not counted.
+func (w *Worker) observeUncorrelatedEcho(
+	ctx context.Context,
+	accountID string,
+	platform bridge.Platform,
+	event bridge.MessageEvent,
+	remoteMessageID string,
+	receivedAt time.Time,
+) {
+	media := len(event.Attachments) > 0
+	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") {
+		return
+	}
+	observer, ok := w.echoes.(UncorrelatedEchoObserver)
+	if !ok {
+		return
+	}
+	var mime string
+	if media {
+		mime = event.Attachments[0].MIME
+	}
+	outcome, err := observer.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
+		AccountID:            accountID,
+		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
+		RemoteMessageID:      remoteMessageID,
+		Body:                 event.Body,
+		Media:                media,
+		MIME:                 mime,
+		SeenAt:               w.echoSeenAt(receivedAt),
+		OccurredAt:           event.OccurredAt,
+	})
+	switch {
+	case err != nil:
+		w.counters.account(accountID).echoErrors.Add(1)
+		w.logger.Warn().
+			Str("account_id", accountID).
+			Str("remote_message_id", remoteMessageID).
+			Err(err).
+			Msg("ingest: uncorrelated echo reconcile failed; projecting anyway")
+	case outcome == messaging.EchoReconciled || outcome == messaging.EchoEnriched:
+		w.counters.account(accountID).echoContentMatched.Add(1)
+	}
+}
+
 func (w *Worker) messageProjection(
 	ctx context.Context,
 	accountID string,
@@ -1152,6 +1989,8 @@ func (w *Worker) messageProjection(
 	inboxID string,
 	event bridge.MessageEvent,
 	routeEcho bool,
+	history bool,
+	receivedAt time.Time,
 ) (sqlite.MessageProjection, *sqlite.Message, error) {
 	direction, err := messageDirection(event.Direction)
 	if err != nil {
@@ -1162,9 +2001,16 @@ func (w *Worker) messageProjection(
 		return sqlite.MessageProjection{}, nil, fmt.Errorf("message remote ID is empty")
 	}
 
-	if routeEcho && strings.TrimSpace(event.ClientRequestID) != "" && direction == sqlite.MessageDirectionOutgoing {
+	observeEcho := func() error {
+		if !routeEcho || direction != sqlite.MessageDirectionOutgoing {
+			return nil
+		}
+		if strings.TrimSpace(event.ClientRequestID) == "" {
+			w.observeUncorrelatedEcho(ctx, accountID, platform, event, remoteMessageID, receivedAt)
+			return nil
+		}
 		if w.echoes == nil {
-			return sqlite.MessageProjection{}, nil, fmt.Errorf("echo observer is unavailable")
+			return fmt.Errorf("echo observer is unavailable")
 		}
 		outcome, err := w.echoes.ObserveTransportEcho(ctx, messaging.TransportEcho{
 			AccountID:          accountID,
@@ -1192,6 +2038,12 @@ func (w *Worker) messageProjection(
 		default:
 			w.counters.account(accountID).echoReconciled.Add(1)
 		}
+		return nil
+	}
+	if !history {
+		if err := observeEcho(); err != nil {
+			return sqlite.MessageProjection{}, nil, err
+		}
 	}
 
 	occurredAtMS := event.OccurredAt.UnixMilli()
@@ -1205,7 +2057,7 @@ func (w *Worker) messageProjection(
 	// instead of quarantining real content on an unresolvable identity.
 	var senderIdentity *sqlite.Identity
 	if direction != sqlite.MessageDirectionOutgoing && !event.Sender.IsSelf && identityRaw(event.Sender) != "" {
-		identity, identityErr := w.resolveIdentity(accountID, platform, event.Sender)
+		identity, identityErr := w.resolveIdentityFor(accountID, platform, event.Sender, history)
 		if identityErr != nil {
 			return sqlite.MessageProjection{}, nil, identityErr
 		}
@@ -1214,7 +2066,15 @@ func (w *Worker) messageProjection(
 
 	var conversation sqlite.Conversation
 	var remoteConversationID string
-	if platform == bridge.PlatformGoogle && senderIdentity != nil {
+	if history {
+		// Fetched history never moves a binding (see historyMessageConversation).
+		conversation, remoteConversationID, err = w.historyMessageConversation(
+			accountID,
+			platform,
+			event.RemoteConversationID,
+			senderIdentity,
+		)
+	} else if platform == bridge.PlatformGoogle && senderIdentity != nil {
 		// Google thread ids are device-local; the sender, not the id, decides
 		// which direct thread an inbound message belongs to.
 		conversation, remoteConversationID, err = w.googleIncomingConversation(
@@ -1235,6 +2095,13 @@ func (w *Worker) messageProjection(
 	if err != nil {
 		return sqlite.MessageProjection{}, nil, err
 	}
+	if history {
+		// Only once the message is known to be placeable, so a skipped
+		// history frame never touches the outbox.
+		if err := observeEcho(); err != nil {
+			return sqlite.MessageProjection{}, nil, err
+		}
+	}
 
 	if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing {
 		remoteMessageID, err = w.signalOutgoingRemoteID(
@@ -1252,10 +2119,12 @@ func (w *Worker) messageProjection(
 	var senderIdentityID *string
 	if senderIdentity != nil {
 		senderIdentityID = &senderIdentity.IdentityID
-		if err := w.ensureDirectPeerParticipant(conversation, *senderIdentity); err != nil {
-			return sqlite.MessageProjection{}, nil, err
+		if !history {
+			if err := w.ensureDirectPeerParticipant(conversation, *senderIdentity); err != nil {
+				return sqlite.MessageProjection{}, nil, err
+			}
 		}
-	} else if conversation.Kind == sqlite.ConversationKindDirect {
+	} else if !history && conversation.Kind == sqlite.ConversationKindDirect {
 		if err := w.ensureDirectPeerFromRemoteID(
 			accountID, platform, conversation, remoteConversationID,
 		); err != nil {
@@ -1300,6 +2169,11 @@ func (w *Worker) messageProjection(
 	attachments := make([]sqlite.MessageAttachment, 0, len(event.Attachments))
 	for index, attachment := range event.Attachments {
 		size := attachment.Size
+		var lastError *string
+		if report := strings.TrimSpace(attachment.TransportError); report != "" {
+			note := sqlite.ReceiveAttachmentErrorPrefix + report
+			lastError = &note
+		}
 		attachments = append(attachments, sqlite.MessageAttachment{
 			RemoteID:  attachment.RemoteID,
 			Ordinal:   int64(index),
@@ -1308,6 +2182,7 @@ func (w *Worker) messageProjection(
 			MIME:      attachment.MIME,
 			SizeBytes: &size,
 			State:     "pending",
+			LastError: lastError,
 		})
 	}
 

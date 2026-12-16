@@ -3,6 +3,7 @@ package signallive
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,19 +22,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"rsc.io/qr"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
 const (
-	receiveTimeoutSeconds = 2
-	receiveMaxMessages    = 100
-	receiveFailureLimit   = 3
 	receivePoisonLimit    = 2
 	receiveRecoveryWindow = 30 * time.Second
 	reactionMatchWindow   = 15 * time.Second
@@ -67,7 +70,7 @@ const (
 	signalGetSenderPoisonFingerprint = "incoming_message_get_sender_content_null"
 )
 
-var minimumSignalCLIVersion = signalCLIVersion{major: 0, minor: 14, patch: 5}
+var minimumSignalCLIVersion = signalCLIVersion{major: 0, minor: 14, patch: 10}
 
 type signalCLIVersion struct {
 	major int
@@ -111,27 +114,25 @@ func (v signalCLIVersion) String() string {
 	return fmt.Sprintf("%d.%d.%d", v.major, v.minor, v.patch)
 }
 
-func isSignalIdleReceiveTimeout(err error, timedOut bool, output []byte) bool {
-	if len(bytes.TrimSpace(output)) != 0 {
-		return false
-	}
-	return timedOut || errors.Is(err, context.DeadlineExceeded)
-}
-
 var (
 	now = time.Now
 
 	// accountProbeRetryDelays paces the in-generation listAccounts retries: a
-	// probe that races signal-cli's own account bootstrap at boot (observed
-	// live 2026-07-24 and 2026-08-06: exit 0, zero accounts, link intact)
+	// transient failure of signal-cli's per-account check (network not up at
+	// login-time autostart, a server hiccup) reports zero accounts with exit 0
+	// (observed live 2026-07-24 and 2026-08-06: empty probe, link intact) and
 	// usually recovers within seconds. Swapped by tests to keep them fast.
 	accountProbeRetryDelays = []time.Duration{2 * time.Second, 4 * time.Second}
 
 	signalCLILookPath     = exec.LookPath
 	signalCLIStat         = os.Stat
 	probeSignalCLIVersion = func(ctx context.Context) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, signalCLIExecutable(), "--version")
+		executable := signalCLIExecutable()
 		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
+		if tmpErr != nil {
+			tmpDir = ""
+		}
+		cmd := exec.CommandContext(ctx, executable, append(signalCLITmpDirArgs(executable, tmpDir), "--version")...)
 		if tmpErr == nil {
 			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
 			defer cleanupTmp()
@@ -141,9 +142,13 @@ var (
 	}
 
 	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		commandArgs := append([]string{"--config", configDir}, args...)
-		cmd := exec.CommandContext(ctx, signalCLIExecutable(), commandArgs...)
+		executable := signalCLIExecutable()
 		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
+		if tmpErr != nil {
+			tmpDir = ""
+		}
+		commandArgs := append(signalCLITmpDirArgs(executable, tmpDir), "--config", configDir)
+		cmd := exec.CommandContext(ctx, executable, append(commandArgs, args...)...)
 		if tmpErr == nil {
 			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
 			defer cleanupTmp()
@@ -152,40 +157,14 @@ var (
 		return cmd.CombinedOutput()
 	}
 
-	startSignalLink = func(ctx context.Context, configDir string) (io.ReadCloser, func() error, error) {
-		cmd := exec.CommandContext(ctx, "script", "-q", "/dev/null", signalCLIExecutable(), "--config", configDir, "link", "-n", "OpenMessage")
-		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
-		if tmpErr == nil {
-			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
-		}
-		configureSignalCancel(cmd)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		wait := func() error {
-			err := cmd.Wait()
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return err
-		}
-		return stdout, wait, nil
-	}
+	startSignalLink = startSignalLinkDirect
 )
 
 // configureSignalCancel asks for a graceful stop before the hard kill so
 // the JVM gets a chance to run its shutdown hooks (which include libsignal
 // temp cleanup) and flush output when a context deadline fires.
+const signalStopGrace = 3 * time.Second
+
 func configureSignalCancel(cmd *exec.Cmd) {
 	cmd.Cancel = func() error {
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -193,15 +172,16 @@ func configureSignalCancel(cmd *exec.Cmd) {
 		}
 		return nil
 	}
-	cmd.WaitDelay = 3 * time.Second
+	cmd.WaitDelay = signalStopGrace
 }
 
 type Callbacks struct {
-	OnConversationsChange func()
-	OnIncomingMessage     func(*db.Message)
-	OnMessagesChange      func(string)
-	OnStatusChange        func()
-	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
+	OnConversationsChange  func()
+	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnMessagesChange       func(string)
+	OnStatusChange         func()
+	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
 }
 
 // PollerFailureKind is the transport-local terminal classification emitted by
@@ -235,9 +215,13 @@ const (
 	// after accountUnreadableStreakLimit consecutive generations of the probe
 	// disagreeing with accounts.json. Unlike SignalAccountInvalidFingerprint
 	// (server-backed receive failures, or an account missing from disk too)
-	// its only evidence is local, so the cmd-layer park retest is allowed to
-	// re-probe it periodically instead of waiting forever for a manual
-	// /api/signal/connect.
+	// its evidence is an ambiguous empty listAccounts — a transient failure
+	// of signal-cli's account check looks identical to a deregistered device
+	// — so the cmd-layer park retest is allowed to re-probe it periodically
+	// instead of waiting forever for a manual /api/signal/connect. A genuine
+	// deregistration stays cheap under that retest: signal-cli persists
+	// "registered": false after the server 403, and every later probe fails
+	// locally without network traffic.
 	SignalAccountUnreadableFingerprint = "signal_account_unreadable"
 )
 
@@ -310,6 +294,14 @@ func (r *pollerRun) Stop(ctx context.Context) error {
 
 func (r *pollerRun) markReady() {
 	r.readyOnce.Do(func() { close(r.ready) })
+}
+
+// beatFunc is beat for a caller that may hold no run (the legacy loop).
+func (r *pollerRun) beatFunc() func(detail string) {
+	if r == nil {
+		return nil
+	}
+	return r.beat
 }
 
 func (r *pollerRun) beat(detail string) {
@@ -401,16 +393,25 @@ type storedReaction struct {
 
 type Bridge struct {
 	mu         sync.RWMutex
-	commandMu  sync.Mutex
 	recoveryMu sync.Mutex
+	walMu      sync.Mutex
+	walMemory  []signalReceiveRecoveryRecord
+	daemonMu   sync.RWMutex
+	daemon     SignalDaemon
+
+	attachmentSemOnce sync.Once
+	attachmentSem     chan struct{}
 
 	store     *db.Store
 	logger    zerolog.Logger
 	configDir string
 	callbacks Callbacks
 
-	ingressObserver   func(account string, line []byte, resolvedSource string, resolvedDestination string)
-	ingressObserverID uint64
+	ingressObserver    func(IngressLine)
+	ingressObserverID  uint64
+	hadIngressObserver bool
+	ingressRejected    atomic.Uint64
+	walRetained        atomic.Bool
 
 	connected  bool
 	connecting bool
@@ -435,12 +436,14 @@ type Bridge struct {
 	// still surfaces needs_reauth. Reset by a successful probe or an unpair.
 	probeEmptyStreak int
 
-	pairCancel    context.CancelFunc
-	receiveCancel context.CancelFunc
-	receiveToken  uint64
-	groupNames    map[string]string
-	contactByACI  map[string]string
-	historySync   struct {
+	pairCancel     context.CancelFunc
+	receiveCancel  context.CancelFunc
+	receiveToken   uint64
+	groupNames     map[string]string
+	contactByACI   map[string]string
+	groupsLoaded   bool
+	contactsLoaded bool
+	historySync    struct {
 		startedAt             int64
 		lastImportAt          int64
 		importedConversations int
@@ -451,9 +454,8 @@ type Bridge struct {
 
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
-	// the join, reuse of package state after Close — tests swapping the
-	// runSignalCLI stub, serve restarting a bridge — races with loops that
-	// are still draining.
+	// the join, reuse of package state after Close — tests swapping stubs or
+	// serve restarting a bridge — races with loops that are still draining.
 	wg sync.WaitGroup
 }
 
@@ -467,11 +469,12 @@ func (b *Bridge) goTracked(fn func()) {
 }
 
 type signalReceiveRecoveryRecord struct {
-	TimestampMS int64  `json:"timestamp_ms"`
-	Account     string `json:"account,omitempty"`
-	Reason      string `json:"reason"`
-	Error       string `json:"error,omitempty"`
-	Raw         string `json:"raw"`
+	TimestampMS      int64             `json:"timestamp_ms"`
+	Account          string            `json:"account,omitempty"`
+	Reason           string            `json:"reason"`
+	Error            string            `json:"error,omitempty"`
+	AttachmentErrors map[string]string `json:"attachment_errors,omitempty"`
+	Raw              string            `json:"raw"`
 }
 
 type signalReceivePayload struct {
@@ -573,6 +576,9 @@ type signalAttachment struct {
 	ID          string `json:"id"`
 	Filename    string `json:"filename"`
 	Caption     string `json:"caption"`
+	// Size is the sender's declared plaintext size; signal-cli prints null
+	// when the pointer carries none.
+	Size *int64 `json:"size"`
 }
 
 type signalMention struct {
@@ -609,6 +615,7 @@ type signalQuotedMessage struct {
 
 type signalTypingMessage struct {
 	Action    string           `json:"action"`
+	GroupID   string           `json:"groupId"`
 	GroupInfo *signalGroupInfo `json:"groupInfo"`
 }
 
@@ -625,10 +632,38 @@ type SentMessage = signalSentMessage
 type Reaction = signalReaction
 type Attachment = signalAttachment
 
+// IngressLine is one captured Signal receive line plus what the bridge
+// learned about it while capturing it.
+type IngressLine struct {
+	Account             string
+	Line                []byte
+	ResolvedSource      string
+	ResolvedDestination string
+	// AttachmentErrors maps an attachment id in Line to the failure signal-cli
+	// logged while downloading it during the receive call that printed Line.
+	// signal-cli prints and acknowledges the envelope after such a failure and
+	// never downloads that attachment again (see ErrAttachmentNotStored). Nil
+	// when every attachment downloaded, and for replayed lines, whose call
+	// output is gone.
+	AttachmentErrors map[string]string
+}
+
 // ObserveIngress installs the one pre-dispatch Signal receive observer. A
 // later registration supersedes an earlier one; the returned function only
 // removes the registration it created.
 func (b *Bridge) ObserveIngress(observer func(account string, line []byte, resolvedSource string, resolvedDestination string)) func() {
+	if observer == nil {
+		return b.ObserveIngressLine(nil)
+	}
+	return b.ObserveIngressLine(func(captured IngressLine) {
+		observer(captured.Account, captured.Line, captured.ResolvedSource, captured.ResolvedDestination)
+	})
+}
+
+// ObserveIngressLine is ObserveIngress for observers that also want the
+// capture-time detail IngressLine carries. Both install the same single
+// observer slot.
+func (b *Bridge) ObserveIngressLine(observer func(IngressLine)) func() {
 	if b == nil {
 		return func() {}
 	}
@@ -636,6 +671,9 @@ func (b *Bridge) ObserveIngress(observer func(account string, line []byte, resol
 	b.ingressObserverID++
 	registrationID := b.ingressObserverID
 	b.ingressObserver = observer
+	if observer != nil {
+		b.hadIngressObserver = true
+	}
 	b.mu.Unlock()
 
 	var once sync.Once
@@ -650,26 +688,59 @@ func (b *Bridge) ObserveIngress(observer func(account string, line []byte, resol
 	}
 }
 
-func (b *Bridge) observeIngress(account string, line []byte, resolvedSource string, resolvedDestination string) {
+func (b *Bridge) ingressObserverState() (active, hadEver bool) {
+	if b == nil {
+		return false, false
+	}
+	b.mu.RLock()
+	active = b.ingressObserver != nil
+	hadEver = b.hadIngressObserver
+	b.mu.RUnlock()
+	return active, hadEver
+}
+
+func (b *Bridge) shouldPreserveWAL(rejectBefore uint64) bool {
+	if b == nil {
+		return false
+	}
+	active, hadObserver := b.ingressObserverState()
+	return b.ingressRejected.Load() != rejectBefore || (hadObserver && !active)
+}
+
+func (b *Bridge) observeIngress(captured IngressLine) {
 	if b == nil {
 		return
 	}
 	b.mu.RLock()
 	observer := b.ingressObserver
+	hadObserver := b.hadIngressObserver
 	b.mu.RUnlock()
 	if observer == nil {
+		if hadObserver {
+			b.ingressRejected.Add(1)
+		}
 		return
 	}
-	line = bytes.Clone(line)
+	captured.Line = bytes.Clone(captured.Line)
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			b.ingressRejected.Add(1)
 			b.logger.Warn().
 				Interface("panic", recovered).
 				Bytes("stack", debug.Stack()).
 				Msg("Recovered from panic in Signal ingress observer")
 		}
 	}()
-	observer(account, line, resolvedSource, resolvedDestination)
+	observer(captured)
+}
+
+// ReportIngressStale records that the active generation gate rejected an
+// ingress frame (ErrStaleGeneration) during teardown so WAL replay preserves it.
+func (b *Bridge) ReportIngressStale() {
+	if b == nil {
+		return
+	}
+	b.ingressRejected.Add(1)
 }
 
 // ReportIngressError lets the lifecycle adapter log an isolated durable-tee
@@ -679,6 +750,7 @@ func (b *Bridge) ReportIngressError(err error) {
 	if b == nil || err == nil {
 		return
 	}
+	b.ingressRejected.Add(1)
 	b.logger.Warn().Err(err).Msg("Signal durable ingress tee failed; legacy receive continued")
 }
 
@@ -696,12 +768,12 @@ func New(configDir string, store *db.Store, logger zerolog.Logger, callbacks Cal
 	}
 	bridge.account = bridge.firstStoredAccount()
 	bridge.lastTmpSweep = now()
-	go sweepSignalTmpRoot(logger, signalRunTmpMaxAge)
+	bridge.goTracked(func() { sweepSignalTmpRoot(logger, signalRunTmpMaxAge) })
 	if bridge.account != "" {
 		// Only a paired install can have produced libsignal litter, so the
 		// legacy system-temp sweep stays scoped to installs that ran the
 		// bridge before per-run temp dirs existed.
-		go sweepLegacyLibsignalTemp(logger)
+		bridge.goTracked(func() { sweepLegacyLibsignalTemp(logger) })
 	}
 	return bridge, nil
 }
@@ -867,6 +939,10 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	if err := os.RemoveAll(b.configDir); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove Signal config dir: %w", err)
 	}
+	b.walMu.Lock()
+	b.walMemory = nil
+	b.walRetained.Store(false)
+	b.walMu.Unlock()
 	b.mu.Lock()
 	b.connected = false
 	b.connecting = false
@@ -877,6 +953,12 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.probeEmptyStreak = 0
 	b.lastError = ""
 	b.qr = QRSnapshot{}
+	b.hadIngressObserver = b.ingressObserver != nil
+	b.walRetained.Store(false)
+	clear(b.groupNames)
+	clear(b.contactByACI)
+	b.groupsLoaded = false
+	b.contactsLoaded = false
 	b.historySync = struct {
 		startedAt             int64
 		lastImportAt          int64
@@ -1002,44 +1084,28 @@ func (b *Bridge) QRCode() (QRSnapshot, error) {
 	return snap, nil
 }
 
+const SignalEditWindow = bridge.SignalEditWindow
+
+var (
+	ErrEditTargetNotFound  = errors.New("signal edit target not found")
+	ErrEditNotEditable     = errors.New("signal message cannot be edited")
+	ErrEditWindowExpired   = errors.New("signal edit window expired")
+	ErrReplyTargetNotFound = errors.New("signal reply target not found")
+)
+
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
 		return nil, errors.New("signal message body is required")
 	}
 
-	account, err := b.usableAccount()
-	if err != nil {
-		return nil, err
-	}
-	target, isGroup, err := parseConversationTarget(conversationID)
+	account, timestampMS, err := b.sendTextRequestWithAccount(conversationID, body, ReplyTarget{RemoteID: replyToID})
 	if err != nil {
 		return nil, err
 	}
 
-	args := []string{"-a", account, "send", "-m", body}
-	quoteArgs, err := b.signalQuoteArgs(replyToID, account)
-	if err != nil {
-		return nil, err
-	}
-	args = append(args, quoteArgs...)
-	if isGroup {
-		args = append(args, "--group-id", target)
-	} else {
-		args = append(args, target)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, args...)
-	b.commandMu.Unlock()
-	if err != nil {
-		return nil, commandError("send Signal message", err, output)
-	}
-
-	timestamp := now().UnixMilli()
-	messageID := localOutgoingMessageID(conversationID, timestamp, body)
+	remoteID := strconv.FormatInt(timestampMS, 10)
+	messageID := "signal:" + remoteID
 	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
 	msg := &db.Message{
 		MessageID:      messageID,
@@ -1047,12 +1113,12 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 		SenderName:     senderName,
 		SenderNumber:   account,
 		Body:           body,
-		TimestampMS:    timestamp,
+		TimestampMS:    timestampMS,
 		Status:         "sent",
 		IsFromMe:       true,
 		ReplyToID:      strings.TrimSpace(replyToID),
 		SourcePlatform: "signal",
-		SourceID:       strings.TrimPrefix(messageID, "signal:"),
+		SourceID:       remoteID,
 	}
 	return msg, nil
 }
@@ -1060,13 +1126,146 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 // SendTextRequest sends one text message through signal-cli's structured JSON
 // path and returns Signal's canonical outgoing identity. Signal uses the send
 // timestamp as its message ID; the durable request ID remains local dedupe
-// metadata until reconciliation can make uncertain retries safe.
-func (b *Bridge) SendTextRequest(conversationID, body, replyToID string) (timestampMS int64, err error) {
+// metadata until reconciliation can make uncertain retries safe. A zero reply
+// sends no quote.
+func (b *Bridge) SendTextRequest(conversationID, body string, reply ReplyTarget) (timestampMS int64, err error) {
+	_, timestampMS, err = b.sendTextRequestWithAccount(conversationID, body, reply)
+	return timestampMS, err
+}
+
+func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply ReplyTarget) (account string, timestampMS int64, err error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return 0, errors.New("signal message body is required")
+		return "", 0, errors.New("signal message body is required")
 	}
 
+	account, err = b.usableAccount()
+	if err != nil {
+		return "", 0, err
+	}
+	target, isGroup, err := parseConversationTarget(conversationID)
+	if err != nil {
+		return "", 0, err
+	}
+
+	params := map[string]any{"account": account, "message": body}
+	quoteSpec, err := b.replyQuoteSpec(reply, account)
+	if err != nil {
+		return "", 0, err
+	}
+	applyQuoteRPCParams(params, quoteSpec)
+	signalRecipientParams(params, target, isGroup)
+
+	timestampMS, err = b.callDaemonSend("send Signal message", "parse Signal text send result", params)
+	return account, timestampMS, err
+}
+
+var errSignalDaemonNotRunning = errors.New("signal daemon is not running")
+
+func signalRecipientParams(params map[string]any, target string, isGroup bool) {
+	if isGroup {
+		params["groupId"] = target
+	} else {
+		params["recipients"] = []string{target}
+	}
+}
+
+func (b *Bridge) callDaemon(timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
+	return b.callDaemonContext(context.Background(), timeout, method, params)
+}
+
+func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
+	return b.callDaemonContextWithDaemon(parent, b.activeDaemon(), timeout, method, params)
+}
+
+func (b *Bridge) callDaemonContextWithDaemon(parent context.Context, daemon SignalDaemon, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
+	if daemon == nil {
+		return nil, nil, errSignalDaemonNotRunning, false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	result, err := daemon.Call(ctx, method, params)
+	if err != nil {
+		timedOut := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil
+		errData := extractRPCResponseData(err)
+		if len(errData) == 0 {
+			errData = []byte(err.Error())
+		}
+		return nil, errData, err, timedOut
+	}
+	return result, nil, nil, false
+}
+
+func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
+	return b.callDaemonCommandContext(context.Background(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContext(ctx context.Context, op, method string, params map[string]any) error {
+	return b.callDaemonCommandContextWithDaemon(ctx, b.activeDaemon(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContextWithDaemon(ctx context.Context, daemon SignalDaemon, op, method string, params map[string]any) error {
+	_, errData, err, _ := b.callDaemonContextWithDaemon(ctx, daemon, sendTimeout, method, params)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) || isDaemonPreDispatchRPCError(err) {
+		return commandNotDispatchedError(op, err, errData)
+	}
+	return commandError(op, err, errData)
+}
+
+func (b *Bridge) callDaemonSend(sendOp, parseOp string, params map[string]any) (int64, error) {
+	result, errData, commandErr, timedOut := b.callDaemon(sendTimeout, "send", params)
+	if errors.Is(commandErr, errSignalDaemonNotRunning) || isDaemonPreWriteError(commandErr) {
+		return 0, commandNotDispatchedError(sendOp, commandErr, errData)
+	}
+	output := []byte(result)
+	if commandErr != nil {
+		output = errData
+	}
+	return classifySignalSendResult(sendOp, parseOp, output, commandErr, timedOut)
+}
+
+func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, error) {
+	timestampMS, resultErr := parseSignalSendResult(output)
+	if commandErr != nil {
+		if isDaemonPreWriteError(commandErr) ||
+			(!timedOut && (signalSendConfirmedNotDispatched(resultErr) || isDaemonPreDispatchRPCError(commandErr))) {
+			return 0, commandNotDispatchedError(
+				sendOp,
+				errors.Join(commandErr, resultErr),
+				output,
+			)
+		}
+		return 0, commandError(sendOp, commandErr, output)
+	}
+	if resultErr != nil {
+		if signalSendConfirmedNotDispatched(resultErr) {
+			return 0, commandNotDispatchedError(sendOp, resultErr, output)
+		}
+		var partial *signalSendRecipientResultsError
+		if !errors.As(resultErr, &partial) || partial.allRecipientsFailed || timestampMS <= 0 {
+			return 0, commandError(parseOp, resultErr, output)
+		}
+	}
+	return timestampMS, nil
+}
+
+// SendEditRequest edits an existing Signal message via the Signal daemon
+// JSON-RPC send path without reading or mutating legacy stored state.
+func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string, quote ReplyTarget) (int64, error) {
+	newBody = strings.TrimSpace(newBody)
+	if newBody == "" {
+		return 0, errors.New("signal message body is required")
+	}
+	targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(targetRemoteID), "signal:"))
+	if !ok {
+		return 0, ErrEditNotEditable
+	}
 	account, err := b.usableAccount()
 	if err != nil {
 		return 0, err
@@ -1076,50 +1275,72 @@ func (b *Bridge) SendTextRequest(conversationID, body, replyToID string) (timest
 		return 0, err
 	}
 
-	args := []string{"--output=json", "-a", account, "send", "-m", body}
-	quoteArgs, err := b.signalQuoteArgs(replyToID, account)
-	if err != nil {
-		return 0, err
+	params := map[string]any{
+		"account":       account,
+		"message":       newBody,
+		"editTimestamp": targetTS,
 	}
-	args = append(args, quoteArgs...)
-	if isGroup {
-		args = append(args, "--group-id", target)
-	} else {
-		args = append(args, target)
+	if strings.TrimSpace(quote.RemoteID) != "" || !quote.SentAt.IsZero() {
+		quoteSpec, quoteErr := b.replyQuoteSpec(quote, account)
+		if quoteErr != nil {
+			return 0, quoteErr
+		}
+		applyQuoteRPCParams(params, quoteSpec)
 	}
+	signalRecipientParams(params, target, isGroup)
+	return b.callDaemonSend("edit Signal message", "parse Signal edit send result", params)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, commandErr := runSignalCLI(ctx, b.configDir, args...)
-	b.commandMu.Unlock()
-	timestampMS, resultErr := parseSignalSendResult(output)
-	if commandErr != nil {
-		timedOut := errors.Is(commandErr, context.Canceled) ||
-			errors.Is(commandErr, context.DeadlineExceeded) ||
-			ctx.Err() != nil
-		if !timedOut && signalSendAllRecipientsFailed(resultErr) {
-			return 0, commandNotDispatchedError(
-				"send Signal message",
-				errors.Join(commandErr, resultErr),
-				output,
-			)
-		}
-		return 0, commandError("send Signal message", commandErr, output)
+// EditMessage sends an edit for an existing outgoing Signal text message and
+// persists the updated body in the legacy store.
+func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*db.Message, error) {
+	var store *db.Store
+	var onMessages func(string)
+	var onConversations func()
+	if b != nil {
+		store = b.store
+		onMessages = b.callbacks.OnMessagesChange
+		onConversations = b.callbacks.OnConversationsChange
 	}
-	if resultErr != nil {
-		if signalSendAllRecipientsFailed(resultErr) {
-			return 0, commandNotDispatchedError("send Signal message", resultErr, output)
-		}
-		var partial *signalSendRecipientResultsError
-		if !errors.As(resultErr, &partial) || timestampMS <= 0 {
-			return 0, commandError("parse Signal text send result", resultErr, output)
-		}
-		// Mixed per-recipient results with >=1 SUCCESS: signal-cli exits 0
-		// because the message went out. Per-recipient delivery gaps are M5
-		// reconciliation's job.
+	var editedMS int64
+	edited, err := store.EditPlatformMessage(db.PlatformEditParams{
+		ConversationID:        conversationID,
+		TargetMessageID:       targetMessageID,
+		NewBody:               newBody,
+		Platform:              "signal",
+		EditWindow:            SignalEditWindow,
+		Now:                   now,
+		NonEditableSendStatus: bridge.IsNonEditableSendStatus,
+		TargetNotFoundErr:     ErrEditTargetNotFound,
+		NotEditableErr:        ErrEditNotEditable,
+		WindowExpiredErr:      ErrEditWindowExpired,
+		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
+			if !ok {
+				targetTS, ok = signalTimestampID(target.SourceID)
+			}
+			if !ok {
+				return "", false
+			}
+			return strconv.FormatInt(targetTS, 10), true
+		},
+		SendEdit: func(target *db.Message, remoteID, body string) error {
+			ms, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			editedMS = ms
+			return err
+		},
+		OnMessagesChange:      onMessages,
+		OnConversationsChange: onConversations,
+	})
+	if err != nil {
+		return nil, err
 	}
-	return timestampMS, nil
+	// A later edit on the phone names this one by Signal's time for it. If that
+	// can't be stored, the later edit looks for a nearby message, as before.
+	if err := store.AddSignalEditTime(edited.MessageID, editedMS); err != nil {
+		b.logger.Warn().Err(err).Str("message_id", edited.MessageID).Msg("Failed to store the time of a Signal edit")
+	}
+	return edited, nil
 }
 
 func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
@@ -1132,7 +1353,7 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 		int64(len(data)),
 		filename,
 		caption,
-		replyToID,
+		ReplyTarget{RemoteID: replyToID},
 		true,
 	)
 	if err != nil {
@@ -1168,12 +1389,13 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 // SendMediaRequest streams one attachment to signal-cli and returns Signal's
 // canonical outgoing identity. Signal uses the send timestamp as its message
 // ID; the durable request ID remains local dedupe metadata until reconciliation
-// can make uncertain retries safe.
+// can make uncertain retries safe. A zero reply sends no quote.
 func (b *Bridge) SendMediaRequest(
 	conversationID string,
 	content io.Reader,
 	size int64,
-	filename, mime, caption, replyToID string,
+	filename, mime, caption string,
+	reply ReplyTarget,
 ) (timestampMS int64, err error) {
 	result, err := b.sendMediaRequest(
 		conversationID,
@@ -1181,7 +1403,7 @@ func (b *Bridge) SendMediaRequest(
 		size,
 		filename,
 		caption,
-		replyToID,
+		reply,
 		false,
 	)
 	return result.timestampMS, err
@@ -1194,14 +1416,18 @@ type signalMediaRequestResult struct {
 }
 
 // sendMediaRequest is shared by the durable adapter path and the retained web
-// path. The former removes its transport temp file on every outcome; the latter
-// retains the successful file because its db.Message MediaID still serves that
-// exact local attachment through the legacy download endpoint.
+// path. The former removes its staged attachment and per-send directory on
+// every outcome; the latter retains the successful file because its db.Message
+// MediaID still serves that exact local attachment through the legacy download
+// endpoint. Only a sync echo of the send, which normally comes only with a
+// re-link history sync, replaces that reference and removes the file; nothing
+// else sweeps it.
 func (b *Bridge) sendMediaRequest(
 	conversationID string,
 	content io.Reader,
 	size int64,
-	filename, caption, replyToID string,
+	filename, caption string,
+	reply ReplyTarget,
 	retainOnSuccess bool,
 ) (result signalMediaRequestResult, err error) {
 	account, err := b.usableAccount()
@@ -1212,6 +1438,9 @@ func (b *Bridge) sendMediaRequest(
 	if err != nil {
 		return result, err
 	}
+	if b.activeDaemon() == nil {
+		return result, commandNotDispatchedError("send Signal media", errSignalDaemonNotRunning, nil)
+	}
 
 	attachmentPath, err := b.writeLocalAttachmentReader(content, size, filename)
 	if err != nil {
@@ -1220,64 +1449,27 @@ func (b *Bridge) sendMediaRequest(
 	removeAttachment := true
 	defer func() {
 		if removeAttachment {
-			_ = os.Remove(attachmentPath)
+			removeStagedSignalAttachment(attachmentPath)
 		}
 	}()
 
-	caption = strings.TrimSpace(caption)
-	args := []string{"--output=json", "-a", account, "send"}
-	if caption != "" {
-		args = append(args, "-m", caption)
+	params := map[string]any{
+		"account":     account,
+		"attachments": []string{attachmentPath},
 	}
-	// Use `--attachment=path` (not `-a path`). signal-cli's send subcommand
-	// defines -a/--attachment with nargs='*', which makes argparse greedily
-	// consume every following token as another attachment — including the
-	// positional recipient. Anchoring the value with `=` prevents that and
-	// keeps the recipient available for parsing as the positional.
-	// Reproduced with "No recipients given" when sending to an ACI-only contact.
-	args = append(args, "--attachment="+attachmentPath)
-	quoteArgs, err := b.signalQuoteArgs(replyToID, account)
+	if caption = strings.TrimSpace(caption); caption != "" {
+		params["message"] = caption
+	}
+	quoteSpec, err := b.replyQuoteSpec(reply, account)
 	if err != nil {
 		return result, err
 	}
-	args = append(args, quoteArgs...)
-	if isGroup {
-		args = append(args, "--group-id", target)
-	} else {
-		args = append(args, target)
-	}
+	applyQuoteRPCParams(params, quoteSpec)
+	signalRecipientParams(params, target, isGroup)
 
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, commandErr := runSignalCLI(ctx, b.configDir, args...)
-	b.commandMu.Unlock()
-	timestampMS, resultErr := parseSignalSendResult(output)
-	if commandErr != nil {
-		timedOut := errors.Is(commandErr, context.Canceled) ||
-			errors.Is(commandErr, context.DeadlineExceeded) ||
-			ctx.Err() != nil
-		if !timedOut && signalSendAllRecipientsFailed(resultErr) {
-			return result, commandNotDispatchedError(
-				"send Signal media",
-				errors.Join(commandErr, resultErr),
-				output,
-			)
-		}
-		return result, commandError("send Signal media", commandErr, output)
-	}
-	if resultErr != nil {
-		if signalSendAllRecipientsFailed(resultErr) {
-			return result, commandNotDispatchedError("send Signal media", resultErr, output)
-		}
-		var partial *signalSendRecipientResultsError
-		if !errors.As(resultErr, &partial) || timestampMS <= 0 {
-			return result, commandError("parse Signal media send result", resultErr, output)
-		}
-		// Mixed per-recipient results with >=1 SUCCESS: signal-cli itself exits 0
-		// here (it only throws when no recipient succeeded), so the pre-M2b legacy
-		// path treated this as a successful send. The message went out with a real
-		// timestamp; per-recipient delivery gaps are M5 reconciliation's job.
+	timestampMS, err := b.callDaemonSend("send Signal media", "parse Signal media send result", params)
+	if err != nil {
+		return result, err
 	}
 	result = signalMediaRequestResult{
 		account:        account,
@@ -1317,6 +1509,7 @@ func parseSignalSendResult(output []byte) (int64, error) {
 	}
 
 	successCount := 0
+	hasNetworkFailure := false
 	failures := make([]string, 0, len(result.Results))
 	for index, recipient := range result.Results {
 		address := bytes.TrimSpace(recipient.RecipientAddress)
@@ -1327,7 +1520,10 @@ func parseSignalSendResult(output []byte) (int64, error) {
 		switch resultType {
 		case "SUCCESS":
 			successCount++
-		case "NETWORK_FAILURE", "RATE_LIMIT_FAILURE", "UNREGISTERED_FAILURE",
+		case "NETWORK_FAILURE":
+			hasNetworkFailure = true
+			failures = append(failures, fmt.Sprintf("recipient %d: %s", index, resultType))
+		case "RATE_LIMIT_FAILURE", "UNREGISTERED_FAILURE",
 			"IDENTITY_FAILURE", "INVALID_PRE_KEY_FAILURE":
 			failures = append(failures, fmt.Sprintf("recipient %d: %s", index, resultType))
 		default:
@@ -1341,6 +1537,7 @@ func parseSignalSendResult(output []byte) (int64, error) {
 		return result.Timestamp, &signalSendRecipientResultsError{
 			failures:            failures,
 			allRecipientsFailed: successCount == 0,
+			hasAmbiguousFailure: hasNetworkFailure,
 		}
 	}
 	return result.Timestamp, nil
@@ -1371,6 +1568,7 @@ func decodeSignalSendJSON(output []byte) (signalSendResult, error) {
 type signalSendRecipientResultsError struct {
 	failures            []string
 	allRecipientsFailed bool
+	hasAmbiguousFailure bool
 }
 
 func (e *signalSendRecipientResultsError) Error() string {
@@ -1382,14 +1580,25 @@ func signalSendAllRecipientsFailed(err error) bool {
 	return errors.As(err, &resultErr) && resultErr.allRecipientsFailed
 }
 
-// SendReactionRequest sends a reaction using only the durable request's remote
-// references. Unlike the legacy SendReaction path, it neither reads nor updates
-// locally stored message state.
+// signalSendConfirmedNotDispatched reports true only when all recipients failed
+// and none failed with NETWORK_FAILURE (which signal-cli also emits on general
+// post-dispatch I/O errors where the server may have accepted the send).
+func signalSendConfirmedNotDispatched(err error) bool {
+	var resultErr *signalSendRecipientResultsError
+	return errors.As(err, &resultErr) && resultErr.allRecipientsFailed && !resultErr.hasAmbiguousFailure
+}
+
+// SendReactionRequest sends a reaction using only the durable request's
+// description of its target. Unlike the legacy SendReaction path, it neither
+// reads nor updates locally stored message state. The target's author and
+// sent timestamp come from ReactionTargetArgs; a target it cannot name fails
+// before signal-cli runs.
 func (b *Bridge) SendReactionRequest(
-	conversationID, targetRemoteID, targetAuthorID, emoji, action string,
+	conversationID string,
+	target ReactionTarget,
+	emoji, action string,
 ) error {
-	targetRemoteID = strings.TrimSpace(targetRemoteID)
-	if targetRemoteID == "" {
+	if strings.TrimSpace(target.RemoteID) == "" {
 		return errors.New("signal target message is required")
 	}
 	emoji = strings.TrimSpace(emoji)
@@ -1409,41 +1618,27 @@ func (b *Bridge) SendReactionRequest(
 	if err != nil {
 		return err
 	}
-	targetAuthor := strings.TrimSpace(targetAuthorID)
-	if targetAuthor == "" {
-		// An empty author identifies a message sent by this account.
-		targetAuthor = account
+	targetAuthor, targetTimestamp, err := resolveReactionTarget(target, account)
+	if err != nil {
+		return err
 	}
 
-	args := []string{
-		"-a", account,
-		"sendReaction",
-		"-e", emoji,
-		"-a", targetAuthor,
-		"-t", targetRemoteID,
+	params := map[string]any{
+		"account":         account,
+		"emoji":           emoji,
+		"targetAuthor":    targetAuthor,
+		"targetTimestamp": targetTimestamp,
 	}
 	if action == "remove" {
-		args = append(args, "-r")
+		params["remove"] = true
 	}
-	// Signal has no native switch action: sending the new emoji without -r
+	// Signal has no native switch action: sending the new emoji without remove
 	// overwrites the account's existing reaction.
-	if isGroup {
-		args = append(args, "--group-id", recipient)
-	} else {
-		args = append(args, recipient)
-	}
+	signalRecipientParams(params, recipient, isGroup)
 
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, args...)
-	b.commandMu.Unlock()
-	if err != nil {
-		// There is no structured reaction result that can prove a signal-cli
-		// boundary failure was not dispatched, so it remains uncertain.
-		return commandError("send Signal reaction", err, output)
-	}
-	return nil
+	// There is no structured reaction result that can prove a daemon boundary
+	// failure was not dispatched, so failures stay uncertain.
+	return b.callDaemonCommand("send Signal reaction", "sendReaction", params)
 }
 
 func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action string) error {
@@ -1484,39 +1679,46 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 	targetAuthor := b.resolveContactAddress(target.SenderNumber)
+	targetTimestamp := target.TimestampMS
+	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
+		// Signal names a send by its send time, which a "signal:<T>" ID
+		// carries; the row may store a later confirmation time.
+		targetTimestamp = ts
+		if targetAuthor == "" {
+			// A v2-projected send stores no sender; this account sent it. A
+			// stored sender stays the author, so a relinked account does not
+			// claim an older account's sends. Other senderless rows, such as a
+			// Desktop import made without its account, still fail below.
+			targetAuthor = account
+		}
+	}
 	if targetAuthor == "" {
 		return errors.New("signal reaction target author is unavailable")
 	}
 
-	args := []string{"-a", account, "sendReaction", "-e", emoji, "-a", targetAuthor, "-t", strconv.FormatInt(target.TimestampMS, 10)}
+	params := map[string]any{
+		"account":         account,
+		"emoji":           emoji,
+		"targetAuthor":    targetAuthor,
+		"targetTimestamp": targetTimestamp,
+	}
 	if action == "remove" {
-		args = append(args, "-r")
+		params["remove"] = true
 	}
-	if isGroup {
-		args = append(args, "--group-id", recipient)
-	} else {
-		args = append(args, recipient)
+	signalRecipientParams(params, recipient, isGroup)
+
+	if err := b.callDaemonCommand("send Signal reaction", "sendReaction", params); err != nil {
+		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, args...)
-	b.commandMu.Unlock()
+	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, account, signalReactionStoreEmoji(emoji, action))
+	})
 	if err != nil {
-		return commandError("send Signal reaction", err, output)
-	}
-
-	nextReactions, changed, err := updateStoredReactions(target.Reactions, account, signalReactionStoreEmoji(emoji, action))
-	if err != nil {
-		return fmt.Errorf("update local Signal reaction state: %w", err)
+		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if !changed {
 		return nil
-	}
-	target.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(target.MessageID, nextReactions); err != nil {
-		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(target.ConversationID)
@@ -1527,6 +1729,25 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 func (b *Bridge) Close() error {
 	b.cancelBackgroundWork(false)
 	b.wg.Wait()
+
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
+	if len(b.walMemory) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(b.configDir) == "" {
+		err := fmt.Errorf("flush %d in-memory Signal WAL record(s) on close: empty config dir", len(b.walMemory))
+		b.logger.Error().Int("lost_records", len(b.walMemory)).Msg("Closing Signal bridge with unpersisted in-memory WAL records; incoming messages lost")
+		return err
+	}
+	path := b.receiveWALPath()
+	if err := appendReceiveWALRecordsLocked(path, b.walMemory, b.logger); err != nil {
+		b.logger.Error().Err(err).Int("lost_records", len(b.walMemory)).Msg("Failed to flush in-memory Signal WAL records on close; incoming messages lost")
+		return fmt.Errorf("flush %d in-memory Signal WAL record(s) on close: %w", len(b.walMemory), err)
+	}
+	b.logger.Info().Int("flushed_records", len(b.walMemory)).Msg("Flushed in-memory Signal WAL records to disk on close")
+	b.walMemory = nil
+	b.walRetained.Store(true)
 	return nil
 }
 
@@ -1589,8 +1810,10 @@ func (b *Bridge) runLinkPoller(ctx context.Context, run *pollerRun) PollerExit {
 	}
 	b.mu.Lock()
 	b.pairing = false
-	b.connecting = false
-	b.pairCancel = nil
+	b.connecting = account != ""
+	if account == "" {
+		b.pairCancel = nil
+	}
 	b.qr = QRSnapshot{}
 	if account != "" {
 		b.account = account
@@ -1647,6 +1870,12 @@ func (b *Bridge) runReceiveLoop(
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	b.mu.Lock()
+	b.pairCancel = nil
+	if parent.Err() != nil {
+		b.connecting = false
+		b.mu.Unlock()
+		return PollerExit{Err: parent.Err()}
+	}
 	if b.receiveCancel != nil {
 		b.receiveCancel()
 	}
@@ -1709,259 +1938,55 @@ func (b *Bridge) runReceiveLoop(
 		}
 	}
 	if !versionDetected {
-		event := b.logger.Warn()
+		detail := fmt.Sprintf(
+			"unable to verify signal-cli >= %s from --version output; refusing to start receive daemon",
+			minimumSignalCLIVersion,
+		)
 		if versionErr != nil {
-			event = event.Err(versionErr)
-		}
-		if output := strings.TrimSpace(string(versionOutput)); output != "" {
-			event = event.Str("output", output)
-		}
-		event.Msg("Unable to detect signal-cli version; continuing receive without version gate")
-	}
-
-	probedAccount, probeErr := b.probeAccountWithRetry(ctx, account, run)
-	if ctx.Err() != nil {
-		b.mu.Lock()
-		if b.receiveToken == token {
-			b.receiveCancel = nil
-			b.connected = false
-			b.connecting = false
-		}
-		b.mu.Unlock()
-		return PollerExit{Err: ctx.Err()}
-	}
-	if probeErr != nil || probedAccount == "" {
-		return b.classifyFailedAccountProbe(token, probeErr)
-	}
-
-	b.mu.Lock()
-	b.account = probedAccount
-	b.connected = true
-	b.connecting = false
-	b.needsReauth = false // successful connect clears any prior re-auth flag
-	b.upgradeRequired = false
-	b.probeEmptyStreak = 0
-	b.lastError = ""
-	b.mu.Unlock()
-	b.emitStatusChange()
-	if run != nil {
-		run.beat("account_probe")
-		run.markReady()
-	}
-	b.goTracked(func() { b.refreshMetadataAndReplay(probedAccount) })
-	if requestSync {
-		b.beginHistorySync()
-		b.emitStatusChange()
-		if err := b.requestSync(probedAccount); err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to request Signal device sync after pairing")
-		}
-	}
-
-	consecutiveFailures := 0
-	consecutivePoisonFailures := 0
-	consecutiveAccountInvalid := 0
-	lastPoisonFingerprint := ""
-	for {
-		select {
-		case <-ctx.Done():
+			detail = fmt.Sprintf("signal-cli version probe failed (%v); unable to verify >= %s", versionErr, minimumSignalCLIVersion)
 			b.mu.Lock()
 			if b.receiveToken == token {
-				b.receiveCancel = nil
-			}
-			if !b.pairing {
 				b.connected = false
+				b.connecting = false
+				b.lastError = detail
 			}
 			b.mu.Unlock()
 			b.emitStatusChange()
-			return PollerExit{Err: ctx.Err()}
-		default:
+			b.logger.Warn().Err(versionErr).Str("output", strings.TrimSpace(string(versionOutput))).Msg("signal-cli version probe failed; failing closed without subscribing")
+			return PollerExit{
+				Kind:        PollerFailureTransient,
+				Operation:   "version_gate",
+				Fingerprint: SignalCLIVersionFingerprint,
+				Err:         errors.New(detail),
+			}
 		}
-
-		b.maybeSweepTmp()
-
-		callCtx, callCancel := context.WithTimeout(ctx, time.Duration(receiveTimeoutSeconds+3)*time.Second)
-		b.commandMu.Lock()
-		output, err := runSignalCLI(callCtx, b.configDir, "-a", probedAccount, "--output", "json", "receive", "--timeout", strconv.Itoa(receiveTimeoutSeconds), "--max-messages", strconv.Itoa(receiveMaxMessages))
-		b.commandMu.Unlock()
-		timedOut := errors.Is(callCtx.Err(), context.DeadlineExceeded)
-		callCancel()
-		if ctx.Err() != nil {
-			continue
+		if output := strings.TrimSpace(string(versionOutput)); output != "" {
+			detail = fmt.Sprintf(
+				"unable to parse signal-cli version from %q (minimum required %s); upgrade signal-cli to continue receiving messages",
+				output, minimumSignalCLIVersion,
+			)
 		}
-		if err != nil {
-			if isSignalIdleReceiveTimeout(err, timedOut, output) {
-				consecutiveFailures = 0
-				consecutivePoisonFailures = 0
-				consecutiveAccountInvalid = 0
-				lastPoisonFingerprint = ""
-				if run != nil {
-					run.beat("receive_idle")
-				}
-				continue
-			}
-			if isSignalAccountInvalid(err, output) {
-				// Signal-side says the account is no longer registered /
-				// authorized. That is server-backed evidence, but one glitched
-				// invocation must not latch a permanent park: require
-				// receiveAccountInvalidLimit consecutive confirmations. A
-				// genuinely unlinked account fails every attempt the same way
-				// and still parks within seconds.
-				consecutiveAccountInvalid++
-				if consecutiveAccountInvalid < receiveAccountInvalidLimit {
-					consecutiveFailures++
-					consecutivePoisonFailures = 0
-					lastPoisonFingerprint = ""
-					b.logger.Warn().
-						Err(commandError("receive Signal messages", err, output)).
-						Int("confirmations", consecutiveAccountInvalid).
-						Int("required", receiveAccountInvalidLimit).
-						Msg("Signal receive reported an invalid account; retrying once before parking reauth")
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				// Don't clear b.account — we want the UI to
-				// know *which* account needs re-pairing. Instead flip
-				// needsReauth so the supervisor parks and the UI surfaces a
-				// clear "re-pair Signal" banner.
-				b.mu.Lock()
-				if b.receiveToken == token {
-					b.receiveCancel = nil
-				}
-				b.connected = false
-				b.connecting = false
-				b.needsReauth = true
-				b.lastError = cleanSignalCommandOutput(err, output)
-				b.logger.Warn().Str("account", b.account).Msg("Signal account needs re-pairing (signal-cli reports unregistered/unauthorized)")
-				b.mu.Unlock()
-				b.emitStatusChange()
-				return PollerExit{
-					Kind:        PollerFailureReauth,
-					Operation:   "receive",
-					Fingerprint: SignalAccountInvalidFingerprint,
-					Err:         commandError("receive Signal messages", err, output),
-				}
-			}
-			consecutiveAccountInvalid = 0
-			poisonFingerprint := signalReceivePoisonFingerprint(err, output)
-			if poisonFingerprint == "" {
-				consecutivePoisonFailures = 0
-				lastPoisonFingerprint = ""
-			} else if poisonFingerprint == lastPoisonFingerprint {
-				consecutivePoisonFailures++
-			} else {
-				lastPoisonFingerprint = poisonFingerprint
-				consecutivePoisonFailures = 1
-			}
-			consecutiveFailures++
-			receiveErr := commandError("receive Signal messages", err, output)
-			if consecutivePoisonFailures >= receivePoisonLimit {
-				detail := fmt.Sprintf(
-					"signal-cli repeatedly failed in IncomingMessageHandler.getSender() because content is null; upgrade signal-cli to %s or newer",
-					minimumSignalCLIVersion,
-				)
-				b.parkUpgradeRequired(token, detail)
-				return PollerExit{
-					Kind:        PollerFailureUpgrade,
-					Operation:   "receive",
-					Fingerprint: signalGetSenderPoisonFingerprint,
-					Err:         errors.New(detail),
-				}
-			}
-			if consecutiveFailures >= receiveFailureLimit {
-				b.logger.Warn().Err(receiveErr).Int("failures", consecutiveFailures).Msg("Signal receive polling repeatedly failed; forcing reconnect")
-				b.mu.Lock()
-				if b.receiveToken == token {
-					b.receiveCancel = nil
-				}
-				b.connected = false
-				b.connecting = false
-				b.lastError = cleanSignalCommandOutput(err, output)
-				b.mu.Unlock()
-				b.emitStatusChange()
-				return PollerExit{
-					Kind:        PollerFailureTransient,
-					Operation:   "receive",
-					Fingerprint: SignalReceiveFailureFingerprint,
-					Err:         receiveErr,
-				}
-			}
-			b.logger.Debug().Err(receiveErr).Int("failures", consecutiveFailures).Msg("Signal receive polling failed")
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-		consecutiveFailures = 0
-		consecutivePoisonFailures = 0
-		consecutiveAccountInvalid = 0
-		lastPoisonFingerprint = ""
-		if run != nil {
-			detail := "receive_poll"
-			if len(bytes.TrimSpace(output)) != 0 {
-				detail = "receive_batch"
-			}
-			run.beat(detail)
-		}
-		if len(bytes.TrimSpace(output)) == 0 {
-			continue
-		}
-		if err := b.handleReceiveOutput(probedAccount, output); err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
+		b.parkUpgradeRequired(token, detail)
+		return PollerExit{
+			Kind:        PollerFailureUpgrade,
+			Operation:   "version_gate",
+			Fingerprint: SignalCLIVersionFingerprint,
+			Err:         errors.New(detail),
 		}
 	}
-}
 
-// probeAccountWithRetry runs the local listAccounts probe up to
-// len(accountProbeRetryDelays)+1 times before letting the caller classify the
-// failure. A signal-cli invocation that races the JVM's own account bootstrap
-// at backend boot can transiently report zero accounts (MultiAccountManager
-// logs "Ignoring <number>: User is not registered." and exits 0) even though
-// the stored link is intact — observed live on 2026-07-24 and 2026-08-06,
-// where one boot-time empty probe parked the bridge in needs_reauth for
-// 12-22h while a manual reconnect succeeded in seconds. Retrying inside the
-// generation keeps that transient from ever reaching the terminal classifier.
-// Returns ctx.Err() as the error when the generation is cancelled mid-retry.
-func (b *Bridge) probeAccountWithRetry(
-	ctx context.Context,
-	account string,
-	run *pollerRun,
-) (string, error) {
-	var probedAccount string
-	var probeErr error
-	for attempt := 0; ; attempt++ {
-		attemptCtx, cancelAttempt := context.WithTimeout(ctx, accountProbeAttemptTimeout)
-		probedAccount, probeErr = b.probeAccount(attemptCtx, account)
-		cancelAttempt()
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		if probeErr == nil && probedAccount != "" {
-			return probedAccount, nil
-		}
-		if attempt >= len(accountProbeRetryDelays) {
-			return probedAccount, probeErr
-		}
-		event := b.logger.Warn().Int("attempt", attempt+1)
-		if probeErr != nil {
-			event = event.Err(probeErr)
-		}
-		event.Msg("Signal account probe came up empty; retrying before classifying")
-		if run != nil {
-			run.beat("account_probe_retry")
-		}
-		timer := time.NewTimer(accountProbeRetryDelays[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
+	return b.runDaemonReceiveLoop(ctx, token, account, requestSync, true, run)
 }
 
 // classifyFailedAccountProbe turns an exhausted account probe into the
-// generation's terminal exit. The probe is local-only evidence — listAccounts
-// never consults the Signal server — so an empty or account-invalid result
-// can prove at most "signal-cli cannot see the account right now", never "the
-// server unlinked this device". Parking reauth therefore needs corroboration:
+// generation's terminal exit. An empty listAccounts is ambiguous evidence:
+// signal-cli reports zero accounts (exit 0) for a transient failure of its
+// per-account load check exactly as it does for a server-confirmed
+// deregistration (a 403 there persists "registered": false into the account
+// file, after which every later load throws NotRegisteredException before any
+// network call — both observed live 2026-08-23). The probe output alone
+// cannot distinguish "couldn't check the account this instant" from "the
+// server unlinked this device", so parking reauth needs corroboration:
 //
 //   - accounts.json no longer lists any account: the link is locally gone, so
 //     the pre-existing immediate reauth park stands.
@@ -2056,7 +2081,9 @@ func (b *Bridge) parkUpgradeRequired(token uint64, detail string) {
 // maybeSweepTmp runs the crash-backstop sweeps at most once per
 // signalTmpSweepInterval. Normal runs clean up after themselves, so the
 // app-tmp sweep usually finds nothing; the legacy sweep keeps reaping
-// system-temp dirs leaked by older builds as they age past the gate.
+// system-temp dirs leaked by older builds as they age past the gate. Attachment
+// staging temp files are swept only outside an active daemon lifecycle so
+// in-flight slow downloads cannot have staging files removed mid-transfer.
 func (b *Bridge) maybeSweepTmp() {
 	b.mu.Lock()
 	due := now().Sub(b.lastTmpSweep) >= signalTmpSweepInterval
@@ -2072,11 +2099,125 @@ func (b *Bridge) maybeSweepTmp() {
 	}
 }
 
-func (b *Bridge) refreshMetadataAndReplay(account string) {
-	b.refreshContacts()
-	b.refreshGroupNames()
-	b.drainReceiveWAL(account)
-	b.replayReceiveRecoveryQueue(account)
+func (b *Bridge) setDaemon(token uint64, daemon SignalDaemon) {
+	b.daemonMu.Lock()
+	b.mu.RLock()
+	active := b.receiveToken == token
+	b.mu.RUnlock()
+	if active {
+		b.daemon = daemon
+	}
+	b.daemonMu.Unlock()
+}
+
+func (b *Bridge) clearDaemon(token uint64, daemon SignalDaemon) {
+	b.daemonMu.Lock()
+	b.mu.RLock()
+	active := b.receiveToken == token
+	b.mu.RUnlock()
+	if b.daemon == daemon || active {
+		b.daemon = nil
+	}
+	b.daemonMu.Unlock()
+}
+
+func (b *Bridge) activeDaemon() SignalDaemon {
+	if b == nil {
+		return nil
+	}
+	b.daemonMu.RLock()
+	daemon := b.daemon
+	b.daemonMu.RUnlock()
+	return daemon
+}
+
+func (b *Bridge) parkReceiveAccountInvalid(token uint64, err error, output []byte) PollerExit {
+	b.mu.Lock()
+	if b.receiveToken == token {
+		b.receiveCancel = nil
+	}
+	b.connected = false
+	b.connecting = false
+	b.needsReauth = true
+	b.lastError = cleanSignalCommandOutput(err, output)
+	b.logger.Warn().Str("account", b.account).Msg("Signal account needs re-pairing (signal-cli reports unregistered/unauthorized)")
+	b.mu.Unlock()
+	b.emitStatusChange()
+	return PollerExit{
+		Kind:        PollerFailureReauth,
+		Operation:   "receive",
+		Fingerprint: SignalAccountInvalidFingerprint,
+		Err:         commandError("receive Signal messages", err, output),
+	}
+}
+
+func (b *Bridge) markReceiveConnected(probedAccount string, requestSync bool, run *pollerRun) {
+	b.mu.Lock()
+	b.account = probedAccount
+	b.connected = true
+	b.connecting = false
+	b.needsReauth = false // successful connect clears any prior re-auth flag
+	b.upgradeRequired = false
+	b.probeEmptyStreak = 0
+	b.lastError = ""
+	b.mu.Unlock()
+	b.emitStatusChange()
+	if run != nil {
+		run.beat("account_probe")
+		run.markReady()
+	}
+	if requestSync {
+		b.beginHistorySync()
+		b.emitStatusChange()
+		if err := b.requestSync(probedAccount); err != nil {
+			b.logger.Debug().Err(err).Msg("Failed to request Signal device sync after pairing")
+		}
+	}
+}
+
+func (b *Bridge) clearReceiveCanceled(token uint64) {
+	b.mu.Lock()
+	if b.receiveToken == token {
+		b.receiveCancel = nil
+	}
+	if !b.pairing {
+		b.connected = false
+	}
+	b.connecting = false
+	b.mu.Unlock()
+	b.emitStatusChange()
+}
+
+func (b *Bridge) failReceiveLoopTransient(token uint64, err error, lastError string) PollerExit {
+	b.mu.Lock()
+	if b.receiveToken == token {
+		b.receiveCancel = nil
+	}
+	b.connected = false
+	b.connecting = false
+	b.lastError = lastError
+	b.mu.Unlock()
+	b.emitStatusChange()
+	return PollerExit{
+		Kind:        PollerFailureTransient,
+		Operation:   "receive",
+		Fingerprint: SignalReceiveFailureFingerprint,
+		Err:         err,
+	}
+}
+
+func (b *Bridge) parkReceivePoison(token uint64) PollerExit {
+	detail := fmt.Sprintf(
+		"signal-cli repeatedly failed in IncomingMessageHandler.getSender() because content is null; upgrade signal-cli to %s or newer",
+		minimumSignalCLIVersion,
+	)
+	b.parkUpgradeRequired(token, detail)
+	return PollerExit{
+		Kind:        PollerFailureUpgrade,
+		Operation:   "receive",
+		Fingerprint: signalGetSenderPoisonFingerprint,
+		Err:         errors.New(detail),
+	}
 }
 
 func (b *Bridge) requestSync(account string) error {
@@ -2084,44 +2225,10 @@ func (b *Bridge) requestSync(account string) error {
 	if account == "" {
 		return errors.New("signal account is not paired")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), syncRequestTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, "-a", account, "sendSyncRequest")
-	b.commandMu.Unlock()
+	_, errData, err, _ := b.callDaemon(syncRequestTimeout, "sendSyncRequest", map[string]any{"account": account})
 	if err != nil {
-		return commandError("request Signal device sync", err, output)
+		return commandError("request Signal device sync", err, errData)
 	}
-	return nil
-}
-
-func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
-	// Durability: signal-cli ACKs the batch to Signal's servers as it
-	// streams it to stdout. If we crash between reading `output` and
-	// committing the DB rows, those messages are gone from the server
-	// forever. Persist the raw batch to a write-ahead log before we
-	// process any of it; drainReceiveWAL on startup replays anything
-	// we didn't finish processing cleanly. DB writes are idempotent
-	// (source_id uniqueness), so replay is safe even for lines we did
-	// commit before the crash.
-	walPath := b.receiveWALPath()
-	if err := appendReceiveWAL(walPath, account, output); err != nil {
-		b.logger.Warn().Err(err).Msg("Failed to persist signal-cli batch to WAL — continuing with best-effort processing")
-	}
-
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		if _, err := b.processReceiveLine(account, scanner.Bytes(), true); err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		// Leave the WAL in place — startup drain will retry.
-		return err
-	}
-	// All lines processed (or quarantined to recovery). Drop the WAL.
-	_ = os.Remove(walPath)
 	return nil
 }
 
@@ -2129,14 +2236,30 @@ func (b *Bridge) receiveWALPath() string {
 	return filepath.Join(b.configDir, "signal-receive-wal.ndjson")
 }
 
-// appendReceiveWAL writes every JSON line in `output` to the WAL under a
-// shared lock so concurrent receive polls append atomically. fsync after
-// the write so a crash between signal-cli ACK and DB commit doesn't lose
-// the batch.
-func appendReceiveWAL(path, account string, output []byte) error {
-	output = bytes.TrimSpace(output)
-	if len(output) == 0 {
+var (
+	walFileStat = func(file *os.File) (os.FileInfo, error) {
+		return file.Stat()
+	}
+	walFileWrite = func(file *os.File, payload []byte) (int, error) {
+		return file.Write(payload)
+	}
+	walFileTruncate = func(file *os.File, size int64) error {
+		return file.Truncate(size)
+	}
+)
+
+func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord, logger zerolog.Logger) error {
+	if len(records) == 0 {
 		return nil
+	}
+	var payload bytes.Buffer
+	for _, record := range records {
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		payload.Write(encoded)
+		payload.WriteByte('\n')
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -2146,79 +2269,249 @@ func appendReceiveWAL(path, account string, output []byte) error {
 		return err
 	}
 	defer file.Close()
+	info, statErr := walFileStat(file)
+	if statErr != nil {
+		return fmt.Errorf("stat Signal receive WAL: %w", statErr)
+	}
+	origSize := info.Size()
+	rollback := func() {
+		if truncErr := walFileTruncate(file, origSize); truncErr != nil {
+			logger.Warn().Err(truncErr).Str("wal_path", path).Int64("orig_size", origSize).Msg("Failed to truncate partial Signal receive WAL after write error")
+		}
+	}
+	if _, err := walFileWrite(file, payload.Bytes()); err != nil {
+		rollback()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		rollback()
+		return err
+	}
+	return nil
+}
+
+// appendReceiveWALNotifications writes every notification in batch to the WAL
+// and calls Sync before acknowledging/processing, preserving both raw payload
+// lines and receive-time attachment failure causes across crashes.
+func appendReceiveWALNotificationsLocked(path, account string, batch []daemonReceiveNotification, logger zerolog.Logger) (bool, error) {
+	if len(batch) == 0 {
+		return false, nil
+	}
 	nowMS := now().UnixMilli()
 	account = normalizeSignalAddress(account)
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	records := make([]signalReceiveRecoveryRecord, 0, len(batch))
+	for _, item := range batch {
+		line := bytes.TrimSpace(item.Line)
 		if len(line) == 0 {
 			continue
 		}
-		record := signalReceiveRecoveryRecord{
-			TimestampMS: nowMS,
-			Account:     account,
-			Reason:      "wal",
-			Raw:         string(line),
-		}
-		encoded, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		if _, err := file.Write(append(encoded, '\n')); err != nil {
-			return err
-		}
+		records = append(records, signalReceiveRecoveryRecord{
+			TimestampMS:      nowMS,
+			Account:          account,
+			Reason:           "wal",
+			AttachmentErrors: item.AttachmentErrors,
+			Raw:              string(line),
+		})
 	}
-	if err := scanner.Err(); err != nil {
+	if len(records) == 0 {
+		return false, nil
+	}
+	return true, appendReceiveWALRecordsLocked(path, records, logger)
+}
+
+func appendReceiveWALNotifications(path, account string, batch []daemonReceiveNotification) (bool, error) {
+	return appendReceiveWALNotificationsLocked(path, account, batch, zerolog.Nop())
+}
+
+func rewriteReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord) error {
+	if len(records) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return file.Sync()
+	tempPath := path + ".tmp"
+	file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		encoded, marshalErr := json.Marshal(record)
+		if marshalErr != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+			return marshalErr
+		}
+		if _, writeErr := file.Write(append(encoded, '\n')); writeErr != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+			return writeErr
+		}
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return os.Rename(tempPath, path)
 }
 
 // drainReceiveWAL re-processes any WAL entries left over from a prior
-// crash or shutdown. Called from startup (refreshMetadataAndReplay)
-// before the receive loop begins polling signal-cli again.
+// crash, shutdown, or transient ingress rejection, checkpointing committed
+// entries so only still-unaccepted entries stay in the WAL.
 func (b *Bridge) drainReceiveWAL(account string) {
 	if b == nil {
 		return
 	}
-	path := b.receiveWALPath()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
-		}
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
+	b.drainReceiveWALLocked(account)
+}
+
+func (b *Bridge) retainMemoryWALNotificationsLocked(account string, batch []daemonReceiveNotification) {
+	if b == nil || len(batch) == 0 {
 		return
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		_ = os.Remove(path)
-		return
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	replayed := 0
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	nowMS := now().UnixMilli()
+	normalized := normalizeSignalAddress(account)
+	for _, item := range batch {
+		line := bytes.TrimSpace(item.Line)
 		if len(line) == 0 {
 			continue
 		}
-		var record signalReceiveRecoveryRecord
-		if err := json.Unmarshal(line, &record); err != nil {
-			continue
+		b.walMemory = append(b.walMemory, signalReceiveRecoveryRecord{
+			TimestampMS:      nowMS,
+			Account:          normalized,
+			Reason:           "wal",
+			AttachmentErrors: maps.Clone(item.AttachmentErrors),
+			Raw:              string(line),
+		})
+	}
+}
+
+func (b *Bridge) drainReceiveWALLocked(account string) {
+	type walEntry struct {
+		record     signalReceiveRecoveryRecord
+		fromMemory bool
+	}
+	path := b.receiveWALPath()
+	var entries []walEntry
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			b.walRetained.Store(true)
+			b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
+			return
 		}
+	} else if len(bytes.TrimSpace(raw)) == 0 {
+		_ = os.Remove(path)
+	} else {
+		lines, scanErr := readNDJSONLines(raw)
+		if scanErr != nil {
+			b.walRetained.Store(true)
+			b.logger.Debug().Err(scanErr).Msg("Failed to read Signal receive WAL lines")
+			return
+		}
+		for _, line := range lines {
+			var record signalReceiveRecoveryRecord
+			if err := json.Unmarshal(line, &record); err != nil {
+				continue
+			}
+			entries = append(entries, walEntry{record: record})
+		}
+	}
+	if len(b.walMemory) > 0 {
+		for _, record := range b.walMemory {
+			entries = append(entries, walEntry{record: record, fromMemory: true})
+		}
+		b.walMemory = nil
+	}
+	if len(entries) == 0 {
+		b.walRetained.Store(false)
+		return
+	}
+	rawLines := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		rawLines = append(rawLines, entry.record.Raw)
+	}
+	batchFailures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
+	retained := make([]signalReceiveRecoveryRecord, 0)
+	retainedMem := make([]signalReceiveRecoveryRecord, 0)
+	replayed := 0
+	for _, entry := range entries {
+		record := entry.record
+		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
-		if _, err := b.processReceiveLine(replayAccount, []byte(record.Raw), true); err != nil {
+		failures := batchFailures
+		if len(record.AttachmentErrors) > 0 {
+			failures = make(attachmentDownloadFailures, len(batchFailures)+len(record.AttachmentErrors))
+			maps.Copy(failures, batchFailures)
+			maps.Copy(failures, record.AttachmentErrors)
+		}
+		if _, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), true, failures); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
+		}
+		if b.shouldPreserveWAL(rejectBefore) {
+			if len(record.AttachmentErrors) == 0 && len(failures) > 0 {
+				if _, env, parseErr := ParseReceiveEnvelope(replayAccount, []byte(record.Raw)); parseErr == nil {
+					if matched := failures.forEnvelope(&env); len(matched) > 0 {
+						record.AttachmentErrors = matched
+					}
+				}
+			}
+			retained = append(retained, record)
+			if entry.fromMemory {
+				retainedMem = append(retainedMem, record)
+			}
 		}
 		replayed++
 	}
-	_ = os.Remove(path)
+	if len(retained) > 0 {
+		if err := rewriteReceiveWALRecordsLocked(path, retained); err != nil {
+			b.logger.Warn().Err(err).Msg("Failed to checkpoint retained Signal WAL records — keeping memory-only records")
+			b.walMemory = retainedMem
+		}
+		b.walRetained.Store(true)
+	} else {
+		_ = os.Remove(path)
+		b.walMemory = nil
+		b.walRetained.Store(false)
+	}
 	if replayed > 0 {
-		b.logger.Info().Int("replayed", replayed).Msg("Drained Signal receive WAL after restart")
+		b.logger.Info().Int("replayed", replayed).Int("retained", len(retained)).Msg("Drained Signal receive WAL")
 	}
 }
 
 func (b *Bridge) processReceiveLine(account string, rawLine []byte, allowRecovery bool) (bool, error) {
+	return b.processReceiveLineWithFailures(account, rawLine, allowRecovery, nil)
+}
+
+// processReceiveLineWithFailures is processReceiveLine for a line from a live
+// receive call, whose output also reported the attachment downloads that
+// failed while signal-cli handled its envelopes.
+func (b *Bridge) processReceiveLineWithFailures(
+	account string,
+	rawLine []byte,
+	allowRecovery bool,
+	failures attachmentDownloadFailures,
+) (bool, error) {
+	return b.processReceiveLineWithOptions(account, rawLine, allowRecovery, failures, nil)
+}
+
+func (b *Bridge) processReceiveLineWithOptions(
+	account string,
+	rawLine []byte,
+	allowRecovery bool,
+	failures attachmentDownloadFailures,
+	liveDaemon SignalDaemon,
+) (bool, error) {
 	line := bytes.TrimSpace(rawLine)
 	if len(line) == 0 {
 		return true, nil
@@ -2238,7 +2531,21 @@ func (b *Bridge) processReceiveLine(account string, rawLine []byte, allowRecover
 	if env.SyncMessage != nil {
 		resolvedDestination = b.resolveContactAddressAtCapture(signalSentTarget(env.SyncMessage.SentMessage))
 	}
-	b.observeIngress(payloadAccount, line, resolvedSource, resolvedDestination)
+	attachmentErrors := failures.forEnvelope(&env)
+	for attachmentID, cause := range attachmentErrors {
+		b.logger.Warn().
+			Str("attachment_id", attachmentID).
+			Int64("envelope_timestamp", env.Timestamp).
+			Str("cause", cause).
+			Msg("signal-cli failed to download a Signal attachment while receiving it; it will not retry, so the attachment stays unavailable until restored by hand")
+	}
+	b.observeIngress(IngressLine{
+		Account:             payloadAccount,
+		Line:                line,
+		ResolvedSource:      resolvedSource,
+		ResolvedDestination: resolvedDestination,
+		AttachmentErrors:    attachmentErrors,
+	})
 	if reason := signalEnvelopeRecoveryReason(&env); reason != "" {
 		if allowRecovery {
 			b.recordReceiveRecoveryIssue(payloadAccount, line, reason, nil)
@@ -2257,7 +2564,7 @@ func (b *Bridge) processReceiveLine(account string, rawLine []byte, allowRecover
 		}
 	}
 	if env.DataMessage != nil {
-		if err := b.handleDataMessage(payloadAccount, &env); err != nil {
+		if err := b.handleDataMessageWithDaemon(payloadAccount, &env, liveDaemon); err != nil {
 			if allowRecovery {
 				b.recordReceiveRecoveryIssue(payloadAccount, line, "handle_data_message_failed", err)
 			}
@@ -2366,34 +2673,30 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 		return
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	lines, readErr := readNDJSONLines(raw)
+	if readErr != nil {
+		b.logger.Debug().Err(readErr).Msg("Failed to scan Signal receive recovery queue")
+		return
+	}
 	remaining := make([][]byte, 0)
 	recovered := 0
-	for scanner.Scan() {
-		recordLine := bytes.TrimSpace(scanner.Bytes())
-		if len(recordLine) == 0 {
-			continue
-		}
+	for _, recordLine := range lines {
 		var record signalReceiveRecoveryRecord
 		if err := json.Unmarshal(recordLine, &record); err != nil {
 			remaining = append(remaining, append([]byte(nil), recordLine...))
 			continue
 		}
+		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
-		resolved, err := b.processReceiveLine(replayAccount, []byte(record.Raw), false)
+		resolved, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), false, record.AttachmentErrors)
 		if err != nil {
 			b.logger.Debug().Err(err).Str("reason", record.Reason).Msg("Failed to replay Signal recovery payload")
 		}
-		if resolved {
+		if resolved && !b.shouldPreserveWAL(rejectBefore) {
 			recovered++
 			continue
 		}
 		remaining = append(remaining, append([]byte(nil), recordLine...))
-	}
-	if err := scanner.Err(); err != nil {
-		b.logger.Debug().Err(err).Msg("Failed to scan Signal receive recovery queue")
-		return
 	}
 	if err := rewriteRecoveryQueue(path, remaining); err != nil {
 		b.logger.Warn().Err(err).Msg("Failed to rewrite Signal receive recovery queue")
@@ -2401,6 +2704,23 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 	}
 	if recovered > 0 {
 		b.logger.Debug().Int("recovered", recovered).Msg("Replayed Signal recovery payloads")
+	}
+}
+
+func readNDJSONLines(raw []byte) ([][]byte, error) {
+	reader := bufio.NewReaderSize(bytes.NewReader(raw), 64*1024)
+	var lines [][]byte
+	for {
+		line, err := reader.ReadBytes('\n')
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			lines = append(lines, trimmed)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return lines, nil
+			}
+			return lines, err
+		}
 	}
 }
 
@@ -2449,14 +2769,12 @@ func (b *Bridge) receiveRecoveryStatus() *ReceiveRecoveryStatus {
 	if err != nil {
 		return nil
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	lines, err := readNDJSONLines(raw)
+	if err != nil {
+		return nil
+	}
 	status := &ReceiveRecoveryStatus{}
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+	for _, line := range lines {
 		status.PendingCount++
 		var record signalReceiveRecoveryRecord
 		if err := json.Unmarshal(line, &record); err != nil {
@@ -2533,12 +2851,17 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 	if env.TypingMessage.GroupInfo != nil {
 		groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
 	}
+	groupID = firstNonEmpty(groupID, env.TypingMessage.GroupID)
 	conversationID := signalConversationID(source, groupID)
 	typing := strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started")
 	b.callbacks.OnTypingChange(conversationID, firstNonEmpty(strings.TrimSpace(env.SourceName), source), source, typing)
 }
 
 func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
+	return b.handleDataMessageWithDaemon(account, env, nil)
+}
+
+func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope, liveDaemon SignalDaemon) error {
 	if env == nil || env.DataMessage == nil {
 		return nil
 	}
@@ -2635,10 +2958,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
-	if len(env.DataMessage.Attachments) > 0 {
-		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
-		msg.MediaID = encodeSignalAttachmentRef(env.DataMessage.Attachments[0].ID)
-	}
+	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
@@ -2651,6 +2971,17 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
+		timestamp > 0 && source != "" && !bridge.IsReadReceiptPlaceholderBody(msg.Body) {
+		b.callbacks.OnReadReceiptCandidate(bridge.ReadReceiptCandidate{
+			Platform:             "signal",
+			RemoteConversationID: conversationID,
+			RemoteMessageID:      sourceID,
+			SenderID:             source,
+			TimestampMS:          timestamp,
+			Client:               liveDaemon,
+		})
+	}
 	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
@@ -2688,7 +3019,8 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account)
+	editedMS := cmp.Or(env.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editedMS, source, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -2745,6 +3077,9 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 
 	existingMsg := b.matchLocalOutgoingMessage(conversationID, body, timestamp)
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
+	if existingMsg == nil && timestamp > 0 {
+		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
+	}
 	messageTimestamp := timestamp
 	replyToID := signalQuoteReplyID(conversationID, sent.Quote)
 	if existingMsg != nil {
@@ -2808,18 +3143,15 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		SourcePlatform: "signal",
 		SourceID:       strings.TrimPrefix(messageID, "signal:"),
 	}
-	if len(sent.Attachments) > 0 {
-		if existingMsg != nil {
-			cleanupLocalSignalAttachment(existingMsg.MediaID)
-		}
-		msg.MimeType = strings.TrimSpace(sent.Attachments[0].ContentType)
-		msg.MediaID = encodeSignalAttachmentRef(sent.Attachments[0].ID)
-	}
+	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
+	}
+	if len(sent.Attachments) > 0 {
+		b.cleanupReplacedSignalAttachment(existingMsg)
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
@@ -2859,7 +3191,11 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	if sent.EditMessage.DataMessage == nil {
+		return nil
+	}
+	editedMS := cmp.Or(sent.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -2918,11 +3254,11 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversation(convo)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedMS int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	targetMessage, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor))
+	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), true)
 	if err != nil {
 		return err
 	}
@@ -2931,6 +3267,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 	}
 	updated := *targetMessage
 	updated.Body = dataMessage.displayBody()
+	updated.Edited = true
 	updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
 	if replyToID := signalQuoteReplyID(conversationID, dataMessage.Quote); replyToID != "" {
 		updated.ReplyToID = replyToID
@@ -2939,7 +3276,10 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
 		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
 	}
-	if err := b.store.UpsertMessage(&updated); err != nil {
+	// The next edit names the message by this time. A guess at the nearest
+	// message doesn't keep it: the message the edit names may not be stored yet.
+	err = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)
+	if err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -2987,6 +3327,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 		TimestampMS:    timestamp,
 		Status:         firstNonEmpty(strings.TrimSpace(args.Status), "received"),
 		IsFromMe:       args.IsFromMe,
+		Edited:         true,
 		MentionsMe:     signalMentionsMe(args.DataMessage.Mentions, args.Account),
 		ReplyToID:      strings.TrimSpace(args.ReplyToID),
 		SourcePlatform: "signal",
@@ -3045,9 +3386,10 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
 	target.ReplyToID = firstNonEmpty(strings.TrimSpace(placeholder.ReplyToID), strings.TrimSpace(target.ReplyToID))
-	if placeholder.MentionsMe {
-		target.MentionsMe = true
+	if placeholder.Edited {
+		target.Edited = true
 	}
+	target.MentionsMe = placeholder.MentionsMe // the edited text's, like Body
 	if strings.TrimSpace(target.MediaID) == "" {
 		target.MediaID = strings.TrimSpace(placeholder.MediaID)
 	}
@@ -3078,15 +3420,10 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	nextReactions, changed, err := updateStoredReactions(targetMessage.Reactions, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	targetMessage.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(targetMessage.MessageID, nextReactions); err != nil {
+	changed, err := b.store.UpdateMessageReactions(targetMessage.MessageID, func(stored string) (string, bool, error) {
+		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+	})
+	if err != nil || !changed {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3095,32 +3432,58 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	return nil
 }
 
+// findReactionTarget doesn't use edit times. A reaction can arrive before the
+// edit it names and go to the author's nearest message; its removal, after the
+// edit, would then go to the edited message and leave the reaction behind.
 func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReaction, account string) (*db.Message, error) {
 	targetTimestamp := signalReactionTargetTimestamp(reaction)
 	if reaction == nil || targetTimestamp == 0 {
 		return nil, nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	return b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor)
+	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)
+	return target, err
 }
 
-func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string) (*db.Message, error) {
+// signalTargetMatch says how findTimestampTarget found a message.
+type signalTargetMatch int
+
+const (
+	signalTargetSent   signalTargetMatch = iota // sent at the named time
+	signalTargetEdited                          // edited at the named time
+	signalTargetNearby                          // the author's nearest message, a guess
+)
+
+// findTimestampTarget returns the message that an edit or a reaction names by
+// targetTimestamp: the author's message sent then, else, with useEditTimes, the
+// author's message edited then, else the author's nearest message. A payload
+// that names no author can't use edit times, which could be anyone's in a group.
+func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
-		return nil, nil
+		return nil, signalTargetNearby, nil
 	}
 	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
 	if err != nil {
-		return nil, err
+		return nil, signalTargetNearby, err
 	}
 	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
-		return target, nil
+		return target, signalTargetSent, nil
+	}
+	if useEditTimes && targetAuthor != "" {
+		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
+		if err != nil {
+			return nil, signalTargetNearby, err
+		}
+		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp); target != nil {
+			return target, signalTargetEdited, nil
+		}
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
 	if err != nil {
-		return nil, err
+		return nil, signalTargetNearby, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), nil
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), signalTargetNearby, nil
 }
 
 func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {
@@ -3239,25 +3602,28 @@ func (b *Bridge) usableAccount() (string, error) {
 	return account, nil
 }
 
+func matchProbedAccount(accounts []string, expected string) string {
+	if expected = normalizeSignalAddress(expected); expected != "" {
+		for _, account := range accounts {
+			if addressesMatch(account, expected) {
+				return account
+			}
+		}
+		return ""
+	}
+	if len(accounts) > 0 {
+		return accounts[0]
+	}
+	return ""
+}
+
 func (b *Bridge) probeAccount(ctx context.Context, expected string) (string, error) {
-	b.commandMu.Lock()
 	output, err := runSignalCLI(ctx, b.configDir, "--output", "json", "listAccounts")
-	b.commandMu.Unlock()
 	accounts := parseSignalAccounts(output)
 	if err != nil && len(accounts) == 0 {
 		return "", commandError("list Signal accounts", err, output)
 	}
-	if expected = normalizeSignalAddress(expected); expected != "" {
-		for _, account := range accounts {
-			if addressesMatch(account, expected) {
-				return account, nil
-			}
-		}
-	}
-	if len(accounts) > 0 {
-		return accounts[0], nil
-	}
-	return "", nil
+	return matchProbedAccount(accounts, expected), nil
 }
 
 func (b *Bridge) groupName(groupID string) string {
@@ -3271,42 +3637,53 @@ func (b *Bridge) groupName(groupID string) string {
 	if name != "" {
 		return name
 	}
-	b.refreshGroupNames()
+	b.refreshGroupNames("")
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return strings.TrimSpace(b.groupNames[groupID])
 }
 
-func (b *Bridge) refreshGroupNames() {
-	if b == nil || b.store == nil {
-		return
+func (b *Bridge) refreshGroupNames(account string) {
+	_ = b.refreshGroupNamesContext(context.Background(), account)
+}
+
+func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) error {
+	if b == nil || b.store == nil || b.activeDaemon() == nil {
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, "listGroups")
-	b.commandMu.Unlock()
+	if account = normalizeSignalAddress(account); account == "" {
+		account, _ = b.usableAccount()
+	}
+	if account == "" {
+		return nil
+	}
+	output, errData, err, _ := b.callDaemonContext(ctx, 5*time.Second, "listGroups", map[string]any{"account": account})
+	if err != nil {
+		cmdErr := commandError("list Signal groups", err, errData)
+		b.logger.Debug().Err(cmdErr).Msg("Failed to refresh Signal groups")
+		return cmdErr
+	}
 	groups := parseSignalGroups(output)
-	if err != nil && len(groups) == 0 {
-		b.logger.Debug().Err(commandError("list Signal groups", err, output)).Msg("Failed to refresh Signal groups")
-		return
-	}
-	if len(groups) == 0 {
-		return
-	}
 	b.mu.Lock()
+	if b.groupNames == nil {
+		b.groupNames = map[string]string{}
+	}
 	for id, name := range groups {
 		b.groupNames[id] = name
 	}
+	b.groupsLoaded = true
 	b.mu.Unlock()
+	if len(groups) == 0 {
+		return nil
+	}
 
 	count, err := b.store.ConversationCount("signal")
 	if err != nil || count == 0 {
-		return
+		return nil
 	}
 	conversations, err := b.store.ListConversationsByPlatform("signal", count)
 	if err != nil {
-		return
+		return nil
 	}
 	changed := false
 	for _, convo := range conversations {
@@ -3328,6 +3705,7 @@ func (b *Bridge) refreshGroupNames() {
 	if changed && b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
 	}
+	return nil
 }
 
 func (b *Bridge) resolveContactAddress(value string) string {
@@ -3344,7 +3722,7 @@ func (b *Bridge) resolveContactAddress(value string) string {
 	if resolved != "" {
 		return resolved
 	}
-	b.refreshContacts()
+	b.refreshContacts("")
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if resolved = normalizeSignalAddress(b.contactByACI[value]); resolved != "" {
@@ -3355,8 +3733,8 @@ func (b *Bridge) resolveContactAddress(value string) string {
 
 // resolveContactAddressAtCapture resolves only from the already-loaded contact
 // cache. Unlike resolveContactAddress, it must not refresh contacts: capture is
-// on the durable tee boundary, where running signal-cli or mutating legacy
-// state would make observation change receive behavior.
+// on the durable tee boundary, where running signal-cli or mutating state
+// would make observation change receive behavior.
 func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 	value = normalizeSignalAddress(value)
 	if value == "" {
@@ -3371,24 +3749,42 @@ func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 	return resolved
 }
 
-func (b *Bridge) refreshContacts() {
-	if b == nil {
-		return
+func (b *Bridge) refreshContacts(account string) {
+	_ = b.refreshContactsContext(context.Background(), account)
+}
+
+func (b *Bridge) refreshContactsContext(ctx context.Context, account string) error {
+	if b == nil || b.activeDaemon() == nil {
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, "listContacts")
-	b.commandMu.Unlock()
+	if account = normalizeSignalAddress(account); account == "" {
+		account, _ = b.usableAccount()
+	}
+	if account == "" {
+		return nil
+	}
+	output, errData, err, _ := b.callDaemonContext(ctx, 5*time.Second, "listContacts", map[string]any{"account": account})
+	if err != nil {
+		cmdErr := commandError("list Signal contacts", err, errData)
+		b.logger.Debug().Err(cmdErr).Msg("Failed to refresh Signal contacts")
+		return cmdErr
+	}
+	b.applyContactsOutput(output)
+	b.mu.Lock()
+	b.contactsLoaded = true
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *Bridge) applyContactsOutput(output []byte) {
 	contacts := parseSignalContacts(output)
-	if err != nil && len(contacts) == 0 {
-		b.logger.Debug().Err(commandError("list Signal contacts", err, output)).Msg("Failed to refresh Signal contacts")
-		return
-	}
 	if len(contacts) == 0 {
 		return
 	}
 	b.mu.Lock()
+	if b.contactByACI == nil {
+		b.contactByACI = map[string]string{}
+	}
 	for aci, number := range contacts {
 		b.contactByACI[aci] = number
 	}
@@ -3447,23 +3843,55 @@ func decodedSignalAccounts(raw []byte) []string {
 		accounts = append(accounts, account)
 	}
 
-	var list []signalAccount
-	if err := json.Unmarshal(raw, &list); err == nil {
-		for _, item := range list {
-			appendAccount(item.Number)
+	// The buffer comes from CombinedOutput, so signal-cli's stderr is mixed in
+	// with its --output=json payload. A whole-buffer decode is therefore only
+	// the happy path: any WARN line ahead of the JSON makes it fail. Try the
+	// whole buffer first (cheapest, and correct when signal-cli was quiet),
+	// then each line on its own -- the same noise-tolerant convention
+	// decodeSignalSendJSON already uses on the send path.
+	for _, chunk := range append([][]byte{raw}, jsonCandidateLines(raw)...) {
+		var list []signalAccount
+		if err := json.Unmarshal(chunk, &list); err == nil {
+			for _, item := range list {
+				appendAccount(item.Number)
+			}
 		}
-	}
 
-	var wrapped struct {
-		Accounts []signalAccount `json:"accounts"`
-	}
-	if err := json.Unmarshal(raw, &wrapped); err == nil {
-		for _, item := range wrapped.Accounts {
-			appendAccount(item.Number)
+		var wrapped struct {
+			Accounts []signalAccount `json:"accounts"`
+		}
+		if err := json.Unmarshal(chunk, &wrapped); err == nil {
+			for _, item := range wrapped.Accounts {
+				appendAccount(item.Number)
+			}
+		}
+		if len(accounts) > 0 {
+			break
 		}
 	}
 
 	return accounts
+}
+
+// jsonCandidateLines returns the lines of raw that could be a JSON array or
+// object, so a decoder can retry them individually when the whole buffer is
+// not valid JSON. signal-cli prints one JSON document per line, so a line is
+// the right unit.
+func jsonCandidateLines(raw []byte) [][]byte {
+	var out [][]byte
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] != '[' && line[0] != '{' {
+			continue
+		}
+		out = append(out, append([]byte(nil), line...))
+	}
+	return out
 }
 
 func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, error) {
@@ -3567,6 +3995,20 @@ func reactionActorIndex(actors []string, actorID string) int {
 
 func parseSignalGroups(raw []byte) map[string]string {
 	groups := map[string]string{}
+	if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("[")) {
+		var items []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(trimmed, &items) == nil {
+			for _, item := range items {
+				if id, name := strings.TrimSpace(item.ID), strings.TrimSpace(item.Name); id != "" && name != "" {
+					groups[id] = name
+				}
+			}
+			return groups
+		}
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -3595,6 +4037,20 @@ func parseSignalGroups(raw []byte) map[string]string {
 
 func parseSignalContacts(raw []byte) map[string]string {
 	contacts := map[string]string{}
+	if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("[")) {
+		var items []struct {
+			Number string `json:"number"`
+			UUID   string `json:"uuid"`
+		}
+		if json.Unmarshal(trimmed, &items) == nil {
+			for _, item := range items {
+				if aci, number := normalizeSignalAddress(item.UUID), normalizeSignalAddress(item.Number); aci != "" && number != "" {
+					contacts[aci] = number
+				}
+			}
+			return contacts
+		}
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -3712,26 +4168,24 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if b == nil || b.store == nil {
 		return nil
 	}
-	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
-	if err != nil {
-		return nil
-	}
 	// Exact identity first: web-sent media rows persist the transport timestamp
 	// as their MessageID ("signal:<ts>"), and a SentMessage sync transcript
 	// carries that same sender timestamp — a deterministic match, stronger than
 	// the body+drift heuristic below and immune to caption/placeholder drift.
 	// Without this, every web-sent media message duplicates on history sync.
+	// It's looked up directly, so a transcript replayed after newer messages
+	// still finds its message and the photo kept for it.
 	timestampID := "signal:" + strconv.FormatInt(timestamp, 10)
-	for _, msg := range msgs {
-		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
-			continue
-		}
-		if msg.MessageID == timestampID {
-			return msg
-		}
+	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
+		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" {
+		return exact
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
+		return nil
+	}
+	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
+	if err != nil {
 		return nil
 	}
 	var nearestDriftMS int64 = -1
@@ -4093,6 +4547,44 @@ func signalAttachmentPlaceholder(attachments []signalAttachment) string {
 const signalAttachmentPrefix = "signalatt:"
 const signalLocalAttachmentPrefix = "signallocal:"
 
+// setSignalAttachment points msg at the first attachment. signal-cli downloads
+// an attachment once, while receiving it. If its file is missing, or shorter
+// than Signal says, a copy that the stored message already names, other than
+// one of signal-cli's own, stays in use while that copy's file is there.
+// Without a size from Signal, a file that isn't empty counts, as before.
+func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []signalAttachment) {
+	if len(attachments) == 0 {
+		return
+	}
+	want := int64(1)
+	if size := attachments[0].Size; size != nil && *size > 0 {
+		want = *size
+	}
+	if stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&
+		!signalAttachmentHas(b.configDir, attachments[0].ID, want) && signalMediaFileThere(stored.MediaID) {
+		msg.MimeType, msg.MediaID = stored.MimeType, stored.MediaID
+		return
+	}
+	msg.MimeType = strings.TrimSpace(attachments[0].ContentType)
+	msg.MediaID = encodeSignalAttachmentRef(attachments[0].ID)
+}
+
+// signalMediaFileThere says whether a stored reference may still have its
+// file. A local file that is missing, empty or not a regular file counts as
+// gone, as does no reference. Other references, and a file that can't be
+// checked, are kept, as before.
+func signalMediaFileThere(mediaID string) bool {
+	if strings.TrimSpace(mediaID) == "" {
+		return false
+	}
+	path, err := decodeSignalLocalAttachmentRef(mediaID)
+	if err != nil {
+		return true
+	}
+	info, err := os.Stat(path)
+	return !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))
+}
+
 func encodeSignalAttachmentRef(id string) string {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -4209,28 +4701,93 @@ func (b *Bridge) DownloadMediaRef(
 	}
 }
 
+const maxConcurrentSignalAttachmentDownloads = 4
+
+func (b *Bridge) acquireAttachmentDownloadSlot(timeout time.Duration) (func(), error) {
+	b.attachmentSemOnce.Do(func() {
+		b.attachmentSem = make(chan struct{}, maxConcurrentSignalAttachmentDownloads)
+	})
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case b.attachmentSem <- struct{}{}:
+		return func() { <-b.attachmentSem }, nil
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
+	}
+}
+
+func (b *Bridge) readStoredLocalAttachment(attachmentID string) ([]byte, bool) {
+	if b == nil || strings.TrimSpace(b.configDir) == "" {
+		return nil, false
+	}
+	attachmentID = strings.TrimSpace(attachmentID)
+	if attachmentID == "" {
+		return nil, false
+	}
+	attachmentsDir := filepath.Join(b.configDir, "attachments")
+	for _, candidate := range []string{attachmentID, sanitizeSignalAttachmentID(attachmentID)} {
+		base := filepath.Base(candidate)
+		if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
+			continue
+		}
+		fullPath := filepath.Join(attachmentsDir, base)
+		info, err := os.Stat(fullPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		data, readErr := os.ReadFile(fullPath)
+		if readErr == nil {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
 // downloadSignalAttachment is the store-free signal-cli getAttachment core
 // shared by the legacy db.Message downloader and the ref-shaped M4b path.
 func (b *Bridge) downloadSignalAttachment(
 	account, attachmentID, target string,
 	isGroup bool,
 ) ([]byte, error) {
-	args := []string{"-a", account, "getAttachment", "--id", attachmentID}
-	if isGroup {
-		args = append(args, "--group-id", target)
-	} else {
-		args = append(args, "--recipient", target)
+	if b.activeDaemon() == nil {
+		if data, ok := b.readStoredLocalAttachment(attachmentID); ok {
+			return data, nil
+		}
+		return nil, commandError("download Signal attachment", errSignalDaemonNotRunning, nil)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	defer cancel()
-	b.commandMu.Lock()
-	output, err := runSignalCLI(ctx, b.configDir, args...)
-	b.commandMu.Unlock()
-	if err != nil {
-		return nil, commandError("download Signal attachment", err, output)
+	release, slotErr := b.acquireAttachmentDownloadSlot(sendTimeout)
+	if slotErr != nil {
+		return nil, commandError("download Signal attachment", slotErr, nil)
 	}
-	payload := strings.TrimSpace(string(output))
+	defer release()
+
+	params := map[string]any{
+		"account": account,
+		"id":      attachmentID,
+	}
+	if isGroup {
+		params["groupId"] = target
+	} else {
+		params["recipient"] = target
+	}
+
+	result, errData, err, _ := b.callDaemon(sendTimeout, "getAttachment", params)
+	if err != nil {
+		failure := commandError("download Signal attachment", err, errData)
+		if isSignalAttachmentNotStored(errData) || isSignalAttachmentNotStored([]byte(err.Error())) {
+			return nil, fmt.Errorf("%w: %w", ErrAttachmentNotStored, failure)
+		}
+		return nil, failure
+	}
+	var rpcPayload struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(result, &rpcPayload); err != nil {
+		return nil, fmt.Errorf("read Signal attachment: %w", err)
+	}
+	payload := strings.TrimSpace(rpcPayload.Data)
 	if payload == "" {
 		return nil, errors.New("signal attachment is empty")
 	}
@@ -4244,49 +4801,31 @@ func (b *Bridge) downloadSignalAttachment(
 	return data, nil
 }
 
-func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
+func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, error) {
 	replyToID = strings.TrimSpace(replyToID)
 	if replyToID == "" {
-		return nil, nil
+		return signalQuoteSpec{}, nil
 	}
 	if b == nil || b.store == nil {
-		return nil, nil
+		return signalQuoteSpec{}, nil
 	}
 	target, err := b.store.GetMessageByID(replyToID)
 	if err != nil {
-		return nil, fmt.Errorf("load Signal reply target: %w", err)
+		return signalQuoteSpec{}, fmt.Errorf("load Signal reply target: %w", err)
+	}
+	if target == nil && !strings.HasPrefix(replyToID, "signal:") {
+		target, err = b.store.GetMessageByID("signal:" + replyToID)
+		if err != nil {
+			return signalQuoteSpec{}, fmt.Errorf("load Signal reply target: %w", err)
+		}
 	}
 	if target == nil || target.SourcePlatform != "signal" {
-		return nil, errors.New("signal reply target not found")
+		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
 	if target.TimestampMS == 0 {
-		return nil, errors.New("signal reply target timestamp is unavailable")
+		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
-	author := normalizeSignalAddress(target.SenderNumber)
-	if target.IsFromMe || addressesMatch(author, account) || author == "" {
-		author = account
-	} else {
-		author = b.resolveContactAddress(author)
-	}
-	if author == "" {
-		return nil, errors.New("signal reply target author is unavailable")
-	}
-	quoteBody := strings.TrimSpace(target.Body)
-	if quoteBody == "" && target.MediaID != "" {
-		quoteBody = signalAttachmentPlaceholder([]signalAttachment{{ContentType: target.MimeType}})
-	}
-	if quoteBody == "" {
-		quoteBody = "Attachment"
-	}
-	return []string{
-		"--quote-timestamp", strconv.FormatInt(target.TimestampMS, 10),
-		"--quote-author", author,
-		"--quote-message", quoteBody,
-	}, nil
-}
-
-func (b *Bridge) writeLocalAttachment(data []byte, filename string) (string, error) {
-	return b.writeLocalAttachmentReader(bytes.NewReader(data), int64(len(data)), filename)
+	return resolveQuoteSpec(legacyReplyTarget(target), account, b.resolveContactAddress)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {
@@ -4296,23 +4835,29 @@ func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filen
 	if size <= 0 {
 		return "", errors.New("Signal attachment size must be positive")
 	}
-	cacheDir := filepath.Join(b.configDir, "outgoing-attachments")
+	cacheDir := filepath.Join(b.configDir, signalOutgoingAttachmentDir)
 	if err := os.MkdirAll(cacheDir, 0700); err != nil {
 		return "", fmt.Errorf("create Signal attachment cache: %w", err)
 	}
-	pattern := "signal-*"
-	if ext := strings.TrimSpace(filepath.Ext(filename)); ext != "" {
-		pattern += ext
-	}
-	file, err := os.CreateTemp(cacheDir, pattern)
+	// signal-cli names an attachment after its file's base name, and
+	// recipients see that name. Stage the file under the sender's filename
+	// inside a directory of its own, so the name survives and two sends of
+	// the same name never collide.
+	sendDir, err := os.MkdirTemp(cacheDir, signalSendDirPrefix+"*")
 	if err != nil {
+		return "", fmt.Errorf("create Signal attachment temp dir: %w", err)
+	}
+	path := filepath.Join(sendDir, signalAttachmentFilename(filename))
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		_ = os.RemoveAll(sendDir)
 		return "", fmt.Errorf("create Signal attachment temp file: %w", err)
 	}
 	remove := true
 	defer func() {
 		_ = file.Close()
 		if remove {
-			_ = os.Remove(file.Name())
+			_ = os.RemoveAll(sendDir)
 		}
 	}()
 	written, err := io.Copy(file, io.LimitReader(content, size+1))
@@ -4326,19 +4871,130 @@ func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filen
 		return "", fmt.Errorf("Signal attachment ended at %d bytes; expected %d", written, size)
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(file.Name())
 		return "", fmt.Errorf("close Signal attachment temp file: %w", err)
 	}
 	remove = false
-	return file.Name(), nil
+	return path, nil
 }
 
-func cleanupLocalSignalAttachment(mediaID string) {
-	path, err := decodeSignalLocalAttachmentRef(mediaID)
-	if err != nil || path == "" {
+const (
+	// signalOutgoingAttachmentDir, under the Signal config dir, holds the
+	// attachments staged for signal-cli sends.
+	signalOutgoingAttachmentDir = "outgoing-attachments"
+	// signalSendDirPrefix names the per-send directory each staged
+	// attachment sits in.
+	signalSendDirPrefix = "signal-"
+	// signalAttachmentFallbackName stands in for a filename with no usable
+	// base name.
+	signalAttachmentFallbackName = "attachment"
+	// maxSignalAttachmentNameBytes is NAME_MAX on Linux file systems such as
+	// ext4, which count bytes. APFS allows 255 characters, so a 255-byte cap
+	// fits both. The outbox allows 512-byte filenames.
+	maxSignalAttachmentNameBytes = 255
+)
+
+// signalAttachmentFilename reduces a caller's filename to the base name the
+// staged file gets: the last element after either path separator, without
+// control characters or surrounding space, capped at the file system's name
+// limit with its extension kept. A name with nothing usable left, such as
+// "", "..", or "dir/", becomes "attachment".
+func signalAttachmentFilename(filename string) string {
+	if i := strings.LastIndexAny(filename, `/\`); i >= 0 {
+		filename = filename[i+1:]
+	}
+	filename = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, filename)
+	filename = strings.TrimSpace(filename)
+	if filename == "" || filename == "." || filename == ".." {
+		return signalAttachmentFallbackName
+	}
+	if len(filename) <= maxSignalAttachmentNameBytes {
+		return filename
+	}
+	ext := filepath.Ext(filename)
+	if len(ext) > maxSignalAttachmentNameBytes/4 {
+		ext = ""
+	}
+	stem := filename[:len(filename)-len(ext)]
+	cut := maxSignalAttachmentNameBytes - len(ext)
+	for cut > 0 && !utf8.RuneStart(stem[cut]) {
+		cut--
+	}
+	// A cut can land after a space. Drop it: a name ending in whitespace
+	// reads badly to recipients, and the legacy path's MediaID trims the
+	// path, so it would name a file that does not exist.
+	name := strings.TrimRightFunc(stem[:cut], unicode.IsSpace) + ext
+	if name == "" || name == "." || name == ".." {
+		return signalAttachmentFallbackName
+	}
+	return name
+}
+
+// isSignalSendDir reports whether dir is a per-send staging directory that
+// writeLocalAttachmentReader created.
+func isSignalSendDir(dir string) bool {
+	return strings.HasPrefix(filepath.Base(dir), signalSendDirPrefix) &&
+		filepath.Base(filepath.Dir(dir)) == signalOutgoingAttachmentDir
+}
+
+// removeStagedSignalAttachment removes a send's staged attachment together
+// with its per-send directory.
+func removeStagedSignalAttachment(path string) {
+	if dir := filepath.Dir(path); isSignalSendDir(dir) {
+		_ = os.RemoveAll(dir)
 		return
 	}
 	_ = os.Remove(path)
+}
+
+// cleanupReplacedSignalAttachment removes the copy kept from a send once the
+// saved message names another file. It reads the message back, so a save that
+// didn't happen keeps the copy.
+func (b *Bridge) cleanupReplacedSignalAttachment(previous *db.Message) {
+	if b == nil || b.store == nil || previous == nil || previous.MediaID == "" {
+		return
+	}
+	if stored, err := b.store.GetMessageByID(previous.MessageID); err == nil && stored != nil && stored.MediaID != previous.MediaID {
+		b.cleanupLocalSignalAttachment(previous.MediaID)
+	}
+}
+
+// cleanupLocalSignalAttachment removes the retained copy of a legacy web
+// send once its sync echo serves the attachment from Signal. The path comes
+// from a stored MediaID, which is not always one this bridge staged: the
+// Signal Desktop importer stores signallocal: references to Signal Desktop's
+// own attachment files, and its rows can match a sync echo. So only a file
+// this bridge staged is removed: one directly in outgoing-attachments (rows
+// written before per-send directories) or one inside a signal-* per-send
+// directory there, whose directory is then removed if it is empty.
+func (b *Bridge) cleanupLocalSignalAttachment(mediaID string) {
+	path, err := decodeSignalLocalAttachmentRef(mediaID)
+	if err != nil || path == "" || b == nil || strings.TrimSpace(b.configDir) == "" {
+		return
+	}
+	cacheDir := filepath.Join(b.configDir, signalOutgoingAttachmentDir)
+	rel, err := filepath.Rel(cacheDir, filepath.Clean(path))
+	if err != nil {
+		return
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return
+		}
+	}
+	switch {
+	case len(parts) == 1:
+		_ = os.Remove(filepath.Join(cacheDir, parts[0]))
+	case len(parts) == 2 && strings.HasPrefix(parts[0], signalSendDirPrefix):
+		sendDir := filepath.Join(cacheDir, parts[0])
+		_ = os.Remove(filepath.Join(sendDir, parts[1]))
+		_ = os.Remove(sendDir) // non-recursive: only once it is empty
+	}
 }
 
 func sanitizeSignalOutput(line string) string {
@@ -4455,9 +5111,7 @@ func cleanSignalCommandOutput(err error, output []byte) string {
 
 func isSignalAccountInvalid(err error, output []byte) bool {
 	text := strings.ToLower(cleanSignalCommandOutput(err, output))
-	return strings.Contains(text, "not registered") ||
-		strings.Contains(text, "authorization failed") ||
-		strings.Contains(text, "invalid account")
+	return hasSignalSendAccountInvalidPhrase(text) || strings.Contains(text, "not registered")
 }
 
 // isSignalSendAccountInvalid is the send-context subset of isSignalAccountInvalid:
@@ -4465,14 +5119,19 @@ func isSignalAccountInvalid(err error, output []byte) bool {
 // omits "not registered", which a send commonly reports for an unregistered
 // *recipient*. Keep this list a strict subset of isSignalAccountInvalid.
 func isSignalSendAccountInvalid(err error, output []byte) bool {
-	text := strings.ToLower(cleanSignalCommandOutput(err, output))
+	return hasSignalSendAccountInvalidPhrase(strings.ToLower(cleanSignalCommandOutput(err, output)))
+}
+
+func hasSignalSendAccountInvalidPhrase(text string) bool {
 	return strings.Contains(text, "authorization failed") ||
-		strings.Contains(text, "invalid account")
+		strings.Contains(text, "invalid account") ||
+		strings.Contains(text, "specified account does not exist") ||
+		strings.Contains(text, "method requires valid account parameter")
 }
 
 func signalReceivePoisonFingerprint(err error, output []byte) string {
 	text := strings.ToLower(cleanSignalCommandOutput(err, output))
-	text = strings.NewReplacer(`"`, "", `'`, "").Replace(text)
+	text = strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(text)
 	if strings.Contains(text, "getsender") &&
 		strings.Contains(text, "content is null") {
 		return signalGetSenderPoisonFingerprint

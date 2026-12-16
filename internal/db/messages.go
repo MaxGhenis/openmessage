@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -9,14 +10,40 @@ import (
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
-const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model`
+const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
 
 var ErrMessageNotFound = errors.New("message not found")
 
 const (
 	MaxTranscriptBytes      = 64 << 10
 	MaxTranscriptModelBytes = 128
+	sequenceMessageIngest   = "message_ingest"
 )
+
+func currentSequenceTx(tx *sql.Tx, name string) (int64, error) {
+	var val int64
+	err := tx.QueryRow(`SELECT next_value FROM db_sequences WHERE name = ?`, name).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return val, nil
+}
+
+func allocSequenceTx(tx *sql.Tx, name string) (int64, error) {
+	var next int64
+	if err := tx.QueryRow(`
+		INSERT INTO db_sequences (name, next_value)
+		VALUES (?, 1)
+		ON CONFLICT(name) DO UPDATE SET next_value = db_sequences.next_value + 1
+		RETURNING next_value
+	`, name).Scan(&next); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
 
 func (s *Store) UpsertMessage(m *Message) error {
 	tx, err := s.db.Begin()
@@ -25,17 +52,162 @@ func (s *Store) UpsertMessage(m *Message) error {
 	}
 	defer tx.Rollback()
 
-	if err := upsertMessageTx(tx, m); err != nil {
-		return err
-	}
-	body, err := messageSearchBodyTx(tx, m.MessageID)
-	if err != nil {
-		return err
-	}
-	if err := s.syncMessageSearchIndex(tx, m.MessageID, body); err != nil {
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// UpsertArchivedMessage stores a copy read from another app's archive. The
+// archive can add a mention of you to a stored message but never remove one:
+// the live connection may have seen a mention that the archive didn't record,
+// and once a message is edited only the live connection's flag is current.
+func (s *Store) UpsertArchivedMessage(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var mentionsMe, edited bool
+	err = tx.QueryRow(`SELECT mentions_me, edited FROM messages WHERE message_id = ?`, m.MessageID).Scan(&mentionsMe, &edited)
+	if err == nil {
+		m.MentionsMe = mentionsMe || (m.MentionsMe && !edited)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type messageUpsertState struct {
+	Existed           bool
+	NewlyReconcilable bool
+	IngestSeq         int64
+}
+
+func shouldTrackIngestSeq(m *Message) bool {
+	if m == nil {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(m.MessageID), "tmp_") {
+		return true
+	}
+	if !m.IsFromMe {
+		return false
+	}
+	plat := strings.TrimSpace(m.SourcePlatform)
+	return plat == "" || plat == "sms"
+}
+
+// upsertMessageAndIndexTx stores m and brings the search index in line with
+// the body that ends up stored.
+func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
+	_, err := s.upsertMessageAndIndexCoreTx(tx, m, 0, false)
+	return err
+}
+
+func (s *Store) upsertMessageAndIndexStateTx(tx *sql.Tx, m *Message, fixedIngestSeq int64) (messageUpsertState, error) {
+	return s.upsertMessageAndIndexCoreTx(tx, m, fixedIngestSeq, fixedIngestSeq > 0 || shouldTrackIngestSeq(m))
+}
+
+func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestSeq int64, wantState bool) (messageUpsertState, error) {
+	var (
+		beforeBody, beforeMime, beforeStatus string
+		beforeExisted                        bool
+		afterBody, afterMime, afterStatus    string
+		ingestSeq                            int64
+	)
+	if wantState {
+		var err error
+		_, beforeBody, beforeMime, beforeStatus, _, beforeExisted, err = storedMessageStateAndRowIDTx(tx, m.MessageID)
+		if err != nil {
+			return messageUpsertState{}, err
+		}
+	}
+	if err := s.withSearchIndexSyncTx(tx, m.MessageID, func(existed bool) (bool, error) {
+		beforeExisted = existed
+		// Record ingest_seq only at first storage for tracked Google-outgoing
+		// (or explicitly restored) rows; a pre-existing row stored without
+		// outgoing attribution keeps ingest_seq=0 so later updates stay
+		// unknown-order and cannot match subsequent dispatches heuristically.
+		if !existed && (fixedIngestSeq > 0 || shouldTrackIngestSeq(m)) {
+			insertSeq := fixedIngestSeq
+			if insertSeq <= 0 {
+				var err error
+				insertSeq, err = allocSequenceTx(tx, sequenceMessageIngest)
+				if err != nil {
+					return false, err
+				}
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO message_ingest_seq (message_id, ingest_seq)
+				VALUES (?, ?)
+				ON CONFLICT(message_id) DO UPDATE SET ingest_seq = excluded.ingest_seq
+			`, m.MessageID, insertSeq); err != nil {
+				return false, err
+			}
+		}
+		if err := upsertMessageTx(tx, m); err != nil {
+			return false, err
+		}
+		if wantState {
+			var err error
+			_, afterBody, afterMime, afterStatus, ingestSeq, _, err = storedMessageStateAndRowIDTx(tx, m.MessageID)
+			if err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}); err != nil {
+		return messageUpsertState{}, err
+	}
+	if !wantState {
+		return messageUpsertState{Existed: beforeExisted}, nil
+	}
+	beforeReconcilable := beforeExisted && hasMatchableTmpContent(beforeBody, beforeMime) && isConfirmedGoogleOutgoingStatus(beforeStatus)
+	afterReconcilable := hasMatchableTmpContent(afterBody, afterMime) && isConfirmedGoogleOutgoingStatus(afterStatus)
+	return messageUpsertState{
+		Existed:           beforeExisted,
+		NewlyReconcilable: afterReconcilable && !beforeReconcilable,
+		IngestSeq:         ingestSeq,
+	}, nil
+}
+
+// withSearchIndexSyncTx executes mutate inside tx and syncs messages_fts_v2
+// around the message body change when mutate reports that a write occurred.
+func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(existed bool) (bool, error)) error {
+	wasClean := false
+	if s.ftsEnabled {
+		var err error
+		wasClean, err = searchIndexClean(tx)
+		if err != nil {
+			return err
+		}
+	}
+	beforeRowID, beforeBody, existed, err := storedMessageBodyAndRowIDTx(tx, messageID)
+	if err != nil {
+		return err
+	}
+	apply, err := mutate(existed)
+	if err != nil || !apply {
+		return err
+	}
+	afterRowID, afterBody, err := messageSearchBodyAndRowIDTx(tx, messageID)
+	if err != nil {
+		return err
+	}
+	if err := s.updateMessageSearchIndex(tx, messageID, existed, wasClean, beforeRowID, beforeBody, afterRowID, afterBody); err != nil {
+		return err
+	}
+	if wasClean {
+		if err := markSearchIndexCleanTx(tx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
@@ -52,13 +224,13 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
 	_, err := tx.Exec(`
-		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
 			sender_number=CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,
-			body=CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
+			body=CASE WHEN excluded.body != '' AND (messages.edited = 0 OR excluded.edited != 0) THEN excluded.body ELSE messages.body END,
 			timestamp_ms=CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE messages.timestamp_ms END,
 			status=excluded.status,
 			is_from_me=excluded.is_from_me,
@@ -69,8 +241,9 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
-			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID)
+			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
+			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
 	if err != nil {
 		return err
 	}
@@ -96,52 +269,253 @@ func DisplayProtocolFromStatus(status string) string {
 	return ""
 }
 
-// UpdateMessageReactions explicitly sets the reactions JSON for a message,
-// including clearing it (empty string) when the last reaction is removed.
+// UpdateMessageReactions replaces a message's reactions JSON with what change
+// returns for the stored one, which it can clear (empty string) when the last
+// reaction is removed. It reads and writes in one transaction, so reactions
+// that arrive at the same time don't overwrite each other. change must not use
+// the store. UpdateMessageReactions reports whether the reactions changed, and
+// leaves a message that's no longer stored alone.
 // Reaction changes go through this dedicated path rather than UpsertMessage
 // because UpsertMessage deliberately preserves existing reactions when handed
 // an empty value (to survive status-only re-deliveries) — which would
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
-func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
-	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
-	return err
+func (s *Store) UpdateMessageReactions(messageID string, change func(stored string) (string, bool, error)) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var stored string
+	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	reactions, changed, err := change(stored)
+	if err != nil || !changed {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
-func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
+// EditMessage updates an existing message's body, marks it edited, and keeps
+// the FTS index in sync.
+func (s *Store) EditMessage(messageID, body string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if err := upsertMessageTx(tx, m); err != nil {
-		return err
-	}
-	body, err := messageSearchBodyTx(tx, m.MessageID)
-	if err != nil {
-		return err
-	}
-	if err := s.syncMessageSearchIndex(tx, m.MessageID, body); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
-		return err
-	}
-	if deleteDraftID != "" {
-		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
-			return err
+	if err := s.withSearchIndexSyncTx(tx, messageID, func(existed bool) (bool, error) {
+		if !existed {
+			return false, ErrMessageNotFound
 		}
+		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
 
-func messageSearchBodyTx(tx *sql.Tx, messageID string) (string, error) {
-	var body string
-	if err := tx.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, messageID).Scan(&body); err != nil {
+// PlatformEditParams configures validation, transport dispatch, and store
+// persistence for an outgoing platform message edit.
+type PlatformEditParams struct {
+	ConversationID        string
+	TargetMessageID       string
+	NewBody               string
+	Platform              string
+	EditWindow            time.Duration
+	Now                   func() time.Time
+	NonEditableSendStatus func(string) bool
+	TargetNotFoundErr     error
+	NotEditableErr        error
+	WindowExpiredErr      error
+	ResolveRemoteID       func(*Message) (string, bool)
+	SendEdit              func(target *Message, remoteID, newBody string) error
+	OnMessagesChange      func(string)
+	OnConversationsChange func()
+}
+
+// EditPlatformMessage validates target ownership, editability, remote ID, and
+// platform edit window, dispatches SendEdit, persists the edited body, and fires
+// UI change callbacks.
+func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error) {
+	targetMessageID := strings.TrimSpace(params.TargetMessageID)
+	newBody := strings.TrimSpace(params.NewBody)
+	if targetMessageID == "" || newBody == "" {
+		return nil, errors.New("message_id and body are required")
+	}
+	if s == nil {
+		return nil, fmt.Errorf("%s store is unavailable", params.Platform)
+	}
+
+	target, err := s.GetMessageByID(targetMessageID)
+	if err != nil {
+		return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
+	}
+	prefix := params.Platform + ":"
+	if target == nil && !strings.HasPrefix(targetMessageID, prefix) {
+		target, err = s.GetMessageByID(prefix + targetMessageID)
+		if err != nil {
+			return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
+		}
+	}
+	if target == nil || target.SourcePlatform != params.Platform {
+		return nil, params.TargetNotFoundErr
+	}
+	if conversationID := strings.TrimSpace(params.ConversationID); conversationID != "" && target.ConversationID != conversationID {
+		return nil, params.TargetNotFoundErr
+	}
+	nonEditableStatus := params.NonEditableSendStatus != nil && params.NonEditableSendStatus(target.Status)
+	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || nonEditableStatus {
+		return nil, params.NotEditableErr
+	}
+	remoteID, ok := params.ResolveRemoteID(target)
+	if !ok || strings.TrimSpace(remoteID) == "" {
+		return nil, params.NotEditableErr
+	}
+	nowFn := params.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if target.TimestampMS <= 0 || nowFn().Sub(time.UnixMilli(target.TimestampMS)) > params.EditWindow {
+		return nil, params.WindowExpiredErr
+	}
+
+	if err := params.SendEdit(target, remoteID, newBody); err != nil {
+		return nil, err
+	}
+	if err := s.EditMessage(target.MessageID, newBody); err != nil {
+		return nil, fmt.Errorf("store %s edit: %w", params.Platform, err)
+	}
+	target.Body = newBody
+	target.Edited = true
+	if params.OnMessagesChange != nil {
+		params.OnMessagesChange(target.ConversationID)
+	}
+	if params.OnConversationsChange != nil {
+		params.OnConversationsChange()
+	}
+	return target, nil
+}
+
+func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
+	_, err := s.RecordOutgoingMessageForWireTmpID(m, "", deleteDraftID)
+	return err
+}
+
+// RecordOutgoingMessageForWireTmpID persists m (or skips inserting a stale
+// OUTGOING_SENDING placeholder if its canonical Google echo already arrived out
+// of order — either reconciled under wireTmpID/local_message_id or matching as
+// an unclaimed post-dispatch canonical echo) and returns the effective
+// message_id.
+func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteDraftID string) (string, error) {
+	if m == nil {
+		return "", errors.New("record outgoing message: nil message")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
 		return "", err
 	}
-	return body, nil
+	defer tx.Rollback()
+
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	if !strings.HasPrefix(m.Status, "OUTGOING_FAILED") {
+		echoedID, resolved, rerr := s.resolveOutOfOrderGoogleEchoTx(tx, m, wireTmpID)
+		if rerr != nil {
+			return "", rerr
+		}
+		if resolved {
+			if m.MessageID != "" {
+				if _, err := s.deleteMessages(tx, `message_id = ? AND conversation_id = ?`, m.MessageID, m.ConversationID); err != nil {
+					return "", err
+				}
+			}
+			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+				return "", err
+			}
+			if deleteDraftID != "" {
+				if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
+					return "", err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return "", err
+			}
+			return echoedID, nil
+		}
+	}
+
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+		return "", err
+	}
+	if deleteDraftID != "" {
+		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return m.MessageID, nil
+}
+
+func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
+	var rowID int64
+	var body string
+	if err := tx.QueryRow(`SELECT rowid, body FROM messages WHERE message_id = ?`, messageID).Scan(&rowID, &body); err != nil {
+		return 0, "", err
+	}
+	return rowID, body, nil
+}
+
+// storedMessageBodyAndRowIDTx returns the rowid and body stored for messageID
+// and whether a row exists for it.
+func storedMessageBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, bool, error) {
+	rowID, body, err := messageSearchBodyAndRowIDTx(tx, messageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	return rowID, body, true, nil
+}
+
+func storedMessageStateAndRowIDTx(tx *sql.Tx, messageID string) (rowID int64, body, mime, status string, ingestSeq int64, existed bool, err error) {
+	err = tx.QueryRow(`
+		SELECT m.rowid, m.body, m.mime_type, m.status, COALESCE(s.ingest_seq, 0)
+		FROM messages m
+		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
+		WHERE m.message_id = ?
+	`, messageID).Scan(&rowID, &body, &mime, &status, &ingestSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", "", 0, false, nil
+	}
+	if err != nil {
+		return 0, "", "", "", 0, false, err
+	}
+	return rowID, body, mime, status, ingestSeq, true, nil
+}
+
+func storedMessageStateTx(tx *sql.Tx, messageID string) (body, mime, status string, ingestSeq int64, existed bool, err error) {
+	_, body, mime, status, ingestSeq, existed, err = storedMessageStateAndRowIDTx(tx, messageID)
+	return body, mime, status, ingestSeq, existed, err
 }
 
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
@@ -279,108 +653,12 @@ func ParseDayBound(s string, endOfDay bool) (int64, error) {
 	return 0, fmt.Errorf("invalid date %q (use YYYY-MM-DD)", s)
 }
 
-func (s *Store) SearchMessages(query, phoneNumber string, limit int) ([]*Message, error) {
-	return s.SearchMessagesFiltered(query, SearchFilter{Phone: phoneNumber, Limit: limit})
-}
-
-// SearchMessagesFiltered runs a text search constrained by f. It tries FTS first
-// (when enabled) and falls back to a LIKE scan if FTS is unavailable or finds
-// nothing. The same filter conditions are applied on both paths so results are
-// consistent regardless of which backend answers.
-func (s *Store) SearchMessagesFiltered(query string, f SearchFilter) ([]*Message, error) {
-	if f.Limit <= 0 {
-		f.Limit = 20
-	}
-	if f.SinceMS > 0 && f.UntilMS > 0 && f.UntilMS < f.SinceMS {
-		f.SinceMS, f.UntilMS = f.UntilMS, f.SinceMS
-	}
-	if s.ftsEnabled {
-		msgs, err := s.searchMessagesFTS(query, f)
-		if err == nil && len(msgs) > 0 {
-			return msgs, nil
-		}
-	}
-	return s.searchMessagesLike(query, f)
-}
-
-func (s *Store) searchMessagesFTS(query string, f SearchFilter) ([]*Message, error) {
-	conditions := []string{"f.body MATCH ?"}
-	args := []any{`"` + strings.ReplaceAll(query, `"`, `""`) + `"`}
-
-	if f.Phone != "" {
-		conditions = append(conditions, "m.sender_number = ?")
-		args = append(args, f.Phone)
-	}
-	if f.ConversationID != "" {
-		conditions = append(conditions, "m.conversation_id = ?")
-		args = append(args, f.ConversationID)
-	}
-	if f.SinceMS > 0 {
-		conditions = append(conditions, "m.timestamp_ms >= ?")
-		args = append(args, f.SinceMS)
-	}
-	if f.UntilMS > 0 {
-		conditions = append(conditions, "m.timestamp_ms <= ?")
-		args = append(args, f.UntilMS)
-	}
-	args = append(args, f.Limit)
-
-	q := `SELECT m.` + messageColumns + `
-		FROM messages_fts f
-		JOIN messages m ON m.message_id = f.message_id
-		WHERE ` + strings.Join(conditions, " AND ") + `
-		ORDER BY m.timestamp_ms DESC, m.message_id DESC
-		LIMIT ?`
-
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMessages(rows)
-}
-
-func (s *Store) searchMessagesLike(query string, f SearchFilter) ([]*Message, error) {
-	conditions := []string{"body LIKE ?"}
-	args := []any{"%" + query + "%"}
-
-	if f.Phone != "" {
-		conditions = append(conditions, "sender_number = ?")
-		args = append(args, f.Phone)
-	}
-	if f.ConversationID != "" {
-		conditions = append(conditions, "conversation_id = ?")
-		args = append(args, f.ConversationID)
-	}
-	if f.SinceMS > 0 {
-		conditions = append(conditions, "timestamp_ms >= ?")
-		args = append(args, f.SinceMS)
-	}
-	if f.UntilMS > 0 {
-		conditions = append(conditions, "timestamp_ms <= ?")
-		args = append(args, f.UntilMS)
-	}
-
-	q := `SELECT ` + messageColumns + ` FROM messages WHERE ` +
-		strings.Join(conditions, " AND ") +
-		` ORDER BY timestamp_ms DESC, message_id DESC LIMIT ?`
-	args = append(args, f.Limit)
-
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMessages(rows)
-}
-
 func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 	row := s.db.QueryRow(`
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)
-	m := &Message{}
-	err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel)
+	m, err := scanMessageRow(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -779,6 +1057,14 @@ type PlatformStat struct {
 	LatestRecvMS int64 // most recent received message, 0 if none
 }
 
+// PlatformLatest is a PlatformStat without the message count, for callers that
+// only judge freshness and should not pay for counting every message.
+type PlatformLatest struct {
+	Platform     string
+	LatestMS     int64 // most recent message (sent or received), 0 if none
+	LatestRecvMS int64 // most recent received message, 0 if none
+}
+
 // PlatformStats returns per-platform message counts and the latest sent/received
 // timestamps in a single GROUP BY pass, ordered most-recent-activity first.
 //
@@ -819,6 +1105,84 @@ func (s *Store) PlatformStats() ([]PlatformStat, error) {
 	return stats, rows.Err()
 }
 
+// LatestIncomingMessageTimestamp returns the newest timestamp, at or before
+// notAfterMS, of an incoming (not from me) message on any of the given source
+// platforms, or 0. It walks the timestamp index from notAfterMS down and stops
+// at the first match; for a platform with no incoming rows that walk covers the
+// whole index. Freshness uses it as the activity clock when readers use the
+// legacy store. Outgoing rows are skipped because the app writes them itself,
+// so a send (even a failed one) must not read as the platform delivering, and
+// rows stamped in the future (a skewed sender clock) must not hide a silence.
+func (s *Store) LatestIncomingMessageTimestamp(ctx context.Context, platforms []string, notAfterMS int64) (int64, error) {
+	if len(platforms) == 0 {
+		return 0, nil
+	}
+	args := make([]any, 0, len(platforms)+1)
+	args = append(args, notAfterMS)
+	for _, platform := range platforms {
+		args = append(args, platform)
+	}
+	var ts int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT timestamp_ms
+		FROM messages
+		WHERE timestamp_ms <= ?
+			AND is_from_me = 0
+			AND source_platform IN (`+strings.TrimSuffix(strings.Repeat("?,", len(platforms)), ",")+`)
+		ORDER BY timestamp_ms DESC
+		LIMIT 1
+	`, args...).Scan(&ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return ts, err
+}
+
+// IncomingMessageTimestampsBetween returns the timestamps (ms, ascending) of
+// incoming messages from the given source platforms inside [fromMS, toMS].
+// The timestamp index bounds the scan to the window.
+func (s *Store) IncomingMessageTimestampsBetween(ctx context.Context, platforms []string, fromMS, toMS int64) ([]int64, error) {
+	if len(platforms) == 0 || toMS < fromMS {
+		return nil, nil
+	}
+	args := make([]any, 0, len(platforms)+2)
+	args = append(args, fromMS, toMS)
+	for _, platform := range platforms {
+		args = append(args, platform)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT timestamp_ms
+		FROM messages
+		WHERE timestamp_ms BETWEEN ? AND ?
+			AND is_from_me = 0
+			AND source_platform IN (`+strings.TrimSuffix(strings.Repeat("?,", len(platforms)), ",")+`)
+		ORDER BY timestamp_ms
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var timestamps []int64
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return nil, err
+		}
+		timestamps = append(timestamps, ts)
+	}
+	return timestamps, rows.Err()
+}
+
+func scanMessageRow(row interface {
+	Scan(...any) error
+}) (*Message, error) {
+	m := &Message{}
+	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func scanMessages(rows interface {
 	Next() bool
 	Scan(...any) error
@@ -826,8 +1190,8 @@ func scanMessages(rows interface {
 }) ([]*Message, error) {
 	var msgs []*Message
 	for rows.Next() {
-		m := &Message{}
-		if err := rows.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel); err != nil {
+		m, err := scanMessageRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		msgs = append(msgs, m)
@@ -900,24 +1264,75 @@ func ValidateMessageTranscript(transcript string, model *string) error {
 	return nil
 }
 
-func (s *Store) syncMessageSearchIndex(exec interface {
-	Exec(string, ...any) (sql.Result, error)
-}, messageID, body string) error {
-	if !s.ftsEnabled {
+// updateMessageSearchIndex brings the external-content search index in line
+// with a message whose stored (rowid, body) went from (beforeRowID, before) to
+// (afterRowID, after). When the index is already dirty (from a concurrent older
+// writer), we skip incremental external-content updates on searchIndexTable
+// while still scrubbing any changed body from legacy messages_fts best-effort.
+func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, wasClean bool, beforeRowID int64, before string, afterRowID int64, after string) error {
+	if !s.ftsEnabled || (existed && beforeRowID == afterRowID && before == after) {
 		return nil
 	}
-	if _, err := exec.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID); err != nil {
-		return err
+	legacyOK := false
+	if existed {
+		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
+		if legacyOK {
+			_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
+		}
 	}
-	_, err := exec.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, body)
+	if !wasClean {
+		return nil
+	}
+	if existed {
+		if _, err := tx.Exec(
+			`INSERT INTO `+searchIndexTable+`(`+searchIndexTable+`, rowid, message_id, body) VALUES('delete', ?, ?, ?)`,
+			beforeRowID, messageID, before,
+		); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(
+		`INSERT INTO `+searchIndexTable+`(rowid, message_id, body) VALUES (?, ?, ?)`,
+		afterRowID, messageID, after,
+	)
 	return err
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
-	if s.ftsEnabled {
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+	var hasIngestSeq bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM message_ingest_seq)`).Scan(&hasIngestSeq); err != nil {
+		return nil, err
+	}
+	if hasIngestSeq {
+		if _, err := tx.Exec(`DELETE FROM message_ingest_seq WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 			return nil, err
 		}
 	}
-	return tx.Exec(`DELETE FROM messages WHERE `+where, args...)
+	wasClean := false
+	if s.ftsEnabled {
+		var err error
+		wasClean, err = searchIndexClean(tx)
+		if err != nil {
+			return nil, err
+		}
+		if wasClean {
+			if _, err := tx.Exec(
+				`INSERT INTO `+searchIndexTable+`(`+searchIndexTable+`, rowid, message_id, body) SELECT 'delete', rowid, message_id, body FROM messages WHERE `+where,
+				args...,
+			); err != nil {
+				return nil, err
+			}
+		}
+		scrubLegacyFTSByWhereTx(tx, where, args...)
+	}
+	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	if wasClean {
+		if err := markSearchIndexCleanTx(tx); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }

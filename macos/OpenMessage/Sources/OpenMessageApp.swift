@@ -13,7 +13,7 @@ struct OpenMessageApp: App {
     init() {
         let backend = BackendManager()
         self._backend = StateObject(wrappedValue: backend)
-        self._notifications = StateObject(wrappedValue: NotificationManager(baseURL: backend.baseURL))
+        self._notifications = StateObject(wrappedValue: NotificationManager(baseURL: backend.baseURL, dataDirectory: backend.dataDir))
         self._contacts = StateObject(wrappedValue: ContactsManager())
     }
 
@@ -50,6 +50,13 @@ private final class SettingsViewModel: ObservableObject {
             let needs_pairing: Bool
             let needs_repair: Bool?
             let phone_responding: Bool?
+            /// Google rejected the sign-in cookies; the backend refreshes them
+            /// from Chrome on its own. Not a reason to re-pair.
+            let auth_expired: Bool?
+            /// The backend is reconnecting or refreshing on its own.
+            let reconnecting: Bool?
+            /// The cookie refresh keeps failing; the backend still retries.
+            let repair_failing: Bool?
         }
 
         struct BackfillStatus: Decodable {
@@ -91,9 +98,11 @@ private final class SettingsViewModel: ObservableObject {
     @Published var isRefreshing = false
 
     private let baseURL: URL
+    private let dataDirectory: String
 
-    init(baseURL: URL) {
+    init(baseURL: URL, dataDirectory: String) {
         self.baseURL = baseURL
+        self.dataDirectory = dataDirectory
     }
 
     func refresh(notifications: NotificationManager) async {
@@ -102,7 +111,7 @@ private final class SettingsViewModel: ObservableObject {
         notificationState = await notifications.bridgeState()
 
         do {
-            let (data, response) = try await URLSession.shared.data(from: endpoint("api/status"))
+            let (data, response) = try await URLSession.shared.data(for: request(endpoint("api/status")))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw URLError(.badServerResponse)
             }
@@ -114,9 +123,7 @@ private final class SettingsViewModel: ObservableObject {
 
     func reconnectGoogleMessages() async {
         do {
-            var request = URLRequest(url: endpoint("api/google/reconnect"))
-            request.httpMethod = "POST"
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await URLSession.shared.data(for: request(endpoint("api/google/reconnect"), method: "POST"))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw URLError(.badServerResponse)
             }
@@ -128,9 +135,7 @@ private final class SettingsViewModel: ObservableObject {
 
     func startGoogleHistorySync() async {
         do {
-            var request = URLRequest(url: endpoint("api/backfill"))
-            request.httpMethod = "POST"
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await URLSession.shared.data(for: request(endpoint("api/backfill"), method: "POST"))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw URLError(.badServerResponse)
             }
@@ -187,7 +192,7 @@ private final class SettingsViewModel: ObservableObject {
     }
 
     private func diagnosticsText() async throws -> String {
-        let (data, response) = try await URLSession.shared.data(from: endpoint("api/diagnostics"))
+        let (data, response) = try await URLSession.shared.data(for: request(endpoint("api/diagnostics")))
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
@@ -198,6 +203,10 @@ private final class SettingsViewModel: ObservableObject {
 
     private func endpoint(_ path: String) -> URL {
         baseURL.appendingPathComponent(path)
+    }
+
+    private func request(_ url: URL, method: String = "GET") -> URLRequest {
+        LocalControlAuth.request(url, method: method, dataDirectory: dataDirectory)
     }
 
     private func urlEscape(_ value: String) -> String {
@@ -214,7 +223,7 @@ private struct AppSettingsView: View {
     init(backend: BackendManager, notifications: NotificationManager) {
         self.backend = backend
         self.notifications = notifications
-        self._model = StateObject(wrappedValue: SettingsViewModel(baseURL: backend.baseURL))
+        self._model = StateObject(wrappedValue: SettingsViewModel(baseURL: backend.baseURL, dataDirectory: backend.dataDir))
     }
 
     var body: some View {
@@ -253,17 +262,57 @@ private struct AppSettingsView: View {
                         backend.beginGooglePairing()
                     }
                     .buttonStyle(.borderedProminent)
-                } else if googleNeedsRepair {
+                } else if googleRepairFailing {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Google Messages needs to be paired again.")
+                        Text("OpenMessage can't refresh Google's sign-in from Chrome. Make sure Chrome is signed in to your Google account; it keeps retrying.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
 
-                        Button("Pair again") {
-                            openMainWindow()
-                            backend.beginGooglePairing()
+                        Button("Retry now") {
+                            Task {
+                                await model.reconnectGoogleMessages()
+                                await model.refresh(notifications: notifications)
+                            }
                         }
                         .buttonStyle(.borderedProminent)
+                    }
+                } else if googleNeedsRepair {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Google Messages stopped and can't recover on its own. Try Reconnect first; if it stops again, pair again.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
+                            Button("Reconnect") {
+                                Task {
+                                    await model.reconnectGoogleMessages()
+                                    await model.refresh(notifications: notifications)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button("Pair again") {
+                                openMainWindow()
+                                backend.beginGooglePairing()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                } else if googleRecovering {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(model.appStatus.google?.auth_expired == true
+                            ? "Google's sign-in expired. OpenMessage is refreshing it from Chrome and will reconnect on its own. No re-pair needed."
+                            : "Reconnecting to Google Messages on its own.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        Button("Retry now") {
+                            Task {
+                                await model.reconnectGoogleMessages()
+                                await model.refresh(notifications: notifications)
+                            }
+                        }
+                        .buttonStyle(.bordered)
                     }
                 } else if googleNeedsReconnect {
                     Button("Reconnect") {
@@ -443,6 +492,20 @@ private struct AppSettingsView: View {
         return google.paired && !google.connected && !google.needs_pairing && google.needs_repair != true
     }
 
+    /// Disconnected, but the backend is recovering by itself: reconnecting or
+    /// refreshing expired sign-in cookies (2026-10-22: this read as "re-pair").
+    private var googleRecovering: Bool {
+        guard let google = model.appStatus.google else { return false }
+        return googleNeedsReconnect && (google.reconnecting == true || google.auth_expired == true)
+    }
+
+    /// The cookie refresh keeps failing while the backend retries: a Chrome
+    /// fix, not a re-pair.
+    private var googleRepairFailing: Bool {
+        guard let google = model.appStatus.google else { return false }
+        return google.paired && !google.connected && google.repair_failing == true
+    }
+
     private var googleNeedsRepair: Bool {
         guard let google = model.appStatus.google else { return false }
         return google.paired && google.needs_repair == true
@@ -450,9 +513,11 @@ private struct AppSettingsView: View {
 
     private var googleStatusText: String {
         guard let google = model.appStatus.google else { return "Unavailable" }
-        if google.paired && google.needs_repair == true { return "Needs re-pair" }
+        if googleRepairFailing { return "Check Chrome sign-in" }
+        if google.paired && google.needs_repair == true { return "Needs attention" }
         if google.connected && google.phone_responding == false { return "Phone offline" }
         if google.connected { return "Connected" }
+        if googleRecovering { return google.auth_expired == true ? "Refreshing sign-in…" : "Reconnecting…" }
         if google.paired && !google.needs_pairing { return "Needs reconnect" }
         return "Needs pairing"
     }

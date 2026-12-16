@@ -2,13 +2,16 @@ package v2read
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -209,6 +212,7 @@ func (s *Source) mapMessage(
 		IsFromMe:       message.Direction == sqlite.MessageDirectionOutgoing,
 		SourcePlatform: platformForBridgeKey(account.BridgeKey),
 		SourceID:       message.RemoteMessageID,
+		Edited:         message.State == sqlite.MessageStateEdited,
 	}
 	reactionJSON, err := mapReactions(reactionRows)
 	if err != nil {
@@ -232,11 +236,15 @@ func (s *Source) mapMessage(
 		dto.ReplyToID = *message.ReplyToRemoteID
 	}
 	if dto.IsFromMe {
-		status, err := s.sendStatusForMessage(message)
+		status, sentAtMS, repairedRemoteID, err := s.sendInfoForMessage(message)
 		if err != nil {
 			return nil, err
 		}
 		dto.Status = status
+		dto.SentAtMS = sentAtMS
+		if repairedRemoteID != "" {
+			dto.SourceID = repairedRemoteID
+		}
 	}
 	attachment, ok, err := s.messageAttachment(context.Background(), message.MessageID)
 	if err != nil {
@@ -245,6 +253,13 @@ func (s *Source) mapMessage(
 	if ok {
 		dto.MediaID = fmt.Sprintf("v2msg:%s:%d", message.MessageID, attachment.Ordinal)
 		dto.MimeType = attachment.MIME
+		dto.MediaVersion = attachmentMediaVersion(attachment)
+		if reason, unavailable := attachment.UnavailableReasonAt(s.now()); unavailable {
+			if reason == "" {
+				reason = "this app has no copy of this attachment"
+			}
+			dto.MediaUnavailable = reason
+		}
 	}
 	return dto, nil
 }
@@ -320,6 +335,20 @@ func (s *Source) messageAttachment(
 	return attachment, true, nil
 }
 
+// attachmentMediaVersion names the transport media an attachment's bytes come
+// from: a short digest of its remote ID, empty while it has none. It changes
+// when the reference does (Google names a message's media in a later update
+// of it) and stays the same across the download itself, so a client reloads
+// an attachment only when there is something new to load.
+func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
+	remoteID := strings.TrimSpace(attachment.RemoteID)
+	if remoteID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(remoteID))
+	return hex.EncodeToString(sum[:6])
+}
+
 // sendStatusForMessage maps an outgoing message's most recent outbox delivery
 // state onto the legacy status vocabulary the web UI already renders
 // (sending/sent/failed). It is deliberately honest per the durable-send
@@ -327,31 +356,53 @@ func (s *Source) messageAttachment(
 // — never "failed" — because none of them is a settled failure and an
 // ambiguous send must not be shown as failed. store_failed reads "sent"
 // (the transport delivered; only the local record needs repair). Terminal
-// rejected/canceled read "failed". A message with no outbox row (received, or
-// pre-outbox) carries no status.
-func (s *Source) sendStatusForMessage(message sqlite.Message) (string, error) {
+// rejected/canceled read "failed". Migrated outgoing rows without an outbox
+// row preserve their carried legacy send status; incoming or non-migrated rows
+// with no outbox row carry no status.
+func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
-		return "", nil
+		return "", 0, "", nil
 	}
-	state, ok, err := s.outbox.LatestStateForLocalMessage(
+	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
 		message.AccountID,
 		message.MessageID,
 	)
 	if err != nil {
-		return "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
-		return "", nil
+		if message.LegacySendStatus != nil {
+			raw := strings.TrimSpace(*message.LegacySendStatus)
+			if raw != "" {
+				switch {
+				case bridge.IsFailedSendStatus(raw):
+					return db.OutgoingSendStatusFailed, 0, "", nil
+				case bridge.IsSendingSendStatus(raw):
+					return db.OutgoingSendStatusSending, 0, "", nil
+				default:
+					return raw, 0, "", nil
+				}
+			}
+		}
+		return "", 0, "", nil
 	}
-	switch state {
+	switch delivery.State {
 	case sqlite.OutboxQueued, sqlite.OutboxDispatching, sqlite.OutboxNotDispatched, sqlite.OutboxUncertain:
-		return db.OutgoingSendStatusSending, nil
+		return db.OutgoingSendStatusSending, 0, "", nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
-		return db.OutgoingSendStatusSent, nil
+		sentAtMS := int64(0)
+		if delivery.ConfirmedAtMS > message.OccurredAtMS {
+			sentAtMS = delivery.ConfirmedAtMS
+		}
+		repairedRemoteID := ""
+		if delivery.State == sqlite.OutboxStoreFailed {
+			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
+		}
+		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
-		return db.OutgoingSendStatusFailed, nil
+		return db.OutgoingSendStatusFailed, 0, "", nil
 	default:
-		return "", nil
+		return "", 0, "", nil
 	}
 }

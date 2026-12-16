@@ -197,6 +197,85 @@ func TestGoogleSendOutcomeRepairFlag(t *testing.T) {
 	}
 }
 
+// An expired cookie that the supervisor is still refreshing is
+// "reconnecting", never "needs repair": the 2026-10-22 banner told the user
+// to re-pair while the account only needed a cookie refresh. needs_repair
+// comes back once the supervisor parks.
+func TestGoogleStatusSeparatesReconnectingFromNeedsRepair(t *testing.T) {
+	a := &App{}
+	a.SessionPath = filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(a.SessionPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status := a.GoogleStatus(); status.Supervisor != nil || status.Reconnecting {
+		t.Fatalf("status without a supervisor = %+v, want no supervisor block", status)
+	}
+
+	supervisor := GoogleSupervisorStatus{
+		State: "repairing_credentials",
+		Repair: GoogleRepairStatus{
+			Attempts:    2,
+			LastOutcome: "failed_retrying",
+			LastError:   "refresh Google session cookies: keychain locked",
+		},
+	}
+	a.SetGoogleSupervisorStatus(func() (GoogleSupervisorStatus, bool) { return supervisor, true })
+	a.googleAuthExpired.Store(true)
+
+	status := a.GoogleStatus()
+	if status.NeedsRepair || !status.Reconnecting || !status.AuthExpired {
+		t.Fatalf("repairing status = %+v, want reconnecting + auth_expired, not needs_repair", status)
+	}
+	if status.Supervisor == nil || status.Supervisor.Repair.LastError != supervisor.Repair.LastError {
+		t.Fatalf("supervisor block = %+v, want the repair error exposed", status.Supervisor)
+	}
+
+	for _, state := range []string{"connecting", "backoff"} {
+		supervisor.State = state
+		if status := a.GoogleStatus(); !status.Reconnecting || status.NeedsRepair {
+			t.Fatalf("%s status = %+v, want reconnecting", state, status)
+		}
+	}
+
+	// A refresh that keeps failing escalates while the retries go on.
+	supervisor.State = "repairing_credentials"
+	supervisor.Repair.ConsecutiveFailures = GoogleRepairAttentionAfter - 1
+	if status := a.GoogleStatus(); status.RepairFailing || status.NeedsRepair || !status.Reconnecting {
+		t.Fatalf("status after %d failures = %+v, want still quietly reconnecting", supervisor.Repair.ConsecutiveFailures, status)
+	}
+	supervisor.Repair.ConsecutiveFailures = GoogleRepairAttentionAfter
+	if status := a.GoogleStatus(); !status.RepairFailing || !status.NeedsRepair || status.Reconnecting {
+		t.Fatalf("status after %d failures = %+v, want repair_failing + needs_repair", supervisor.Repair.ConsecutiveFailures, status)
+	}
+	supervisor.Repair.ConsecutiveFailures = 0
+
+	supervisor.State = "blocked"
+	supervisor.BlockReason = "repeated_failure"
+	status = a.GoogleStatus()
+	if !status.NeedsRepair || status.Reconnecting {
+		t.Fatalf("blocked status = %+v, want needs_repair and not reconnecting", status)
+	}
+
+	supervisor.State = "online"
+	supervisor.BlockReason = ""
+	a.Connected.Store(true)
+	if status := a.GoogleStatus(); status.NeedsRepair || status.Reconnecting {
+		t.Fatalf("online status = %+v, want neither flag", status)
+	}
+
+	// The send-failure zombie still asks for a re-pair while connected.
+	a.googleNeedsRepair.Store(true)
+	if status := a.GoogleStatus(); !status.NeedsRepair {
+		t.Fatalf("zombie status = %+v, want needs_repair", status)
+	}
+
+	// A control that has stopped reports no supervisor block.
+	a.SetGoogleSupervisorStatus(func() (GoogleSupervisorStatus, bool) { return GoogleSupervisorStatus{}, false })
+	if status := a.GoogleStatus(); status.Supervisor != nil {
+		t.Fatalf("stopped control status = %+v, want no supervisor block", status)
+	}
+}
+
 func TestGooglePhoneRespondingStatus(t *testing.T) {
 	a := &App{}
 	a.SessionPath = filepath.Join(t.TempDir(), "session.json")
@@ -371,6 +450,90 @@ func TestHandleGoogleAuthExpiredErrorMarksDisconnected(t *testing.T) {
 	if a.HandleGoogleAuthExpiredError(errors.New("temporary failure in name resolution")) {
 		t.Fatal("network errors should not be treated as auth expiry")
 	}
+}
+
+func TestGoogleStatusDoesNotPromiseRefreshWhenUnavailableOrBlocked(t *testing.T) {
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(sessionPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("no automatic refresh configured", func(t *testing.T) {
+		a := &App{SessionPath: sessionPath, Logger: zerolog.Nop()}
+		a.Connected.Store(true)
+		a.SetGoogleCanRepair(func() bool { return false })
+
+		if !a.HandleGoogleAuthExpiredError(errors.New("HTTP 401: invalid authentication credentials")) {
+			t.Fatal("expected auth-expired error to be handled")
+		}
+		status := a.GoogleStatus()
+		if !status.NeedsRepair || status.AuthExpired || status.Reconnecting {
+			t.Fatalf("status = %+v, want needs_repair=true, auth_expired=false, reconnecting=false", status)
+		}
+		if status.LastError != googleAuthExpiredManualMessage {
+			t.Fatalf("LastError = %q, want %q", status.LastError, googleAuthExpiredManualMessage)
+		}
+		if a.googleNeedsRepair.Load() {
+			t.Fatal("HandleGoogleAuthExpiredError must not persist googleNeedsRepair across recovery")
+		}
+	})
+
+	t.Run("supervisor blocked after promising refresh", func(t *testing.T) {
+		a := &App{SessionPath: sessionPath, Logger: zerolog.Nop()}
+		a.SetGoogleCanRepair(func() bool { return true })
+		sup := GoogleSupervisorStatus{State: "repairing_credentials"}
+		a.SetGoogleSupervisorStatus(func() (GoogleSupervisorStatus, bool) { return sup, true })
+
+		a.HandleGoogleAuthExpiredError(errors.New("HTTP 401: invalid authentication credentials"))
+		if got := a.GoogleStatus().LastError; got != googleAuthExpiredStatusMessage {
+			t.Fatalf("repairing LastError = %q, want %q", got, googleAuthExpiredStatusMessage)
+		}
+
+		sup = GoogleSupervisorStatus{
+			State:            "blocked",
+			BlockReason:      "repair_failed",
+			ErrorClass:       "credentials_expired",
+			ErrorFingerprint: "google_auth_expired",
+		}
+		status := a.GoogleStatus()
+		if !status.NeedsRepair || status.AuthExpired || status.Reconnecting {
+			t.Fatalf("blocked status = %+v, want needs_repair=true, auth_expired=false, reconnecting=false", status)
+		}
+		if status.LastError != googleAuthExpiredManualMessage {
+			t.Fatalf("blocked LastError = %q, want %q", status.LastError, googleAuthExpiredManualMessage)
+		}
+
+		sup = GoogleSupervisorStatus{
+			State:            "blocked",
+			BlockReason:      "repeated_failure",
+			ErrorClass:       "credentials_expired",
+			ErrorFingerprint: "google_auth_expired",
+		}
+		if got := a.GoogleStatus().LastError; got != googleAuthExpiredRetryMessage {
+			t.Fatalf("repeated_failure LastError = %q, want %q", got, googleAuthExpiredRetryMessage)
+		}
+	})
+
+	t.Run("probe block overrides generic connection-lost text", func(t *testing.T) {
+		a := &App{SessionPath: sessionPath, Logger: zerolog.Nop()}
+		a.SetGoogleCanRepair(func() bool { return false })
+		a.setGoogleLastError("Google Messages connection lost; reconnecting…")
+		sup := GoogleSupervisorStatus{
+			State:            "blocked",
+			BlockReason:      "terminal_failure",
+			ErrorClass:       "upgrade_required",
+			ErrorFingerprint: "google_auth_expired",
+		}
+		a.SetGoogleSupervisorStatus(func() (GoogleSupervisorStatus, bool) { return sup, true })
+
+		status := a.GoogleStatus()
+		if !status.NeedsRepair || status.AuthExpired || status.Reconnecting {
+			t.Fatalf("probe-blocked status = %+v, want needs_repair=true, auth_expired=false, reconnecting=false", status)
+		}
+		if status.LastError != googleAuthExpiredManualMessage {
+			t.Fatalf("probe-blocked LastError = %q, want %q", status.LastError, googleAuthExpiredManualMessage)
+		}
+	})
 }
 
 func TestIsGoogleAuthExpiredErrorRecognizesFriendlyStatus(t *testing.T) {
