@@ -1,0 +1,66 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-270-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestDaemonSendMessageResolvesPlatformsWithoutTransports'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "guess-from-participants": [
+            "internal/tools/daemon.go",
+            "\t\t\tensureRecipient = recipient\n\t\tdefault:",
+            "\t\t\tensureRecipient = recipient\n\t\t\tif true && options.Reads != nil {\n\t\t\t\tif convs, err := options.Reads.ListConversations(50); err == nil {\n\t\t\t\t\tfor _, c := range convs {\n\t\t\t\t\t\tif c != nil && !c.IsGroup && strings.Contains(c.Participants, strings.TrimPrefix(recipient, \"+\")) {\n\t\t\t\t\t\t\tconversationID = c.ConversationID\n\t\t\t\t\t\t\tbreak\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\tdefault:"
+           ],
+           "never-ask": [
+            "internal/tools/daemon.go",
+            "\t\t\tensureRecipient = recipient\n\t\tdefault:",
+            "\t\t\tensureRecipient = \"\"\n\t\tdefault:"
+           ],
+           "guess-skips-only-flagged-owner": [
+            "internal/tools/daemon.go",
+            "\t\t\tensureRecipient = recipient\n\t\tdefault:",
+            "\t\t\tensureRecipient = recipient\n\t\t\tif true && options.Reads != nil {\n\t\t\t\tif convs, err := options.Reads.ListConversations(50); err == nil {\n\t\t\t\t\tfor _, c := range convs {\n\t\t\t\t\t\tif c != nil && !c.IsGroup && strings.Contains(c.Participants, strings.TrimPrefix(recipient, \"+\")) && !strings.Contains(c.Participants, `\"is_me\":true`) {\n\t\t\t\t\t\t\tconversationID = c.ConversationID\n\t\t\t\t\t\t\tbreak\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\tdefault:"
+           ],
+           "guess-when-google-cant-say": [
+            "internal/tools/daemon.go",
+            "\t\t\tif err != nil {\n\t\t\t\treturn errorResult(fmt.Sprintf(\"failed to resolve or create %s conversation for %s: %v\", platform, recipient, err)), nil\n\t\t\t}\n\t\t\tconversationID = strings.TrimSpace(target.ConversationID)",
+            "\t\t\tif err != nil {\n\t\t\t\tif platform == \"sms\" && options.Reads != nil {\n\t\t\t\t\tif convs, err := options.Reads.ListConversations(50); err == nil {\n\t\t\t\t\t\tfor _, c := range convs {\n\t\t\t\t\t\t\tif c != nil && !c.IsGroup && strings.Contains(c.Participants, strings.TrimPrefix(recipient, \"+\")) {\n\t\t\t\t\t\t\t\tconversationID = c.ConversationID\n\t\t\t\t\t\t\t\tbreak\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tif conversationID == \"\" {\n\t\t\t\t\treturn errorResult(fmt.Sprintf(\"failed to resolve or create %s conversation for %s: %v\", platform, recipient, err)), nil\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\tconversationID = strings.TrimSpace(target.ConversationID)\n\t\t\t}"
+           ],
+           "guess-with-v2-sending-legacy-reads": [
+            "internal/tools/daemon.go",
+            "\t\tif ensureRecipient != \"\" && (conversationID == \"\" || (status.V2Primary && platform != \"sms\")) {",
+            "\t\tif platform == \"sms\" && status.V2Send && !status.V2Primary && options.Reads != nil {\n\t\t\tif convs, err := options.Reads.ListConversations(50); err == nil {\n\t\t\t\tfor _, c := range convs {\n\t\t\t\t\tif c != nil && !c.IsGroup && strings.Contains(c.Participants, strings.TrimPrefix(recipient, \"+\")) {\n\t\t\t\t\t\tconversationID = c.ConversationID\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tif ensureRecipient != \"\" && (conversationID == \"\" || (status.V2Primary && platform != \"sms\")) {"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/tools > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/tools > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/tools > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
