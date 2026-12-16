@@ -5616,6 +5616,28 @@ test('a reply jump without pointer scroll intent stops following, so a later res
   await expectMessageStaysVisibleAfterResize(page, area, targetID);
 });
 
+test('paging up with the keyboard stops following, so a later resize keeps the place', async ({ page }) => {
+  const area = await openJumpThread(page);
+  // Click a message so the keys scroll the thread, then wait until the click
+  // itself no longer counts as scrolling (1.2 s).
+  await area.locator('.msg').last().click({ position: { x: 2, y: 2 } });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('PageUp');
+  const place = () => area.evaluate(el => ({
+    top: el.scrollTop,
+    fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+  }));
+  await expect.poll(async () => (await place()).fromBottom).toBeGreaterThan(200);
+  await page.waitForTimeout(500);
+  const before = await place();
+
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: size.height - 30 });
+  await page.waitForTimeout(300);
+  const after = await place();
+  expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
+});
+
 test('sends an AI draft from the thread banner', async ({ page }) => {
   const draftReply = `Draft sent ${Date.now()}`;
 
