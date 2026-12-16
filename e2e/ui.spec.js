@@ -2136,12 +2136,12 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(narrowAfterWrap.panelHeight).toBeLessThan(narrowOpen.panelHeight);
   expectPickerBounds(narrowAfterWrap, { minHeight: 500 });
 
-  // Unmapped emoji in compose picker falls back to the emoji itself rather than 'emoji' or empty string,
+  // An emoji without our own keywords takes its name from the catalog,
   // and no two distinct emojis share an aria-label while ambiguous keywords still match both variants.
-  const composeUnmapped = page.locator('#compose-emoji-grid button[data-emoji="🇵🇾"]');
-  await expect(composeUnmapped).toHaveAttribute('title', '🇵🇾');
-  await expect(composeUnmapped).toHaveAttribute('aria-label', '🇵🇾');
-  await expect(composeUnmapped).toHaveAttribute('data-name', '🇵🇾');
+  const composeNamed = page.locator('#compose-emoji-grid button[data-emoji="🇵🇾"]');
+  await expect(composeNamed).toHaveAttribute('title', 'flag: Paraguay');
+  await expect(composeNamed).toHaveAttribute('aria-label', 'flag: Paraguay');
+  await expect(composeNamed).toHaveAttribute('data-name', 'flag: Paraguay');
   const composeDupLabels = await page.evaluate(() => {
     const byLabel = new Map();
     for (const btn of document.querySelectorAll('#compose-emoji-grid button')) {
@@ -2328,10 +2328,10 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionUnfiltered.overflowingButtons).toEqual([]);
   expect(reactionUnfiltered.unlabeledButtons).toEqual([]);
   expect(reactionUnfiltered.duplicateAriaLabels).toEqual([]);
-  const reactionUnmapped = reactionPanel.locator('.emoji-grid button[data-emoji="🇵🇾"]');
-  await expect(reactionUnmapped).toHaveAttribute('title', '🇵🇾');
-  await expect(reactionUnmapped).toHaveAttribute('aria-label', '🇵🇾');
-  await expect(reactionUnmapped).toHaveAttribute('data-name', '🇵🇾');
+  const reactionNamed = reactionPanel.locator('.emoji-grid button[data-emoji="🇵🇾"]');
+  await expect(reactionNamed).toHaveAttribute('title', 'flag: Paraguay');
+  await expect(reactionNamed).toHaveAttribute('aria-label', 'flag: Paraguay');
+  await expect(reactionNamed).toHaveAttribute('data-name', 'flag: Paraguay');
 
   // Force one reaction glyph wider than its cell to verify fitEmojiGridButtons actually shrinks it to fit.
   try {
@@ -2387,16 +2387,16 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionNarrow.overflowingButtons).toEqual([]);
   await page.setViewportSize({ width: 420, height: 820 });
 
-  for (const query of ['party', 'heart', '🇵🇾']) {
+  for (const query of ['party', 'heart', 'paraguay']) {
     await reactionPanel.locator('.emoji-search input').fill(query);
     const reactionFiltered = await reactionMetrics();
     expect(reactionFiltered.visibleButtons).toBeGreaterThan(0);
     expect(reactionFiltered.gridScrollWidth).toBeLessThanOrEqual(reactionFiltered.gridClientWidth);
     expect(reactionFiltered.overflowingButtons).toEqual([]);
-    if (query === 'party' || query === '🇵🇾') {
+    if (query === 'party' || query === 'paraguay') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
-    if (query === '🇵🇾') {
+    if (query === 'paraguay') {
       expect(reactionFiltered.visibleButtons).toBe(1);
     }
   }
