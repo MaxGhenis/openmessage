@@ -1,0 +1,38 @@
+name: Keyboard scroll proof (temporary)
+on:
+  push:
+    branches: ["test/om-keyboard-scroll"]
+permissions:
+  contents: read
+jobs:
+  keyboard:
+    name: ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Run
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          [ $VERSION = after ] || git checkout 1ad9792e6a52b363c85ba4076cf879c2ae129a0b -- internal/web/static/index.html
+          grep -c THREAD_SCROLL_KEYS internal/web/static/index.html || true
+          rc=0; bunx playwright test e2e/ui.spec.js -g "paging up with the keyboard" --retries=0 --repeat-each=5 --reporter=list > out.log 2>&1 || rc=$?
+          grep -E '✓|✘|passed|failed|Error:|Expected|Received' out.log | head -60
+          echo "PROBE $VERSION rc=$rc"
