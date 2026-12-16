@@ -59,7 +59,9 @@ func uiPage(t *testing.T) string {
 // runs only from same-origin files or as the page's own inline script,
 // matched by hash. 'unsafe-inline' would let injected markup run code again.
 func TestUIScriptDirectiveAllowsOnlyTheHashedPageScript(t *testing.T) {
-	page := uiPage(t)
+	// The emoji catalog is the one script file. TestEmojiDataIsOnlyData keeps
+	// code out of it.
+	page := strings.Replace(uiPage(t), `<script src="/emoji-data.js"></script>`, "", 1)
 	if strings.Count(strings.ToLower(page), "<script") != 1 {
 		t.Fatalf("index.html has %d script elements; the CSP hashes every inline one, but review any new script", strings.Count(strings.ToLower(page), "<script"))
 	}
@@ -99,6 +101,23 @@ func TestUIScriptDirectiveAllowsOnlyTheHashedPageScript(t *testing.T) {
 			if strings.Contains(directives["script-src"], banned) || strings.Contains(directives["default-src"], banned) {
 				t.Fatalf("%s CSP allows %s: %s", path, banned, csp)
 			}
+		}
+	}
+}
+
+// emojiDataLine matches a comment, a group of emoji, one emoji with its name,
+// and the lines that open and close the list.
+var emojiDataLine = regexp.MustCompile(`^(?://.*|const OPENMESSAGE_EMOJI_DATA = \[|  \{ name: "[^"\\]+", emojis: \[|    \["[^"\\]+", "[^"\\]+"\],|  \] \},|\];)$`)
+
+// TestEmojiDataIsOnlyData keeps code out of the one script file the page loads.
+func TestEmojiDataIsOnlyData(t *testing.T) {
+	data, err := staticFS.ReadFile("static/emoji-data.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if !emojiDataLine.MatchString(line) {
+			t.Errorf("emoji-data.js:%d is not plain data: %q", i+1, line)
 		}
 	}
 }

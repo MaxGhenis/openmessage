@@ -2065,8 +2065,6 @@ html, body {
 .emoji-full-panel .emoji-grid button {
   background: none;
   border: none;
-  min-width: 0;
-  overflow: hidden;
   font-size: 24px;
   width: 100%;
   height: 36px;
@@ -17037,14 +17035,15 @@ body.sidebar-resizing {
       const scaled = Math.max(10, Math.floor((baseFontSize * cw) / sw));
       btn.style.fontSize = `${scaled}px`;
     }
-    for (const [btn] of overflowing) {
-      let size = parseFloat(btn.style.fontSize) || baseFontSize;
-      while (size > 10 && btn.clientWidth > 0 && btn.scrollWidth > btn.clientWidth) {
-        size -= 1;
-        btn.style.fontSize = `${size}px`;
-      }
-      btn.dataset.fittedWidth = gridWidthKey;
+    // Measure every button, then shrink every one that is still too wide.
+    // Alternating button by button would lay out the whole grid each time.
+    let tooWide = overflowing.map(([btn]) => btn);
+    while (tooWide.length) {
+      tooWide = tooWide.filter(btn =>
+        parseFloat(btn.style.fontSize) > 10 && btn.clientWidth > 0 && btn.scrollWidth > btn.clientWidth);
+      for (const btn of tooWide) btn.style.fontSize = `${parseFloat(btn.style.fontSize) - 1}px`;
     }
+    for (const [btn] of overflowing) btn.dataset.fittedWidth = gridWidthKey;
   }
 
   function fitOpenEmojiGrids() {
