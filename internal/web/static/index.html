@@ -12313,12 +12313,23 @@ body.sidebar-resizing {
     return false;
   }
 
-  function queuedSendCanFlush(item) {
+  function queuedSendCanFlush(item, now = Date.now()) {
     return item
       && item.status === 'pending'
       && !item.wait_for_reconnect
-      && Number(item.next_attempt_at || 0) <= Date.now()
-      && platformReadyForQueuedSend(item.platform);
+      && Number(item.next_attempt_at || 0) <= now
+      && platformReadyForQueuedSend(item.platform)
+      && queuedSendIsNextInConversation(item);
+  }
+
+  // A conversation's queued messages go out in order: none goes while an earlier
+  // one there is still waiting or sending. A failed one waits for you to retry
+  // it, so it doesn't hold the others back.
+  function queuedSendIsNextInConversation(item) {
+    const index = pendingSendQueue.findIndex(candidate => candidate.id === item.id);
+    return index >= 0 && !pendingSendQueue.slice(0, index).some(earlier => (
+      earlier.conversation_id === item.conversation_id && earlier.status !== 'failed'
+    ));
   }
 
   function resetQueuedSendsWaitingForReconnect(platform) {
@@ -12552,13 +12563,16 @@ body.sidebar-resizing {
         }
       }
     }
-    if (pendingSendQueue.some(queuedSendCanFlush)) {
+    // One clock reading, so a retry that falls due between two checks is still
+    // either sent now or given a timer.
+    const now = Date.now();
+    if (pendingSendQueue.some(item => queuedSendCanFlush(item, now))) {
       scheduleQueuedSendFlush(0);
-    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
+    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > now)) {
       const nextAttempt = Math.min(...pendingSendQueue
-        .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
+        .filter(item => item.status === 'pending' && item.next_attempt_at > now)
         .map(item => item.next_attempt_at));
-      scheduleQueuedSendFlush(Math.max(500, nextAttempt - Date.now()));
+      scheduleQueuedSendFlush(Math.max(500, nextAttempt - now));
     }
   }
 
@@ -12575,6 +12589,10 @@ body.sidebar-resizing {
       next_attempt_at: 0,
       last_error: '',
     }) || item;
+    if (!queuedSendIsNextInConversation(updated)) {
+      showThreadFeedback('Message queued behind an earlier message in this conversation.', 'send');
+      return;
+    }
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
       return;
@@ -15741,7 +15759,7 @@ body.sidebar-resizing {
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
-      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
+      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item) && queuedSendIsNextInConversation(item));
       if (waitingItem) {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
@@ -17697,7 +17715,7 @@ body.sidebar-resizing {
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
-	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
+	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item) && queuedSendIsNextInConversation(item));
 	      if (waitingItem) {
 	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
 	      }
