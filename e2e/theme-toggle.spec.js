@@ -84,37 +84,48 @@ test.describe('Dark mode toggle button', () => {
     expect(state.sidebarPressed).toBe('false');
   });
 
-  test('exposes top-bar theme toggle on both mobile conversation list and open mobile thread header', async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.emulateMedia({ colorScheme: 'dark' });
-    await page.goto('/');
-    await expect(page.locator('#theme-toggle-btn')).toBeVisible();
+  test.describe('touch mobile (@media hover: none)', () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
-    // Open a thread on mobile: sidebar hides, chat header theme toggle stays accessible at top right.
-    await page.locator('#conversation-list .convo-item').first().click();
-    await expect(page.locator('#chat-header')).toBeVisible();
-    await expect(page.locator('#chat-header-theme-btn')).toBeVisible();
+    test('exposes top-bar theme toggle on both mobile conversation list and open mobile thread header without sticky hover styles', async ({ page }) => {
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.goto('/');
+      await expect(page.locator('#theme-toggle-btn')).toBeVisible();
 
-    // Verify chat header actions refresh does not clobber #chat-header-theme-btn and clicking toggles theme.
-    const layout = await page.evaluate(() => {
-      const header = document.getElementById('chat-header').getBoundingClientRect();
-      const fav = document.getElementById('chat-header-favorite-btn').getBoundingClientRect();
-      const theme = document.getElementById('chat-header-theme-btn').getBoundingClientRect();
-      return { header, fav, theme };
+      // Open a thread on mobile: sidebar hides, chat header theme toggle stays accessible at top right.
+      await page.locator('#conversation-list .convo-item').first().click();
+      await expect(page.locator('#chat-header')).toBeVisible();
+      await expect(page.locator('#chat-header-theme-btn')).toBeVisible();
+
+      // Verify chat header actions refresh does not clobber #chat-header-theme-btn and clicking toggles theme.
+      const layout = await page.evaluate(() => {
+        const header = document.getElementById('chat-header').getBoundingClientRect();
+        const fav = document.getElementById('chat-header-favorite-btn').getBoundingClientRect();
+        const theme = document.getElementById('chat-header-theme-btn').getBoundingClientRect();
+        return { header, fav, theme };
+      });
+      expect(layout.theme.left).toBeGreaterThanOrEqual(layout.fav.right - 1);
+      expect(layout.theme.right).toBeLessThanOrEqual(layout.header.right + 1);
+
+      await page.locator('#chat-header-theme-btn').hover();
+      await page.locator('#chat-header-theme-btn').click();
+      const afterChatToggle = await readThemeState(page);
+      expect(afterChatToggle.dataTheme).toBe('light');
+      expect(afterChatToggle.storedTheme).toBe('light');
+      expect(afterChatToggle.chatPressed).toBe('false');
+      expect(afterChatToggle.sidebarPressed).toBe('false');
+
+      // Under @media (hover: none), sticky :hover on #chat-header-theme-btn keeps resting --bg-surface (#f7f9fc), not --bg-hover (#eef3fb).
+      const chatBtnBg = await page.locator('#chat-header-theme-btn').evaluate((el) => window.getComputedStyle(el).backgroundColor);
+      expect(chatBtnBg).toBe('rgb(247, 249, 252)');
+
+      // Navigating back to the mobile list preserves the toggled theme and button state without sticky hover.
+      await page.locator('#chat-back-btn').click();
+      await expect(page.locator('#theme-toggle-btn')).toBeVisible();
+      await expect(page.locator('#theme-toggle-btn')).toHaveAttribute('aria-pressed', 'false');
+      await page.locator('#theme-toggle-btn').hover();
+      const sidebarBtnBg = await page.locator('#theme-toggle-btn').evaluate((el) => window.getComputedStyle(el).backgroundColor);
+      expect(sidebarBtnBg).toBe('rgb(255, 255, 255)');
     });
-    expect(layout.theme.left).toBeGreaterThanOrEqual(layout.fav.right - 1);
-    expect(layout.theme.right).toBeLessThanOrEqual(layout.header.right + 1);
-
-    await page.locator('#chat-header-theme-btn').click();
-    const afterChatToggle = await readThemeState(page);
-    expect(afterChatToggle.dataTheme).toBe('light');
-    expect(afterChatToggle.storedTheme).toBe('light');
-    expect(afterChatToggle.chatPressed).toBe('false');
-    expect(afterChatToggle.sidebarPressed).toBe('false');
-
-    // Navigating back to the mobile list preserves the toggled theme and button state.
-    await page.locator('#chat-back-btn').click();
-    await expect(page.locator('#theme-toggle-btn')).toBeVisible();
-    await expect(page.locator('#theme-toggle-btn')).toHaveAttribute('aria-pressed', 'false');
   });
 });
