@@ -5788,6 +5788,34 @@ test('narrow viewport uses single-pane flow with back button', async ({ page }) 
   await expect(page.locator('.sidebar')).toBeVisible();
 });
 
+test('narrow viewport browser back returns from conversation to list', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 820 });
+  await page.goto('/');
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(page.locator('#chat-header')).toBeHidden();
+
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('.sidebar')).toBeHidden();
+  await expect(page.locator('#chat-header')).toBeVisible();
+  await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeTruthy();
+  const sarahID = new URL(page.url()).searchParams.get('conversation');
+
+  // Hardware/gesture back (popstate) returns to the conversation selector instead of exiting.
+  await page.goBack();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(page.locator('#chat-header')).toBeHidden();
+  await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+
+  // Deep-linking directly into a conversation in narrow layout also seeds a list entry behind it.
+  await page.goto(`/?conversation=${encodeURIComponent(sarahID)}`);
+  await expect(page.locator('.sidebar')).toBeHidden();
+  await expect(page.locator('#chat-header')).toBeVisible();
+  await page.goBack();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(page.locator('#chat-header')).toBeHidden();
+  await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+});
+
 test('service worker keeps APIs network-only and serves the shell offline', async ({ browser, baseURL }) => {
   const context = await browser.newContext({ baseURL, serviceWorkers: 'allow' });
   const page = await context.newPage();
