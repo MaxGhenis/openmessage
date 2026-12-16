@@ -1,15 +1,13 @@
-# Homebrew cask for OpenMessage.
+# Homebrew cask for OpenMessage. This repo is its own tap:
 #
-# To install once this lands in homebrew/cask:
-#     brew install --cask openmessage
-#
-# To install from this repo while waiting on the upstream PR:
+#     brew update
 #     brew tap maxghenis/openmessage https://github.com/MaxGhenis/openmessage
 #     brew install --cask maxghenis/openmessage/openmessage
 #
-# The release workflow publishes a SHA256SUMS file alongside the DMG; bump the
-# `version` and `sha256` fields after each release publishes (see the
-# "Homebrew Cask" section of docs/release-checklist.md).
+# It needs Homebrew 5.1.11 (May 2026) or newer. Older versions read
+# `macos: :sonoma` as macOS 14 only, and refuse to install on later ones.
+#
+# To update it for a release, see docs/release-checklist.md.
 
 cask "openmessage" do
   version "0.2.9"
