@@ -4486,6 +4486,48 @@ test('sends a WhatsApp text message through the compose box', async ({ page }) =
   await expect(page.locator('#messages-area')).toContainText(outbound);
 });
 
+test('shows legacy sent checks for confirmed Signal and WhatsApp sends and keeps SMS and read markers unchanged', async ({ page }) => {
+  await useLegacyPrimaryMode(page);
+  await openConversation(page, 'Marcus Johnson');
+  for (const [name, platform] of [['Taylor Price', 'signal'], ['Mia Torres', 'whatsapp'], ['Sarah Chen', 'sms']]) {
+    const conversationID = await conversationIDNamed(page, name);
+    const now = Date.now();
+    // The e2e server uses v2 reads, which drop the sent status of synthetic messages.
+    // Real Desktop and missing-edit IDs end in 40 hex characters (signal_desktop.go signalDesktopMessageIDs);
+    // these start and end with nonzero digits, so a check that only looks for trailing or leading digits fails.
+    const unconfirmed = platform === 'signal'
+      ? ['signal:local:76e7cfa080913f4dae18d802d041de7d664b10e7', 'signal:missing-edit:3ead47a82a0d25985f22f10651d1f93b3abba319']
+      : [];
+    // WhatsApp IDs are 3EB0 plus 18 uppercase hex characters, not numbers.
+    const sentID = platform === 'whatsapp'
+      ? `whatsapp:3EB0${now.toString(16).toUpperCase().padStart(18, '0')}`
+      : `${platform}:${now}`;
+    const readID = `${platform}:${now - 1}`;
+    const messages = [sentID, readID, ...unconfirmed].map((id, i) => ({
+      ...syntheticOutgoingMessage({
+        id, conversationID, timestampMS: now - i, status: id === readID ? 'read' : 'sent', body: id, platform,
+      }),
+      // The server also sends the ID without its platform, so a check that reads this one instead fails.
+      source_id: id.slice(id.indexOf(':') + 1),
+    }));
+    await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
+    await openConversation(page, name);
+
+    const row = id => page.locator(`#messages-area .msg.sent[data-msg-id="${id}"]`);
+    await expect(row(sentID)).toBeVisible();
+    if (platform === 'sms') {
+      await expect(row(sentID).locator('.msg-status')).toHaveCount(0);
+    } else {
+      await expect(row(sentID).locator('.msg-status.status-sent:visible')).toHaveText('✓');
+    }
+    await expect(row(readID).locator('.msg-status.status-read:visible')).toHaveText('✓✓');
+    for (const id of unconfirmed) {
+      await expect(row(id)).toBeVisible();
+      await expect(row(id).locator('.msg-status')).toHaveCount(0);
+    }
+  }
+});
+
 test('renders read receipts for read messages', async ({ page, request }) => {
   const outbound = `Read receipt ${Date.now()}`;
 
@@ -6156,7 +6198,7 @@ async function triggerConversationMessagesSSE(request, legacyConversationID, sen
   expect(response.ok()).toBeTruthy();
 }
 
-function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '' }) {
+function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '', platform = 'sms' }) {
   const message = {
     MessageID: id,
     ConversationID: conversationID,
@@ -6166,7 +6208,7 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
     TimestampMS: timestampMS,
     Status: status,
     IsFromMe: true,
-    source_platform: 'sms',
+    source_platform: platform,
   };
   if (mediaID) message.MediaID = mediaID;
   if (mimeType) message.MimeType = mimeType;

@@ -11457,7 +11457,8 @@ body.sidebar-resizing {
       s.includes('NOT_DELIVERED_YET');
   }
 
-  function formatStatusIndicator(status) {
+  function formatStatusIndicator(message) {
+    const status = message.Status;
     if (!status) return '';
     const s = String(status).toUpperCase();
     // Failed states (checked before sending/delivered so error text cannot misclassify)
@@ -11476,8 +11477,11 @@ body.sidebar-resizing {
     if (s.includes('DELIVERED')) {
       return '<span class="msg-status status-delivered" title="Delivered">\u2713\u2713</span>';
     }
-    // Sent/complete (default for outgoing)
-    if ((state.v2Primary === true && s === 'SENT') || s.includes('COMPLETE') || s.includes('OUTGOING')) {
+    // Desktop imports can say "sent" without a confirmed Signal transport ID.
+    const platform = sourcePlatformOf(message);
+    const plainSent = s === 'SENT' && (state.v2Primary === true || platform === 'whatsapp' ||
+      (platform === 'signal' && /^signal:[1-9]\d*$/.test(message.MessageID)));
+    if (plainSent || s.includes('COMPLETE') || s.includes('OUTGOING')) {
       return '<span class="msg-status status-sent" title="Sent">\u2713</span>';
     }
     return '';
@@ -14087,7 +14091,7 @@ body.sidebar-resizing {
   function messageTimeInnerHTML(message) {
     const failedQueuedSend = isFailedQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
