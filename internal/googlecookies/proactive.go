@@ -49,10 +49,9 @@ type profileCookieWatcher struct {
 	retryAt  time.Time
 }
 
-// check uses the first successful load as a baseline. Only new or changed
-// browser values are applied, so unrelated database writes can't put old values
-// back into a jar that has already accepted more recent server cookies.
-func (w *profileCookieWatcher) check(ctx context.Context, now time.Time, stamp cookieDBStamp, load func(context.Context) (map[string]string, error), apply func(map[string]string)) error {
+// check uses the first successful load as a baseline. For subsequent changes
+// it passes the preceding browser value along with the new value.
+func (w *profileCookieWatcher) check(ctx context.Context, now time.Time, stamp cookieDBStamp, load func(context.Context) (map[string]string, error), apply func(previous, changed map[string]string)) error {
 	if !stamp.db.exists || stamp == w.stamp || now.Before(w.retryAt) {
 		return nil
 	}
@@ -67,14 +66,16 @@ func (w *profileCookieWatcher) check(ctx context.Context, now time.Time, stamp c
 	if w.previous == nil {
 		w.previous = make(map[string]string, len(cookies))
 	} else {
+		previousValues := make(map[string]string)
 		changed := make(map[string]string)
 		for name, value := range cookies {
 			if previous, ok := w.previous[name]; !ok || value != previous {
+				previousValues[name] = previous
 				changed[name] = value
 			}
 		}
 		if len(changed) > 0 {
-			apply(changed)
+			apply(previousValues, changed)
 		}
 	}
 	// A successful load can omit cookies that could not be decrypted. Keep
@@ -87,8 +88,10 @@ func (w *profileCookieWatcher) check(ctx context.Context, now time.Time, stamp c
 
 // WatchProfileChanges observes a local profile until ctx is canceled. It reads
 // cookie values only when the database or a write sidecar has changed and
-// delivers only browser changes since its initial successful read.
-func WatchProfileChanges(ctx context.Context, profile string, logger zerolog.Logger, apply func(map[string]string)) {
+// delivers only browser changes since its initial successful read, together
+// with the preceding values for those cookies. An empty preceding value means
+// the cookie was empty or absent.
+func WatchProfileChanges(ctx context.Context, profile string, logger zerolog.Logger, apply func(previous, changed map[string]string)) {
 	var watcher profileCookieWatcher
 	load := func(ctx context.Context) (map[string]string, error) {
 		ctx, cancel := context.WithTimeout(ctx, profileCookieLoadTimeout)

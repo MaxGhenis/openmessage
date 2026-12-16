@@ -18,13 +18,16 @@ func TestProfileCookieWatcherAppliesOnlyBrowserChanges(t *testing.T) {
 	now := time.Now()
 	stamp := cookieDBStamp{db: fileStamp{exists: true, size: 1}}
 	current := map[string]string{"SID": "browser-1", "SAPISID": "unchanged"}
-	applied := map[string]string{}
-	loads := 0
+	var previous, applied map[string]string
+	loads, calls := 0, 0
 	load := func(context.Context) (map[string]string, error) {
 		loads++
 		return maps.Clone(current), nil
 	}
-	apply := func(changed map[string]string) { maps.Copy(applied, changed) }
+	apply := func(before, changed map[string]string) {
+		previous, applied = before, changed
+		calls++
+	}
 	check := func(at time.Time, stamp cookieDBStamp) {
 		t.Helper()
 		if err := watcher.check(ctx, at, stamp, load, apply); err != nil {
@@ -48,6 +51,14 @@ func TestProfileCookieWatcherAppliesOnlyBrowserChanges(t *testing.T) {
 	if !maps.Equal(applied, map[string]string{"SID": "browser-2"}) {
 		t.Fatal("only the changed browser cookie should be applied")
 	}
+	if !maps.Equal(previous, map[string]string{"SID": "browser-1"}) {
+		t.Fatalf("previous values = %v, want the last browser value for SID", previous)
+	}
+	stamp.db.modTime++
+	check(now, stamp)
+	if calls != 1 {
+		t.Fatalf("applied %d times, want one application for one rotation", calls)
+	}
 }
 
 func TestProfileCookieWatcherRetainsCookiesAcrossPartialLoads(t *testing.T) {
@@ -61,7 +72,7 @@ func TestProfileCookieWatcherRetainsCookiesAcrossPartialLoads(t *testing.T) {
 	for _, cookies := range []map[string]string{complete, partial, complete} {
 		stamp.db.modTime++
 		load := func(context.Context) (map[string]string, error) { return cookies, nil }
-		apply := func(changed map[string]string) {
+		apply := func(_, changed map[string]string) {
 			t.Errorf("unchanged browser cookies were applied after a partial load: %v", changed)
 		}
 		if err := watcher.check(ctx, now, stamp, load, apply); err != nil {
@@ -85,7 +96,7 @@ func TestProfileCookieWatcherRetriesUnreadableUpdate(t *testing.T) {
 		return map[string]string{"SID": "new"}, nil
 	}
 	applied := 0
-	apply := func(map[string]string) { applied++ }
+	apply := func(map[string]string, map[string]string) { applied++ }
 	if err := watcher.check(ctx, now, stamp, load, apply); !errors.Is(err, loadErr) {
 		t.Fatalf("check error = %v, want read failure", err)
 	}
@@ -125,7 +136,7 @@ func TestProfileCookieWatcherCanceledLoadDoesNotApply(t *testing.T) {
 	err := watcher.check(ctx, time.Now(), stamp, func(context.Context) (map[string]string, error) {
 		cancel()
 		return map[string]string{"SID": "new"}, nil
-	}, func(map[string]string) {
+	}, func(map[string]string, map[string]string) {
 		t.Error("canceled generation applied browser cookies")
 	})
 	if !errors.Is(err, context.Canceled) || watcher.previous["SID"] != "old" {
@@ -140,7 +151,7 @@ func TestWatchProfileChangesStopsOnCancellation(t *testing.T) {
 	profile := t.TempDir()
 	go func() {
 		defer close(done)
-		WatchProfileChanges(ctx, profile, zerolog.Nop(), func(map[string]string) {
+		WatchProfileChanges(ctx, profile, zerolog.Nop(), func(map[string]string, map[string]string) {
 			t.Error("empty profile applied cookies")
 		})
 	}()
@@ -149,5 +160,32 @@ func TestWatchProfileChangesStopsOnCancellation(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("watcher did not stop when its connection context was canceled")
+	}
+}
+
+func TestProfileCookieWatcherReportsMissingBaselineValue(t *testing.T) {
+	var watcher profileCookieWatcher
+	ctx := context.Background()
+	now := time.Now()
+	stamp := cookieDBStamp{db: fileStamp{exists: true, size: 1}}
+	cookies := map[string]string{"SID": "unchanged"}
+	load := func(context.Context) (map[string]string, error) { return cookies, nil }
+	calls := 0
+	apply := func(previous, changed map[string]string) {
+		calls++
+		if !maps.Equal(previous, map[string]string{"OSID": ""}) || !maps.Equal(changed, map[string]string{"OSID": "browser"}) {
+			t.Errorf("changes from a partial baseline = %v -> %v", previous, changed)
+		}
+	}
+	if err := watcher.check(ctx, now, stamp, load, apply); err != nil {
+		t.Fatal(err)
+	}
+	cookies["OSID"] = "browser"
+	stamp.db.modTime++
+	if err := watcher.check(ctx, now, stamp, load, apply); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("applied %d times, want once when the cookie first appears", calls)
 	}
 }
