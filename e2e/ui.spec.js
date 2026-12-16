@@ -1556,11 +1556,16 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
 
   // Clicking message action triggers (.action-react, .action-reply, .action-forward) closes compose emoji drawer and syncs aria-expanded.
   const firstMsg = page.locator('#messages-area .msg').first();
+  // The app still follows the bottom after Playwright's hover scrolls the thread
+  // up, so a photo that loads then takes it back down. Hover until the click lands.
+  const clickOnFirstMsg = button => expect(async () => {
+    await firstMsg.hover();
+    await firstMsg.locator(button).click({ timeout: 500 });
+  }).toPass();
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-react').click();
+  await clickOnFirstMsg('.action-react');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(firstMsg.locator('.emoji-picker')).toHaveClass(/show/);
@@ -1574,8 +1579,7 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(panel).toHaveClass(/show/);
   await expect(firstMsg.locator('.emoji-picker')).not.toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-reply').click();
+  await clickOnFirstMsg('.action-reply');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
@@ -1584,8 +1588,7 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-forward').click();
+  await clickOnFirstMsg('.action-forward');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#forward-overlay')).toBeVisible();
@@ -5617,6 +5620,28 @@ test('a reply jump without pointer scroll intent stops following, so a later res
     el.querySelector('.msg-reply-preview').click();
   });
   await expectMessageStaysVisibleAfterResize(page, area, targetID);
+});
+
+test('paging up with the keyboard stops following, so a later resize keeps the place', async ({ page }) => {
+  const area = await openJumpThread(page);
+  // Click the thread's margin, past the 6 px sidebar handle, so the keys scroll
+  // it. Then wait until the click itself no longer counts as scrolling (1.2 s).
+  await area.click({ position: { x: 14, y: 200 } });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('PageUp');
+  const place = () => area.evaluate(el => ({
+    top: el.scrollTop,
+    fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+  }));
+  await expect.poll(async () => (await place()).fromBottom).toBeGreaterThan(200);
+  await page.waitForTimeout(500);
+  const before = await place();
+
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: size.height - 30 });
+  await page.waitForTimeout(300);
+  const after = await place();
+  expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
 });
 
 test('sends an AI draft from the thread banner', async ({ page }) => {
