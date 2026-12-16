@@ -8591,10 +8591,11 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.keyboard.press('Enter');
   await expect(zoomResetBtn).toHaveText('150%');
 
-  // Cycling Shift+Tab wraps inside the modal from first focusable to last focusable.
+  // Cycling Shift+Tab wraps inside the modal from first focusable to last focusable,
+  // which is Next photo, because the thread has other photos.
   await closeBtn.focus();
   await page.keyboard.press('Shift+Tab');
-  await expect(zoomInBtn).toBeFocused();
+  await expect(overlay.locator('.fullscreen-next')).toBeFocused();
 
   // Disabling zoomOutBtn at 100% keeps focus inside the modal (never document.body).
   await zoomOutBtn.focus();
