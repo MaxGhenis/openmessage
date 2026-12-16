@@ -1,0 +1,35 @@
+name: Emoji picker speed (temporary)
+on:
+  push:
+    branches: ["test/om-188-speed"]
+permissions:
+  contents: read
+jobs:
+  speed:
+    name: ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Run
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          if [ $VERSION = before ]; then git checkout 1ad9792e6a52b363c85ba4076cf879c2ae129a0b -- internal/web/static/index.html internal/web/static/sw.js; fi
+          for n in 1 2 3; do bunx playwright test e2e/speed-tmp.spec.js --retries=0 --workers=1 --reporter=list > out.log 2>&1 || true; grep -E 'SPEED|✘|Error:' out.log; done
