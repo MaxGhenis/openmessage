@@ -92,8 +92,11 @@ func addSignalEditTimes(tx *sql.Tx, messageID string, editTimes []int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`,
-		formatSignalEditTimes(append(parseSignalEditTimes(stored), valid...)), messageID)
+	formatted := formatSignalEditTimes(append(parseSignalEditTimes(stored), valid...))
+	if formatted == stored {
+		return nil
+	}
+	_, err = tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`, formatted, messageID)
 	return err
 }
 

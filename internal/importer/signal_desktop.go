@@ -291,6 +291,13 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				msg.SourceID = canon.SourceID
 			}
 		}
+		editTimes := signalDesktopEditTimes(row)
+		for _, t := range editTimes {
+			if t > 0 {
+				msg.Edited = true
+				break
+			}
+		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {
@@ -309,7 +316,6 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		desktopReactions := msg.Reactions
 		msg.Reactions = ""
-		editTimes := signalDesktopEditTimes(row)
 		updated, err := store.UpsertArchivedSignalMessage(msg, editTimes)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
@@ -730,8 +736,9 @@ func signalDesktopEditTimes(row signalDesktopMessageRow) []int64 {
 			Timestamp int64 `json:"timestamp"`
 		}
 		if err := json.Unmarshal([]byte(rawHistory), &entries); err == nil {
+			origTS := signalDesktopMessageTimestamp(row)
 			for _, entry := range entries {
-				if entry.Timestamp > 0 && (row.SentAt <= 0 || entry.Timestamp != row.SentAt) {
+				if entry.Timestamp > 0 && (origTS <= 0 || entry.Timestamp != origTS) {
 					times = append(times, entry.Timestamp)
 				}
 			}

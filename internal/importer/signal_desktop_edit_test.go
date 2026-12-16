@@ -116,3 +116,60 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 		t.Fatalf("after newer live edit: body=%q edited=%v, want 'live edit 3', true", got.Body, got.Edited)
 	}
 }
+
+func TestSignalDesktopEditedMessageOutranksLongerUneditedDuplicate(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-dedupe-edit"
+		sender         = "+15551230099"
+		sentAt         = int64(1_700_000_050_000)
+		editAt         = sentAt + 5_000
+	)
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Dedupe Edit Group', 'group-dedupe-edit', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES (
+			'desktop-edited',
+			'group',
+			'incoming',
+			'short edit',
+			%d,
+			%d,
+			'%s',
+			'{"editMessageTimestamp":%d}'
+		);`, sentAt, sentAt, sentAt, sender, editAt)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	desktop := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
+
+	// Seed an unedited legacy/body-hashed duplicate with a longer body.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:legacy-unedited-dup",
+		ConversationID: conversationID,
+		SenderName:     "Ann",
+		SenderNumber:   sender,
+		Body:           "much longer original unedited message body",
+		TimestampMS:    sentAt,
+		Status:         "received",
+		SourcePlatform: "signal",
+		SourceID:       "legacy-unedited-dup",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := desktop.ImportFromDB(store)
+	if err != nil || len(res.Errors) > 0 {
+		t.Fatalf("ImportFromDB: %+v, err=%v", res, err)
+	}
+	if res.MessagesImported != 1 {
+		t.Fatalf("MessagesImported = %d, want 1 (edited message must not be dropped by unedited duplicate)", res.MessagesImported)
+	}
+	canonicalID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+	got, err := store.GetMessageByID(canonicalID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(%s): %v", canonicalID, err)
+	}
+	if got.Body != "short edit" || !got.Edited {
+		t.Fatalf("got body=%q edited=%v, want 'short edit', true", got.Body, got.Edited)
+	}
+}
