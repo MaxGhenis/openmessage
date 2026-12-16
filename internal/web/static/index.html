@@ -15561,6 +15561,14 @@ body.sidebar-resizing {
     }, {passive: true});
   });
 
+  // These keys scroll the thread too, unless they're typed into a text box.
+  const THREAD_SCROLL_KEYS = ['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ', 'Tab'];
+  document.addEventListener('keydown', (event) => {
+    if (!THREAD_SCROLL_KEYS.includes(event.key)) return;
+    if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+    armThreadUserScrollIntent();
+  }, {passive: true});
+
   $messagesArea.addEventListener('pointerdown', () => {
     threadPointerScrollActive = true;
     armThreadUserScrollIntent(1200);
