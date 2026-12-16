@@ -1,0 +1,145 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/protocol-label.spec.js --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "label-code-on-main": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    return displayProtocolOf(route) === 'RCS' ? 'rcs' : 'sms';",
+              "    const protocol = route && route.ConversationID === activeConvoId\n      ? (activeProtocolDetail || displayProtocolOf(route))\n      : displayProtocolOf(route);\n    return protocol === 'RCS' ? 'rcs' : 'sms';"
+             ],
+             [
+              "  let scheduledStripConvoId = '';\n",
+              "  let scheduledStripConvoId = '';\n  let activeProtocolDetail = '';\n"
+             ],
+             [
+              "  function updateChatHeaderPlatform() {\n",
+              "  function updateChatHeaderPlatform(protocolDetail = '') {\n    activeProtocolDetail = protocolDetail || displayProtocolOf(activeConversation);\n"
+             ],
+             [
+              "  function refreshConversationChrome() {\n    updateChatHeaderPlatform();\n",
+              "  function refreshConversationChrome(protocolDetail = activeProtocolDetail) {\n    updateChatHeaderPlatform(protocolDetail);\n"
+             ],
+             [
+              "    activeConvoIsGroup = !!convo.IsGroup;\n    if (isConversationSwitch) {",
+              "    activeConvoIsGroup = !!convo.IsGroup;\n    activeProtocolDetail = '';\n    if (isConversationSwitch) {"
+             ]
+            ]
+           ],
+           "thread-decides": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    refreshConversationChrome();\n    hydrateLinkPreviews();\n",
+              "    const notice = allMsgs.findLast(m => (m.Status || '').startsWith('TOMBSTONE_'));\n    if (notice) activeConversation.display_protocol = notice.Status.includes('RCS') ? 'RCS' : 'Text';\n    refreshConversationChrome();\n    hydrateLinkPreviews();\n"
+             ]
+            ]
+           ],
+           "found-conversation-dropped": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (!routes.some(route => route.ConversationID === convo.ConversationID)) routes.push(convo);\n",
+              "    if (!routes.length) routes.push(convo);\n"
+             ]
+            ]
+           ],
+           "one-tab-per-platform": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (!routes.some(route => route.ConversationID === convo.ConversationID)) routes.push(convo);\n",
+              "    if (!routes.some(route => sourcePlatformOf(route) === sourcePlatformOf(convo))) routes.push(convo);\n"
+             ]
+            ]
+           ],
+           "the-given-copy-wins": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    return sortRouteConversations(routes);\n",
+              "    return sortRouteConversations(routes.map(route => route.ConversationID === convo.ConversationID ? convo : route));\n"
+             ]
+            ]
+           ],
+           "dialog-names-the-platform": [
+            "internal/web/static/index.html",
+            [
+             [
+              "const routePlatform = displayPlatformForRoute(route);\n      const isActive",
+              "const routePlatform = sourcePlatformOf(route);\n      const isActive"
+             ]
+            ]
+           ],
+           "reply-hint-names-the-platform": [
+            "internal/web/static/index.html",
+            [
+             [
+              "return `Open the ${routeDisplayLabel(sibling)} route to reply`;",
+              "return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to reply`;"
+             ]
+            ]
+           ],
+           "draft-hint-names-the-platform": [
+            "internal/web/static/index.html",
+            [
+             [
+              "return `Open the ${routeDisplayLabel(sibling)} route to ${action} from OpenMessage.`;",
+              "return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to ${action} from OpenMessage.`;"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/protocol-label.spec.js --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/protocol-label.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
