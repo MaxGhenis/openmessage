@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/user"
@@ -13,9 +14,9 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
-	"github.com/maxghenis/openmessage/internal/importer"
 	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -146,6 +147,7 @@ type App struct {
 	Connected              atomic.Bool
 	OnConversationsChange  func()
 	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
 	OnMessagesChange       func(string)
 	OnStatusChange         func(bool)
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
@@ -167,6 +169,11 @@ type App struct {
 	avatarSyncClosed          bool
 	avatarSyncQueue           chan db.ContactAvatarCandidate
 	avatarSyncStop            chan struct{}
+	schedulerMu               sync.Mutex
+	schedulerOnce             sync.Once
+	schedulerStop             chan struct{}
+	schedulerClosed           bool
+	schedulerWG               sync.WaitGroup
 	whatsAppMu                sync.Mutex
 	WhatsApp                  *whatsapplive.Bridge
 	whatsAppLifecycleMu       sync.RWMutex
@@ -189,6 +196,7 @@ type App struct {
 	googleRepairPaceMu        sync.RWMutex
 	googlePull                googlePullHealth
 	googleRepairPaceCount     func() uint64
+	googleCanRepair           func() bool
 	googleSupervisorStatus    func() (GoogleSupervisorStatus, bool)
 	signalLifecycleMu         sync.RWMutex
 	signalLifecycleNotifier   SignalLifecycleNotifier
@@ -456,6 +464,7 @@ func newApp(logger zerolog.Logger, runRepairSweeps bool) (*App, error) {
 		}
 		return nil, fmt.Errorf("open db: %w", err)
 	}
+	store.SetLogger(logger)
 	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		if err := chmodIfExists(path, 0600); err != nil {
 			store.Close()
@@ -552,8 +561,13 @@ func repairStartupArtifacts(logger zerolog.Logger, store *db.Store) {
 	} else if removed > 0 {
 		logger.Info().Int("removed", removed).Msg("Removed empty stub messages")
 	}
-	if !Sandboxed() {
-		if mediaRepair, err := (&importer.WhatsAppNative{}).RepairLegacyMediaPlaceholders(store); err != nil {
+	if removed, err := store.RepairOrphanTmpMessages(); err != nil {
+		logger.Warn().Err(err).Msg("Failed to remove orphaned tmp outgoing placeholders")
+	} else if removed > 0 {
+		logger.Info().Int("removed", removed).Msg("Removed orphaned tmp outgoing placeholders")
+	}
+	if !Sandboxed() && LocalImportEnabled("whatsapp") {
+		if mediaRepair, err := repairLegacyWhatsAppMedia(store); err != nil {
 			logger.Warn().Err(err).Msg("Failed to repair legacy WhatsApp media placeholders")
 		} else if mediaRepair.MessagesRepaired > 0 {
 			logger.Info().
@@ -685,7 +699,7 @@ func (a *App) LoadAndConnect() error {
 		a.EventHandler.Handle(evt)
 	})
 
-	if err := cli.GM.Connect(); err != nil {
+	if err := cli.GM.Connect(context.Background()); err != nil {
 		a.setGoogleLastError(err.Error())
 		// A 401/UNAUTHENTICATED on connect or token refresh means the session
 		// is genuinely dead — the phone unlinked this device. Retrying can't
@@ -833,7 +847,16 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	blocked := supervisor != nil && supervisor.State == "blocked"
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
-	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing)
+	a.googleRepairPaceMu.RLock()
+	canRepair := a.googleCanRepair
+	a.googleRepairPaceMu.RUnlock()
+	cannotAutoRefresh := (canRepair != nil && !canRepair()) || blocked
+	rawAuthExpired := a.googleAuthExpired.Load()
+	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing || (rawAuthExpired && cannotAutoRefresh))
+	authExpired := rawAuthExpired && !cannotAutoRefresh
+	if cannotAutoRefresh {
+		lastError = googleExpiredLastError(lastError, supervisor)
+	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,
 		Paired:       paired,
@@ -848,7 +871,7 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		// it needs a person, though not a re-pair.
 		NeedsRepair:     needsRepair,
 		LastError:       lastError,
-		AuthExpired:     a.googleAuthExpired.Load(),
+		AuthExpired:     authExpired,
 		PhoneResponding: a.GooglePhoneResponding(),
 		RepairsPaced:    a.GoogleRepairsPaced(),
 		Reconnecting: paired && !connected && !needsRepair &&
@@ -857,6 +880,14 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		Supervisor:    supervisor,
 		PullHealth:    a.GooglePullHealth(),
 	}
+}
+
+// SetGoogleCanRepair installs the predicate reporting whether automatic Google
+// cookie refresh is configured on this host.
+func (a *App) SetGoogleCanRepair(canRepair func() bool) {
+	a.googleRepairPaceMu.Lock()
+	a.googleCanRepair = canRepair
+	a.googleRepairPaceMu.Unlock()
 }
 
 // SetGoogleSupervisorStatus installs the reader of the Google supervisor's
@@ -989,6 +1020,7 @@ func (a *App) GetBackfillProgress() BackfillSnapshot {
 }
 
 func (a *App) Close() {
+	a.StopScheduler()
 	a.StopGoogleAvatarSync()
 	if cli := a.GetClient(); cli != nil {
 		cli.GM.Disconnect()

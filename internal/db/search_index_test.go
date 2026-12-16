@@ -10,11 +10,16 @@ import (
 	"time"
 )
 
-// searchIndexEntries returns every (message_id, body) pair the search index
-// holds, sorted.
+// searchIndexEntries returns every (message_id, body) pair currently indexed
+// in searchIndexTable (joined via the external-content _docsize table), sorted.
 func searchIndexEntries(t testing.TB, s *Store) []string {
 	t.Helper()
-	return sortedMessagePairs(t, s, `SELECT message_id, body FROM messages_fts ORDER BY message_id, body`)
+	return sortedMessagePairs(t, s, `
+		SELECT m.message_id, m.body
+		FROM `+searchIndexTable+`_docsize d
+		JOIN messages m ON m.rowid = d.id
+		ORDER BY m.message_id, m.body
+	`)
 }
 
 // messageEntries returns every stored (message_id, body) pair, sorted.
@@ -49,7 +54,11 @@ func sortedMessagePairs(t testing.TB, s *Store, query string) []string {
 // re-inserts an entry moves it to a new rowid.
 func searchIndexRowIDs(t testing.TB, s *Store) map[int64]string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT rowid, message_id FROM messages_fts`)
+	rows, err := s.db.Query(`
+		SELECT d.id, m.message_id
+		FROM ` + searchIndexTable + `_docsize d
+		JOIN messages m ON m.rowid = d.id
+	`)
 	if err != nil {
 		t.Fatalf("read search index rowids: %v", err)
 	}
@@ -83,6 +92,7 @@ func signalDuplicateCount(t testing.TB, s *Store) int {
 // duplicate groups.
 type indexOp struct {
 	Kind, ID, Conv, Sender, Time, Body, Reactions, Platform int
+	Edited                                                  bool
 }
 
 const (
@@ -120,6 +130,7 @@ func (op indexOp) message() *Message {
 		Reactions:      indexOpReactions[op.Reactions],
 		SourcePlatform: indexOpPlatforms[op.Platform],
 		SourceID:       "source-" + indexOpIDs[op.ID],
+		Edited:         op.Edited,
 	}
 }
 
@@ -133,6 +144,7 @@ func randomIndexOp(r *rand.Rand, kind int) indexOp {
 		Body:      r.Intn(len(indexOpBodies)),
 		Reactions: r.Intn(len(indexOpReactions)),
 		Platform:  r.Intn(len(indexOpPlatforms)),
+		Edited:    r.Intn(2) == 1,
 	}
 }
 
@@ -268,6 +280,7 @@ func (op indexOp) duplicateMessage(ids []string) *Message {
 		TimestampMS:    duplicateTimestamps[op.Time%len(duplicateTimestamps)],
 		Reactions:      duplicateReactions[op.Reactions%len(duplicateReactions)],
 		SourcePlatform: duplicatePlatforms[op.Platform%len(duplicatePlatforms)],
+		Edited:         op.Edited,
 	}
 }
 
@@ -277,6 +290,7 @@ func (signalDuplicateCase) Generate(r *rand.Rand, _ int) reflect.Value {
 			ID: r.Intn(6), Conv: r.Intn(len(indexOpConvs)), Sender: r.Intn(len(indexOpSenders)),
 			Time: r.Intn(len(duplicateTimestamps)), Body: r.Intn(len(duplicateBodies)),
 			Reactions: r.Intn(len(duplicateReactions)), Platform: r.Intn(len(duplicatePlatforms)),
+			Edited: r.Intn(2) == 1,
 		}
 	}
 	c := signalDuplicateCase{Stored: make([]indexOp, r.Intn(9)), Candidate: randomOp()}
@@ -356,6 +370,7 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 		}
 	}
 	before := searchIndexRowIDs(t, store)
+	beforeData := sortedMessagePairs(t, store, `SELECT CAST(id AS TEXT), hex(block) FROM `+searchIndexTable+`_data ORDER BY id`)
 
 	resave := &Message{MessageID: "m1", ConversationID: "c1", Body: "needle", TimestampMS: 1000, Status: "received"}
 	if err := store.UpsertMessage(resave); err != nil {
@@ -370,6 +385,9 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 	if got := searchIndexRowIDs(t, store); !reflect.DeepEqual(got, before) {
 		t.Fatalf("search index rowids after unchanged saves = %v, want %v untouched", got, before)
 	}
+	if gotData := sortedMessagePairs(t, store, `SELECT CAST(id AS TEXT), hex(block) FROM `+searchIndexTable+`_data ORDER BY id`); !reflect.DeepEqual(gotData, beforeData) {
+		t.Fatalf("search index _data blocks changed after unchanged saves")
+	}
 
 	if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "haystack", TimestampMS: 1000}); err != nil {
 		t.Fatalf("edit: %v", err)
@@ -379,7 +397,7 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 	}
 	// Search the index itself: SearchMessages answers from LIKE over messages
 	// whenever the index query fails or finds nothing.
-	rows, err := store.db.Query(`SELECT message_id FROM messages_fts WHERE messages_fts MATCH '"needle"' ORDER BY message_id`)
+	rows, err := store.db.Query(`SELECT message_id FROM ` + searchIndexTable + ` WHERE ` + searchIndexTable + ` MATCH '"needle"' ORDER BY message_id`)
 	if err != nil {
 		t.Fatalf("MATCH needle: %v", err)
 	}
@@ -458,8 +476,11 @@ func TestSearchIndexRebuildRollsBackWhole(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	// Make the index stale, as a write by an older build can.
-	if _, err := store.db.Exec(`DELETE FROM messages_fts WHERE message_id = 'm1'`); err != nil {
+	// Make the index stale by removing m1's entry from the external-content index.
+	if _, err := store.db.Exec(`
+		INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body)
+		SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm1'
+	`); err != nil {
 		t.Fatalf("drop an index entry: %v", err)
 	}
 	stale := searchIndexEntries(t, store)
@@ -544,10 +565,15 @@ func TestSignalCleanupKeepsTheSearchIndexInSync(t *testing.T) {
 	}
 }
 
-// A save reads the stored body before it writes. It waits for another
+// A save reads the stored row before it writes. It waits for another
 // connection's write lock, as a write-first save always did, instead of
-// failing at once with SQLITE_BUSY.
+// failing at once with SQLITE_BUSY. It then sees what that connection wrote.
 func TestUpsertMessageWaitsForAnotherConnectionsWriteLock(t *testing.T) {
+	t.Run("live", func(t *testing.T) { testSaveWaitsForWriteLock(t, (*Store).UpsertMessage, false) })
+	t.Run("archived", func(t *testing.T) { testSaveWaitsForWriteLock(t, (*Store).UpsertArchivedMessage, true) })
+}
+
+func testSaveWaitsForWriteLock(t *testing.T, save func(*Store, *Message) error, keepsMention bool) {
 	path := filepath.Join(t.TempDir(), "messages.db")
 	first, err := New(path)
 	if err != nil {
@@ -567,25 +593,28 @@ func TestUpsertMessageWaitsForAnotherConnectionsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Begin(second): %v", err)
 	}
-	if _, err := holder.Exec(`UPDATE conversations SET name = name`); err != nil {
+	if _, err := holder.Exec(`UPDATE messages SET mentions_me = 1`); err != nil {
 		holder.Rollback()
 		t.Fatalf("take the write lock: %v", err)
 	}
 	saved := make(chan error, 1)
 	go func() {
-		saved <- first.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "after", TimestampMS: 1000})
+		saved <- save(first, &Message{MessageID: "m1", ConversationID: "c1", Body: "after", TimestampMS: 1000})
 	}()
 	select {
 	case err := <-saved:
 		holder.Rollback()
-		t.Fatalf("UpsertMessage returned while another connection held the write lock: %v", err)
+		t.Fatalf("the save returned while another connection held the write lock: %v", err)
 	case <-time.After(300 * time.Millisecond):
 	}
 	if err := holder.Commit(); err != nil {
 		t.Fatalf("Commit(second): %v", err)
 	}
 	if err := <-saved; err != nil {
-		t.Fatalf("UpsertMessage once the lock was free: %v", err)
+		t.Fatalf("the save once the lock was free: %v", err)
+	}
+	if got, err := first.GetMessageByID("m1"); err != nil || got == nil || got.MentionsMe != keepsMention {
+		t.Fatalf("message = %+v, %v; want mentions_me = %v", got, err, keepsMention)
 	}
 	if got, want := searchIndexEntries(t, first), []string{"m1\x00after"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("search index = %q, want %q", got, want)

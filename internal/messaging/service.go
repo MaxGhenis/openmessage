@@ -81,9 +81,11 @@ type MessageService struct {
 	transportTimeout       time.Duration
 	mediaTransportTimeout  time.Duration
 	transportShutdownGrace time.Duration
+	skipStoredEchoRecheck  bool
 	transport              transportCalls
 	passes                 dispatchPasses
-	leaseFailures          dispatchLeaseFailures
+	leaseFailures          failureRecord[FailedLease]
+	recoveryFailures       failureRecord[FailedRecovery]
 
 	wake chan struct{}
 
@@ -143,6 +145,26 @@ func NewMessageService(
 		wake:    make(chan struct{}, 1),
 		changed: make(chan struct{}),
 	}, nil
+}
+
+// SetMediaTransportTimeout overrides the per-call bound for media dispatch.
+// Non-positive durations are ignored so callers keep the default 5-minute bound.
+func (s *MessageService) SetMediaTransportTimeout(timeout time.Duration) {
+	if s == nil || timeout <= 0 {
+		return
+	}
+	s.mediaTransportTimeout = timeout
+}
+
+// SetStoredEchoRecheck turns off, or back on, pairing a media send whose
+// outcome was just recorded with an image echo stored while it was
+// dispatching (pairStoredMediaEchoes). It is on by default; a test that
+// models a build without it turns it off.
+func (s *MessageService) SetStoredEchoRecheck(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.skipStoredEchoRecheck = !enabled
 }
 
 // SendText atomically creates an optimistic outgoing message and its durable
@@ -227,7 +249,7 @@ func (s *MessageService) SendText(
 		OccurredAtMS:    now.UnixMilli(),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send text: %w", err)
+		return Submission{}, mapEnqueueError("send text", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -359,7 +381,7 @@ func (s *MessageService) SendMedia(
 		Filename:  cmd.Filename,
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send media: %w", err)
+		return Submission{}, mapEnqueueError("send media", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -453,7 +475,7 @@ func (s *MessageService) SendReaction(
 		Action:          string(cmd.Action),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send reaction: %w", err)
+		return Submission{}, mapEnqueueError("send reaction", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -564,7 +586,7 @@ func (s *MessageService) MarkRead(
 		UpdatedAtMS:       now.UnixMilli(),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("mark read: %w", err)
+		return Submission{}, mapEnqueueError("mark read", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -886,7 +908,7 @@ func (s *MessageService) SendAgain(
 		)
 	}
 	if err != nil {
-		return Submission{}, fmt.Errorf("send again: enqueue reconstructed intent: %w", err)
+		return Submission{}, mapEnqueueError("send again: enqueue reconstructed intent", err)
 	}
 	if disposition == sqlite.EnqueueInserted {
 		s.signalChange()
@@ -896,7 +918,10 @@ func (s *MessageService) SendAgain(
 }
 
 // ObserveTransportEcho correlates an accepted transport result to an existing
-// durable intent. Missing and inapplicable echoes are successful no-ops.
+// durable intent. Missing and inapplicable echoes are successful no-ops. The
+// echo of a caption sent as a message of its own names its media send's
+// request ID plus bridge.CaptionRequestIDSuffix; it moves the caption out of
+// the sent message (sqlite.OutboxRepository.ReconcileCaptionEcho).
 // ObserveTransportEcho reconciles on the caller's context deliberately (no
 // detached mutation context): echoes are at-least-once and reconciliation is
 // idempotent, so a canceled write is simply replayed by the next delivery —
@@ -922,11 +947,17 @@ func (s *MessageService) ObserveTransportEcho(
 		}
 	}
 
-	outcome, err := s.outbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+	req := sqlite.ReconcileRequest{
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
-	})
+	}
+	reconcile := s.outbox.ReconcileConfirm
+	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
+		req.TransportRequestID = parent
+		reconcile = s.outbox.ReconcileCaptionEcho
+	}
+	outcome, err := reconcile(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("observe transport echo: %w", err)
 	}
@@ -942,11 +973,11 @@ func (s *MessageService) ObserveTransportEcho(
 }
 
 // ObserveUncorrelatedEcho pairs an echo that names no transport request with
-// the send it echoes (same conversation, identical body, received right after
-// the send went out; see sqlite.pairEchoes) and reconciles it like
-// ObserveTransportEcho. An echo of a
-// message sent from the phone itself matches nothing and is a successful
-// NotFound.
+// the send it echoes (same conversation, received right after the send went
+// out, and the same body, or for an image an attachment of the same kind and
+// no text; see sqlite.pairEchoes) and reconciles it like
+// ObserveTransportEcho. An echo of a message sent from the phone itself
+// matches nothing and is a successful NotFound.
 func (s *MessageService) ObserveUncorrelatedEcho(
 	ctx context.Context,
 	echo UncorrelatedEcho,
@@ -959,6 +990,8 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 		RemoteConversationID: echo.RemoteConversationID,
 		RemoteMessageID:      echo.RemoteMessageID,
 		Body:                 echo.Body,
+		Media:                echo.Media,
+		MIME:                 echo.MIME,
 		SeenAtMS:             echo.SeenAt.UnixMilli(),
 		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
 	})
@@ -1350,4 +1383,15 @@ func (s *MessageService) Changes() <-chan struct{} {
 
 func contextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func isDisplacedRemoteConversationID(remoteID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(remoteID), sqlite.DisplacedRemoteIDPrefix)
+}
+
+func mapEnqueueError(op string, err error) error {
+	if errors.Is(err, sqlite.ErrDisplacedConversation) {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }

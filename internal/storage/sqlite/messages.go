@@ -52,6 +52,7 @@ type Message struct {
 	Direction        MessageDirection
 	Body             string
 	ReplyToRemoteID  *string
+	LegacySendStatus *string
 	State            MessageState
 	OccurredAtMS     int64
 	CreatedAtMS      int64
@@ -555,6 +556,8 @@ func searchMessagesStatement(query string, filter SearchQuery) (string, []any) {
 
 // ImportMessage atomically upserts a historical normalized message by remote
 // ID and records its attachments without requiring or modifying an inbox row.
+// Like ProjectMessage, it leaves a sent image's caption alone
+// (keepSentCaption).
 func (r *MessageRepository) ImportMessage(
 	ctx context.Context,
 	projection MessageProjection,
@@ -570,43 +573,14 @@ func (r *MessageRepository) ImportMessage(
 	if err != nil {
 		return err
 	}
+	if err := keepSentCaption(ctx, tx, &message); err != nil {
+		return fmt.Errorf("import message %q: %w", message.MessageID, err)
+	}
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
-	attachmentMessageID := message.MessageID
-	if len(projection.Attachments) > 0 {
-		// upsertMessage preserves the first local message_id on a natural-key
-		// conflict. Resolve that effective parent inside this transaction so a
-		// repeated import cannot point attachments at a discarded ID.
-		if err := tx.QueryRowContext(ctx, `
-			SELECT message_id
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
-			&attachmentMessageID,
-		); err != nil {
-			return fmt.Errorf(
-				"import message %q: resolve attachment parent: %w",
-				message.MessageID,
-				err,
-			)
-		}
-	}
-	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
-	for _, attachment := range projection.Attachments {
-		// Historical bridge attachments do not carry a trusted v2 message ID.
-		// Bind every row to the parent selected by this import.
-		attachment.MessageID = attachmentMessageID
-		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
-			return fmt.Errorf(
-				"import message %q: record attachment ordinal %d: %w",
-				message.MessageID,
-				attachment.Ordinal,
-				err,
-			)
-		}
+	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -622,10 +596,11 @@ func (r *MessageRepository) ImportMessage(
 // with its attachments, only when no row already holds its primary key or its
 // (account, conversation, remote message) natural key. It never updates an
 // existing row: ProjectMessage and ImportMessage overwrite body, state,
-// occurrence time, sender and reply target unconditionally, which would let a
-// fetched copy resurrect a deleted row, revert an edit, or regress newer
-// content. inserted reports whether this call created the row; attachments are
-// recorded only then. Like ImportMessage it does not touch the inbox.
+// occurrence time, sender and reply target unconditionally (but for a sent
+// image's caption, see keepSentCaption), which would let a fetched copy
+// resurrect a deleted row, revert an edit, or regress newer content. inserted
+// reports whether this call created the row; attachments are recorded only
+// then. Like ImportMessage it does not touch the inbox.
 func (r *MessageRepository) InsertHistoricalMessage(
 	ctx context.Context,
 	projection MessageProjection,
@@ -651,11 +626,12 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			direction,
 			body,
 			reply_to_remote_id,
+			legacy_send_status,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -666,6 +642,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Direction,
 		message.Body,
 		message.ReplyToRemoteID,
+		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -704,7 +681,8 @@ func (r *MessageRepository) InsertHistoricalMessage(
 
 // ProjectMessage atomically upserts a normalized message by remote ID and
 // marks its source inbox row processed. A replay of an already-processed inbox
-// row returns without writing either timestamp.
+// row returns without writing either timestamp. A frame with no text leaves a
+// sent image's caption and quote alone (keepSentCaption).
 func (r *MessageRepository) ProjectMessage(
 	ctx context.Context,
 	projection MessageProjection,
@@ -752,6 +730,11 @@ func (r *MessageRepository) ProjectMessage(
 		)
 	}
 	message := projection.Message
+	// Before the replay check, so that a replayed image frame is compared with
+	// the row as its first projection left it.
+	if err := keepSentCaption(ctx, tx, &message); err != nil {
+		return fmt.Errorf("project message %q: %w", message.MessageID, err)
+	}
 	if processedAtMS.Valid {
 		existing, err := scanMessage(tx.QueryRowContext(ctx, `
 			SELECT `+messageColumns+`
@@ -801,41 +784,8 @@ func (r *MessageRepository) ProjectMessage(
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
-	attachmentMessageID := message.MessageID
-	if len(projection.Attachments) > 0 {
-		// upsertMessage preserves the first local message_id on a natural-key
-		// conflict. Resolve that effective parent inside this transaction so a
-		// duplicate inbound frame cannot point attachments at a discarded ID.
-		if err := tx.QueryRowContext(ctx, `
-			SELECT message_id
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
-			&attachmentMessageID,
-		); err != nil {
-			return fmt.Errorf(
-				"project message %q: resolve attachment parent: %w",
-				message.MessageID,
-				err,
-			)
-		}
-	}
-	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
-	for _, attachment := range projection.Attachments {
-		// Normalized bridge attachments do not carry a local message ID. Bind
-		// every row to the parent selected by this projection rather than
-		// trusting caller-supplied attachment ownership.
-		attachment.MessageID = attachmentMessageID
-		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
-			return fmt.Errorf(
-				"project message %q: record attachment ordinal %d: %w",
-				message.MessageID,
-				attachment.Ordinal,
-				err,
-			)
-		}
+	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
+		return err
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -893,6 +843,9 @@ func (r *MessageRepository) upsertMessage(
 	message Message,
 	nowMS int64,
 ) error {
+	// Edited rows must not revert when a delayed or redelivered original frame
+	// arrives with state='active'. (Deleted-row live re-delivery semantics are
+	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -903,25 +856,31 @@ func (r *MessageRepository) upsertMessage(
 			direction,
 			body,
 			reply_to_remote_id,
+			legacy_send_status,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
+			legacy_send_status = excluded.legacy_send_status,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
-		WHERE messages.sender_identity_id IS NOT excluded.sender_identity_id
-		   OR messages.direction IS NOT excluded.direction
-		   OR messages.body IS NOT excluded.body
-		   OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
-		   OR messages.state IS NOT excluded.state
-		   OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+		WHERE (messages.state != 'edited' OR excluded.state != 'active')
+		  AND (
+			messages.sender_identity_id IS NOT excluded.sender_identity_id
+			OR messages.direction IS NOT excluded.direction
+			OR messages.body IS NOT excluded.body
+			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR messages.state IS NOT excluded.state
+			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+		  )
 	`,
 		message.MessageID,
 		message.ConversationID,
@@ -931,12 +890,101 @@ func (r *MessageRepository) upsertMessage(
 		message.Direction,
 		message.Body,
 		message.ReplyToRemoteID,
+		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
 		nowMS,
 	); err != nil {
 		return r.mapMessageWriteError(ctx, tx, message, err)
+	}
+	return nil
+}
+
+// keepSentCaption keeps the caption and quote of a Google media send's own
+// message through the frames of its image. The Google adapter sends the image
+// with no text and no quote, and the caption, with the quote, as a message of
+// its own (google.Adapter.SendMedia), so no frame of the image speaks for
+// either. Once the image's echo has bound the sent message to its remote ID,
+// a frame with no text that lands on that message takes the message's body,
+// and its quote unless the frame quotes something. That message is the only
+// copy of both: the dispatcher sends the caption from it, and SendAgain
+// copies it. They leave it only when the caption's own echo is paired
+// (OutboxRepository.splitCaptionTx); until then, and for good if that echo
+// never comes, the message shows them. Other platforms' frames overwrite the
+// message as before.
+func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
+	if message.Direction != MessageDirectionOutgoing || strings.TrimSpace(message.Body) != "" {
+		return nil
+	}
+	var (
+		body    string
+		replyTo sql.NullString
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT m.body, m.reply_to_remote_id
+		FROM messages AS m
+		JOIN accounts AS a ON a.account_id = m.account_id
+		WHERE m.account_id = ?
+		  AND m.conversation_id = ?
+		  AND m.remote_message_id = ?
+		  AND m.direction = 'outgoing'
+		  AND a.bridge_key = 'google_messages'
+		  AND EXISTS (
+		      SELECT 1 FROM outbox AS o
+		      WHERE o.local_message_id = m.message_id AND o.kind = 'media'
+		  )
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&body, &replyTo)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the caption of sent message %q: %w", message.RemoteMessageID, err)
+	}
+	message.Body = body
+	if message.ReplyToRemoteID == nil && replyTo.Valid {
+		message.ReplyToRemoteID = &replyTo.String
+	}
+	return nil
+}
+
+func (r *MessageRepository) recordProjectionAttachments(
+	ctx context.Context,
+	tx *sql.Tx,
+	message Message,
+	attachments []MessageAttachment,
+	op string,
+) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	// upsertMessage preserves the first local message_id on a natural-key
+	// conflict. Resolve that effective parent inside this transaction so a
+	// duplicate inbound frame cannot point attachments at a discarded ID.
+	var attachmentMessageID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT message_id
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND remote_message_id = ?
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
+		&attachmentMessageID,
+	); err != nil {
+		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
+	}
+	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
+	for _, attachment := range attachments {
+		attachment.MessageID = attachmentMessageID
+		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
+			return fmt.Errorf(
+				"%s %q: record attachment ordinal %d: %w",
+				op,
+				message.MessageID,
+				attachment.Ordinal,
+				err,
+			)
+		}
 	}
 	return nil
 }
@@ -977,6 +1025,7 @@ const messageColumns = `
 	direction,
 	body,
 	reply_to_remote_id,
+	legacy_send_status,
 	state,
 	occurred_at_ms,
 	created_at_ms,
@@ -991,6 +1040,7 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.direction,
 	` + alias + `.body,
 	` + alias + `.reply_to_remote_id,
+	` + alias + `.legacy_send_status,
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
@@ -1008,6 +1058,7 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.Direction,
 		&message.Body,
 		&message.ReplyToRemoteID,
+		&message.LegacySendStatus,
 		&message.State,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
@@ -1021,8 +1072,20 @@ func sameProjectedMessage(existing Message, candidate Message) bool {
 		existing.Direction == candidate.Direction &&
 		existing.Body == candidate.Body &&
 		optionalStringEqual(existing.ReplyToRemoteID, candidate.ReplyToRemoteID) &&
+		optionalStringEqual(nullableTrimmedString(existing.LegacySendStatus), nullableTrimmedString(candidate.LegacySendStatus)) &&
 		existing.State == candidate.State &&
 		existing.OccurredAtMS == candidate.OccurredAtMS
+}
+
+func nullableTrimmedString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 func optionalStringEqual(left, right *string) bool {

@@ -265,6 +265,23 @@ func TestStoreWritesNeverStampUpdatedAtBelowCreatedAt(t *testing.T) {
 				})
 			},
 		},
+		{
+			name:   "UpsertOwnedConversation",
+			target: clampTarget{"conversations", "conversation_id = ?", []any{"conversation-a"}},
+			act: func(f *clampFixture) error {
+				return f.store.UpsertOwnedConversation(Conversation{
+					ConversationID:       "conversation-a",
+					AccountID:            "account-a",
+					RemoteConversationID: "remote-conversation-a",
+					Kind:                 ConversationKindDirect,
+					Title:                "renamed",
+					NotificationMode:     NotificationModeAll,
+					MetadataJSON:         `{}`,
+					CreatedAtMS:          f.repositoryWriteMS(),
+					UpdatedAtMS:          f.repositoryWriteMS(),
+				})
+			},
+		},
 		// The write-back cases read the row and keep its created_at_ms, as the
 		// ingest worker does, so the row the upsert would insert has
 		// updated_at_ms below created_at_ms (issue #169).
@@ -328,6 +345,19 @@ func TestStoreWritesNeverStampUpdatedAtBelowCreatedAt(t *testing.T) {
 				conversation.Title = "renamed"
 				conversation.UpdatedAtMS = f.repositoryWriteMS()
 				return f.store.UpsertConversation(conversation)
+			},
+		},
+		{
+			name:   "UpsertOwnedConversation writing back a stored row",
+			target: clampTarget{"conversations", "conversation_id = ?", []any{"conversation-a"}},
+			act: func(f *clampFixture) error {
+				conversation, err := f.store.GetConversation("conversation-a")
+				if err != nil {
+					return err
+				}
+				conversation.Title = "renamed"
+				conversation.UpdatedAtMS = f.repositoryWriteMS()
+				return f.store.UpsertOwnedConversation(conversation)
 			},
 		},
 		{

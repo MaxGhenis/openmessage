@@ -2,19 +2,20 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 	"github.com/rs/zerolog"
 )
 
@@ -80,10 +81,15 @@ type registeredDecoder struct {
 	history  bool
 }
 
+type syncRequest struct {
+	done chan error
+}
+
 type workItem struct {
 	inboxID string
 	record  bridge.RawIngressRecord
 	replay  bool
+	sync    *syncRequest
 }
 
 type googleReactionSnapshot struct {
@@ -105,7 +111,10 @@ type Worker struct {
 	now       func() time.Time
 	decoders  map[string]registeredDecoder
 	work      chan workItem
-	running   atomic.Bool
+
+	runMu     sync.Mutex
+	runActive bool
+	runStop   chan struct{}
 
 	changeMu sync.Mutex
 	changed  chan struct{}
@@ -203,10 +212,22 @@ func (w *Worker) Run(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("run ingest worker: context is nil")
 	}
-	if !w.running.CompareAndSwap(false, true) {
+	w.runMu.Lock()
+	if w.runActive {
+		w.runMu.Unlock()
 		return fmt.Errorf("run ingest worker: already running")
 	}
-	defer w.running.Store(false)
+	stop := make(chan struct{})
+	w.runActive = true
+	w.runStop = stop
+	w.runMu.Unlock()
+	defer func() {
+		w.runMu.Lock()
+		w.runActive = false
+		w.runStop = nil
+		w.runMu.Unlock()
+		close(stop)
+	}()
 
 	w.drain(ctx)
 	for {
@@ -214,6 +235,17 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case item := <-w.work:
+			if item.sync != nil {
+				err := w.drainWithError(ctx)
+				if err == nil && ctx.Err() != nil {
+					err = ctx.Err()
+				}
+				item.sync.done <- err
+				if ctx.Err() != nil {
+					return nil
+				}
+				continue
+			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
 			// dedupe-equivalent frame to exercise stale-replay classification.
@@ -223,6 +255,65 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.drain(ctx)
 		}
 	}
+}
+
+// Running reports whether Run is currently active.
+func (w *Worker) Running() bool {
+	w.runMu.Lock()
+	active := w.runActive
+	w.runMu.Unlock()
+	return active
+}
+
+// Sync waits until Run has processed all currently queued work items and
+// completed an unprocessed inbox drain. It returns an error if the worker is
+// not running, stops without a later Run completing the drain, or ctx ends.
+func (w *Worker) Sync(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("sync ingest worker: context is nil")
+	}
+	w.runMu.Lock()
+	if !w.runActive {
+		w.runMu.Unlock()
+		return fmt.Errorf("sync ingest worker: worker is not running")
+	}
+	stop := w.runStop
+	w.runMu.Unlock()
+
+	req := &syncRequest{done: make(chan error, 1)}
+	select {
+	case w.work <- workItem{sync: req}:
+	case <-stop:
+		return fmt.Errorf("sync ingest worker: worker stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return awaitSync(ctx, stop, req)
+}
+
+func awaitSync(ctx context.Context, stop <-chan struct{}, req *syncRequest) error {
+	select {
+	case err := <-req.done:
+		return syncOutcome(err)
+	case <-stop:
+		// If Run wrote req.done just before exiting, prefer its drain outcome
+		// over reporting a spurious stop error.
+		select {
+		case err := <-req.done:
+			return syncOutcome(err)
+		default:
+		}
+		return fmt.Errorf("sync ingest worker: worker stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func syncOutcome(err error) error {
+	if err != nil {
+		return fmt.Errorf("sync ingest worker: %w", err)
+	}
+	return nil
 }
 
 func (w *Worker) enqueue(item workItem) {
@@ -252,6 +343,10 @@ func (w *Worker) Changes() <-chan struct{} {
 }
 
 func (w *Worker) drain(ctx context.Context) {
+	_ = w.drainWithError(ctx)
+}
+
+func (w *Worker) drainWithError(ctx context.Context) error {
 	var records []sqlite.InboxRecord
 	err := retryTransient(ctx, func() error {
 		var err error
@@ -262,12 +357,15 @@ func (w *Worker) drain(ctx context.Context) {
 		if ctx.Err() == nil {
 			w.logger.Warn().Err(err).Msg("Failed to list unprocessed ingest frames")
 		}
-		return
+		return err
 	}
 	changed := false
 	for _, record := range records {
 		if ctx.Err() != nil {
-			return
+			if changed {
+				w.signalChange()
+			}
+			return ctx.Err()
 		}
 		if w.handleRecord(ctx, record.InboxID, rawIngressRecord(record)) {
 			changed = true
@@ -276,6 +374,10 @@ func (w *Worker) drain(ctx context.Context) {
 	if changed {
 		w.signalChange()
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 func rawIngressRecord(record sqlite.InboxRecord) bridge.RawIngressRecord {
@@ -591,10 +693,13 @@ func (w *Worker) applyEvents(
 			}
 			continue
 		}
-		if _, err := w.refreshConversation(accountID, platform, *event.Conversation, true); err != nil {
+		refreshed, err := w.refreshConversation(accountID, platform, *event.Conversation, true)
+		if err != nil {
 			return false, err
 		}
-		changed = true
+		if refreshed.ConversationID != "" {
+			changed = true
+		}
 	}
 
 	messageCount := 0
@@ -984,7 +1089,28 @@ func (w *Worker) refreshConversation(
 			err,
 		)
 	}
+	if err == nil && isStaleWhatsAppRevision(conversation.RemoteRevision, event.RemoteRevision) {
+		return conversation, nil
+	}
+	existed := err == nil
+	var existingParticipants []sqlite.ConversationParticipant
+	var existingTitleDerived bool
+	var existingHasLiveWaState bool
+	if existed && platform == bridge.PlatformWhatsApp {
+		existingHasLiveWaState = whatsAppConversationHasLiveState(conversation)
+		if event.TitleProvenance == "history" || event.TitleProvenance == "derived" {
+			var listErr error
+			if existingParticipants, listErr = w.store.ListParticipants(conversation.ConversationID); listErr == nil {
+				if whatsAppSubjectProvenance(conversation.MetadataJSON) == "" {
+					existingTitleDerived = w.isUnannotatedDerivedWhatsAppTitle(conversation.Title, existingParticipants)
+				}
+			}
+		}
+	}
 	if errors.Is(err, sqlite.ErrNotFound) {
+		if event.UpdateOnlyIfExists {
+			return sqlite.Conversation{}, nil
+		}
 		kind, kindErr := conversationKind(event.Kind, sqlite.ConversationKindDirect)
 		if kindErr != nil {
 			return sqlite.Conversation{}, kindErr
@@ -993,15 +1119,23 @@ func (w *Worker) refreshConversation(
 		if mintErr != nil {
 			return sqlite.Conversation{}, mintErr
 		}
+		title, metadataJSON := mergeConversationTitleAndMetadata(
+			remoteID,
+			"",
+			"{}",
+			event.Title,
+			event.TitleProvenance,
+			false,
+		)
 		conversation = sqlite.Conversation{
 			ConversationID:       conversationID,
 			AccountID:            accountID,
 			RemoteConversationID: remoteID,
 			Kind:                 kind,
-			Title:                event.Title,
+			Title:                title,
 			RemoteRevision:       optionalTrimmed(event.RemoteRevision),
 			NotificationMode:     sqlite.NotificationModeAll,
-			MetadataJSON:         "{}",
+			MetadataJSON:         metadataJSON,
 			CreatedAtMS:          nowMS,
 			UpdatedAtMS:          nowMS,
 		}
@@ -1015,8 +1149,21 @@ func (w *Worker) refreshConversation(
 			}
 			conversation.Kind = kind
 		}
-		conversation.Title = event.Title
-		conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+		title, metadataJSON := mergeConversationTitleAndMetadata(
+			remoteID,
+			conversation.Title,
+			conversation.MetadataJSON,
+			event.Title,
+			event.TitleProvenance,
+			existingTitleDerived,
+		)
+		conversation.Title = title
+		conversation.MetadataJSON = metadataJSON
+		if event.TitleProvenance == "" {
+			conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+		} else if rev := optionalTrimmed(event.RemoteRevision); rev != nil {
+			conversation.RemoteRevision = rev
+		}
 		conversation.UpdatedAtMS = nowMS
 	}
 	if err := w.store.UpsertConversation(conversation); err != nil {
@@ -1030,27 +1177,168 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
-	participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
-	for _, item := range prepared {
-		// rebind is false only for history's mint, which never rewrites a
-		// known identity.
-		identity, identityErr := w.resolveIdentityFor(accountID, platform, item.participant.Identity, !rebind)
-		if identityErr != nil {
-			return sqlite.Conversation{}, identityErr
+	isHistorySnapshot := event.TitleProvenance == "history" &&
+		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
+	skipHistoryParticipants := existed &&
+		isHistorySnapshot &&
+		(len(existingParticipants) > 0 || existingHasLiveWaState)
+	if !skipHistoryParticipants {
+		participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
+		createOnlyIdentity := !rebind || isHistorySnapshot
+		for _, item := range prepared {
+			// rebind is false for history mints and delayed HistorySync snapshots
+			// never overwrite live identity names or self flags.
+			identity, identityErr := w.resolveIdentityFor(accountID, platform, item.participant.Identity, createOnlyIdentity)
+			if identityErr != nil {
+				return sqlite.Conversation{}, identityErr
+			}
+			participants = append(participants, sqlite.ConversationParticipant{
+				AccountID:      accountID,
+				ConversationID: conversation.ConversationID,
+				IdentityID:     identity.IdentityID,
+				Role:           item.role,
+				DisplayName:    item.participant.Identity.Name,
+				IsActive:       item.participant.Active,
+			})
 		}
-		participants = append(participants, sqlite.ConversationParticipant{
-			AccountID:      accountID,
-			ConversationID: conversation.ConversationID,
-			IdentityID:     identity.IdentityID,
-			Role:           item.role,
-			DisplayName:    item.participant.Identity.Name,
-			IsActive:       item.participant.Active,
-		})
-	}
-	if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
-		return sqlite.Conversation{}, err
+		if !event.KeepParticipantsIfEmpty || len(participants) > 0 {
+			if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
+				return sqlite.Conversation{}, err
+			}
+		}
 	}
 	return conversation, nil
+}
+
+const waSubjectProvenanceKey = "wa_subject_provenance"
+
+func whatsAppSubjectProvenance(metadataJSON string) string {
+	raw := strings.TrimSpace(metadataJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	meta := map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return ""
+	}
+	prov, _ := meta[waSubjectProvenanceKey].(string)
+	return prov
+}
+
+func whatsAppConversationHasLiveState(conversation sqlite.Conversation) bool {
+	if conversation.RemoteRevision != nil && strings.HasPrefix(strings.TrimSpace(*conversation.RemoteRevision), "wa:") {
+		return true
+	}
+	switch whatsAppSubjectProvenance(conversation.MetadataJSON) {
+	case "explicit", "cleared", "derived":
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Worker) isUnannotatedDerivedWhatsAppTitle(
+	existingTitle string,
+	existingParticipants []sqlite.ConversationParticipant,
+) bool {
+	if strings.TrimSpace(existingTitle) == "" || len(existingParticipants) == 0 {
+		return false
+	}
+	inputs := make([]whatsapplive.GroupParticipantTitleInput, 0, len(existingParticipants))
+	for _, participant := range existingParticipants {
+		if !participant.IsActive {
+			continue
+		}
+		var name, raw string
+		var isSelf bool
+		if identity, err := w.store.GetIdentity(participant.IdentityID); err == nil {
+			name = strings.TrimSpace(identity.DisplayName)
+			raw = strings.TrimSpace(identity.RawValue)
+			if raw == "" {
+				raw = strings.TrimSpace(identity.CanonicalValue)
+			}
+			isSelf = identity.IsSelf
+		}
+		if disp := strings.TrimSpace(participant.DisplayName); disp != "" && (name == "" || disp != raw) {
+			name = disp
+		}
+		inputs = append(inputs, whatsapplive.GroupParticipantTitleInput{
+			Name:   name,
+			Raw:    raw,
+			IsSelf: isSelf,
+		})
+	}
+	return whatsapplive.IsDerivedWhatsAppGroupTitle(existingTitle, inputs)
+}
+
+func isStaleWhatsAppRevision(existing *string, incoming string) bool {
+	if existing == nil {
+		return false
+	}
+	cur := strings.TrimSpace(*existing)
+	next := strings.TrimSpace(incoming)
+	if !strings.HasPrefix(cur, "wa:") || !strings.HasPrefix(next, "wa:") {
+		return false
+	}
+	return next < cur
+}
+
+func mergeConversationTitleAndMetadata(
+	remoteID string,
+	existingTitle string,
+	existingMeta string,
+	incomingTitle string,
+	provenance string,
+	existingTitleDerived bool,
+) (string, string) {
+	if strings.TrimSpace(provenance) == "" {
+		return incomingTitle, existingMeta
+	}
+	meta := map[string]any{}
+	if raw := strings.TrimSpace(existingMeta); raw != "" && raw != "{}" {
+		_ = json.Unmarshal([]byte(raw), &meta)
+	}
+	existingProv, _ := meta[waSubjectProvenanceKey].(string)
+	nextTitle := existingTitle
+	nextProv := existingProv
+	rawOrEmpty := whatsapplive.IsRawGroupIDTitle(remoteID, existingTitle)
+
+	switch provenance {
+	case "explicit", "cleared":
+		nextTitle = incomingTitle
+		nextProv = provenance
+	case "history":
+		alreadyKnown := existingProv == "explicit" ||
+			existingProv == "cleared" ||
+			(existingProv == "history" && !rawOrEmpty) ||
+			(existingProv == "" && !rawOrEmpty && !existingTitleDerived)
+		if !alreadyKnown && strings.TrimSpace(incomingTitle) != "" {
+			nextTitle = incomingTitle
+			nextProv = "history"
+		}
+	case "derived":
+		keepExisting := existingProv == "explicit" ||
+			(existingProv == "history" && !rawOrEmpty) ||
+			(existingProv == "" && !rawOrEmpty && !existingTitleDerived)
+		if !keepExisting && strings.TrimSpace(incomingTitle) != "" {
+			nextTitle = incomingTitle
+			if existingProv != "cleared" {
+				nextProv = "derived"
+			}
+		}
+	default:
+		nextTitle = incomingTitle
+	}
+
+	if nextProv == existingProv {
+		return nextTitle, existingMeta
+	}
+	meta[waSubjectProvenanceKey] = nextProv
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return nextTitle, existingMeta
+	}
+	return nextTitle, string(encoded)
 }
 
 func (w *Worker) ensureMessageConversation(
@@ -1644,11 +1932,13 @@ func (w *Worker) echoSeenAt(receivedAt time.Time) time.Time {
 	return receivedAt
 }
 
-// observeUncorrelatedEcho correlates an outgoing Google text echo whose TmpID
-// is empty to its send (see sqlite.ReconcileUncorrelatedEcho). Like a TmpID
-// echo, it is best-effort: a fault is counted and the frame projects anyway.
-// Echoes of messages sent from the phone itself match nothing and are not
-// counted.
+// observeUncorrelatedEcho correlates an outgoing Google echo whose TmpID is
+// empty to its send (see sqlite.ReconcileUncorrelatedEcho): a text echo, or
+// the echo of an image, which carries an attachment and no text. The
+// attachment's type goes with it, so an attachment of another kind sent from
+// the phone is never taken for a send's echo. Like a TmpID echo, it is
+// best-effort: a fault is counted and the frame projects anyway. Echoes of
+// messages sent from the phone itself match nothing and are not counted.
 func (w *Worker) observeUncorrelatedEcho(
 	ctx context.Context,
 	accountID string,
@@ -1657,18 +1947,25 @@ func (w *Worker) observeUncorrelatedEcho(
 	remoteMessageID string,
 	receivedAt time.Time,
 ) {
-	if platform != bridge.PlatformGoogle || strings.TrimSpace(event.Body) == "" || len(event.Attachments) > 0 {
+	media := len(event.Attachments) > 0
+	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") {
 		return
 	}
 	observer, ok := w.echoes.(UncorrelatedEchoObserver)
 	if !ok {
 		return
 	}
+	var mime string
+	if media {
+		mime = event.Attachments[0].MIME
+	}
 	outcome, err := observer.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
 		AccountID:            accountID,
 		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 		RemoteMessageID:      remoteMessageID,
 		Body:                 event.Body,
+		Media:                media,
+		MIME:                 mime,
 		SeenAt:               w.echoSeenAt(receivedAt),
 		OccurredAt:           event.OccurredAt,
 	})

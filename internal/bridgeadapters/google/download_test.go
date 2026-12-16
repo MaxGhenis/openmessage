@@ -444,7 +444,7 @@ type fakeDownloadClient struct {
 	key     []byte
 }
 
-func (f *fakeDownloadClient) DownloadMedia(mediaID string, key []byte) ([]byte, string, error) {
+func (f *fakeDownloadClient) DownloadMedia(_ context.Context, mediaID string, key []byte) ([]byte, string, error) {
 	f.calls++
 	f.mediaID = mediaID
 	f.key = append([]byte(nil), key...)

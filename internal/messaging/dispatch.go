@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -76,13 +77,15 @@ func (s *MessageService) Run(ctx context.Context) error {
 // intent uncertain, and recovery requeues only a lease whose transport call
 // never started (MarkTransportCalled commits before every call); a lease whose
 // call started becomes uncertain.
+//
+// An expired lease whose recovery fails on its own row does not hold the
+// pass: the store leaves that row as it was, still dispatching and so never
+// sent, and recovers the others; the pass records the failure
+// (DispatchHealth and the OnRecoveryFailure hook) and goes on to send. The
+// next pass tries the row's recovery again.
 func (s *MessageService) dispatchPass(ctx context.Context) error {
-	recovered, err := s.outbox.RecoverExpiredLeases(ctx, s.clock.Now())
-	if err != nil {
+	if err := s.recoverExpiredLeases(ctx); err != nil {
 		return fmt.Errorf("recover expired leases: %w", err)
-	}
-	if recovered.NotDispatched > 0 || recovered.Uncertain > 0 {
-		s.signalChange()
 	}
 	if _, err := s.reconcileStoreFailedDue(ctx, s.batchLimit); err != nil {
 		return fmt.Errorf("reconcile store-failed deliveries: %w", err)
@@ -149,11 +152,8 @@ func (s *MessageService) DispatchDue(ctx context.Context, limit int) (int, error
 		}
 		if lease.LeaseExpiresAtMS != nil && *lease.LeaseExpiresAtMS <= s.clock.Now().UnixMilli() {
 			mutationCtx, cancel := s.storageMutationContext(ctx)
-			recovered, recoverErr := s.outbox.RecoverExpiredLeases(mutationCtx, s.clock.Now())
+			recoverErr := s.recoverExpiredLeases(mutationCtx)
 			cancel()
-			if recovered.NotDispatched > 0 || recovered.Uncertain > 0 {
-				s.signalChange()
-			}
 			if recoverErr != nil {
 				return processed, errors.Join(fmt.Errorf("recover leases expired during dispatch: %w", recoverErr), stuck)
 			}
@@ -183,6 +183,32 @@ func (s *MessageService) DispatchDue(ctx context.Context, limit int) (int, error
 	return processed, stuck
 }
 
+// recoverExpiredLeases ends every expired lease (RecoverExpiredLeases) and
+// records each one whose recovery failed on its own row (DispatchHealth and
+// the OnRecoveryFailure hook). The store leaves such a row as it was:
+// dispatching, its lease expired. No call can start for it: LeaseDueBatch
+// takes only queued or not_dispatched rows, and MarkTransportCalled refuses
+// an expired lease. Cancel and RetryNotDispatched refuse it too. It holds
+// back no other row, since LeaseDueBatch passes over it, and EarliestDue
+// never wakes Run for it. So the row waits, unsent, until a later pass
+// recovers it. Only a failure of the store comes back as an error.
+func (s *MessageService) recoverExpiredLeases(ctx context.Context) error {
+	now := s.clock.Now()
+	recovered, err := s.outbox.RecoverExpiredLeases(ctx, now)
+	if recovered.NotDispatched > 0 || recovered.Uncertain > 0 {
+		s.signalChange()
+	}
+	for _, failure := range recovered.Failed {
+		s.recoveryFailures.add(FailedRecovery{
+			OutboxID:        failure.OutboxID,
+			AtMS:            now.UnixMilli(),
+			Error:           failure.Err.Error(),
+			TransportCalled: failure.TransportCalled,
+		})
+	}
+	return err
+}
+
 // recordFailedLeases records each due row whose lease failed on its own row
 // and returns an error naming the rows the store could not set aside either.
 func (s *MessageService) recordFailedLeases(failed []sqlite.LeaseFailure) error {
@@ -193,7 +219,7 @@ func (s *MessageService) recordFailedLeases(failed []sqlite.LeaseFailure) error 
 	var stuck []error
 	setAside := false
 	for _, failure := range failed {
-		s.leaseFailures.fail(failure, now)
+		s.leaseFailures.add(newFailedLease(failure, now))
 		if failure.SetAsideErr != nil {
 			stuck = append(stuck, fmt.Errorf(
 				"could neither lease outbox item %q (%w) nor set it aside (%w)",
@@ -274,6 +300,15 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
+		)
+	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
@@ -298,17 +333,13 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 
-	if err := s.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-		OutboxID:             item.OutboxID,
-		LeaseToken:           *item.LeaseToken,
-		AttemptToken:         item.OutboxID + ":" + *item.LeaseToken,
-		ConnectionGeneration: uint64(dispatchLease.Generation),
-		StartedAt:            s.clock.Now(),
-	}); err != nil {
-		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
-		}
-		return fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
+	if handled, err := s.markTransportCalledForConversation(
+		ctx,
+		item,
+		uint64(dispatchLease.Generation),
+		conversation.RemoteConversationID,
+	); handled {
+		return err
 	}
 	s.signalChange()
 
@@ -443,6 +474,15 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
+		)
+	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
@@ -507,17 +547,13 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		}
 	}()
 
-	if err := s.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-		OutboxID:             item.OutboxID,
-		LeaseToken:           *item.LeaseToken,
-		AttemptToken:         item.OutboxID + ":" + *item.LeaseToken,
-		ConnectionGeneration: uint64(dispatchLease.Generation),
-		StartedAt:            s.clock.Now(),
-	}); err != nil {
-		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
-		}
-		return fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
+	if handled, err := s.markTransportCalledForConversation(
+		ctx,
+		item,
+		uint64(dispatchLease.Generation),
+		conversation.RemoteConversationID,
+	); handled {
+		return err
 	}
 	s.signalChange()
 
@@ -532,6 +568,14 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		RequestID:    item.TransportRequestID,
 	}
 	request.ReplyTo = replyTo
+	// When the call started and when the media went out, on the outbox's
+	// clock, for pairing the send with an echo that comes before its outcome
+	// is recorded (pairStoredMediaEchoes).
+	calledAtMS := s.clock.Now().UnixMilli()
+	var imageSentAtMS atomic.Int64
+	request.MediaSent = func() {
+		imageSentAtMS.CompareAndSwap(0, s.clock.Now().UnixMilli())
+	}
 	closeReader = false
 	closeLease = false
 	result, sendErr := callTransport(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
@@ -542,6 +586,8 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		})
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
+	// Runs once the outcome below is recorded, whichever it is.
+	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
 		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation)
 	}
@@ -649,6 +695,36 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		)
 	}
 	afterReactionTargetRead()
+	conversation, err := s.store.GetConversation(item.ConversationID)
+	if err != nil {
+		return s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			"load_conversation",
+			err,
+			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if conversation.AccountID != item.AccountID {
+		return s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			"load_conversation",
+			fmt.Errorf("conversation %q belongs to account %q", item.ConversationID, conversation.AccountID),
+			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
+		)
+	}
 	switch {
 	case send != nil && send.progress == sendUnsent:
 		// The target is this account's message whose send has not gone out,
@@ -688,27 +764,6 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			),
 		)
 	}
-	conversation, err := s.store.GetConversation(item.ConversationID)
-	if err != nil {
-		return s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			"load_conversation",
-			err,
-			s.clock.Now().Add(s.retryDelay),
-		)
-	}
-	if conversation.AccountID != item.AccountID {
-		return s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			"load_conversation",
-			fmt.Errorf("conversation %q belongs to account %q", item.ConversationID, conversation.AccountID),
-			s.clock.Now().Add(s.retryDelay),
-		)
-	}
 
 	conversationRef, err := s.conversationRef(conversation)
 	if err != nil {
@@ -722,17 +777,13 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		)
 	}
 
-	if err := s.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-		OutboxID:             item.OutboxID,
-		LeaseToken:           *item.LeaseToken,
-		AttemptToken:         item.OutboxID + ":" + *item.LeaseToken,
-		ConnectionGeneration: uint64(dispatchLease.Generation),
-		StartedAt:            s.clock.Now(),
-	}); err != nil {
-		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
-		}
-		return fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
+	if handled, err := s.markTransportCalledForConversation(
+		ctx,
+		item,
+		uint64(dispatchLease.Generation),
+		conversation.RemoteConversationID,
+	); handled {
+		return err
 	}
 	s.signalChange()
 
@@ -870,18 +921,23 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
+		)
+	}
 
-	if err := s.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-		OutboxID:             item.OutboxID,
-		LeaseToken:           *item.LeaseToken,
-		AttemptToken:         item.OutboxID + ":" + *item.LeaseToken,
-		ConnectionGeneration: uint64(dispatchLease.Generation),
-		StartedAt:            s.clock.Now(),
-	}); err != nil {
-		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
-		}
-		return fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
+	if handled, err := s.markTransportCalledForConversation(
+		ctx,
+		item,
+		uint64(dispatchLease.Generation),
+		conversation.RemoteConversationID,
+	); handled {
+		return err
 	}
 	s.signalChange()
 
@@ -973,11 +1029,9 @@ const reactionTargetNeverSentCode = "reaction_target_never_sent"
 // is correlated whenever it arrives; nothing in the code bounds that). Past
 // the window a Google refusal of a reaction to the message is final, instead
 // of being retried every 5 s for as long as the message keeps its request
-// ID. Content pairing takes text sends only, so with no TmpID on the echo a
-// media send keeps its request ID for good. (A text echo stored before its
-// send was recorded can still be paired after the window, by the startup
-// repair or a later frame for the message; every echo measured on the live
-// store arrived after.)
+// ID. (An echo stored before its send was recorded can still be paired after
+// the window, by the startup repair or a later frame for the message; every
+// echo measured on the live store arrived after.)
 const provisionalTargetWindow = sqlite.EchoMaxLag
 
 // ownSend is the send that named an own message under its request ID, which
@@ -1056,6 +1110,29 @@ func (s *MessageService) wakeIfSendChanged(ctx context.Context, read sqlite.Outb
 	if woken, err := s.outbox.WakeReactionsHeldFor(mutationCtx, read.OutboxID); err == nil && woken > 0 {
 		s.signalChange()
 		s.signalWake()
+	}
+}
+
+// pairStoredMediaEchoes pairs a media send whose outcome was just recorded
+// with an image echo stored while it was dispatching
+// (sqlite.OutboxRepository.PairStoredMediaEchoes). The Google adapter sends
+// a caption after the image, in a call of its own that can run up to its
+// timeout, and the image's echo that comes meanwhile pairs with nothing, so it
+// showed as a second copy of the image. The send is measured from when its
+// image went out (bridge.MediaRequest.MediaSent), not from when the caption's
+// call ended. Should it fail, the echo stays as it was, for a re-delivery or
+// the startup repair.
+func (s *MessageService) pairStoredMediaEchoes(
+	ctx context.Context,
+	outboxID string,
+	calledAtMS int64,
+	imageSentAtMS *atomic.Int64,
+) {
+	if s.skipStoredEchoRecheck {
+		return
+	}
+	if paired, err := s.outbox.PairStoredMediaEchoes(ctx, outboxID, calledAtMS, imageSentAtMS.Load()); err == nil && paired > 0 {
+		s.signalChange()
 	}
 }
 
@@ -1375,4 +1452,49 @@ func asOpError(err error) (bridge.OpError, bool) {
 		return value, true
 	}
 	return bridge.OpError{}, false
+}
+
+func (s *MessageService) markTransportCalledForConversation(
+	ctx context.Context,
+	item sqlite.OutboxItem,
+	generation uint64,
+	remoteConversationID string,
+) (bool, error) {
+	if err := s.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
+		OutboxID:                     item.OutboxID,
+		LeaseToken:                   *item.LeaseToken,
+		AttemptToken:                 item.OutboxID + ":" + *item.LeaseToken,
+		ConnectionGeneration:         generation,
+		StartedAt:                    s.clock.Now(),
+		ExpectedRemoteConversationID: remoteConversationID,
+	}); err != nil {
+		if errors.Is(err, sqlite.ErrDisplacedConversation) {
+			return true, s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureRecipientMismatch),
+				"displaced_remote_conversation",
+				err,
+			)
+		}
+		if errors.Is(err, sqlite.ErrConversationBindingChanged) {
+			if retryErr := s.markPreCallFailure(
+				ctx,
+				item,
+				string(bridge.FailureTransient),
+				"conversation_binding_changed",
+				err,
+				s.clock.Now(),
+			); retryErr != nil {
+				return true, retryErr
+			}
+			s.signalWake()
+			return true, nil
+		}
+		if ctx.Err() != nil {
+			return true, errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
+		}
+		return true, fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
+	}
+	return false, nil
 }

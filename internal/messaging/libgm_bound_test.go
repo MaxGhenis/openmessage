@@ -7,16 +7,23 @@ import (
 	"github.com/maxghenis/openmessage/internal/client"
 )
 
-// libgm gives up on a request the phone never answers after
-// client.RequestTimeout. That has to come before this package's bound on the
-// whole transport call, with room for the HTTP send that precedes the wait, so
-// the Google adapter, which knows whether anything was sent, classifies the
-// failure rather than the dispatcher abandoning the call as uncertain. The
-// fork's HTTP client waits up to 20 s for response headers; 5 s more is margin.
+// NewGMClient configures libgm's per-request phone wait timeout to
+// client.RequestTimeout (35 s), and the Google send/read adapter enforces
+// client.WholeCallTimeout (45 s) over the entire lookup or read RPC (HTTP relay
+// POST plus phone wait). Both must stay strictly inside the dispatcher's
+// defaultTransportCallTimeout (60 s) with margin so:
+//   - normal silent-phone calls hit libgm.ErrPhoneNotResponding at 35 s;
+//   - slow relay POST + silent phone still finishes at 45 s (< 60 s),
+//     preserving DispatchNotCalled on lookups and DispatchUncertain +
+//     phoneSilence on MarkRead/sends before the dispatcher abandons the call.
 func TestLibgmGivesUpBeforeTheTransportBound(t *testing.T) {
-	const httpSendRoom = 20*time.Second + 5*time.Second
-	if client.RequestTimeout+httpSendRoom > defaultTransportCallTimeout {
-		t.Fatalf("client.RequestTimeout (%s) + %s for the HTTP send exceeds the %s transport bound",
-			client.RequestTimeout, httpSendRoom, defaultTransportCallTimeout)
+	const margin = 10 * time.Second
+	if client.RequestTimeout <= 0 || client.RequestTimeout >= client.WholeCallTimeout {
+		t.Fatalf("client.RequestTimeout (%s) must be positive and strictly less than client.WholeCallTimeout (%s)",
+			client.RequestTimeout, client.WholeCallTimeout)
+	}
+	if client.WholeCallTimeout+margin > defaultTransportCallTimeout {
+		t.Fatalf("client.WholeCallTimeout (%s) must leave at least %s inside the %s transport bound",
+			client.WholeCallTimeout, margin, defaultTransportCallTimeout)
 	}
 }

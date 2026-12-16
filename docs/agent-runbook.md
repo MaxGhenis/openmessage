@@ -30,8 +30,21 @@ Consequences:
 
 The running app holds `messages.db` open in WAL mode, so a second SQLite reader
 often fails with `unable to open database file (14)`, and `?immutable=1` opens
-but misses WAL-only (recent) writes. **Prefer the running app's HTTP API**
-(loopback-guarded; `curl` from localhost passes the origin check):
+but misses WAL-only (recent) writes. **Prefer the running app's HTTP API.**
+Every `/api/` and `/mcp` request needs the daemon's control token, or it
+answers `401` (since #261). The token is `control.token` in the data dir the
+daemon serves (the app's: `~/Library/Application Support/OpenMessage`). Send
+it from stdin so it never sits on a command line, where any local user's
+`ps` can read it; the examples in this runbook use this helper:
+
+```bash
+om_curl() { printf 'Authorization: Bearer %s\n' "$(cat "$HOME/Library/Application Support/OpenMessage/control.token")" | curl -s -H @- "$@"; }
+```
+
+`GET /healthz` answers `200` without the token and says only that a daemon
+is listening. The CLI and the stdio MCP client find the token themselves:
+they try `OPENMESSAGES_DATA_DIR`, then the app's data dir, then the CLI
+default, and keep the first one the daemon accepts.
 
 ```
 GET /api/status
@@ -70,7 +83,7 @@ placeholder timestamp means the reader used the wrong key. Check the raw JSON
 before chasing the bridge:
 
 ```bash
-curl -s "http://127.0.0.1:7007/api/conversations/<id>/messages?limit=1" | jq '.[0]|keys'
+om_curl "http://127.0.0.1:7007/api/conversations/<id>/messages?limit=1" | jq '.[0]|keys'
 ```
 
 The web UI reads `TimestampMS` throughout, so these names are a stable contract
@@ -138,38 +151,37 @@ blocked.
 
 **Fix, in two layers.**
 
-1. **libgm gives up after 35 s** (`client.RequestTimeout`, set on every libgm
-   client OpenMessage builds; the fork's own default is 60 s). The wait starts
-   once the request has been sent, and the fork's HTTP client allows 20 s for
-   the response headers, so 35 s keeps an unanswered lookup inside the
-   dispatcher's 60 s bound. See "Requests the phone never answers" for the
-   patch. The Google adapter classifies the failure, because it knows whether
-   anything was sent:
+1. **Bounded Google requests.** `newGMClient` sets libgm's per-request phone
+   wait timeout (`SetResponseHardTimeout`) to `client.RequestTimeout` (35 s)
+   over upstream's 60 s default, and the Google send/read adapter enforces an
+   outer `client.WholeCallTimeout` (45 s) context deadline over the complete
+   adapter operation (relay HTTP POST plus phone wait) — both strictly inside
+   the dispatcher's 60 s bound on a transport call. The Google adapter, which
+   knows whether anything was sent, then classifies the failure:
    - The conversation lookup that every Google send, reaction and media send
-     makes first (media looks up before it uploads): nothing was sent, so the
-     intent stays retryable (`not_dispatched`).
+     makes first (media looks up before it uploads): nothing was sent, so an
+     unanswered lookup wraps `libgm.ErrPhoneNotResponding` and stays retryable
+     (`not_dispatched`).
    - The send, reaction, media send or caption itself, and a read receipt:
      the phone may still act on it, so it becomes `uncertain` and is never
      sent again. If the phone does send it, its echo confirms the row. A send
      cut off by a disconnect is `uncertain` too. A read receipt cut off by a
      disconnect stays retryable, since repeating it costs nothing.
    - If the dispatcher gave up on the call while the lookup or upload ran, the
-     adapter stops there and sends nothing. The row is still `uncertain`
-     (`transport_timeout`), because the dispatcher can't know that, but such
-     a message has not gone out: if no echo appears in its thread, send it
-     again.
+     adapter cancels the forwarded context, stops there and sends nothing. The
+     row is still `uncertain` (`transport_timeout`), because the dispatcher
+     can't know that, but such a message has not gone out: if no echo appears
+     in its thread, send it again.
 2. **Each transport call (text, media, reaction, read receipt; any platform)
    has a hard bound in the dispatcher:** 60 s, or 5 minutes for media, whose
-   call includes the upload. It is the backstop for what libgm's bound can't
-   cover: a stalled HTTP send, a Google send whose two requests together run
-   past 60 s, and every other platform. A call past its bound is abandoned.
-   Its intent becomes `uncertain` with error code `transport_timeout`, and the
-   loop moves on. Nothing retries an uncertain intent, because the request may
-   have reached the phone; the user can send it again. The abandoned call's
-   goroutine, and its dispatch lease and media reader, live until the
-   transport returns; for Google that is now at most 35 s after its last
-   request was sent. At shutdown a canceled call gets 2 s to return its own
-   result before it is abandoned the same way.
+   call includes the upload. It is the backstop for what the lookup bound can't
+   cover: a Google send whose lookup and send together run past 60 s, an
+   unanswered send that hits upstream's 60 s phone timeout, and every other
+   platform. A call past its bound is abandoned: its context is canceled, its
+   intent becomes `uncertain` with error code `transport_timeout`, and the loop
+   moves on. Nothing retries an uncertain intent, because the request may have
+   reached the phone; the user can send it again. At shutdown a canceled call
+   gets 2 s to return its own result before it is abandoned the same way.
 
 **A silent phone holds the loop once per window, not once per retry.** One
 loop serves every account, so each unanswered Google request holds every other
@@ -305,6 +317,65 @@ makes the row due at once instead of at its retry time, and
 `POST /api/v1/outbox/<id>/cancel` drops it. If the cause remains, the next
 lease fails again and the delay starts over at 5 s.
 
+**An expired lease whose recovery fails no longer holds back every send.**
+Each dispatch pass starts by ending the leases that have expired. A lease
+whose transport call never started makes its row `not_dispatched`, due at
+once; a lease whose call started makes its row `uncertain`. Before
+PR #280, one UPDATE rewrote every expired lease whose call never started,
+and another every expired lease whose call had started. So when SQLite
+refused the write for one row, the whole recovery failed, and the pass
+failed before it sent anything. Every later pass met that row again, so
+nothing due went out while the cause remained: `consecutive_failed_passes`
+climbed, and the `error` of `last_failed_pass` read `run message service:
+recover expired leases: recover expired pre-call outbox leases: …` (or
+`post-call`). Now the store recovers each expired lease under its own savepoint (and
+falls back to one transaction per lease if a row trigger runs
+`RAISE(ROLLBACK)` or a deferred foreign-key violation fails at commit).
+When the failure belongs to the row (SQLite refuses the write as a
+constraint or a value of the wrong type or size, or a trigger skips or
+rolls back it), the store undoes everything that row's write did, leaves
+the row as it was and recovers the rest. The pass then sends as usual.
+What you see:
+
+- The row stays `dispatching`, its lease expired and every column
+  unchanged. `GET /api/v1/outbox` lists it as `dispatching` (the API returns
+  no lease fields), and the UI's outbox tray shows a text, media or reaction
+  row as `Sending…`, with no action.
+- `v2_dispatch` counts each failed recovery attempt in `failed_recoveries`
+  and shows the latest in `last_failed_recovery` (`outbox_id`, `at_ms`,
+  `error`, `transport_called`). Every pass tries the row again and counts it
+  again — once at pass start, and again if a later lease expires during a
+  slow send in the same pass — across each pass a new send wakes, and while
+  nothing is due, one every 30 s, since `Run` polls that often. The pass
+  itself succeeds, so `failed_passes` stays where it was.
+- The backend logs `Failed to recover expired lease of V2 outbox item;
+  retrying it next pass` (a zerolog error, with `outbox_id`, `error` and
+  `transport_called`) on each of those attempts.
+- A failure that belongs to the store, not the row (busy, locked, I/O,
+  corruption, or cancellation), still fails the whole recovery and the pass,
+  as before.
+
+The stuck row never goes out, and it holds back no other row.
+`LeaseDueBatch` leases only `queued` and `not_dispatched` rows, so it passes
+over this one and leases the rows behind it, in its conversation and any
+other, as usual. No call can start under the expired lease either:
+`MarkTransportCalled`, which commits before every transport call, refuses
+it. A row whose call started can only become `uncertain`, so recovering it
+never resends it.
+
+To clear the row, find out why its write fails and fix that. `error` carries
+the reason: the constraint SQLite names, a trigger's message, or
+`the update changed no row` when a trigger skipped the write. The next pass
+then recovers the row: within 30 s while nothing is due, sooner when a send
+wakes the loop. A row with `transport_called` false becomes
+`not_dispatched`, due at once, and goes out like any due row. A row with
+`transport_called` true becomes `uncertain`; for a text or media row, the
+tray then shows `Sent — unconfirmed`, with `Send again (may duplicate)`.
+Cancel, retry and send-again answer 409 for a `dispatching` row, so none of
+them clears it. On a build without the fix, restarting the app doesn't help
+either: the first pass after the restart runs the same recovery and fails
+the same way, so fix the cause there too.
+
 ## v2 cutover: conversation IDs re-key (issue #155)
 
 On a **v2-primary** install the API serves the v2 store, where a conversation's
@@ -322,7 +393,7 @@ fix (this PR) makes v2 reads accept **either** key: unknown ids fall back to a
 carries the canonical v2 id. Prefer storing the **v2 id** for anything durable;
 the alias exists so old references keep working.
 
-Two more cutover artifacts worth knowing:
+Three more cutover artifacts worth knowing:
 
 - **Only the Google decoder emits `ConversationEvent` frames.** Signal and
   WhatsApp conversations are minted from message frames, which carry no kind and
@@ -344,7 +415,29 @@ Two more cutover artifacts worth knowing:
   while connected" below):
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.freshness'
+om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
+```
+
+- **The legacy→v2 mirror never rewrites migrated rows.** A legacy-primary
+  daemon with `OPENMESSAGES_V2_SEND=1` (for example after rolling back from
+  v2-primary) mirrors each `/api/v1/outbox` send and each `/api/mark-read`
+  into the v2 store (`internal/v2wire/mirror.go`). On a migrated store it
+  reuses the account's migrated local device, whose id is a derived hash
+  (`9bcc1343…` for Google), not `local-primary:<account>`. It also leaves the
+  account row alone. A thread the migration already keyed by hash fails with
+  `natural key belongs to v2 conversation <id>`, and the migrated row is left
+  unchanged. Before
+  2026-10-09 every mirror call on a migrated store failed with
+  `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
+  account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a
+  thread's platform from that key, so Google threads would then read as
+  `google` instead of `sms`. A v2-primary daemon no longer runs the mirror on
+  `/api/mark-read`. The keys should read `google_messages`, `whatsmeow` and
+  `signal_cli` (the live store was clean on 2026-10-09):
+
+```bash
+sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite3" \
+  "SELECT account_id, bridge_key, display_name FROM accounts"
 ```
 
 ### The legacy store keeps taking writes on v2-primary
@@ -408,13 +501,11 @@ up there. On a v2-primary daemon:
   matches a v2 one, so favorite answers 404, notification mode and tab answer
   500, and move and mark-read answer 200 and change nothing. The UI never
   posts mark-read there anyway, since v2 reads always report an unread count
-  of 0. Don't post mark-read with a legacy ID there either. Its copy into v2
-  (`v2wire.MirrorReadCursor`) rewrites the v2 account's bridge key and
-  display name before it fails. Google's `google_messages` becomes `google`,
-  so v2 reads then report `google` instead of `sms` as each Google thread's
-  platform, and the Google echo-duplicate repair
-  (`RepairUncorrelatedEchoDuplicates`) skips the account. PR #217 proposes
-  the fix.
+  of 0. On v2-primary, `/api/mark-read` writes only to the legacy store.
+  Before PR #217, the v2 mirror rewrote the account's bridge key and display
+  name before failing. That made Google threads read as `google` instead of
+  `sms` and caused the Google echo-duplicate repair
+  (`RepairUncorrelatedEchoDuplicates`) to skip the account.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo
@@ -447,6 +538,33 @@ proposes a v2 feed for Signal Desktop history, but as written it appends
 only while signal-cli has no account, has stayed offline for five minutes or
 has gone silent, so while signal-cli keeps receiving it won't back-fill this
 span. Draft #231 proposes keeping the local imports off on v2-primary.
+
+## How open web UIs learn about changes (v2-primary)
+
+Every open tab, the macOS app's embedded UI included, listens on `/api/events`.
+A `conversations` event refetches the conversation list and outbox; the paired
+`messages` event refetches the conversation list, outbox, and open thread with
+its drafts (failed refreshes retry with exponential backoff even while the SSE
+stream stays healthy). On a v2-primary install `PrimaryNotifier`
+(`internal/v2wire/notifier.go`) sends those events:
+
+- at once, when a send changes state or an ingest batch lands;
+- otherwise on a 5 s tick, but only if `PRAGMA data_version` moved on
+  `v2/store.sqlite3` or `messages.db`. `internal/storage/dataversion` reads it
+  over a read-only connection of its own. It moves on any commit from any
+  process, so a draft the `draft_message` MCP tool writes from an MCP client
+  appears within about 5 s, and an idle install sends nothing.
+
+Until 2026-10-09 the notifier published on every 5 s tick whether or not
+anything had changed, so each open tab refetched everything every 5 s while
+idle. The stream does not depend on those events to stay alive: the handler
+sends its own `heartbeat` every 25 s, and the UI reconnects after 45 s on a
+silent stream (or sooner on an explicit SSE error).
+
+If a tab stays stale well past 5 s after a write, look in the daemon log for
+`cannot read a store revision`. A probe that cannot read fails open: it
+publishes on every tick, which is the old behaviour, until it can read again
+(`reads the store revision again`).
 
 ## Google thread ids are device-local: phone swaps re-key everything
 
@@ -631,7 +749,7 @@ applied again. A silence whose baseline can't be read is judged without one on
 every refresh (`baseline_unavailable`), so only the 72-hour floor can fire.
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.freshness.google | {stale, stale_reason, silence}'
+om_curl http://127.0.0.1:7007/api/status | jq '.freshness.google | {stale, stale_reason, silence}'
 ```
 
 From a terminal, `openmessage status` flags the same stall in its AGE column
@@ -761,9 +879,9 @@ above the hole once push resumes; unlike a deep backfill it does not re-fetch
 (and store a frame for) every message the phone has ever held.
 
 ```bash
-curl -s -X POST http://127.0.0.1:7007/api/backfill -d '{"since":"2026-10-05T22:00:00-04:00"}'
-curl -s http://127.0.0.1:7007/api/backfill/status | jq
-curl -s http://127.0.0.1:7007/api/status | jq '.v2_ingest.per_account["google-primary"] | with_entries(select(.key|startswith("history")))'
+om_curl -X POST http://127.0.0.1:7007/api/backfill -d '{"since":"2026-10-05T22:00:00-04:00"}'
+om_curl http://127.0.0.1:7007/api/backfill/status | jq
+om_curl http://127.0.0.1:7007/api/status | jq '.v2_ingest.per_account["google-primary"] | with_entries(select(.key|startswith("history")))'
 ```
 
 `since` also accepts a `YYYY-MM-DD` local date or Unix milliseconds. A body
@@ -787,53 +905,59 @@ can be recovered until that is fixed.
 
 ### Requests the phone never answers
 
-libgm (the fork's third carried patch) gives up on a request the phone hasn't
-answered within its request timeout. Its default (`libgm.DefaultRequestTimeout`)
-is 60 s; OpenMessage sets 35 s on every client it builds
-(`client.RequestTimeout`), inside the outbox's 60 s bound on a transport call.
-The timeout starts once the request has been sent. It also fails every
-request still waiting when the client disconnects, which happens on unpair, on
-a reconnect that replaces the client, and at shutdown. The first kind fails
-with an error matching `libgm.ErrPhoneNotResponding`, the second with one
-matching `libgm.ErrConnectionClosed`. Before that patch such a request waited
-forever. A catch-up blocked on one held the backfill guard until the process
-restarted, so every later backfill, recent reconcile and pending-media refresh
-was refused (`backfill already running`).
+Upstream libgm (`v0.2611.0`) gives up on a request the phone hasn't answered
+within its 60 s default hard timeout (`responseHardTimeout`) once the relay
+POST completes, honors caller `context.Context` deadlines, and fails every
+waiting request on disconnect (unpair, reconnect replacing the client, or
+shutdown). OpenMessage's fork adds `SetResponseHardTimeout`, which `newGMClient`
+sets to `client.RequestTimeout` (35 s) so normal silent-phone calls (lookups,
+sends, reactions, read receipts, and liveness probes) return
+`libgm.ErrPhoneNotResponding` well inside the outbox's 60 s transport bound and
+the Google supervisor's 75 s probe timeout. The Google send/read adapter also
+enforces `client.WholeCallTimeout` (45 s) over the complete adapter operation
+via `context.WithTimeout` so even a slow relay POST or slow lookup followed by
+a silent phone stays inside 60 s and keeps unanswered lookups retryable
+(`not_dispatched`) while marking unanswered sends and read receipts `uncertain`
+and closing `phoneSilence`. Disconnected requests fail with
+`libgm.ErrConnectionClosed`. Before hard timeouts were added, an unanswered
+request waited forever and held the backfill guard until the process restarted.
 
 - **A catch-up stops after its first unanswered request.** Every later
   request in the same run fails at once without reaching the phone, with
   `skipped: an earlier request in this Google catch-up got no answer`
   wrapping the first error. A run against a silent phone therefore ends about
-  35 s after its first unanswered request and releases the guard.
+  35 s after relay completion for its first unanswered request and releases the
+  guard.
   - Startup, deep and window backfills count each skipped fetch in
     `/api/backfill/status` `errors` / `error_details`.
   - The recent reconcile and the pending-media refresh log it.
   - Run a backfill again once the phone answers. When the ditto pinger sees
     the phone respond again, it starts a recent reconcile on its own
     (`phone_responding_again`).
-- **Sends.** A send the phone never answers now fails after 35 s, in the
-  Google adapter, instead of being abandoned by the dispatcher's 60 s bound.
-  The server had already accepted it, so the phone may still deliver it: the
-  outbox records it as `uncertain` and never sends it again. The legacy HTTP
-  send keeps its idempotency claim, so a retry with the same key gets 409.
-  The legacy scheduler (legacy-primary daemons) treats a scheduled SMS the
-  same way: any SendMessage error other than an auth rejection or no client
-  (an unanswered request, a disconnect, a network or server error) marks it
-  `failed`, noting it may have gone out, instead of re-sending it with a new
-  TmpID. A timed-out conversation lookup before a send has no effect on the
-  phone and stays retryable, in the scheduler too. While the phone stays
-  silent, outbox intents are held, so the dispatch loop waits on the phone
-  at most once per window (see "Every send stuck behind one that never
-  returned").
+- **Sends.** A pre-dispatch conversation lookup the phone never answers times
+  out after 35 s (`client.RequestTimeout`) once the relay POST completes (or at
+  45 s `client.WholeCallTimeout` overall), stays `not_dispatched`, and remains
+  safely retryable (with phone-silence backoff). A `SendMessage` or
+  `SendReaction` call the phone never answers is bounded by the same 35 s
+  per-request phone timeout and 45 s whole-operation deadline inside the
+  dispatcher's 60 s transport call timeout. Because the server may already have
+  accepted the send, the outbox records it as `uncertain`, closes
+  `phoneSilence`, and never sends it again. The legacy HTTP send keeps its
+  idempotency claim, so a retry with the same key gets 409. The legacy
+  scheduler (legacy-primary daemons) treats a scheduled SMS the same way: any
+  SendMessage error other than an auth rejection or no client (an unanswered
+  request, a disconnect, a network or server error) marks it `failed`, noting
+  it may have gone out, instead of re-sending it with a new TmpID. While the
+  phone stays silent, outbox intents are held, so the dispatch loop waits on
+  the phone at most once per window (see "Every send stuck behind one that
+  never returned").
 - **What you see.**
-  - libgm logs `Phone did not answer the request in time; giving up on it`
-    with `request_action` and `timeout`.
   - A timed-out INBOX listing shows in `google.pull_health` as
-    `last_outcome: error` with `last_error` ending
-    `phone did not respond to request after 35s`.
+    `last_outcome: error` with `last_error` containing
+    `phone did not respond to request in 35s`.
   - A request the phone answered only with the Google-account notice still
     fails as `no_payload` (see "Pulls that return nothing"), even when the
-    timeout cuts it off.
+    hard timeout cuts it off.
 
 ## SMS stopped while RCS works: the phone's SMS path
 
@@ -1211,11 +1335,17 @@ A skipped run doesn't probe the daemon and leaves the fail count and the
 episode counters where they were, but it deletes `down_since`, the outage
 clock: nothing watches the daemon while runs skip, so the next failed probe
 starts a new outage. Otherwise it fetches
-`http://127.0.0.1:7007/api/status` with a 5 s timeout. The probe fails when the
-reply doesn't contain the string `"connected"`: connection refused, no answer
-within 5 s, or an error body. Any real status payload passes, even with every
-platform down. The probe tests that the daemon answers, not that platforms are
-up.
+`http://127.0.0.1:7007/api/status` with a 5 s timeout, sending the app's
+`control.token` as a Bearer header that curl reads from stdin
+(`OPENMESSAGE_WATCHDOG_TOKEN_FILE` overrides the path). A `401` means the
+daemon answers but refused the token: the run resets the fail count and the
+outage clock, never relaunches, names the problem in health.txt (`answered
+/api/status with 401: …`), posts "Watchdog can't read OpenMessage status"
+at most once per 6 h, and skips the staleness checks. Otherwise the probe
+fails when the reply doesn't contain the string `"connected"`: connection
+refused, no answer within 5 s, or an error body. Any real status payload
+passes, even with every platform down. The probe tests that the daemon
+answers, not that platforms are up.
 
 - **No app process** (`pgrep -x OpenMessage`, the Swift wrapper): on the 2nd
   consecutive failure it runs `open -ga OpenMessage`. That launches by name,
@@ -1236,8 +1366,9 @@ It relaunches at most once per 30 minutes, counted from its own last relaunch
 (manual restarts don't count), to stay clear of Google's reconnect throttling
 ([don't over-reconnect](#dont-over-reconnect)). Every relaunch posts "Daemon
 was down - relaunched the app", in both cases; `quitting hung app` in the log
-tells them apart. The probe sends no control token. That works only while
-`/api/` auth is accept-and-log: if enforcement ships, every probe will fail.
+tells them apart. Before the token change (dotfiles `012c4d7`), the probe
+sent no token, so against an enforcing daemon every probe would have read as
+an outage and relaunched a healthy app every 30 minutes.
 
 The outage clock, `down_since` (`daemon_down_since` in health.txt), starts at
 an outage's first failed probe and survives relaunches and throttled runs. An
@@ -1350,7 +1481,7 @@ in-app supervisors. It alerts on:
     `silence` block.
 
   To see which applies, run
-  `curl -s http://127.0.0.1:7007/api/status | jq '.freshness.google.silence'`.
+  `om_curl http://127.0.0.1:7007/api/status | jq '.freshness.google.silence'`.
   With the daemon answering, `null` almost always means it predates #190 (a
   #190 daemon also omits the block when Google has no recorded activity or its
   first activity query fails), and then the watchdog's estimate and
@@ -1625,7 +1756,7 @@ A dry run still obeys the real `watchdog-disabled` flag (its path is fixed)
 and probes the live daemon. To exercise the staleness checks against a crafted
 payload, set `OPENMESSAGE_WATCHDOG_PORT` to a stub server that serves it at
 `/api/status`; the body must contain `"connected"`, or the run takes the
-relaunch path. Repeated dry runs of the relaunch path count past the threshold
+relaunch path (a `401` from the stub takes the refused-token path instead). Repeated dry runs of the relaunch path count past the threshold
 (`4/3`, `5/3`, …), because only a real relaunch or an answered probe resets
 the counter.
 
@@ -1737,7 +1868,7 @@ Key facts:
   and the [upstream transport retired QR login](https://github.com/mautrix/gmessages/releases/tag/v0.2605.0).
   Use **Google Account pairing** with emoji confirmation. Bare `openmessage pair`
   prints instructions without touching the session; use `pair --google`,
-  `--google-file path`, or (macOS only) `--google-chrome [profile]` to start.
+  `--google-file path`, or (macOS and Linux) `--google-chrome [profile]` to start.
   Existing sessions still load normally; do not remove one solely because it
   originated from QR pairing.
 
@@ -1794,12 +1925,15 @@ Google-account pairing (see
      `session.json` made new pairings dead on arrival. The cause was never
      established; a backend still running on the old session fits, and the
      guard above now refuses that.)
-   - `--google-chrome` is macOS-only (it reads the keychain). A bare
-     profile name such as `"Profile 1"` resolves beside the default profile.
+   - `--google-chrome` supports macOS (Keychain) and Linux (GNOME Keyring /
+     `secret-tool`, KWallet, and `v10` `"peanuts"` fallback). A bare
+     profile name such as `"Profile 1"` resolves beside the default profile (and
+     on Linux searches across installed Chrome/Chromium data dirs if unset).
    - Builds without `--google-chrome`: `pair --google-file <cookiefile>`,
      where the file holds a `name=value; …` cookie header. Decrypt the Chrome
      cookies the way `internal/googlecookies` does, or with
-     `scripts/refresh-google-session-cookies-macos.py`. Extract them right
+     `scripts/refresh-google-session-cookies-macos.py` /
+     `scripts/refresh-google-session-cookies-linux.py`. Extract them right
      before pairing: an older extract has returned HTTP 401.
 4. `pair` prints `EMOJI: <emoji>`. The user taps the matching emoji in the
    Google Messages prompt on the phone. The Gaia client init can time out
@@ -1818,13 +1952,14 @@ pasted cookie header or cURL command instead (`pair --google-stdin`).
 
 ### Self-healing (as of #74; requirements fixed 2026-07-20) — try this before any manual cookie surgery
 
-The macOS app **refreshes expired Google cookies in-process** and reconnects
-on its own. When the reconnect watchdog sees an expired session
+The macOS and Linux backends **refresh expired Google cookies in-process** and reconnect
+on their own. When the reconnect watchdog sees an expired session
 (`auth token: HTTP 401` / `SESSION_COOKIE_INVALID`) it reads the user's
 signed-in Chrome cookies, rewrites `auth_data.cookies` in `session.json`, and
 reconnects — no re-pair, no script. Implemented in `internal/googlecookies`
-(darwin-only; keychain → PBKDF2 → AES-128-CBC, handles the Chrome 130+
-`SHA256(host)` prefix, snapshots the cookie DB + WAL for freshness).
+(macOS Keychain plus Linux `secret-tool`, KWallet, and `"peanuts"` fallback;
+PBKDF2 → AES-128-CBC, handles the Chrome 130+ `SHA256(host)` prefix, and
+snapshots the cookie DB + WAL for freshness).
 `refreshGoogleSessionCookies` prefers an explicit
 `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` if set, else this native path;
 `canRefreshGoogleCookies()` gates whether the watchdog refreshes or parks.
@@ -1900,7 +2035,7 @@ waiting a full one.
 `google.repairs_paced` in `/api/status`:
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.google.repairs_paced'
+om_curl http://127.0.0.1:7007/api/status | jq '.google.repairs_paced'
 ```
 
 The counter records exactly one thing: **how many repair requests were delayed
@@ -1964,7 +2099,7 @@ reconnect will likely 401 again. The supervisor's own view is in
 `/api/status`:
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.google | {connected, auth_expired, reconnecting, needs_repair, supervisor}'
+om_curl http://127.0.0.1:7007/api/status | jq '.google | {connected, auth_expired, reconnecting, needs_repair, supervisor}'
 ```
 
 `supervisor.state` is the lifecycle state (`online`, `connecting`, `backoff`,
@@ -2012,55 +2147,88 @@ Always Allow persists it.
 
 ### gmessages fork contract
 
-**Root cause of the repeated deaths (fixed in #73):** the `MaxGhenis/gmessages`
-fork was frozen at its 2026-03-02 base and missed upstream's 2026-05-05
-[`libgm/longpoll: retry on network error when refreshing auth token`](https://github.com/mautrix/gmessages/commit/0b54a8fe65207f81d353ffe63f4d2549c2eb7976).
-Without it, a single transient network blip during a scheduled token refresh
-permanently killed the session.
+**Current contract (rebased onto `v0.2611.0`):** `go.mod` requires
+`go.mau.fi/mautrix-gmessages v0.2611.0` and replaces it with
+`github.com/MaxGhenis/gmessages` commit
+[`9c778cf24298`](https://github.com/MaxGhenis/gmessages/commit/9c778cf242982a5abad9035ec99f2eabd346005e)
+on branch `v0.2611-openmessage`, based on upstream `mautrix/gmessages`
+`v0.2611.0` ([`3c3a87849d0a`](https://github.com/mautrix/gmessages/commit/3c3a87849d0a1bebc415493927be0314ec7e245b),
+also pushed as tag `v0.2611.0` on `MaxGhenis/gmessages` so Go's module fetcher
+validates the `v0.2611.1-0.*` pseudo-version). Rebasing onto `v0.2611.0` fixes
+Google Account pairing (`unknown error pairing: 3/32`, #300), retires the
+historical `ListConversationsWithCursor` patch (now upstream via
+`ListConversations(ctx, *ListConversationsRequest)`), and builds on upstream's
+hard timeout, disconnect waiter cancellation, and context-first API.
 
-The replacement in `go.mod` pins fork commit
-[`6495a585293d`](https://github.com/MaxGhenis/gmessages/commit/6495a585293d59a48984c50d63c8c4c11b425877).
-It is upstream `mautrix/gmessages` base
-[`3433cc07d5ea`](https://github.com/mautrix/gmessages/commit/3433cc07d5ea9522309adad3a8c92ed5b08dc11d),
-which contains the auth-refresh retry, plus three carried patches, oldest first:
+The fork carries **eight linear commits** over `v0.2611.0`:
 
-1. `Add ListConversationsWithCursor for paginated conversation listing`. That
-   method is required by OpenMessage's backfill and reconciliation paths.
-2. `libgm: don't complete data requests with payload-less frames`. A read
+1. `libgm: don't complete data requests with payload-less frames`. A read
    (list/get conversations, messages, contacts, thumbnails, full-size images)
    answered by a frame that carries the field-11 account container and no
    encrypted payload, or a single-object lookup answered by a bare header,
-   now waits up to 10 s for the real response and then fails with
-   `libgm.ErrNoResponsePayload` instead of returning an empty success. A bare
-   header answering a listing is still an empty result. See "Pulls that
-   return nothing" below. Upstream still has the old behaviour.
-3. `libgm: fail phone requests after a hard timeout and on disconnect`
-   ([MaxGhenis/gmessages#1](https://github.com/MaxGhenis/gmessages/pull/1)).
-   A request the phone doesn't answer within its request timeout
-   (`DefaultRequestTimeout`, 60 s; OpenMessage sets 35 s with
-   `Client.SetRequestTimeout`) fails with `libgm.ErrPhoneNotResponding`; a
-   late answer is logged (`Received response with no pending request`) and
-   dropped.
-   `Client.Disconnect` fails every waiting request with
-   `libgm.ErrConnectionClosed`. See "Requests the phone never answers"
-   above. Upstream made the same change in
-   [`c0a2d38`](https://github.com/mautrix/gmessages/commit/c0a2d38a24dc187e135aad60cc35a4f840954905)
-   with the same sentinel names and default. Its version also adds a
-   `context.Context` parameter to every public method. A rebase past
-   `c0a2d38` drops this patch for upstream's and moves OpenMessage's call
-   sites to the context API.
+   keeps its waiter open for up to 10 s (`DefaultResponsePayloadGrace`) so a
+   real response arriving afterward is delivered, and otherwise fails with
+   `*libgm.ResponsePayloadError` (matching `libgm.ErrNoResponsePayload`)
+   instead of returning a silent empty success. Once an account-container frame
+   arrives for a waiter, follow-up bare headers are also rejected until a real
+   encrypted payload arrives; standalone bare headers on listings and encrypted
+   empty payloads remain legitimate empty results. See "Pulls that return
+   nothing" below.
+2. `libgm: allow configuring ResponseHardTimeout per client`. Adds
+   `SetResponseHardTimeout` / `ResponseHardTimeout` (defaulting to upstream's
+   60 s when unset) so `newGMClient` configures 35 s (`client.RequestTimeout`),
+   letting unanswered lookups, sends, reactions, read receipts, and liveness
+   probes return `libgm.ErrPhoneNotResponding` well inside OpenMessage's 60 s
+   dispatcher bound and 75 s probe timeout.
+3. `libgm: preserve relay/phone-wait outcomes, ping/gaia cleanup, and response handoff`.
+   Delivers claimed responses before liveness callbacks, preserves
+   `*ResponsePayloadError` on whole-call deadline expiry during payload grace,
+   returns typed `*PhoneWaitCanceledError` + `WithRelayAcceptedHook` to
+   separate post-relay phone waits from HTTP relay failures, retains HTTP
+   status on 5xx retry expiry and stalled 401 bodies, ignores closed ping
+   channels on disconnect, and unregisters canceled Gaia pairing waiters.
+4. `libgm: update random-sequence oracle for post-account bare headers`. Aligns
+   the randomized frame-sequence invariant test with the post-account-container
+   bare-header rejection rule.
+5. `libgm: centralize wait result precedence and surface 401 before body read`.
+   Ensures timer/deadline ties never discard buffered `*ResponsePayloadError`,
+   explicit cancellation takes deterministic precedence over grace errors, and
+   HTTP 401 surfaces immediately before reading an optional error body.
+6. `libgm: scope fast-fail 401 to relay RPCs and guard nil waiter in tie test`.
+   Only relay calls fail at once on a 401; every other request still reads the
+   error body.
+7. `libgm: dispatch GaiaLoggedOut before queueing its ack`
+   ([MaxGhenis/gmessages#2](https://github.com/MaxGhenis/gmessages/pull/2)).
+   The handler sees a logout before the ack can fail with a 401 and start a
+   credential repair. A logout frame no longer counts as phone activity.
+8. `libgm: make the event handler safe to replace`
+   ([MaxGhenis/gmessages#3](https://github.com/MaxGhenis/gmessages/pull/3)).
+   `SetEventHandler` can run while the ping and long-poll goroutines read the
+   handler, as OpenMessage does when it stops a connection.
 
-**Keep the fork rebased on upstream.** The weekly
-`gmessages-fork-drift.yml` workflow records the base and patch set (count and
-subjects) and fails as soon as upstream `main` advances. When rebasing, replay
-the carried patches, verify the auth-refresh retry is still present, and
-update the fork pin, `EXPECTED_PATCHES`, and recorded SHAs together. The pinned
-commit must be on the fork's `main`. Two tests run the pinned fork's own tests
-by name and require each to pass: `TestGMessagesForkRejectsPayloadlessResponses`
-(second patch) and `TestGMessagesForkTimesOutUnansweredRequests` (third
-patch). Each fails if a rebase drops its patch, or keeps the exported names
-without the behaviour. The durable architectural fix (move SMS/RCS onto an
-Android companion) is issue #75.
+**Keep the fork rebased on upstream.** The weekly `gmessages-fork-drift.yml`
+workflow records the upstream base (`3c3a87849d0a`), tag `v0.2611.0` on the
+fork (supporting annotated or lightweight tags), fork branch
+(`v0.2611-openmessage`), and all carried commit subjects, and fails when
+upstream `main` advances. When rebasing, replay the carried patches, push the
+matching upstream base tag on `MaxGhenis/gmessages`, verify the auth-refresh
+retry (`0b54a8fe6520`) is still present, and update the fork pin,
+`EXPECTED_PATCHES`, and recorded SHAs together.
+`TestGMessagesForkContract`, `TestGMessagesForkRejectsPayloadlessResponses` and
+`TestGMessagesForkEventHandling` in `gmessages_fork_contract_test.go` pin the
+`go.mod` replacement and run the fork's behavioural, race, timeout,
+relay-outcome and event tests under `-race` by name. The durable architectural fix (move SMS/RCS onto an Android companion) is
+issue #75.
+
+**Historical note (pre-`v0.2611.0` fork era):** earlier builds pinned
+`MaxGhenis/gmessages` at `6495a585293d` over upstream base `3433cc07d5ea`
+(which first brought in upstream's 2026-05-05
+[`0b54a8fe6520`](https://github.com/mautrix/gmessages/commit/0b54a8fe65207f81d353ffe63f4d2549c2eb7976)
+auth-refresh retry fix for #73) with three carried patches:
+`Add ListConversationsWithCursor`, payload-less response rejection, and
+`SetRequestTimeout` / `UnansweredRequestError` ([MaxGhenis/gmessages#1](https://github.com/MaxGhenis/gmessages/pull/1)).
+Those first and third patches were superseded once OpenMessage moved to
+`v0.2611.0`'s context-first API.
 
 ### Pulls that return nothing (phone switched to Google-account pairing)
 
@@ -2113,7 +2281,7 @@ account pairing, please log in to continue using SMS/RCS").
   notification (key `pull_empty`; see [staleness alerts](#staleness-alerts)).
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.google.pull_health'
+om_curl http://127.0.0.1:7007/api/status | jq '.google.pull_health'
 ```
 
 **Fix:** not a reconnect, a restart, or a cookie refresh: none of them
@@ -2328,12 +2496,14 @@ nothing outside tests calls `messaging.MessageService.MarkRead`.
 
 ## signal-cli
 
-Require **signal-cli ≥ 0.14.5**. 0.14.1 throws
+Require **signal-cli ≥ 0.14.10**. 0.14.1 throws
 `NullPointerException: …getSender() … content is null` on certain inbound
 envelopes, exits non-zero, never ACKs, and re-hits the same poison message every
 poll — a crash loop that flaps the Signal `connected` flag every few seconds and
-makes the whole UI flicker. `brew upgrade signal-cli` fixes it. (PR #41 also
-hardened the UI to ignore redundant status pushes.)
+makes the whole UI flicker; `0.14.5–0.14.9` can also drop in-flight
+acknowledged envelopes during `unsubscribeReceive` (`AsamK/signal-cli#2153`,
+fixed in `0.14.10`). `brew upgrade signal-cli` fixes it. (PR #41 also hardened
+the UI to ignore redundant status pushes.)
 
 ### Re-linking Signal (QR)
 
@@ -2437,79 +2607,37 @@ up the whole `signal-cli/` dir first and restore the media subdirs
 after the new link (recipe proven 2026-07-20; backups live under
 `<datadir>/app-backups/`).
 
-### Receive calls that are still downloading an attachment
+### Persistent JSON-RPC receive and shutdown behavior
 
-Each `signal-cli receive` call is bounded at 5 s (`receiveCallDeadline`), then
-gets SIGTERM. What happens next decides whether a message survives
-(signal-cli 0.14.9 and libsignal 0.103 source, read 2026-10-21):
+OpenMessage runs a single persistent `signal-cli jsonRpc --receive-mode=manual`
+subprocess (`signal-cli >= 0.14.10`, verified fail-closed before subscribing)
+communicating via newline-delimited JSON-RPC 2.0 over private
+`stdin`/`stdout` OS pipes (no listening sockets or loopback TCP ports). Once
+`listAccounts` succeeds, it populates contacts and group metadata
+(`listContacts` / `listGroups`), drains any crash-leftover
+`signal-receive-wal.ndjson` and recovery-queue entries synchronously, and only
+then calls `subscribeReceive` (scoped to `account`, with periodic safe renewal)
+and processes `receive` notifications in batches alongside concurrent `send`,
+`sendReaction`, `getAttachment` (with offline local-disk cache reads), and
+`sendSyncRequest` RPCs (so a custom `signal-cli` wrapper supporting only old
+one-shot CLI commands no longer works):
 
 - signal-cli **caches and acks** each envelope before handling it, downloads
-  its attachments **while handling it**, and prints it only after that.
-- SIGTERM is graceful: `receive` installs signal-cli's `Shutdown` handler,
-  which stops reading from the server and waits for the envelope in hand to
-  finish. The native build does this too (observed: `[SIGTERM handler] INFO
-  Shutdown - Received SIGTERM signal, shutting down ...`, exit 0).
-- **A SIGKILL between the decrypt and the print loses that message
-  silently.** The next `receive` retries the cached copy first, but the
-  decrypt already advanced the session, so libsignal reports a duplicate and
-  signal-cli deletes the entry without printing it. It sends no delivery
-  receipt and makes no resend request. It is not a wedge, because later
-  messages flow normally.
-- Downloads are what make that window long. The CDN client allows 30 s
-  **per read** with no overall deadline, so a large video on a slow link takes
-  minutes. Ciphertext grows in `signal-cli_tmp_*.tmp` in `java.io.tmpdir`. The
-  plaintext is stored through `attachments/<name>.<random>.tmp`, which exists
-  but stays empty for the whole download.
-
-Before #259 every call got a fixed 3 s between SIGTERM and SIGKILL, so a
-download still running about 8 s into a receive call lost its message. Now
-a receive call stopped by **its deadline** is *drained*
-(`internal/signallive/receive_drain.go`):
-
-- It keeps running while a download in it grows. The drain watches the
-  call's run dir and fresh `attachments/*.tmp` every 250 ms.
-- It is killed 3 s after no download is in flight (the old grace), 45 s
-  after its downloads stop growing (longer than the CDN's 30 s read timeout,
-  so a stalled download fails inside signal-cli, which still prints the
-  message; #258 then marks the attachment unavailable), or 10 min after the
-  SIGTERM, whichever comes first.
-- A stop by the **caller** (bridge Close, Unpair, a new generation) still
-  gets only 3 s. Those stops wait for the receive loop.
-- The drain beats the poller every 5 s while bytes arrive. Without the beat,
-  the supervisor's liveness probe (2 min, then a 30 s probe) would retire the
-  generation, and that would kill the download.
-- **Sends during a drain fail at once as not dispatched.** The dispatcher
-  then retries them about every 5 s. The dispatcher sends every platform's
-  messages one at a time, so blocking would stall WhatsApp and Google too.
-  Otherwise a send waits up to 10 s for the command gate, and its 20 s
-  timeout starts only once it holds the gate. A quoted reply to an author
-  the contact cache lacks can first wait for a contact refresh too, about
-  50 s in the worst case, still under the dispatcher's 60 s text limit. Before this change the wait
-  counted against that timeout, so a send whose timeout ran out before
-  signal-cli started could be marked uncertain.
-  Attachment fetches (`getAttachment`), and the contact refresh a send runs
-  to name a quoted or reacted-to author it doesn't know, give up the same
-  way; the author then goes to signal-cli as an ACI. A send already waiting
-  when a drain begins gives up then. The legacy paths (web API on a
-  legacy-primary install, scheduled messages) get the same error; a
-  scheduled message goes back to pending **without** spending one of its 5
-  attempts (`signallive.IsReceiveDrainingError`).
-
-Log lines (backend os_log):
-
-- `Holding a stopped Signal receive call open while it finishes an attachment download`
-- `Stopped Signal receive call exited after finishing its attachment download`
-- `Killed a Signal receive call with an attachment download in flight; ... that message is lost`
-  means the stall window or the 10 min limit was hit.
-- `Killed a Signal receive call that had not exited after SIGTERM` means
-  signal-cli was busy with something other than a download. That may have
-  been an envelope (now lost) or only post-print work such as receipts.
-
-Losses still possible: a caller stop during a download; non-download
-handling that takes more than 3 s after the SIGTERM (for example a slow
-group-state fetch); and the signal-cli races where a SIGTERM's stop request
-is lost or its interrupt fails an in-flight download. The last one keeps the
-message and loses only the attachment.
+  its attachments **while handling it**, and emits the JSON-RPC notification
+  only after that.
+- **Daemon shutdown is graceful:** on cancellation or exit, the bridge calls
+  `unsubscribeReceive` (since `signal-cli >= 0.14.10` is verified), closes
+  `stdin` first (escalating to process-group `SIGTERM`/`SIGKILL` on Unix or Job
+  Object termination on Windows only after grace), and drains all remaining
+  buffered JSON-RPC notifications through pipe EOF to the WAL independently of
+  process close deadlines. Stopping the child abruptly with `SIGKILL`
+  mid-handling can still drop an in-hand message (the Signal session already
+  advanced, so libsignal treats a retried cached copy as a duplicate).
+- **Pre-dispatch send failures:** because commands go directly over the JSON-RPC
+  pipe instead of serializing behind short-lived `receive` processes,
+  pre-write failures (missing daemon, write-semaphore timeouts/cancellations)
+  and pre-dispatch JSON-RPC rejections (`-32600`..`-32602`) return immediately as
+  `signallive.IsSendNotDispatchedError` so the dispatcher retries safely.
 
 **The native signal-cli and temp dirs.** Homebrew's `signal-cli` is a
 GraalVM native image (`file $(which signal-cli)` reports Mach-O). It ignores
@@ -2518,32 +2646,33 @@ both `TMPDIR` and `SIGNAL_CLI_OPTS`, and takes `java.io.tmpdir` from
 `-Djava.io.tmpdir=<run dir>` as the first argument to a native binary
 (Mach-O or ELF), once a `-Djava.io.tmpdir=… --version` run of that build has
 succeeded. A JVM install keeps getting it through `SIGNAL_CLI_OPTS`, as
-before. A wrapper *script* around the native binary gets neither, so its
-ciphertext lands outside the run dir and the drain sees only the empty
-`attachments/*.tmp`. A wrapper that ends in `exec signal-cli "$@"` is then held
-for the 45 s stall window at most. One that doesn't `exec` dies on SIGTERM and
-leaves signal-cli running as an orphan, and the call holds the command gate
-until that orphan exits (10 min backstop), so point `OPENMESSAGES_SIGNAL_CLI`
-only at the binary or an `exec` wrapper. Builds before #259 had each
-call extract libsignal (29 MB) into the Darwin temp dir, and a killed call
+before. Unlike repeated one-shot CLI polling, the persistent process extracts
+native libraries into `<run dir>` only once per session. A wrapper *script* around
+the native binary gets neither, so if you wrap `signal-cli`, end the wrapper in
+`exec signal-cli "$@"` so `SIGTERM` reaches `signal-cli` cleanly rather than
+leaving an orphan process (`OPENMESSAGES_SIGNAL_CLI`). Builds before #259 had
+each call extract libsignal (29 MB) into the Darwin temp dir, and a killed call
 left it there as `libsignal<digits>/`. The periodic sweep looks only in the
-daemon's own temp dir, which is `/tmp`: the app starts the backend with an
+process's own temp dir, which is `/tmp`: the app starts the backend with an
 environment that has no `TMPDIR` (`BackendLauncherCore.swift`). So those
 leftovers stay until removed by hand: `find "$(getconf DARWIN_USER_TEMP_DIR)" -maxdepth 1 -name
-'libsignal*' -mtime +1`, with no signal-cli running. A killed call's empty
-`attachments/<name>.<digits>.tmp` is swept after 30 min; a stored attachment
-whose sender named it `.tmp` (`<id>.tmp`) is not.
+'libsignal*' -mtime +1`, with no signal-cli running. Active run dirs (tracked
+via `activeDaemonPaths`, PID-tagged dir names, and `.daemon.pid`) are preserved
+across sweeps; stale `attachments/<name>.<digits>.tmp` files from killed
+processes are swept only before startup and after daemon exit; a stored
+attachment whose sender named it `.tmp` (`<id>.tmp`) is not.
 
 ### Signal quote-replies on v2-primary
 
-Signal quotes a message by its author and sent timestamp, passed to signal-cli
-as `--quote-timestamp/--quote-author/--quote-message`. The outbox stores only
-the quoted message's v2 remote ID, which for an incoming message is a SHA-1
-(`v2keys.SignalIncomingSourceID`), not a timestamp. So the dispatcher
-(`messaging.replyRefForLease`) loads the quoted v2 message and puts its author,
-`occurred_at_ms`, body and first attachment on the request's
-`bridge.MessageRef`, and `signallive.QuoteArgs` builds the quote from those.
-No legacy row is needed. Before this, the Signal transport looked the quote up
+Signal quotes a message by its author and sent timestamp (sent as JSON-RPC
+`quoteTimestamp`/`quoteAuthor`/`quoteMessage` parameters, and formatted as
+`--quote-timestamp`/`--quote-author`/`--quote-message` by `signallive.QuoteArgs`).
+The outbox stores only the quoted message's v2 remote ID, which for an incoming
+message is a SHA-1 (`v2keys.SignalIncomingSourceID`), not a timestamp. So the
+dispatcher (`messaging.replyRefForLease`) loads the quoted v2 message and puts
+its author, `occurred_at_ms`, body and first attachment on the request's
+`bridge.MessageRef`, which `signallive` resolves into quote fields without
+requiring a legacy row. Before this, the Signal transport looked the quote up
 in the legacy `messages.db` only (the retained receive handler still writes
 it on v2-primary), and on v2-primary that lookup cannot find:
 
@@ -2582,11 +2711,12 @@ Rules worth knowing when a quote looks wrong:
 ### Signal reactions through the v2 outbox
 
 Signal names the message a reaction targets by its author and sent timestamp
-(`signal-cli sendReaction -a <author> -t <timestamp>`), never by an ID
+(passed to the daemon as JSON-RPC `sendReaction` `targetAuthor`/`targetTimestamp`
+parameters, matching `signallive.ReactionTargetArgs`), never by an ID
 OpenMessage stores. The dispatcher (`messaging.targetRefForLease`) puts the
 target's sender, direction (`Outgoing`) and `occurred_at_ms` on the request's
-`bridge.MessageRef`, and `signallive.ReactionTargetArgs` sends a reaction only
-when the store vouches for both halves of that name:
+`bridge.MessageRef`, and `signallive` sends a reaction only when the store
+vouches for both halves of that name:
 
 - **An incoming message** is named by its stored sender and `occurred_at_ms`,
   and only when its remote ID is a SHA-1 (40 hex digits,
@@ -2680,16 +2810,17 @@ and no `.tmp` means the download started and failed cleanly. A leftover
 
 What OpenMessage records (since this fix):
 
-- The receive loop parses those WARN blocks out of the call's combined
-  output (`signallive.parseAttachmentDownloadFailures`). It logs `signal-cli
-  failed to download a Signal attachment while receiving it` with
-  `attachment_id` and `cause`, and stores the cause in the envelope's
-  `signal.jsonrpc` frame as `attachment_errors` (absent when nothing
-  failed). The decoder projects it onto the attachment row as `last_error =
-  'receive: <cause>'`, and Signal's declared size as `size_bytes`. A
-  replay from the receive WAL re-parses the crashed batch's log lines (the
-  WAL keeps every line), and one from the recovery queue, which keeps only
-  the JSON line, never erases a recorded cause.
+- The daemon stderr tracker parses those WARN blocks from `signal-cli`'s stderr
+  (`signallive.parseAttachmentDownloadFailures`) and attaches them to the
+  matching `receive` notification. The receive loop logs `signal-cli failed to
+  download a Signal attachment while receiving it` with `attachment_id` and
+  `cause`, stores the cause in `signal-receive-wal.ndjson` across crashes, and
+  stores it in the envelope's `signal.jsonrpc` frame as `attachment_errors`
+  (absent when nothing failed). The decoder projects it onto the attachment row
+  as `last_error = 'receive: <cause>'`, and Signal's declared size as
+  `size_bytes`. A replay from the receive WAL restores both `attachment_errors`
+  and any raw log lines, and one from the recovery queue, which keeps only the
+  JSON line, never erases a recorded cause.
 - A download that gets "Could not find attachment with ID" is
   `signallive.ErrAttachmentNotStored` → `bridge.ErrMediaGone` →
   `media.ErrGone`, not a transient failure. The media service then marks the
@@ -3024,7 +3155,7 @@ ID (Google's TmpID) depends on how far that send has got
 Find the reactions still retrying with:
 
 ```bash
-curl -s "http://127.0.0.1:7007/api/v1/outbox?limit=100" | jq '.[] | select(.kind=="reaction")'
+om_curl "http://127.0.0.1:7007/api/v1/outbox?limit=100" | jq '.[] | select(.kind=="reaction")'
 ```
 
 and cancel one with `POST /api/v1/outbox/<id>/cancel`.
@@ -3033,6 +3164,139 @@ and cancel one with `POST /api/v1/outbox/<id>/cancel`.
 reaction named nobody (`[{"emoji":"👍","count":1}]`) keeps it as an anonymous
 reactor (`reactor_key = 'anon:👍'`, `migration/transform.go`). Reacting 👍 to it on v2 adds "me" beside
 it, so the pill reads 2 with only "You" listed.
+
+## Disk use: the WAL cap and free pages
+
+Both stores set `journal_size_limit` to 64 MiB, which limits the retained WAL
+size when a later write restarts the WAL after a complete checkpoint. Until PR
+#277 neither set `journal_size_limit`, and SQLite never shrinks a WAL file on
+its own: after a checkpoint it writes the file from the start again, so the
+file kept the largest size it ever reached for as long as any process held the
+store open. The daemon and every MCP client hold it open, and on 2026-11-03
+`messages.db-wal` stood at 1.0 GB. Each store now sets the limit on every
+connection through its DSN (`db.JournalSizeLimitBytes`,
+`sqlite.journalSizeLimitBytes`), since the pragma holds per connection. Once a
+checkpoint has copied every frame back and no reader still uses the WAL, the
+next commit truncates the file to 64 MiB, or to that one transaction if it is
+larger. An oversized WAL can therefore remain after a successful checkpoint
+until the next write restarts the WAL; if it stays well above 64 MiB across
+writes, checkpoints can't finish, usually because a reader keeps an old
+snapshot open.
+
+Deletes leave pages on SQLite's freelist. Later writes reuse them, but the
+file doesn't shrink. On 2026-11-03, 1.69 GB of the legacy store's 1.88 GB sat
+on the freelist, left by the delete-and-re-add churn and search-index
+rebuilds that PR #273 stopped. The v2 store's freelist held nothing, so v2
+gets only the WAL cap.
+
+- **New legacy stores use incremental auto-vacuum.** `db.New` sets
+  `auto_vacuum=INCREMENTAL` before the switch to WAL, which writes the first
+  page and fixes the mode. An existing store keeps its mode: SQLite turns
+  auto-vacuum on for a store that already has pages only during a VACUUM.
+- **The daemon returns an incremental store's free pages.** The legacy
+  free-page reclaimer (`cmd/legacy_free_pages.go`) runs only in the daemon
+  (`serve` with transports, not demo). Its first pass comes 3 minutes after
+  start, then one every 15 minutes. A pass starts once the freelist holds
+  16 MiB and runs `PRAGMA incremental_vacuum` in 4 MiB steps, 200 ms apart,
+  until a step comes up short, then runs a non-blocking `PASSIVE` checkpoint
+  (retrying on subsequent intervals if an active reader delays it) so the main
+  file shrinks on disk even when the reclaim wrote fewer than 1,000 WAL frames.
+  It logs `returned the legacy store's free pages to the filesystem` with
+  `freed_bytes`.
+- **A store without auto-vacuum needs one rewrite.** On such a store the
+  reclaimer logs once per daemon run: `the legacy store holds free pages that
+  only a rewrite can return; quit the app and run openmessage compact
+  --apply`.
+
+### Compacting the legacy store
+
+`openmessage compact` reports the store's main file, free pages, WAL and
+auto-vacuum mode, and what `--apply` would need. It only reads, so it can run
+beside the app. With no write-ahead log it reads the counts from the database
+header. Beside a WAL it reads through SQLite with the `-shm` opened read-only,
+so the app's latest commits count, and it never writes to the store, the
+`-wal` or the `-shm`. (If the app quits at that moment, SQLite can leave an
+empty `-wal`, as quitting can.) It stops (exit 3) when a nonempty `-wal` has
+no `-shm`, as after an unclean shutdown or a copy, or when
+`messages.db-journal` holds an interrupted write: open and quit the app once,
+then run it again. It stops too when a `-wal` or `-shm` is not a regular file,
+such as a symlink or a FIFO. Don't open the app then: it would change the mode
+of the file a symlink points to, and SQLite refuses a symlinked `-wal` or
+`-shm` and fails, or can block, on a FIFO. Remove a FIFO. Replace a symlink
+with a copy of the file it points to when that file is this store's own
+regular `-wal` or `-shm`, and remove any other symlink. It also stops when
+`messages.db` holds less than one SQLite page (512 bytes), as after an
+interrupted copy, because SQLite deletes a `-wal` beside a main file it takes
+for empty: keep the `-wal` and restore the store from a backup.
+
+```
+OPENMESSAGES_DATA_DIR="$HOME/Library/Application Support/OpenMessage" openmessage compact
+```
+
+`--apply` rewrites the store. Quit the app first: it refuses while another
+process holds the instance lock or anything answers on the app's port. In
+order, it:
+
+1. checks free disk. The backup, VACUUM's temporary copy (in `SQLITE_TMPDIR`,
+   else `TMPDIR`) and the WAL during the rewrite each need about the size of
+   the live pages plus a tenth and 64 MiB, added up per filesystem;
+2. backs the store up with `VACUUM INTO`, which reads it without writing, to
+   `--backup-dir` (default `<data-dir>/compact-backups/<UTC stamp>/`;
+   `messages.db` 0600 in a 0700 directory), and runs `quick_check` on the
+   backup. It resolves symlinks in the part of that path that already
+   exists, then walks to the directory from `/` without following symlinks.
+   It refuses the destination (exit 3) if any directory on the way belongs
+   to someone other than you or root, or is group- or world-writable without
+   the sticky bit, as a umask of 002 leaves `~/.local`; pass a private
+   `--backup-dir` then. It holds the new directory and file open, and stops
+   (exit 5) if the path no longer leads to them before or after `VACUUM INTO`,
+   or after the backup's `quick_check` and digest;
+3. digests every ordinary table of the backup and of the store, the search
+   index's included: each table's row count and a sum of one SHA-256 per
+   row, which ignores row order and rowids. If any table differs, another
+   process wrote between the two reads, and it stops (exit 5) without
+   rewriting anything;
+4. opens the store with `db.OpenMaintenance` (URI-encoded `mode=rw`, skipping
+   migrations and deduplication so no rows are altered) and verifies its
+   digest still matches the backup;
+5. runs `VACUUM` into incremental auto-vacuum, then a TRUNCATE checkpoint,
+   which shrinks the main file to its live pages and empties the WAL. A store
+   without auto-vacuum changes mode within that `VACUUM`; a FULL store
+   changes right after it commits. Either way a `VACUUM` that fails before
+   its rewrite commits leaves the store and its mode as they were. A failure
+   after the rewrite commits, such as in a FULL store's mode switch or the
+   checkpoint, exits 6 with the store already rewritten; a failed switch
+   leaves it FULL;
+6. digests the rewritten store once more against the verified backup, stops
+   (exit 5) if any table changed, and runs `quick_check`.
+
+It prints paths, sizes and counts, never message content. Exit codes: 2 the
+app runs or another process holds the lock, 3 a preflight check failed (no
+store, a truncated main file, a `-wal` or `-shm` that is not a regular file,
+an unreadable WAL or journal, too little disk, the backup directory exists or
+sits under a directory another user could change), 4 the backup failed, 5 a
+check failed, 6 the rewrite failed. A second run finds nothing to do and takes
+no backup.
+
+On a clone of the live store (2026-11-03: a 1.75 GiB file, 1.57 GiB of it
+free, 15 tables, 291,138 rows), `--apply` took 43 s, 9.7 s of it the rewrite.
+The file went to 178 MiB with no free pages, the backup took another 178 MiB,
+and free disk dipped 0.73 GiB at the peak. The app stays down that long. A
+run this short needs no [watchdog
+parking](#parking-the-launchd-watchdog): a relaunch takes two failed probes 5
+minutes apart.
+
+Close every process holding `messages.db` open — including the daemon, MCP
+clients (`openmessage serve --mcp-stdio`), and one-shot CLI commands — before
+running `--apply`. Compaction acquires SQLite's exclusive lock to guarantee
+the backup matches what is rewritten, so an idle MCP client holding a shared
+WAL lock will cause `--apply` to fail with exit 2 after taking the backup. If
+an earlier run completed `VACUUM` with a busy checkpoint, rerunning `--apply`
+when the store is already in incremental mode with zero free pages runs only
+the `TRUNCATE` checkpoint without needing space for another backup or rewrite.
+
+The backup stays where the command wrote it. Delete it once the app has run
+normally on the compacted store.
 
 ## Deploying a new build to a live install
 
@@ -3089,7 +3353,10 @@ open -a OpenMessage
 ```
 
 The identifier check must print `Identifier=openmessage`; if it prints `STOP`,
-stop before the swap. A quick swap needs no
+stop before the swap. To compact the legacy store in the same downtime, run
+`OPENMESSAGES_DATA_DIR="$HOME/Library/Application Support/OpenMessage"
+"$R/openmessage" compact --apply` after the `mv` and before `open -a
+OpenMessage` (see [Compacting the legacy store](#compacting-the-legacy-store)). A quick swap needs no
 [watchdog parking](#parking-the-launchd-watchdog): a relaunch takes two failed
 probes 5 minutes apart. If you park it, remove
 `$HOME/Library/Application Support/OpenMessage/watchdog-disabled` right after
@@ -3202,7 +3469,7 @@ briefly show "reconnecting" before it settles (see throttling note above).
 
 ### Ingest smoke
 
-Read `curl -s http://127.0.0.1:7007/api/status | jq '.v2_ingest'`. A healthy
+Read `om_curl http://127.0.0.1:7007/api/status | jq '.v2_ingest'`. A healthy
 enabled stack reports `enabled: true`; under `per_account`, `appended` grows as
 receive frames arrive, message-bearing frames advance `projected`, and
 `quarantined` remains `0`. Catch-up history never moves `appended`,

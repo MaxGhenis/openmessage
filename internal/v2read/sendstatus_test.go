@@ -77,7 +77,7 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		t.Fatalf("no lease for %q", id)
 		return sqlite.Lease{}
 	}
-	statusFor := func(t *testing.T, id string) string {
+	statusFor := func(t *testing.T, id string) *db.Message {
 		t.Helper()
 		msgs, err := source.GetMessagesByConversation("conv", 100)
 		if err != nil {
@@ -85,16 +85,16 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		}
 		for _, m := range msgs {
 			if m.MessageID == id {
-				return m.Status
+				return m
 			}
 		}
 		t.Fatalf("message %q not found", id)
-		return ""
+		return nil
 	}
 
 	// queued → sending
 	enqueue(t, "queued-msg")
-	if got := statusFor(t, "queued-msg"); got != db.OutgoingSendStatusSending {
+	if got := statusFor(t, "queued-msg").Status; got != db.OutgoingSendStatusSending {
 		t.Fatalf("queued status = %q, want sending", got)
 	}
 
@@ -117,8 +117,33 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Confirm(): %v", err)
 	}
-	if got := statusFor(t, "confirmed-msg"); got != db.OutgoingSendStatusSent {
+	if got := statusFor(t, "confirmed-msg").Status; got != db.OutgoingSendStatusSent {
 		t.Fatalf("confirmed status = %q, want sent", got)
+	}
+
+	// store_failed → sent, repaired SourceID from result_remote_id, and later SentAtMS
+	enqueue(t, "storefailed-msg")
+	sfLease := lease(t, "storefailed-msg")
+	if sfLease.LeaseToken == nil {
+		t.Fatal("store_failed lease has no token")
+	}
+	sfUpdatedMS := sourceTestTimeMS + 5000
+	sfOutbox, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(sfUpdatedMS) })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(sf): %v", err)
+	}
+	if err := sfOutbox.MarkTransportCalled(ctx, sqlite.Attempt{
+		OutboxID:   "outbox-storefailed-msg",
+		LeaseToken: *sfLease.LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(storefailed): %v", err)
+	}
+	if err := sfOutbox.MarkStoreFailed(ctx, "outbox-storefailed-msg", *sfLease.LeaseToken, "permanent-storefailed", "projection failed"); err != nil {
+		t.Fatalf("MarkStoreFailed(): %v", err)
+	}
+	sfMsg := statusFor(t, "storefailed-msg")
+	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS {
+		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
 	}
 
 	// rejected → failed
@@ -127,7 +152,7 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if err := outbox.Reject(ctx, "outbox-rejected-msg", *rl.LeaseToken, "unsupported", "no_route", "nope"); err != nil {
 		t.Fatalf("Reject(): %v", err)
 	}
-	if got := statusFor(t, "rejected-msg"); got != db.OutgoingSendStatusFailed {
+	if got := statusFor(t, "rejected-msg").Status; got != db.OutgoingSendStatusFailed {
 		t.Fatalf("rejected status = %q, want failed", got)
 	}
 
@@ -143,7 +168,7 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if err := outbox.MarkUncertain(ctx, "outbox-uncertain-msg", *ul.LeaseToken, "transient", "timeout", "unknown"); err != nil {
 		t.Fatalf("MarkUncertain(): %v", err)
 	}
-	if got := statusFor(t, "uncertain-msg"); got != db.OutgoingSendStatusSending {
+	if got := statusFor(t, "uncertain-msg").Status; got != db.OutgoingSendStatusSending {
 		t.Fatalf("uncertain status = %q, want sending (never failed)", got)
 	}
 
@@ -158,7 +183,52 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		State:           sqlite.MessageStateActive,
 		OccurredAtMS:    sourceTestTimeMS,
 	})
-	if got := statusFor(t, "incoming-msg"); got != "" {
+	if got := statusFor(t, "incoming-msg").Status; got != "" {
 		t.Fatalf("incoming status = %q, want empty", got)
+	}
+
+	// Late ReconcileConfirm on store_failed must keep SentAtMS at the first
+	// confirmation time rather than advancing to the repair timestamp.
+	repairMS := sfUpdatedMS + 20*60*1000
+	repairOutbox, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(repairMS) })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(repair): %v", err)
+	}
+	if _, err := repairOutbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-storefailed-msg",
+		ResultRemoteID:     "permanent-storefailed",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(store_failed): %v", err)
+	}
+	if got := statusFor(t, "storefailed-msg"); got.SentAtMS != sfUpdatedMS {
+		t.Fatalf("storefailed-msg SentAtMS after late repair = %d, want first confirmation %d (not %d)", got.SentAtMS, sfUpdatedMS, repairMS)
+	}
+
+	// Migrated outgoing rows without outbox rows surface their carried legacy status.
+	for _, tc := range []struct {
+		id     string
+		legacy string
+		want   string
+	}{
+		{id: "migrated-failed", legacy: "OUTGOING_FAILED", want: db.OutgoingSendStatusFailed},
+		{id: "migrated-sending", legacy: "OUTGOING_SENDING", want: db.OutgoingSendStatusSending},
+		{id: "migrated-sent", legacy: "sent", want: "sent"},
+	} {
+		legacyStatus := tc.legacy
+		importSourceMessage(t, messages, sqlite.Message{
+			MessageID:        tc.id,
+			ConversationID:   "conv",
+			AccountID:        "acct",
+			RemoteMessageID:  "remote-" + tc.id,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             tc.id,
+			LegacySendStatus: &legacyStatus,
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     sourceTestTimeMS,
+		})
+		if got := statusFor(t, tc.id).Status; got != tc.want {
+			t.Fatalf("%s status = %q, want %q", tc.id, got, tc.want)
+		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -2434,7 +2437,7 @@ func TestWhatsAppPairCodeRoute(t *testing.T) {
 		},
 	})
 
-	resp, err := http.Post(ts.server.URL+"/api/whatsapp/pair-code", "application/json", strings.NewReader(`{"phone":"+16505551234"}`))
+	resp, err := http.Post(ts.server.URL+"/api/whatsapp/pair-code", "application/json", strings.NewReader(`{"phone":"+16505550116"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2443,8 +2446,8 @@ func TestWhatsAppPairCodeRoute(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("got status %d, want 200", resp.StatusCode)
 	}
-	if gotPhone != "+16505551234" {
-		t.Fatalf("handler got phone %q, want %q", gotPhone, "+16505551234")
+	if gotPhone != "+16505550116" {
+		t.Fatalf("handler got phone %q, want %q", gotPhone, "+16505550116")
 	}
 	var payload map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
@@ -2491,7 +2494,7 @@ func TestWhatsAppPairCodeRouteRejectsBadRequests(t *testing.T) {
 
 func TestWhatsAppPairCodeRouteUnavailableWithoutBridge(t *testing.T) {
 	ts := newTestServerWithOptions(t, APIOptions{})
-	resp, err := http.Post(ts.server.URL+"/api/whatsapp/pair-code", "application/json", strings.NewReader(`{"phone":"+16505551234"}`))
+	resp, err := http.Post(ts.server.URL+"/api/whatsapp/pair-code", "application/json", strings.NewReader(`{"phone":"+16505550116"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4317,5 +4320,202 @@ func TestScheduleMediaRejectsOversizedUpload(t *testing.T) {
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status %d, want 413: %s", resp.StatusCode, b)
+	}
+}
+
+func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	mov := []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  ")
+	webm := []byte("\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01")
+	tiff := []byte("II*\x00\x08\x00\x00\x00")
+	html := []byte("<html><body><script>alert(1)</script></body></html>")
+
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobRef, err := blobs.Put(context.Background(), bytes.NewReader(webm), "video/webm", int64(len(webm)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		V2: &V2Options{Blobs: blobs},
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			switch msg.MessageID {
+			case "img1":
+				return png, "image/png", nil
+			case "vid1":
+				return mov, "video/quicktime", nil
+			case "tiff1":
+				return tiff, "image/tiff", nil
+			case "spoof1":
+				return html, "image/png", nil
+			default:
+				return nil, "", fmt.Errorf("unexpected id %s", msg.MessageID)
+			}
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "A", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []*db.Message{
+		{MessageID: "img1", ConversationID: "c1", MediaID: "wa:1", SourcePlatform: "whatsapp", MimeType: "image/png", TimestampMS: 1},
+		{MessageID: "vid1", ConversationID: "c1", MediaID: "wa:2", SourcePlatform: "whatsapp", MimeType: "video/quicktime", TimestampMS: 2},
+		{MessageID: "spoof1", ConversationID: "c1", MediaID: "wa:3", SourcePlatform: "whatsapp", MimeType: "image/png", TimestampMS: 3},
+		{MessageID: "tiff1", ConversationID: "c1", MediaID: "wa:4", SourcePlatform: "whatsapp", MimeType: "image/tiff", TimestampMS: 4},
+		{MessageID: "blobvid1", ConversationID: "c1", MediaID: "v2blob:" + blobRef.Hash, SourcePlatform: "whatsapp", MimeType: "video/webm", TimestampMS: 5},
+	} {
+		if err := ts.store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Without ?download=1, passive media remains inline.
+	inlineResp, err := http.Get(ts.server.URL + "/api/media/img1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inlineResp.Body.Close()
+	if got := inlineResp.Header.Get("Content-Disposition"); !strings.HasPrefix(got, "inline;") {
+		t.Fatalf("inline Content-Disposition = %q, want inline;", got)
+	}
+
+	cases := []struct {
+		path     string
+		wantCT   string
+		wantDisp string
+		wantBody []byte
+	}{
+		{
+			path:     "/api/media/img1?download=1",
+			wantCT:   "image/png",
+			wantDisp: `attachment; filename="image.png"`,
+			wantBody: png,
+		},
+		{
+			path:     "/api/media/img1?download=true",
+			wantCT:   "image/png",
+			wantDisp: `attachment; filename="image.png"`,
+			wantBody: png,
+		},
+		{
+			path:     "/api/media/vid1?download=1",
+			wantCT:   "video/quicktime",
+			wantDisp: `attachment; filename="video.mov"`,
+			wantBody: mov,
+		},
+		{
+			path:     "/api/media/tiff1?download=1",
+			wantCT:   "image/tiff",
+			wantDisp: `attachment; filename="image.tiff"`,
+			wantBody: tiff,
+		},
+		{
+			path:     "/api/media/blobvid1?download=1",
+			wantCT:   "video/webm",
+			wantDisp: `attachment; filename="video.webm"`,
+			wantBody: webm,
+		},
+		{
+			path:     "/api/media/spoof1?download=1",
+			wantCT:   "application/octet-stream",
+			wantDisp: `attachment; filename="attachment"`,
+			wantBody: html,
+		},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(ts.server.URL + tc.path)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status = %d", tc.path, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); got != tc.wantCT {
+			t.Errorf("%s: Content-Type = %q, want %q", tc.path, got, tc.wantCT)
+		}
+		if got := resp.Header.Get("Content-Disposition"); got != tc.wantDisp {
+			t.Errorf("%s: Content-Disposition = %q, want %q", tc.path, got, tc.wantDisp)
+		}
+		if !bytes.Equal(body, tc.wantBody) {
+			t.Errorf("%s: body mismatch", tc.path)
+		}
+	}
+
+	// HEAD and Range (206) preserve attachment disposition and filename.
+	headResp, err := http.Head(ts.server.URL + "/api/media/blobvid1?download=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Fatalf("HEAD status=%d bodyLen=%d", headResp.StatusCode, len(headBody))
+	}
+	if got := headResp.Header.Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
+		t.Errorf("HEAD Content-Disposition = %q", got)
+	}
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, ts.server.URL+"/api/media/vid1?download=1", nil)
+	rangeReq.Header.Set("Range", "bytes=0-3")
+	rangeResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("range status = %d, want 206", rangeResp.StatusCode)
+	}
+	if got := rangeResp.Header.Get("Content-Disposition"); got != `attachment; filename="video.mov"` {
+		t.Errorf("range Content-Disposition = %q", got)
+	}
+	if !bytes.Equal(rangeBody, mov[:4]) {
+		t.Errorf("range body = %q, want %q", rangeBody, mov[:4])
+	}
+
+	// Descriptor responses (v2 media) preserve explicit filenames, synthesize extensions when empty/"attachment", and honor 304 ETag validation.
+	descReq := httptest.NewRequest(http.MethodGet, "/api/media/v2m?download=1", nil)
+	descRec := httptest.NewRecorder()
+	writeDescriptorMediaResponse(descRec, descReq, bytes.NewReader(png), media.Descriptor{
+		MIME:        "image/jpeg",
+		Disposition: media.DispositionInline,
+		Filename:    "IMG_1583.jpeg",
+		Size:        int64(len(png)),
+	})
+	if got := descRec.Header().Get("Content-Disposition"); got != `attachment; filename="IMG_1583.jpeg"` {
+		t.Errorf("descriptor named Content-Disposition = %q", got)
+	}
+
+	anonRec := httptest.NewRecorder()
+	writeDescriptorMediaResponse(anonRec, descReq, bytes.NewReader(webm), media.Descriptor{
+		MIME:        "video/webm",
+		Disposition: media.DispositionInline,
+		Filename:    "attachment",
+		Size:        int64(len(webm)),
+		Ref:         blob.BlobRef{Hash: "deadbeef"},
+	})
+	if got := anonRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
+		t.Errorf("descriptor fallback Content-Disposition = %q", got)
+	}
+
+	etagReq := httptest.NewRequest(http.MethodGet, "/api/media/v2m?download=1", nil)
+	etagReq.Header.Set("If-None-Match", `"deadbeef"`)
+	etagRec := httptest.NewRecorder()
+	writeDescriptorMediaResponse(etagRec, etagReq, io.NopCloser(bytes.NewReader(webm)), media.Descriptor{
+		MIME:        "video/webm",
+		Disposition: media.DispositionInline,
+		Filename:    "attachment",
+		Size:        int64(len(webm)),
+		Ref:         blob.BlobRef{Hash: "deadbeef"},
+	})
+	if etagRec.Code != http.StatusNotModified {
+		t.Errorf("304 status = %d, want 304", etagRec.Code)
+	}
+	if got := etagRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
+		t.Errorf("304 Content-Disposition = %q", got)
 	}
 }
