@@ -133,7 +133,9 @@ func (s *Store) UpsertArchivedSignalMessage(m *Message, editTimes []int64) (bool
 		if times := parseSignalEditTimes(storedEditTimes); len(times) > 0 {
 			latestStored = times[0]
 		}
-		if (edited || latestStored > 0) && latestDesktop <= latestStored {
+		// An edited row with no stored time has an edit of unknown age (live
+		// can apply one without recording it), so it keeps its text, as on main.
+		if (edited && latestStored == 0) || (latestStored > 0 && latestDesktop <= latestStored) {
 			m.Body = storedBody
 			m.Edited = true
 		}

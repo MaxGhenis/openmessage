@@ -194,3 +194,29 @@ func TestUpsertArchivedSignalMessageEditPrecedence(t *testing.T) {
 		}
 	}
 }
+
+// Live can apply an edit without recording its time. Such a row keeps its
+// text against any Desktop edit until a stored time says which is newer.
+func TestUpsertArchivedSignalMessageKeepsAnEditOfUnknownAge(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	live := &Message{MessageID: "signal:1000", ConversationID: "signal:+1", SenderNumber: "+1",
+		TimestampMS: 1_000, SourcePlatform: "signal", Body: "live edit C", Edited: true}
+	if err := store.UpsertMessage(live); err != nil {
+		t.Fatal(err)
+	}
+	desktop := &Message{MessageID: "signal:1000", ConversationID: "signal:+1", SenderNumber: "+1",
+		TimestampMS: 1_000, SourcePlatform: "signal", Body: "desktop edit B"}
+	updated, err := store.UpsertArchivedSignalMessage(desktop, []int64{5_000})
+	if err != nil || updated {
+		t.Fatalf("Desktop edit over an edit of unknown age: updated=%v, err=%v, want false, nil", updated, err)
+	}
+	got, _ := store.GetMessageByID("signal:1000")
+	if got.Body != "live edit C" || !got.Edited {
+		t.Fatalf("body=%q edited=%v, want the live edit kept", got.Body, got.Edited)
+	}
+}

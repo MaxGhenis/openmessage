@@ -117,42 +117,37 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 	}
 }
 
-func TestSignalDesktopEditedMessageOutranksLongerUneditedDuplicate(t *testing.T) {
+// A live row stored under an older ID, edited, must survive Desktop's copy of
+// an older edit with longer text: if that copy were stored too, the startup
+// cleanup would keep the longer text and delete the newer live edit.
+func TestSignalDesktopEditDoesNotDisplaceAnEditedOlderIDRow(t *testing.T) {
 	const (
 		conversationID = "signal-group:group-dedupe-edit"
 		sender         = "+15551230099"
 		sentAt         = int64(1_700_000_050_000)
-		editAt         = sentAt + 5_000
+		editAt         = sentAt + 2_000
 	)
 	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
 		INSERT INTO conversations (id, type, name, groupId, active_at)
 		VALUES ('group', 'group', 'Dedupe Edit Group', 'group-dedupe-edit', %d);
 		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
-		VALUES (
-			'desktop-edited',
-			'group',
-			'incoming',
-			'short edit',
-			%d,
-			%d,
-			'%s',
-			'{"editMessageTimestamp":%d}'
-		);`, sentAt, sentAt, sentAt, sender, editAt)
+		VALUES ('desktop-edited', 'group', 'incoming', 'older and longer edit text', %d, %d, '%s',
+			'{"editMessageTimestamp":%d}');`, sentAt, sentAt, sentAt, sender, editAt)
 
 	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
 	desktop := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
 
-	// Seed an unedited legacy/body-hashed duplicate with a longer body.
 	if err := store.UpsertMessage(&db.Message{
-		MessageID:      "signal:legacy-unedited-dup",
+		MessageID:      "signal:legacy-edited",
 		ConversationID: conversationID,
 		SenderName:     "Ann",
 		SenderNumber:   sender,
-		Body:           "much longer original unedited message body",
+		Body:           "OK",
 		TimestampMS:    sentAt,
 		Status:         "received",
+		Edited:         true,
 		SourcePlatform: "signal",
-		SourceID:       "legacy-unedited-dup",
+		SourceID:       "legacy-edited",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -161,15 +156,15 @@ func TestSignalDesktopEditedMessageOutranksLongerUneditedDuplicate(t *testing.T)
 	if err != nil || len(res.Errors) > 0 {
 		t.Fatalf("ImportFromDB: %+v, err=%v", res, err)
 	}
-	if res.MessagesImported != 1 {
-		t.Fatalf("MessagesImported = %d, want 1 (edited message must not be dropped by unedited duplicate)", res.MessagesImported)
+	if res.MessagesImported != 0 || res.MessagesDuplicate != 1 {
+		t.Fatalf("ImportFromDB = %+v, want Desktop's copy skipped as a duplicate", res)
 	}
 	canonicalID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
-	got, err := store.GetMessageByID(canonicalID)
-	if err != nil {
-		t.Fatalf("GetMessageByID(%s): %v", canonicalID, err)
+	if got, _ := store.GetMessageByID(canonicalID); got != nil {
+		t.Fatalf("Desktop's copy was stored as %s (%q); the startup cleanup would delete the live edit", canonicalID, got.Body)
 	}
-	if got.Body != "short edit" || !got.Edited {
-		t.Fatalf("got body=%q edited=%v, want 'short edit', true", got.Body, got.Edited)
+	got, err := store.GetMessageByID("signal:legacy-edited")
+	if err != nil || got == nil || got.Body != "OK" || !got.Edited {
+		t.Fatalf("live row = %+v, %v; want 'OK', edited", got, err)
 	}
 }
