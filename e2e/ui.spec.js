@@ -1556,11 +1556,16 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
 
   // Clicking message action triggers (.action-react, .action-reply, .action-forward) closes compose emoji drawer and syncs aria-expanded.
   const firstMsg = page.locator('#messages-area .msg').first();
+  // The app still follows the bottom after Playwright's hover scrolls the thread
+  // up, so a photo that loads then takes it back down. Hover until the click lands.
+  const clickOnFirstMsg = button => expect(async () => {
+    await firstMsg.hover();
+    await firstMsg.locator(button).click({ timeout: 500 });
+  }).toPass();
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-react').click();
+  await clickOnFirstMsg('.action-react');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(firstMsg.locator('.emoji-picker')).toHaveClass(/show/);
@@ -1574,8 +1579,7 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(panel).toHaveClass(/show/);
   await expect(firstMsg.locator('.emoji-picker')).not.toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-reply').click();
+  await clickOnFirstMsg('.action-reply');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
@@ -1584,8 +1588,7 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-forward').click();
+  await clickOnFirstMsg('.action-forward');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#forward-overlay')).toBeVisible();
@@ -3948,6 +3951,7 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
   await expect(thread.message.locator('video')).toBeHidden();
+  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
   const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
   await refreshOpenThread(page);
@@ -3973,6 +3977,7 @@ test('loads a failed video again when its media_version changes', async ({ page 
   await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(thread.message.getByRole('button', { name: 'Convert to play' })).toHaveCount(0);
 });
 
 test('defers offscreen video loading until triggered via keyboard Load video control', async ({ page }) => {
@@ -5612,6 +5617,28 @@ test('a reply jump without pointer scroll intent stops following, so a later res
     el.querySelector('.msg-reply-preview').click();
   });
   await expectMessageStaysVisibleAfterResize(page, area, targetID);
+});
+
+test('paging up with the keyboard stops following, so a later resize keeps the place', async ({ page }) => {
+  const area = await openJumpThread(page);
+  // Click the thread's margin, past the 6 px sidebar handle, so the keys scroll
+  // it. Then wait until the click itself no longer counts as scrolling (1.2 s).
+  await area.click({ position: { x: 14, y: 200 } });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('PageUp');
+  const place = () => area.evaluate(el => ({
+    top: el.scrollTop,
+    fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+  }));
+  await expect.poll(async () => (await place()).fromBottom).toBeGreaterThan(200);
+  await page.waitForTimeout(500);
+  const before = await place();
+
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: size.height - 30 });
+  await page.waitForTimeout(300);
+  const after = await place();
+  expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
 });
 
 test('sends an AI draft from the thread banner', async ({ page }) => {
@@ -11439,7 +11466,7 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   expect(m.pane.width).toBeLessThanOrEqual(580);
   expect(m.docOverflow).toBeLessThanOrEqual(1);
   expect(m.paneOverflow).toBeLessThanOrEqual(1);
-  expect(m.input.width).toBeGreaterThanOrEqual(380);
+  expect(m.input.width).toBeGreaterThanOrEqual(340);
   expect(m.input.bottom).toBeLessThanOrEqual(m.attach.top + 1);
   expect(Math.abs(m.attach.top - m.send.top)).toBeLessThanOrEqual(2);
   expect(m.attach.right).toBeLessThanOrEqual(m.emoji.left + 1);
@@ -11508,14 +11535,14 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   expect(toolbarColors.scheduleColor).toBe(toolbarColors.attachColor);
   expect(toolbarColors.scheduleBg).toBe(toolbarColors.attachBg);
 
-  // Exact container query boundary at 580px vs 581px chat-pane width (with 336px sidebar + 24px body + 2px border).
+  // Exact container query boundary at 580px vs 581px chat-pane width (with 390px sidebar + 24px body + 2px border).
   await page.emulateMedia({ colorScheme: 'dark' });
-  await page.setViewportSize({ width: 942, height: 720 });
+  await page.setViewportSize({ width: 996, height: 720 });
   m = await measureComposeLayout();
   expect(m.pane.width).toBeLessThanOrEqual(580);
   expect(m.input.bottom).toBeLessThanOrEqual(m.attach.top + 1);
 
-  await page.setViewportSize({ width: 943, height: 720 });
+  await page.setViewportSize({ width: 997, height: 720 });
   m = await measureComposeLayout();
   expect(m.pane.width).toBeGreaterThan(580);
   expect(m.emoji.right).toBeLessThan(m.input.left);
@@ -11761,7 +11788,7 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
 
   // Short landscape viewport keeps #compose-bar inside .chat-pane without occluding open accessories or #schedule-custom-go.
   await expect(page.locator('#scheduled-strip .scheduled-item.failed')).toBeVisible();
-  await page.setViewportSize({ width: 820, height: 360 });
+  await page.setViewportSize({ width: 874, height: 360 });
   await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3');
   await expect.poll(async () => page.evaluate(() => {
     const pane = document.querySelector('.chat-pane');
@@ -12695,8 +12722,13 @@ const tinyMP4 = Buffer.from(
 test('downloads images from hover actions, keyboard focus, and fullscreen viewer, and omits download on text messages', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
   const textMsg = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
-  await textMsg.hover();
-  await expect(textMsg.locator('.action-forward')).toBeVisible();
+  // Earlier specs leave photos at the end of this thread. One that finishes
+  // loading after the hover takes the thread back to the bottom, away from the
+  // pointer, so hover again until the message keeps it.
+  await expect(async () => {
+    await textMsg.hover();
+    await expect(textMsg.locator('.action-forward')).toBeVisible({ timeout: 500 });
+  }).toPass();
   await expect(textMsg.locator('.action-download')).toHaveCount(0);
 
   await openConversation(page, 'Taylor Price');
@@ -14971,4 +15003,184 @@ test('copies full-fidelity image from message context menu', async ({ page, cont
   await expect.poll(() => page.evaluate(() => window.__copiedClipboardPngWrites.length)).toBe(1);
   const queuedPhotoBytes = await page.evaluate(async () => await window.__copiedClipboardPngWrites[0]);
   expect(Buffer.from(queuedPhotoBytes)).toEqual(pngBytes);
+});
+
+// An MP4 with Opus sound and an MPEG-4 Part 2 picture. Chromium plays the sound,
+// can't decode the picture and reports no error, as with H.265 from a phone.
+const soundOnlyMP4 = Buffer.from(
+  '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',
+  'base64',
+);
+
+// Opens a thread with a video the browser can't show, and answers its
+// conversion requests with convert(route).
+async function unplayableVideo(page, body, convert = () => {}) {
+  const state = { version: '0123456789ab', body, answer: () => ({ status: 200, body: state.body }) };
+  const thread = await lateVideoThread(page, state);
+  await page.route(/\/api\/media\/e2e-late-video.*compat=/, convert);
+  return {
+    ...thread,
+    state,
+    video: thread.message.locator('video'),
+    button: thread.message.getByRole('button', { name: 'Convert to play' }),
+    viewer: page.locator('.msg-image-fullscreen'),
+  };
+}
+
+const convertedVideo = body => ({
+  status: 200,
+  headers: { 'Content-Type': 'video/mp4', 'X-Media-Converted': 'h264' },
+  body,
+});
+
+test('converts a video that has sound but no picture, in the fullscreen viewer', async ({ page }) => {
+  const requests = [];
+  let answer;
+  const answered = new Promise(resolve => { answer = resolve; });
+  const { message, video, button, viewer } = await unplayableVideo(page, soundOnlyMP4, async route => {
+    requests.push(route.request().url());
+    await answered;
+    await route.fulfill(convertedVideo(tinyWebM));
+  });
+  await expect(button).toBeVisible({ timeout: 20_000 });
+  await expect(message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(video).toBeVisible();
+  expect(await video.evaluate(el => [el.error, el.videoWidth])).toEqual([null, 0]);
+  await video.evaluate(el => {
+    el.loop = true;
+    el.muted = true;
+    return el.play();
+  });
+
+  await button.hover();
+  expect(requests).toEqual([]);
+  await button.click();
+  await expect(viewer.getByRole('status')).toHaveText('Converting video...');
+  expect(await video.evaluate(el => el.paused)).toBe(true);
+  await expect.poll(() => requests).toEqual([expect.stringMatching(/\/api\/media\/e2e-late-video\?v=0123456789ab&compat=h264$/)]);
+
+  // The thread can redraw meanwhile. Nothing in the viewer depends on the row.
+  await message.evaluate(row => row.remove());
+  answer();
+  const player = viewer.locator('video');
+  await expect(player).toBeVisible();
+  await expect(viewer.getByRole('status')).toHaveCount(0);
+  await expect.poll(() => player.evaluate(el => el.videoWidth)).toBe(16);
+  await expect.poll(() => player.evaluate(el => el.ended || el.currentTime > 0)).toBe(true);
+
+  const url = await player.getAttribute('src');
+  expect(url).toMatch(/^blob:/);
+  const download = page.waitForEvent('download');
+  await viewer.getByRole('button', { name: 'Download media' }).click();
+  expect((await download).url()).toMatch(/\/api\/media\/e2e-late-video\?v=0123456789ab&download=1$/);
+
+  await page.evaluate(() => {
+    window.__revoked = [];
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = value => {
+      window.__revoked.push(value);
+      revoke.call(URL, value);
+    };
+  });
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  expect(await page.evaluate(() => window.__revoked)).toEqual([url]);
+});
+
+for (const [meanwhile, version, body] of [
+  ['nothing changes', '0123456789ab', soundOnlyMP4],
+  ['the message is drawn again', 'fedcba987654', soundOnlyMP4],
+  ['the original becomes playable', 'fedcba987654', tinyWebM],
+]) {
+  test(`closing a converted video goes back to the message when ${meanwhile}`, async ({ page }) => {
+    const { message, video, button, viewer, state } = await unplayableVideo(
+      page, soundOnlyMP4, route => route.fulfill(convertedVideo(tinyWebM)),
+    );
+    await expect(button).toBeVisible({ timeout: 20_000 });
+    await video.evaluate(el => { el.currentTime = 0.3; });
+    await button.press('Enter');
+    const player = viewer.locator('video');
+    await expect.poll(() => player.evaluate(el => el.ended || el.currentTime > 0)).toBe(true);
+
+    Object.assign(state, { version, body });
+    if (version !== '0123456789ab') {
+      await message.evaluate(row => { window.__oldRow = row; });
+      await refreshOpenThread(page);
+      await expect(video).toHaveAttribute('src', new RegExp(`v=${version}`));
+      expect(await page.evaluate(() => window.__oldRow.isConnected)).toBe(false);
+      if (body === tinyWebM) await expect.poll(() => video.evaluate(el => el.videoWidth)).toBe(16);
+      else await expect(button).toHaveCount(1);
+    }
+    const place = await video.evaluate(el => el.currentTime);
+    if (version === '0123456789ab') expect(place).toBeCloseTo(0.3, 1);
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
+    await expect(body === tinyWebM ? video : button).toBeFocused();
+    expect(await video.evaluate(el => el.currentTime)).toBe(place);
+  });
+}
+
+test('stops offering to convert a video once it loads again', async ({ page }) => {
+  const { message, video, button, state } = await unplayableVideo(page, soundOnlyMP4);
+  await expect(button).toBeVisible({ timeout: 20_000 });
+  state.body = tinyWebM;
+  await video.dispatchEvent('error'); // as when a later read fails
+  await expect(message.locator('.msg-media-loading')).toContainText('Waiting for video...');
+  await expect(button).toHaveCount(0);
+  await expect.poll(() => video.evaluate(el => el.videoWidth), { timeout: 20_000 }).toBe(16);
+  await expect(button).toHaveCount(0);
+});
+
+for (const legacy of [false, true]) {
+  test(`offers to convert a video that fails to load, on a ${legacy ? 'legacy' : 'v2'} store`, async ({ page }) => {
+    if (legacy) {
+      const status = page.waitForResponse('**/api/status');
+      await useLegacyPrimaryMode(page);
+      await status;
+    }
+    const { message, video, button, viewer, requests } = await unplayableVideo(
+      page, Buffer.from('not a video'), route => route.fulfill(convertedVideo(tinyWebM)),
+    );
+    await expect(button).toBeVisible({ timeout: 20_000 });
+    await expect(message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+    await expect(video).toBeHidden();
+    expect(requests.filter(request => request.method === 'HEAD')).toHaveLength(legacy ? 0 : 2);
+    await button.click();
+    await expect.poll(() => viewer.locator('video').evaluate(el => el.videoWidth)).toBe(16);
+  });
+}
+
+test('closing the viewer stops the conversion', async ({ page }) => {
+  const { button, viewer } = await unplayableVideo(page, soundOnlyMP4);
+  const stopped = page.waitForEvent('requestfailed', request => request.url().includes('compat=h264'));
+  await button.click({ timeout: 20_000 });
+  await expect(viewer.getByRole('status')).toHaveText('Converting video...');
+  await page.keyboard.press('Escape');
+  await stopped;
+  await expect(viewer).toHaveCount(0);
+});
+
+test('the viewer says why a video could not be converted', async ({ page }) => {
+  let reply;
+  const { button, viewer, requests } = await unplayableVideo(page, soundOnlyMP4, route => route.fulfill(reply));
+  await expect(button).toBeVisible({ timeout: 20_000 });
+  for (const [next, text] of [
+    [{ status: 404, json: {} }, 'Video unavailable'],
+    [{ status: 410, json: {} }, 'Video unavailable'],
+    [{ status: 413, json: {} }, 'This video is too big to convert.'],
+    [{ status: 501, json: {} }, 'Converting needs ffmpeg on the computer that runs OpenMessage.'],
+    [{ status: 503, json: {} }, "This video can't be converted right now. Try again in a moment."],
+    [{ status: 500, json: {} }, "Couldn't convert this video."],
+    [{ status: 200, contentType: 'video/mp4', body: tinyWebM }, "Couldn't convert this video."], // the original
+    [convertedVideo(Buffer.from('not a video')), 'Video unavailable'],
+  ]) {
+    reply = next;
+    const before = requests.length;
+    await button.click();
+    await expect(viewer.getByRole('status')).toHaveText(text);
+    await expect(viewer.locator('video')).toBeHidden();
+    expect(requests).toHaveLength(before);
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
+  }
 });

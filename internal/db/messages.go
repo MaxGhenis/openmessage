@@ -244,50 +244,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
 			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
 	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
-	if err != nil {
-		return err
-	}
-	if protocol := DisplayProtocolFromStatus(m.Status); protocol != "" && strings.TrimSpace(m.ConversationID) != "" {
-		// Only overwrite display_protocol when no newer protocol tombstone exists
-		// for this conversation, so reverse-page deep backfill or status-only
-		// re-deliveries cannot clobber a newer switch with an older one.
-		if _, err := tx.Exec(`
-			UPDATE conversations
-			SET display_protocol = ?
-			WHERE conversation_id = ?
-			  AND NOT EXISTS (
-				SELECT 1
-				FROM messages newer
-				JOIN messages cur ON cur.message_id = ?
-				WHERE newer.conversation_id = conversations.conversation_id
-				  AND newer.timestamp_ms >= cur.timestamp_ms
-				  AND (newer.timestamp_ms > cur.timestamp_ms OR newer.message_id > cur.message_id)
-				  AND UPPER(newer.status) LIKE '%TOMBSTONE%'
-				  AND (
-					UPPER(newer.status) LIKE '%RCS%'
-					OR UPPER(newer.status) LIKE '%TEXT%'
-					OR UPPER(newer.status) LIKE '%SMS%'
-				  )
-			  )
-		`, protocol, m.ConversationID, m.MessageID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func DisplayProtocolFromStatus(status string) string {
-	upper := strings.ToUpper(strings.TrimSpace(status))
-	if upper == "" || !strings.Contains(upper, "TOMBSTONE") {
-		return ""
-	}
-	if strings.Contains(upper, "RCS") {
-		return "RCS"
-	}
-	if strings.Contains(upper, "TEXT") || strings.Contains(upper, "SMS") {
-		return "Text"
-	}
-	return ""
+	return err
 }
 
 // UpdateMessageReactions replaces a message's reactions JSON with what change

@@ -1674,6 +1674,10 @@ html, body {
   outline-offset: 2px;
 }
 
+.msg-media > .msg-media-load-btn {
+  margin-top: 6px;
+}
+
 .msg-media-loading:not(.is-deferred) .msg-media-load-btn,
 .msg-media-loading.is-error .msg-media-load-btn {
   display: none;
@@ -3196,7 +3200,7 @@ body::after {
 }
 
 .app {
-  grid-template-columns: 336px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, min(390px, 50vw)) minmax(0, 1fr);
   width: 100%;
   max-width: none;
   height: calc(100vh - 24px);
@@ -3217,6 +3221,42 @@ body::after {
   border-right: 1px solid var(--border);
 }
 
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 20;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebar-resizer:hover::after {
+  background: var(--border-accent);
+}
+
+body.sidebar-resizing .sidebar-resizer::after,
+.sidebar-resizer:focus-visible::after {
+  background: var(--accent);
+}
+
+body.sidebar-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
 .sidebar-header {
   align-items: center;
   gap: 8px;
@@ -3225,7 +3265,14 @@ body::after {
 }
 
 .sidebar-header-main {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   width: 100%;
+  min-width: 0;
 }
 
 .sidebar-brand {
@@ -3233,8 +3280,9 @@ body::after {
   flex-direction: row;
   align-items: center;
   gap: 0;
-  max-width: none;
+  max-width: 100%;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .sidebar-actions {
@@ -5911,6 +5959,10 @@ body::after {
     padding: 10px 16px;
   }
 
+  .sidebar-resizer {
+    display: none;
+  }
+
   .sidebar-header-main {
     gap: 10px;
   }
@@ -6488,6 +6540,7 @@ body::after {
 
   <!-- Right Pane -->
   <div class="chat-pane" id="chat-pane">
+    <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
     <div class="connection-banner" id="connection-banner">
       <span class="connection-banner-copy" id="connection-banner-copy">Not connected to Google Messages</span>
       <button class="connection-banner-action" id="connection-banner-action" type="button">Reconnect</button>
@@ -6763,7 +6816,6 @@ body::after {
   let scheduledMessagesRetryTimer = null;
   let scheduledMessagesRefreshFailures = 0;
   let scheduledStripConvoId = '';
-  let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
@@ -6855,6 +6907,9 @@ body::after {
   const pdfPreviewObjectURLs = new WeakMap();
 
   // ─── DOM refs ───
+  const $app = document.getElementById('app');
+  const $sidebar = document.getElementById('sidebar');
+  const $sidebarResizer = document.getElementById('sidebar-resizer');
   const $convoList = document.getElementById('conversation-list');
   const $sourceFilters = document.getElementById('sidebar-source-filters');
   const $sidebarTabs = document.getElementById('sidebar-tabs');
@@ -7117,100 +7172,17 @@ body::after {
     return normalizePlatform(entity.SourcePlatform || entity.source_platform);
   }
 
-  function normalizeDisplayProtocol(raw) {
-    const normalized = String(raw || '').trim().toUpperCase();
-    if (normalized === 'RCS') return 'RCS';
-    if (normalized === 'TEXT' || normalized === 'SMS' || normalized === 'SMS/MMS') return 'Text';
+  function displayProtocolOf(entity) {
+    const raw = String((entity && (entity.DisplayProtocol || entity.display_protocol)) || '').trim().toUpperCase();
+    if (raw === 'RCS') return 'RCS';
+    if (raw === 'TEXT' || raw === 'SMS' || raw === 'SMS/MMS') return 'Text';
     return '';
   }
 
-  function displayProtocolOf(entity) {
-    return normalizeDisplayProtocol(entity && (entity.DisplayProtocol || entity.display_protocol));
-  }
-
-  function displayPlatformForRoute(route, fallbackProtocol = '') {
+  function displayPlatformForRoute(route) {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = displayProtocolOf(route) || normalizeDisplayProtocol(fallbackProtocol);
-    return protocol === 'RCS' ? 'rcs' : 'sms';
-  }
-
-  function displayPlatformForRouteInContext(route, activeID, fallbackProtocol = '') {
-    const fallback = route && activeID && route.ConversationID === activeID ? fallbackProtocol : '';
-    return displayPlatformForRoute(route, fallback);
-  }
-
-  function displayProtocolFromTombstoneStatus(status) {
-    const upper = String(status || '').trim().toUpperCase();
-    if (!upper.startsWith('TOMBSTONE_')) return '';
-    if (upper.includes('RCS')) return 'RCS';
-    if (upper.includes('TEXT') || upper.includes('SMS')) return 'Text';
-    return '';
-  }
-
-  function activeConversationFallbackProtocol(convo = activeConversation, tombstoneProtocol = activeProtocolDetail) {
-    if (!convo || sourcePlatformOf(convo) !== 'sms') return '';
-    return displayProtocolOf(convo) ? '' : normalizeDisplayProtocol(tombstoneProtocol);
-  }
-
-  function newestProtocolTombstone(msgs = []) {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const msg = msgs[i];
-      const protocol = displayProtocolFromTombstoneStatus(msg && msg.Status);
-      if (protocol) return { msg, protocol };
-    }
-    return null;
-  }
-
-  function isNewerThreadMessage(nextMsg, prevMsg) {
-    if (!nextMsg) return false;
-    if (!prevMsg) return true;
-    const nextTS = Number(nextMsg.TimestampMS || 0);
-    const prevTS = Number(prevMsg.TimestampMS || 0);
-    if (nextTS !== prevTS) return nextTS > prevTS;
-    const nextID = messageIDString(nextMsg);
-    const prevID = messageIDString(prevMsg);
-    return !!nextID && !!prevID && nextID > prevID;
-  }
-
-  function applyConversationDisplayProtocol(convo, protocol) {
-    const normalized = normalizeDisplayProtocol(protocol);
-    if (!convo || !normalized) return;
-    convo.display_protocol = normalized;
-    if ('DisplayProtocol' in convo) {
-      convo.DisplayProtocol = normalized;
-    }
-  }
-
-  function syncActiveConversationProtocolFromLatestMessages(convoId, prevMessages, nextMessages, { isReset = false } = {}) {
-    if (!activeConversation || activeConversation.ConversationID !== convoId) return;
-    if (sourcePlatformOf(activeConversation) !== 'sms') return;
-    const nextTombstone = newestProtocolTombstone(nextMessages);
-    if (!nextTombstone) return;
-
-    let shouldUpdate = false;
-    if (isReset) {
-      const hasSearchPreview = Object.prototype.hasOwnProperty.call(activeConversation, '_searchPreview');
-      const convoTS = Number(activeConversation.LastMessageTS || 0);
-      shouldUpdate = !hasSearchPreview && convoTS > 0 && Number(nextTombstone.msg.TimestampMS || 0) > convoTS;
-    } else {
-      const prevTombstone = newestProtocolTombstone(prevMessages);
-      if (prevTombstone) {
-        shouldUpdate = isNewerThreadMessage(nextTombstone.msg, prevTombstone.msg);
-      } else {
-        const prevMaxTS = (prevMessages || []).reduce((max, m) => Math.max(max, Number(m && m.TimestampMS || 0)), 0);
-        const prevIDs = new Set((prevMessages || []).map(messageIDString).filter(Boolean));
-        const nextID = messageIDString(nextTombstone.msg);
-        shouldUpdate = (!nextID || !prevIDs.has(nextID)) && Number(nextTombstone.msg.TimestampMS || 0) >= prevMaxTS;
-      }
-    }
-    if (!shouldUpdate) return;
-
-    new Set([
-      activeConversation,
-      allConversations.find(c => c && c.ConversationID === convoId),
-      conversations.find(c => c && c.ConversationID === convoId),
-    ]).forEach(target => applyConversationDisplayProtocol(target, nextTombstone.protocol));
+    return displayProtocolOf(route) === 'RCS' ? 'rcs' : 'sms';
   }
 
   function platformMeta(platform) {
@@ -7591,16 +7563,14 @@ body::after {
     return uniqueAvatarNumbers((convos || []).flatMap(conversationAvatarNumbers));
   }
 
-  function avatarPlatformsForConversation(convo, activeFallbackProtocol = '') {
+  function avatarPlatformsForConversation(convo) {
     if (!convo) return [];
-    if (convo.IsGroup) return [displayPlatformForRoute(convo, activeFallbackProtocol)];
-    return linkedRoutesForConversation(convo).map(
-      route => displayPlatformForRouteInContext(route, convo.ConversationID, activeFallbackProtocol)
-    );
+    if (convo.IsGroup) return [displayPlatformForRoute(convo)];
+    return linkedRoutesForConversation(convo).map(displayPlatformForRoute);
   }
 
   function avatarPlatformsForConversations(convos = []) {
-    return distinctPlatforms((convos || []).map(route => displayPlatformForRoute(route)));
+    return distinctPlatforms((convos || []).map(displayPlatformForRoute));
   }
 
   function cachedAvatarImage(name, numbers = [], whatsAppConversationID = '', googleRefs = {}) {
@@ -8031,6 +8001,9 @@ body::after {
       delete el.dataset.mediaHeadOk;
     }
     el.style.display = '';
+    // A browser that can't decode the picture can still play the sound, and
+    // reports no error. The player stays, for a file that only has sound.
+    if (el.tagName === 'VIDEO' && !el.videoWidth) offerVideoConversion(el);
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) loader.remove();
@@ -8073,6 +8046,80 @@ body::after {
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    // A v2 store has said whether the file is there. A legacy store isn't asked.
+    if (kind === 'video' && (state.v2Primary === false || el.dataset.mediaHeadOk === 'true')) {
+      offerVideoConversion(el);
+    }
+  }
+
+  const CONVERT_BUTTON = '.msg-media > .msg-media-load-btn';
+
+  // Some videos play in this browser only after the server converts them, such
+  // as H.265 from a phone. That happens on request, in the fullscreen viewer,
+  // so nothing in the thread has to survive a redraw.
+  function offerVideoConversion(el) {
+    const media = el.closest('.msg-media');
+    const src = el.dataset.mediaSrc || '';
+    if (!media || !src.startsWith('/api/media/') || media.querySelector(CONVERT_BUTTON)) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-media-load-btn';
+    button.textContent = 'Convert to play';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      el.pause();
+      showFullscreen(src, 'video', {
+        convert: true,
+        downloadSrc: el.dataset.downloadSrc || '',
+        filename: el.dataset.downloadFilename || '',
+        loop: el.classList.contains('msg-gif-video'),
+        triggerEl: button,
+        fromKeyboard: event.detail === 0,
+      });
+    });
+    media.appendChild(button);
+  }
+
+  const VIDEO_CONVERSION_ERRORS = {
+    404: 'Video unavailable',
+    410: 'Video unavailable',
+    413: 'This video is too big to convert.',
+    501: 'Converting needs ffmpeg on the computer that runs OpenMessage.',
+    503: "This video can't be converted right now. Try again in a moment.",
+  };
+
+  // Converts src and plays the result in video, a player in the fullscreen
+  // viewer. Returns a function that ends the request and frees the result.
+  function loadConvertedVideo(video, src) {
+    delete video.dataset.mediaSrc; // A failed result must not retry the original.
+    video.style.display = 'none';
+    const loader = ensureMediaLoader(video, 'video');
+    loader.setAttribute('role', 'status');
+    loader.classList.add('show-label');
+    setMediaLoaderLabel(loader, 'Converting video...');
+    const controller = new AbortController();
+    let url = '';
+    (async () => {
+      let status = 0;
+      try {
+        const response = await fetch(`${src}${src.includes('?') ? '&' : '?'}compat=h264`, { signal: controller.signal });
+        status = response.status;
+        if (status !== 200 || response.headers.get('X-Media-Converted') !== 'h264') throw new Error(`HTTP ${status}`);
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        video.src = url;
+      } catch (_) {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        loader.classList.add('is-error');
+        setMediaLoaderLabel(loader, VIDEO_CONVERSION_ERRORS[status] || "Couldn't convert this video.");
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -8113,6 +8160,7 @@ body::after {
     // The error event can reach this twice (a hydrated listener per element
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
+    el.closest('.msg-media')?.querySelector(CONVERT_BUTTON)?.remove();
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
@@ -8785,24 +8833,14 @@ body::after {
   }
 
   function linkedRoutesForConversation(convo) {
-    if (!convo) return [];
     const identity = conversationPersonIdentity(convo);
-    if (!identity) return [convo];
-    const convoID = convo.ConversationID || '';
-    const seenIDs = new Set(convoID ? [convoID] : []);
-    const seenObjects = new Set([convo]);
-    const routes = [convo];
-    allConversations.forEach(candidate => {
-      if (!candidate || seenObjects.has(candidate)) return;
-      const candidateID = candidate.ConversationID || '';
-      if (candidateID && seenIDs.has(candidateID)) return;
+    if (!identity) return convo ? [convo] : [];
+    const routes = allConversations.filter(candidate => {
       const candidateIdentity = conversationPersonIdentity(candidate);
-      if (candidateIdentity && candidateIdentity.key === identity.key) {
-        seenObjects.add(candidate);
-        if (candidateID) seenIDs.add(candidateID);
-        routes.push(candidate);
-      }
+      return candidateIdentity && candidateIdentity.key === identity.key;
     });
+    // The list can leave convo out, when only a search finds it.
+    if (!routes.some(route => route.ConversationID === convo.ConversationID)) routes.push(convo);
     return sortRouteConversations(routes);
   }
 
@@ -8851,16 +8889,14 @@ body::after {
     return `<span class="chat-route-tab-icon" aria-hidden="true"><span class="chat-route-tab-monogram">${escapeHtml(meta.short)}</span></span>`;
   }
 
-  function routeDisplayLabel(route, fallbackProtocol = '') {
-    return platformMeta(displayPlatformForRoute(route, fallbackProtocol)).label;
+  function routeDisplayLabel(route) {
+    return platformMeta(displayPlatformForRoute(route)).label;
   }
 
-  function renderHeaderRouteTabs(container, routes, activeID, onSelect, fallbackProtocol = '') {
+  function renderHeaderRouteTabs(container, routes, activeID, onSelect) {
     if (!container) return;
     container._headerRoutes = routes || [];
     container._headerOnSelect = onSelect;
-    const routePlatform = (route) => displayPlatformForRouteInContext(route, activeID, fallbackProtocol);
-    const routeLabel = (route) => platformMeta(routePlatform(route)).label;
     if (!routes || !routes.length) {
       if (container.dataset.headerRoutesSignature !== 'empty') {
         container.dataset.headerRoutesSignature = 'empty';
@@ -8869,11 +8905,10 @@ body::after {
       return;
     }
     if (routes.length < 2) {
-      const singlePlatform = routePlatform(routes[0]);
-      const sig = `single::${singlePlatform}`;
+      const sig = `single::${displayPlatformForRoute(routes[0])}`;
       if (container.dataset.headerRoutesSignature !== sig) {
         container.dataset.headerRoutesSignature = sig;
-        container.innerHTML = platformBadgeHTML(singlePlatform, 'header');
+        container.innerHTML = platformBadgeHTML(displayPlatformForRoute(routes[0]), 'header');
       }
       return;
     }
@@ -8882,10 +8917,10 @@ body::after {
       activeID || '',
       ...routes.map(route => [
         route.ConversationID || '',
-        routePlatform(route),
+        displayPlatformForRoute(route),
         conversationCanQueueOutbound(route) ? '1' : '0',
         route.UnreadCount || 0,
-        routeLabel(route),
+        routeDisplayLabel(route),
       ].join(':')),
     ].join('::');
     if (container.dataset.headerRoutesSignature === sig) {
@@ -8894,8 +8929,7 @@ body::after {
     container.dataset.headerRoutesSignature = sig;
     container.innerHTML = `<div class="chat-route-tabs">${
       routes.map(route => {
-        const platform = routePlatform(route);
-        const label = routeLabel(route);
+        const platform = displayPlatformForRoute(route);
         const active = route.ConversationID === activeID;
         const unread = route.UnreadCount || 0;
         return `
@@ -8903,11 +8937,11 @@ body::after {
             type="button"
             class="chat-route-tab${active ? ' active' : ''}${conversationCanQueueOutbound(route) ? '' : ' read-only'}"
             data-route-id="${escapeHtml(route.ConversationID)}"
-            title="${escapeHtml(label)}"
+            title="${escapeHtml(routeDisplayLabel(route))}"
             ${active ? 'aria-current="page"' : ''}
           >
             ${routeTabIconHTML(platform)}
-            <span class="chat-route-tab-label">${escapeHtml(label)}</span>
+            <span class="chat-route-tab-label">${escapeHtml(routeDisplayLabel(route))}</span>
             ${unread ? `<span class="chat-route-tab-unread">${unread}</span>` : ''}
           </button>
         `;
@@ -9088,16 +9122,10 @@ body::after {
     `;
   }
 
-  function activeConversationRoutePlatforms() {
-    return distinctPlatforms(
-      avatarPlatformsForConversation(activeConversation, activeConversationFallbackProtocol())
-    );
-  }
-
   function renderGroupContactPopover() {
     const entries = groupMemberEntries(activeConversation);
     const total = entries.length;
-    const routePlatforms = activeConversationRoutePlatforms();
+    const routePlatforms = distinctPlatforms([activeConversation].map(displayPlatformForRoute));
     const showFilter = total > 8;
     $contactPopover.setAttribute('aria-label', 'Group members');
     $contactPopover.innerHTML = `
@@ -9167,7 +9195,8 @@ body::after {
       renderGroupContactPopover();
     } else {
       const participants = primaryContactParticipants(activeConversation);
-      const routePlatforms = activeConversationRoutePlatforms();
+      const routes = linkedRoutesForConversation(activeConversation);
+      const routePlatforms = distinctPlatforms(routes.map(displayPlatformForRoute));
       $contactPopover.setAttribute('aria-label', 'Contact details');
       const rows = participants.map((participant) => {
         const number = contactDisplayNumber(participant);
@@ -9224,7 +9253,7 @@ body::after {
   }
 
   function routeMetaCopy(convo, routes) {
-    const platformLabel = routeDisplayLabel(convo);
+    const platformLabel = platformMeta(sourcePlatformOf(convo)).label;
     if (conversationCanQueueOutbound(convo)) {
       const connected = conversationCanSendNow(convo);
       const note = sourcePlatformOf(convo) === 'whatsapp'
@@ -9251,7 +9280,7 @@ body::after {
     if (sendableSibling) {
       return {
         label: `Viewing ${platformLabel} history`,
-        note: `This is a separate ${platformLabel} route. Open the ${routeDisplayLabel(sendableSibling)} route below if you want to reply from OpenMessage.`,
+        note: `This is a separate ${platformLabel} route. Open the ${platformMeta(sourcePlatformOf(sendableSibling)).label} route below if you want to reply from OpenMessage.`,
       };
     }
     return {
@@ -9279,8 +9308,7 @@ body::after {
     if (sibling) {
       return `Open the ${routeDisplayLabel(sibling)} route to ${action} from OpenMessage.`;
     }
-    const fallback = convo && convo === activeConversation ? activeConversationFallbackProtocol() : '';
-    const platformLabel = convo ? routeDisplayLabel(convo, fallback) : 'This';
+    const platformLabel = convo ? platformMeta(sourcePlatformOf(convo)).label : 'This';
     return `${platformLabel} ${action} is not available from OpenMessage yet.`;
   }
 
@@ -10066,36 +10094,7 @@ body::after {
     hydrateNativeAvatars($favoritesRail);
   }
 
-  function renderChatHeaderAvatar(convo, fallbackProtocol = '', { force = false } = {}) {
-    if (!$chatHeaderAvatar || !convo) {
-      if ($chatHeaderAvatar) delete $chatHeaderAvatar.dataset.headerAvatarPlatformsSig;
-      return;
-    }
-    const platforms = avatarPlatformsForConversation(convo, fallbackProtocol);
-    const sig = [
-      convo.ConversationID || '',
-      distinctPlatforms(platforms).join(','),
-    ].join('::');
-    if (!force && $chatHeaderAvatar.dataset.headerAvatarPlatformsSig === sig) {
-      return;
-    }
-    $chatHeaderAvatar.dataset.headerAvatarPlatformsSig = sig;
-    const avatarRefs = conversationAvatarRefs(convo);
-    renderAvatarElement($chatHeaderAvatar, {
-      name: convo.Name,
-      numbers: conversationAvatarNumbers(convo),
-      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-      avatarSource: avatarRefs.source,
-      participantIDs: avatarRefs.participantIDs,
-      contactIDs: avatarRefs.contactIDs,
-      platforms,
-      text: initials(convo.Name),
-      background: avatarColor(convo.Name),
-    });
-  }
-
-  function updateChatHeaderPlatform(protocolDetail = '') {
-    activeProtocolDetail = normalizeDisplayProtocol(protocolDetail);
+  function updateChatHeaderPlatform() {
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
       if ($chatHeaderActions.dataset.headerActionsSignature !== 'empty') {
@@ -10106,13 +10105,11 @@ body::after {
       $chatHeaderStatus.classList.remove('typing');
       return;
     }
-    const fallbackProtocol = activeConversationFallbackProtocol(activeConversation, activeProtocolDetail);
-    renderChatHeaderAvatar(activeConversation, fallbackProtocol);
     const routes = activeConversation.IsGroup ? [activeConversation] : linkedRoutesForConversation(activeConversation);
     renderHeaderRouteTabs($chatHeaderSource, routes, activeConversation.ConversationID, async (route) => {
       if (route.ConversationID === activeConvoId) return;
       await selectConversation(route);
-    }, fallbackProtocol);
+    });
     const notificationMode = notificationModeOf(activeConversation);
     const isFavorite = conversationFavoriteOf(activeConversation);
     const leaveable = isLeaveableWhatsAppGroup(activeConversation);
@@ -10274,8 +10271,8 @@ body::after {
     autoResize();
   }
 
-  function refreshConversationChrome(protocolDetail = activeProtocolDetail) {
-    updateChatHeaderPlatform(protocolDetail);
+  function refreshConversationChrome() {
+    updateChatHeaderPlatform();
     renderFavoritesRail();
     refreshComposeRouteUI();
   }
@@ -13191,7 +13188,6 @@ body::after {
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
     }
-    activeProtocolDetail = '';
     activeConvoId = convo.ConversationID;
     activeConversation = convo;
     pendingDeepLinkConversationID = '';
@@ -13219,7 +13215,18 @@ body::after {
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
-    renderChatHeaderAvatar(convo, '', { force: true });
+    const avatarRefs = conversationAvatarRefs(convo);
+    renderAvatarElement($chatHeaderAvatar, {
+      name: convo.Name,
+      numbers: conversationAvatarNumbers(convo),
+      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
+      avatarSource: avatarRefs.source,
+      participantIDs: avatarRefs.participantIDs,
+      contactIDs: avatarRefs.contactIDs,
+      platforms: avatarPlatformsForConversation(convo),
+      text: initials(convo.Name),
+      background: avatarColor(convo.Name),
+    });
     $chatHeaderName.textContent = convo.Name || 'Unknown';
     closeContactPopover();
     clearThreadSearchUI();
@@ -13340,7 +13347,6 @@ body::after {
     threadRenderWindowStart = 0;
     lastRenderedWindowStart = 0;
     lastRenderedWindowEnd = 0;
-    activeProtocolDetail = '';
     if (!preserveThreadSearch) {
       threadSearchMode = 'latest';
       threadSearchAnchorMessageID = '';
@@ -14783,10 +14789,7 @@ body::after {
     reconcileKeyedChildren($messagesArea, renderItems);
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
 
-    // Update protocol indicator in header from most recent protocol tombstone
-    // only when the conversation itself carries no explicit protocol label.
-    const latestTombstone = newestProtocolTombstone(allMsgs);
-    refreshConversationChrome(latestTombstone ? latestTombstone.protocol : '');
+    refreshConversationChrome();
     hydrateLinkPreviews();
     hydrateNativeAvatars($messagesArea);
     hydrateMediaElements($messagesArea);
@@ -15069,7 +15072,6 @@ body::after {
         const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
         if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
-        syncActiveConversationProtocolFromLatestMessages(convoId, [], msgs, { isReset: true });
         loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -15239,14 +15241,10 @@ body::after {
         displayLatestMsgs.forEach(m => {
           unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
         });
-        const prevLatestMessages = lastLatestThreadMessages;
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
-        syncActiveConversationProtocolFromLatestMessages(convoId, prevLatestMessages, latestMsgs, {
-          isReset: !hadCommitted,
-        });
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -15494,6 +15492,14 @@ body::after {
       armThreadUserScrollIntent();
     }, {passive: true});
   });
+
+  // These keys scroll the thread too, unless they're typed into a text box.
+  const THREAD_SCROLL_KEYS = ['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ', 'Tab'];
+  document.addEventListener('keydown', (event) => {
+    if (!THREAD_SCROLL_KEYS.includes(event.key)) return;
+    if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+    armThreadUserScrollIntent();
+  }, {passive: true});
 
   $messagesArea.addEventListener('pointerdown', () => {
     threadPointerScrollActive = true;
@@ -17885,7 +17891,7 @@ body::after {
       Participants: result.Participants || result.participants || '',
       UnreadCount: result.UnreadCount || 0,
       source_platform: result.SourcePlatform || result.source_platform,
-      display_protocol: result.display_protocol || result.DisplayProtocol || '',
+      DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
       UnifiedID: result.UnifiedID || result.unified_id || '',
@@ -19255,26 +19261,32 @@ body::after {
           }
         }
       }
-      const syncActiveConversationAfterRefresh = () => {
-        if (!activeConversation) return;
-        const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-        if (refreshedActive) {
-          activeConversation = refreshedActive;
-        }
-        if (activeConvoId === activeConversation.ConversationID) {
-          refreshConversationChrome();
-        }
-      };
       if ($searchInput.value.trim()) {
         allConversations = convos;
         conversationsRefreshPendingAfterSearch = true;
         renderTabs();
-        syncActiveConversationAfterRefresh();
+        if (activeConversation) {
+          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+          if (refreshedActive) {
+            activeConversation = refreshedActive;
+            if (activeConvoId === refreshedActive.ConversationID) {
+              refreshConversationChrome();
+            }
+          }
+        }
         return;
       }
       conversationsRefreshPendingAfterSearch = false;
       renderConversations(convos);
-      syncActiveConversationAfterRefresh();
+      if (activeConversation) {
+        const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+        if (refreshedActive) {
+          activeConversation = refreshedActive;
+          if (activeConvoId === refreshedActive.ConversationID) {
+            refreshConversationChrome();
+          }
+        }
+      }
       const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
@@ -19925,6 +19937,7 @@ body::after {
   function mediaTriggerSelector(mediaEl) {
     if (!mediaEl) return '';
     if (mediaEl.tagName === 'IMG') return '.msg-media img';
+    if (mediaEl.tagName === 'BUTTON') return CONVERT_BUTTON;
     if (mediaEl.tagName === 'VIDEO') {
       return mediaEl.classList.contains('msg-gif-video')
         ? '.msg-media video.msg-gif-video'
@@ -19941,7 +19954,9 @@ body::after {
     const liveMsg = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
       .find((node) => node.dataset.msgId === overlay._triggerMsgID);
     if (!liveMsg) return direct;
-    return liveMsg.querySelector(overlay._triggerSelector) || direct;
+    const live = liveMsg.querySelector(overlay._triggerSelector);
+    // The video may play by now, and then there is no button to convert it.
+    return live || (direct && direct.tagName === 'BUTTON' && liveMsg.querySelector('.msg-media video')) || direct;
   }
 
   function openMediaElementFullscreen(mediaEl, extraOptions = {}) {
@@ -20091,7 +20106,9 @@ body::after {
     const vid = overlay.querySelector('video');
     const triggerEl = resolveFullscreenTriggerEl(overlay);
     if (vid) {
-      const syncTime = (vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
+      // A converted video leaves the original's place alone.
+      const isOriginal = !!(overlay._triggerEl && overlay._triggerEl.tagName === 'VIDEO');
+      const syncTime = (isOriginal && vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
       const applyInlineVideoSync = (targetVideo) => {
         if (!targetVideo || !targetVideo.isConnected || syncTime === null) return;
         try {
@@ -20620,7 +20637,8 @@ body::after {
       onReady: syncFullscreenMedia,
       onError: syncFullscreenMedia,
     });
-    mediaEl.src = src;
+    const convert = !!(options && options.convert);
+    if (!convert) mediaEl.src = src;
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -20666,6 +20684,7 @@ body::after {
     overlay.appendChild(mediaEl);
     overlay.appendChild(closeBtn);
     overlay.appendChild(downloadBtn);
+    const stopConversion = convert ? loadConvertedVideo(mediaEl, src) : null;
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
     overlay.appendChild(focusEndSentinel);
 
@@ -20708,6 +20727,7 @@ body::after {
         shouldSkipVideoToggle.cleanup();
       }
       if (imageZoom) imageZoom.cleanup();
+      if (stopConversion) stopConversion();
     };
     document.body.appendChild(overlay);
     syncFullscreenMedia();
@@ -20762,8 +20782,6 @@ body::after {
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
     syncConversationURL('');
-    activeProtocolDetail = '';
-    renderChatHeaderAvatar(null);
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
@@ -21018,7 +21036,7 @@ body::after {
       return;
     }
 
-    const routeLabels = Array.from(new Set(routes.map(route => routeDisplayLabel(route))));
+    const routeLabels = Array.from(new Set(routes.map(route => platformMeta(displayPlatformForRoute(route)).label)));
     $newMsgHelper.textContent = routeLabels.length > 1
       ? `This number already appears on ${routeLabels.join(' and ')}. Choose the route you want to reply from.`
       : `This number already has a ${routeLabels[0]} route.`;
@@ -21029,7 +21047,7 @@ body::after {
       ? replyRoute
       : routes.find(route => sourcePlatformOf(route) === newMsgPlatform) || null;
     $newMsgGo.textContent = platformRoute
-      ? `Open ${routeDisplayLabel(platformRoute)} route`
+      ? `Open ${platformMeta(displayPlatformForRoute(platformRoute)).label} route`
       : (newMsgPlatform === 'sms' ? 'Start SMS conversation' : newMessageStartLabel());
     $newMsgRoutes.classList.add('active');
     $newMsgRoutes.innerHTML = `<div class="new-msg-routes-caption">Existing routes</div>`;
@@ -21414,7 +21432,181 @@ body::after {
     });
   }
 
+  const SIDEBAR_DEFAULT_WIDTH = 390;
+  const SIDEBAR_MIN_WIDTH = 260;
+  const SIDEBAR_MAX_WIDTH = 560;
+  const SIDEBAR_WIDTH_STORAGE_KEY = 'openmessage:sidebar-width';
+  let activeSidebarResize = null;
+
+  function maxSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, halfViewport));
+  }
+
+  function defaultSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_DEFAULT_WIDTH, halfViewport));
+  }
+
+  function clampSidebarWidth(width) {
+    const numeric = Number(width);
+    if (!Number.isFinite(numeric)) return defaultSidebarWidth();
+    return Math.round(Math.min(maxSidebarWidth(), Math.max(SIDEBAR_MIN_WIDTH, numeric)));
+  }
+
+  function readStoredSidebarWidth() {
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      if (raw === null || raw.trim() === '') return null;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStoredSidebarWidth(width) {
+    try {
+      if (width === null) {
+        window.localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
+      }
+    } catch {}
+  }
+
+  function applySidebarWidth(width) {
+    if (!$app) return;
+    if (width === null) {
+      $app.style.removeProperty('--sidebar-width');
+      if ($sidebarResizer) {
+        $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+        $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+        $sidebarResizer.setAttribute('aria-valuenow', String(defaultSidebarWidth()));
+      }
+      return;
+    }
+    const clamped = clampSidebarWidth(width);
+    $app.style.setProperty('--sidebar-width', `${clamped}px`);
+    if ($sidebarResizer) {
+      $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+      $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+      $sidebarResizer.setAttribute('aria-valuenow', String(clamped));
+    }
+  }
+
+  function resetSidebarWidth() {
+    writeStoredSidebarWidth(null);
+    applySidebarWidth(null);
+  }
+
+  function initSidebarResizer() {
+    const stored = readStoredSidebarWidth();
+    applySidebarWidth(stored);
+
+    window.addEventListener('resize', () => {
+      if (activeSidebarResize) return;
+      const currentStored = readStoredSidebarWidth();
+      applySidebarWidth(currentStored);
+    });
+
+    if (!$sidebarResizer || !$sidebar) return;
+
+    const finishResize = (persist) => {
+      if (!activeSidebarResize) return;
+      const { pointerId, currentWidth, moved } = activeSidebarResize;
+      activeSidebarResize = null;
+      document.body.classList.remove('sidebar-resizing');
+      try {
+        if ($sidebarResizer.hasPointerCapture(pointerId)) {
+          $sidebarResizer.releasePointerCapture(pointerId);
+        }
+      } catch {}
+      if (persist) {
+        if (moved && Number.isFinite(currentWidth)) {
+          writeStoredSidebarWidth(currentWidth);
+        }
+      } else {
+        applySidebarWidth(readStoredSidebarWidth());
+      }
+    };
+
+    $sidebarResizer.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      e.preventDefault();
+      const startWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
+      activeSidebarResize = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startWidth,
+        currentWidth: clampSidebarWidth(startWidth),
+        moved: false,
+      };
+      document.body.classList.add('sidebar-resizing');
+      try {
+        $sidebarResizer.setPointerCapture(e.pointerId);
+      } catch {}
+    });
+
+    $sidebarResizer.addEventListener('pointermove', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      const nextWidth = clampSidebarWidth(activeSidebarResize.startWidth + (e.clientX - activeSidebarResize.startX));
+      if (nextWidth !== activeSidebarResize.currentWidth) {
+        activeSidebarResize.moved = true;
+      }
+      activeSidebarResize.currentWidth = nextWidth;
+      applySidebarWidth(nextWidth);
+    });
+
+    $sidebarResizer.addEventListener('pointerup', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(true);
+    });
+
+    $sidebarResizer.addEventListener('pointercancel', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('lostpointercapture', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      finishResize(false);
+      resetSidebarWidth();
+    });
+
+    $sidebarResizer.addEventListener('keydown', (e) => {
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      const currentWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
+      let nextWidth = null;
+      if (e.key === 'ArrowLeft') {
+        nextWidth = clampSidebarWidth(currentWidth - 16);
+      } else if (e.key === 'ArrowRight') {
+        nextWidth = clampSidebarWidth(currentWidth + 16);
+      } else if (e.key === 'Home') {
+        nextWidth = SIDEBAR_MIN_WIDTH;
+      } else if (e.key === 'End') {
+        nextWidth = maxSidebarWidth();
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        resetSidebarWidth();
+        return;
+      }
+      if (nextWidth !== null) {
+        e.preventDefault();
+        applySidebarWidth(nextWidth);
+        writeStoredSidebarWidth(nextWidth);
+      }
+    });
+  }
+
   // ─── Init ───
+  initSidebarResizer();
   registerServiceWorker();
   syncReadReceiptsButton();
   syncNotificationButton();
