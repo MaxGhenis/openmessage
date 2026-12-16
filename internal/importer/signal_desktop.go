@@ -103,23 +103,25 @@ type signalDesktopConversationRow struct {
 }
 
 type signalDesktopMessageRow struct {
-	ID                  string `json:"id"`
-	ConversationID      string `json:"conversation_id"`
-	Type                string `json:"type"`
-	Body                string `json:"body"`
-	SentAt              int64  `json:"sent_at"`
-	ReceivedAt          int64  `json:"received_at"`
-	ServerTimestamp     int64  `json:"server_timestamp"`
-	Source              string `json:"source"`
-	SourceServiceID     string `json:"source_service_id"`
-	QuoteJSON           string `json:"quote_json"`
-	ReactionsJSON       string `json:"reactions_json"`
-	ContentType         string `json:"content_type"`
-	AttachmentPath      string `json:"attachment_path"`
-	AttachmentEncrypted int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
-	FileName            string `json:"file_name"`
-	Caption             string `json:"caption"`
-	MentionsMe          int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
+	ID                   string `json:"id"`
+	ConversationID       string `json:"conversation_id"`
+	Type                 string `json:"type"`
+	Body                 string `json:"body"`
+	SentAt               int64  `json:"sent_at"`
+	ReceivedAt           int64  `json:"received_at"`
+	ServerTimestamp      int64  `json:"server_timestamp"`
+	Source               string `json:"source"`
+	SourceServiceID      string `json:"source_service_id"`
+	QuoteJSON            string `json:"quote_json"`
+	ReactionsJSON        string `json:"reactions_json"`
+	EditMessageTimestamp int64  `json:"edit_message_timestamp"`
+	EditHistoryJSON      string `json:"edit_history_json"`
+	ContentType          string `json:"content_type"`
+	AttachmentPath       string `json:"attachment_path"`
+	AttachmentEncrypted  int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
+	FileName             string `json:"file_name"`
+	Caption              string `json:"caption"`
+	MentionsMe           int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
 }
 
 type signalDesktopIdentity struct {
@@ -305,12 +307,16 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 			continue
 		}
-		result.MessagesDuplicate++
 		desktopReactions := msg.Reactions
 		msg.Reactions = ""
-		if err := store.UpsertArchivedMessage(msg); err != nil {
+		editTimes := signalDesktopEditTimes(row)
+		updated, err := store.UpsertArchivedSignalMessage(msg, editTimes)
+		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
+		}
+		if existing != nil && updated {
+			result.MessagesUpdated++
 		}
 		if _, err := store.ReplaceSignalDesktopReactions(msg.MessageID, desktopReactions, desktopServerTS); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
@@ -711,6 +717,27 @@ func signalDesktopResolveIdentity(value string, byServiceID, byE164 map[string]s
 		return identity
 	}
 	return signalDesktopIdentity{Address: value, Name: value}
+}
+
+func signalDesktopEditTimes(row signalDesktopMessageRow) []int64 {
+	var times []int64
+	if row.EditMessageTimestamp > 0 {
+		times = append(times, row.EditMessageTimestamp)
+	}
+	rawHistory := strings.TrimSpace(row.EditHistoryJSON)
+	if strings.HasPrefix(rawHistory, "[") {
+		var entries []struct {
+			Timestamp int64 `json:"timestamp"`
+		}
+		if err := json.Unmarshal([]byte(rawHistory), &entries); err == nil {
+			for _, entry := range entries {
+				if entry.Timestamp > 0 && (row.SentAt <= 0 || entry.Timestamp != row.SentAt) {
+					times = append(times, entry.Timestamp)
+				}
+			}
+		}
+	}
+	return times
 }
 
 func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
