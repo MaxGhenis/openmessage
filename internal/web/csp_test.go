@@ -105,9 +105,10 @@ func TestUIScriptDirectiveAllowsOnlyTheHashedPageScript(t *testing.T) {
 	}
 }
 
-// emojiDataLine matches a comment, a group of emoji, one emoji with its name,
+// emojiDataLine matches an ASCII comment (other line breaks than \n would end
+// it and let code follow), a group of emoji, one emoji with its name,
 // and the lines that open and close the list.
-var emojiDataLine = regexp.MustCompile(`^(?://.*|const OPENMESSAGE_EMOJI_DATA = \[|  \{ name: "[^"\\]+", emojis: \[|    \["[^"\\]+", "[^"\\]+"\],|  \] \},|\];)$`)
+var emojiDataLine = regexp.MustCompile(`^(?://[ -~]*|const OPENMESSAGE_EMOJI_DATA = \[|  \{ name: "[^"\\]+", emojis: \[|    \["[^"\\]+", "[^"\\]+"\],|  \] \},|\];)$`)
 
 // TestEmojiDataIsOnlyData keeps code out of the one script file the page loads.
 func TestEmojiDataIsOnlyData(t *testing.T) {

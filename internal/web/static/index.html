@@ -7106,10 +7106,6 @@ body.sidebar-resizing {
   // Shared by compose and reaction pickers; bundled locally for offline use.
   // If the file didn't load, the pickers are empty and the app still works.
   const EMOJI_DATA = typeof OPENMESSAGE_EMOJI_DATA === 'undefined' ? [] : OPENMESSAGE_EMOJI_DATA;
-  const EMOJI_CATEGORIES = EMOJI_DATA.map(category => ({
-    name: category.name,
-    emojis: category.emojis.map(([emoji]) => emoji),
-  }));
 
   // Emoji search names (emoji → space-separated keywords)
   const EN = {
@@ -7126,12 +7122,15 @@ body.sidebar-resizing {
   };
 
   // Keep familiar aliases while making every catalog entry searchable by name.
+  const EMOJI_WORDS = {};
   EMOJI_DATA.forEach(category => {
     category.emojis.forEach(([emoji, name]) => {
       const aliases = name.includes('facepalming') ? 'facepalm face palm smh'
         : name.includes('shrugging') ? 'shrug idk dunno'
         : '';
       EN[emoji] = [name, EN[emoji], aliases].filter(Boolean).join(' ');
+      // Without the skin tones: "light" should find a light bulb.
+      EMOJI_WORDS[emoji] = new Set(EN[emoji].toLowerCase().replace(/: .*skin tone/, '').split(/[^\p{L}\p{N}]+/u));
     });
   });
 
@@ -13758,17 +13757,16 @@ body.sidebar-resizing {
     const grid = document.createElement('div');
     grid.className = 'emoji-grid';
     grid.id = 'emoji-grid-' + messageId;
-    EMOJI_CATEGORIES.forEach(cat => {
+    EMOJI_DATA.forEach(cat => {
       const label = document.createElement('div');
       label.className = 'emoji-cat-label';
       label.textContent = cat.name;
       grid.appendChild(label);
-      cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || emoji;
+      cat.emojis.forEach(([emoji, name]) => {
         const button = document.createElement('button');
         button.type = 'button';
         button.dataset.emoji = emoji;
-        button.dataset.name = name;
+        button.dataset.name = EN[emoji];
         button.setAttribute('aria-label', name);
         button.title = name;
         button.textContent = emoji;
@@ -16964,11 +16962,10 @@ body.sidebar-resizing {
     if (!$composeEmojiPanel || $composeEmojiPanel.dataset.hydrated === 'true') return;
     let html = '<div class="emoji-search"><input type="text" id="compose-emoji-search" placeholder="Search emoji..." aria-label="Search emoji" autocomplete="off"></div>';
     html += '<div class="emoji-grid" id="compose-emoji-grid">';
-    EMOJI_CATEGORIES.forEach(cat => {
+    EMOJI_DATA.forEach(cat => {
       html += `<div class="emoji-cat-label">${escapeHtml(cat.name)}</div>`;
-      cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || emoji;
-        html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(name)}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
+      cat.emojis.forEach(([emoji, name]) => {
+        html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(EN[emoji])}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
       });
     });
     html += '</div>';
@@ -17062,12 +17059,18 @@ body.sidebar-resizing {
 
   function filterEmojiGrid(grid, value) {
     if (!grid) return;
-    const query = String(value || '').toLowerCase().trim();
-    grid.querySelectorAll('button').forEach(btn => {
-      const name = (btn.dataset.name || '').toLowerCase();
-      const match = !query || name.includes(query);
-      btn.style.display = match ? '' : 'none';
+    const typed = String(value || '').trim();
+    const query = typed.toLowerCase();
+    const words = query.split(/\s+/);
+    const buttons = Array.from(grid.querySelectorAll('button'));
+    // Whole words first: "ok" should find 👌, not "broken heart".
+    let matches = buttons.filter(btn => {
+      const { emoji } = btn.dataset;
+      return typed && (emoji === typed || words.every(word => EMOJI_WORDS[emoji].has(word) || EMOJI_WORDS[emoji].has(word + 's')));
     });
+    if (!matches.length) matches = buttons.filter(btn => btn.dataset.name.toLowerCase().includes(query));
+    const shown = new Set(matches);
+    buttons.forEach(btn => { btn.style.display = shown.has(btn) ? '' : 'none'; });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
       let next = label.nextElementSibling;
       let anyVisible = false;

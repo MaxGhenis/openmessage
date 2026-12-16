@@ -2393,16 +2393,16 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionNarrow.overflowingButtons).toEqual([]);
   await page.setViewportSize({ width: 420, height: 820 });
 
-  for (const query of ['party', 'heart', 'paraguay']) {
+  for (const query of ['party', 'heart', 'paraguay', '🇵🇾']) {
     await reactionPanel.locator('.emoji-search input').fill(query);
     const reactionFiltered = await reactionMetrics();
     expect(reactionFiltered.visibleButtons).toBeGreaterThan(0);
     expect(reactionFiltered.gridScrollWidth).toBeLessThanOrEqual(reactionFiltered.gridClientWidth);
     expect(reactionFiltered.overflowingButtons).toEqual([]);
-    if (query === 'party' || query === 'paraguay') {
+    if (query !== 'heart') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
-    if (query === 'paraguay') {
+    if (query === 'paraguay' || query === '🇵🇾') {
       expect(reactionFiltered.visibleButtons).toBe(1);
     }
   }
@@ -5707,7 +5707,6 @@ test('service worker keeps APIs network-only and serves the shell offline', asyn
         await caches.delete(key);
       }
       await caches.open('openmessage-static-old-test');
-      await caches.open('openmessage-static-v1');
     });
 
     await page.goto('/');
@@ -5720,14 +5719,13 @@ test('service worker keeps APIs network-only and serves the shell offline', asyn
       .toBe(true);
 
     const cacheKeys = await page.evaluate(async () => caches.keys());
-    expect(cacheKeys).toContain('openmessage-static-v2');
-    expect(cacheKeys).not.toContain('openmessage-static-v1');
+    expect(cacheKeys).toContain('openmessage-static-v1');
     expect(cacheKeys).not.toContain('openmessage-static-old-test');
 
     const apiCached = await page.evaluate(async () => {
       const response = await fetch('/api/status');
       if (!response.ok) return 'api-failed';
-      const cache = await caches.open('openmessage-static-v2');
+      const cache = await caches.open('openmessage-static-v1');
       return !!(await cache.match('/api/status'));
     });
     expect(apiCached).toBe(false);

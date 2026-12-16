@@ -36,6 +36,43 @@ test('searches common emoji and inserts a complete facepalm sequence at the curs
   await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
 });
 
+test('finds whole words before parts of words', async ({ page }) => {
+  await openThread(page);
+  const input = page.locator('#compose-input');
+  await page.locator('#compose-emoji-btn').click();
+  const search = page.locator('#compose-emoji-search');
+  const shown = page.locator('#compose-emoji-grid button:visible');
+  for (const [query, first] of [
+    ['ok', '👌'],               // not "broken heart"
+    ['OK', '👌'],
+    ['ski', '🎿'],              // not "skin tone"
+    ['car', '🚃'],              // not "scared"
+    ['light', '🩵'],            // not "light skin tone"
+    ['book', '📕'],             // "closed book", and "books" with it
+    ['face palm', '🤦'],
+    ['🇵🇾', '🇵🇾'],
+    ['Ⓜ️', 'Ⓜ️'],
+    ['facepalmi', '🤦'],        // no whole word, so part of one
+    ['dark skin', '👋🏾'],
+  ]) {
+    await search.fill(query);
+    await expect(shown.first(), query).toHaveAttribute('data-emoji', first);
+  }
+  await search.fill('book');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="📚"]')).toBeVisible();
+  await search.fill('light');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="👋🏻"]')).toBeHidden();
+  await search.fill('ski');
+  await expect(shown).toHaveCount(1);
+  await search.press('Enter');
+  await expect(input).toHaveValue('🎿');
+  await search.fill('');
+  await expect(shown).toHaveCount(3944);
+  const blackHeart = page.locator('#compose-emoji-grid button[data-emoji="🖤"]');
+  await expect(blackHeart).toHaveAttribute('title', 'black heart');
+  await expect(blackHeart).toHaveAttribute('aria-label', 'black heart');
+});
+
 test('offers named emoji without duplicates in a narrow compose picker', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openThread(page);
@@ -46,7 +83,7 @@ test('offers named emoji without duplicates in a narrow compose picker', async (
     return {
       count: buttons.length,
       unique: new Set(buttons.map(button => button.dataset.emoji)).size,
-      named: buttons.every(button => button.dataset.name && button.getAttribute('aria-label') !== 'emoji'),
+      named: buttons.every(button => button.title && button.title === button.getAttribute('aria-label')),
       fits: grid.scrollWidth <= grid.clientWidth + 1,
     };
   });
@@ -71,7 +108,8 @@ test('sends the selected facepalm skin-tone variant as a reaction', async ({ pag
   const panel = message.locator('.emoji-full-panel');
   await panel.locator('input').fill('facepalm');
   const choice = panel.locator('button[data-emoji="🤦🏽‍♂️"]');
-  await expect(choice).toHaveAttribute('aria-label', /man facepalming: medium skin tone/);
+  await expect(choice).toHaveAttribute('aria-label', 'man facepalming: medium skin tone');
+  await expect(choice).toHaveAttribute('title', 'man facepalming: medium skin tone');
   await choice.click();
   await expect.poll(() => reaction).toMatchObject({
     message_id: messageID,
