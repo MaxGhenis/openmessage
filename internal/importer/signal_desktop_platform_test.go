@@ -435,7 +435,9 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 	})
 }
 
-func TestSignalDesktopLocalMediaIDStaysInProfile(t *testing.T) {
+// The attachment folder is trusted wherever it lives, including through a
+// link out of the profile; references must stay inside it.
+func TestSignalDesktopLocalMediaIDStaysInAttachmentFolder(t *testing.T) {
 	profile := t.TempDir()
 	attachmentDir := filepath.Join(profile, "attachments.noindex")
 	valid := filepath.Join(attachmentDir, "ab", "photo.png")
@@ -443,6 +445,16 @@ func TestSignalDesktopLocalMediaIDStaysInProfile(t *testing.T) {
 	writeSignalTestFile(t, valid, "photo", 0o600)
 	writeSignalTestFile(t, outside, "fixture", 0o600)
 	if err := os.Symlink(outside, filepath.Join(attachmentDir, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	// album is a link to nested/subdir. The kernel reads album/../photo.png as
+	// nested/photo.png, but the stored path is cleaned to photo.png, which
+	// doesn't exist, so the reference must be refused.
+	writeSignalTestFile(t, filepath.Join(attachmentDir, "nested", "photo.png"), "photo", 0o600)
+	if err := os.MkdirAll(filepath.Join(attachmentDir, "nested", "subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("nested", "subdir"), filepath.Join(attachmentDir, "album")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -455,7 +467,7 @@ func TestSignalDesktopLocalMediaIDStaysInProfile(t *testing.T) {
 	if got := signalDesktopLocalMediaID(attachments, "ab/photo.png"); got != encodeSignalDesktopLocalAttachment(valid) {
 		t.Fatal("attachment inside the profile was not imported")
 	}
-	for _, name := range []string{filepath.Join("..", "fixture.txt"), outside, "outside", "ab"} {
+	for _, name := range []string{filepath.Join("..", "fixture.txt"), outside, "outside", "ab", filepath.Join("album", "..", "photo.png")} {
 		if signalDesktopLocalMediaID(attachments, name) != "" {
 			t.Errorf("unexpected attachment reference for %q", name)
 		}

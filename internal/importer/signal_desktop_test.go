@@ -153,6 +153,9 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	if result.MessagesImported != 3 {
 		t.Fatalf("MessagesImported = %d, want 3", result.MessagesImported)
 	}
+	if result.MessagesDuplicate != 0 || len(result.Errors) != 0 {
+		t.Fatalf("first import: %d duplicates, errors %v; want none", result.MessagesDuplicate, result.Errors)
+	}
 
 	directConvo, err := store.GetConversation("signal:+15551234567")
 	if err != nil {
@@ -269,8 +272,23 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 		t.Fatalf("incomingID after desktop re-import = %+v, err=%v; want edited incoming body/edited=true", incomingAfter, err)
 	}
 
+	// A broken link to the attachment folder costs only the media: a new
+	// message still arrives with its text.
 	if err := os.Rename(attachmentDir, attachmentDir+"-moved"); err != nil {
 		t.Fatal(err)
+	}
+	exported.Messages = append(exported.Messages, signalDesktopMessageRow{
+		ID:              "msg-4",
+		ConversationID:  "priv-ashley",
+		Type:            "incoming",
+		Body:            "sent after the move",
+		ContentType:     "image/png",
+		AttachmentPath:  "bd/file.png",
+		SentAt:          4_000,
+		SourceServiceID: "cdebb474-9b7a-4cb5-8bbc-b0ce740a513a",
+	})
+	if raw, err = json.Marshal(exported); err != nil {
+		t.Fatalf("marshal export: %v", err)
 	}
 	brokenLinkResult, err := importer.ImportFromDB(store)
 	if err != nil {
@@ -278,6 +296,14 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	}
 	if len(brokenLinkResult.Errors) != 1 || !strings.Contains(brokenLinkResult.Errors[0], "open Signal Desktop attachments") {
 		t.Fatalf("import errors = %v, want one attachment directory error", brokenLinkResult.Errors)
+	}
+	if brokenLinkResult.MessagesImported != 1 {
+		t.Fatalf("import with broken attachment link: MessagesImported = %d, want 1", brokenLinkResult.MessagesImported)
+	}
+	afterMoveID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15551234567", 4_000, "sent after the move", false)
+	afterMove, err := store.GetMessageByID(afterMoveID)
+	if err != nil || afterMove == nil || afterMove.Body != "sent after the move" || afterMove.MediaID != "" || afterMove.MimeType != "" {
+		t.Fatalf("message imported through a broken attachment link = %+v, err=%v; want its text and no media", afterMove, err)
 	}
 }
 
