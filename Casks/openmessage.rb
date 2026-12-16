@@ -24,7 +24,9 @@ cask "openmessage" do
 
   zap trash: [
     "~/Library/Application Support/OpenMessage",
-    "~/Library/Caches/com.openmessage.OpenMessage",
-    "~/Library/Preferences/com.openmessage.OpenMessage.plist",
+    "~/Library/Caches/com.openmessage.app",
+    "~/Library/HTTPStorages/com.openmessage.app",
+    "~/Library/Preferences/com.openmessage.app.plist",
+    "~/Library/WebKit/com.openmessage.app",
   ]
 end
