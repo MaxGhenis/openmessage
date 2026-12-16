@@ -6972,7 +6972,6 @@ body.sidebar-resizing {
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
   let pendingSendsDBPromise = null;
-  let queuedSendPlatformReady = { sms: false, whatsapp: false, signal: false };
   const pendingSendFiles = new Map();
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
@@ -11721,7 +11720,6 @@ body.sidebar-resizing {
       preview_url: String(raw.preview_url || ''),
       timestamp_ms: timestampMS,
       status,
-      wait_for_reconnect: !!raw.wait_for_reconnect,
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
@@ -12053,6 +12051,8 @@ body.sidebar-resizing {
   function queuedTextConfirmedByMessage(item, message) {
     if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
     if (!message.IsFromMe) return false;
+    // It ran out of automatic tries, so a message with the same text is another one.
+    if (item.attempts > QUEUED_TRANSIENT_MAX_ATTEMPTS) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
     if (String(message.ReplyToID || '') !== String(item.reply_to_id || '')) return false;
@@ -12316,44 +12316,16 @@ body.sidebar-resizing {
   function queuedSendCanFlush(item) {
     return item
       && item.status === 'pending'
-      && !item.wait_for_reconnect
       && Number(item.next_attempt_at || 0) <= Date.now()
       && platformReadyForQueuedSend(item.platform);
   }
 
-  function resetQueuedSendsWaitingForReconnect(platform) {
-    const changed = [];
-    let activeConversationChanged = false;
-    pendingSendQueue.forEach(item => {
-      if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
-      item.wait_for_reconnect = false;
-      item.next_attempt_at = 0;
-      changed.push(item.id);
-      if (activeConvoId === item.conversation_id) activeConversationChanged = true;
-    });
-    if (!changed.length) return false;
-    saveQueuedSends(...changed);
-    if (activeConversationChanged) {
-      syncQueuedSendsForActiveConversation({stickToBottom: true});
-    }
-    scheduleQueuedSendFlush(0);
-    return true;
-  }
-
-  function updateQueuedSendPlatformReadiness() {
-    const next = {
-      sms: platformReadyForQueuedSend('sms'),
-      whatsapp: platformReadyForQueuedSend('whatsapp'),
-      signal: platformReadyForQueuedSend('signal'),
-    };
-    let changed = false;
-    Object.keys(next).forEach(platform => {
-      if (next[platform] && !queuedSendPlatformReady[platform]) {
-        changed = resetQueuedSendsWaitingForReconnect(platform) || changed;
-      }
-    });
-    queuedSendPlatformReady = next;
-    return changed;
+  // Sending starts with the oldest entry of a conversation that hasn't been
+  // sent or failed, so a retry never lets a newer message go first.
+  function queuedSendIsNextInConversation(item) {
+    return item === pendingSendQueue.find(candidate => (
+      candidate.conversation_id === item.conversation_id && candidate.status !== 'failed'
+    ));
   }
 
   function queuedSendWaitingMessage(item) {
@@ -12481,7 +12453,7 @@ body.sidebar-resizing {
     const attemptedIDs = new Set();
     try {
       while (true) {
-        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
+        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendIsNextInConversation(candidate) && queuedSendCanFlush(candidate));
         if (!item) break;
         attemptedIDs.add(item.id);
         await withQueuedSendLock(item.id, async () => {
@@ -12500,20 +12472,24 @@ body.sidebar-resizing {
             }
             const attempts = Number(liveItem.attempts || 0) + 1;
             const retryable = queuedSendErrorIsRetryable(err);
-            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
-            const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+            // The limit covers every automatic try: later messages in the
+            // conversation wait for this one.
+            const keepPending = retryable && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+            const canTimedRetry = keepPending && platformReadyForQueuedSend(liveItem.platform);
             const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
-            const keepPending = requiresReconnect || canTimedRetry;
-            const message = requiresReconnect
-              ? queuedSendWaitingMessage(liveItem)
-              : (canTimedRetry
+            // A reconnect error gets fixed text: userFacingErrorMessage would mark
+            // the browser offline for it, which holds every platform's sends.
+            const message = keepPending
+              ? (canTimedRetry
                 ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
+                : queuedSendWaitingMessage(liveItem))
+              : (queuedSendErrorRequiresReconnect(err)
+                ? "Couldn't send this message after several tries. Choose Retry to try again."
                 : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
             updateQueuedSend(liveItem.id, {
               status: keepPending ? 'pending' : 'failed',
               sending_at: 0,
               attempts,
-              wait_for_reconnect: requiresReconnect,
               next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
               last_error: message,
               // Sending this back repeats that one send. A 409 says whether that's still possible.
@@ -12552,13 +12528,14 @@ body.sidebar-resizing {
         }
       }
     }
-    if (pendingSendQueue.some(queuedSendCanFlush)) {
+    const now = Date.now();
+    if (pendingSendQueue.some(item => queuedSendIsNextInConversation(item) && queuedSendCanFlush(item))) {
       scheduleQueuedSendFlush(0);
-    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
+    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > now)) {
       const nextAttempt = Math.min(...pendingSendQueue
-        .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
+        .filter(item => item.status === 'pending' && item.next_attempt_at > now)
         .map(item => item.next_attempt_at));
-      scheduleQueuedSendFlush(Math.max(500, nextAttempt - Date.now()));
+      scheduleQueuedSendFlush(Math.max(500, nextAttempt - now));
     }
   }
 
@@ -12571,12 +12548,16 @@ body.sidebar-resizing {
     const updated = updateQueuedSend(id, {
       status: 'pending',
       sending_at: 0,
-      wait_for_reconnect: false,
+      attempts: 0,
       next_attempt_at: 0,
       last_error: '',
     }) || item;
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
+      return;
+    }
+    if (!queuedSendIsNextInConversation(updated)) {
+      showThreadFeedback('Message queued behind an earlier message in this conversation.', 'send');
       return;
     }
     showThreadFeedback('Retrying message...', 'send');
@@ -18182,7 +18163,6 @@ body.sidebar-resizing {
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
     backfillStatus = normalizeBackfillStatus(appStatus.backfill || {});
-    updateQueuedSendPlatformReadiness();
     // Only re-render when something the always-on UI actually shows changed.
     // The banner and empty state key off whether secondary platforms are
     // PAIRED, not their live connected flag — so a Signal/WhatsApp bridge
