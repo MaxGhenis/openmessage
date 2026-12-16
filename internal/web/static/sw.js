@@ -5,9 +5,9 @@ const STATIC_ASSETS = [
   '/favicon.svg',
   '/platform-signal.svg',
   '/platform-whatsapp.svg',
-  '/pwa-icon-192.png',
-  '/pwa-icon-512.png',
-  '/pwa-icon-maskable-512.png',
+  '/pwa-icon-192.png?v=2',
+  '/pwa-icon-512.png?v=2',
+  '/pwa-icon-maskable-512.png?v=2',
 ];
 
 self.addEventListener('install', (event) => {
