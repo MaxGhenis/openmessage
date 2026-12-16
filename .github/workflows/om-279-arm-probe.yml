@@ -1,0 +1,29 @@
+name: Container arm64 probe (temporary)
+on:
+  push:
+    branches: [test/om-279-arm]
+permissions:
+  contents: read
+jobs:
+  platforms:
+    name: both platforms, and arm64 runs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v4.4.0
+        with: {platforms: arm64}
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: VERSION=v9.9.9
+      - run: |
+          docker buildx build --platform linux/arm64 --load --build-arg VERSION=v9.9.9 -t om:arm64 .
+          echo "PROBE arch $(docker image inspect om:arm64 --format '{{.Architecture}}')"
+          echo "PROBE machine $(docker run --rm --platform linux/arm64 --entrypoint uname om:arm64 -m)"
+          docker run -d --name arm --platform linux/arm64 om:arm64
+          for i in $(seq 60); do docker exec arm wget -qO- http://localhost:7007/healthz >/dev/null 2>&1 && { echo "PROBE arm64 serves PASS"; docker exec arm ffmpeg -version | head -1; docker logs arm 2>&1 | tail -3; exit 0; }; sleep 2; done
+          docker logs arm; echo "PROBE arm64 serves FAIL"; exit 1
