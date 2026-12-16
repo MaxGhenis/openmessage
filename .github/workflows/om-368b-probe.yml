@@ -1,0 +1,129 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/ui.spec.js -g "before newer texts in its conversation|lets newer texts go once|when the server cannot be reached|waits behind an earlier one|failure queued until reconnect" --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "no-order": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      && platformReadyForQueuedSend(item.platform)\n      && queuedSendIsNextInConversation(item);",
+              "      && platformReadyForQueuedSend(item.platform);"
+             ]
+            ]
+           ],
+           "no-timer": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      && item.status === 'pending'\n      && Number(item.next_attempt_at",
+              "      && item.status === 'pending'\n      && !item.wait_for_reconnect\n      && Number(item.next_attempt_at"
+             ]
+            ]
+           ],
+           "holds-forever": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      && earlier.status !== 'failed'\n      && earlier.wait_for_reconnect <= QUEUED_TRANSIENT_MAX_ATTEMPTS\n",
+              "      && earlier.status !== 'failed'\n"
+             ]
+            ]
+           ],
+           "gives-up-waiting": [
+            "internal/web/static/index.html",
+            [
+             [
+              "const keepPending = requiresReconnect || canTimedRetry;",
+              "const keepPending = (requiresReconnect && liveItem.wait_for_reconnect < QUEUED_TRANSIENT_MAX_ATTEMPTS) || canTimedRetry;"
+             ]
+            ]
+           ],
+           "waiting-uses-tries": [
+            "internal/web/static/index.html",
+            [
+             [
+              "attempts: requiresReconnect ? liveItem.attempts : attempts,",
+              "attempts,"
+             ]
+            ]
+           ],
+           "unreachable-fails": [
+            "internal/web/static/index.html",
+            [
+             [
+              "              || (liveItem.wait_for_reconnect > 0 && err instanceof TypeError);",
+              "              || false;"
+             ]
+            ]
+           ],
+           "holds-every-conversation": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      earlier.conversation_id === item.conversation_id\n      && earlier.status",
+              "      earlier.status"
+             ]
+            ]
+           ],
+           "says-retrying": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (!queuedSendIsNextInConversation(updated)) {\n      showThreadFeedback('Message queued behind",
+              "    if (false) {\n      showThreadFeedback('Message queued behind"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/ui.spec.js -g "before newer texts in its conversation|lets newer texts go once|when the server cannot be reached|waits behind an earlier one|failure queued until reconnect" --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/ui.spec.js -g "before newer texts in its conversation|lets newer texts go once|when the server cannot be reached|waits behind an earlier one|failure queued until reconnect" --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
