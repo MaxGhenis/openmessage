@@ -114,7 +114,7 @@ type signalDesktopMessageRow struct {
 	ReactionsJSON       string `json:"reactions_json"`
 	ContentType         string `json:"content_type"`
 	AttachmentPath      string `json:"attachment_path"`
-	AttachmentEncrypted bool   `json:"attachment_encrypted"`
+	AttachmentEncrypted int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
 	FileName            string `json:"file_name"`
 	Caption             string `json:"caption"`
 	MentionsMe          int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
@@ -293,10 +293,6 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			result.MessagesImported++
 		} else {
 			result.MessagesDuplicate++
-			if signalStoredMediaWorks(existing.MediaID) {
-				msg.MediaID = ""
-				msg.MimeType = ""
-			}
 		}
 		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
@@ -501,7 +497,9 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		SourceID:       sourceID,
 	}
 
-	if !row.AttachmentEncrypted {
+	// OpenMessage can't decrypt Desktop's encrypted attachments, so it leaves
+	// the media empty and the stored copy, if any, stays.
+	if row.AttachmentEncrypted == 0 {
 		if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
 			fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
 			if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
@@ -826,48 +824,6 @@ func encodeSignalDesktopLocalAttachment(path string) string {
 		return ""
 	}
 	return signalAttachmentPrefix + base64.RawURLEncoding.EncodeToString([]byte(path))
-}
-
-func decodeSignalDesktopLocalAttachment(value string) (string, error) {
-	value = strings.TrimSpace(value)
-	if !strings.HasPrefix(value, signalAttachmentPrefix) {
-		return "", errors.New("invalid Signal local attachment reference")
-	}
-	raw := strings.TrimSpace(strings.TrimPrefix(value, signalAttachmentPrefix))
-	if raw == "" {
-		return "", errors.New("empty Signal local attachment reference")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return "", fmt.Errorf("decode Signal local attachment reference: %w", err)
-	}
-	path := strings.TrimSpace(string(decoded))
-	if path == "" {
-		return "", errors.New("empty Signal local attachment path")
-	}
-	return path, nil
-}
-
-func signalStoredMediaWorks(mediaID string) bool {
-	mediaID = strings.TrimSpace(mediaID)
-	if mediaID == "" {
-		return false
-	}
-	if strings.HasPrefix(mediaID, signalAttachmentPrefix) {
-		path, err := decodeSignalDesktopLocalAttachment(mediaID)
-		if err != nil {
-			return false
-		}
-		info, err := os.Stat(path)
-		return !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))
-	}
-	if strings.HasPrefix(mediaID, "signalatt:") {
-		return strings.TrimSpace(strings.TrimPrefix(mediaID, "signalatt:")) != ""
-	}
-	if strings.HasPrefix(mediaID, "v2blob:") {
-		return strings.TrimSpace(strings.TrimPrefix(mediaID, "v2blob:")) != ""
-	}
-	return true
 }
 
 func appendUnique(items []string, value string) []string {

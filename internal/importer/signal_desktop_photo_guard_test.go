@@ -76,162 +76,34 @@ func writeDesktopAttachmentFile(t *testing.T, supportDir, relPath, content strin
 	return fullPath
 }
 
-func TestSignalDesktopImportPreservesExistingWorkingPhoto(t *testing.T) {
+// An existing message takes Desktop's file, as on main, whatever it had
+// before: OpenMessage can't tell reliably whether a stored photo still works
+// (a signal-cli download may have failed). An empty file or a directory isn't
+// a photo, so the stored media stays.
+func TestSignalDesktopImportUsesOnlyAUsableDesktopFile(t *testing.T) {
 	const (
 		convoID = "signal:+15551234567"
 		sender  = "+15551234567"
 	)
 
-	workingLocal := filepath.Join(t.TempDir(), "existing.jpg")
-	if err := os.WriteFile(workingLocal, []byte("working-photo"), 0o600); err != nil {
-		t.Fatalf("write workingLocal: %v", err)
+	working := filepath.Join(t.TempDir(), "working.jpg")
+	if err := os.WriteFile(working, []byte("stored-bytes"), 0o600); err != nil {
+		t.Fatalf("write working: %v", err)
 	}
-
-	cases := []struct {
-		name      string
-		ts        int64
-		isFromMe  bool
-		msgID     string
-		mediaID   string
-		mimeType  string
-		desktopAt string
-	}{
-		{
-			name:      "v2blob outgoing canonical",
-			ts:        10_000,
-			isFromMe:  true,
-			msgID:     "signal:10000",
-			mediaID:   "v2blob:0123456789abcdef",
-			mimeType:  "image/jpeg",
-			desktopAt: "aa/out.jpg",
-		},
-		{
-			name:      "signalatt incoming",
-			ts:        20_000,
-			isFromMe:  false,
-			msgID:     func() string { id, _ := signalDesktopMessageIDs(convoID, sender, 20_000, "[Photo]", false); return id }(),
-			mediaID:   "signalatt:att-live-1",
-			mimeType:  "image/webp",
-			desktopAt: "bb/in.jpg",
-		},
-		{
-			name:      "working signallocal",
-			ts:        30_000,
-			isFromMe:  false,
-			msgID:     func() string { id, _ := signalDesktopMessageIDs(convoID, sender, 30_000, "[Photo]", false); return id }(),
-			mediaID:   encodeSignalDesktopLocalAttachment(workingLocal),
-			mimeType:  "image/png",
-			desktopAt: "cc/other.jpg",
-		},
-	}
-
-	var exportMsgs []signalDesktopMessageRow
-	for i, tc := range cases {
-		msgType := "incoming"
-		src := sender
-		if tc.isFromMe {
-			msgType = "outgoing"
-			src = ""
-		}
-		exportMsgs = append(exportMsgs, signalDesktopMessageRow{
-			ID:             "desktop-" + strconv.Itoa(i),
-			ConversationID: "priv-peer",
-			Type:           msgType,
-			SentAt:         tc.ts,
-			Source:         src,
-			ContentType:    "image/jpeg",
-			AttachmentPath: tc.desktopAt,
-		})
-	}
-
-	imp, store, supportDir := setupSignalDesktopPhotoGuardTest(t, signalDesktopExport{
-		Conversations: []signalDesktopConversationRow{{
-			ID:              "priv-peer",
-			Type:            "private",
-			ProfileFullName: "Peer",
-			E164:            sender,
-		}},
-		Messages: exportMsgs,
-	})
-
-	for _, tc := range cases {
-		writeDesktopAttachmentFile(t, supportDir, tc.desktopAt, "desktop-copy")
-		if err := store.UpsertMessage(&db.Message{
-			MessageID:      tc.msgID,
-			ConversationID: convoID,
-			SenderNumber:   sender,
-			Body:           "[Photo]",
-			TimestampMS:    tc.ts,
-			Status:         "received",
-			IsFromMe:       tc.isFromMe,
-			MediaID:        tc.mediaID,
-			MimeType:       tc.mimeType,
-			SourcePlatform: "signal",
-		}); err != nil {
-			t.Fatalf("%s: seed UpsertMessage: %v", tc.name, err)
-		}
-	}
-
-	if _, err := imp.ImportFromDB(store); err != nil {
-		t.Fatalf("ImportFromDB: %v", err)
-	}
-
-	for _, tc := range cases {
-		got, err := store.GetMessageByID(tc.msgID)
-		if err != nil || got == nil {
-			t.Fatalf("%s: GetMessageByID(%s) = %v, %v", tc.name, tc.msgID, got, err)
-		}
-		if got.MediaID != tc.mediaID {
-			t.Errorf("%s: MediaID = %q, want preserved %q", tc.name, got.MediaID, tc.mediaID)
-		}
-		if got.MimeType != tc.mimeType {
-			t.Errorf("%s: MimeType = %q, want preserved %q", tc.name, got.MimeType, tc.mimeType)
-		}
-	}
-}
-
-func TestSignalDesktopImportAdoptsUnencryptedDesktopFileWhenStoredPhotoMissingOrBroken(t *testing.T) {
-	const (
-		convoID = "signal:+15551234567"
-		sender  = "+15551234567"
-	)
-
-	emptyFile := filepath.Join(t.TempDir(), "empty.jpg")
-	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
-		t.Fatalf("write emptyFile: %v", err)
-	}
-	missingFile := filepath.Join(t.TempDir(), "does-not-exist.jpg")
 
 	cases := []struct {
 		name      string
 		ts        int64
 		mediaID   string
 		desktopAt string
+		desktop   string // "file", "empty" or "dir"
+		adopt     bool
 	}{
-		{
-			name:      "empty media_id",
-			ts:        10_000,
-			mediaID:   "",
-			desktopAt: "aa/empty-media.jpg",
-		},
-		{
-			name:      "missing signallocal file",
-			ts:        20_000,
-			mediaID:   encodeSignalDesktopLocalAttachment(missingFile),
-			desktopAt: "bb/missing-file.jpg",
-		},
-		{
-			name:      "zero-byte signallocal file",
-			ts:        30_000,
-			mediaID:   encodeSignalDesktopLocalAttachment(emptyFile),
-			desktopAt: "cc/zero-byte.jpg",
-		},
-		{
-			name:      "empty signalatt ref",
-			ts:        40_000,
-			mediaID:   "signalatt:",
-			desktopAt: "dd/empty-signalatt.jpg",
-		},
+		{"no stored media", 10_000, "", "aa/photo.jpg", "file", true},
+		{"a signal-cli reference", 20_000, "signalatt:att-1", "bb/photo.jpg", "file", true},
+		{"a stored file that works", 30_000, encodeSignalDesktopLocalAttachment(working), "cc/photo.jpg", "file", true},
+		{"an empty Desktop file", 40_000, "signalatt:att-2", "dd/photo.jpg", "empty", false},
+		{"a Desktop directory", 50_000, "signalatt:att-3", "ee/photo.jpg", "dir", false},
 	}
 
 	var exportMsgs []signalDesktopMessageRow
@@ -257,12 +129,25 @@ func TestSignalDesktopImportAdoptsUnencryptedDesktopFileWhenStoredPhotoMissingOr
 		Messages: exportMsgs,
 	})
 
-	wantMediaIDs := make(map[string]string)
+	want := make(map[string]string)
 	for _, tc := range cases {
-		desktopFull := writeDesktopAttachmentFile(t, supportDir, tc.desktopAt, "desktop-bytes")
+		var desktopFull string
+		switch tc.desktop {
+		case "file":
+			desktopFull = writeDesktopAttachmentFile(t, supportDir, tc.desktopAt, "desktop-bytes")
+		case "empty":
+			desktopFull = writeDesktopAttachmentFile(t, supportDir, tc.desktopAt, "")
+		case "dir":
+			desktopFull = filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(tc.desktopAt))
+			if err := os.MkdirAll(desktopFull, 0o700); err != nil {
+				t.Fatalf("%s: mkdir: %v", tc.name, err)
+			}
+		}
 		msgID, _ := signalDesktopMessageIDs(convoID, sender, tc.ts, "[Photo]", false)
-		wantMediaIDs[msgID] = encodeSignalDesktopLocalAttachment(desktopFull)
-
+		want[msgID] = tc.mediaID
+		if tc.adopt {
+			want[msgID] = encodeSignalDesktopLocalAttachment(desktopFull)
+		}
 		if err := store.UpsertMessage(&db.Message{
 			MessageID:      msgID,
 			ConversationID: convoID,
@@ -271,14 +156,19 @@ func TestSignalDesktopImportAdoptsUnencryptedDesktopFileWhenStoredPhotoMissingOr
 			TimestampMS:    tc.ts,
 			Status:         "received",
 			MediaID:        tc.mediaID,
+			MimeType:       "image/jpeg",
 			SourcePlatform: "signal",
 		}); err != nil {
 			t.Fatalf("%s: seed UpsertMessage: %v", tc.name, err)
 		}
 	}
 
-	if _, err := imp.ImportFromDB(store); err != nil {
-		t.Fatalf("ImportFromDB: %v", err)
+	result, err := imp.ImportFromDB(store)
+	if err != nil || len(result.Errors) != 0 {
+		t.Fatalf("ImportFromDB = %+v, %v", result, err)
+	}
+	if result.MessagesDuplicate != len(cases) {
+		t.Fatalf("MessagesDuplicate = %d, want %d", result.MessagesDuplicate, len(cases))
 	}
 
 	for _, tc := range cases {
@@ -287,8 +177,8 @@ func TestSignalDesktopImportAdoptsUnencryptedDesktopFileWhenStoredPhotoMissingOr
 		if err != nil || got == nil {
 			t.Fatalf("%s: GetMessageByID(%s) = %v, %v", tc.name, msgID, got, err)
 		}
-		if got.MediaID != wantMediaIDs[msgID] {
-			t.Errorf("%s: MediaID = %q, want %q", tc.name, got.MediaID, wantMediaIDs[msgID])
+		if got.MediaID != want[msgID] {
+			t.Errorf("%s: MediaID = %q, want %q", tc.name, got.MediaID, want[msgID])
 		}
 		if got.MimeType != "image/jpeg" {
 			t.Errorf("%s: MimeType = %q, want image/jpeg", tc.name, got.MimeType)
@@ -318,7 +208,7 @@ func TestSignalDesktopImportSkipsEncryptedDesktopFiles(t *testing.T) {
 				Source:              sender,
 				ContentType:         "image/jpeg",
 				AttachmentPath:      "aa/encrypted-new.bin",
-				AttachmentEncrypted: true,
+				AttachmentEncrypted: 1,
 			},
 			{
 				ID:                  "desktop-existing-encrypted",
@@ -328,7 +218,7 @@ func TestSignalDesktopImportSkipsEncryptedDesktopFiles(t *testing.T) {
 				Source:              sender,
 				ContentType:         "image/jpeg",
 				AttachmentPath:      "bb/encrypted-existing.bin",
-				AttachmentEncrypted: true,
+				AttachmentEncrypted: 1,
 			},
 		},
 	})
