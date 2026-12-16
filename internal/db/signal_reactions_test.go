@@ -69,18 +69,32 @@ func TestUpdateMessageReactionsWithServerTS(t *testing.T) {
 		t.Fatalf("signal_reaction_server_ts regressed to %d, want 2000", serverTS)
 	}
 
-	// No-op change must not advance the stored timestamp.
-	changed, err = store.UpdateMessageReactionsWithServerTS("signal:msg-1", 3000, func(stored string) (string, bool, error) {
+	// No-op change with serverTS <= 0 must not alter the stored timestamp.
+	changed, err = store.UpdateMessageReactionsWithServerTS("signal:msg-1", 0, func(stored string) (string, bool, error) {
 		return stored, false, nil
 	})
 	if err != nil || changed {
-		t.Fatalf("no-op update = (%v, %v), want (false, nil)", changed, err)
+		t.Fatalf("no-op zero serverTS update = (%v, %v), want (false, nil)", changed, err)
 	}
 	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = ?`, "signal:msg-1").Scan(&serverTS); err != nil {
 		t.Fatalf("query serverTS: %v", err)
 	}
 	if serverTS != 2000 {
-		t.Fatalf("signal_reaction_server_ts changed on no-op to %d, want 2000", serverTS)
+		t.Fatalf("signal_reaction_server_ts changed on zero serverTS no-op to %d, want 2000", serverTS)
+	}
+
+	// Idempotent live event with newer serverTS must still advance signal_reaction_server_ts.
+	changed, err = store.UpdateMessageReactionsWithServerTS("signal:msg-1", 3000, func(stored string) (string, bool, error) {
+		return stored, false, nil
+	})
+	if err != nil || changed {
+		t.Fatalf("no-op newer serverTS update = (%v, %v), want (false, nil)", changed, err)
+	}
+	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = ?`, "signal:msg-1").Scan(&serverTS); err != nil {
+		t.Fatalf("query serverTS: %v", err)
+	}
+	if serverTS != 3000 {
+		t.Fatalf("signal_reaction_server_ts = %d, want 3000", serverTS)
 	}
 }
 

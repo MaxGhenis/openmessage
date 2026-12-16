@@ -264,7 +264,8 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 
 // UpdateMessageReactionsWithServerTS updates a message's reactions via change
 // and records the highest Signal serverReceivedTimestamp seen on a live
-// reaction change. Passing serverTS <= 0 preserves the stored timestamp.
+// reaction event (including idempotent deliveries where changed is false).
+// Passing serverTS <= 0 preserves the stored timestamp.
 func (s *Store) UpdateMessageReactionsWithServerTS(messageID string, serverTS int64, change func(stored string) (string, bool, error)) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -282,12 +283,21 @@ func (s *Store) UpdateMessageReactionsWithServerTS(messageID string, serverTS in
 		return false, err
 	}
 	reactions, changed, err := change(stored)
-	if err != nil || !changed {
+	if err != nil {
 		return false, err
 	}
 	nextServerTS := storedServerTS
 	if serverTS > nextServerTS {
 		nextServerTS = serverTS
+	}
+	if !changed {
+		if nextServerTS > storedServerTS {
+			if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+		return false, nil
 	}
 	if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, reactions, nextServerTS, messageID); err != nil {
 		return false, err

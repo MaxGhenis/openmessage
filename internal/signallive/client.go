@@ -1712,7 +1712,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 
-	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+	changed, err := b.store.UpdateMessageReactionsWithServerTS(target.MessageID, now().UnixMilli(), func(stored string) (string, bool, error) {
 		return updateStoredReactions(stored, account, signalReactionStoreEmoji(emoji, action))
 	})
 	if err != nil {

@@ -1,8 +1,11 @@
 package signallive
 
 import (
+	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/rs/zerolog"
@@ -66,5 +69,72 @@ func TestLiveReactionRecordsServerReceivedTimestamp(t *testing.T) {
 	msg, err = store.GetMessageByID("signal:target-msg")
 	if err != nil || msg == nil || msg.Reactions != "" {
 		t.Fatalf("expected reactions to be cleared, got %+v, err=%v", msg, err)
+	}
+}
+
+func TestSendReactionRecordsServerTimestamp(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("db.Open(): %v", err)
+	}
+	defer store.Close()
+
+	const conversationID = "signal:+15551234567"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Taylor",
+		LastMessageTS:  1700000000123,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:target-msg",
+		ConversationID: conversationID,
+		SenderName:     "Taylor",
+		SenderNumber:   "+15551234567",
+		Body:           "hello",
+		TimestampMS:    1700000000123,
+		SourcePlatform: "signal",
+		SourceID:       "target-msg",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	b := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+	installDaemonCallForTest(b, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return json.RawMessage("{}"), nil
+	})
+
+	behindDesktopTS := time.Now().UnixMilli() - 60_000
+	if err := b.SendReaction(conversationID, "signal:target-msg", "😂", "add"); err != nil {
+		t.Fatalf("SendReaction(): %v", err)
+	}
+
+	// Behind Desktop export must not erase the locally sent reaction.
+	replaced, err := store.ReplaceSignalDesktopReactions("signal:target-msg", "", behindDesktopTS)
+	if err != nil || replaced {
+		t.Fatalf("behind ReplaceSignalDesktopReactions = (%v, %v), want (false, nil)", replaced, err)
+	}
+	msg, err := store.GetMessageByID("signal:target-msg")
+	if err != nil || msg == nil || msg.Reactions == "" {
+		t.Fatalf("expected locally sent reaction to survive behind Desktop import, got %+v, err=%v", msg, err)
+	}
+
+	// Caught-up Desktop export replaces with empty list.
+	caughtUpDesktopTS := time.Now().UnixMilli() + 60_000
+	replaced, err = store.ReplaceSignalDesktopReactions("signal:target-msg", "", caughtUpDesktopTS)
+	if err != nil || !replaced {
+		t.Fatalf("caught-up ReplaceSignalDesktopReactions = (%v, %v), want (true, nil)", replaced, err)
+	}
+	msg, err = store.GetMessageByID("signal:target-msg")
+	if err != nil || msg == nil || msg.Reactions != "" {
+		t.Fatalf("expected reactions to be cleared by caught-up Desktop import, got %+v, err=%v", msg, err)
 	}
 }
