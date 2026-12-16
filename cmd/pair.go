@@ -439,6 +439,10 @@ func parseGoogleCookiesInput(raw string) (map[string]string, error) {
 		}
 	}
 
+	if strings.HasPrefix(trimmed, "[") {
+		return parseCookieList([]byte(trimmed))
+	}
+
 	if strings.HasPrefix(trimmed, "curl ") {
 		parsed, err := utilcurl.Parse(trimmed)
 		if err != nil {
@@ -451,6 +455,33 @@ func parseGoogleCookiesInput(raw string) (map[string]string, error) {
 	}
 
 	return parseCookieHeader(trimmed)
+}
+
+// parseCookieList reads the list that browser cookie tools export. Such a list
+// can cover every site, so only the cookies a browser would send to Google
+// Messages are kept.
+func parseCookieList(raw []byte) (map[string]string, error) {
+	var list []struct {
+		Name   string `json:"name"`
+		Value  string `json:"value"`
+		Domain string `json:"domain"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("parse cookie list: %w", err)
+	}
+	cookies := map[string]string{}
+	for _, cookie := range list {
+		switch strings.TrimPrefix(strings.ToLower(cookie.Domain), ".") {
+		case "", "google.com", "messages.google.com":
+			if cookie.Name != "" {
+				cookies[cookie.Name] = cookie.Value
+			}
+		}
+	}
+	if len(cookies) == 0 {
+		return nil, fmt.Errorf("no google.com cookies in the list")
+	}
+	return cookies, nil
 }
 
 func parseCookieHeader(raw string) (map[string]string, error) {
