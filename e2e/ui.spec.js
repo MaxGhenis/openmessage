@@ -11439,7 +11439,7 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   expect(m.pane.width).toBeLessThanOrEqual(580);
   expect(m.docOverflow).toBeLessThanOrEqual(1);
   expect(m.paneOverflow).toBeLessThanOrEqual(1);
-  expect(m.input.width).toBeGreaterThanOrEqual(380);
+  expect(m.input.width).toBeGreaterThanOrEqual(340);
   expect(m.input.bottom).toBeLessThanOrEqual(m.attach.top + 1);
   expect(Math.abs(m.attach.top - m.send.top)).toBeLessThanOrEqual(2);
   expect(m.attach.right).toBeLessThanOrEqual(m.emoji.left + 1);
@@ -11508,14 +11508,14 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   expect(toolbarColors.scheduleColor).toBe(toolbarColors.attachColor);
   expect(toolbarColors.scheduleBg).toBe(toolbarColors.attachBg);
 
-  // Exact container query boundary at 580px vs 581px chat-pane width (with 336px sidebar + 24px body + 2px border).
+  // Exact container query boundary at 580px vs 581px chat-pane width (with 390px sidebar + 24px body + 2px border).
   await page.emulateMedia({ colorScheme: 'dark' });
-  await page.setViewportSize({ width: 942, height: 720 });
+  await page.setViewportSize({ width: 996, height: 720 });
   m = await measureComposeLayout();
   expect(m.pane.width).toBeLessThanOrEqual(580);
   expect(m.input.bottom).toBeLessThanOrEqual(m.attach.top + 1);
 
-  await page.setViewportSize({ width: 943, height: 720 });
+  await page.setViewportSize({ width: 997, height: 720 });
   m = await measureComposeLayout();
   expect(m.pane.width).toBeGreaterThan(580);
   expect(m.emoji.right).toBeLessThan(m.input.left);
@@ -11761,7 +11761,7 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
 
   // Short landscape viewport keeps #compose-bar inside .chat-pane without occluding open accessories or #schedule-custom-go.
   await expect(page.locator('#scheduled-strip .scheduled-item.failed')).toBeVisible();
-  await page.setViewportSize({ width: 820, height: 360 });
+  await page.setViewportSize({ width: 874, height: 360 });
   await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3');
   await expect.poll(async () => page.evaluate(() => {
     const pane = document.querySelector('.chat-pane');

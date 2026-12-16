@@ -742,8 +742,8 @@ test('pausing aborts an in-flight read-receipt request and stays paused in-tab i
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 });
 
-test('keeps all four 44px sidebar header buttons unclipped at 336px width and gates receipts by visualViewport', async ({ page, request }) => {
-  // 1. Desktop sidebar is 336px wide with all four 44px action buttons visible: none may clip.
+test('keeps all four 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {
+  // 1. Desktop sidebar is 390px wide with all four 44px action buttons visible: none may clip.
   const sidebarLayout = await page.evaluate(() => {
     const sidebar = document.getElementById('sidebar').getBoundingClientRect();
     const header = document.querySelector('.sidebar-header').getBoundingClientRect();
@@ -766,7 +766,7 @@ test('keeps all four 44px sidebar header buttons unclipped at 336px width and ga
     });
     return { sidebar, header, title, buttons };
   });
-  expect(Math.round(sidebarLayout.sidebar.width)).toBe(336);
+  expect(Math.round(sidebarLayout.sidebar.width)).toBe(390);
   expect(sidebarLayout.header.height).toBeLessThanOrEqual(72);
   for (const btn of sidebarLayout.buttons) {
     expect(btn.display).not.toBe('none');
