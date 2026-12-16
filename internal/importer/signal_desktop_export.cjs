@@ -305,6 +305,29 @@ function main() {
             `
         ).all();
 
+    const attColumns = new Set(db.pragma('table_info(message_attachments)').map((col) => col.name));
+    if (attColumns.has('localKey') && messages.length > 0) {
+      const encryptedMessages = new Set(
+        db.prepare(`
+          SELECT ma.messageId AS message_id
+          FROM message_attachments ma
+          JOIN (
+            SELECT messageId, MIN(rowid) AS first_rowid
+            FROM message_attachments
+            GROUP BY messageId
+          ) first
+            ON first.messageId = ma.messageId
+           AND first.first_rowid = ma.rowid
+          WHERE COALESCE(ma.localKey, '') <> ''
+        `).all().map((row) => row.message_id)
+      );
+      for (const msg of messages) {
+        if (encryptedMessages.has(msg.id)) {
+          msg.attachment_encrypted = true;
+        }
+      }
+    }
+
     return { conversations, messages };
   } finally {
     db.close();
