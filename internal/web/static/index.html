@@ -1847,6 +1847,39 @@ html, body {
   cursor: default;
 }
 
+.msg-image-fullscreen .fullscreen-prev,
+.msg-image-fullscreen .fullscreen-next {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  margin-top: -22px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 28px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.msg-image-fullscreen .fullscreen-prev { left: 16px; }
+.msg-image-fullscreen .fullscreen-next { right: 16px; }
+
+.msg-image-fullscreen .fullscreen-prev:focus-visible,
+.msg-image-fullscreen .fullscreen-next:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Not disabled, so the button keeps focus at either end. */
+.msg-image-fullscreen .fullscreen-prev[aria-disabled="true"],
+.msg-image-fullscreen .fullscreen-next[aria-disabled="true"] {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* ─── Reactions ─── */
 .msg-reactions {
   display: flex;
@@ -7996,6 +8029,7 @@ body.sidebar-resizing {
   function handleMediaLoad(el) {
     el.dataset.mediaLoaded = 'true';
     delete el.dataset.mediaLoadUnavailable;
+    if (unavailablePhotos.delete(photoKeyFor(el))) syncFullscreenPhotoNav();
     syncMessageDownloadActionState(el.closest('.msg'));
     if (el.tagName !== 'VIDEO') {
       // Keep video retry/HEAD budget on the node so post-metadata decode errors
@@ -8029,6 +8063,20 @@ body.sidebar-resizing {
   const MEDIA_RETRY_MAX_DELAY_MS = 60000;
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
   const mediaRetriesInFlight = new WeakSet();
+  // Photos that last failed to load. Browsing skips them, drawn or not.
+  const unavailablePhotos = new Set();
+
+  function photoKey(message) {
+    const conversation = message.ConversationID || activeConvoId;
+    return JSON.stringify([conversation, messageIDString(message), String(message.media_version || '')]);
+  }
+
+  // The key for a thumbnail, or for the photo in the viewer.
+  function photoKeyFor(el) {
+    const thumbnail = el.closest('.msg-image-fullscreen')?._triggerEl || el;
+    const message = thumbnail.closest('.msg')?._renderedMessage;
+    return message && (!message.ConversationID || message.ConversationID === activeConvoId) ? photoKey(message) : '';
+  }
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
@@ -8042,6 +8090,7 @@ body.sidebar-resizing {
     delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
     el.dataset.mediaLoadUnavailable = 'true';
+    if (kind === 'image' && photoKeyFor(el)) unavailablePhotos.add(photoKeyFor(el));
     el.style.display = 'none';
     syncMessageDownloadActionState(el.closest('.msg'));
     const loader = ensureMediaLoader(el, kind);
@@ -8050,6 +8099,7 @@ body.sidebar-resizing {
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    syncFullscreenPhotoNav();
     // A v2 store has said whether the file is there. A legacy store isn't asked.
     if (kind === 'video' && (state.v2Primary === false || el.dataset.mediaHeadOk === 'true')) {
       offerVideoConversion(el);
@@ -13187,6 +13237,7 @@ body.sidebar-resizing {
         activeReadReceiptController = null;
         activeReadReceiptConvoId = '';
       }
+      unavailablePhotos.clear();
       const activeFullscreen = document.querySelector('.msg-image-fullscreen');
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
@@ -14555,6 +14606,7 @@ body.sidebar-resizing {
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
+      syncFullscreenPhotoNav();
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
       }
@@ -14811,6 +14863,7 @@ body.sidebar-resizing {
     hydratePDFPreviews($messagesArea);
     hydrateQueuedAttachmentPreviews();
     scheduleMediaLoaderLabels($messagesArea);
+    syncFullscreenPhotoNav();
     observeThreadContentResize();
     observeThreadViewportResize();
 
@@ -20189,7 +20242,9 @@ body.sidebar-resizing {
         }
       }
     });
-    if (restoreFocus) {
+    if (restoreFocus && !vid && overlay._triggerMsgID && overlay._restoreFocusOnClose) {
+      restoreFullscreenPhotoFocus(overlay, triggerEl);
+    } else if (restoreFocus) {
       if (overlay._restoreFocusOnClose && triggerEl && triggerEl.isConnected && typeof triggerEl.focus === 'function') {
         triggerEl.focus();
       } else if (
@@ -20544,6 +20599,101 @@ body.sidebar-resizing {
     };
   }
 
+  function fullscreenPhotoIndex(overlay) {
+    const at = loadedMessages.findIndex(message => messageIDString(message) === overlay._triggerMsgID);
+    if (at >= 0 || !overlay._triggerMediaID) return at;
+    // Confirmation can replace a sending placeholder's ID. Don't guess between
+    // copies, or take another placeholder: the same photo can be sent twice.
+    const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID
+      && !messageIDString(message).startsWith('tmp_'));
+    if (matches.length !== 1) return -1;
+    overlay._triggerMsgID = messageIDString(matches[0]);
+    return loadedMessages.indexOf(matches[0]);
+  }
+
+  // The loaded message with the photo before or after the open one. A photo
+  // that's missing or still being sent is skipped.
+  function neighborPhotoMessage(overlay, offset) {
+    const at = fullscreenPhotoIndex(overlay);
+    for (let i = at + offset; at >= 0 && loadedMessages[i]; i += offset) {
+      const message = loadedMessages[i];
+      if (messageMediaDownloadInfo(message).kind !== 'image') continue;
+      if (isSendingMessageStatus(message.Status)) continue;
+      if (message.IsFromMe && isFailedMessageStatus(message.Status)) continue;
+      if (unavailablePhotos.has(photoKey(message))) continue;
+      if (messageMediaDownloadInfo(message, messageElementByID(message.MessageID)).canDownload) return message;
+    }
+    return null;
+  }
+
+  function syncFullscreenPhotoNav() {
+    const overlay = document.querySelector('.msg-image-fullscreen');
+    const buttons = overlay ? Array.from(overlay.querySelectorAll('.fullscreen-prev, .fullscreen-next')) : [];
+    const photos = buttons.map(button => neighborPhotoMessage(overlay, button._photoOffset));
+    buttons.forEach((button, i) => {
+      button.setAttribute('aria-disabled', String(!photos[i]));
+      // Once shown, the buttons stay, so a redraw can't take focus away.
+      if (photos.some(Boolean)) button.hidden = false;
+    });
+  }
+
+  function revealFullscreenPhoto(message) {
+    if (!messageElementByID(message.MessageID)) {
+      // It's loaded but too far away to be drawn, so draw the part around it.
+      threadRenderWindowStart = loadedMessages.indexOf(message) - THREAD_RENDER_WINDOW_SIZE / 2;
+      renderLoadedMessages();
+    }
+    window.scrollToMessage(message.MessageID);
+    return messageElementByID(message.MessageID)?.querySelector('.msg-media img');
+  }
+
+  function restoreFullscreenPhotoFocus(overlay, triggerEl) {
+    const tryFocus = el => {
+      if (!el?.isConnected || el.disabled) return false;
+      el.focus();
+      return document.activeElement === el;
+    };
+    if (tryFocus(triggerEl)) return;
+    const message = loadedMessages[fullscreenPhotoIndex(overlay)];
+    if (message && !triggerEl?.isConnected && tryFocus(revealFullscreenPhoto(message))) return;
+    if (tryFocus($composeInput)) return;
+    // A thumbnail awaiting a retry is hidden, and the thread may be read-only.
+    const row = messageElementByID(overlay._triggerMsgID) || $messagesArea.querySelector('.msg') || $messagesArea;
+    row.tabIndex = -1;
+    tryFocus(row);
+  }
+
+  // Opens the photo before or after the open one, the same way as clicking it,
+  // and brings the thread to it. Closing returns there.
+  function moveFullscreenPhoto(overlay, offset) {
+    const message = neighborPhotoMessage(overlay, offset);
+    if (!message) return;
+    const button = document.activeElement?.closest('.fullscreen-prev, .fullscreen-next');
+    openMediaElementFullscreen(revealFullscreenPhoto(message), { fromKeyboard: true });
+    const opened = document.querySelector('.msg-image-fullscreen');
+    // Not on Close, where opening from the keyboard puts focus: Space would then
+    // close the viewer.
+    opened.focus({ preventScroll: true });
+    if (button) opened.querySelector(`.${button.className}`).focus({ preventScroll: true });
+  }
+
+  function setupFullscreenPhotoNav(overlay) {
+    [['fullscreen-prev', 'Previous photo', '‹', -1], ['fullscreen-next', 'Next photo', '›', 1]].forEach(([className, label, text, offset]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.hidden = true;
+      button._photoOffset = offset;
+      button.setAttribute('aria-label', label);
+      button.textContent = text;
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        moveFullscreenPhoto(overlay, offset);
+      });
+      overlay.appendChild(button);
+    });
+  }
+
   window.showFullscreen = function(src, type, options = {}) {
     if ($contextMenu && !$contextMenu.hidden) closeContextMenu();
     closeMessageAndComposePopovers();
@@ -20576,6 +20726,7 @@ body.sidebar-resizing {
     const triggerMsg = triggerMsgEl && triggerMsgEl._renderedMessage ? triggerMsgEl._renderedMessage : null;
     overlay._triggerEl = triggerEl;
     overlay._triggerMsgID = triggerMsgEl && triggerMsgEl.dataset ? (triggerMsgEl.dataset.msgId || '') : '';
+    overlay._triggerMediaID = triggerMsg?.MediaID;
     overlay._triggerConvoID = String((triggerMsg && triggerMsg.ConversationID) || activeConvoId || '');
     overlay._triggerSelector = mediaTriggerSelector(triggerEl);
     overlay._restoreFocusOnClose = !!(options && options.fromKeyboard);
@@ -20701,6 +20852,7 @@ body.sidebar-resizing {
     overlay.appendChild(downloadBtn);
     const stopConversion = convert ? loadConvertedVideo(mediaEl, src) : null;
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
+    if (!isVideo) setupFullscreenPhotoNav(overlay);
     overlay.appendChild(focusEndSentinel);
 
     const shouldSkipVideoToggle = isVideo ? attachVideoToggleClickFilter(mediaEl, overlay) : null;
@@ -20725,7 +20877,17 @@ body.sidebar-resizing {
     });
 
     if (imageZoom) {
-      overlay._handleKeydown = (e) => imageZoom.handleKeydown(e);
+      overlay._handleKeydown = (e) => {
+        if (e.target.matches?.('input, textarea, select') || e.target.isContentEditable) return;
+        const browses = (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+          && !e.metaKey && !e.ctrlKey && !e.altKey && !overlay.classList.contains('is-zoomed');
+        if (browses) {
+          e.preventDefault();
+          moveFullscreenPhoto(overlay, e.key === 'ArrowLeft' ? -1 : 1);
+          return;
+        }
+        imageZoom.handleKeydown(e);
+      };
     } else {
       overlay._handleKeydown = (e) => {
         if (document.activeElement !== mediaEl && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -20745,6 +20907,7 @@ body.sidebar-resizing {
       if (stopConversion) stopConversion();
     };
     document.body.appendChild(overlay);
+    syncFullscreenPhotoNav();
     syncFullscreenMedia();
     if (isVideo) {
       mediaEl.play().catch(() => {});
@@ -20789,6 +20952,7 @@ body.sidebar-resizing {
       }
     }
     activeConvoId = null;
+    unavailablePhotos.clear();
     activeConvoIsGroup = false;
     activeConversation = null;
     resetLoadedThreadState();
