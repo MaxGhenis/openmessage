@@ -5618,9 +5618,9 @@ test('a reply jump without pointer scroll intent stops following, so a later res
 
 test('paging up with the keyboard stops following, so a later resize keeps the place', async ({ page }) => {
   const area = await openJumpThread(page);
-  // Click a message so the keys scroll the thread, then wait until the click
-  // itself no longer counts as scrolling (1.2 s).
-  await area.locator('.msg').last().click({ position: { x: 2, y: 2 } });
+  // Click the thread's margin, past the 6 px sidebar handle, so the keys scroll
+  // it. Then wait until the click itself no longer counts as scrolling (1.2 s).
+  await area.click({ position: { x: 14, y: 200 } });
   await page.waitForTimeout(1500);
   await page.keyboard.press('PageUp');
   const place = () => area.evaluate(el => ({
