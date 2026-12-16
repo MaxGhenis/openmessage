@@ -45,7 +45,7 @@ For the CLI on any platform:
    ```
 3. Paste the cookies, then send end-of-input: **Ctrl-D** on macOS/Linux, or **Ctrl-Z then Enter** on Windows. Tap the matching emoji in Google Messages on your phone when prompted.
 
-The CLI also accepts a JSON object of cookie names and values through stdin or `--google-file path`. Treat this input as a credential; keep it local. The session saves to `~/.local/share/openmessage/session.json` by default, or `OPENMESSAGES_DATA_DIR` when set.
+The CLI also accepts a JSON object of cookie names and values, or a JSON list of cookies with `name`, `value` and `domain`, through stdin or `--google-file path`. Treat this input as a credential; keep it local. The session saves to `~/.local/share/openmessage/session.json` by default, or `OPENMESSAGES_DATA_DIR` when set.
 
 On **macOS** and **Linux**, you can instead read cookies from a signed-in Chrome/Chromium profile:
 

@@ -116,6 +116,9 @@ func isPhoneWaitDeadline(callCtx, parentCtx context.Context, err error) bool {
 func New(accountID string, host *app.App, canRepair func() bool) *Adapter {
 	a := &Adapter{accountID: accountID, host: host, canRepair: canRepair}
 	a.newClient = a.loadClient
+	if host != nil {
+		host.SetGoogleCanRepair(a.repairAvailable)
+	}
 	return a
 }
 
@@ -415,6 +418,9 @@ type run struct {
 	readyOnce  sync.Once
 	finishOnce sync.Once
 
+	finishMu    sync.Mutex
+	terminalErr error
+
 	admissionMu sync.Mutex
 	admitting   bool
 	callbacks   sync.WaitGroup
@@ -576,7 +582,11 @@ func (r *run) coordinate(ctx context.Context) {
 	select {
 	case terminal = <-r.finish:
 	case <-ctx.Done():
-		terminal = ctx.Err()
+		select {
+		case terminal = <-r.finish:
+		default:
+			terminal = ctx.Err()
+		}
 	}
 
 	r.closeAdmission()
@@ -586,6 +596,7 @@ func (r *run) coordinate(ctx context.Context) {
 	r.transport.SetEventHandler(nil)
 	r.transport.Disconnect()
 	r.callbacks.Wait()
+	terminal = r.takeTerminal(terminal)
 	if terminal == nil || errors.Is(terminal, context.Canceled) {
 		r.generation.ConnectionLost()
 	}
@@ -597,6 +608,7 @@ func (r *run) coordinate(ctx context.Context) {
 }
 
 func (r *run) requestFinish(err error) {
+	r.recordTerminal(err)
 	r.finishOnce.Do(func() {
 		// Make the terminal decision close callback admission immediately. This
 		// prevents a second libgm or legacy-operation callback from racing in
@@ -604,6 +616,32 @@ func (r *run) requestFinish(err error) {
 		r.closeAdmission()
 		r.finish <- err
 	})
+}
+
+func (r *run) recordTerminal(err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
+	if r.terminalErr == nil || errors.Is(r.terminalErr, context.Canceled) ||
+		(!isReauthRequired(r.terminalErr) && isReauthRequired(err)) {
+		r.terminalErr = err
+	}
+}
+
+func (r *run) takeTerminal(fallback error) error {
+	r.finishMu.Lock()
+	defer r.finishMu.Unlock()
+	if r.terminalErr != nil {
+		return r.terminalErr
+	}
+	return fallback
+}
+
+func isReauthRequired(err error) bool {
+	failure, ok := asOpError(err)
+	return ok && failure.Class == bridge.FailureReauthRequired
 }
 
 func (r *run) closeAdmission() {

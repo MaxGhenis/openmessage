@@ -5,7 +5,7 @@ package db
 // longest body, then lowest message_id.
 const signalDuplicateRanks = `
 	SELECT
-		message_id,
+		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key,
 		ROW_NUMBER() OVER (
 			PARTITION BY conversation_id, sender_number, timestamp_ms
 			ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
@@ -15,7 +15,8 @@ const signalDuplicateRanks = `
 
 // dedupeSignalMessages keeps the best-ranked row of each group of Signal rows
 // that share a conversation, sender and timestamp, and deletes the rest with
-// their search index entries. With nothing to delete, which is the usual case,
+// their search index entries. If only another row has the photo or file, the
+// kept row takes it. With nothing to delete, which is the usual case,
 // it only reads: the Signal Desktop importer skips any message this would
 // delete (see SignalDuplicateWouldBeDropped).
 func (s *Store) dedupeSignalMessages() error {
@@ -40,6 +41,19 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`
+		WITH attachment AS (
+			SELECT *, MIN(rn) FROM (` + signalDuplicateRanks + `) WHERE media_id != ''
+			GROUP BY conversation_id, sender_number, timestamp_ms
+		)
+		UPDATE messages SET media_id = attachment.media_id, mime_type = attachment.mime_type, decryption_key = attachment.decryption_key
+		FROM attachment
+		WHERE messages.source_platform = 'signal' AND messages.timestamp_ms > 0 AND messages.media_id = ''
+			AND messages.conversation_id = attachment.conversation_id
+			AND messages.sender_number = attachment.sender_number
+			AND messages.timestamp_ms = attachment.timestamp_ms`); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {
 		return err
 	}
