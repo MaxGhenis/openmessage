@@ -1674,6 +1674,10 @@ html, body {
   outline-offset: 2px;
 }
 
+.msg-media > .msg-media-load-btn {
+  margin-top: 6px;
+}
+
 .msg-media-loading:not(.is-deferred) .msg-media-load-btn,
 .msg-media-loading.is-error .msg-media-load-btn {
   display: none;
@@ -3229,7 +3233,7 @@ body::after {
 }
 
 .app {
-  grid-template-columns: 336px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, min(390px, 50vw)) minmax(0, 1fr);
   width: 100%;
   max-width: none;
   height: calc(100vh - 24px);
@@ -3250,6 +3254,42 @@ body::after {
   border-right: 1px solid var(--border);
 }
 
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 20;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebar-resizer:hover::after {
+  background: var(--border-accent);
+}
+
+body.sidebar-resizing .sidebar-resizer::after,
+.sidebar-resizer:focus-visible::after {
+  background: var(--accent);
+}
+
+body.sidebar-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
 .sidebar-header {
   align-items: center;
   gap: 8px;
@@ -3258,7 +3298,14 @@ body::after {
 }
 
 .sidebar-header-main {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   width: 100%;
+  min-width: 0;
 }
 
 .sidebar-brand {
@@ -3266,8 +3313,9 @@ body::after {
   flex-direction: row;
   align-items: center;
   gap: 0;
-  max-width: none;
+  max-width: 100%;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .sidebar-actions {
@@ -5944,6 +5992,10 @@ body::after {
     padding: 10px 16px;
   }
 
+  .sidebar-resizer {
+    display: none;
+  }
+
   .sidebar-header-main {
     gap: 10px;
   }
@@ -6521,6 +6573,7 @@ body::after {
 
   <!-- Right Pane -->
   <div class="chat-pane" id="chat-pane">
+    <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
     <div class="connection-banner" id="connection-banner">
       <span class="connection-banner-copy" id="connection-banner-copy">Not connected to Google Messages</span>
       <button class="connection-banner-action" id="connection-banner-action" type="button">Reconnect</button>
@@ -6888,6 +6941,9 @@ body::after {
   const pdfPreviewObjectURLs = new WeakMap();
 
   // ─── DOM refs ───
+  const $app = document.getElementById('app');
+  const $sidebar = document.getElementById('sidebar');
+  const $sidebarResizer = document.getElementById('sidebar-resizer');
   const $convoList = document.getElementById('conversation-list');
   const $sourceFilters = document.getElementById('sidebar-source-filters');
   const $sidebarTabs = document.getElementById('sidebar-tabs');
@@ -7983,6 +8039,9 @@ body::after {
       delete el.dataset.mediaHeadOk;
     }
     el.style.display = '';
+    // A browser that can't decode the picture can still play the sound, and
+    // reports no error. The player stays, for a file that only has sound.
+    if (el.tagName === 'VIDEO' && !el.videoWidth) offerVideoConversion(el);
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) loader.remove();
@@ -8041,6 +8100,80 @@ body::after {
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
     syncFullscreenPhotoNav();
+    // A v2 store has said whether the file is there. A legacy store isn't asked.
+    if (kind === 'video' && (state.v2Primary === false || el.dataset.mediaHeadOk === 'true')) {
+      offerVideoConversion(el);
+    }
+  }
+
+  const CONVERT_BUTTON = '.msg-media > .msg-media-load-btn';
+
+  // Some videos play in this browser only after the server converts them, such
+  // as H.265 from a phone. That happens on request, in the fullscreen viewer,
+  // so nothing in the thread has to survive a redraw.
+  function offerVideoConversion(el) {
+    const media = el.closest('.msg-media');
+    const src = el.dataset.mediaSrc || '';
+    if (!media || !src.startsWith('/api/media/') || media.querySelector(CONVERT_BUTTON)) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-media-load-btn';
+    button.textContent = 'Convert to play';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      el.pause();
+      showFullscreen(src, 'video', {
+        convert: true,
+        downloadSrc: el.dataset.downloadSrc || '',
+        filename: el.dataset.downloadFilename || '',
+        loop: el.classList.contains('msg-gif-video'),
+        triggerEl: button,
+        fromKeyboard: event.detail === 0,
+      });
+    });
+    media.appendChild(button);
+  }
+
+  const VIDEO_CONVERSION_ERRORS = {
+    404: 'Video unavailable',
+    410: 'Video unavailable',
+    413: 'This video is too big to convert.',
+    501: 'Converting needs ffmpeg on the computer that runs OpenMessage.',
+    503: "This video can't be converted right now. Try again in a moment.",
+  };
+
+  // Converts src and plays the result in video, a player in the fullscreen
+  // viewer. Returns a function that ends the request and frees the result.
+  function loadConvertedVideo(video, src) {
+    delete video.dataset.mediaSrc; // A failed result must not retry the original.
+    video.style.display = 'none';
+    const loader = ensureMediaLoader(video, 'video');
+    loader.setAttribute('role', 'status');
+    loader.classList.add('show-label');
+    setMediaLoaderLabel(loader, 'Converting video...');
+    const controller = new AbortController();
+    let url = '';
+    (async () => {
+      let status = 0;
+      try {
+        const response = await fetch(`${src}${src.includes('?') ? '&' : '?'}compat=h264`, { signal: controller.signal });
+        status = response.status;
+        if (status !== 200 || response.headers.get('X-Media-Converted') !== 'h264') throw new Error(`HTTP ${status}`);
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        video.src = url;
+      } catch (_) {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        loader.classList.add('is-error');
+        setMediaLoaderLabel(loader, VIDEO_CONVERSION_ERRORS[status] || "Couldn't convert this video.");
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -8081,6 +8214,7 @@ body::after {
     // The error event can reach this twice (a hydrated listener per element
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
+    el.closest('.msg-media')?.querySelector(CONVERT_BUTTON)?.remove();
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
@@ -19863,6 +19997,7 @@ body::after {
   function mediaTriggerSelector(mediaEl) {
     if (!mediaEl) return '';
     if (mediaEl.tagName === 'IMG') return '.msg-media img';
+    if (mediaEl.tagName === 'BUTTON') return CONVERT_BUTTON;
     if (mediaEl.tagName === 'VIDEO') {
       return mediaEl.classList.contains('msg-gif-video')
         ? '.msg-media video.msg-gif-video'
@@ -19879,7 +20014,9 @@ body::after {
     const liveMsg = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
       .find((node) => node.dataset.msgId === overlay._triggerMsgID);
     if (!liveMsg) return direct;
-    return liveMsg.querySelector(overlay._triggerSelector) || direct;
+    const live = liveMsg.querySelector(overlay._triggerSelector);
+    // The video may play by now, and then there is no button to convert it.
+    return live || (direct && direct.tagName === 'BUTTON' && liveMsg.querySelector('.msg-media video')) || direct;
   }
 
   function openMediaElementFullscreen(mediaEl, extraOptions = {}) {
@@ -20029,7 +20166,9 @@ body::after {
     const vid = overlay.querySelector('video');
     const triggerEl = resolveFullscreenTriggerEl(overlay);
     if (vid) {
-      const syncTime = (vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
+      // A converted video leaves the original's place alone.
+      const isOriginal = !!(overlay._triggerEl && overlay._triggerEl.tagName === 'VIDEO');
+      const syncTime = (isOriginal && vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
       const applyInlineVideoSync = (targetVideo) => {
         if (!targetVideo || !targetVideo.isConnected || syncTime === null) return;
         try {
@@ -20654,7 +20793,8 @@ body::after {
       onReady: syncFullscreenMedia,
       onError: syncFullscreenMedia,
     });
-    mediaEl.src = src;
+    const convert = !!(options && options.convert);
+    if (!convert) mediaEl.src = src;
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -20700,6 +20840,7 @@ body::after {
     overlay.appendChild(mediaEl);
     overlay.appendChild(closeBtn);
     overlay.appendChild(downloadBtn);
+    const stopConversion = convert ? loadConvertedVideo(mediaEl, src) : null;
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
     if (!isVideo) setupFullscreenPhotoNav(overlay);
     overlay.appendChild(focusEndSentinel);
@@ -20753,6 +20894,7 @@ body::after {
         shouldSkipVideoToggle.cleanup();
       }
       if (imageZoom) imageZoom.cleanup();
+      if (stopConversion) stopConversion();
     };
     document.body.appendChild(overlay);
     syncFullscreenPhotoNav();
@@ -21460,7 +21602,181 @@ body::after {
     });
   }
 
+  const SIDEBAR_DEFAULT_WIDTH = 390;
+  const SIDEBAR_MIN_WIDTH = 260;
+  const SIDEBAR_MAX_WIDTH = 560;
+  const SIDEBAR_WIDTH_STORAGE_KEY = 'openmessage:sidebar-width';
+  let activeSidebarResize = null;
+
+  function maxSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, halfViewport));
+  }
+
+  function defaultSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_DEFAULT_WIDTH, halfViewport));
+  }
+
+  function clampSidebarWidth(width) {
+    const numeric = Number(width);
+    if (!Number.isFinite(numeric)) return defaultSidebarWidth();
+    return Math.round(Math.min(maxSidebarWidth(), Math.max(SIDEBAR_MIN_WIDTH, numeric)));
+  }
+
+  function readStoredSidebarWidth() {
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      if (raw === null || raw.trim() === '') return null;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStoredSidebarWidth(width) {
+    try {
+      if (width === null) {
+        window.localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
+      }
+    } catch {}
+  }
+
+  function applySidebarWidth(width) {
+    if (!$app) return;
+    if (width === null) {
+      $app.style.removeProperty('--sidebar-width');
+      if ($sidebarResizer) {
+        $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+        $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+        $sidebarResizer.setAttribute('aria-valuenow', String(defaultSidebarWidth()));
+      }
+      return;
+    }
+    const clamped = clampSidebarWidth(width);
+    $app.style.setProperty('--sidebar-width', `${clamped}px`);
+    if ($sidebarResizer) {
+      $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+      $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+      $sidebarResizer.setAttribute('aria-valuenow', String(clamped));
+    }
+  }
+
+  function resetSidebarWidth() {
+    writeStoredSidebarWidth(null);
+    applySidebarWidth(null);
+  }
+
+  function initSidebarResizer() {
+    const stored = readStoredSidebarWidth();
+    applySidebarWidth(stored);
+
+    window.addEventListener('resize', () => {
+      if (activeSidebarResize) return;
+      const currentStored = readStoredSidebarWidth();
+      applySidebarWidth(currentStored);
+    });
+
+    if (!$sidebarResizer || !$sidebar) return;
+
+    const finishResize = (persist) => {
+      if (!activeSidebarResize) return;
+      const { pointerId, currentWidth, moved } = activeSidebarResize;
+      activeSidebarResize = null;
+      document.body.classList.remove('sidebar-resizing');
+      try {
+        if ($sidebarResizer.hasPointerCapture(pointerId)) {
+          $sidebarResizer.releasePointerCapture(pointerId);
+        }
+      } catch {}
+      if (persist) {
+        if (moved && Number.isFinite(currentWidth)) {
+          writeStoredSidebarWidth(currentWidth);
+        }
+      } else {
+        applySidebarWidth(readStoredSidebarWidth());
+      }
+    };
+
+    $sidebarResizer.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      e.preventDefault();
+      const startWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
+      activeSidebarResize = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startWidth,
+        currentWidth: clampSidebarWidth(startWidth),
+        moved: false,
+      };
+      document.body.classList.add('sidebar-resizing');
+      try {
+        $sidebarResizer.setPointerCapture(e.pointerId);
+      } catch {}
+    });
+
+    $sidebarResizer.addEventListener('pointermove', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      const nextWidth = clampSidebarWidth(activeSidebarResize.startWidth + (e.clientX - activeSidebarResize.startX));
+      if (nextWidth !== activeSidebarResize.currentWidth) {
+        activeSidebarResize.moved = true;
+      }
+      activeSidebarResize.currentWidth = nextWidth;
+      applySidebarWidth(nextWidth);
+    });
+
+    $sidebarResizer.addEventListener('pointerup', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(true);
+    });
+
+    $sidebarResizer.addEventListener('pointercancel', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('lostpointercapture', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      finishResize(false);
+      resetSidebarWidth();
+    });
+
+    $sidebarResizer.addEventListener('keydown', (e) => {
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      const currentWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
+      let nextWidth = null;
+      if (e.key === 'ArrowLeft') {
+        nextWidth = clampSidebarWidth(currentWidth - 16);
+      } else if (e.key === 'ArrowRight') {
+        nextWidth = clampSidebarWidth(currentWidth + 16);
+      } else if (e.key === 'Home') {
+        nextWidth = SIDEBAR_MIN_WIDTH;
+      } else if (e.key === 'End') {
+        nextWidth = maxSidebarWidth();
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        resetSidebarWidth();
+        return;
+      }
+      if (nextWidth !== null) {
+        e.preventDefault();
+        applySidebarWidth(nextWidth);
+        writeStoredSidebarWidth(nextWidth);
+      }
+    });
+  }
+
   // ─── Init ───
+  initSidebarResizer();
   registerServiceWorker();
   syncReadReceiptsButton();
   syncNotificationButton();
