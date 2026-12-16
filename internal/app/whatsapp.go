@@ -1,8 +1,13 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"time"
 
+	"go.mau.fi/whatsmeow"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -18,8 +23,13 @@ func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 	bridge, err := whatsapplive.New(a.WhatsAppSessionPath, a.Store, a.Logger, whatsapplive.Callbacks{
 		OnConversationsChange: a.emitConversationsChange,
 		OnIncomingMessage:     a.OnIncomingMessage,
-		OnMessagesChange:      a.emitMessagesChange,
-		OnConnectionError:     a.reportWhatsAppLifecycleError,
+		OnReadReceiptCandidate: func(c bridge.ReadReceiptCandidate) {
+			if a.OnReadReceiptCandidate != nil {
+				a.OnReadReceiptCandidate(c)
+			}
+		},
+		OnMessagesChange:  a.emitMessagesChange,
+		OnConnectionError: a.reportWhatsAppLifecycleError,
 		OnStatusChange: func() {
 			if a.OnWhatsAppStatusChange != nil {
 				a.OnWhatsAppStatusChange()
@@ -123,11 +133,15 @@ func (a *App) SendWhatsAppText(conversationID, body, replyToID string) (*db.Mess
 }
 
 func (a *App) SendWhatsAppMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	return a.SendWhatsAppMediaContext(context.Background(), conversationID, data, filename, mime, caption, replyToID)
+}
+
+func (a *App) SendWhatsAppMediaContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
 		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
-	return bridge.SendMedia(conversationID, data, filename, mime, caption, replyToID)
+	return bridge.SendMediaContext(ctx, conversationID, data, filename, mime, caption, replyToID)
 }
 
 func (a *App) SendWhatsAppReaction(conversationID, messageID, emoji, action string) error {
@@ -136,6 +150,14 @@ func (a *App) SendWhatsAppReaction(conversationID, messageID, emoji, action stri
 		return fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
 	return bridge.SendReaction(conversationID, messageID, emoji, action)
+}
+
+func (a *App) EditWhatsAppMessage(conversationID, messageID, body string) (*db.Message, error) {
+	bridge, err := a.ensureWhatsApp()
+	if err != nil {
+		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+	}
+	return bridge.EditMessage(conversationID, messageID, body)
 }
 
 func (a *App) LeaveWhatsAppGroup(conversationID string) error {
@@ -163,4 +185,23 @@ func (a *App) WhatsAppAvatar(conversationID string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
 	return bridge.ProfilePhoto(conversationID)
+}
+
+// SendWhatsAppReadReceiptWithClient dispatches a WhatsApp read receipt strictly
+// through the client that received the message, only if it is still current.
+func (a *App) SendWhatsAppReadReceiptWithClient(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	bridge := a.GetWhatsApp()
+	if bridge == nil {
+		return whatsapplive.ErrReadReceiptClientChanged
+	}
+	waClient, ok := client.(*whatsmeow.Client)
+	if !ok || waClient == nil {
+		return whatsapplive.ErrReadReceiptClientChanged
+	}
+	return bridge.MarkReadWithClient(ctx, waClient, conversationID, messageIDs, senderID, readAt)
 }

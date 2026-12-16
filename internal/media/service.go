@@ -20,7 +20,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const failureRecordTimeout = 5 * time.Second
+const (
+	failureRecordTimeout = 5 * time.Second
+	mediaDownloadTimeout = 5 * time.Minute
+)
 
 // NotReadyGrace is how long after an attachment's row is created its
 // transport may go on naming no media (bridge.ErrMediaNotReady) before a
@@ -167,9 +170,25 @@ func (s *Service) Resolve(ctx context.Context, command DownloadCommand) (Descrip
 	}
 
 	key := row.MessageID + "\x00" + strconv.FormatInt(row.Ordinal, 10)
-	_, err, _ = s.group.Do(key, func() (any, error) {
-		return s.download(ctx, row)
+	if err := ctx.Err(); err != nil {
+		return Descriptor{}, err
+	}
+	// Detach the shared download from any single HTTP caller's cancelable
+	// context so an aborted Range/HEAD probe does not cancel a peer request
+	// coalesced onto the same singleflight download, while still returning
+	// immediately when the caller itself cancels.
+	downloadBase := context.WithoutCancel(ctx)
+	ch := s.group.DoChan(key, func() (any, error) {
+		downloadCtx, cancel := context.WithTimeout(downloadBase, mediaDownloadTimeout)
+		defer cancel()
+		return s.download(downloadCtx, row)
 	})
+	select {
+	case <-ctx.Done():
+		return Descriptor{}, ctx.Err()
+	case res := <-ch:
+		err = res.Err
+	}
 	if err != nil {
 		return Descriptor{}, err
 	}
@@ -322,18 +341,11 @@ func (s *Service) descriptorForRow(row sqlite.MessageAttachment) (Descriptor, er
 		return Descriptor{}, fmt.Errorf("describe media: close blob: %w", closeErr)
 	}
 
-	resolvedMIME := normalizeMIME(firstNonEmpty(row.MIME, ref.MIME, "application/octet-stream"))
-	if resolvedMIME == "" {
-		resolvedMIME = "application/octet-stream"
-	}
-	disposition := ServingDisposition(resolvedMIME, sniff)
-	if disposition == DispositionForcedDownload {
-		resolvedMIME = "application/octet-stream"
-	}
+	resolvedMIME, disposition := ResolveServing(firstNonEmpty(row.MIME, ref.MIME, "application/octet-stream"), sniff)
 	return Descriptor{
 		Ref:         ref,
 		MIME:        resolvedMIME,
-		Filename:    sanitizeMediaFilename(row.Filename),
+		Filename:    SanitizeFilename(row.Filename),
 		Size:        ref.Size,
 		Disposition: disposition,
 	}, nil
@@ -344,6 +356,9 @@ func (s *Service) recordFailure(
 	row sqlite.MessageAttachment,
 	failure error,
 ) error {
+	if errors.Is(failure, context.Canceled) {
+		return failure
+	}
 	if row.LastError != nil && strings.HasPrefix(*row.LastError, sqlite.ReceiveAttachmentErrorPrefix) {
 		// A transient failure (the transport offline, say) says nothing new
 		// about this attachment; keep the transport's receive-time report.

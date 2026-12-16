@@ -52,6 +52,7 @@ type legacyMessage struct {
 	Transcript      string
 	TranscribedAtMS int64
 	TranscriptModel string
+	Edited          bool
 }
 
 type legacyContact struct {
@@ -244,6 +245,15 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		return fmt.Errorf("read conversations: %w", err)
 	}
 
+	msgCols, err := legacyTableColumns(ctx, database, "messages")
+	if err != nil {
+		return fmt.Errorf("inspect messages columns: %w", err)
+	}
+	editedExpr := "0"
+	if msgCols["edited"] {
+		editedExpr = "COALESCE(edited, 0)"
+	}
+
 	// COALESCE every scanned column: a real legacy store can carry NULLs in
 	// columns the clean-slate schema treats as non-null (observed: SMS rows with
 	// a NULL message_id), and scanning NULL into a Go string/int fails outright.
@@ -256,7 +266,8 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(mentions_me, 0), COALESCE(media_id, ''), COALESCE(mime_type, ''),
 		       COALESCE(decryption_key, ''), COALESCE(reactions, ''), COALESCE(reply_to_id, ''),
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
-		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, '')
+		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
+		       `+editedExpr+`
 		FROM messages
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
@@ -270,7 +281,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 			&row.Body, &row.TimestampMS, &row.Status, &row.IsFromMe, &row.MentionsMe,
 			&row.MediaID, &row.MIME, &row.DecryptionKey, &row.Reactions, &row.ReplyToID,
 			&row.Platform, &row.SourceID, &row.Transcript, &row.TranscribedAtMS,
-			&row.TranscriptModel,
+			&row.TranscriptModel, &row.Edited,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan message: %w", err)
@@ -481,6 +492,28 @@ func validateLegacyRelationships(dataset *legacyDataset) error {
 	return nil
 }
 
+func legacyTableColumns(ctx context.Context, database *sql.DB, table string) (map[string]bool, error) {
+	rows, err := database.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return nil, err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, primaryKey int64
+		var name, dataType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		columns[name] = true
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, err
+	}
+	return columns, nil
+}
+
 func validateLegacySchema(ctx context.Context, database *sql.DB) error {
 	tables := make([]string, 0, len(requiredLegacyColumns))
 	for table := range requiredLegacyColumns {
@@ -488,22 +521,8 @@ func validateLegacySchema(ctx context.Context, database *sql.DB) error {
 	}
 	sort.Strings(tables)
 	for _, table := range tables {
-		rows, err := database.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		columns, err := legacyTableColumns(ctx, database, table)
 		if err != nil {
-			return fmt.Errorf("inspect legacy table %s: %w", table, err)
-		}
-		columns := map[string]bool{}
-		for rows.Next() {
-			var cid, notNull, primaryKey int64
-			var name, dataType string
-			var defaultValue any
-			if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
-				rows.Close()
-				return fmt.Errorf("inspect legacy table %s: %w", table, err)
-			}
-			columns[name] = true
-		}
-		if err := closeRows(rows); err != nil {
 			return fmt.Errorf("inspect legacy table %s: %w", table, err)
 		}
 		if len(columns) == 0 {

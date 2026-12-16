@@ -93,18 +93,24 @@ func NewLinkPreviewService(logger zerolog.Logger) *LinkPreviewService {
 // verifies against the original hostname (the transport sets ServerName from
 // the request URL, not the dialed address).
 func (s *LinkPreviewService) guardedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialGuardedAddress(ctx, network, addr, s.allowPrivateHosts, ErrBlockedLinkPreviewURL)
+}
+
+// dialGuardedAddress resolves addr once, rejects private/loopback/link-local
+// addresses unless allowPrivate is true, and dials the validated IP directly.
+func dialGuardedAddress(ctx context.Context, network, addr string, allowPrivate bool, blockedErr error) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("resolve preview host: %w", err)
+		return nil, fmt.Errorf("resolve host: %w", err)
 	}
-	if !s.allowPrivateHosts {
+	if !allowPrivate {
 		for _, ip := range ips {
 			if isPrivatePreviewIP(ip.IP) {
-				return nil, ErrBlockedLinkPreviewURL
+				return nil, blockedErr
 			}
 		}
 	}
@@ -118,7 +124,7 @@ func (s *LinkPreviewService) guardedDialContext(ctx context.Context, network, ad
 		lastErr = err
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("no addresses for preview host %q", host)
+		lastErr = fmt.Errorf("no addresses for host %q", host)
 	}
 	return nil, lastErr
 }

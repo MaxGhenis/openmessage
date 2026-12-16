@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -78,17 +79,8 @@ type repairHealHarness struct {
 func newRepairHealHarness(t *testing.T) *repairHealHarness {
 	t.Helper()
 	h := &repairHealHarness{
-		host:          newTestApp(t),
 		repairStarted: make(chan bridge.OpError),
 		repairResult:  make(chan error),
-	}
-	h.adapter = New("google-primary", h.host, func() bool { return true })
-	h.adapter.newClient = func() (*client.Client, transportClient, error) {
-		transport := &fakeTransport{}
-		h.mu.Lock()
-		h.transports = append(h.transports, transport)
-		h.mu.Unlock()
-		return newLegacyClient(t), transport, nil
 	}
 	repairer := bridge.CredentialRepairFunc(func(ctx context.Context, _ string, failure bridge.OpError) error {
 		h.mu.Lock()
@@ -107,15 +99,40 @@ func newRepairHealHarness(t *testing.T) *repairHealHarness {
 			return ctx.Err()
 		}
 	})
+	return initRepairHealHarness(t, h, true, time.Hour, time.Hour, nil, repairer)
+}
+
+func initRepairHealHarness(
+	t *testing.T,
+	h *repairHealHarness,
+	canRepair bool,
+	probeEvery, livenessTimeout time.Duration,
+	probeFn func(context.Context) error,
+	repairer bridge.CredentialRepairer,
+) *repairHealHarness {
+	t.Helper()
+	h.host = newTestApp(t)
+	h.adapter = New("google-primary", h.host, func() bool { return canRepair })
+	h.adapter.newClient = func() (*client.Client, transportClient, error) {
+		transport := &fakeTransport{probeFn: probeFn}
+		h.mu.Lock()
+		h.transports = append(h.transports, transport)
+		h.mu.Unlock()
+		return newLegacyClient(t), transport, nil
+	}
+	var opts []bridge.SupervisorOption
+	if repairer != nil {
+		opts = append(opts, bridge.WithCredentialRepairer(repairer))
+	}
 	supervisor, err := bridge.NewSupervisor(
 		"google-primary",
 		bridge.PlatformGoogle,
 		h.adapter,
 		bridge.Policy{
 			ConnectTimeout:     repairHealTimeout,
-			ProbeEvery:         time.Hour,
+			ProbeEvery:         probeEvery,
 			ProbeTimeout:       time.Second,
-			LivenessTimeout:    time.Hour,
+			LivenessTimeout:    livenessTimeout,
 			MinBackoff:         time.Millisecond,
 			MaxBackoff:         20 * time.Millisecond,
 			MaxSameFingerprint: 5,
@@ -123,12 +140,22 @@ func newRepairHealHarness(t *testing.T) *repairHealHarness {
 		},
 		repairHealClock{},
 		&repairHealRandom{r: rand.New(rand.NewSource(1022))},
-		bridge.WithCredentialRepairer(repairer),
+		opts...,
 	)
 	if err != nil {
 		t.Fatalf("NewSupervisor() error = %v", err)
 	}
 	h.supervisor = supervisor
+	h.host.SetGoogleSupervisorStatus(func() (app.GoogleSupervisorStatus, bool) {
+		snap := supervisor.Snapshot()
+		return app.GoogleSupervisorStatus{
+			State:            string(snap.State),
+			Generation:       uint64(snap.Generation),
+			ErrorClass:       string(snap.ErrorClass),
+			ErrorFingerprint: snap.ErrorFingerprint,
+			BlockReason:      snap.BlockReason,
+		}, true
+	})
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), repairHealTimeout)
 		defer cancel()
@@ -276,4 +303,150 @@ func (r *repairHealRandom) Int63n(n int64) int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.r.Int63n(n)
+}
+
+func (h *repairHealHarness) startUntil(t *testing.T, ready <-chan struct{}) *fakeTransport {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), repairHealTimeout)
+	defer cancel()
+	if err := h.supervisor.Start(ctx, bridge.StartRequest{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	transport := h.awaitTransport(t, 0)
+	transport.emit(&gmproto.Conversation{ConversationID: "ready"})
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-time.After(repairHealTimeout):
+			t.Fatalf("scheduled probe never started; %+v", h.supervisor.Snapshot())
+		}
+	} else {
+		h.awaitState(t, "online", func(s bridge.Snapshot) bool { return s.State == bridge.StateOnline })
+	}
+	return transport
+}
+
+func (h *repairHealHarness) awaitBlocked(t *testing.T) bridge.Snapshot {
+	t.Helper()
+	deadline := time.Now().Add(repairHealTimeout)
+	for {
+		snap := h.supervisor.Snapshot()
+		if snap.State == bridge.StateBlocked {
+			return snap
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for blocked; last snapshot %+v", snap)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestScheduledProbe401DoesNotBeatGaiaLoggedOutToRepair(t *testing.T) {
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	var repairs int32
+	var mu sync.Mutex
+	h := initRepairHealHarness(
+		t,
+		&repairHealHarness{},
+		true,
+		5*time.Millisecond,
+		5*time.Millisecond,
+		func(context.Context) error {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			<-releaseProbe
+			return errors.New("HTTP 401: invalid authentication credentials")
+		},
+		bridge.CredentialRepairFunc(func(context.Context, string, bridge.OpError) error {
+			mu.Lock()
+			repairs++
+			mu.Unlock()
+			return nil
+		}),
+	)
+
+	transport := h.startUntil(t, probeStarted)
+	// Emit server-side logout while the probe is in flight, then let the
+	// probe return HTTP 401.
+	transport.emit(&events.GaiaLoggedOut{})
+	close(releaseProbe)
+
+	snap := h.awaitBlocked(t)
+	if snap.ErrorClass != bridge.FailureReauthRequired || snap.ErrorFingerprint != "google_gaia_logged_out" {
+		t.Fatalf("blocked snapshot = %+v, want reauth_required/google_gaia_logged_out", snap)
+	}
+	mu.Lock()
+	gotRepairs := repairs
+	mu.Unlock()
+	if gotRepairs != 0 {
+		t.Fatalf("repair attempts = %d, want 0", gotRepairs)
+	}
+	status := h.host.GoogleStatus()
+	if status.Paired || !status.NeedsPairing || status.NeedsRepair || status.AuthExpired {
+		t.Fatalf("status after logout = %+v, want unpaired + needs_pairing only", status)
+	}
+}
+
+func TestExpiredAuthWithoutRepairDoesNotPromiseRefresh(t *testing.T) {
+	for _, scheduledProbe := range []bool{false, true} {
+		name := "ping 401"
+		probeEvery, livenessTimeout := time.Hour, time.Hour
+		if scheduledProbe {
+			name = "scheduled probe 401"
+			probeEvery, livenessTimeout = 5*time.Millisecond, 5*time.Millisecond
+		}
+		t.Run(name, func(t *testing.T) {
+			probeStarted := make(chan struct{}, 1)
+			releaseProbe := make(chan struct{})
+			h := initRepairHealHarness(
+				t,
+				&repairHealHarness{},
+				false,
+				probeEvery,
+				livenessTimeout,
+				func(ctx context.Context) error {
+					select {
+					case probeStarted <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseProbe:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return errors.New("HTTP 401: invalid authentication credentials")
+				},
+				nil,
+			)
+			var ready <-chan struct{}
+			if scheduledProbe {
+				ready = probeStarted
+			}
+			transport := h.startUntil(t, ready)
+			if scheduledProbe {
+				close(releaseProbe)
+			} else {
+				transport.emit(&events.PingFailed{
+					ErrorCount: 1,
+					Error:      errors.New("HTTP 401: invalid authentication credentials"),
+				})
+			}
+
+			h.awaitBlocked(t)
+			status := h.host.GoogleStatus()
+			if !status.NeedsRepair || status.Reconnecting || status.AuthExpired {
+				t.Fatalf("status = %+v, want needs_repair=true, reconnecting=false, auth_expired=false", status)
+			}
+			if strings.Contains(strings.ToLower(status.LastError), "refreshing") ||
+				strings.Contains(strings.ToLower(status.LastError), "reconnecting") {
+				t.Fatalf("LastError = %q promised refresh/reconnect despite no automatic refresh", status.LastError)
+			}
+			if !strings.Contains(status.LastError, "session cookie expired") {
+				t.Fatalf("LastError = %q, want expired-session guidance", status.LastError)
+			}
+		})
+	}
 }

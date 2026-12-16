@@ -1,4 +1,23 @@
 // Package sqlite provides the clean-slate OpenMessage SQLite store.
+//
+// No write moves updated_at_ms backward on the tables whose CHECK requires
+// updated_at_ms >= created_at_ms (accounts, devices, identities, people,
+// conversations, messages, outbox, message_attachments, reactions). An UPDATE
+// sets MAX(updated_at_ms, now) and an upsert sets
+// MAX(<table>.updated_at_ms, excluded.updated_at_ms). A writer's time can
+// predate the row it changes: it read the clock before a concurrent insert
+// committed, or the wall clock stepped back. A plain now would then fail the
+// CHECK. If a correct clock set the stored value, MAX also keeps the better
+// time, since the write commits after the one that set it. If a clock that ran
+// ahead set it, MAX keeps it until the local clock passes it, and
+// updated_at_ms runs ahead of the true time by no more than that clock's lead.
+//
+// An upsert also binds the row it would insert with updated_at_ms no lower
+// than that row's created_at_ms. SQLite checks the CHECK on that row before it
+// resolves the conflict, so the clamp in DO UPDATE never runs for a caller that
+// reads a row, keeps its created_at_ms and stamps updated_at_ms with an earlier
+// clock. The ingest worker does that when a message stamped ahead of the local
+// clock created the conversation (issue #169).
 package sqlite
 
 import (
@@ -13,6 +32,15 @@ import (
 )
 
 const busyTimeoutMS = 5000
+
+// journalSizeLimitBytes caps the WAL file that a checkpoint leaves behind.
+// After a checkpoint SQLite writes its WAL from the start again but never
+// shrinks the file, so without a limit the file keeps the largest size it
+// ever reached for as long as any process keeps the store open. Once a
+// checkpoint has copied every frame back and no reader still needs them, the
+// next write starts the WAL over, and with this limit set its commit
+// truncates the file to the limit (or to that one transaction, if larger).
+const journalSizeLimitBytes = 64 << 20
 
 var openMu sync.Mutex
 
@@ -65,6 +93,27 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Path returns the filesystem path of the main SQLite database opened by this
+// store, or "" for an in-memory database.
+func (s *Store) Path() string {
+	if s == nil || s.db == nil {
+		return ""
+	}
+	rows, err := s.db.QueryContext(context.Background(), `PRAGMA database_list`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err == nil && name == "main" {
+			return file
+		}
+	}
+	return ""
+}
+
 // StoreInstanceID returns the stable identifier assigned when the store was
 // first initialized.
 func (s *Store) StoreInstanceID() (string, error) {
@@ -88,6 +137,7 @@ func storeDSN(path string) string {
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS))
 	query.Add("_pragma", "foreign_keys(ON)")
 	query.Add("_pragma", "synchronous(NORMAL)")
+	query.Add("_pragma", fmt.Sprintf("journal_size_limit(%d)", journalSizeLimitBytes))
 	// modernc.org/sqlite maps this to BEGIN IMMEDIATE for writable
 	// database/sql transactions. Migration state is therefore rechecked only
 	// after acquiring SQLite's write reservation.
@@ -136,6 +186,7 @@ func verifyConnectionPragmas(ctx context.Context, db *sql.DB) error {
 		{pragma: "foreign_keys", want: 1},
 		{pragma: "busy_timeout", want: busyTimeoutMS},
 		{pragma: "synchronous", want: 1}, // NORMAL
+		{pragma: "journal_size_limit", want: journalSizeLimitBytes},
 	}
 	for _, check := range checks {
 		var got int

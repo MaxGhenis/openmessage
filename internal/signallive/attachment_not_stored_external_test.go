@@ -6,11 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -62,41 +63,46 @@ func notStoredReceiveOutput() []byte {
 	}, "\n"))
 }
 
-// notStoredSignalCLI stands in for signal-cli after that receive: its store
-// has the PNG but not the HTML file, so getAttachment for the HTML fails the
-// way signal-cli 0.14.9 does.
+// notStoredSignalCLI stands in for signal-cli's daemon after that receive: its
+// store has the PNG but not the HTML file, so getAttachment for the HTML fails
+// the way signal-cli 0.14.9+ does.
 type notStoredSignalCLI struct {
 	mu             sync.Mutex
-	getAttachments [][]string
+	getAttachments []map[string]any
 }
 
 func installNotStoredSignalCLI(t *testing.T, stored map[string][]byte) *notStoredSignalCLI {
 	t.Helper()
 	cli := &notStoredSignalCLI{}
-	restore := signallive.SetRunSignalCLIForTest(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	restore := signallive.SetSignalRPCForTest(func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		cli.mu.Lock()
 		defer cli.mu.Unlock()
-		switch {
-		case slices.Contains(args, "getAttachment"):
-			cli.getAttachments = append(cli.getAttachments, slices.Clone(args))
-			id := args[slices.Index(args, "--id")+1]
+		switch method {
+		case "getAttachment":
+			cli.getAttachments = append(cli.getAttachments, maps.Clone(params))
+			id, _ := params["id"].(string)
 			if data, ok := stored[id]; ok {
-				return []byte(base64.StdEncoding.EncodeToString(data)), nil
+				raw, _ := json.Marshal(map[string]string{"data": base64.StdEncoding.EncodeToString(data)})
+				return raw, nil
 			}
-			return []byte("Could not find attachment with ID: " + id + "\n"), errors.New("exit status 1")
-		case slices.Contains(args, "listContacts"), slices.Contains(args, "listGroups"):
-			return []byte("[]"), nil
+			return nil, errors.New("Could not find attachment with ID: " + id)
+		case "listContacts", "listGroups":
+			return json.RawMessage("[]"), nil
 		}
-		return nil, fmt.Errorf("unexpected signal-cli call %q", args)
+		return nil, fmt.Errorf("unexpected daemon RPC call %q (%#v)", method, params)
 	})
 	t.Cleanup(restore)
 	return cli
 }
 
-func (c *notStoredSignalCLI) calls() [][]string {
+func (c *notStoredSignalCLI) calls() []map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return slices.Clone(c.getAttachments)
+	out := make([]map[string]any, len(c.getAttachments))
+	for i, c := range c.getAttachments {
+		out[i] = maps.Clone(c)
+	}
+	return out
 }
 
 // TestSignalAttachmentSignalCLINeverStoredIsGoneNotTransient reproduces the
@@ -229,9 +235,13 @@ func TestSignalAttachmentSignalCLINeverStoredIsGoneNotTransient(t *testing.T) {
 		}
 	}
 	// Only the first request asks signal-cli; the second answers from the row.
-	wantArgv := []string{"-a", quoteDiffAccount, "getAttachment", "--id", notStoredAttachmentID, "--recipient", notStoredSender}
-	if calls := cli.calls(); len(calls) != 1 || !slices.Equal(calls[0], wantArgv) {
-		t.Fatalf("getAttachment calls = %q, want exactly one %q", calls, wantArgv)
+	wantParams := map[string]any{
+		"account":   quoteDiffAccount,
+		"id":        notStoredAttachmentID,
+		"recipient": notStoredSender,
+	}
+	if calls := cli.calls(); len(calls) != 1 || !maps.Equal(calls[0], wantParams) {
+		t.Fatalf("getAttachment calls = %#v, want exactly one %#v", calls, wantParams)
 	}
 
 	pngDescriptor, err := service.Resolve(context.Background(), media.DownloadCommand{

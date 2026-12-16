@@ -63,7 +63,7 @@ func sendToConversationHandler(a *app.App, v2Options ...*V2Dependencies) server.
 		return structuredResult(map[string]any{
 			"ok":           true,
 			"conversation": conv,
-			"message":      msg,
-		}, fmt.Sprintf("Message sent to %s (%s): %s", conv.Name, conversationID, message)), nil
+			"message":      summarizeSentMessageSummary(msg),
+		}, fmt.Sprintf("Message sent to %s (%s)", conv.Name, conversationID)), nil
 	}
 }

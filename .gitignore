@@ -38,3 +38,5 @@ output/
 /cc.json
 /.tmp-*.sql
 .gitnexus
+__pycache__/
+*.pyc

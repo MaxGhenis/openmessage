@@ -1699,6 +1699,18 @@ func (p *fakePoller) SendTextRequest(conversationID, body string, reply signalli
 	return timestamp, err
 }
 
+func (p *fakePoller) SendEditRequest(conversationID, targetRemoteID, body string, reply signallive.ReplyTarget) (int64, error) {
+	p.mu.Lock()
+	p.textCalls = append(p.textCalls, fakeTextRequest{
+		conversationID: conversationID,
+		body:           body,
+		reply:          reply,
+	})
+	timestamp, err := p.textTimestamp, p.textErr
+	p.mu.Unlock()
+	return timestamp, err
+}
+
 func (p *fakePoller) textCallCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2180,6 +2192,81 @@ func receiveValue[T any](t *testing.T, channel <-chan T, description string) T {
 		t.Fatalf("timed out waiting for %s", description)
 		return zero
 	}
+}
+
+func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
+	poller := &fakePoller{
+		status: signallive.StatusSnapshot{
+			Connected: true,
+			Account:   "+15551230000",
+		},
+		textTimestamp: 1700000005000,
+	}
+	adapter := &Adapter{
+		accountID: "signal-primary",
+		poller:    poller,
+		now:       func() time.Time { return signalAdapterTestEpoch },
+	}
+	if !adapter.DeclaredCapabilities().EditMessage {
+		t.Fatal("DeclaredCapabilities().EditMessage = false, want true")
+	}
+
+	replySentAt := signalAdapterTestEpoch.Add(-30 * time.Minute)
+	res, err := adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			Outgoing: true,
+			SentAt:   signalAdapterTestEpoch.Add(-10 * time.Minute),
+		},
+		ReplyTo: &bridge.MessageRef{
+			RemoteID: "1700000000500",
+			AuthorID: "+15551234567",
+			SentAt:   replySentAt,
+			Text:     "quoted text",
+		},
+		Body: "updated signal text",
+	})
+	if err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+	if res.RemoteMessageID != "1700000001000" {
+		t.Fatalf("RemoteMessageID = %q, want 1700000001000", res.RemoteMessageID)
+	}
+	req := poller.lastTextRequest()
+	if req.body != "updated signal text" {
+		t.Fatalf("forwarded body = %q", req.body)
+	}
+	if req.reply.RemoteID != "1700000000500" || req.reply.AuthorID != "+15551234567" || !req.reply.SentAt.Equal(replySentAt) || req.reply.Text != "quoted text" {
+		t.Fatalf("forwarded reply = %+v, want full v2 quote metadata", req.reply)
+	}
+
+	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			Outgoing: true,
+			SentAt:   signalAdapterTestEpoch.Add(-25 * time.Hour),
+		},
+		Body: "expired",
+	})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_window_expired")
+
+	poller.textErr = signallive.ErrReplyTargetNotFound
+	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			Outgoing: true,
+			SentAt:   signalAdapterTestEpoch.Add(-10 * time.Minute),
+		},
+		ReplyTo: &bridge.MessageRef{RemoteID: "1700000000500"},
+		Body:    "missing quote",
+	})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_reply_target_missing")
 }
 
 var (

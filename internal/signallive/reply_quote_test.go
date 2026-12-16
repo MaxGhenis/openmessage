@@ -2,11 +2,14 @@ package signallive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,7 +252,9 @@ func TestLegacyQuoteLookupMatchesPreChangeImplementation(t *testing.T) {
 		logger:       zerolog.Nop(),
 		contactByACI: map[string]string{aci: "+15557654321"},
 	}
-	stubSignalCLIForQuoteTest(t)
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("signal daemon is not available in this test")
+	})
 
 	senders := []string{"", " ", replyQuoteTestAccount, "+15551234567", " +15551234567 ", aci, "11111111-2222-3333-4444-555555555555"}
 	bodies := []string{"", "  ", "quoted", "  padded quote  "}
@@ -377,13 +382,13 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 		logger:       zerolog.Nop(),
 		contactByACI: map[string]string{aci: "+15557654321"},
 	}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{}, args...)
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
 		return success, nil
-	}
+	})
 
 	ownSend := ReplyTarget{
 		RemoteID: "1700000000555",
@@ -393,15 +398,16 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 	if _, err := bridge.SendTextRequest("signal:+15551234567", "replying to myself", ownSend); err != nil {
 		t.Fatalf("SendTextRequest(own send): %v", err)
 	}
-	wantText := []string{
-		"--output=json", "-a", replyQuoteTestAccount, "send", "-m", "replying to myself",
-		"--quote-timestamp", "1700000000555",
-		"--quote-author", replyQuoteTestAccount,
-		"--quote-message", "sent through the v2 outbox",
-		"+15551234567",
+	wantText := map[string]any{
+		"account":        replyQuoteTestAccount,
+		"message":        "replying to myself",
+		"quoteTimestamp": int64(1700000000555),
+		"quoteAuthor":    replyQuoteTestAccount,
+		"quoteMessage":   "sent through the v2 outbox",
+		"recipients":     []string{"+15551234567"},
 	}
-	if !slices.Equal(captured, wantText) {
-		t.Fatalf("text args = %q, want %q", captured, wantText)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantText) {
+		t.Fatalf("text RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantText)
 	}
 
 	incoming := ReplyTarget{
@@ -422,18 +428,20 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 	); err != nil {
 		t.Fatalf("SendMediaRequest(incoming): %v", err)
 	}
-	if len(captured) < 2 || !strings.HasPrefix(captured[4], "--attachment=") {
-		t.Fatalf("media args = %q, want an attachment argument", captured)
+	attachments, _ := capturedParams["attachments"].([]string)
+	if len(attachments) != 1 || attachments[0] == "" {
+		t.Fatalf("media RPC params = %#v, want an attachment path", capturedParams)
 	}
-	wantMedia := []string{
-		"--output=json", "-a", replyQuoteTestAccount, "send", captured[4],
-		"--quote-timestamp", "1700000000123",
-		"--quote-author", "+15557654321",
-		"--quote-message", "[Photo]",
-		"--group-id", "group-id",
+	wantMedia := map[string]any{
+		"account":        replyQuoteTestAccount,
+		"attachments":    []string{attachments[0]},
+		"quoteTimestamp": int64(1700000000123),
+		"quoteAuthor":    "+15557654321",
+		"quoteMessage":   "[Photo]",
+		"groupId":        "group-id",
 	}
-	if !slices.Equal(captured, wantMedia) {
-		t.Fatalf("media args = %q, want %q", captured, wantMedia)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantMedia) {
+		t.Fatalf("media RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantMedia)
 	}
 }
 
@@ -446,17 +454,6 @@ func errorText(err error) string {
 		return ""
 	}
 	return err.Error()
-}
-
-// stubSignalCLIForQuoteTest keeps resolveContactAddress's contact refresh
-// from launching a real signal-cli.
-func stubSignalCLIForQuoteTest(t *testing.T) {
-	t.Helper()
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return nil, errors.New("signal-cli is not available in this test")
-	}
 }
 
 // preChangeLegacyQuoteArgs is signalQuoteArgs's row-to-arguments logic as it
@@ -511,5 +508,105 @@ func TestReplyQuoteArgsFailsWhenTheLegacyLookupFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "look up Signal reply target") {
 		t.Fatalf("error = %v, want the lookup failure named", err)
+	}
+}
+
+func TestLegacyQuoteTargetsNumericSignalIDTimestamp(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	// Outgoing row with mismatched confirmation time U (1700000005999) and numeric ID T (1700000000123).
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: "signal:+15551234567",
+		Body:           "v2 outgoing",
+		TimestampMS:    1_700_000_005_999,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000000123",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(outgoing): %v", err)
+	}
+	// Incoming row with numeric ID must still use its stored TimestampMS and SenderNumber.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000001000",
+		ConversationID: "signal:+15551234567",
+		SenderNumber:   "+15551234567",
+		Body:           "incoming",
+		TimestampMS:    1_700_000_000_456,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(incoming): %v", err)
+	}
+
+	bridge := &Bridge{account: replyQuoteTestAccount, connected: true, store: store, logger: zerolog.Nop()}
+	gotOut, err := bridge.signalQuoteArgs("signal:1700000000123", replyQuoteTestAccount)
+	if want := quoteArgs("1700000000123", replyQuoteTestAccount, "v2 outgoing"); err != nil || !slices.Equal(gotOut, want) {
+		t.Fatalf("signalQuoteArgs(outgoing signal:<T>) = %q, %v; want %q", gotOut, err, want)
+	}
+	gotDescribed, err := bridge.replyQuoteArgs(ReplyTarget{
+		RemoteID: "signal:1700000000123",
+		SentAt:   time.UnixMilli(1_700_000_005_999),
+	}, replyQuoteTestAccount)
+	if want := quoteArgs("1700000000123", replyQuoteTestAccount, "v2 outgoing"); err != nil || !slices.Equal(gotDescribed, want) {
+		t.Fatalf("replyQuoteArgs(outgoing signal:<T>) = %q, %v; want %q", gotDescribed, err, want)
+	}
+
+	gotIn, err := bridge.signalQuoteArgs("signal:1700000001000", replyQuoteTestAccount)
+	if want := quoteArgs("1700000000456", "+15551234567", "incoming"); err != nil || !slices.Equal(gotIn, want) {
+		t.Fatalf("signalQuoteArgs(incoming) = %q, %v; want %q", gotIn, err, want)
+	}
+}
+
+func TestLegacySignalOutgoingTimestampNeedsAnExactNumericID(t *testing.T) {
+	tests := []struct {
+		id     string
+		fromMe bool
+		want   int64
+		ok     bool
+	}{
+		{"signal:1700000000123", true, 1700000000123, true},
+		{" signal:1700000000123 ", true, 1700000000123, true},
+		{"signal: 1700000000123", true, 0, false},
+		{"signal:1700000000123 x", true, 0, false},
+		{"signal:local:abc", true, 0, false},
+		{"signal:0", true, 0, false},
+		{"signal:1700000000123", false, 0, false},
+	}
+	for _, tt := range tests {
+		got, _, ok := legacySignalOutgoingTimestamp(&db.Message{MessageID: tt.id, IsFromMe: tt.fromMe})
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("legacySignalOutgoingTimestamp(%q, fromMe=%v) = %d, %v; want %d, %v", tt.id, tt.fromMe, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+// TestLegacyQuoteOfZeroTimeNumericRowFailsAsOnMain keeps main's rule that a
+// legacy row with no stored time can't be quoted, even when its ID carries T.
+func TestLegacyQuoteOfZeroTimeNumericRowFailsAsOnMain(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000123",
+		ConversationID: "signal:+15551234567",
+		Body:           "stored with no time",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000000123",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	bridge := &Bridge{account: replyQuoteTestAccount, connected: true, store: store, logger: zerolog.Nop()}
+	got, err := bridge.signalQuoteArgs("signal:1700000000123", replyQuoteTestAccount)
+	if err == nil || !strings.Contains(err.Error(), "timestamp is unavailable") {
+		t.Fatalf("signalQuoteArgs() = %q, %v; want the missing timestamp named", got, err)
 	}
 }

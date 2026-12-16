@@ -1,10 +1,14 @@
 package client
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +16,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"github.com/maxghenis/openmessage/internal/db"
 )
@@ -229,7 +234,7 @@ func TestHandleRecoveryEvents_TriggerRealtimeGapCallback(t *testing.T) {
 func TestMaybePersistRotatedCookies(t *testing.T) {
 	authData := libgm.NewAuthData()
 	authData.SetCookies(map[string]string{"SID": "initial"})
-	gmClient := libgm.NewClient(authData, nil, zerolog.Nop())
+	gmClient := libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{})
 	now := time.Date(2026, time.July, 20, 12, 0, 0, 0, time.UTC)
 	sessionPath := filepath.Join(t.TempDir(), "session.json")
 	handler := &EventHandler{
@@ -300,6 +305,163 @@ func TestMaybePersistRotatedCookies(t *testing.T) {
 	}
 }
 
+// Both saves read the cookies through SessionData, which takes libgm's cookie
+// lock itself. Holding that lock around the call hangs the event handler as
+// soon as a response is waiting to write new cookies.
+func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event any
+	}{
+		{"token refresh", &events.AuthTokenRefreshed{}},
+		{"rotated cookies", &events.ListenRecovered{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authData := libgm.NewAuthData()
+			authData.SetCookies(map[string]string{"SID": "initial"})
+			authData.TachyonAuthToken = []byte("token")
+			// A file where the session's directory belongs fails each save before
+			// it reaches the disk, so many rounds stay fast.
+			blocker := filepath.Join(t.TempDir(), "blocked")
+			if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+				t.Fatalf("write blocker: %v", err)
+			}
+			now := time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)
+			handler := &EventHandler{
+				Logger:      zerolog.Nop(),
+				SessionPath: filepath.Join(blocker, "session.json"),
+				Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+				// Each event is past the last one's throttle window.
+				Now: func() time.Time { now = now.Add(time.Hour); return now },
+			}
+
+			stop, stopped := make(chan struct{}), make(chan struct{})
+			stopWriting := sync.OnceFunc(func() { close(stop) })
+			defer stopWriting()
+			go func() {
+				defer close(stopped)
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+						authData.SetCookies(map[string]string{"SID": strconv.Itoa(i)})
+					}
+				}
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for range 2000 {
+					handler.Handle(tc.event)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("saving the session deadlocked with a cookie update")
+			}
+
+			// With nothing in the way, the same event saves the session. A second
+			// one, with the same cookies, must not keep the lock either.
+			stopWriting()
+			<-stopped
+			handler.SessionPath = filepath.Join(t.TempDir(), "session.json")
+			handler.Handle(tc.event)
+			handler.Handle(tc.event)
+			if !authData.CookiesLock.TryLock() {
+				t.Fatal("saving the session left the cookies locked")
+			}
+			authData.CookiesLock.Unlock()
+			session, err := LoadSession(handler.SessionPath)
+			if err != nil {
+				t.Fatalf("the session wasn't saved: %v", err)
+			}
+			var saved libgm.AuthData
+			if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+				t.Fatalf("unmarshal saved auth data: %v", err)
+			}
+			if string(saved.TachyonAuthToken) != "token" || saved.Cookies["SID"] != authData.Cookies["SID"] {
+				t.Fatalf("saved token %q and SID %q, want %q and %q", saved.TachyonAuthToken, saved.Cookies["SID"], "token", authData.Cookies["SID"])
+			}
+		})
+	}
+}
+
+// The next check compares the cookies with the ones it remembers. If those
+// weren't the ones it saved, it could take a real change for no change.
+func TestRotatedCookieSaveRemembersTheCookiesItSaved(t *testing.T) {
+	authData := libgm.NewAuthData()
+	authData.SetCookies(map[string]string{"SID": "initial"})
+	now := time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)
+	handler := &EventHandler{
+		Logger:      zerolog.Nop(),
+		SessionPath: filepath.Join(t.TempDir(), "session.json"),
+		Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+		Now:         func() time.Time { now = now.Add(time.Hour); return now },
+	}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-stopped }()
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				authData.SetCookies(map[string]string{"SID": strconv.Itoa(i)})
+			}
+		}
+	}()
+
+	for range 50 {
+		handler.Handle(&events.ListenRecovered{})
+		session, err := LoadSession(handler.SessionPath)
+		if err != nil {
+			t.Fatalf("LoadSession(): %v", err)
+		}
+		var saved libgm.AuthData
+		if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+			t.Fatalf("unmarshal saved auth data: %v", err)
+		}
+		cookies, err := json.Marshal(saved.Cookies)
+		if err != nil {
+			t.Fatalf("marshal saved cookies: %v", err)
+		}
+		if sha256.Sum256(cookies) != handler.lastCookieHash {
+			t.Fatalf("saved %s but remembers other cookies", cookies)
+		}
+	}
+}
+
+// A refresh changes the token and often nothing else.
+func TestAuthRefreshSavesTheTokenWhenCookiesAreUnchanged(t *testing.T) {
+	authData := libgm.NewAuthData()
+	authData.SetCookies(map[string]string{"SID": "unchanged"})
+	handler := &EventHandler{
+		Logger:      zerolog.Nop(),
+		SessionPath: filepath.Join(t.TempDir(), "session.json"),
+		Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+	}
+	for _, token := range []string{"first", "second"} {
+		authData.TachyonAuthToken = []byte(token)
+		handler.Handle(&events.AuthTokenRefreshed{})
+		session, err := LoadSession(handler.SessionPath)
+		if err != nil {
+			t.Fatalf("LoadSession(): %v", err)
+		}
+		var saved libgm.AuthData
+		if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+			t.Fatalf("unmarshal saved auth data: %v", err)
+		}
+		if string(saved.TachyonAuthToken) != token {
+			t.Fatalf("saved token = %q, want %q", saved.TachyonAuthToken, token)
+		}
+	}
+}
+
 // A failed cookie save must retry well before the full persist interval (a
 // transient failure should not cost ~5 minutes of durability) while still
 // being throttled, and must leave the change-detect hash alone so the pending
@@ -307,7 +469,7 @@ func TestMaybePersistRotatedCookies(t *testing.T) {
 func TestMaybePersistRotatedCookiesRetriesFailedSave(t *testing.T) {
 	authData := libgm.NewAuthData()
 	authData.SetCookies(map[string]string{"SID": "initial"})
-	gmClient := libgm.NewClient(authData, nil, zerolog.Nop())
+	gmClient := libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{})
 	now := time.Date(2026, time.July, 22, 12, 0, 0, 0, time.UTC)
 
 	// A regular file where the session's parent directory belongs makes every
@@ -503,6 +665,105 @@ func TestHandleMessage_SchedulesPendingMediaRefreshForUndownloadedMMS(t *testing
 	}
 }
 
+func TestHandleTyping_SkipsExactSelfInDirectThread(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "d1",
+		Name:           "Dana",
+		Participants: `[
+			{"name":"Dana","number":"+15550102"},
+			{"name":"Me","number":"+14793456789","is_me":true}
+		]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, number string
+		want         int
+	}{
+		{"exact self", "+14793456789", 0},
+		{"peer", "+15550102", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+			handler.OnTypingChange = func(string, string, string, bool) { calls++ }
+			handler.Handle(&gmproto.TypingData{
+				ConversationID: "d1",
+				User:           &gmproto.User{Number: tc.number},
+				Type:           gmproto.TypingTypes_STARTED_TYPING,
+			})
+			if calls != tc.want {
+				t.Fatalf("typing callbacks = %d, want %d", calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleTyping_SkipsSelfByNormalizedNumber(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Weekend Hiking Group",
+		IsGroup:        true,
+		// Eve shares self's normalized number after the self entry: self still wins.
+		Participants: `[
+			{"name":"Me","number":"(479) 345-6789","is_me":true},
+			{"name":"Eve","number":"4793456789"},
+			{"name":"Alice","number":"+4793456789"},
+			{"name":"Bob","number":"\u00a0+15550100"},
+			{"name":"Carol","number":"+1 555-0100"},
+			{"name":"Dana","number":"+1 (479) 345-6789"},
+			{"name":"Me","number":"+14793456789","is_me":true}
+		]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, number string
+		wantNames    []string
+	}{
+		{"self", "479.345.6789", nil},
+		{"Norwegian peer with same digits as US self", "+4793456789", []string{"Alice"}},
+		{"first match wins over a padded stored number", "+15550100", []string{"Bob"}},
+		{"padded sender", " +15550100\t", []string{"Bob"}},
+		// An exact raw match on the later self entry must not win over Dana's earlier normalized match.
+		{"later self does not hide peer", "+14793456789", []string{"Dana"}},
+		{"unknown group sender", "+15559999", []string{""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var names []string
+			handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+			handler.OnTypingChange = func(conversationID, name, number string, typing bool) {
+				if conversationID != "c1" || !typing {
+					t.Errorf("typing callback = %q typing=%v, want c1 typing=true", conversationID, typing)
+				}
+				if want := strings.TrimSpace(tc.number); number != want {
+					t.Errorf("sender number = %q, want %q", number, want)
+				}
+				names = append(names, name)
+			}
+			handler.Handle(&gmproto.TypingData{
+				ConversationID: "c1",
+				User:           &gmproto.User{Number: tc.number},
+				Type:           gmproto.TypingTypes_STARTED_TYPING,
+			})
+			if !slices.Equal(names, tc.wantNames) {
+				t.Fatalf("typing senders = %q, want %q", names, tc.wantNames)
+			}
+		})
+	}
+}
+
 func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
@@ -555,5 +816,290 @@ func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 	}
 	if !got.typing {
 		t.Fatal("typing = false, want true")
+	}
+}
+
+func TestHandleMessage_RemovesAliasedAndUntaggedTmpPlaceholdersSafely(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Web UI placeholder mapped to a wire UUID via outgoing_tmp_aliases.
+	const wireUUID = "22222222-3333-4444-8555-666666666666"
+	if err := store.RegisterOutgoingTmpAlias(wireUUID, "tmp_mx_aliased"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "tmp_mx_aliased",
+		ConversationID: "c1",
+		Body:           "via web ui",
+		Status:         "OUTGOING_SENDING",
+		IsFromMe:       true,
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Two identical untagged sends ("ok"); second must survive a status update on the first canonical echo.
+	for _, m := range []*db.Message{
+		{MessageID: "tmp_ok_1", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2000},
+		{MessageID: "tmp_ok_2", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2500},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+
+	// Echo with wireUUID removes tmp_mx_aliased.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17790",
+			ConversationID: "c1",
+			Timestamp:      1500 * 1000,
+			TmpID:          wireUUID,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "via web ui"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_mx_aliased"); m != nil {
+		t.Fatalf("tmp_mx_aliased should have been removed via UUID alias, got %+v", m)
+	}
+
+	// First untagged echo removes tmp_ok_1 only.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17791",
+			ConversationID: "c1",
+			Timestamp:      2200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_1"); m != nil {
+		t.Fatalf("tmp_ok_1 should have been removed by fallback, got %+v", m)
+	}
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m == nil {
+		t.Fatal("tmp_ok_2 should remain until its own echo arrives")
+	}
+
+	// A read-receipt status update for 17791 (without TmpID) must NOT consume tmp_ok_2.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17791",
+			ConversationID: "c1",
+			Timestamp:      2200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m == nil {
+		t.Fatal("status update on 17791 must not delete tmp_ok_2")
+	}
+
+	// Self-echoed TmpID == MessageID should be treated as uncorrelated on fresh arrival.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17792",
+			ConversationID: "c1",
+			Timestamp:      2600 * 1000,
+			TmpID:          "17792",
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m != nil {
+		t.Fatalf("tmp_ok_2 should have been removed when self-echoed TmpID==MessageID, got %+v", m)
+	}
+}
+
+func TestHandleMessage_UncorrelatedWireTmpIDFallsThroughAndRecordsEarlyEcho(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1", Name: "Test", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Placeholder exists, but its outgoing_tmp_aliases row failed to register / expired.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "tmp_unaliased", ConversationID: "c1", Body: "fallback text", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	h.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "18010",
+			ConversationID: "c1",
+			Timestamp:      1500 * 1000,
+			TmpID:          "99999999-9999-4999-8999-999999999999",
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "fallback text"}},
+			}},
+		},
+	})
+	if m, err := store.GetMessageByID("tmp_unaliased"); err != nil || m == nil {
+		t.Fatalf("expected uncorrelated tagged echo NOT to fall through to heuristic deletion of tmp_unaliased, got m=%+v err=%v", m, err)
+	}
+	// Whereas an untagged echo still reconciles tmp_unaliased via heuristic fallback.
+	h.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "18010-untagged",
+			ConversationID: "c1",
+			Timestamp:      1550 * 1000,
+			TmpID:          "",
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "fallback text"}},
+			}},
+		},
+	})
+	if m, err := store.GetMessageByID("tmp_unaliased"); err != nil || m != nil {
+		t.Fatalf("expected untagged echo to reconcile tmp_unaliased via fallback, got m=%+v err=%v", m, err)
+	}
+
+	// Early tagged echo arriving before placeholder insertion records wireTmpID -> canonicalID.
+	const earlyWireID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	h.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "18011",
+			ConversationID: "c1",
+			Timestamp:      2500 * 1000,
+			TmpID:          earlyWireID,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "early tagged"}},
+			}},
+		},
+	})
+	resolved, err := store.RecordOutgoingMessageForWireTmpID(&db.Message{
+		MessageID: "v2-early-req", ConversationID: "c1", Body: "early tagged", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2400,
+	}, earlyWireID, "")
+	if err != nil || resolved != "18011" {
+		t.Fatalf("RecordOutgoingMessageForWireTmpID after early tagged echo = (%q, %v), want 18011", resolved, err)
+	}
+	if m, _ := store.GetMessageByID("v2-early-req"); m != nil {
+		t.Fatalf("stale placeholder v2-early-req should not be inserted: %+v", m)
+	}
+}
+
+func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1", Name: "Test", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const wireA = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const wireB = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	if err := store.RegisterOutgoingTmpAlias(wireA, "tmp_om_A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "tmp_om_A", ConversationID: "c1", Body: "dup", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 1000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias(wireB, "tmp_om_B"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "tmp_om_B", ConversationID: "c1", Body: "dup", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 1100, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	mkMsg := func(id, wireTmpID, body string, status gmproto.MessageStatusType, ts int64) *libgm.WrappedMessage {
+		var info []*gmproto.MessageInfo
+		if body != "" {
+			info = []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
+			}}
+		}
+		return &libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID: id, ConversationID: "c1", Timestamp: ts * 1000, TmpID: wireTmpID,
+				SenderParticipant: &gmproto.Participant{IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"}},
+				MessageStatus:     &gmproto.MessageStatus{Status: status},
+				MessageInfo:       info,
+			},
+		}
+	}
+
+	// Failed untagged event must not touch pending placeholders.
+	h.handleMessage(mkMsg("18900", "", "dup", gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC, 1150))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m == nil {
+		t.Fatal("failed untagged event deleted tmp_om_A")
+	}
+
+	// Untagged arrival for B reaches contentless first, then hydrates body -> provisionally claims tmp_om_A.
+	h.handleMessage(mkMsg("18901", "", "", gmproto.MessageStatusType_OUTGOING_COMPLETE, 1200))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m == nil {
+		t.Fatal("contentless 18901 deleted tmp_om_A")
+	}
+	h.handleMessage(mkMsg("18901", "", "dup", gmproto.MessageStatusType_OUTGOING_COMPLETE, 1200))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m != nil {
+		t.Fatalf("hydrated 18901 should provisionally consume tmp_om_A, got %+v", m)
+	}
+
+	// Tagged status update for B restores tmp_om_A and deletes tmp_om_B.
+	h.handleMessage(mkMsg("18901", wireB, "dup", gmproto.MessageStatusType_OUTGOING_DELIVERED, 1200))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m == nil {
+		t.Fatal("tagged update for B did not restore displaced tmp_om_A")
+	}
+	if m, _ := store.GetMessageByID("tmp_om_B"); m != nil {
+		t.Fatalf("tagged update for B left tmp_om_B: %+v", m)
+	}
+
+	// Untagged arrival for A now cleans up restored tmp_om_A.
+	h.handleMessage(mkMsg("18902", "", "dup", gmproto.MessageStatusType_OUTGOING_DELIVERED, 1300))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m != nil {
+		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
 	}
 }

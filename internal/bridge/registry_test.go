@@ -39,6 +39,7 @@ func TestRegistryDiscoversAllOptionalCapabilitiesAndDispatches(t *testing.T) {
 		PairQR:            true,
 		PairPhone:         true,
 		MediaDownload:     true,
+		EditMessage:       true,
 	}
 	if got := registry.Capabilities(adapter.AccountID()); !reflect.DeepEqual(got, wantCapabilities) {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, wantCapabilities)
@@ -82,7 +83,7 @@ func TestRegistryDiscoversAllOptionalCapabilitiesAndDispatches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lease.Text.SendText() error = %v", err)
 	}
-	if textResult.RemoteMessageID != "text-remote-id" || adapter.lastText != textRequest {
+	if textResult.RemoteMessageID != "text-remote-id" || !reflect.DeepEqual(adapter.lastText, textRequest) {
 		t.Fatalf("SendText() result/request = %+v / %+v", textResult, adapter.lastText)
 	}
 
@@ -333,6 +334,10 @@ func (a *allCapabilitiesAdapter) DeclaredCapabilities() CapabilitySet {
 	return CapabilitySet{PairQR: true, PairPhone: true}
 }
 
+func (a *allCapabilitiesAdapter) EditMessage(_ context.Context, _ EditRequest) (SendResult, error) {
+	return SendResult{RemoteMessageID: "edited"}, nil
+}
+
 type declaringAdapter struct {
 	fakeAdapter
 	declared         CapabilitySet
@@ -364,6 +369,7 @@ var (
 	_ ReactionSender      = (*allCapabilitiesAdapter)(nil)
 	_ ReadReceiptSender   = (*allCapabilitiesAdapter)(nil)
 	_ MediaDownloader     = (*allCapabilitiesAdapter)(nil)
+	_ EditSender          = (*allCapabilitiesAdapter)(nil)
 	_ Pairer              = (*allCapabilitiesAdapter)(nil)
 	_ CapabilityDeclarer  = (*allCapabilitiesAdapter)(nil)
 
