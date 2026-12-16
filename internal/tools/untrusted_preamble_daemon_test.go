@@ -68,7 +68,8 @@ func liveDaemonClient(t *testing.T) *localapi.Client {
 }
 
 // liveDaemonHandler scripts a running, connected legacy-primary app with v2
-// sending on: sends go through the durable outbox (submit, then a poll that
+// sending on: an SMS send first asks /api/new-conversation for the number's
+// chat, sends go through the durable outbox (submit, then a poll that
 // finds them confirmed), reactions through /api/react, transcripts through
 // /api/transcript (which a legacy-primary app accepts) and attachments
 // through the media routes. Its status carries no message text, last_error
@@ -108,6 +109,21 @@ func liveDaemonHandler(t *testing.T) http.Handler {
 			"google":     map[string]any{"connected": true, "paired": true},
 			"whatsapp":   map[string]any{"connected": true, "paired": true},
 			"signal":     map[string]any{"connected": true, "paired": true, "last_error": "receive failed: exit status 1"},
+		})
+	})
+	// The answer is the stored chat, which carries no message text.
+	mux.HandleFunc("POST /api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode new-conversation: %v", err)
+		}
+		if request["phone_number"] != preambleSenderNumber || request["platform"] != "sms" {
+			t.Errorf("new-conversation request = %v, want %s on sms", request, preambleSenderNumber)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"conversation_id": preambleConversationID,
+			"name":            preambleSenderName,
+			"source_platform": "sms",
 		})
 	})
 	mux.HandleFunc("POST /api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
