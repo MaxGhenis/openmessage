@@ -30,29 +30,39 @@ func (s *Store) SignalMessagesEditedAt(conversationID string, timeMS int64) ([]*
 	return scanMessages(rows)
 }
 
-// SignalQuotedMessageID returns the ID of the message that a reply quotes: the
-// one that author sent or edited at timeMS. It returns "" if that isn't stored.
-// If mine, the author is this account. Its sends can be stored without a sender
-// and at the time they were confirmed, but then their ID has the time they were
-// sent.
-func (s *Store) SignalQuotedMessageID(conversationID, author string, mine bool, timeMS int64) (string, error) {
-	messages, err := s.GetMessagesByConversationBetween(conversationID, timeMS, timeMS, 50)
-	if err != nil {
-		return "", err
+// SignalQuotedMessageID returns the ID of the stored message that a reply
+// quotes, or "" if it isn't stored. Signal names that message by its author and
+// the time it was sent or last edited. ids are the IDs it can have if it was
+// sent at timeMS, and authors are the author's number and account ID. If mine,
+// the author is this account, whose sends can be stored without a sender.
+func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []string, mine bool, timeMS int64) (string, error) {
+	quoted := func(m *Message) bool {
+		if m == nil || m.ConversationID != conversationID {
+			return false
+		}
+		sender := strings.TrimSpace(m.SenderNumber)
+		if sender == "" {
+			return mine && m.IsFromMe
+		}
+		return slices.ContainsFunc(authors, func(author string) bool { return strings.EqualFold(author, sender) })
 	}
-	send, err := s.GetMessageByID("signal:" + strconv.FormatInt(timeMS, 10))
-	if err != nil {
-		return "", err
-	}
-	if send != nil && send.ConversationID == conversationID {
-		messages = append(messages, send)
+	for _, id := range ids {
+		m, err := s.GetMessageByID(id)
+		if err != nil {
+			return "", err
+		}
+		if quoted(m) {
+			return m.MessageID, nil
+		}
 	}
 	edited, err := s.SignalMessagesEditedAt(conversationID, timeMS)
 	if err != nil {
 		return "", err
 	}
-	for _, m := range append(messages, edited...) {
-		if (mine && m.IsFromMe) || (author != "" && strings.EqualFold(strings.TrimSpace(m.SenderNumber), author)) {
+	for _, m := range edited {
+		// An edit whose message hasn't arrived is stored under an ID of its own,
+		// which goes away when the message does arrive.
+		if quoted(m) && !strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
 			return m.MessageID, nil
 		}
 	}

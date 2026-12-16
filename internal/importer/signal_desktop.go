@@ -717,10 +717,15 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		author = "unknown"
 	}
 	mine := strings.EqualFold(author, myAddress)
-	if id, err := store.SignalQuotedMessageID(conversationID, author, mine, quote.ID); err == nil && id != "" {
-		return id
-	}
 	id, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", mine)
+	ids := []string{id}
+	if mine {
+		ids = []string{"signal:" + strconv.FormatInt(quote.ID, 10), id}
+	}
+	authors := []string{author, strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author)}
+	if stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID); err == nil && stored != "" {
+		return stored
+	}
 	return id
 }
 

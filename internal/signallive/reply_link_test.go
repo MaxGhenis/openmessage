@@ -32,7 +32,7 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 		name   string
 		stored *db.Message // by something other than the live connection
 		steps  []chainStep
-		want   string
+		want   string // the quoted message's text, or "" for no link
 	}{
 		{"they quote mine", nil, []chainStep{mine, reply(quoteOf(0, chainMe))}, "mine"},
 		{"they quote theirs", nil, []chainStep{theirs, reply(quoteOf(0, chainTaylor))}, "theirs"},
@@ -45,29 +45,37 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 		{"theirs, after two edits", nil, []chainStep{theirs, edit(m, "theirs 2", false),
 			{at: 2 * m, target: m, body: "theirs 3", kind: "edit"}, reply(quoteOf(2*m, chainTaylor))}, "theirs 3"},
 		{"mine, before its edit", nil, []chainStep{mine, reply(quoteOf(0, chainMe)), edit(m, "mine 2", true)}, "mine 2"},
-		{"mine, which arrives later", nil, []chainStep{reply(quoteOf(0, chainMe)), mine}, "mine"},
-		{"theirs, which arrives later", nil, []chainStep{reply(quoteOf(0, chainTaylor)), theirs}, "theirs"},
+		{"mine, which isn't stored", nil, []chainStep{myReply(quoteOf(0, chainMe))}, ""},
+		{"theirs, which isn't stored", nil, []chainStep{myReply(quoteOf(0, chainTaylor))}, ""},
+		{"theirs, which isn't stored, when I sent one at the same time", nil, []chainStep{mine, reply(quoteOf(0, chainTaylor))}, ""},
+		{"an edit whose message never arrived", nil, []chainStep{{at: 2 * m, target: m, body: "theirs 2", kind: "edit"}, reply(quoteOf(2*m, chainTaylor))}, ""},
 		{"an edited reply", nil, []chainStep{mine, {at: 2 * m, body: "first try"},
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", quote: quoteOf(0, chainMe)}}, "mine"},
 		{"an edited reply whose first version never arrived", nil, []chainStep{mine,
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", quote: quoteOf(0, chainMe)}}, "mine"},
 		{"my edited reply whose first version never arrived", nil, []chainStep{theirs,
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", mine: true, quote: quoteOf(0, chainTaylor)}}, "theirs"},
-		{"theirs, named by account ID", nil, []chainStep{theirs, reply(map[string]any{
-			"id": chainStart, "author": taylorACI, "authorNumber": nil, "authorUuid": taylorACI})}, "theirs"},
-		{"theirs, which arrives later, when I sent one at the same time", nil, []chainStep{mine, reply(quoteOf(0, chainTaylor)), theirs}, "theirs"},
+		{"theirs, named only by author", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "author": chainTaylor})}, "theirs"},
+		{"theirs, named only by number", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorNumber": chainTaylor})}, "theirs"},
+		{"theirs, named only by account ID", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorUuid": taylorACI})}, "theirs"},
+		{"theirs, stored before we knew their number",
+			&db.Message{MessageID: "signal:" + signalIncomingSourceID(thread, taylorACI, chainStart, ""), Body: "theirs", TimestampMS: chainStart, SenderNumber: taylorACI},
+			[]chainStep{reply(map[string]any{"id": chainStart, "author": chainTaylor, "authorNumber": chainTaylor, "authorUuid": taylorACI})}, "theirs"},
 		{"mine, stored without a sender and with the time it was confirmed",
-			&db.Message{MessageID: "signal:1700000000000", Body: "sent here", TimestampMS: chainStart + 4000},
+			&db.Message{MessageID: "signal:1700000000000", Body: "sent here", TimestampMS: chainStart + 4000, IsFromMe: true},
 			[]chainStep{reply(quoteOf(0, chainMe))}, "sent here"},
+		{"mine, confirmed when I sent another",
+			&db.Message{MessageID: "signal:1699999999000", Body: "sent before it", TimestampMS: chainStart, IsFromMe: true},
+			[]chainStep{reply(quoteOf(0, chainMe))}, ""},
 		{"mine, stored by the Signal Desktop import",
-			&db.Message{MessageID: "signal:local:abc", Body: "imported", TimestampMS: chainStart, SenderNumber: chainMe},
+			&db.Message{MessageID: localOutgoingMessageID(thread, chainStart, ""), Body: "imported", TimestampMS: chainStart, SenderNumber: chainMe, IsFromMe: true},
 			[]chainStep{reply(quoteOf(0, chainMe))}, "imported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := openChainBridge(t, t.TempDir())
 			b.contactByACI = map[string]string{taylorACI: chainTaylor}
 			if tc.stored != nil {
-				tc.stored.ConversationID, tc.stored.SourcePlatform, tc.stored.IsFromMe = thread, "signal", true
+				tc.stored.ConversationID, tc.stored.SourcePlatform = thread, "signal"
 				if err := b.store.UpsertMessage(tc.stored); err != nil {
 					t.Fatal(err)
 				}
@@ -82,6 +90,12 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 			for _, message := range messages {
 				if message.Body != "reply" {
 					continue
+				}
+				if tc.want == "" {
+					if message.ReplyToID != "" {
+						t.Errorf("the reply points at %q, want no link", message.ReplyToID)
+					}
+					return
 				}
 				quoted, err := b.store.GetMessageByID(message.ReplyToID)
 				if err != nil {

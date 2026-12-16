@@ -4232,21 +4232,33 @@ func truncateForLog(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// signalQuoteReplyID returns the ID of the message that a reply quotes, or the
-// ID it will get if it isn't stored yet.
+// signalQuoteReplyID returns the ID of the message that a reply quotes, or ""
+// if it isn't stored. It doesn't guess the ID the message would have: a link to
+// a missing message stops the reply from being edited.
 func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMessage, account string) string {
 	if quote == nil || quote.SentAtMS == 0 {
 		return ""
 	}
-	author := b.resolveContactAddress(firstNonEmpty(quote.AuthorNumber, quote.AuthorUUID, quote.Author))
-	mine := addressesMatch(author, account)
-	if id, err := b.store.SignalQuotedMessageID(conversationID, author, mine, quote.SentAtMS); err == nil && id != "" {
-		return id
+	// The author's messages can be stored under a number or an account ID.
+	known := b.resolveContactAddressAtCapture(firstNonEmpty(quote.AuthorUUID, quote.Author))
+	var authors, ids []string
+	mine := false
+	for _, author := range []string{quote.AuthorNumber, quote.AuthorUUID, quote.Author, known} {
+		if author = normalizeSignalAddress(author); author == "" {
+			continue
+		}
+		authors = append(authors, author)
+		ids = append(ids, "signal:"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
+		mine = mine || addressesMatch(author, account)
 	}
 	if mine {
-		return "signal:" + strconv.FormatInt(quote.SentAtMS, 10)
+		ids = append(ids, "signal:"+strconv.FormatInt(quote.SentAtMS, 10), localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	}
-	return "signal:" + signalIncomingSourceID(conversationID, firstNonEmpty(author, "unknown"), quote.SentAtMS, "")
+	id, err := b.store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.SentAtMS)
+	if err != nil {
+		b.logger.Warn().Err(err).Msg("Failed to look up the message a Signal reply quotes")
+	}
+	return id
 }
 
 func signalMentionsMe(mentions []signalMention, account string) bool {
