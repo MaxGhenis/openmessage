@@ -1454,10 +1454,10 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 601, threeRows, 200);
   await expectLayout(1100, 600, oneRow, 300);
   await expectLayout(820, 360, oneRow, 45);
-  // On a phone, an open thread covers the list.
+  // On a phone in portrait, an open thread covers the list, and the rail wraps up to three rows.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-back-btn').click();
-  await expectLayout(390, 844, oneRow, 500);
+  await expectLayout(390, 844, threeRows, 400);
 
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.locator('#outbox-toggle-btn').click();
