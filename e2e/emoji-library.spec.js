@@ -71,6 +71,7 @@ test('puts first the emoji Enter inserts, the one it inserted before the full ca
     ['applau', '👏'],           // through an old keyword, "applause"
     ['☎', '☎️'],                // pasted without its variation selector
     ['Ⓜ', 'Ⓜ️'],
+    ['😀\uFE0F', '😀'],         // pasted with a variation selector it doesn't have
     ['🇵🇾', '🇵🇾'],
   ]) {
     await search.fill(query);
