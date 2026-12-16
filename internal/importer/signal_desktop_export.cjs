@@ -235,7 +235,8 @@ function main() {
         COALESCE(m.body, '') AS body,
         CASE WHEN typeof(m.sent_at) IN ('integer','real') THEN CAST(m.sent_at AS INTEGER) ELSE 0 END AS sent_at,
         CASE WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END AS received_at,
-        COALESCE(m.source, '') AS source,
+        -- Signal declares this column STRING, so SQLite keeps '+15551234567' as a number.
+        CASE WHEN typeof(m.source) = 'integer' THEN '+' || m.source ELSE COALESCE(m.source, '') END AS source,
         COALESCE(m.sourceServiceId, '') AS source_service_id,
         -- An edit changes the text but not this column, so it says nothing after one.
         m.mentionsMe IS 1 AND CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.editMessageTimestamp') END IS NULL AS mentions_me,

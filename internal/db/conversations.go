@@ -7,8 +7,51 @@ import (
 	"strings"
 )
 
+// Google Messages puts a notice in a chat when the chat starts and each time it
+// switches between SMS/MMS ("Text") and RCS. These are the statuses that say
+// which one it is. End-to-end encryption (E2EE) and business messaging (RBM) are
+// RCS features.
+const (
+	textNoticeStatuses = `'TOMBSTONE_MMS_GROUP_CREATED',
+		'TOMBSTONE_SMS_BROADCAST_CREATED',
+		'TOMBSTONE_ONE_ON_ONE_SMS_CREATED',
+		'TOMBSTONE_SWITCH_TO_GROUP_MMS',
+		'TOMBSTONE_SWITCH_TO_BROADCAST_SMS',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT',
+		'MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_MMS'`
+	rcsNoticeStatuses = `'TOMBSTONE_RCS_GROUP_CREATED',
+		'TOMBSTONE_ONE_ON_ONE_RCS_CREATED',
+		'TOMBSTONE_ENCRYPTED_ONE_ON_ONE_RCS_CREATED',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_RCS',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS_INFO',
+		'MESSAGE_STATUS_TOMBSTONE_ENCRYPTED_GROUP_CREATED',
+		'MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE',
+		'MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_RCS',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS',
+		'MESSAGE_STATUS_TOMBSTONE_RCS_GROUP_SELF_CREATED',
+		'MESSAGE_STATUS_TOMBSTONE_RBM_INCOMING_CONVERSATION_CREATED'`
+
+	// isProtocolNotice is also the condition of idx_messages_protocol_notice.
+	// SQLite uses that index only while the two match, so a change here needs
+	// the index dropped and created again.
+	isProtocolNotice = `status IN (` + textNoticeStatuses + `, ` + rcsNoticeStatuses + `)`
+)
+
 // conversationColumns is the canonical column list for SELECT queries on conversations.
-const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab`
+// The newest notice decides display_protocol each time it's read, so it can't
+// depend on the order notices arrived in or go stale when one changes. The
+// stored column only answers for a conversation without a notice.
+const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, COALESCE((
+		SELECT CASE WHEN status IN (` + textNoticeStatuses + `) THEN 'Text' ELSE 'RCS' END
+		FROM messages
+		WHERE messages.conversation_id = conversations.conversation_id AND ` + isProtocolNotice + `
+		ORDER BY timestamp_ms DESC, message_id DESC
+		LIMIT 1
+	), display_protocol) AS display_protocol, is_favorite, notification_mode, tab`
 
 const (
 	NotificationModeAll      = "all"
