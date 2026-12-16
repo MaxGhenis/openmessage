@@ -41,6 +41,7 @@ type Adapter struct {
 	sendEditRequest         func(string, string, string, string, string) (time.Time, error)
 	sendReactionRequest     func(string, string, string, bool, string, string, string) (time.Time, error)
 	markReadRequest         func(string, []string, string, time.Time) error
+	markReadRequestContext  func(context.Context, string, []string, string, time.Time) error
 	sendMediaRequest        func(string, []byte, string, string, string, string, string) (string, time.Time, error)
 	sendMediaRequestContext func(context.Context, string, []byte, string, string, string, string, string) (string, time.Time, error)
 	downloadMediaRef        func(string, whatsapplive.StoredMediaRef, string, string, string) ([]byte, string, error)
@@ -75,6 +76,7 @@ func New(accountID string, host *whatsapplive.Bridge) *Adapter {
 		a.sendEditRequest = host.SendEditRequest
 		a.sendReactionRequest = host.SendReactionRequest
 		a.markReadRequest = host.MarkReadRequest
+		a.markReadRequestContext = host.MarkReadRequestContext
 		a.sendMediaRequest = host.SendMediaRequest
 		a.sendMediaRequestContext = host.SendMediaRequestContext
 		a.downloadMediaRef = host.DownloadMediaRef
@@ -315,7 +317,7 @@ var _ bridge.ReactionSender = (*Adapter)(nil)
 // MarkRead bridges the v2 read-receipt request to the already-owned whatsmeow
 // transport. Readiness is checked without constructing or connecting a client.
 func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
-	if a == nil || a.mediaReady == nil || !a.mediaReady() || a.markReadRequest == nil {
+	if a == nil || a.mediaReady == nil || !a.mediaReady() || (a.markReadRequestContext == nil && a.markReadRequest == nil) {
 		return whatsappReadPreCallFailure(
 			"whatsapp_not_connected",
 			whatsmeow.ErrNotConnected,
@@ -349,12 +351,23 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 		if err := ctx.Err(); err != nil {
 			return whatsappReadPreCallFailure("whatsapp_mark_read_context_done", err)
 		}
-		err := a.markReadRequest(
-			req.Conversation.RemoteID,
-			batch.messageIDs,
-			batch.authorID,
-			req.ReadAt,
-		)
+		var err error
+		if a.markReadRequestContext != nil {
+			err = a.markReadRequestContext(
+				ctx,
+				req.Conversation.RemoteID,
+				batch.messageIDs,
+				batch.authorID,
+				req.ReadAt,
+			)
+		} else {
+			err = a.markReadRequest(
+				req.Conversation.RemoteID,
+				batch.messageIDs,
+				batch.authorID,
+				req.ReadAt,
+			)
+		}
 		if errors.Is(err, whatsapplive.ErrReadReceiptSenderUnknown) {
 			refused = err
 			continue

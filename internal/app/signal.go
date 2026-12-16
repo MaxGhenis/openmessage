@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"fmt"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
 )
@@ -18,7 +20,12 @@ func (a *App) ensureSignal() (*signallive.Bridge, error) {
 	bridge, err := signallive.New(a.SignalConfigPath, a.Store, a.Logger, signallive.Callbacks{
 		OnConversationsChange: a.emitConversationsChange,
 		OnIncomingMessage:     a.OnIncomingMessage,
-		OnMessagesChange:      a.emitMessagesChange,
+		OnReadReceiptCandidate: func(c bridge.ReadReceiptCandidate) {
+			if a.OnReadReceiptCandidate != nil {
+				a.OnReadReceiptCandidate(c)
+			}
+		},
+		OnMessagesChange: a.emitMessagesChange,
 		OnStatusChange: func() {
 			if a.OnSignalStatusChange != nil {
 				a.OnSignalStatusChange()
@@ -129,4 +136,27 @@ func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init Signal bridge: %w", err)
 	}
 	return bridge.DownloadMedia(msg)
+}
+
+// SendSignalReadReceiptWithClient dispatches a Signal read receipt strictly
+// through the daemon that received the message, only if it is still current.
+func (a *App) SendSignalReadReceiptWithClient(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	bridge := a.GetSignal()
+	if bridge == nil {
+		return signallive.ErrReadReceiptClientChanged
+	}
+	daemon, ok := client.(signallive.SignalDaemon)
+	if !ok || daemon == nil {
+		return signallive.ErrReadReceiptClientChanged
+	}
+	err := bridge.SendReadReceiptWithDaemon(ctx, daemon, conversationID, targets)
+	if err != nil {
+		a.reportSignalLifecycleError(err)
+	}
+	return err
 }

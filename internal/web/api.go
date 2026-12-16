@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
@@ -179,6 +181,12 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
+
+	// Outbound read receipts (Stage 1: WhatsApp + Signal) track live incoming
+	// messages in memory pinned to the receiving transport client.
+	ReadReceiptTracker      *ReadReceiptTracker
+	SendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
+	SendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -247,6 +255,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		reads = store
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
+	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -581,7 +590,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID)
 		return err
 	}
-	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey) {
+	// The send keys this process has claimed. Only this handler claims them, and
+	// serve holds the instance lock. So a send in progress that isn't here belongs
+	// to a process that died, and its message may or may not have gone out.
+	var claimedSendsMu sync.Mutex
+	claimedSends := map[string]bool{}
+	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey, interrupted bool) {
 		w.Header().Set("Content-Type", "application/json")
 		payload := map[string]any{
 			"deduplicated": true,
@@ -597,6 +611,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				payload["success"] = false
 				payload["status"] = "SENDING"
 				payload["error"] = "message send already in progress for this idempotency key"
+				if interrupted {
+					payload["status"] = "INTERRUPTED"
+					payload["interrupted_at"] = item.UpdatedAtMS
+					payload["error"] = "OpenMessage stopped while this was sending, so it may already have been sent. Check the conversation before you send it again."
+				}
 				w.WriteHeader(http.StatusConflict)
 			case db.OutgoingSendStatusFailed:
 				payload["success"] = false
@@ -610,17 +629,27 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		writeJSON(w, payload)
 	}
-	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string) (bool, bool) {
+	// sendAgain is the interrupted_at of a send the person chose to repeat, or 0.
+	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string, sendAgain int64) (bool, bool) {
 		if key == "" {
 			return true, true
 		}
+		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
+		if err == nil && !claimed && sendAgain > 0 && !claimedSends[key] {
+			claimed, err = store.ReclaimOutgoingSendKey(key, sendAgain)
+		}
+		if err == nil && claimed {
+			claimedSends[key] = true
+		}
+		interrupted := !claimedSends[key]
+		claimedSendsMu.Unlock()
 		if err != nil {
 			httpError(w, "claim idempotency key: "+err.Error(), 500)
 			return false, false
 		}
 		if !claimed {
-			writeIdempotentSendResponse(w, existing)
+			writeIdempotentSendResponse(w, existing, interrupted)
 			return false, true
 		}
 		return true, true
@@ -742,8 +771,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if fetchLinkPreviewImage == nil {
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
-	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
+	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string, sendAgain int64) {
+		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID, sendAgain)
 		if !handled || !proceed {
 			return
 		}
@@ -1850,6 +1879,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Message        string `json:"message"`
 			ReplyToID      string `json:"reply_to_id,omitempty"`
 			IdempotencyKey string `json:"idempotency_key,omitempty"`
+			SendAgain      int64  `json:"send_again,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -1864,7 +1894,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID)
+		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID, req.SendAgain)
 		if !handled || !proceed {
 			return
 		}
@@ -2126,6 +2156,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Caption        string `json:"caption"`
 			ReplyToID      string `json:"reply_to_id"`
 			IdempotencyKey string `json:"idempotency_key"`
+			SendAgain      int64  `json:"send_again"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -2201,7 +2232,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled", http.StatusRequestTimeout)
 			return
 		}
-		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey, req.SendAgain)
 	})
 
 	mux.HandleFunc("/api/send-media", func(w http.ResponseWriter, r *http.Request) {
@@ -2238,10 +2269,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
 			return
 		}
-		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
+		sendAgain, _ := strconv.ParseInt(r.FormValue("send_again"), 10, 64)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey, sendAgain)
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(logger.WithContext(r.Context()))
 		msgID := strings.TrimPrefix(r.URL.Path, "/api/media/")
 		if msgID == "" {
 			httpError(w, "message_id required", 400)
@@ -2902,6 +2935,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 
+	mux.HandleFunc("/api/read-receipts", receiptDispatcher.handleReadReceipts)
+
 	mux.HandleFunc("/api/drafts", func(w http.ResponseWriter, r *http.Request) {
 		conversationID := r.URL.Query().Get("conversation_id")
 		if conversationID == "" {
@@ -3036,7 +3071,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// detached send is in flight (or after an ambiguous timeout) gets
 		// 409 Conflict instead of sending twice.
 		draftSendKey := "internal/draft/" + req.DraftID
-		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID, 0)
 		if !handled || !proceed {
 			return
 		}
@@ -4171,6 +4206,163 @@ func setMediaSecurityHeaders(
 	)
 }
 
+var videoSlot sync.Mutex
+var maxConvertedVideoBytes int64 = 400 << 20
+var videoTimeout = func(size int64) time.Duration {
+	return min(15*time.Minute, max(2*time.Minute, time.Duration(size>>20)*5*time.Second))
+}
+
+// WaitForVideoConversion joins the request after serve cancels its base context.
+func WaitForVideoConversion() {
+	videoSlot.Lock()
+	videoSlot.Unlock()
+}
+
+func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) error {
+	w.Header().Del("ETag")
+	w.Header().Del(importSHA256Header)
+	w.Header().Del("Content-Disposition")
+	w.Header().Set("Cache-Control", "no-store")
+	if !videoSlot.TryLock() {
+		httpError(w, "another video is converting", 503)
+		return nil
+	}
+	defer videoSlot.Unlock()
+	size, endErr := src.Seek(0, io.SeekEnd)
+	_, rewindErr := src.Seek(0, io.SeekStart)
+	if err := errors.Join(r.Context().Err(), endErr, rewindErr); err != nil {
+		return err
+	}
+	if size > 200<<20 {
+		httpError(w, "video exceeds 200 MiB", 413)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), videoTimeout(size))
+	defer cancel()
+	dir, err := os.MkdirTemp("", "openmessage-video-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	input, err := os.CreateTemp(dir, "input-*")
+	if err != nil {
+		return err
+	}
+	if err := copyContextN(ctx, input, src, size); err != nil {
+		_ = input.Close()
+		return err
+	}
+	if err := input.Close(); err != nil {
+		return err
+	}
+	output, err := os.CreateTemp(dir, "output-*")
+	if err != nil {
+		return err
+	}
+	defer output.Close()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+		"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav",
+		"-i", input.Name(), "-map", "0:V:0", "-map", "0:a:0?",
+		"-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-movflags", "+faststart", "-fs", strconv.FormatInt(maxConvertedVideoBytes, 10), "-f", "mp4", output.Name())
+	runErr := cmd.Run()
+	info, statErr := output.Stat()
+	if statErr == nil && info.Size() >= maxConvertedVideoBytes {
+		httpError(w, "converted video too large", 413)
+		return nil
+	}
+	if err := errors.Join(runErr, statErr); err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
+	http.ServeContent(
+		&status200HeaderWriter{ResponseWriter: w, header: "X-Media-Converted", value: "h264"},
+		prepareMediaRangeRequest(r, output, info.Size()),
+		"", time.Time{}, output,
+	)
+	return nil
+}
+
+type status200HeaderWriter struct {
+	http.ResponseWriter
+	header string
+	value  string
+	wrote  bool
+}
+
+func (w *status200HeaderWriter) WriteHeader(code int) {
+	if !w.wrote {
+		w.wrote = true
+		if code == http.StatusOK {
+			w.Header().Set(w.header, w.value)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *status200HeaderWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *status200HeaderWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
+func (w *status200HeaderWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func copyContextN(ctx context.Context, dst io.Writer, src io.Reader, n int64) error {
+	buf := make([]byte, 32*1024)
+	var written int64
+	emptyReads := 0
+	for written < n {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := len(buf)
+		if rem := n - written; rem < int64(chunk) {
+			chunk = int(rem)
+		}
+		nr, readErr := src.Read(buf[:chunk])
+		if nr > 0 {
+			emptyReads = 0
+			nw, writeErr := dst.Write(buf[:nr])
+			written += int64(nw)
+			if writeErr != nil {
+				return writeErr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		} else if readErr == nil {
+			emptyReads++
+			if emptyReads >= 100 {
+				return io.ErrNoProgress
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && written == n {
+				return nil
+			}
+			return readErr
+		}
+	}
+	return nil
+}
+
 func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
 	if r == nil {
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -4178,6 +4370,16 @@ func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeek
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
 		_, _ = io.Copy(w, rs)
+		return
+	}
+	if r.Method == http.MethodGet && r.Pattern == "/api/media/" && r.URL.Query().Get("compat") == "h264" &&
+		strings.HasPrefix(w.Header().Get("Content-Type"), "video/") && !requestForcesDownload(r) {
+		if err := convertVideo(w, r, rs); errors.Is(err, exec.ErrNotFound) {
+			httpError(w, "ffmpeg unavailable", 501)
+		} else if err != nil {
+			zerolog.Ctx(r.Context()).Error().Err(err).Msg("Video conversion failed")
+			httpError(w, "video conversion failed", 500)
+		}
 		return
 	}
 	req := prepareMediaRangeRequest(r, rs, size)

@@ -68,7 +68,14 @@ func (r *localImportRunner) shouldStartIncremental() bool {
 }
 
 func (r *localImportRunner) shouldStartSignalFull() bool {
-	return !r.isDemo && r.policy.Enabled("signal")
+	return !r.isDemo && r.signalDesktopEnabled()
+}
+
+// signalDesktopEnabled reports whether serve reads Signal Desktop by itself.
+// On Linux that could open a keyring dialog every 30 seconds, so there only
+// "openmessage import signal" and import_messages do.
+func (r *localImportRunner) signalDesktopEnabled() bool {
+	return runtimeGOOS() != "linux" && r.policy.Enabled("signal")
 }
 
 func (r *localImportRunner) syncIncremental() {
@@ -104,7 +111,7 @@ func (r *localImportRunner) syncIncremental() {
 	if r.usesWhatsAppLive == nil || !r.usesWhatsAppLive() {
 		syncPlatform("whatsapp", "WhatsApp sync complete", r.importWhatsApp)
 	}
-	if r.signalAccount != nil {
+	if r.signalAccount != nil && r.signalDesktopEnabled() {
 		if account, paired := r.signalAccount(); paired {
 			syncPlatform("signal", "Signal desktop sync complete", func() (*importer.ImportResult, error) {
 				if r.importSignalIncremental == nil {
@@ -135,7 +142,7 @@ func (r *localImportRunner) safeSyncIncremental() {
 }
 
 func (r *localImportRunner) syncSignalFull() {
-	if r.isDemo || !r.policy.Enabled("signal") {
+	if r.isDemo || !r.signalDesktopEnabled() {
 		return
 	}
 	if r.signalAccount == nil || r.importSignalFull == nil {

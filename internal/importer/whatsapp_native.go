@@ -14,8 +14,6 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsapplid"
 	"github.com/maxghenis/openmessage/internal/whatsappmedia"
-
-	_ "modernc.org/sqlite"
 )
 
 // Default path to WhatsApp Desktop's Core Data SQLite database on macOS.
@@ -75,12 +73,11 @@ func (w *WhatsAppNative) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	waDB, err := sql.Open("sqlite", dbPath+"?mode=ro")
+	waDB, err := whatsapplid.OpenReadOnly(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open WhatsApp db: %w", err)
 	}
 	defer waDB.Close()
-	waDB.SetMaxOpenConns(1)
 
 	result := &ImportResult{}
 
@@ -167,12 +164,11 @@ func (w *WhatsAppNative) RepairLegacyMediaPlaceholders(store *db.Store) (*MediaR
 		return result, nil
 	}
 
-	waDB, err := sql.Open("sqlite", dbPath+"?mode=ro")
+	waDB, err := whatsapplid.OpenReadOnly(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open WhatsApp db: %w", err)
 	}
 	defer waDB.Close()
-	waDB.SetMaxOpenConns(1)
 
 	root := filepath.Join(filepath.Dir(dbPath), "Message")
 	for _, msg := range placeholders {

@@ -107,23 +107,7 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 		return nil
 
 	case "signal":
-		supportDir := ""
-		if len(args) > 0 && !strings.HasPrefix(args[0], "--") {
-			supportDir = args[0]
-		}
-		myName := flagValue(args, "--name")
-		if myName == "" {
-			myName = "Me"
-		}
-		myAddress := flagValue(args, "--account")
-		imp := &importer.SignalDesktop{
-			SupportDir: supportDir,
-			MyName:     myName,
-			MyAddress:  myAddress,
-		}
-		if hasFlag(args, "--full") {
-			imp.SinceMS = -1
-		}
+		imp := signalDesktopImporterFromArgs(args)
 		result, err := imp.ImportFromDB(a.Store)
 		if err != nil {
 			return fmt.Errorf("import signal desktop: %w", err)
@@ -134,6 +118,27 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 	default:
 		return fmt.Errorf("unknown import source: %s\nSupported: gchat, gchat-conversation, imessage, whatsapp, signal", source)
 	}
+}
+
+func signalDesktopImporterFromArgs(args []string) *importer.SignalDesktop {
+	supportDir := ""
+	if len(args) > 0 && !strings.HasPrefix(args[0], "--") {
+		supportDir = args[0]
+	}
+	myName := flagValue(args, "--name")
+	if myName == "" {
+		myName = "Me"
+	}
+	myAddress := flagValue(args, "--account")
+	imp := &importer.SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     myName,
+		MyAddress:  myAddress,
+	}
+	if strings.TrimSpace(supportDir) != "" || hasFlag(args, "--full") {
+		imp.SinceMS = -1
+	}
+	return imp
 }
 
 func printResult(source string, result *importer.ImportResult) {
