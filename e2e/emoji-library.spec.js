@@ -36,41 +36,81 @@ test('searches common emoji and inserts a complete facepalm sequence at the curs
   await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
 });
 
-test('finds whole words before parts of words', async ({ page }) => {
+test('puts first the emoji Enter inserts, the one it inserted before the full catalog', async ({ page }) => {
   await openThread(page);
   const input = page.locator('#compose-input');
   await page.locator('#compose-emoji-btn').click();
   const search = page.locator('#compose-emoji-search');
-  const shown = page.locator('#compose-emoji-grid button:visible');
+  const grid = page.locator('#compose-emoji-grid');
+  // The first emoji on screen, by position, not by place in the page.
+  const firstShown = () => grid.evaluate(el => {
+    const shown = Array.from(el.querySelectorAll('button'))
+      .filter(button => button.style.display !== 'none')
+      .map(button => ({ emoji: button.dataset.emoji, box: button.getBoundingClientRect() }));
+    shown.sort((a, b) => (a.box.top - b.box.top) || (a.box.left - b.box.left));
+    return shown.length ? shown[0].emoji : null;
+  });
   for (const [query, first] of [
+    // What Enter inserted before the full catalog.
+    ['mic', '🎤'],              // not "anatomical heart"
+    ['air', '✈️'],              // not "blond hair"
+    ['cla', '👏'],              // not "exclamation"
+    ['right arrow', '➡️'],      // not "up-right arrow"
+    ['down arrow', '⬇️'],
+    ['open mouth', '😮'],
+    ['kitt', '🐱'],             // not "St. Kitts & Nevis"
     ['ok', '👌'],               // not "broken heart"
     ['OK', '👌'],
-    ['ski', '🎿'],              // not "skin tone"
-    ['car', '🚃'],              // not "scared"
-    ['light', '🩵'],            // not "light skin tone"
-    ['book', '📕'],             // "closed book", and "books" with it
-    ['face palm', '🤦'],
+    ['ski', '🎿'],
+    ['cross mark', '❌'],
+    ['smiling', '🙂'],          // an old keyword match, not just a name match
+    // Only in the full catalog: the first match.
+    ['melting', '🫠'],
+    ['pink heart', '🩷'],
+    ['facepalm', '🤦'],
+    ['applau', '👏'],           // through an old keyword, "applause"
+    ['☎', '☎️'],                // pasted without its variation selector
+    ['Ⓜ', 'Ⓜ️'],
     ['🇵🇾', '🇵🇾'],
-    ['Ⓜ️', 'Ⓜ️'],
-    ['facepalmi', '🤦'],        // no whole word, so part of one
-    ['dark skin', '👋🏾'],
   ]) {
     await search.fill(query);
-    await expect(shown.first(), query).toHaveAttribute('data-emoji', first);
+    await expect(grid.locator('button.emoji-top-match'), query).toHaveAttribute('data-emoji', first);
+    expect(await firstShown(), query).toBe(first);
   }
-  await search.fill('book');
-  await expect(page.locator('#compose-emoji-grid button[data-emoji="📚"]')).toBeVisible();
-  await search.fill('light');
-  await expect(page.locator('#compose-emoji-grid button[data-emoji="👋🏻"]')).toBeHidden();
+  // Skin tones aren't searched, so a short search doesn't show thousands of them.
   await search.fill('ski');
-  await expect(shown).toHaveCount(1);
+  await expect(grid.locator('button:visible')).toHaveCount(2);
+  await search.fill('light');
+  await expect(grid.locator('button[data-emoji="👋🏻"]')).toBeHidden();
+  await search.fill('waving');
+  await expect(grid.locator('button[data-emoji="👋🏻"]')).toBeVisible();
+
+  await search.fill('mic');
   await search.press('Enter');
-  await expect(input).toHaveValue('🎿');
+  await expect(input).toHaveValue('🎤');
+  await search.fill('melting');
+  await search.press('Enter');
+  await expect(input).toHaveValue('🎤🫠');
   await search.fill('');
-  await expect(shown).toHaveCount(3944);
-  const blackHeart = page.locator('#compose-emoji-grid button[data-emoji="🖤"]');
+  await expect(grid.locator('button:visible')).toHaveCount(3944);
+  await expect(grid.locator('button.emoji-top-match')).toHaveCount(0);
+  const blackHeart = grid.locator('button[data-emoji="🖤"]');
   await expect(blackHeart).toHaveAttribute('title', 'black heart');
   await expect(blackHeart).toHaveAttribute('aria-label', 'black heart');
+});
+
+test('finds the same emoji in the reaction picker', async ({ page }) => {
+  await openThread(page);
+  const message = page.locator('#messages-area .msg').last();
+  await message.hover();
+  await message.locator('.action-react').click();
+  await message.locator('.emoji-plus').click();
+  const panel = message.locator('.emoji-full-panel');
+  for (const [query, emoji] of [['applau', '👏'], ['☎', '☎️'], ['mic', '🎤']]) {
+    await panel.locator('input').fill(query);
+    await expect(panel.locator(`button[data-emoji="${emoji}"]`), query).toBeVisible();
+    await expect(panel.locator('button.emoji-top-match'), query).toHaveAttribute('data-emoji', emoji);
+  }
 });
 
 test('offers named emoji without duplicates in a narrow compose picker', async ({ page }) => {
@@ -79,11 +119,14 @@ test('offers named emoji without duplicates in a narrow compose picker', async (
   await expect(page.locator('#compose-emoji-grid button')).toHaveCount(0);
   await page.locator('#compose-emoji-btn').click();
   const catalog = await page.locator('#compose-emoji-grid').evaluate(grid => {
+    const names = new Map(OPENMESSAGE_EMOJI_DATA.flatMap(category => category.emojis));
     const buttons = Array.from(grid.querySelectorAll('button'));
     return {
       count: buttons.length,
       unique: new Set(buttons.map(button => button.dataset.emoji)).size,
-      named: buttons.every(button => button.title && button.title === button.getAttribute('aria-label')),
+      // Each button is labelled with its own catalog name, and only that.
+      named: buttons.every(button => button.title === names.get(button.dataset.emoji)
+        && button.getAttribute('aria-label') === names.get(button.dataset.emoji)),
       fits: grid.scrollWidth <= grid.clientWidth + 1,
     };
   });
