@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -142,17 +143,13 @@ func resolveThread(store *db.Store, query string, opts threadOptions) (*threadRe
 // first — rather than the oldest within the window — keeps the result correct
 // for any window size without an arbitrary cap.
 func loadConversationMessages(store *db.Store, conversationID string, opts threadOptions) ([]*db.Message, error) {
-	var (
-		msgs []*db.Message
-		err  error
-	)
+	before := int64(math.MaxInt64)
 	if opts.UntilMS > 0 {
 		// Before() is exclusive (timestamp_ms < bound); +1ms makes --until
 		// inclusive of the end-of-day boundary parseDayBound produced.
-		msgs, err = store.GetMessagesByConversationBefore(conversationID, opts.UntilMS+1, "", opts.Limit)
-	} else {
-		msgs, err = store.GetMessagesByConversation(conversationID, opts.Limit)
+		before = opts.UntilMS + 1
 	}
+	msgs, err := store.GetMessagesByConversationBefore(conversationID, before, "", opts.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("load thread %s: %w", conversationID, err)
 	}

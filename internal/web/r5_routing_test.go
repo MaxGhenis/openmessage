@@ -172,7 +172,7 @@ func TestR5CanonicalReadRoutesUseConfiguredSource(t *testing.T) {
 		wantCall string
 	}{
 		{name: "conversations", path: "/api/conversations", wantBody: "V2 Alice", wantCall: "list"},
-		{name: "messages", path: "/api/conversations/v2-conversation/messages", wantBody: "latest from v2", wantCall: "messages"},
+		{name: "messages", path: "/api/conversations/v2-conversation/messages", wantBody: "before from v2", wantCall: "before"},
 		{name: "before", path: "/api/conversations/v2-conversation/messages?before=200&before_id=v2-message", wantBody: "before from v2", wantCall: "before"},
 		{name: "after", path: "/api/conversations/v2-conversation/messages?after=200&after_id=v2-message", wantBody: "after from v2", wantCall: "after"},
 		{name: "around", path: "/api/conversations/v2-conversation/messages-around?message_id=v2-message", wantBody: "around from v2", wantCall: "around"},

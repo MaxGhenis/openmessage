@@ -148,3 +148,56 @@ func TestRepairTapbacks(t *testing.T) {
 		t.Error("unmatched tapback should be kept as a normal message")
 	}
 }
+
+func TestTapbacksSkipSignalAndWhatsAppLiteralTexts(t *testing.T) {
+	for _, platform := range []string{"signal", "whatsapp"} {
+		t.Run(platform, func(t *testing.T) {
+			store := newTestStore(t)
+			conv := platform + ":+15551234567"
+			targetID := platform + ":1000"
+			literalID := platform + ":2000"
+
+			if err := store.UpsertMessage(&Message{
+				MessageID:      targetID,
+				ConversationID: conv,
+				Body:           "see you at 8",
+				TimestampMS:    1000,
+				Status:         "received",
+				SourcePlatform: platform,
+				SourceID:       "1000",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			literalTapback := &Message{
+				MessageID:      literalID,
+				ConversationID: conv,
+				Body:           `Loved "see you at 8"`,
+				TimestampMS:    2000,
+				Status:         "sent",
+				IsFromMe:       true,
+				SourcePlatform: platform,
+				SourceID:       "2000",
+			}
+			if applied, err := store.ApplyTapback(literalTapback); err != nil || applied {
+				t.Fatalf("ApplyTapback(%s) = (%v, %v), want (false, nil)", platform, applied, err)
+			}
+			if err := store.UpsertMessage(literalTapback); err != nil {
+				t.Fatal(err)
+			}
+
+			if n, err := store.RepairTapbacks(); err != nil || n != 0 {
+				t.Fatalf("RepairTapbacks() = (%d, %v), want (0, nil)", n, err)
+			}
+
+			kept, err := store.GetMessageByID(literalID)
+			if err != nil || kept == nil || kept.Body != `Loved "see you at 8"` {
+				t.Fatalf("%s literal text deleted or altered by RepairTapbacks: %+v, err=%v", platform, kept, err)
+			}
+			target, err := store.GetMessageByID(targetID)
+			if err != nil || target == nil || target.Reactions != "" {
+				t.Fatalf("%s target message unexpectedly gained reactions: %+v, err=%v", platform, target, err)
+			}
+		})
+	}
+}

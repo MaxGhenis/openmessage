@@ -814,6 +814,60 @@ func TestGetMessagesWithLimit(t *testing.T) {
 	}
 }
 
+// Ten copies of one notice fill a page with nothing to read. The page has to
+// hold limit other messages, or the thread may be too short to scroll.
+func TestGetMessagesFillsThePagePastRepeatedSwitchNotices(t *testing.T) {
+	ts := newTestServer(t)
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 14; i++ {
+		msg := &db.Message{MessageID: fmt.Sprintf("m%02d", i), ConversationID: "c1", Body: "text", TimestampMS: int64(i * 100)}
+		if i > 4 {
+			msg.Body, msg.Status = "Texting with SMS/MMS", "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+		}
+		if err := ts.store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(query, want string) {
+		t.Helper()
+		resp, err := http.Get(ts.server.URL + "/api/conversations/c1/messages" + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msgs []db.Message
+		err = json.NewDecoder(resp.Body).Decode(&msgs)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, len(msgs))
+		for i, msg := range msgs {
+			ids[i] = msg.MessageID
+		}
+		if got := strings.Join(ids, " "); got != want {
+			t.Errorf("%s = %s, want %s", query, got, want)
+		}
+	}
+	expect("?limit=3", "m05 m04 m03")
+	expect("?limit=3&before=900", "m05 m04 m03")
+	expect("?limit=3&after=400", "m05")
+	// One message is for a notification. A repeated notice has nothing to show,
+	// and the message before it is old.
+	expect("?limit=1", "")
+	if err := ts.store.UpsertMessage(&db.Message{MessageID: "m15", ConversationID: "c1", Body: "text", TimestampMS: 1500}); err != nil {
+		t.Fatal(err)
+	}
+	expect("?limit=1", "m15")
+	// The same switch again, at the same time as m15: the answer compares
+	// messages, not times.
+	if err := ts.store.UpsertMessage(&db.Message{MessageID: "m16", ConversationID: "c1", Body: "Texting with SMS/MMS", Status: "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT", TimestampMS: 1500}); err != nil {
+		t.Fatal(err)
+	}
+	expect("?limit=1", "")
+}
+
 func TestGetMessagesWithPagingParams(t *testing.T) {
 	ts := newTestServer(t)
 

@@ -263,11 +263,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		publishOverallStatus()
 	}
 	identityName := app.LocalIdentityName()
-	macNotifier := notify.NewMacOSNotifier(logger, macOSNotificationsEnabled(interactiveTerminal), baseURL, a.Store, identityName)
-	if macNotifier.Enabled() {
-		logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
+	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
+	var receiptTracker *web.ReadReceiptTracker
+	if opts.web && !isDemo {
+		receiptTracker = web.NewReadReceiptTracker()
+		a.OnReadReceiptCandidate = receiptTracker.Add
 	}
-	a.OnIncomingMessage = macNotifier.NotifyIncomingMessage
 
 	var googleLifecycle *googleadapter.Adapter
 	var googleSupervisor *bridge.Supervisor
@@ -767,33 +768,36 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		httpHandler := http.Handler(nil)
 		if opts.web {
 			httpHandler = web.APIHandlerWithOptions(a.Store, nil, logger, mcpHTTPHandler, web.APIOptions{
-				Auth:                  controlAuth,
-				V2:                    v2Options,
-				V2IngestCounters:      v2IngestCounters,
-				Activity:              freshnessActivity,
-				GoogleSMSPath:         googleSMSPathMonitor(stack, v2Ingest),
-				Reads:                 reads,
-				V2Primary:             v2Primary,
-				Client:                a.GetClient,
-				Events:                events,
-				IdentityName:          identityName,
-				IsConnected:           isConnected,
-				GoogleStatus:          googleStatus,
-				RecordGoogleSend:      recordGoogleSend,
-				RecordGoogleSendError: recordGoogleSendError,
-				GooglePhoneResponding: a.GooglePhoneResponding,
-				MarkGoogleAuthExpired: markGoogleAuthExpired,
-				ReconnectGoogle:       reconnectGoogle,
-				Unpair:                unpairGoogle,
-				WhatsAppStatus:        func() any { return a.WhatsAppStatus() },
-				ConnectWhatsApp:       connectWhatsApp,
-				PairWhatsAppPhone:     pairWhatsAppPhone,
-				UnpairWhatsApp:        unpairWhatsApp,
-				SignalStatus:          func() any { return a.SignalStatus() },
-				ConnectSignal:         connectSignal,
-				ReplaySignalRecovery:  a.ReplaySignalRecoveryQueue,
-				UnpairSignal:          unpairSignal,
-				LeaveWhatsAppGroup:    a.LeaveWhatsAppGroup,
+				Auth:                    controlAuth,
+				V2:                      v2Options,
+				V2IngestCounters:        v2IngestCounters,
+				Activity:                freshnessActivity,
+				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
+				ReadReceiptTracker:      receiptTracker,
+				SendWhatsAppReadReceipt: a.SendWhatsAppReadReceiptWithClient,
+				SendSignalReadReceipt:   a.SendSignalReadReceiptWithClient,
+				Reads:                   reads,
+				V2Primary:               v2Primary,
+				Client:                  a.GetClient,
+				Events:                  events,
+				IdentityName:            identityName,
+				IsConnected:             isConnected,
+				GoogleStatus:            googleStatus,
+				RecordGoogleSend:        recordGoogleSend,
+				RecordGoogleSendError:   recordGoogleSendError,
+				GooglePhoneResponding:   a.GooglePhoneResponding,
+				MarkGoogleAuthExpired:   markGoogleAuthExpired,
+				ReconnectGoogle:         reconnectGoogle,
+				Unpair:                  unpairGoogle,
+				WhatsAppStatus:          func() any { return a.WhatsAppStatus() },
+				ConnectWhatsApp:         connectWhatsApp,
+				PairWhatsAppPhone:       pairWhatsAppPhone,
+				UnpairWhatsApp:          unpairWhatsApp,
+				SignalStatus:            func() any { return a.SignalStatus() },
+				ConnectSignal:           connectSignal,
+				ReplaySignalRecovery:    a.ReplaySignalRecoveryQueue,
+				UnpairSignal:            unpairSignal,
+				LeaveWhatsAppGroup:      a.LeaveWhatsAppGroup,
 				WhatsAppQRCode: func() (any, error) {
 					return a.WhatsAppQRCode()
 				},
@@ -1255,6 +1259,30 @@ func withEnvOverride(env []string, key, value string) []string {
 		out = append(out, entry)
 	}
 	return append(out, prefix+value)
+}
+
+func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string) *notify.MacOSNotifier {
+	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, a.Store, identityName)
+	if macNotifier.Enabled() {
+		a.Logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
+	}
+	installIncomingMessageHandler(a, macNotifier)
+	return macNotifier
+}
+
+func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier) {
+	a.OnIncomingMessage = func(message *db.Message) {
+		if !notifier.Accept(message) {
+			return
+		}
+		changed, err := a.Store.UnarchiveConversation(message.ConversationID)
+		if err != nil {
+			a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
+		} else if changed && a.OnConversationsChange != nil {
+			a.OnConversationsChange()
+		}
+		notifier.ShowAccepted(message)
+	}
 }
 
 func macOSNotificationsEnabled(interactive bool) bool {

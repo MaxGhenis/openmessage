@@ -565,10 +565,15 @@ func TestSignalCleanupKeepsTheSearchIndexInSync(t *testing.T) {
 	}
 }
 
-// A save reads the stored body before it writes. It waits for another
+// A save reads the stored row before it writes. It waits for another
 // connection's write lock, as a write-first save always did, instead of
-// failing at once with SQLITE_BUSY.
+// failing at once with SQLITE_BUSY. It then sees what that connection wrote.
 func TestUpsertMessageWaitsForAnotherConnectionsWriteLock(t *testing.T) {
+	t.Run("live", func(t *testing.T) { testSaveWaitsForWriteLock(t, (*Store).UpsertMessage, false) })
+	t.Run("archived", func(t *testing.T) { testSaveWaitsForWriteLock(t, (*Store).UpsertArchivedMessage, true) })
+}
+
+func testSaveWaitsForWriteLock(t *testing.T, save func(*Store, *Message) error, keepsMention bool) {
 	path := filepath.Join(t.TempDir(), "messages.db")
 	first, err := New(path)
 	if err != nil {
@@ -588,25 +593,28 @@ func TestUpsertMessageWaitsForAnotherConnectionsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Begin(second): %v", err)
 	}
-	if _, err := holder.Exec(`UPDATE conversations SET name = name`); err != nil {
+	if _, err := holder.Exec(`UPDATE messages SET mentions_me = 1`); err != nil {
 		holder.Rollback()
 		t.Fatalf("take the write lock: %v", err)
 	}
 	saved := make(chan error, 1)
 	go func() {
-		saved <- first.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "after", TimestampMS: 1000})
+		saved <- save(first, &Message{MessageID: "m1", ConversationID: "c1", Body: "after", TimestampMS: 1000})
 	}()
 	select {
 	case err := <-saved:
 		holder.Rollback()
-		t.Fatalf("UpsertMessage returned while another connection held the write lock: %v", err)
+		t.Fatalf("the save returned while another connection held the write lock: %v", err)
 	case <-time.After(300 * time.Millisecond):
 	}
 	if err := holder.Commit(); err != nil {
 		t.Fatalf("Commit(second): %v", err)
 	}
 	if err := <-saved; err != nil {
-		t.Fatalf("UpsertMessage once the lock was free: %v", err)
+		t.Fatalf("the save once the lock was free: %v", err)
+	}
+	if got, err := first.GetMessageByID("m1"); err != nil || got == nil || got.MentionsMe != keepsMention {
+		t.Fatalf("message = %+v, %v; want mentions_me = %v", got, err, keepsMention)
 	}
 	if got, want := searchIndexEntries(t, first), []string{"m1\x00after"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("search index = %q, want %q", got, want)

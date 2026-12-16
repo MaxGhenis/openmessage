@@ -3731,6 +3731,10 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 		if !slices.Equal(missing, []string{"partial-nosize.bin"}) {
 			t.Fatalf("missingOrIncompleteAttachments(nil size) = %v, want [partial-nosize.bin]", missing)
 		}
+		zero := int64(0)
+		if got := rpc.missingOrIncompleteAttachments([]signalAttachment{{ID: "partial-nosize.bin", Size: &zero}}); !slices.Equal(got, []string{"partial-nosize.bin"}) {
+			t.Fatalf("missingOrIncompleteAttachments(size 0) = %v, want [partial-nosize.bin]", got)
+		}
 		exactSize := int64(len("partial"))
 		complete := rpc.missingOrIncompleteAttachments([]signalAttachment{{ID: "partial-nosize.bin", Size: &exactSize}})
 		if len(complete) != 0 {

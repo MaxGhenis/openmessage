@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1051,6 +1053,112 @@ func TestGetMessagesByConversationPaging(t *testing.T) {
 	}
 	if after[0].TimestampMS != 300 || after[1].TimestampMS != 400 {
 		t.Fatalf("after ordering: got [%d %d], want [300 400]", after[0].TimestampMS, after[1].TimestampMS)
+	}
+}
+
+func TestThreadPagesLeaveOutRepeatedSwitchNotices(t *testing.T) {
+	const toRCS, toText = "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS", "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+	store := newTestStore(t)
+	var all, direct []string
+	for i, row := range []struct {
+		status, body string
+		ts           int64
+		repeated     bool
+	}{
+		{"DELIVERED", "hi", 100, false},
+		{toRCS, "Now RCS", 200, false},
+		{toRCS, "Now RCS", 300, true},
+		{"DELIVERED", "hello", 400, false},
+		{toRCS, "Now RCS", 500, true},
+		{toText, "Now SMS", 600, false},
+		{toText, "Now SMS", 600, true},
+		{toRCS, "Now RCS", 700, false},
+		{"TOMBSTONE_ONE_ON_ONE_SMS_CREATED", "Texting", 800, false},
+		{toRCS, "Now RCS", 900, false},
+		{toText, "Now RCS", 1000, false},
+		{toText, "Now SMS", 1100, false},
+		{"TOMBSTONE_ENCRYPTED", "Encrypted", 1200, false},
+		{"TOMBSTONE_ENCRYPTED", "Encrypted", 1300, false},
+		{"DELIVERED", "Encrypted", 1400, false},
+		{"", "", 1500, false},
+		{toRCS, "Now RCS", 1600, false},
+		{toText, "Now RCS", 1600, false},
+		{toRCS, "Now RCS", 1700, false},
+		{toRCS, "", 1800, false},
+		{toRCS, "", 1900, true},
+		{toRCS, "Now RCS", 2000, false},
+	} {
+		id := fmt.Sprintf("m%02d", i+1)
+		all = append(all, id)
+		if !row.repeated {
+			direct = append(direct, id)
+		}
+		for _, conversation := range []string{"direct", "group"} {
+			if err := store.UpsertMessage(&Message{
+				MessageID: conversation + ":" + id, ConversationID: conversation,
+				Status: row.status, Body: row.body, TimestampMS: row.ts,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := store.UpsertMessage(&Message{MessageID: "another:m01", ConversationID: "another", Status: toRCS, Body: "Now RCS", TimestampMS: 50}); err != nil {
+		t.Fatal(err)
+	}
+	// Messages can arrive before their conversation, which may be a group.
+	early, err := store.GetMessagesByConversationBefore("direct", math.MaxInt64, "", 100)
+	if err != nil || len(early) != len(all) {
+		t.Errorf("thread without a conversation = %d messages, %v; want all %d", len(early), err, len(all))
+	}
+	for _, conversation := range []*Conversation{{ConversationID: "direct"}, {ConversationID: "group", IsGroup: true}} {
+		if err := store.UpsertConversation(conversation); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const size = 3
+	for conversation, want := range map[string][]string{"direct": direct, "group": all} {
+		check := func(name string, page []*Message, err error, from, to int) {
+			t.Helper()
+			got := make([]string, 0, len(page))
+			for _, msg := range page {
+				got = append(got, strings.TrimPrefix(msg.MessageID, conversation+":"))
+			}
+			if from > to {
+				slices.Reverse(got)
+				from, to = to, from
+			}
+			if err != nil || !slices.Equal(got, want[from:to]) {
+				t.Errorf("%s %s = %v, %v; want %v", conversation, name, got, err, want[from:to])
+			}
+		}
+		page, err := store.GetMessagesByConversationBefore(conversation, math.MaxInt64, "", len(all))
+		check("thread", page, err, len(want), 0)
+		for i, id := range want {
+			msg, err := store.GetMessageByID(conversation + ":" + id)
+			if err != nil || msg == nil {
+				t.Fatalf("get %s: %v, %v", id, msg, err)
+			}
+			first, last := max(i-size, 0), min(i+1+size, len(want))
+			page, err = store.GetMessagesByConversationBefore(conversation, msg.TimestampMS, msg.MessageID, size)
+			check("before "+id, page, err, i, first)
+			page, err = store.GetMessagesByConversationAfter(conversation, msg.TimestampMS, msg.MessageID, size)
+			check("after "+id, page, err, i+1, last)
+			page, err = store.GetMessagesAroundMessage(conversation, msg.MessageID, size, size)
+			check("around "+id, page, err, first, last)
+		}
+		page, err = store.GetMessagesByConversationAfter(conversation, 150, "", len(all))
+		check("after a time", page, err, 1, len(want))
+	}
+
+	// A search can land on a notice that the thread leaves out.
+	found, err := store.GetMessagesAroundMessage("direct", "direct:m05", 1, 1)
+	if err != nil || len(found) != 3 || found[0].MessageID != "direct:m04" || found[1].MessageID != "direct:m05" || found[2].MessageID != "direct:m06" {
+		t.Errorf("around a repeated notice = %v, %v", found, err)
+	}
+	stored, err := store.GetMessagesByConversation("direct", 100)
+	if err != nil || len(stored) != len(all) {
+		t.Errorf("stored messages = %d, %v; want all %d", len(stored), err, len(all))
 	}
 }
 

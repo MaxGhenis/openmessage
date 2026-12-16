@@ -1285,13 +1285,14 @@ func (b *Bridge) handleDaemonReceiveBatch(account string, batch []daemonReceiveN
 	hadPriorRetained := b.walRetained.Load() || len(b.walMemory) > 0
 	batchRejected := false
 	var unpersisted []daemonReceiveNotification
+	liveDaemon := b.activeDaemon()
 	for _, item := range batch {
 		line := bytes.TrimSpace(item.Line)
 		if len(line) == 0 {
 			continue
 		}
 		rejectBefore := b.ingressRejected.Load()
-		if _, err := b.processReceiveLineWithFailures(account, line, true, item.AttachmentErrors); err != nil {
+		if _, err := b.processReceiveLineWithOptions(account, line, true, item.AttachmentErrors, liveDaemon); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal daemon receive payload")
 		}
 		if b.shouldPreserveWAL(rejectBefore) {
@@ -2045,30 +2046,34 @@ func (c *jsonRPCConn) missingOrIncompleteAttachments(atts []signalAttachment) []
 	if c.configDir == "" {
 		return envelopeAttachmentIDs(&signalEnvelope{DataMessage: &signalDataMessage{Attachments: atts}})
 	}
-	attachmentsDir := filepath.Join(c.configDir, "attachments")
 	var missing []string
 	for _, att := range atts {
-		id := strings.TrimSpace(att.ID)
-		if id == "" {
-			continue
-		}
-		complete := false
-		for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
-			base := filepath.Base(candidate)
-			if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
-				continue
-			}
-			info, err := os.Stat(filepath.Join(attachmentsDir, base))
-			if err == nil && info.Mode().IsRegular() && info.Size() > 0 && att.Size != nil && *att.Size > 0 && info.Size() >= *att.Size {
-				complete = true
-				break
-			}
-		}
-		if !complete {
+		// Without the size the sender declared, the file may still be arriving.
+		if id := strings.TrimSpace(att.ID); id != "" && (att.Size == nil || !signalAttachmentHas(c.configDir, id, *att.Size)) {
 			missing = append(missing, id)
 		}
 	}
 	return slices.Clip(missing)
+}
+
+// signalAttachmentHas reports whether signal-cli's file for id holds at least
+// want bytes.
+func signalAttachmentHas(configDir, id string, want int64) bool {
+	id = strings.TrimSpace(id)
+	if configDir == "" || id == "" || want <= 0 {
+		return false
+	}
+	for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
+		base := filepath.Base(candidate)
+		if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(configDir, "attachments", base))
+		if err == nil && info.Mode().IsRegular() && info.Size() >= want {
+			return true
+		}
+	}
+	return false
 }
 
 func extractRPCResponseData(err error) []byte {

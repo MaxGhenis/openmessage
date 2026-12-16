@@ -58,6 +58,30 @@ func (s *Store) UpsertMessage(m *Message) error {
 	return tx.Commit()
 }
 
+// UpsertArchivedMessage stores a copy read from another app's archive. The
+// archive can add a mention of you to a stored message but never remove one:
+// the live connection may have seen a mention that the archive didn't record,
+// and once a message is edited only the live connection's flag is current.
+func (s *Store) UpsertArchivedMessage(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var mentionsMe, edited bool
+	err = tx.QueryRow(`SELECT mentions_me, edited FROM messages WHERE message_id = ?`, m.MessageID).Scan(&mentionsMe, &edited)
+	if err == nil {
+		m.MentionsMe = mentionsMe || (m.MentionsMe && !edited)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type messageUpsertState struct {
 	Existed           bool
 	NewlyReconcilable bool
@@ -245,16 +269,40 @@ func DisplayProtocolFromStatus(status string) string {
 	return ""
 }
 
-// UpdateMessageReactions explicitly sets the reactions JSON for a message,
-// including clearing it (empty string) when the last reaction is removed.
+// UpdateMessageReactions replaces a message's reactions JSON with what change
+// returns for the stored one, which it can clear (empty string) when the last
+// reaction is removed. It reads and writes in one transaction, so reactions
+// that arrive at the same time don't overwrite each other. change must not use
+// the store. UpdateMessageReactions reports whether the reactions changed, and
+// leaves a message that's no longer stored alone.
 // Reaction changes go through this dedicated path rather than UpsertMessage
 // because UpsertMessage deliberately preserves existing reactions when handed
 // an empty value (to survive status-only re-deliveries) — which would
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
-func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
-	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
-	return err
+func (s *Store) UpdateMessageReactions(messageID string, change func(stored string) (string, bool, error)) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var stored string
+	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	reactions, changed, err := change(stored)
+	if err != nil || !changed {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // EditMessage updates an existing message's body, marks it edited, and keeps
@@ -470,6 +518,29 @@ func storedMessageStateTx(tx *sql.Tx, messageID string) (body, mime, status stri
 	return body, mime, status, ingestSeq, existed, err
 }
 
+// notARepeatedNotice is the part of a thread page's query that leaves out
+// repeated protocol-switch notices. Google can send one notice many times, each
+// with its own ID. In a direct thread, a switch notice that says the same as the
+// system notice before it adds nothing. The query skips it, so that a full page
+// still has limit messages to show. CASE keeps SQLite from looking for an
+// earlier notice unless the message is a switch notice itself.
+const notARepeatedNotice = `
+			AND NOT IFNULL(CASE WHEN
+				messages.status GLOB 'TOMBSTONE_PROTOCOL_SWITCH*'
+				AND (SELECT is_group FROM conversations WHERE conversation_id = messages.conversation_id) = 0
+				THEN (messages.status, messages.body) = (
+					SELECT earlier.status, earlier.body
+					FROM messages earlier
+					WHERE earlier.conversation_id = messages.conversation_id
+						AND earlier.status GLOB 'TOMBSTONE_*'
+						AND (earlier.timestamp_ms, earlier.message_id) < (messages.timestamp_ms, messages.message_id)
+					ORDER BY earlier.timestamp_ms DESC, earlier.message_id DESC
+					LIMIT 1
+				) END, 0)
+`
+
+// GetMessagesByConversation returns the newest stored messages, newest first.
+// It includes the repeated notices that thread pages leave out.
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
 	rows, err := s.db.Query(`
 		SELECT `+messageColumns+`
@@ -485,11 +556,13 @@ func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*
 	return scanMessages(rows)
 }
 
+// GetMessagesByConversationBefore returns a thread page, newest first, without
+// repeated notices.
 func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS int64, beforeID string, limit int) ([]*Message, error) {
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND timestamp_ms < ?
+		WHERE conversation_id = ? AND timestamp_ms < ?` + notARepeatedNotice + `
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -498,7 +571,7 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 		query = `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
+		WHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))` + notARepeatedNotice + `
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -512,11 +585,13 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 	return scanMessages(rows)
 }
 
+// GetMessagesByConversationAfter returns a thread page, oldest first, without
+// repeated notices.
 func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS int64, afterID string, limit int) ([]*Message, error) {
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND timestamp_ms > ?
+		WHERE conversation_id = ? AND timestamp_ms > ?` + notARepeatedNotice + `
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -525,7 +600,7 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 		query = `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
+		WHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))` + notARepeatedNotice + `
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -661,6 +736,8 @@ func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS,
 	return scanMessages(rows)
 }
 
+// GetMessagesAroundMessage returns a message and the thread around it, oldest
+// first, without repeated notices. The message itself is always there.
 func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, before, after int) ([]*Message, error) {
 	if before < 0 {
 		before = 0
@@ -688,7 +765,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
+			AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))`+notARepeatedNotice+`
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`, conversationID, anchor.TimestampMS, anchor.TimestampMS, anchor.MessageID, before)
@@ -704,7 +781,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
+			AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))`+notARepeatedNotice+`
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`, conversationID, anchor.TimestampMS, anchor.TimestampMS, anchor.MessageID, after)

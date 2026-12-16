@@ -2,7 +2,31 @@ package app
 
 import "strings"
 
-const googleAuthExpiredStatusMessage = "Google Messages session cookie expired; refreshing and reconnecting..."
+const (
+	googleAuthExpiredStatusMessage = "Google Messages session cookie expired; refreshing and reconnecting..."
+	googleAuthExpiredManualMessage = "Google Messages session cookie expired; pair again"
+	googleAuthExpiredRetryMessage  = "Google Messages session cookie expired; reconnect or pair again"
+)
+
+func googleExpiredLastError(lastError string, supervisor *GoogleSupervisorStatus) string {
+	authExpiredBlock := supervisor != nil && supervisor.State == "blocked" &&
+		(supervisor.ErrorClass == "credentials_expired" ||
+			supervisor.ErrorFingerprint == "google_auth_expired" ||
+			supervisor.BlockReason == "repair_failed" ||
+			supervisor.BlockReason == "repair_unavailable")
+	genericReconnect := lastError == "" ||
+		lastError == "Google Messages connection lost; reconnecting…" ||
+		lastError == "Google Messages sync interrupted; reconnecting…"
+	if lastError != googleAuthExpiredStatusMessage && !(authExpiredBlock && genericReconnect) {
+		return lastError
+	}
+	if supervisor != nil && supervisor.State == "blocked" &&
+		supervisor.BlockReason == "repeated_failure" &&
+		supervisor.ErrorClass == "credentials_expired" {
+		return googleAuthExpiredRetryMessage
+	}
+	return googleAuthExpiredManualMessage
+}
 
 // IsGoogleAuthExpiredError reports whether a Google Messages API error means
 // the linked-device web cookies/session are no longer accepted by Google.

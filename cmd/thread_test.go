@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,6 +221,27 @@ func TestResolveThread_Limit(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("limited message[%d]: got %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestResolveThread_LeavesOutRepeatedSwitchNotices(t *testing.T) {
+	store := newThreadTestStore(t)
+	mustUpsertConv(t, store, &db.Conversation{ConversationID: "c-notices", Name: "Notices"})
+	for i, body := range []string{"hi", "Texting with SMS/MMS", "Texting with SMS/MMS"} {
+		msg := &db.Message{MessageID: fmt.Sprintf("n%d", i), ConversationID: "c-notices", Body: body, TimestampMS: day("2026-03-11") + int64(i)}
+		if i > 0 {
+			msg.Status = "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+		}
+		mustUpsertMsg(t, store, msg)
+	}
+	for _, until := range []int64{0, day("2026-03-12")} {
+		res, err := resolveThread(store, "c-notices", threadOptions{Limit: 2, UntilMS: until})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(bodies(res.Messages), ", "); got != "hi, Texting with SMS/MMS" {
+			t.Errorf("until %d: got %q, want the text and one notice", until, got)
 		}
 	}
 }
