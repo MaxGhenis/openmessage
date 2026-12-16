@@ -3350,6 +3350,50 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .toBe(0);
 });
 
+test('retries a session-expired Google send when status stays connected after fast repair', async ({ page }) => {
+  const outbound = `Fast repair retry ${Date.now()}`;
+  let sendRequests = 0;
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: true,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    }),
+  }));
+  await page.route('**/api/v1/outbox/messages', route => {
+    sendRequests += 1;
+    if (sendRequests === 1) {
+      return route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.' }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'e2e-fast-repair-outbox', local_message_id: 'e2e-fast-repair-message', state: 'queued', deduplicated: false }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => sendRequests).toBe(1);
+  await expect.poll(() => sendRequests, { timeout: 5000 }).toBe(2);
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+});
+
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
   let sendRequests = 0;

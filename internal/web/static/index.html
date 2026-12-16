@@ -12325,7 +12325,8 @@ body.sidebar-resizing {
     const changed = [];
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
-      if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
+      if (item.platform !== platform || item.status !== 'pending') return;
+      if (!item.wait_for_reconnect && !(Number(item.next_attempt_at || 0) > 0)) return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
       changed.push(item.id);
@@ -12500,7 +12501,10 @@ body.sidebar-resizing {
             }
             const attempts = Number(liveItem.attempts || 0) + 1;
             const retryable = queuedSendErrorIsRetryable(err);
-            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
+            // Only park on wait_for_reconnect when the frontend actually sees the platform as not ready;
+            // if a fast backend repair (e.g. 100ms Google cookie refresh) already reconnected without a
+            // visible false->true status transition, fall back to a timed retry instead of stalling forever.
+            const requiresReconnect = retryable && !platformReadyForQueuedSend(liveItem.platform);
             const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
             const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
             const keepPending = requiresReconnect || canTimedRetry;
