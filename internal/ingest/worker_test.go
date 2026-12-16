@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
 func TestWorkerChangesBroadcastAfterProjectedDrain(t *testing.T) {
@@ -41,6 +42,47 @@ func TestWorkerChangesBroadcastAfterProjectedDrain(t *testing.T) {
 		t.Fatal("Changes() did not replace the closed broadcast channel")
 	}
 	assertWorkerChangeOpen(t, next, "replacement channel")
+}
+
+// The database stays busy through every attempt of the startup drain. Nothing
+// else arrives, so only Run's own retry can store the message.
+func TestRunRetriesAFrameLeftUnprocessedOnAQuietAccount(t *testing.T) {
+	harness := i01NewHarness(t, i01DecoderFunc(func(
+		context.Context,
+		bridge.RawIngressRecord,
+	) ([]bridge.Event, error) {
+		return append([]bridge.Event{{
+			Kind: bridge.EventConversation,
+			Conversation: &bridge.ConversationEvent{
+				RemoteConversationID: i01RemoteConversationID, Kind: "direct", Title: "Ann",
+			},
+		}}, i01OutgoingMessageEvents("retried", "body", "")...), nil
+	}), nil)
+	busy := hpTransientError(t)
+	var failures atomic.Int32
+	harness.worker.fault = func(point string) error {
+		if point == "conversation-upserted" && failures.Add(1) <= maxTransientRetries+1 {
+			return busy
+		}
+		return nil
+	}
+	harness.worker.retryEvery = 20 * time.Millisecond
+	// Straight into the inbox: the sink would also wake the worker.
+	if _, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID: "inbox-retried", AccountID: i01AccountID, Generation: 1,
+		Codec: i01Codec, CodecVersion: 1, Payload: []byte("frame"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	i01StartWorker(t, harness.worker)
+	i01WaitFor(t, "the message after the database freed up", func() bool {
+		message, err := i01GetMessage(harness.messages, "retried")
+		return err == nil && message.Body == "body"
+	})
+	if failed := failures.Load(); failed <= maxTransientRetries+1 {
+		t.Fatalf("attempts = %d, want the startup drain to fail first", failed)
+	}
 }
 
 func TestWorkerChangesDoesNotBroadcastForQuarantinedOrNoopDrain(t *testing.T) {
