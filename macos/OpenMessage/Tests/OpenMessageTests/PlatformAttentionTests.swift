@@ -63,6 +63,13 @@ final class PlatformAttentionTests: XCTestCase {
         {"whatsapp": {"connected": false, "paired": true}}
         """))
         XCTAssertNil(PlatformAttention.loggedOutNotificationBody(linked[0]))
+
+        // The library reports the logout before it deletes the old session.
+        let deleting = PlatformAttention.evaluate(status: status("""
+        {"whatsapp": {"connected": false, "paired": true, "logged_out": true}}
+        """))
+        XCTAssertEqual(deleting.map(\.reason), [.loggedOut])
+        XCTAssertEqual(PlatformAttention.loggedOutNotificationBody(deleting[0]), sentence)
     }
 
     // A backend from before stale_reason existed only says "stale".

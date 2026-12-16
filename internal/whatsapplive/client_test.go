@@ -1805,10 +1805,19 @@ func TestStatusReportsOnlyALogoutFromOutside(t *testing.T) {
 	bridge.handleEvent(&waevents.PairSuccess{})
 	want(false, "after linking again")
 	bridge.handleEvent(&waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	bridge.mu.RLock()
+	retired := bridge.client
+	bridge.mu.RUnlock()
+	if retired == nil {
+		t.Fatal("bridge has no client to retire")
+	}
 	if err := bridge.Unpair(); err != nil {
 		t.Fatalf("Unpair(): %v", err)
 	}
 	want(false, "after unlinking here")
+	// The old client's logout can arrive after the unlink replaced it.
+	bridge.applyEventWithSource(retired, &waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	want(false, "after a logout from the client the unlink replaced")
 }
 
 func TestUnpairReconnectsBeforeLogout(t *testing.T) {
@@ -1928,6 +1937,25 @@ func TestUnpairFallsBackToLocalDeleteAfterRemoteFailure(t *testing.T) {
 				t.Fatalf("calls = %q, want %q", got, tt.wantCalls)
 			}
 		})
+	}
+}
+
+// The library reports a logout before it deletes the session, so the status
+// says logged out while the old device is still on disk, and keeps saying it
+// once the device is gone.
+func TestStatusKeepsALogoutWhileTheSessionIsDeleted(t *testing.T) {
+	bridge := newPairedBridgeForUnpairTest(t)
+	bridge.mu.RLock()
+	client := bridge.client
+	bridge.mu.RUnlock()
+
+	bridge.applyEventWithSource(client, &waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	if status := bridge.Status(); !status.LoggedOut || !status.Paired {
+		t.Fatalf("status before the session is deleted = %+v, want logged out and still paired", status)
+	}
+	client.Store.ID = nil
+	if status := bridge.Status(); !status.LoggedOut || status.Paired {
+		t.Fatalf("status after the session is deleted = %+v, want logged out and not paired", status)
 	}
 }
 

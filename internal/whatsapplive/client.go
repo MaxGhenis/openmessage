@@ -2930,7 +2930,11 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 		b.handleDisconnected("")
 	case *waevents.LoggedOut:
 		b.mu.Lock()
-		b.loggedOut = true
+		// Only the current client's logout counts. Unlinking here replaces the
+		// client, and a logout from the old one can still be on its way.
+		if source == nil || b.client == source {
+			b.loggedOut = true
+		}
 		b.mu.Unlock()
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
 	case *waevents.StreamReplaced:

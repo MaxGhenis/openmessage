@@ -64,7 +64,9 @@ struct PlatformAttention: Equatable {
             let needsRepair = (p["needs_repair"] as? Bool) ?? false
             let authExpired = (p["auth_expired"] as? Bool) ?? false
             let reconnecting = (p["reconnecting"] as? Bool) ?? false
-            if !paired && ((p["logged_out"] as? Bool) ?? false) {
+            // A confirmed logout wins even while the old session is still on
+            // disk: the library deletes it after reporting the logout.
+            if (p["logged_out"] as? Bool) ?? false {
                 return PlatformAttention(key: platform.key, name: platform.name, reason: .loggedOut)
             }
             if paired && !connected && ((p["repair_failing"] as? Bool) ?? false) {
