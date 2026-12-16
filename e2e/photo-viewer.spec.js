@@ -420,6 +420,47 @@ test('Previous still works after a UUID placeholder is confirmed with the same m
   await expectPhoto(page, 1);
 });
 
+test('a photo that is in the thread twice keeps its own place', async ({ page }) => {
+  await page.goto('/');
+  await servePhotos(page);
+  const at = Date.now() - 60_000;
+  await openThread(page, [
+    photoMessage('photo-1', at, { MediaID: 'same' }),
+    photoMessage('photo-2', at + 1),
+    photoMessage('photo-3', at + 2, { MediaID: 'same' }),
+    photoMessage('photo-4', at + 3),
+  ]);
+  await inlinePhoto(page, 'photo-3').press('Enter');
+  await expectPhoto(page, 3, { after: true });
+  await page.keyboard.press('ArrowRight');
+  await expectPhoto(page, 4, { after: false });
+  await page.keyboard.press('Escape');
+  await expect(inlinePhoto(page, 'photo-4')).toBeFocused();
+});
+
+test('a photo being sent twice is not confused with its copy when the first is confirmed', async ({ page }) => {
+  await page.goto('/');
+  await servePhotos(page);
+  await page.route(/\/api\/media\/tmp_v2_(first|second)(\?|$)/,
+    route => route.fulfill({ contentType: 'image/png', body: queuedPhoto }));
+  const at = Date.now() - 60_000;
+  const sending = { IsFromMe: true, Status: 'OUTGOING_SENDING', MediaID: 'v2blob:same' };
+  const messages = [
+    photoMessage('photo-1', at),
+    photoMessage('tmp_v2_first', at + 1, sending),
+    photoMessage('tmp_v2_second', at + 2, sending),
+  ];
+  await openThread(page, messages);
+  await inlinePhoto(page, 'tmp_v2_first').press('Enter');
+  await expect.poll(() => photo(page).evaluate(el => el.naturalWidth)).toBe(5);
+  messages[1] = photoMessage('photo-2', at + 1, { IsFromMe: true, Status: 'OUTGOING_DELIVERED' });
+  await redrawThread(page);
+  await expect(inlinePhoto(page, 'photo-2')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(viewer(page)).toHaveCount(0);
+  await expect(page.locator('#compose-input')).toBeFocused();
+});
+
 test('an older page reveals Previous and Escape restores the photo displaced by a later page', async ({ page }) => {
   await page.goto('/');
   await servePhotos(page);

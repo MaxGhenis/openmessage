@@ -20594,8 +20594,10 @@ body.sidebar-resizing {
   function fullscreenPhotoIndex(overlay) {
     const at = loadedMessages.findIndex(message => messageIDString(message) === overlay._triggerMsgID);
     if (at >= 0 || !overlay._triggerMediaID) return at;
-    // Confirmation can replace a sending placeholder's ID. Don't guess between copies.
-    const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID);
+    // Confirmation can replace a sending placeholder's ID. Don't guess between
+    // copies, or take another placeholder: the same photo can be sent twice.
+    const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID
+      && !messageIDString(message).startsWith('tmp_'));
     if (matches.length !== 1) return -1;
     overlay._triggerMsgID = messageIDString(matches[0]);
     return loadedMessages.indexOf(matches[0]);
