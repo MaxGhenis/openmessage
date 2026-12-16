@@ -83,8 +83,9 @@ type SignalDesktop struct {
 }
 
 type signalDesktopExport struct {
-	Conversations []signalDesktopConversationRow `json:"conversations"`
-	Messages      []signalDesktopMessageRow      `json:"messages"`
+	Conversations      []signalDesktopConversationRow `json:"conversations"`
+	Messages           []signalDesktopMessageRow      `json:"messages"`
+	MaxServerTimestamp int64                          `json:"max_server_timestamp"`
 }
 
 type signalDesktopConversationRow struct {
@@ -108,6 +109,7 @@ type signalDesktopMessageRow struct {
 	Body            string `json:"body"`
 	SentAt          int64  `json:"sent_at"`
 	ReceivedAt      int64  `json:"received_at"`
+	ServerTimestamp int64  `json:"server_timestamp"`
 	Source          string `json:"source"`
 	SourceServiceID string `json:"source_service_id"`
 	QuoteJSON       string `json:"quote_json"`
@@ -254,6 +256,13 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	desktopServerTS := exported.MaxServerTimestamp
+	for _, row := range exported.Messages {
+		if row.ServerTimestamp > desktopServerTS {
+			desktopServerTS = row.ServerTimestamp
+		}
+	}
+
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -290,11 +299,20 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-		} else {
-			result.MessagesDuplicate++
+			if err := store.UpsertArchivedMessage(msg); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			}
+			continue
 		}
+		result.MessagesDuplicate++
+		desktopReactions := msg.Reactions
+		msg.Reactions = ""
 		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			continue
+		}
+		if _, err := store.ReplaceSignalDesktopReactions(msg.MessageID, desktopReactions, desktopServerTS); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
 		}
 	}
 
