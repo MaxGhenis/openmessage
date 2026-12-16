@@ -1556,11 +1556,16 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
 
   // Clicking message action triggers (.action-react, .action-reply, .action-forward) closes compose emoji drawer and syncs aria-expanded.
   const firstMsg = page.locator('#messages-area .msg').first();
+  // The app still follows the bottom after Playwright's hover scrolls the thread
+  // up, so a photo that loads then takes it back down. Hover until the click lands.
+  const clickOnFirstMsg = button => expect(async () => {
+    await firstMsg.hover();
+    await firstMsg.locator(button).click({ timeout: 500 });
+  }).toPass();
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-react').click();
+  await clickOnFirstMsg('.action-react');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(firstMsg.locator('.emoji-picker')).toHaveClass(/show/);
@@ -1574,8 +1579,7 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(panel).toHaveClass(/show/);
   await expect(firstMsg.locator('.emoji-picker')).not.toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-reply').click();
+  await clickOnFirstMsg('.action-reply');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
@@ -1584,8 +1588,7 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await search.fill('party');
-  await firstMsg.hover();
-  await firstMsg.locator('.action-forward').click();
+  await clickOnFirstMsg('.action-forward');
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#forward-overlay')).toBeVisible();
