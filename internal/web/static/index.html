@@ -7104,7 +7104,9 @@ body.sidebar-resizing {
   const QUICK_EMOJIS = ['😂', '❤️', '👍', '👎', '😮', '😢', '😡', '🙏', '🔥', '🎉', '👀', '💯'];
 
   // Shared by compose and reaction pickers; bundled locally for offline use.
-  const EMOJI_CATEGORIES = OPENMESSAGE_EMOJI_DATA.map(category => ({
+  // If the file didn't load, the pickers are empty and the app still works.
+  const EMOJI_DATA = typeof OPENMESSAGE_EMOJI_DATA === 'undefined' ? [] : OPENMESSAGE_EMOJI_DATA;
+  const EMOJI_CATEGORIES = EMOJI_DATA.map(category => ({
     name: category.name,
     emojis: category.emojis.map(([emoji]) => emoji),
   }));
@@ -7124,7 +7126,7 @@ body.sidebar-resizing {
   };
 
   // Keep familiar aliases while making every catalog entry searchable by name.
-  OPENMESSAGE_EMOJI_DATA.forEach(category => {
+  EMOJI_DATA.forEach(category => {
     category.emojis.forEach(([emoji, name]) => {
       const aliases = name.includes('facepalming') ? 'facepalm face palm smh'
         : name.includes('shrugging') ? 'shrug idk dunno'

@@ -81,6 +81,14 @@ test('sends the selected facepalm skin-tone variant as a reaction', async ({ pag
   await expect(panel).not.toHaveClass(/show/);
 });
 
+test('opens conversations even when the emoji catalog fails to load', async ({ page }) => {
+  await page.route('**/emoji-data.js', route => route.abort());
+  await openThread(page);
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-search')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button')).toHaveCount(0);
+});
+
 test.describe('offline emoji catalog', () => {
   test.use({ serviceWorkers: 'allow' });
 
