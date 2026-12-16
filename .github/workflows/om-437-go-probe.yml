@@ -1,0 +1,106 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-437-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'VideoCompat|MediaRange|MediaGone'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "never-reused": [
+            "internal/web/api.go",
+            "if etagMatches(r.Header.Get(\"If-None-Match\"), etag) {\n\t\t\tmaps.Copy(w.Header(), whole)\n",
+            "if false && etagMatches(r.Header.Get(\"If-None-Match\"), etag) {\n\t\t\tmaps.Copy(w.Header(), whole)\n"
+           ],
+           "reused-after-a-replace": [
+            "internal/web/api.go",
+            "if etagMatches(r.Header.Get(\"If-None-Match\"), etag) {\n\t\t\tmaps.Copy(w.Header(), whole)\n",
+            "if r.Header.Get(\"If-None-Match\") != \"\" {\n\t\t\tmaps.Copy(w.Header(), whole)\n"
+           ],
+           "originals-own-tag": [
+            "internal/web/api.go",
+            "strings.TrimSuffix(etag, `\"`) + `-h264\"`",
+            "strings.TrimSuffix(etag, `\"`) + `\"`"
+           ],
+           "waits-for-other-videos": [
+            "internal/web/api.go",
+            "if etagMatches(r.Header.Get(\"If-None-Match\"), etag) {\n\t\t\tmaps.Copy(w.Header(), whole)\n",
+            "if etagMatches(r.Header.Get(\"If-None-Match\"), etag) && videoSlot.TryLock() {\n\t\t\tvideoSlot.Unlock()\n\t\t\tmaps.Copy(w.Header(), whole)\n"
+           ],
+           "kept-without-asking": [
+            "internal/web/api.go",
+            "whole.Set(\"Cache-Control\", \"private, no-cache\")",
+            "whole.Set(\"Cache-Control\", \"private, max-age=86400\")"
+           ],
+           "untagged-video-kept": [
+            "internal/web/api.go",
+            "whole := http.Header{\"X-Media-Converted\": {\"h264\"}}",
+            "whole := http.Header{\"X-Media-Converted\": {\"h264\"}, \"Cache-Control\": {\"private, max-age=86400\"}}"
+           ],
+           "no-tag-on-result": [
+            "internal/web/api.go",
+            "\t\twhole.Set(\"ETag\", etag)\n",
+            ""
+           ],
+           "errors-tagged": [
+            "internal/web/api.go",
+            "\tetag := w.Header().Get(\"ETag\")\n\tw.Header().Del(\"ETag\")\n",
+            "\tetag := w.Header().Get(\"ETag\")\n"
+           ],
+           "errors-kept": [
+            "internal/web/api.go",
+            "\tw.Header().Del(\"Content-Disposition\")\n\tw.Header().Set(\"Cache-Control\", \"no-store\")\n",
+            "\tw.Header().Del(\"Content-Disposition\")\n"
+           ],
+           "ranges-kept": [
+            "internal/web/api.go",
+            "\t\tif code == http.StatusOK {\n\t\t\tmaps.Copy(w.Header(), w.header)\n\t\t}\n\t}\n\tw.ResponseWriter.WriteHeader(code)\n",
+            "\t\tif code < 300 {\n\t\t\tmaps.Copy(w.Header(), w.header)\n\t\t}\n\t}\n\tw.ResponseWriter.WriteHeader(code)\n"
+           ],
+           "marker-sent-too-late": [
+            "internal/web/api.go",
+            "\t\tif code == http.StatusOK {\n\t\t\tmaps.Copy(w.Header(), w.header)\n\t\t}\n\t}\n\tw.ResponseWriter.WriteHeader(code)\n",
+            "\t\tw.ResponseWriter.WriteHeader(code)\n\t\tif code == http.StatusOK {\n\t\t\tmaps.Copy(w.Header(), w.header)\n\t\t}\n\t\treturn\n\t}\n\tw.ResponseWriter.WriteHeader(code)\n"
+           ],
+           "304-clears-the-marker": [
+            "internal/web/api.go",
+            "\t\t\tw.Header().Del(\"Content-Type\")\n\t\t\tw.WriteHeader(http.StatusNotModified)\n",
+            "\t\t\tw.Header().Del(\"Content-Type\")\n\t\t\tw.Header().Set(\"X-Media-Converted\", \"\")\n\t\t\tw.WriteHeader(http.StatusNotModified)\n"
+           ],
+           "304-names-the-old-type": [
+            "internal/web/api.go",
+            "\t\t\tw.Header().Del(\"Content-Type\")\n\t\t\tw.WriteHeader(http.StatusNotModified)\n",
+            "\t\t\tw.WriteHeader(http.StatusNotModified)\n"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/web > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/web > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/web > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
