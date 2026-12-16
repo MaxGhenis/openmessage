@@ -89,8 +89,10 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				echo.Status = "echo-arrived-first"
 				echo.TimestampMS--
 				if test.accountID != googleAccountID {
-					// The echo has the row's ID, so its time and status stay.
+					// The echo has the row's ID, so its time and status stay. An
+					// imported copy doesn't say what the message replied to.
 					want.Status, want.TimestampMS = echo.Status, echo.TimestampMS
+					echo.ReplyToID = ""
 				}
 				if err := legacy.UpsertMessage(&echo); err != nil {
 					t.Fatalf("UpsertMessage(preinsert echo): %v", err)
@@ -206,6 +208,22 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 			}
 			if events.messages != 1 || events.conversations != 1 {
 				t.Fatalf("published events = %+v, want one each", events)
+			}
+			if test.accountID == googleAccountID {
+				return
+			}
+
+			// The photo was read, then OpenMessage restarted.
+			want.Status = "read"
+			if err := legacy.UpsertMessage(want); err != nil {
+				t.Fatal(err)
+			}
+			cursor = newProjectorCursor(confirmedAtMS - 1)
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := legacy.GetMessageByID(test.messageID); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("after the restart =\n%+v, %v\nwant =\n%+v", got, err, want)
 			}
 		})
 	}
@@ -585,7 +603,7 @@ func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
 }
 
 // The projector stores the last day's sends again after every restart. That
-// changes nothing that happened to a message or its chat since it was sent.
+// must not undo a receipt, an import, an edit or a newer message in the chat.
 func TestProjectorStartupReplayKeepsWhatHappenedSince(t *testing.T) {
 	const confirmedAtMS = int64(1_900_000_300_000)
 	for _, test := range []struct {

@@ -1091,6 +1091,51 @@ func TestGetMessagesByConversationPagingWithDuplicateTimestamps(t *testing.T) {
 	}
 }
 
+func TestRecordConfirmedSendKeepsTheStoredTimeAndStatus(t *testing.T) {
+	for _, test := range []struct {
+		name, conversationID, status string
+		timestampMS                  int64
+		keep                         bool
+	}{
+		{"a read message", "c1", "read", 900, true},
+		{"no time", "c1", "read", 0, false},
+		{"no status", "c1", "", 900, false},
+		// Signal message IDs are times, so two chats can have the same one.
+		{"another chat's message", "c2", "read", 900, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newTestStore(t)
+			for _, id := range []string{"c1", "c2"} {
+				if err := store.UpsertConversation(&Conversation{ConversationID: id, Name: id, LastMessageTS: 100}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID: "signal:1", ConversationID: test.conversationID, Body: "stored", TimestampMS: test.timestampMS, Status: test.status,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordConfirmedSend(&Message{
+				MessageID: "signal:1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent", IsFromMe: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wantTime, wantStatus := int64(1000), "sent"
+			if test.keep {
+				wantTime, wantStatus = test.timestampMS, test.status
+			}
+			got, err := store.GetMessageByID("signal:1")
+			if err != nil || got == nil || got.TimestampMS != wantTime || got.Status != wantStatus || got.ConversationID != "c1" || got.Body != "sent" {
+				t.Fatalf("message = %+v, %v, want %q at %d", got, err, wantStatus, wantTime)
+			}
+			conversation, err := store.GetConversation("c1")
+			if err != nil || conversation.LastMessageTS != wantTime {
+				t.Fatalf("conversation = %+v, %v, want it at %d", conversation, err, wantTime)
+			}
+		})
+	}
+}
+
 func TestRecordOutgoingMessageDeletesDraftAtomically(t *testing.T) {
 	store := newTestStore(t)
 
