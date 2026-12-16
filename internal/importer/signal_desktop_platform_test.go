@@ -1084,6 +1084,33 @@ func TestSignalDesktopDarwinFullImportIncludesOlderProfile(t *testing.T) {
 	}
 }
 
+// Signal Desktop declares messages.source as STRING, which SQLite treats as a
+// number, so the sender's "+15551230001" comes back as 15551230001.
+func TestSignalDesktopImportsASenderStoredAsANumber(t *testing.T) {
+	table := strings.Replace(signalTestMessagesTable, "source TEXT", "source STRING", 1)
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", signalTestSchema+table+`
+		INSERT INTO messages (id, conversationId, type, body, sent_at, source) VALUES
+			('1', 'ann', 'incoming', 'hello', 1000, '+15551230001');`)
+	desktop, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	err = desktop.QueryRow("SELECT typeof(source) FROM messages").Scan(&stored)
+	desktop.Close()
+	if err != nil || stored != "integer" {
+		t.Fatalf("the test's sender is stored as %q (%v), want integer", stored, err)
+	}
+
+	if _, err := (&SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+	messages, err := store.GetMessagesByConversation("signal:+15551230001", 10)
+	if err != nil || len(messages) != 1 || messages[0].SenderNumber != "+15551230001" || messages[0].SenderName != "Ann" {
+		t.Fatalf("stored messages = %+v, %v; want one from Ann at +15551230001", messages, err)
+	}
+}
+
 func TestSignalDesktopFractionalSentAtConsistentAcrossImportModes(t *testing.T) {
 	const fractionalSchema = signalTestSchema + `
 		CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at REAL, received_at INTEGER,
