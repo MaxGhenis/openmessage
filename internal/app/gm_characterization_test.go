@@ -112,6 +112,25 @@ func TestExtractSIMAndParticipantCharacterization(t *testing.T) {
 			wantSIM:           secondParticipantSIM,
 		},
 		{
+			name: "the phone's default SIM wins even without a known number",
+			conversation: &gmproto.Conversation{
+				DefaultOutgoingID: "sim-2",
+				Participants: []*gmproto.Participant{
+					{
+						ID:         &gmproto.SmallInfo{Number: "+15551234567", ParticipantID: "sim-1"},
+						IsMe:       true,
+						SimPayload: participantSIM,
+					},
+					{
+						ID:         &gmproto.SmallInfo{ParticipantID: "sim-2"},
+						IsMe:       true,
+						SimPayload: secondParticipantSIM,
+					},
+				},
+			},
+			wantSIM: secondParticipantSIM,
+		},
+		{
 			name: "a default that names no self participant keeps the first one",
 			conversation: &gmproto.Conversation{
 				DefaultOutgoingID: "peer",
