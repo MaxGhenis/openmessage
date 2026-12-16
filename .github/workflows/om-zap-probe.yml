@@ -1,0 +1,46 @@
+name: Cask cleanup probe (temporary)
+on:
+  push:
+    branches: ['test/om-zap-small']
+permissions:
+  contents: read
+jobs:
+  zap:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keep this test install off the live site
+        run: |
+          printf '127.0.0.1 openmessage.ai\n127.0.0.1 www.openmessage.ai\n' | sudo tee -a /etc/hosts
+          sudo dscacheutil -flushcache; sleep 5
+          if curl -s -m 5 -o /dev/null https://openmessage.ai/; then echo "still reachable"; exit 1; fi
+      - name: Install from this branch's cask
+        run: |
+          brew update --quiet; brew --version
+          brew tap maxghenis/openmessage https://github.com/MaxGhenis/openmessage
+          cp Casks/openmessage.rb "$(brew --repository maxghenis/openmessage)/Casks/openmessage.rb"
+          brew trust maxghenis/openmessage || true
+          brew style "$(brew --repository maxghenis/openmessage)/Casks/openmessage.rb" && echo "PROBE style PASS"
+          brew audit --cask --strict --online maxghenis/openmessage/openmessage && echo "PROBE audit PASS"
+          brew install --cask maxghenis/openmessage/openmessage
+          # Nobody is there to answer the first-launch prompt on this throwaway runner.
+          xattr -dr com.apple.quarantine /Applications/OpenMessage.app || true
+      - name: Launch, quit, zap
+        run: |
+          left() { find ~/Library ~/.local/share -maxdepth 4 -iname '*openmessage*' -not -path '*/Homebrew/*' 2>/dev/null | sort || true; }
+          running() { ps -axo comm= | grep -q '/OpenMessage.app/Contents/MacOS/OpenMessage$'; }
+          echo "before launch:"; left
+          open /Applications/OpenMessage.app; sleep 60
+          if running; then echo "PROBE app is running"; else echo "PROBE app never started FAIL"; exit 1; fi
+          osascript -e 'with timeout of 30 seconds' -e 'tell application "OpenMessage" to quit' -e 'end timeout' || true
+          for i in 1 2 3 4 5 6; do running || break; sleep 5; done
+          if running; then echo "PROBE app did not quit FAIL"; exit 1; fi
+          if defaults read com.openmessage.app >/dev/null 2>&1; then echo "has preferences"; fi
+          echo "after launch:"; left | sed 's/^/PROBE left-by-app /'
+          brew uninstall --cask --zap maxghenis/openmessage/openmessage
+          echo "after zap:"; left | sed 's/^/PROBE left-after-zap /'
+          echo "PROBE done PASS"
