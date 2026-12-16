@@ -461,6 +461,28 @@ test('a photo being sent twice is not confused with its copy when the first is c
   await expect(page.locator('#compose-input')).toBeFocused();
 });
 
+test('a photo sent again is not confused with the earlier copy when it is confirmed', async ({ page }) => {
+  await page.goto('/');
+  await servePhotos(page);
+  await page.route(/\/api\/media\/tmp_v2_again(\?|$)/,
+    route => route.fulfill({ contentType: 'image/png', body: queuedPhoto }));
+  const at = Date.now() - 60_000;
+  const sent = { IsFromMe: true, Status: 'OUTGOING_DELIVERED', MediaID: 'v2blob:same' };
+  const messages = [
+    photoMessage('photo-1', at, sent),
+    photoMessage('tmp_v2_again', at + 1, { ...sent, Status: 'OUTGOING_SENDING' }),
+  ];
+  await openThread(page, messages);
+  await inlinePhoto(page, 'tmp_v2_again').press('Enter');
+  await expect.poll(() => photo(page).evaluate(el => el.naturalWidth)).toBe(5);
+  messages[1] = photoMessage('photo-2', at + 1, sent);
+  await redrawThread(page);
+  await expect(inlinePhoto(page, 'photo-2')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(viewer(page)).toHaveCount(0);
+  await expect(page.locator('#compose-input')).toBeFocused();
+});
+
 test('an older page reveals Previous and Escape restores the photo displaced by a later page', async ({ page }) => {
   await page.goto('/');
   await servePhotos(page);
