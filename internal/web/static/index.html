@@ -3008,12 +3008,13 @@ body::after {
   }
 }
 
-/* ─── Light Mode ─── */
+/* ─── Light Mode (system preference unless overridden by data-theme, or explicit data-theme="light") ─── */
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:where(:not([data-theme="dark"])) {
     --bg-deep: #edf2f8;
     --bg-surface: #f7f9fc;
     --bg-elevated: #ffffff;
+    --bg-tertiary: #e6edf7;
     --bg-hover: #eef3fb;
     --text-primary: #111827;
     --text-secondary: #556274;
@@ -3040,172 +3041,148 @@ body::after {
     --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
   }
 
-  .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
+  :where(html:not([data-theme="dark"])) .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
 
-  .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
-  .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
-  .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
-  .msg-status.status-read { color: var(--accent); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-read { color: var(--accent); }
 
   /* Scrollbar thumbs */
-  .conversation-list::-webkit-scrollbar-thumb {
+  :where(html:not([data-theme="dark"])) .conversation-list::-webkit-scrollbar-thumb {
     background: rgba(26, 24, 22, 0.2);
   }
 
-  .messages-area::-webkit-scrollbar-thumb {
+  :where(html:not([data-theme="dark"])) .messages-area::-webkit-scrollbar-thumb {
     background: rgba(26, 24, 22, 0.15);
   }
 
-  /* Sent message border override (hard-coded in dark mode) */
-  .msg.sent {
-    border-color: rgba(212, 146, 46, 0.2);
-  }
-
-  /* Sent message time color */
-  .msg.sent .msg-time {
-    color: rgba(26, 24, 22, 0.4);
-  }
-
   /* Send button icon color */
-  .send-btn svg {
+  :where(html:not([data-theme="dark"])) .send-btn svg {
     color: #ffffff;
   }
 
   /* Fullscreen overlay slightly lighter backdrop */
-  .msg-image-fullscreen {
+  :where(html:not([data-theme="dark"])) .msg-image-fullscreen {
     background: rgba(0, 0, 0, 0.75);
   }
 
   /* Reaction pill background uses a light surface */
-  .reaction-pill {
+  :where(html:not([data-theme="dark"])) .reaction-pill {
     background: var(--bg-surface);
     box-shadow: 0 1px 3px rgba(0,0,0,0.06);
   }
 
-  .emoji-full-panel .emoji-search input {
+  :where(html:not([data-theme="dark"])) .emoji-full-panel .emoji-search input {
     border-color: rgba(15, 23, 42, 0.46);
   }
 
   /* Disconnection banner: soften red tones for light mode */
-  .connection-banner.disconnected {
+  :where(html:not([data-theme="dark"])) .connection-banner.disconnected {
     background: rgba(220, 80, 60, 0.08);
     border-color: rgba(220, 80, 60, 0.2);
   }
 
   /* Reply preview: use dark-based tints for light mode */
-  .msg-reply-preview {
+  :where(html:not([data-theme="dark"])) .msg-reply-preview {
     background: rgba(0, 0, 0, 0.04);
   }
 
-  .msg-reply-preview:hover {
+  :where(html:not([data-theme="dark"])) .msg-reply-preview:hover {
     background: rgba(0, 0, 0, 0.07);
   }
 
-  .msg.sent .msg-reply-preview {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-reply-preview {
     background: rgba(212, 146, 46, 0.1);
   }
 
-  .msg.sent .msg-reply-preview:hover {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-reply-preview:hover {
     background: rgba(212, 146, 46, 0.16);
   }
+}
 
-  body {
-    background:
-      radial-gradient(circle at top left, rgba(207, 113, 64, 0.12), transparent 26%),
-      linear-gradient(145deg, var(--shell-1) 0%, var(--shell-2) 48%, var(--shell-3) 100%);
-  }
+:root:where([data-theme="light"]) {
+  --bg-deep: #edf2f8;
+  --bg-surface: #f7f9fc;
+  --bg-elevated: #ffffff;
+  --bg-tertiary: #e6edf7;
+  --bg-hover: #eef3fb;
+  --text-primary: #111827;
+  --text-secondary: #556274;
+  --text-muted: #8a94a5;
+  --accent: #315cff;
+  --accent-strong: #1841c9;
+  --accent-dim: rgba(49, 92, 255, 0.1);
+  --accent-glow: rgba(49, 92, 255, 0.05);
+  --cream: #111827;
+  --cream-soft: rgba(17, 24, 39, 0.04);
+  --sent-bg: #e9efff;
+  --received-bg: #ffffff;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-accent: rgba(49, 92, 255, 0.18);
+  --panel-glass: rgba(248, 250, 253, 0.96);
+  --panel-strong: rgba(255, 255, 255, 0.98);
+  --shell-1: #e9eef5;
+  --shell-2: #dbe4ef;
+  --shell-3: #f7f9fc;
+  --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
+  --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
+  color-scheme: light;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.50);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
+}
 
-  body::after {
-    background-image: linear-gradient(rgba(26,24,22,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(26,24,22,0.03) 1px, transparent 1px);
-    opacity: 0.3;
-  }
+:where(html[data-theme="light"]) .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
 
-  .app {
-    background: rgba(255, 249, 242, 0.62);
-    border-color: rgba(26, 24, 22, 0.08);
-    box-shadow:
-      0 28px 80px rgba(75, 56, 34, 0.12),
-      inset 0 1px 0 rgba(255, 255, 255, 0.7),
-      0 0 0 1px rgba(255, 255, 255, 0.4);
-  }
+:where(html[data-theme="light"]) .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
+:where(html[data-theme="light"]) .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
+:where(html[data-theme="light"]) .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
+:where(html[data-theme="light"]) .msg-status.status-read { color: var(--accent); }
 
-  .sidebar {
-    background: linear-gradient(180deg, rgba(255,255,255,0.96) 0%, rgba(248,241,232,0.96) 100%);
-    border-right-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .conversation-list::-webkit-scrollbar-thumb {
+  background: rgba(26, 24, 22, 0.2);
+}
 
-  .sidebar::after {
-    background: linear-gradient(180deg, rgba(207, 113, 64, 0.06), transparent 18%, transparent 100%);
-  }
+:where(html[data-theme="light"]) .messages-area::-webkit-scrollbar-thumb {
+  background: rgba(26, 24, 22, 0.15);
+}
 
-  .search-box input,
-  .chat-header,
-  .compose-bar,
-  .reply-indicator,
-  .attach-preview {
-    background: rgba(255,255,255,0.72);
-    border-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .send-btn svg {
+  color: #ffffff;
+}
 
-  .convo-item {
-    background: transparent;
-    border-color: transparent;
-  }
+:where(html[data-theme="light"]) .msg-image-fullscreen {
+  background: rgba(0, 0, 0, 0.75);
+}
 
-  .convo-item:hover {
-    background: rgba(255,255,255,0.72);
-  }
+:where(html[data-theme="light"]) .reaction-pill {
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+}
 
-  .convo-item.active {
-    background: rgba(207, 113, 64, 0.12);
-    border-color: rgba(207, 113, 64, 0.18);
-  }
+:where(html[data-theme="light"]) .emoji-full-panel .emoji-search input {
+  border-color: rgba(15, 23, 42, 0.46);
+}
 
-  .chat-pane {
-    background: linear-gradient(180deg, rgba(250,247,241,0.98) 0%, rgba(243,237,229,0.98) 100%);
-  }
+:where(html[data-theme="light"]) .connection-banner.disconnected {
+  background: rgba(220, 80, 60, 0.08);
+  border-color: rgba(220, 80, 60, 0.2);
+}
 
-  .messages-area {
-    background: linear-gradient(180deg, rgba(255,255,255,0.55), transparent 18%);
-  }
+:where(html[data-theme="light"]) .msg-reply-preview {
+  background: rgba(0, 0, 0, 0.04);
+}
 
-  .msg.sent {
-    background: linear-gradient(145deg, rgba(253, 234, 214, 0.96), rgba(248, 216, 191, 0.98));
-    border-color: rgba(212, 146, 46, 0.24);
-    color: var(--text-primary);
-  }
+:where(html[data-theme="light"]) .msg-reply-preview:hover {
+  background: rgba(0, 0, 0, 0.07);
+}
 
-  .msg.received {
-    background: linear-gradient(180deg, rgba(255,255,255,0.98), rgba(247,242,236,0.98));
-    border-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .msg.sent .msg-reply-preview {
+  background: rgba(212, 146, 46, 0.1);
+}
 
-  .draft-banner {
-    background: rgba(255, 243, 233, 0.96);
-    border-color: rgba(207, 113, 64, 0.18);
-    box-shadow: 0 18px 34px rgba(109, 78, 46, 0.08);
-  }
-
-  .draft-banner textarea,
-  .draft-banner .draft-label {
-    color: var(--text-primary);
-  }
-
-  .draft-banner .draft-label {
-    background: rgba(255,255,255,0.8);
-  }
-
-  .system-msg,
-  .empty-state-notes span {
-    background: rgba(255,255,255,0.72);
-    border-color: rgba(26, 24, 22, 0.08);
-  }
-
-  .new-msg-btn,
-  .attach-btn {
-    background: linear-gradient(180deg, rgba(207, 113, 64, 0.16), rgba(207, 113, 64, 0.08));
-    border-color: rgba(212, 146, 46, 0.2);
-  }
+:where(html[data-theme="light"]) .msg.sent .msg-reply-preview:hover {
+  background: rgba(212, 146, 46, 0.16);
 }
 
 /* ─── UI Refresh V2 ─── */
@@ -3321,7 +3298,7 @@ body.sidebar-resizing {
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -3348,7 +3325,7 @@ body.sidebar-resizing {
 
 .sidebar-header h1 {
   font-family: var(--font-sans);
-  font-size: 24px;
+  font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.05em;
   line-height: 1;
@@ -3362,13 +3339,18 @@ body.sidebar-resizing {
 }
 
 .new-msg-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
   box-shadow: none;
+}
+
+.new-msg-btn svg {
+  width: 18px;
+  height: 18px;
 }
 
 .new-msg-btn:hover {
@@ -3378,9 +3360,9 @@ body.sidebar-resizing {
 }
 
 .notif-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -3401,6 +3383,59 @@ body.sidebar-resizing {
 
 .notif-btn.blocked {
   color: #b96f55;
+}
+
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
+.theme-icon-moon {
+  display: none;
+}
+
+html[data-theme="light"] .theme-icon-sun {
+  display: none;
+}
+
+html[data-theme="light"] .theme-icon-moon {
+  display: block;
+}
+
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .theme-icon-sun {
+    display: none;
+  }
+  html:not([data-theme="dark"]) .theme-icon-moon {
+    display: block;
+  }
+}
+
+.chat-header-action-btn.chat-theme-toggle-btn {
+  display: none;
+  flex-shrink: 0;
+}
+
+.chat-header-actions + .chat-theme-toggle-btn {
+  margin-left: -4px;
+}
+
+@media (max-width: 768px) {
+  .chat-header-action-btn.chat-theme-toggle-btn {
+    display: inline-flex;
+  }
+}
+
+@media (hover: none) {
+  .theme-toggle-btn:hover {
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+  .chat-theme-toggle-btn:hover {
+    background: var(--bg-surface);
+    color: var(--text-muted);
+  }
 }
 
 .search-box {
@@ -5030,6 +5065,18 @@ body.sidebar-resizing {
   border-color: rgba(124, 147, 255, 0.2);
 }
 
+@media (prefers-color-scheme: light) {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-link-preview {
+    background: rgba(255, 255, 255, 0.74);
+    border-color: rgba(49, 92, 255, 0.16);
+  }
+}
+
+:where(html[data-theme="light"]) .msg.sent .msg-link-preview {
+  background: rgba(255, 255, 255, 0.74);
+  border-color: rgba(49, 92, 255, 0.16);
+}
+
 .msg-link-preview-media {
   width: 72px;
   min-width: 72px;
@@ -6371,6 +6418,10 @@ body.sidebar-resizing {
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
           </button>
+          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" data-theme-toggle="1" title="Toggle dark mode" aria-label="Toggle dark mode" aria-pressed="true">
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+          </button>
           <button class="new-msg-btn" id="new-msg-btn" title="New message">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
           </button>
@@ -6614,6 +6665,10 @@ body.sidebar-resizing {
           <div class="thread-search-results" id="thread-search-results" hidden></div>
         </div>
         <div class="chat-header-actions" id="chat-header-actions"></div>
+        <button class="chat-header-action-btn chat-theme-toggle-btn" id="chat-header-theme-btn" type="button" data-theme-toggle="1" title="Toggle dark mode" aria-label="Toggle dark mode" aria-pressed="true">
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+        </button>
       </div>
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
@@ -6686,6 +6741,86 @@ body.sidebar-resizing {
 <script>
 (function() {
   'use strict';
+
+  const THEME_STORAGE_KEY = 'openmessage:theme';
+  const lightSchemeMql = (() => {
+    try {
+      return window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  (function initThemeMode() {
+    function readStoredTheme() {
+      try {
+        const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (stored === 'dark' || stored === 'light') return stored;
+      } catch {}
+      return '';
+    }
+
+    function resolveEffectiveTheme(stored = readStoredTheme()) {
+      if (stored) return stored;
+      return lightSchemeMql && lightSchemeMql.matches ? 'light' : 'dark';
+    }
+
+    function syncThemeButtons(effectiveTheme) {
+      const isDark = effectiveTheme === 'dark';
+      const label = isDark
+        ? 'Dark mode on (switch to light mode)'
+        : 'Dark mode off (switch to dark mode)';
+      const buttons = document.querySelectorAll('[data-theme-toggle]');
+      for (const btn of buttons) {
+        btn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+        btn.setAttribute('title', label);
+        btn.setAttribute('aria-label', label);
+      }
+    }
+
+    function applyTheme(stored = readStoredTheme(), instant = false) {
+      const effective = resolveEffectiveTheme(stored);
+      if (instant) {
+        document.documentElement.classList.add('theme-switching');
+      }
+      if (stored === 'dark' || stored === 'light') {
+        document.documentElement.setAttribute('data-theme', stored);
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+      }
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) {
+        meta.setAttribute('content', effective === 'light' ? '#f7f9fc' : '#09111c');
+      }
+      syncThemeButtons(effective);
+      if (instant) {
+        void document.documentElement.offsetWidth;
+        document.documentElement.classList.remove('theme-switching');
+      }
+    }
+
+    applyTheme();
+
+    document.addEventListener('click', (event) => {
+      const btn = event.target instanceof Element ? event.target.closest('[data-theme-toggle]') : null;
+      if (!btn) return;
+      event.preventDefault();
+      const current = resolveEffectiveTheme();
+      const next = current === 'dark' ? 'light' : 'dark';
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {}
+      applyTheme(next, true);
+    });
+
+    if (lightSchemeMql && typeof lightSchemeMql.addEventListener === 'function') {
+      lightSchemeMql.addEventListener('change', () => {
+        if (!readStoredTheme()) {
+          applyTheme('', true);
+        }
+      });
+    }
+  })();
 
   // Every /api/ request needs the control token; a browser carries it as the
   // om_control cookie. When the app answers 401, show how to authorize this

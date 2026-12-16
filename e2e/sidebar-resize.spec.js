@@ -1,7 +1,7 @@
 const { test, expect } = require('@playwright/test');
 
 const STORAGE_KEY = 'openmessage:sidebar-width';
-const HEADER_BTN_IDS = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'new-msg-btn'];
+const HEADER_BTN_IDS = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'theme-toggle-btn', 'new-msg-btn'];
 
 async function readSidebarLayout(page) {
   return page.evaluate((btnIds) => {
@@ -62,8 +62,8 @@ function expectHeaderUnclipped(layout, mode = 'any') {
   for (let i = 0; i < layout.buttons.length; i++) {
     const btn = layout.buttons[i];
     expect(btn.display).not.toBe('none');
-    expect(Math.round(btn.width)).toBe(44);
-    expect(Math.round(btn.height)).toBe(44);
+    expect(Math.round(btn.width)).toBe(36);
+    expect(Math.round(btn.height)).toBe(36);
     expect(btn.left).toBeGreaterThanOrEqual(layout.sidebar.left);
     expect(btn.right).toBeLessThanOrEqual(layout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(layout.header.top);
