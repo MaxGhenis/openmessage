@@ -90,6 +90,49 @@ func TestExtractSIMAndParticipantCharacterization(t *testing.T) {
 			wantSIM:           participantSIM,
 		},
 		{
+			name: "the phone's default SIM wins over an earlier self participant",
+			conversation: &gmproto.Conversation{
+				DefaultOutgoingID: "sim-2",
+				Participants: []*gmproto.Participant{
+					{ID: &gmproto.SmallInfo{Number: "+10000000000", ParticipantID: "peer"}},
+					{
+						ID:         &gmproto.SmallInfo{Number: "+15551234567", ParticipantID: "sim-1"},
+						IsMe:       true,
+						SimPayload: participantSIM,
+					},
+					{
+						ID:         &gmproto.SmallInfo{Number: "+15557654321", ParticipantID: "sim-2"},
+						IsMe:       true,
+						SimPayload: secondParticipantSIM,
+					},
+				},
+				SimCard: &gmproto.SIMCard{SIMData: &gmproto.SIMData{SIMPayload: fallbackSIM}},
+			},
+			wantParticipantID: "+15557654321",
+			wantSIM:           secondParticipantSIM,
+		},
+		{
+			name: "a default that names no self participant keeps the first one",
+			conversation: &gmproto.Conversation{
+				DefaultOutgoingID: "peer",
+				Participants: []*gmproto.Participant{
+					{ID: &gmproto.SmallInfo{Number: "+10000000000", ParticipantID: "peer"}, SimPayload: fallbackSIM},
+					{
+						ID:         &gmproto.SmallInfo{Number: "+15551234567", ParticipantID: "sim-1"},
+						IsMe:       true,
+						SimPayload: participantSIM,
+					},
+					{
+						ID:         &gmproto.SmallInfo{Number: "+15557654321", ParticipantID: "sim-2"},
+						IsMe:       true,
+						SimPayload: secondParticipantSIM,
+					},
+				},
+			},
+			wantParticipantID: "+15551234567",
+			wantSIM:           participantSIM,
+		},
+		{
 			name: "self participant without SIM uses conversation fallback",
 			conversation: &gmproto.Conversation{
 				Participants: []*gmproto.Participant{{

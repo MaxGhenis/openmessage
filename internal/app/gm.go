@@ -62,16 +62,25 @@ func NewContactNumbers(phones []string) []*gmproto.ContactNumber {
 
 // ExtractSIMAndParticipant finds the current user's participant ID and SIM
 // payload from a conversation, falling back to the conversation's SIM card.
+// A dual-SIM phone lists one self participant per card, in no useful order;
+// DefaultOutgoingID names the one the phone itself sends from.
 func ExtractSIMAndParticipant(conv *gmproto.Conversation) (participantID string, sim *gmproto.SIMPayload) {
+	var self *gmproto.Participant
+	defaultID := conv.GetDefaultOutgoingID()
 	for _, p := range conv.GetParticipants() {
-		if p.GetIsMe() {
-			if id := p.GetID(); id != nil {
-				participantID = id.GetNumber()
-			}
-			sim = p.GetSimPayload()
+		if !p.GetIsMe() {
+			continue
+		}
+		if self == nil {
+			self = p
+		}
+		if defaultID != "" && p.GetID().GetParticipantID() == defaultID {
+			self = p
 			break
 		}
 	}
+	participantID = self.GetID().GetNumber()
+	sim = self.GetSimPayload()
 	if sim == nil {
 		if sc := conv.GetSimCard(); sc != nil {
 			sim = sc.GetSIMData().GetSIMPayload()
