@@ -292,52 +292,50 @@ If you launch OpenMessage from the macOS app, launchd, systemd, or another super
 ## Running as a headless server (Docker)
 
 The release workflow publishes `ghcr.io/<owner>/<repository>` (lowercase) for
-`linux/amd64` and `linux/arm64`. Use `:latest` for the most recently published
-stable release, or pin an existing release tag with
-`OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:<tag>` in your shell or Compose
-`.env` file. Compose defaults to upstream's `ghcr.io/maxghenis/openmessage:latest`;
-set `OPENMESSAGE_IMAGE` to use a fork's published image instead. Prerelease tags
-do not update `:latest`.
+`linux/amd64` and `linux/arm64` after the GitHub Release goes live. Compose
+defaults to the local `openmessage:latest` image. Set `OPENMESSAGE_IMAGE` in
+your shell or Compose `.env` file to opt into a published image. Use `:latest`
+for the most recently published stable image, or pin a release tag. Prerelease
+tags do not update `:latest`.
 
-The image uses Alpine with CA certificates, timezone data, and the shell/`wget`
-needed by the Compose health check. It starts the web UI and HTTP MCP endpoints
-by default with `serve --web --mcp-sse`. Messages and sessions persist in
-`/data`.
+The image uses Alpine with CA certificates, timezone data, and `ffmpeg` for
+WhatsApp GIFs. It starts the web UI and HTTP MCP endpoints by default with
+`serve --web --mcp-sse`. Messages and sessions persist in `/data`.
 Optional `signal-cli`/Java, Node.js-based desktop import helpers, and
 browser-based cookie refresh tools are not included.
 
 From the repository root, after an image has been published:
 
 ```bash
+export OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:latest
 docker compose pull
 docker compose up -d --no-build
-# One-time pairing with Google account cookies saved in ./cookies.txt:
-docker compose exec -T openmessage sh -c 'umask 077; cat > /data/cookies.txt' < ./cookies.txt
-docker compose exec openmessage openmessage pair --google-file /data/cookies.txt
-docker compose exec openmessage rm /data/cookies.txt
+```
+
+To build locally instead, leave `OPENMESSAGE_IMAGE` unset in your shell and
+`.env` file and run `docker compose up -d --build`.
+
+For one-time Google Account pairing, paste the cookies when prompted, confirm
+the emoji on your phone, and restart to load the new session:
+```bash
+docker compose exec openmessage openmessage pair --google
 docker compose restart openmessage
-# Connect MCP clients to http://127.0.0.1:7007/mcp or /mcp/sse.
 ```
 
 The named volume retains your data across container updates. For re-pairing,
-save fresh cookies into `/data/cookies.txt` as above, stop the server with
-`docker compose stop`, and run
-`docker compose run --rm openmessage pair --google-file /data/cookies.txt`.
-Remove the cookie copy with `docker compose run --rm --entrypoint rm openmessage /data/cookies.txt`,
-then start the server again with `docker compose up -d --no-build`.
-
-To build locally instead (including before the first image is published):
-
-```bash
-export OPENMESSAGE_IMAGE=openmessage:local
-docker compose up -d --build
-```
+run `docker compose stop`, then `docker compose run --rm openmessage pair --google`
+with fresh cookies. Start the server again with `docker compose up -d`.
 
 The non-root UID/GID remains `100:101`, matching the previous Alpine image;
 bind-mounted data directories must be writable by that identity. Compose
-publishes port 7007 only on `127.0.0.1`. The API and MCP endpoints are not
-authenticated for remote access; do not expose them on untrusted networks.
-For remote clients, use an SSH tunnel to the server's localhost port.
+publishes port 7007 only on `127.0.0.1`. Every API and MCP request needs the
+[control token](#the-control-token). Read it with
+`docker compose exec openmessage cat /data/control.token` and send it as
+`Authorization: Bearer <token>` to `http://127.0.0.1:7007/mcp` (or `/mcp/sse`).
+For the web UI, use the single-use `/auth/bootstrap` link from
+`docker compose logs openmessage`, or paste the token into the login page.
+For remote clients, use an SSH tunnel to the server's loopback port rather
+than exposing the service on the network.
 
 Publishing uses `GITHUB_TOKEN` with package-write permission; no separate
 registry secret is needed. After the first publish, make the GHCR package

@@ -148,17 +148,21 @@ jobs:
           docker compose exec -T openmessage sh -es <<'SH'
           test "$(id -u):$(id -g)" = "100:101"
           test "$HOME" = "/home/openmessage"
-          command -v apk
+          command -v ffmpeg
           touch /data/.container-smoke
           rm /data/.container-smoke
           test -s /etc/ssl/certs/ca-certificates.crt
           test -s /usr/share/zoneinfo/America/New_York
           test "$(TZ=America/New_York date -d @0 +%z)" = "-0500"
-          wget -qO- \
+          token="$(cat /data/control.token)"
+          test -n "$token"
+          response="$(wget -O- \
+            --header="Authorization: Bearer $token" \
             --header='Content-Type: application/json' \
             --header='Accept: application/json, text/event-stream' \
             --post-data='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"container-smoke","version":"1"}}}' \
-            http://127.0.0.1:7007/mcp | grep -q '"version":"container-test"'
+            http://127.0.0.1:7007/mcp)"
+          printf '%s\n' "$response" | grep -Fq '"version":"container-test"'
           SH
 
       - name: Show container logs on failure

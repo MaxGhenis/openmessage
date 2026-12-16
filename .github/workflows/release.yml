@@ -170,14 +170,12 @@ jobs:
 
   publish-container:
     name: Publish container image
-    needs: [build-cross-platform, build-macos-app]
+    needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
-    outputs:
-      image: ${{ steps.image.outputs.name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -223,13 +221,11 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-cross-platform, build-macos-app, publish-container]
+    needs: [build-cross-platform, build-macos-app]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-    env:
-      CONTAINER_IMAGE: ${{ needs.publish-container.outputs.image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -239,7 +235,6 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: "!*.dockerbuild"
           path: artifacts
 
       - name: Stage release files
@@ -264,7 +259,6 @@ jobs:
           else
             git log "${previous}..${tag}" --pretty=format:"- %s (%h)" > NOTES.md
           fi
-          printf '\n\n## Container image\n\n`docker pull %s:%s`\n' "$CONTAINER_IMAGE" "$tag" >> NOTES.md
           echo "Generated notes from ${previous:-beginning} to ${tag}"
 
       - name: Create or update release
@@ -277,6 +271,7 @@ jobs:
             gh release edit "$tag" --notes-file NOTES.md
           else
             gh release create "$tag" \
+              --verify-tag \
               --title "OpenMessage ${tag}" \
               --notes-file NOTES.md \
               release/*
