@@ -52,7 +52,8 @@ func TestLiveReactionRecordsServerReceivedTimestamp(t *testing.T) {
 	}
 
 	// Behind or tied Desktop export must keep the live reaction.
-	replaced, err := store.ReplaceSignalDesktopReactions("signal:target-msg", "", 1700000001999)
+	const desktopList = `[{"emoji":"😂","count":1,"actors":["+15550000001"]}]`
+	replaced, err := store.ReplaceSignalDesktopReactions("signal:target-msg", desktopList, 1700000001999)
 	if err != nil || replaced {
 		t.Fatalf("tied ReplaceSignalDesktopReactions = (%v, %v), want (false, nil)", replaced, err)
 	}
@@ -61,14 +62,14 @@ func TestLiveReactionRecordsServerReceivedTimestamp(t *testing.T) {
 		t.Fatalf("expected live reaction to be preserved, got %+v, err=%v", msg, err)
 	}
 
-	// Caught-up Desktop export replaces with empty list.
-	replaced, err = store.ReplaceSignalDesktopReactions("signal:target-msg", "", 1700000002000)
+	// A caught-up Desktop export replaces the live list with its own.
+	replaced, err = store.ReplaceSignalDesktopReactions("signal:target-msg", desktopList, 1700000002000)
 	if err != nil || !replaced {
 		t.Fatalf("caught-up ReplaceSignalDesktopReactions = (%v, %v), want (true, nil)", replaced, err)
 	}
 	msg, err = store.GetMessageByID("signal:target-msg")
-	if err != nil || msg == nil || msg.Reactions != "" {
-		t.Fatalf("expected reactions to be cleared, got %+v, err=%v", msg, err)
+	if err != nil || msg == nil || msg.Reactions != desktopList {
+		t.Fatalf("expected Desktop's list, got %+v, err=%v", msg, err)
 	}
 }
 
@@ -117,8 +118,9 @@ func TestSendReactionRecordsServerTimestamp(t *testing.T) {
 		t.Fatalf("SendReaction(): %v", err)
 	}
 
-	// Behind Desktop export must not erase the locally sent reaction.
-	replaced, err := store.ReplaceSignalDesktopReactions("signal:target-msg", "", behindDesktopTS)
+	// Behind Desktop export must not replace the locally sent reaction.
+	const desktopList = `[{"emoji":"😂","count":1,"actors":["+15550000001"]}]`
+	replaced, err := store.ReplaceSignalDesktopReactions("signal:target-msg", desktopList, behindDesktopTS)
 	if err != nil || replaced {
 		t.Fatalf("behind ReplaceSignalDesktopReactions = (%v, %v), want (false, nil)", replaced, err)
 	}
@@ -127,14 +129,14 @@ func TestSendReactionRecordsServerTimestamp(t *testing.T) {
 		t.Fatalf("expected locally sent reaction to survive behind Desktop import, got %+v, err=%v", msg, err)
 	}
 
-	// Caught-up Desktop export replaces with empty list.
+	// A caught-up Desktop export replaces it with Desktop's list.
 	caughtUpDesktopTS := time.Now().UnixMilli() + 60_000
-	replaced, err = store.ReplaceSignalDesktopReactions("signal:target-msg", "", caughtUpDesktopTS)
+	replaced, err = store.ReplaceSignalDesktopReactions("signal:target-msg", desktopList, caughtUpDesktopTS)
 	if err != nil || !replaced {
 		t.Fatalf("caught-up ReplaceSignalDesktopReactions = (%v, %v), want (true, nil)", replaced, err)
 	}
 	msg, err = store.GetMessageByID("signal:target-msg")
-	if err != nil || msg == nil || msg.Reactions != "" {
-		t.Fatalf("expected reactions to be cleared by caught-up Desktop import, got %+v, err=%v", msg, err)
+	if err != nil || msg == nil || msg.Reactions != desktopList {
+		t.Fatalf("expected Desktop's list after a caught-up import, got %+v, err=%v", msg, err)
 	}
 }

@@ -62,7 +62,7 @@ func TestSignalDesktopImportReactionServerTimestamp(t *testing.T) {
 	}
 
 	// 1. Desktop is behind (maxServerTS < liveServerTS): preserve live reaction.
-	importDesktopExportWithServerTS(t, store, liveServerTS-1, "[]")
+	importDesktopExportWithServerTS(t, store, liveServerTS-1, `[{"emoji":"😂","fromId":"+15551234567"}]`)
 	got, _ := store.GetMessageByID(msgID)
 	if got.Reactions != liveReactions {
 		t.Fatalf("behind Desktop import overwrote live reactions: got %q, want %q", got.Reactions, liveReactions)
@@ -75,11 +75,16 @@ func TestSignalDesktopImportReactionServerTimestamp(t *testing.T) {
 		t.Fatalf("tied Desktop import overwrote live reactions: got %q, want %q", got.Reactions, liveReactions)
 	}
 
-	// 3. Desktop caught up strictly past (maxServerTS > liveServerTS) with empty list: remove reaction.
-	importDesktopExportWithServerTS(t, store, liveServerTS+1, "[]")
-	got, _ = store.GetMessageByID(msgID)
-	if got.Reactions != "" {
-		t.Fatalf("caught-up empty Desktop import did not clear reactions: got %q", got.Reactions)
+	// 3. Desktop caught up strictly past (maxServerTS > liveServerTS) with an
+	// empty or missing list: keep the live reaction. The exporter reports
+	// unreadable message JSON as missing too, and Desktop reports the same for a
+	// message whose reactions it never saw.
+	for _, desktop := range []string{"[]", ""} {
+		importDesktopExportWithServerTS(t, store, liveServerTS+1, desktop)
+		got, _ = store.GetMessageByID(msgID)
+		if got.Reactions != liveReactions {
+			t.Fatalf("caught-up Desktop import with reactions %q changed live reactions: got %q, want %q", desktop, got.Reactions, liveReactions)
+		}
 	}
 
 	// 4. Desktop caught up strictly past with a new reaction: replace with Desktop's list.

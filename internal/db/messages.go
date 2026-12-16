@@ -306,10 +306,14 @@ func (s *Store) UpdateMessageReactionsWithServerTS(messageID string, serverTS in
 }
 
 // ReplaceSignalDesktopReactions replaces a message's stored reactions with
-// Desktop's list (including clearing them when reactions is empty) if and only
-// if desktopServerTS is strictly greater than the message's latest live
-// reaction serverReceivedTimestamp.
+// Desktop's list if and only if desktopServerTS is strictly greater than the
+// message's latest live reaction serverReceivedTimestamp. An empty list never
+// replaces anything: Desktop reports the same empty value for a message whose
+// reactions it never saw or couldn't parse, so it isn't evidence of a removal.
 func (s *Store) ReplaceSignalDesktopReactions(messageID, reactions string, desktopServerTS int64) (bool, error) {
+	if strings.TrimSpace(reactions) == "" {
+		return false, nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err

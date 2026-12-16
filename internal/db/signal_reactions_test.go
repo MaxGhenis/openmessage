@@ -109,7 +109,7 @@ func TestReplaceSignalDesktopReactions(t *testing.T) {
 	}
 
 	// Behind (1500 < 2000): keep stored list.
-	replaced, err := store.ReplaceSignalDesktopReactions("signal:msg-1", "", 1500)
+	replaced, err := store.ReplaceSignalDesktopReactions("signal:msg-1", `[{"emoji":"😂","count":1}]`, 1500)
 	if err != nil || replaced {
 		t.Fatalf("behind replace = (%v, %v), want (false, nil)", replaced, err)
 	}
@@ -128,13 +128,25 @@ func TestReplaceSignalDesktopReactions(t *testing.T) {
 		t.Fatalf("tie reactions = %q, want %q", msg.Reactions, liveReactions)
 	}
 
-	// Caught up strictly past (2001 > 2000): empty list clears stored reactions.
+	// Caught up strictly past (2001 > 2000), but empty: an empty list never
+	// clears, because Desktop can't tell a removal from reactions it never had.
 	replaced, err = store.ReplaceSignalDesktopReactions("signal:msg-1", "", 2001)
-	if err != nil || !replaced {
-		t.Fatalf("caught-up empty replace = (%v, %v), want (true, nil)", replaced, err)
+	if err != nil || replaced {
+		t.Fatalf("caught-up empty replace = (%v, %v), want (false, nil)", replaced, err)
 	}
 	msg, _ = store.GetMessageByID("signal:msg-1")
-	if msg.Reactions != "" {
-		t.Fatalf("caught-up empty reactions = %q, want empty", msg.Reactions)
+	if msg.Reactions != liveReactions {
+		t.Fatalf("caught-up empty reactions = %q, want %q", msg.Reactions, liveReactions)
+	}
+
+	// Caught up strictly past with a list: Desktop's list replaces the stored one.
+	const desktopReactions = `[{"emoji":"😂","count":1}]`
+	replaced, err = store.ReplaceSignalDesktopReactions("signal:msg-1", desktopReactions, 2002)
+	if err != nil || !replaced {
+		t.Fatalf("caught-up replace = (%v, %v), want (true, nil)", replaced, err)
+	}
+	msg, _ = store.GetMessageByID("signal:msg-1")
+	if msg.Reactions != desktopReactions {
+		t.Fatalf("caught-up reactions = %q, want %q", msg.Reactions, desktopReactions)
 	}
 }
