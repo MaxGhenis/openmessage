@@ -100,6 +100,7 @@ func TestSignalQuotedMessageID(t *testing.T) {
 		{MessageID: "signal:2000", ConversationID: chat, IsFromMe: true},
 		{MessageID: "signal:3000", ConversationID: "signal-group:g", SenderNumber: me, IsFromMe: true},
 		{MessageID: "signal:4000", ConversationID: chat, SenderNumber: "+15559990000", IsFromMe: true},
+		{MessageID: "signal:5000", ConversationID: "signal-group:g", IsFromMe: true},
 		{MessageID: "signal:missing-edit:0c", ConversationID: chat, SenderNumber: taylor},
 	} {
 		m.SourcePlatform = "signal"
@@ -122,6 +123,7 @@ func TestSignalQuotedMessageID(t *testing.T) {
 		{"mine", []string{"signal:1000"}, []string{me}, 1_000, "signal:1000"},
 		{"mine, stored without its sender", []string{"signal:2000"}, []string{me}, 2_000, "signal:2000"},
 		{"mine, in another chat", []string{"signal:3000"}, []string{me}, 3_000, ""},
+		{"mine, in another chat and stored without its sender", []string{"signal:5000"}, []string{me}, 5_000, ""},
 		{"mine, from an account I used before", []string{"signal:4000"}, []string{me}, 4_000, ""},
 		{"Taylor's, by the second ID it can have", []string{"signal:gone", "signal:0a"}, []string{taylor}, 1_000, "signal:0a"},
 		{"Taylor's, stored under their account ID", []string{"signal:0b"}, []string{taylor, taylorACI}, 1_000, "signal:0b"},

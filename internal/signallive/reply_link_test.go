@@ -55,6 +55,8 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", quote: quoteOf(0, chainMe)}}, "mine"},
 		{"my edited reply whose first version never arrived", nil, []chainStep{theirs,
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", mine: true, quote: quoteOf(0, chainTaylor)}}, "theirs"},
+		{"an edited reply that never arrived, sent seconds after the message it quotes", nil, []chainStep{theirs,
+			{at: m, target: 5_000, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)}}, ""},
 		{"theirs, named only by author", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "author": chainTaylor})}, "theirs"},
 		{"theirs, named only by number", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorNumber": chainTaylor})}, "theirs"},
 		{"theirs, named only by account ID", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorUuid": taylorACI})}, "theirs"},
@@ -114,6 +116,40 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 			}
 			t.Fatal("the reply isn't stored")
 		})
+	}
+}
+
+// Two of my replies can have the same text, and a phone send is matched to a
+// stored one by its text. The one it finds keeps its own link.
+func TestSignalSendMatchedByTextKeepsItsReplyLink(t *testing.T) {
+	const thread = "signal:" + chainTaylor
+	b := openChainBridge(t, t.TempDir())
+	first, second := chainStep{body: "first"}, chainStep{at: 1_000, body: "second"}
+	first.receive(b)
+	second.receive(b)
+	quoted := map[int64]string{}
+	for _, at := range []int64{0, 1_000} {
+		quoted[at] = "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+at, "")
+		if m, err := b.store.GetMessageByID(quoted[at]); err != nil || m == nil {
+			t.Fatalf("the message sent at %d isn't stored: %v", at, err)
+		}
+		sent := chainStart + 60_000 + 5*at
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: localOutgoingMessageID(thread, sent, ""), ConversationID: thread, Body: "yes", TimestampMS: sent,
+			SenderNumber: chainMe, IsFromMe: true, ReplyToID: quoted[at], SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chainStep{at: 60_000, body: "yes", mine: true, quote: quoteOf(0, chainTaylor)}.receive(b)
+	for _, at := range []int64{0, 1_000} {
+		reply, err := b.store.GetMessageByID(localOutgoingMessageID(thread, chainStart+60_000+5*at, ""))
+		if err != nil || reply == nil {
+			t.Fatalf("the reply to the message sent at %d is gone: %v", at, err)
+		}
+		if reply.ReplyToID != quoted[at] {
+			t.Errorf("the reply to the message sent at %d points at %q, want %q", at, reply.ReplyToID, quoted[at])
+		}
 	}
 }
 

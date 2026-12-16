@@ -3087,9 +3087,8 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		if existingMsg.TimestampMS > 0 {
 			messageTimestamp = existingMsg.TimestampMS
 		}
-		if replyToID == "" {
-			replyToID = existingMsg.ReplyToID
-		}
+		// The match can be a guess by text, so the quote may be another send's.
+		replyToID = existingMsg.ReplyToID
 	}
 
 	existing, _ := b.store.GetConversation(conversationID)
@@ -3269,7 +3268,9 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 	updated.Body = dataMessage.displayBody()
 	updated.Edited = true
 	updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
-	if replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account); replyToID != "" {
+	// A guess at the nearest message keeps its link: it can be the very message
+	// that the edit quotes.
+	if replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account); replyToID != "" && match != signalTargetNearby {
 		updated.ReplyToID = replyToID
 	}
 	if len(dataMessage.Attachments) > 0 {

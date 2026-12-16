@@ -30,6 +30,8 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 			SenderNumber: sender, IsFromMe: fromMe, SourcePlatform: "signal"}
 	}
 
+	receivedID, _ := signalDesktopMessageIDs(thread, me, sent, "", false)
+
 	for _, tc := range []struct {
 		name   string
 		stored *db.Message
@@ -41,6 +43,8 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 		{"theirs, imported before it", nil, []signalDesktopMessageRow{theirs, reply(sent, taylor)}, "theirs"},
 		{"theirs, imported after it", nil, []signalDesktopMessageRow{reply(sent, taylor), theirs}, "theirs"},
 		{"mine, sent from OpenMessage and stored without a sender when it was confirmed", live(fmt.Sprintf("signal:%d", sent), "live", "", sent+4000, true),
+			[]signalDesktopMessageRow{reply(sent, myACI)}, "live"},
+		{"mine, stored as received", live(receivedID, "live", me, sent, false),
 			[]signalDesktopMessageRow{reply(sent, myACI)}, "live"},
 		{"theirs, quoted by the time of its edit", live("signal:theirs", "live", taylor, sent, false),
 			[]signalDesktopMessageRow{reply(edited, taylor)}, "live"},
