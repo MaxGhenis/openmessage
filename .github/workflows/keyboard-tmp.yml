@@ -34,5 +34,5 @@ jobs:
           [ $VERSION = after ] || git checkout 1ad9792e6a52b363c85ba4076cf879c2ae129a0b -- internal/web/static/index.html
           grep -c THREAD_SCROLL_KEYS internal/web/static/index.html || true
           rc=0; bunx playwright test e2e/ui.spec.js -g "paging up with the keyboard" --retries=0 --repeat-each=5 --reporter=list > out.log 2>&1 || rc=$?
-          grep -E '✓|✘|passed|failed|Error:|Expected|Received' out.log | head -60
+          grep -E '✓|✘|passed|failed|Error:|Expected|Received|intercepts|waiting for|^ +> ' out.log | head -90
           echo "PROBE $VERSION rc=$rc"
