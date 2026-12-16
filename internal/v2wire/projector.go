@@ -301,7 +301,7 @@ func (p *Projector) projectMessageRow(
 		if !res.NotifyEvents {
 			return nil
 		}
-	} else if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
+	} else if err := p.Legacy.RecordConfirmedSend(legacyMessage); err != nil {
 		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 	}
 	if p.Events != nil {
