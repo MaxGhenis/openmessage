@@ -7,7 +7,9 @@ async function readMobileThreadMetrics(page) {
     const header = document.getElementById('chat-header').getBoundingClientRect();
     const msgArea = document.getElementById('messages-area');
     const msgRect = msgArea.getBoundingClientRect();
-    const compose = document.getElementById('compose-bar').getBoundingClientRect();
+    const composeEl = document.getElementById('compose-bar');
+    const compose = composeEl.getBoundingClientRect();
+    const composeStyle = window.getComputedStyle(composeEl);
     const input = document.getElementById('compose-input');
     const inputRect = input.getBoundingClientRect();
     const inputStyle = window.getComputedStyle(input);
@@ -27,11 +29,21 @@ async function readMobileThreadMetrics(page) {
         scrollHeight: msgArea.scrollHeight,
         clientHeight: msgArea.clientHeight,
       },
-      compose: { top: compose.top, bottom: compose.bottom, height: compose.height },
+      compose: {
+        top: compose.top,
+        bottom: compose.bottom,
+        height: compose.height,
+        marginTop: composeStyle.marginTop,
+        marginBottom: composeStyle.marginBottom,
+        paddingTop: composeStyle.paddingTop,
+        paddingLeft: composeStyle.paddingLeft,
+        rowGap: composeStyle.rowGap,
+      },
       input: {
         top: inputRect.top,
         bottom: inputRect.bottom,
         fontSize: inputStyle.fontSize,
+        maxHeight: inputStyle.maxHeight,
       },
     };
   });
@@ -40,10 +52,9 @@ async function readMobileThreadMetrics(page) {
 test.describe('Mobile software keyboard and visualViewport fit', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test('keeps compose box visible above overlay software keyboards (visualViewport shrink without layout resize) and preserves message scroll position', async ({ page, request }) => {
-    // Seed enough messages in conv1 so #messages-area has scrollable overflow.
+  test('keeps compose box visible above overlay software keyboards, compacts compose spacing, and preserves both bottom and mid-history scroll positions without cross-thread jumps', async ({ page, request }) => {
     const baseTs = Date.now() - 60_000;
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < 18; i++) {
       await request.post('/_e2e/messages', {
         data: {
           conversation_id: 'conv1',
@@ -58,23 +69,27 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     await page.goto('/');
     await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
     await expect(page.locator('#compose-input')).toBeVisible();
-    await expect(page.locator('#messages-area')).toContainText('Mobile keyboard scroll anchor line 14');
+    await expect(page.locator('#messages-area')).toContainText('Mobile keyboard scroll anchor line 18');
 
     const before = await readMobileThreadMetrics(page);
     expect(before.viewportMeta).toContain('interactive-widget=resizes-content');
     expect(before.viewportMeta).toContain('viewport-fit=cover');
     expect(before.keyboardOpen).toBe(false);
     expect(before.input.fontSize).toBe('16px');
+    expect(before.compose.marginBottom).toBe('12px');
     expect(before.compose.bottom).toBeLessThanOrEqual(844);
 
-    // Ensure #messages-area is scrolled to the bottom before focusing #compose-input.
+    // 1. Mid-history scroll anchoring: after user scrolls up into history, visible bottom edge (scrollTop + clientHeight) stays anchored across keyboard open & close.
+    await page.waitForTimeout(220);
     await page.evaluate(() => {
       const area = document.getElementById('messages-area');
-      area.scrollTop = area.scrollHeight;
+      area.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }));
+      area.scrollTop = 180;
+      area.dispatchEvent(new Event('scroll'));
     });
+    const midBefore = await readMobileThreadMetrics(page);
+    const midVisibleBottomBefore = midBefore.messages.scrollTop + midBefore.messages.clientHeight;
 
-    // Focus #compose-input and simulate an iOS/PWA overlay keyboard covering the bottom 354px
-    // (window.innerHeight remains 844 while visualViewport.height shrinks to 490 with offsetTop=24).
     await page.locator('#compose-input').focus();
     await page.evaluate(() => {
       window.__origVVHeight = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
@@ -99,19 +114,22 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     expect(duringOverlayKeyboard.vvTop).toBe('24px');
     expect(Math.round(duringOverlayKeyboard.app.top)).toBe(24);
     expect(Math.round(duringOverlayKeyboard.app.height)).toBe(490);
-    // Both chat header and compose input remain completely inside the visible [24, 514] viewport above the keyboard.
+    // Compact html.keyboard-open compose-bar rules win over @container chat-pane (max-width: 580px).
+    expect(duringOverlayKeyboard.compose.marginTop).toBe('6px');
+    expect(duringOverlayKeyboard.compose.marginBottom).toBe('6px');
+    expect(duringOverlayKeyboard.compose.paddingTop).toBe('8px');
+    expect(duringOverlayKeyboard.compose.paddingLeft).toBe('10px');
+    expect(duringOverlayKeyboard.compose.rowGap).toBe('6px');
+    expect(parseFloat(duringOverlayKeyboard.input.maxHeight)).toBeLessThanOrEqual(96);
     expect(duringOverlayKeyboard.header.top).toBeGreaterThanOrEqual(23);
     expect(duringOverlayKeyboard.compose.bottom).toBeLessThanOrEqual(24 + 490);
     expect(duringOverlayKeyboard.input.bottom).toBeLessThanOrEqual(24 + 490);
     expect(duringOverlayKeyboard.messages.bottom).toBeLessThanOrEqual(duringOverlayKeyboard.compose.top + 1);
-    // Scroll anchor keeps the bottom of the thread pinned right above the compose box.
-    const distFromBottom =
-      duringOverlayKeyboard.messages.scrollHeight -
-      duringOverlayKeyboard.messages.scrollTop -
-      duringOverlayKeyboard.messages.clientHeight;
-    expect(distFromBottom).toBeLessThanOrEqual(16);
 
-    // Dismissing the keyboard restores the full 844px mobile layout.
+    const midVisibleBottomDuring = duringOverlayKeyboard.messages.scrollTop + duringOverlayKeyboard.messages.clientHeight;
+    expect(Math.abs(midVisibleBottomDuring - midVisibleBottomBefore)).toBeLessThanOrEqual(4);
+
+    // Dismissing the keyboard restores mid-history scrollTop and full 844px layout.
     await page.evaluate(() => {
       document.getElementById('compose-input').blur();
       if (window.__origVVHeight) Object.defineProperty(VisualViewport.prototype, 'height', window.__origVVHeight);
@@ -124,6 +142,24 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     expect(restored.vvh).toBe('844px');
     expect(restored.vvTop).toBe('0px');
     expect(Math.round(restored.app.height)).toBe(844);
+    expect(Math.abs(restored.messages.scrollTop - 180)).toBeLessThanOrEqual(4);
+
+    // 2. Adding multiline draft text (shrinking #messages-area without a viewport change) + switching threads and focusing does not cause a stale scroll jump.
+    await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3');
+    await page.locator('#chat-back-btn').click();
+    await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
+    await expect(page.locator('#compose-input')).toBeVisible();
+    await page.waitForTimeout(220);
+    await page.evaluate(() => {
+      const area = document.getElementById('messages-area');
+      area.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }));
+      area.scrollTop = 140;
+      area.dispatchEvent(new Event('scroll'));
+    });
+    await page.locator('#compose-input').focus();
+    await page.waitForTimeout(150);
+    const afterFocusNoResize = await readMobileThreadMetrics(page);
+    expect(Math.abs(afterFocusNoResize.messages.scrollTop - 140)).toBeLessThanOrEqual(2);
   });
 
   test('adapts cleanly when interactive-widget=resizes-content shrinks both layout and visual viewport, and cleans up on desktop', async ({ page }) => {
