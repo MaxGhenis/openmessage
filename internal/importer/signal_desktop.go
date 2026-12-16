@@ -281,13 +281,6 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				msg.SourceID = canon.SourceID
 			}
 		}
-		editTimes := signalDesktopEditTimes(row)
-		for _, t := range editTimes {
-			if t > 0 {
-				msg.Edited = true
-				break
-			}
-		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {
@@ -302,6 +295,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		} else {
 			result.MessagesDuplicate++
 		}
+		// The duplicate check above sees Desktop's copy as unedited, as on
+		// main, so an edited row stored under an older ID always wins it: the
+		// startup cleanup compares text lengths, not edit times.
+		editTimes := signalDesktopEditTimes(row)
 		updated, err := store.UpsertArchivedSignalMessage(msg, editTimes)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))

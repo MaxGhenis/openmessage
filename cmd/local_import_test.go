@@ -236,10 +236,10 @@ func TestLocalImportRunnerPublishesOnEditOnlyUpdates(t *testing.T) {
 		usesWhatsAppLive: func() bool { return true },
 		signalAccount:    func() (string, bool) { return "+15551234567", true },
 		importSignalIncremental: func(string) (*importer.ImportResult, error) {
-			return &importer.ImportResult{MessagesUpdated: 1, MessagesDuplicate: 1}, nil
+			return &importer.ImportResult{MessagesUpdated: 1}, nil
 		},
 		importSignalFull: func(string) (*importer.ImportResult, error) {
-			return &importer.ImportResult{MessagesUpdated: 1, MessagesDuplicate: 1}, nil
+			return &importer.ImportResult{MessagesUpdated: 1}, nil
 		},
 		publish: func() { publishes++ },
 	}
@@ -250,6 +250,19 @@ func TestLocalImportRunnerPublishesOnEditOnlyUpdates(t *testing.T) {
 	runner.safeSyncSignalFull()
 	if publishes != 2 {
 		t.Fatalf("full rescan publish calls = %d, want 2 when MessagesUpdated > 0", publishes)
+	}
+
+	// An ordinary rescan finds only duplicates and must publish nothing.
+	quiet := 0
+	duplicatesOnly := func(string) (*importer.ImportResult, error) {
+		return &importer.ImportResult{MessagesDuplicate: 3}, nil
+	}
+	runner.importSignalIncremental, runner.importSignalFull = duplicatesOnly, duplicatesOnly
+	runner.publish = func() { quiet++ }
+	runner.safeSyncIncremental()
+	runner.safeSyncSignalFull()
+	if quiet != 0 {
+		t.Fatalf("publish calls for a duplicates-only rescan = %d, want 0", quiet)
 	}
 }
 
