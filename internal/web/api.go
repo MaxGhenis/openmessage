@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"embed"
 	"encoding/hex"
@@ -13,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -4208,53 +4208,42 @@ func setMediaSecurityHeaders(
 }
 
 var videoSlot sync.Mutex
-var videoConversionWG sync.WaitGroup
 var maxConvertedVideoBytes int64 = 400 << 20
 var videoTimeout = func(size int64) time.Duration {
 	return min(15*time.Minute, max(2*time.Minute, time.Duration(size>>20)*5*time.Second))
 }
 
-// WaitForVideoConversion joins the request after serve cancels its base context
-// and removes any temporary cached conversions.
+// WaitForVideoConversion joins the request after serve cancels its base context.
 func WaitForVideoConversion() {
 	videoSlot.Lock()
 	videoSlot.Unlock()
-	videoConversionWG.Wait()
-	CleanupVideoCompatCache()
-}
-
-func hashVideoSource(ctx context.Context, src io.ReadSeeker, size int64) (string, error) {
-	h := sha256.New()
-	if err := copyContextN(ctx, h, src, size); err != nil {
-		return "", err
-	}
-	if _, err := src.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func serveConvertedVideo(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64, deadline time.Time) {
-	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
-	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
-	http.ServeContent(
-		&status200HeaderWriter{
-			ResponseWriter: w,
-			headers: map[string]string{
-				"X-Media-Converted": "h264",
-				"Cache-Control":     videoCompatCacheHeader,
-			},
-		},
-		prepareMediaRangeRequest(r, rs, size),
-		"", time.Time{}, rs,
-	)
 }
 
 func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) error {
+	etag := w.Header().Get("ETag")
 	w.Header().Del("ETag")
 	w.Header().Del(importSHA256Header)
 	w.Header().Del("Content-Disposition")
 	w.Header().Set("Cache-Control", "no-store")
+	whole := http.Header{"X-Media-Converted": {"h264"}}
+	if etag != "" {
+		// The browser may keep the whole result, but must ask before reusing it.
+		// Change the ETag's suffix when the conversion changes.
+		etag = strings.TrimSuffix(etag, `"`) + `-h264"`
+		whole.Set("ETag", etag)
+		whole.Set("Cache-Control", "private, no-cache")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			maps.Copy(w.Header(), whole)
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+	}
+	if !videoSlot.TryLock() {
+		httpError(w, "another video is converting", 503)
+		return nil
+	}
+	defer videoSlot.Unlock()
 	size, endErr := src.Seek(0, io.SeekEnd)
 	_, rewindErr := src.Seek(0, io.SeekStart)
 	if err := errors.Join(r.Context().Err(), endErr, rewindErr); err != nil {
@@ -4264,31 +4253,8 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 		httpError(w, "video exceeds 200 MiB", 413)
 		return nil
 	}
-	videoConversionWG.Add(1)
-	defer videoConversionWG.Done()
 	ctx, cancel := context.WithTimeout(r.Context(), videoTimeout(size))
 	defer cancel()
-	cacheKey, err := hashVideoSource(ctx, src, size)
-	if err != nil {
-		return err
-	}
-	if cached, cachedSize, ok := videoCache.get(cacheKey); ok {
-		defer cached.Close()
-		deadline, _ := ctx.Deadline()
-		serveConvertedVideo(w, r, cached, cachedSize, deadline)
-		return nil
-	}
-	if !videoSlot.TryLock() {
-		httpError(w, "another video is converting", 503)
-		return nil
-	}
-	defer videoSlot.Unlock()
-	if cached, cachedSize, ok := videoCache.get(cacheKey); ok {
-		defer cached.Close()
-		deadline, _ := ctx.Deadline()
-		serveConvertedVideo(w, r, cached, cachedSize, deadline)
-		return nil
-	}
 	dir, err := os.MkdirTemp("", "openmessage-video-*")
 	if err != nil {
 		return err
@@ -4309,14 +4275,13 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 	if err != nil {
 		return err
 	}
-	outputPath := output.Name()
 	defer output.Close()
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
 		"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav",
 		"-i", input.Name(), "-map", "0:V:0", "-map", "0:a:0?",
 		"-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
 		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-		"-c:a", "aac", "-movflags", "+faststart", "-fs", strconv.FormatInt(maxConvertedVideoBytes, 10), "-f", "mp4", outputPath)
+		"-c:a", "aac", "-movflags", "+faststart", "-fs", strconv.FormatInt(maxConvertedVideoBytes, 10), "-f", "mp4", output.Name())
 	runErr := cmd.Run()
 	info, statErr := output.Stat()
 	if statErr == nil && info.Size() >= maxConvertedVideoBytes {
@@ -4327,35 +4292,27 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 		return err
 	}
 	deadline, _ := ctx.Deadline()
-	if closeErr := output.Close(); closeErr == nil {
-		if cached, ok := videoCache.put(cacheKey, outputPath, info.Size()); ok {
-			defer cached.Close()
-			serveConvertedVideo(w, r, cached, info.Size(), deadline)
-			return nil
-		}
-		if f, openErr := os.Open(outputPath); openErr == nil {
-			defer f.Close()
-			serveConvertedVideo(w, r, f, info.Size(), deadline)
-			return nil
-		}
-	}
-	serveConvertedVideo(w, r, output, info.Size(), deadline)
+	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
+	http.ServeContent(
+		&status200HeaderWriter{ResponseWriter: w, header: whole},
+		prepareMediaRangeRequest(r, output, info.Size()),
+		"", time.Time{}, output,
+	)
 	return nil
 }
 
 type status200HeaderWriter struct {
 	http.ResponseWriter
-	headers map[string]string
-	wrote   bool
+	header http.Header
+	wrote  bool
 }
 
 func (w *status200HeaderWriter) WriteHeader(code int) {
 	if !w.wrote {
 		w.wrote = true
 		if code == http.StatusOK {
-			for k, v := range w.headers {
-				w.Header().Set(k, v)
-			}
+			maps.Copy(w.Header(), w.header)
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)
