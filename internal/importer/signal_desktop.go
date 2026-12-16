@@ -258,7 +258,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	attachments, _ := openSignalDesktopAttachments(supportDir)
+	attachments, err := openSignalDesktopAttachments(supportDir)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("open Signal Desktop attachments: %v", err))
+	}
 	if attachments != nil {
 		defer attachments.Close()
 	}
@@ -819,12 +822,16 @@ func signalDesktopAttachmentPlaceholder(mimeType string) string {
 }
 
 func openSignalDesktopAttachments(profilePath string) (*os.Root, error) {
-	profile, err := os.OpenRoot(profilePath)
-	if err != nil {
-		return nil, err
+	path := filepath.Join(profilePath, "attachments.noindex")
+	root, err := os.OpenRoot(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// Profiles without attachments may omit this directory. Report a
+		// broken link if the directory entry itself is present.
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
 	}
-	defer profile.Close()
-	return profile.OpenRoot("attachments.noindex")
+	return root, err
 }
 
 func signalDesktopLocalMediaID(attachments *os.Root, name string) string {
@@ -832,6 +839,7 @@ func signalDesktopLocalMediaID(attachments *os.Root, name string) string {
 	if attachments == nil || !filepath.IsLocal(name) {
 		return ""
 	}
+	name = filepath.Clean(name)
 	info, err := attachments.Stat(name)
 	if err != nil || !info.Mode().IsRegular() {
 		return ""
