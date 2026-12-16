@@ -11721,7 +11721,7 @@ body.sidebar-resizing {
       preview_url: String(raw.preview_url || ''),
       timestamp_ms: timestampMS,
       status,
-      wait_for_reconnect: !!raw.wait_for_reconnect,
+      wait_for_reconnect: Number(raw.wait_for_reconnect || 0), // tries that needed a reconnect
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
@@ -12316,9 +12316,20 @@ body.sidebar-resizing {
   function queuedSendCanFlush(item) {
     return item
       && item.status === 'pending'
-      && !item.wait_for_reconnect
       && Number(item.next_attempt_at || 0) <= Date.now()
-      && platformReadyForQueuedSend(item.platform);
+      && platformReadyForQueuedSend(item.platform)
+      && queuedSendIsNextInConversation(item);
+  }
+
+  // A conversation's queued messages go in order, so a retry never lets a newer
+  // one go first. One that waits for a reconnect is never given up on, so after
+  // the usual number of tries it stops holding the others back.
+  function queuedSendIsNextInConversation(item) {
+    return !pendingSendQueue.slice(0, pendingSendQueue.indexOf(item)).some(earlier => (
+      earlier.conversation_id === item.conversation_id
+      && earlier.status !== 'failed'
+      && earlier.wait_for_reconnect <= QUEUED_TRANSIENT_MAX_ATTEMPTS
+    ));
   }
 
   function resetQueuedSendsWaitingForReconnect(platform) {
@@ -12326,7 +12337,7 @@ body.sidebar-resizing {
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
-      item.wait_for_reconnect = false;
+      item.wait_for_reconnect = 0;
       item.next_attempt_at = 0;
       changed.push(item.id);
       if (activeConvoId === item.conversation_id) activeConversationChanged = true;
@@ -12500,10 +12511,15 @@ body.sidebar-resizing {
             }
             const attempts = Number(liveItem.attempts || 0) + 1;
             const retryable = queuedSendErrorIsRetryable(err);
-            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
+            // A message that already waits for a reconnect goes on waiting when
+            // the server can't be reached at all (fetch throws a TypeError).
+            const requiresReconnect = (retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform)))
+              || (liveItem.wait_for_reconnect > 0 && err instanceof TypeError);
             const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
-            const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
             const keepPending = requiresReconnect || canTimedRetry;
+            // The page may never see a reconnect, so this one is tried on a timer too.
+            const reconnectTries = requiresReconnect ? liveItem.wait_for_reconnect + 1 : 0;
+            const delayMs = keepPending ? Math.min(60000, 2000 * Math.pow(2, Math.min((reconnectTries || attempts) - 1, 5))) : 0;
             const message = requiresReconnect
               ? queuedSendWaitingMessage(liveItem)
               : (canTimedRetry
@@ -12512,9 +12528,9 @@ body.sidebar-resizing {
             updateQueuedSend(liveItem.id, {
               status: keepPending ? 'pending' : 'failed',
               sending_at: 0,
-              attempts,
-              wait_for_reconnect: requiresReconnect,
-              next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
+              attempts: requiresReconnect ? liveItem.attempts : attempts,
+              wait_for_reconnect: reconnectTries,
+              next_attempt_at: keepPending ? Date.now() + delayMs : 0,
               last_error: message,
               // Sending this back repeats that one send. A 409 says whether that's still possible.
               interrupted_at: err.status === 409 ? err.interruptedAt : liveItem.interrupted_at,
@@ -12571,10 +12587,14 @@ body.sidebar-resizing {
     const updated = updateQueuedSend(id, {
       status: 'pending',
       sending_at: 0,
-      wait_for_reconnect: false,
+      wait_for_reconnect: 0,
       next_attempt_at: 0,
       last_error: '',
     }) || item;
+    if (!queuedSendIsNextInConversation(updated)) {
+      showThreadFeedback('Message queued behind an earlier message in this conversation.', 'send');
+      return;
+    }
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
       return;

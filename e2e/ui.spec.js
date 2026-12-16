@@ -3350,6 +3350,132 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .toBe(0);
 });
 
+async function queuedSends(page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+}
+
+async function sendText(page, text) {
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+}
+
+function failSend(route, status, error) {
+  return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error }) });
+}
+
+function acceptSend(route) {
+  const id = `e2e-${route.request().postDataJSON().idempotency_key}`;
+  return route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ outbox_id: `outbox-${id}`, local_message_id: id, state: 'queued', deduplicated: false }),
+  });
+}
+
+// The page shows Google Messages as connected throughout, so no reconnect
+// ever comes to resend the first message.
+for (const [failure, status, error] of [
+  ['timed out', 504, 'upstream gateway busy'],
+  ['met an expired session', 502, 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.'],
+]) {
+  test(`resends a text that ${failure} before newer texts in its conversation`, async ({ page }) => {
+    const stamp = Date.now();
+    const first = `Resent first ${stamp}`;
+    const second = `Waits its turn ${stamp}`;
+    const elsewhere = `Other conversation ${stamp}`;
+    const accepted = [];
+    let failures = 0;
+    let failFirst = true;
+    await page.route('**/api/v1/outbox/messages', route => {
+      const { body } = route.request().postDataJSON();
+      if (failFirst && body === first) {
+        failures += 1;
+        return failSend(route, status, error);
+      }
+      accepted.push(body);
+      return acceptSend(route);
+    });
+
+    await openConversation(page, 'Sarah Chen');
+    await sendText(page, first);
+    await expect.poll(() => failures).toBeGreaterThan(0);
+    await sendText(page, second);
+    await openConversation(page, 'Marcus Johnson');
+    await sendText(page, elsewhere);
+    await expect.poll(() => accepted).toContain(elsewhere);
+
+    failFirst = false;
+    await expect.poll(() => accepted, { timeout: 20_000 }).toEqual([elsewhere, first, second]);
+    await expect.poll(async () => (await queuedSends(page)).length).toBe(0);
+  });
+}
+
+test('lets newer texts go once one has waited long for a reconnect, and keeps it queued', async ({ page }) => {
+  let tries = 0;
+  const accepted = [];
+  await page.route('**/api/v1/outbox/messages', route => {
+    const { body } = route.request().postDataJSON();
+    if (body === 'Still waiting') {
+      tries += 1;
+      return failSend(route, 502, 'Google Messages is offline. Check your internet connection, then try again.');
+    }
+    accepted.push(`${body} after ${tries} tries`);
+    return acceptSend(route);
+  });
+  await page.clock.install();
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await sendText(page, 'Still waiting');
+  await expect.poll(() => tries).toBe(1);
+  await sendText(page, 'Newer text');
+
+  // A minute is the longest wait between two tries.
+  await expect.poll(async () => {
+    await page.clock.fastForward(60_000);
+    return accepted;
+  }, { timeout: 20_000 }).toEqual(['Newer text after 7 tries']);
+  // It isn't given up on, and waiting didn't use up the tries other failures get.
+  await expect.poll(async () => (await queuedSends(page)).map(({ body, status, attempts }) => ({ body, status, attempts })))
+    .toEqual([{ body: 'Still waiting', status: 'pending', attempts: 0 }]);
+});
+
+test('keeps a text waiting for a reconnect when the server cannot be reached', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/v1/outbox/messages', route => {
+    requests += 1;
+    if (requests === 1) return failSend(route, 502, 'Google Messages is offline. Check your internet connection, then try again.');
+    return requests === 2 ? route.abort() : acceptSend(route);
+  });
+  await openConversation(page, 'Sarah Chen');
+  await sendText(page, 'Server was down');
+
+  await expect.poll(() => requests, { timeout: 15_000 }).toBe(3);
+  await expect.poll(async () => (await queuedSends(page)).length).toBe(0);
+});
+
+test('says that a retried text waits behind an earlier one', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/v1/outbox/messages', route => {
+    requests += 1;
+    return acceptSend(route);
+  });
+  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.evaluate(conversation_id => {
+    const entry = { conversation_id, platform: 'sms', type: 'text' };
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+      { ...entry, id: 'tmp_first', body: 'Waiting first', timestamp_ms: Date.now() - 5000, status: 'pending', attempts: 5, next_attempt_at: Date.now() + 60_000 },
+      { ...entry, id: 'tmp_second', body: 'Retried behind', timestamp_ms: Date.now() - 4000, status: 'failed', attempts: 1, last_error: 'Failed to send message' },
+    ]));
+  }, conversationID);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#messages-area .msg').filter({ hasText: 'Retried behind' }).locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Message queued behind an earlier message in this conversation.');
+  expect((await queuedSends(page)).map(item => item.status)).toEqual(['pending', 'pending']);
+  expect(requests).toBe(0);
+});
+
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
   let sendRequests = 0;
