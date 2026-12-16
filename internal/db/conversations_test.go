@@ -762,7 +762,7 @@ func TestConversationDisplayProtocolPersistsFromMessages(t *testing.T) {
 		ConversationID: "c1",
 		Body:           "hello",
 		TimestampMS:    100,
-		Status:         "TOMBSTONE_RCS",
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS",
 	}); err != nil {
 		t.Fatalf("seed message: %v", err)
 	}

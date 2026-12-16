@@ -6816,7 +6816,6 @@ body.sidebar-resizing {
   let scheduledMessagesRetryTimer = null;
   let scheduledMessagesRefreshFailures = 0;
   let scheduledStripConvoId = '';
-  let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
@@ -7183,10 +7182,7 @@ body.sidebar-resizing {
   function displayPlatformForRoute(route) {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = route && route.ConversationID === activeConvoId
-      ? (activeProtocolDetail || displayProtocolOf(route))
-      : displayProtocolOf(route);
-    return protocol === 'RCS' ? 'rcs' : 'sms';
+    return displayProtocolOf(route) === 'RCS' ? 'rcs' : 'sms';
   }
 
   function platformMeta(platform) {
@@ -8843,7 +8839,9 @@ body.sidebar-resizing {
       const candidateIdentity = conversationPersonIdentity(candidate);
       return candidateIdentity && candidateIdentity.key === identity.key;
     });
-    return sortRouteConversations(routes.length ? routes : [convo]);
+    // The list can leave convo out, when only a search finds it.
+    if (!routes.some(route => route.ConversationID === convo.ConversationID)) routes.push(convo);
+    return sortRouteConversations(routes);
   }
 
   function matchingRoutesForPhone(phone) {
@@ -9308,7 +9306,7 @@ body.sidebar-resizing {
   function routeUnavailableMessage(action, convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to ${action} from OpenMessage.`;
+      return `Open the ${routeDisplayLabel(sibling)} route to ${action} from OpenMessage.`;
     }
     const platformLabel = convo ? platformMeta(sourcePlatformOf(convo)).label : 'This';
     return `${platformLabel} ${action} is not available from OpenMessage yet.`;
@@ -9317,7 +9315,7 @@ body.sidebar-resizing {
   function routeUnavailablePlaceholder(convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to reply`;
+      return `Open the ${routeDisplayLabel(sibling)} route to reply`;
     }
     return 'Read-only route';
   }
@@ -9339,7 +9337,7 @@ body.sidebar-resizing {
     list.className = 'route-switch-list';
     routes.forEach(route => {
       const btn = document.createElement('button');
-      const routePlatform = sourcePlatformOf(route);
+      const routePlatform = displayPlatformForRoute(route);
       const isActive = route.ConversationID === activeID;
       const queueable = conversationCanQueueOutbound(route);
       btn.type = 'button';
@@ -10096,8 +10094,7 @@ body.sidebar-resizing {
     hydrateNativeAvatars($favoritesRail);
   }
 
-  function updateChatHeaderPlatform(protocolDetail = '') {
-    activeProtocolDetail = protocolDetail || displayProtocolOf(activeConversation);
+  function updateChatHeaderPlatform() {
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
       if ($chatHeaderActions.dataset.headerActionsSignature !== 'empty') {
@@ -10274,8 +10271,8 @@ body.sidebar-resizing {
     autoResize();
   }
 
-  function refreshConversationChrome(protocolDetail = activeProtocolDetail) {
-    updateChatHeaderPlatform(protocolDetail);
+  function refreshConversationChrome() {
+    updateChatHeaderPlatform();
     renderFavoritesRail();
     refreshComposeRouteUI();
   }
@@ -13234,7 +13231,6 @@ body.sidebar-resizing {
     closeContactPopover();
     clearThreadSearchUI();
     activeConvoIsGroup = !!convo.IsGroup;
-    activeProtocolDetail = '';
     if (isConversationSwitch) {
       clearTransientComposerState();
       restoreComposeText(convo.ConversationID);
@@ -13351,7 +13347,6 @@ body.sidebar-resizing {
     threadRenderWindowStart = 0;
     lastRenderedWindowStart = 0;
     lastRenderedWindowEnd = 0;
-    activeProtocolDetail = '';
     if (!preserveThreadSearch) {
       threadSearchMode = 'latest';
       threadSearchAnchorMessageID = '';
@@ -14794,17 +14789,7 @@ body.sidebar-resizing {
     reconcileKeyedChildren($messagesArea, renderItems);
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
 
-    // Update protocol indicator in header from most recent tombstone.
-    const lastTombstone = allMsgs.findLast(m => (m.Status || '').startsWith('TOMBSTONE_'));
-    let protocolDetail = '';
-    if (lastTombstone) {
-      if (lastTombstone.Status.includes('RCS')) {
-        protocolDetail = 'RCS';
-      } else if (lastTombstone.Status.includes('TEXT') || lastTombstone.Status.includes('SMS')) {
-        protocolDetail = 'Text';
-      }
-    }
-    refreshConversationChrome(protocolDetail);
+    refreshConversationChrome();
     hydrateLinkPreviews();
     hydrateNativeAvatars($messagesArea);
     hydrateMediaElements($messagesArea);
@@ -20797,7 +20782,6 @@ body.sidebar-resizing {
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
     syncConversationURL('');
-    activeProtocolDetail = '';
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
