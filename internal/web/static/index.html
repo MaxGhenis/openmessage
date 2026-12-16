@@ -6395,11 +6395,11 @@ body.sidebar-resizing {
         >
         <div class="new-msg-suggestions" id="new-msg-suggestions" role="listbox" hidden></div>
         <div class="new-msg-platforms" id="new-msg-platforms" role="group" aria-label="Start the conversation on">
-          <button type="button" class="new-msg-platform-chip active" data-platform="sms" aria-pressed="true">SMS</button>
+          <button type="button" class="new-msg-platform-chip active" data-platform="sms" aria-pressed="true">Google Messages</button>
           <button type="button" class="new-msg-platform-chip" data-platform="whatsapp" aria-pressed="false">WhatsApp</button>
           <button type="button" class="new-msg-platform-chip" data-platform="signal" aria-pressed="false">Signal</button>
         </div>
-        <div class="new-msg-helper" id="new-msg-helper">New conversations start on SMS. If this number already exists on another route, choose it explicitly below.</div>
+        <div class="new-msg-helper" id="new-msg-helper">New conversations start on Google Messages. If this number already exists on another route, choose it explicitly below.</div>
         <div class="new-msg-routes" id="new-msg-routes"></div>
         <button class="new-msg-go" id="new-msg-go">Start conversation</button>
         <div class="new-msg-error" id="new-msg-error"></div>
@@ -7154,6 +7154,7 @@ body.sidebar-resizing {
 
   const PLATFORM_META = {
     sms: { label: 'SMS', short: 'SMS', css: 'sms' },
+    google_messages: { label: 'Google Messages', short: 'GM', css: 'default' },
     rcs: { label: 'RCS', short: 'RCS', css: 'rcs' },
     whatsapp: { label: 'WhatsApp', short: 'WHATSAPP', css: 'whatsapp', chipAsset: '/platform-whatsapp.svg' },
     imessage: { label: 'iMessage', short: 'IM', css: 'imessage' },
@@ -7162,7 +7163,7 @@ body.sidebar-resizing {
     telegram: { label: 'Telegram', short: 'TG', css: 'telegram' },
   };
 
-  const PLATFORM_ORDER = ['sms', 'rcs', 'whatsapp', 'imessage', 'gchat', 'signal', 'telegram'];
+  const PLATFORM_ORDER = ['sms', 'rcs', 'google_messages', 'whatsapp', 'imessage', 'gchat', 'signal', 'telegram'];
 
   function normalizePlatform(platform) {
     return String(platform || 'sms').trim().toLowerCase() || 'sms';
@@ -7186,7 +7187,9 @@ body.sidebar-resizing {
     const protocol = route && route.ConversationID === activeConvoId
       ? (activeProtocolDetail || displayProtocolOf(route))
       : displayProtocolOf(route);
-    return protocol === 'RCS' ? 'rcs' : 'sms';
+    if (protocol === 'RCS') return 'rcs';
+    if (protocol === 'Text') return 'sms';
+    return 'google_messages';
   }
 
   function platformMeta(platform) {
@@ -9255,7 +9258,7 @@ body.sidebar-resizing {
   }
 
   function routeMetaCopy(convo, routes) {
-    const platformLabel = platformMeta(sourcePlatformOf(convo)).label;
+    const platformLabel = platformMeta(displayPlatformForRoute(convo)).label;
     if (conversationCanQueueOutbound(convo)) {
       const connected = conversationCanSendNow(convo);
       const note = sourcePlatformOf(convo) === 'whatsapp'
@@ -9308,16 +9311,16 @@ body.sidebar-resizing {
   function routeUnavailableMessage(action, convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to ${action} from OpenMessage.`;
+      return `Open the ${platformMeta(displayPlatformForRoute(sibling)).label} route to ${action} from OpenMessage.`;
     }
-    const platformLabel = convo ? platformMeta(sourcePlatformOf(convo)).label : 'This';
+    const platformLabel = convo ? platformMeta(displayPlatformForRoute(convo)).label : 'This';
     return `${platformLabel} ${action} is not available from OpenMessage yet.`;
   }
 
   function routeUnavailablePlaceholder(convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to reply`;
+      return `Open the ${platformMeta(displayPlatformForRoute(sibling)).label} route to reply`;
     }
     return 'Read-only route';
   }
@@ -9339,7 +9342,7 @@ body.sidebar-resizing {
     list.className = 'route-switch-list';
     routes.forEach(route => {
       const btn = document.createElement('button');
-      const routePlatform = sourcePlatformOf(route);
+      const routePlatform = displayPlatformForRoute(route);
       const isActive = route.ConversationID === activeID;
       const queueable = conversationCanQueueOutbound(route);
       btn.type = 'button';
@@ -10276,6 +10279,20 @@ body.sidebar-resizing {
 
   function refreshConversationChrome(protocolDetail = activeProtocolDetail) {
     updateChatHeaderPlatform(protocolDetail);
+    if (activeConversation) {
+      const avatarRefs = conversationAvatarRefs(activeConversation);
+      renderAvatarElement($chatHeaderAvatar, {
+        name: activeConversation.Name,
+        numbers: conversationAvatarNumbers(activeConversation),
+        whatsAppConversationID: conversationAvatarWhatsAppConversationID(activeConversation),
+        avatarSource: avatarRefs.source,
+        participantIDs: avatarRefs.participantIDs,
+        contactIDs: avatarRefs.contactIDs,
+        platforms: avatarPlatformsForConversation(activeConversation),
+        text: initials(activeConversation.Name),
+        background: avatarColor(activeConversation.Name),
+      });
+    }
     renderFavoritesRail();
     refreshComposeRouteUI();
   }
@@ -13218,18 +13235,6 @@ body.sidebar-resizing {
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
-    const avatarRefs = conversationAvatarRefs(convo);
-    renderAvatarElement($chatHeaderAvatar, {
-      name: convo.Name,
-      numbers: conversationAvatarNumbers(convo),
-      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-      avatarSource: avatarRefs.source,
-      participantIDs: avatarRefs.participantIDs,
-      contactIDs: avatarRefs.contactIDs,
-      platforms: avatarPlatformsForConversation(convo),
-      text: initials(convo.Name),
-      background: avatarColor(convo.Name),
-    });
     $chatHeaderName.textContent = convo.Name || 'Unknown';
     closeContactPopover();
     clearThreadSearchUI();
@@ -21012,7 +21017,7 @@ body.sidebar-resizing {
   function newMessageStartLabel() {
     if (newMsgPlatform === 'whatsapp') return 'Start WhatsApp chat';
     if (newMsgPlatform === 'signal') return 'Start Signal chat';
-    return 'Start conversation';
+    return 'Start Google Messages conversation';
   }
 
   function newMessagePlatformHelperText() {
@@ -21024,7 +21029,7 @@ body.sidebar-resizing {
         : ` ${label} is not paired yet — the thread opens now and sending works once it is.`;
       return `Starts a ${label} chat. Include the country code, e.g. +14155550105.${pairedNote}`;
     }
-    return 'New conversations start on SMS. If this number already exists on another route, choose it explicitly below.';
+    return 'New conversations start on Google Messages. If this number already exists on another route, choose it explicitly below.';
   }
 
   function setNewMsgPlatform(platform) {
@@ -21043,6 +21048,9 @@ body.sidebar-resizing {
     const phone = $newMsgPhone.value.trim().replace(/[\s\-()]/g, '');
     const routes = matchingRoutesForPhone(phone);
     const replyRoute = preferredReplyRoute(routes);
+    const googleRoute = routes.find(route => sourcePlatformOf(route) === 'sms');
+    const googleChip = $newMsgPlatforms?.querySelector('[data-platform="sms"]');
+    if (googleChip) googleChip.textContent = platformMeta(displayPlatformForRoute(googleRoute)).label;
 
     if (!phone || !routes.length) {
       $newMsgRoutes.classList.remove('active');
@@ -21064,7 +21072,7 @@ body.sidebar-resizing {
       : routes.find(route => sourcePlatformOf(route) === newMsgPlatform) || null;
     $newMsgGo.textContent = platformRoute
       ? `Open ${platformMeta(displayPlatformForRoute(platformRoute)).label} route`
-      : (newMsgPlatform === 'sms' ? 'Start SMS conversation' : newMessageStartLabel());
+      : (newMsgPlatform === 'sms' ? 'Start Google Messages conversation' : newMessageStartLabel());
     $newMsgRoutes.classList.add('active');
     $newMsgRoutes.innerHTML = `<div class="new-msg-routes-caption">Existing routes</div>`;
     const routeHost = document.createElement('div');
