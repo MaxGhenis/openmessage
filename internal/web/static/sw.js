@@ -50,7 +50,7 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith(
     caches.match(request).then((cached) => cached || fetch(request).then((response) => {
-      if (response.ok && STATIC_ASSETS.includes(url.pathname)) {
+      if (response.ok && STATIC_ASSETS.includes(url.pathname + url.search)) {
         const copy = response.clone();
         caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
       }

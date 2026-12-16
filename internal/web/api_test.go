@@ -2748,6 +2748,30 @@ func TestPWAStaticAssets(t *testing.T) {
 	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/manifest+json") {
 		t.Fatalf("manifest content-type = %q", got)
 	}
+	var manifest struct {
+		Icons []struct {
+			Src string `json:"src"`
+		} `json:"icons"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if len(manifest.Icons) == 0 {
+		t.Fatal("manifest has no icons")
+	}
+	for _, icon := range manifest.Icons {
+		iconResp, err := http.Get(ts.server.URL + icon.Src)
+		if err != nil {
+			t.Fatalf("fetch icon %q: %v", icon.Src, err)
+		}
+		iconResp.Body.Close()
+		if iconResp.StatusCode != http.StatusOK {
+			t.Fatalf("icon %q status = %d, want 200", icon.Src, iconResp.StatusCode)
+		}
+		if got := iconResp.Header.Get("Content-Type"); !strings.HasPrefix(got, "image/png") {
+			t.Fatalf("icon %q content-type = %q", icon.Src, got)
+		}
+	}
 
 	resp2, err := http.Get(ts.server.URL + "/sw.js")
 	if err != nil {
