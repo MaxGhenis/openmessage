@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - test/om-188-merge
 
 permissions:
   contents: read

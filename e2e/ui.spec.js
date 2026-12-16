@@ -2324,6 +2324,7 @@ test('compose emoji picker fills available width and height without unnecessary 
     };
   });
   const reactionUnfiltered = await reactionMetrics();
+  console.log('AT10 reactionUnfiltered ' + JSON.stringify(await reactionPanel.evaluate(el => [...el.querySelectorAll('.emoji-grid button')].filter(b => b.clientWidth > 0 && b.scrollWidth > b.clientWidth).map(b => b.dataset.emoji + ' ' + b.scrollWidth + '/' + b.clientWidth + ' ' + getComputedStyle(b).fontSize))));
   expect(reactionUnfiltered.gridScrollWidth).toBeLessThanOrEqual(reactionUnfiltered.gridClientWidth);
   expect(reactionUnfiltered.gridScrollHeight).toBeGreaterThan(reactionUnfiltered.gridClientHeight);
   expect(['auto', 'scroll']).toContain(reactionUnfiltered.gridOverflowY);
@@ -2381,6 +2382,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   await page.setViewportSize({ width: 310, height: 700 });
   await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
+  console.log('AT10 reactionNarrow ' + JSON.stringify(await reactionPanel.evaluate(el => [...el.querySelectorAll('.emoji-grid button')].filter(b => b.clientWidth > 0 && b.scrollWidth > b.clientWidth).map(b => b.dataset.emoji + ' ' + b.scrollWidth + '/' + b.clientWidth + ' ' + getComputedStyle(b).fontSize))));
   expect(reactionNarrow.panelWidth).toBeGreaterThan(200);
   expect(reactionNarrow.panelHeight).toBeGreaterThan(100);
   expect(reactionNarrow.panelWidth).toBeLessThanOrEqual(279);
