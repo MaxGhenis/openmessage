@@ -1778,6 +1778,39 @@ func TestConsumeQRRotatesCodesAndTimeoutReturnsToUnpairedState(t *testing.T) {
 	}
 }
 
+// The Mac app tells people that WhatsApp was logged out, so an install that
+// never linked WhatsApp, or unlinked it itself, mustn't report that.
+func TestStatusReportsOnlyALogoutFromOutside(t *testing.T) {
+	bridge, err := New(filepath.Join(t.TempDir(), "whatsapp-session.db"), nil, zerolog.Nop(), Callbacks{})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+	want := func(loggedOut bool, when string) {
+		t.Helper()
+		if status := bridge.Status(); status.LoggedOut != loggedOut {
+			t.Fatalf("status %s = %+v, want logged out %v", when, status, loggedOut)
+		}
+	}
+
+	want(false, "before WhatsApp was ever linked")
+	bridge.handleEvent(&waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	want(true, "after the phone ended the link")
+	// The Mac app reads this name in /api/status.
+	if raw, err := json.Marshal(bridge.Status()); err != nil || !strings.Contains(string(raw), `"logged_out":true`) {
+		t.Fatalf("status JSON = %s (%v), want logged_out", raw, err)
+	}
+	bridge.handleEvent(&waevents.Disconnected{})
+	want(true, "after the connection closed")
+	bridge.handleEvent(&waevents.PairSuccess{})
+	want(false, "after linking again")
+	bridge.handleEvent(&waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	if err := bridge.Unpair(); err != nil {
+		t.Fatalf("Unpair(): %v", err)
+	}
+	want(false, "after unlinking here")
+}
+
 func TestUnpairReconnectsBeforeLogout(t *testing.T) {
 	bridge := newPairedBridgeForUnpairTest(t)
 
