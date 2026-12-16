@@ -1,15 +1,19 @@
 package cmd_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -30,49 +34,38 @@ func buildTestBinary(t *testing.T) (binary, dataDir string) {
 	return binary, dataDir
 }
 
-// TestBuiltBinaryAcceptsPairCommand verifies the compiled binary doesn't crash
-// on startup when given the "pair" command. It should start the pairing flow
-// (which will eventually fail without a phone), not exit with a panic or
-// immediate error.
-func TestBuiltBinaryAcceptsPairCommand(t *testing.T) {
+// TestBuiltBinaryPairExplainsAccountSetup verifies that the former QR default
+// exits promptly with an account-pairing command, preserving an existing session.
+func TestBuiltBinaryPairExplainsAccountSetup(t *testing.T) {
 	binary, dataDir := buildTestBinary(t)
-
-	cmd := exec.Command(binary, "pair")
-	cmd.Env = append(os.Environ(), "OPENMESSAGES_DATA_DIR="+dataDir)
-
-	out := &strings.Builder{}
-	cmd.Stdout = out
-	cmd.Stderr = out
-
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start binary: %v", err)
+	sessionPath := filepath.Join(dataDir, "session.json")
+	const session = `{"test-only":"existing session"}`
+	if err := os.WriteFile(sessionPath, []byte(session), 0o600); err != nil {
+		t.Fatal(err)
 	}
-
-	// We only want to confirm the binary doesn't crash on startup. Surviving
-	// the grace period is a pass in itself: pairing may legitimately produce
-	// no output for a while (it contacts Google before printing the QR), so
-	// a kill-then-inspect approach can't tell a quiet healthy process from a
-	// crashed one.
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	select {
-	case err := <-done:
-		// Exited on its own — fine if it said something first (e.g. a
-		// pairing error without a phone), a crash if it was silent.
-		if err != nil && len(out.String()) == 0 {
-			t.Errorf("binary exited immediately with no output: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "pair")
+	command.Env = append(os.Environ(), "OPENMESSAGES_DATA_DIR="+dataDir)
+	out, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("pair waited instead of showing setup instructions: %v", ctx.Err())
+	}
+	if err == nil {
+		t.Fatal("pair without a method should exit nonzero with instructions")
+	}
+	for _, want := range []string{"QR", "Google Account", "openmessage pair --google", "emoji"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("pair output missing %q: %s", want, out)
 		}
-	case <-time.After(3 * time.Second):
-		// Still running after the grace period: startup succeeded.
-		_ = cmd.Process.Kill()
-		<-done
 	}
-
-	// Should not contain panic traces in either outcome.
-	output := out.String()
-	if strings.Contains(output, "panic:") || strings.Contains(output, "runtime error") {
-		t.Errorf("binary panicked:\n%s", output)
+	after, err := os.ReadFile(sessionPath)
+	if err != nil || string(after) != session {
+		t.Fatalf("pair changed the existing session: %v", err)
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("pair created extra files: %v, %v", entries, err)
 	}
 }
 
@@ -129,7 +122,7 @@ func TestBuiltBinaryDemoServesSeededDataWithoutTouchingConfiguredDataDir(t *test
 		"OPENMESSAGES_PORT="+port,
 	)
 
-	out := &strings.Builder{}
+	out := &lockedBuffer{}
 	cmd.Stdout = out
 	cmd.Stderr = out
 
@@ -139,11 +132,36 @@ func TestBuiltBinaryDemoServesSeededDataWithoutTouchingConfiguredDataDir(t *test
 	defer stopProcess(t, cmd)
 
 	baseURL := "http://127.0.0.1:" + port
-	if err := waitForHTTP(baseURL+"/api/status", 5*time.Second); err != nil {
+	if err := waitForHTTP(baseURL+"/healthz", 5*time.Second); err != nil {
 		t.Fatalf("demo server did not become ready: %v\n%s", err, out.String())
 	}
 
-	resp, err := http.Get(baseURL + "/api/status")
+	// The API refuses a client without the control token...
+	unauthenticated, err := http.Get(baseURL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status: %v", err)
+	}
+	unauthenticated.Body.Close()
+	if unauthenticated.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/status = %d, want 401", unauthenticated.StatusCode)
+	}
+	// ...and the single-use link the server prints authorizes a browser.
+	bootstrapURL := waitForBootstrapURL(t, out, 5*time.Second)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	bootstrap, err := client.Get(bootstrapURL)
+	if err != nil {
+		t.Fatalf("GET bootstrap link: %v", err)
+	}
+	bootstrap.Body.Close()
+	if bootstrap.StatusCode != http.StatusOK || bootstrap.Request.URL.Path != "/" {
+		t.Fatalf("bootstrap link = %d at %s, want the UI", bootstrap.StatusCode, bootstrap.Request.URL)
+	}
+
+	resp, err := client.Get(baseURL + "/api/status")
 	if err != nil {
 		t.Fatalf("GET /api/status: %v", err)
 	}
@@ -160,7 +178,7 @@ func TestBuiltBinaryDemoServesSeededDataWithoutTouchingConfiguredDataDir(t *test
 		t.Fatalf("status.connected = %v, want true", status["connected"])
 	}
 
-	resp, err = http.Get(baseURL + "/api/conversations?limit=50")
+	resp, err = client.Get(baseURL + "/api/conversations?limit=50")
 	if err != nil {
 		t.Fatalf("GET /api/conversations: %v", err)
 	}
@@ -337,6 +355,39 @@ func reserveTCPPort(t *testing.T) string {
 		t.Fatalf("unexpected addr type %T", ln.Addr())
 	}
 	return strconv.Itoa(addr.Port)
+}
+
+// lockedBuffer collects a child process's output while the test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+var bootstrapURLPattern = regexp.MustCompile(`http://127\.0\.0\.1:\d+/auth/bootstrap\?t=[0-9a-f]{64}`)
+
+func waitForBootstrapURL(t *testing.T, out *lockedBuffer, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if url := bootstrapURLPattern.FindString(out.String()); url != "" {
+			return url
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("server printed no bootstrap link:\n%s", out.String())
+	return ""
 }
 
 func waitForHTTP(url string, timeout time.Duration) error {

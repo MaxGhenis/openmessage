@@ -173,7 +173,7 @@ func GoogleIncomingTransports(frames []GoogleInboxFrame) ([]freshness.TransportE
 				continue
 			}
 			stats.Conversations++
-			id := conversation.GetConversationID()
+			id := googleConversationID(&conversation)
 			if id == "" {
 				continue
 			}
@@ -192,8 +192,8 @@ func GoogleIncomingTransports(frames []GoogleInboxFrame) ([]freshness.TransportE
 				continue
 			}
 			key := googleIncomingKey{
-				conversationID: message.GetConversationID(),
-				messageID:      message.GetMessageID(),
+				conversationID: googleMessageConversationID(&message),
+				messageID:      googleMessageID(&message),
 			}
 			if key.messageID == "" {
 				continue

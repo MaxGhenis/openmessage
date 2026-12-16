@@ -111,7 +111,7 @@ struct WebViewContainer: NSViewRepresentable {
         context.coordinator.webView = webView
         WebViewBridge.shared.webView = webView
         webView.navigationDelegate = context.coordinator
-        webView.load(URLRequest(url: url))
+        context.coordinator.pageLoader.show(url)
         return webView
     }
 
@@ -119,10 +119,9 @@ struct WebViewContainer: NSViewRepresentable {
         context.coordinator.backend = backend
         context.coordinator.notifications = notifications
         context.coordinator.contacts = contacts
-        // Only reload if URL changed
-        if webView.url != url {
-            webView.load(URLRequest(url: url))
-        }
+        // Loads only for a new backend address, never because the page
+        // changed its own URL (see BackendPageLoadPolicy).
+        context.coordinator.pageLoader.show(url)
     }
 
     private static let notificationBridgeScript = """
@@ -185,6 +184,20 @@ struct WebViewContainer: NSViewRepresentable {
         var notifications: NotificationManager
         var contacts: ContactsManager
         weak var webView: WKWebView?
+        var loadTask: Task<Void, Never>?
+        @MainActor private var downloadDelegate: WebViewDownloadDelegate?
+        lazy var pageLoader = BackendPageLoader { [weak self] request in
+            guard let self, let baseURL = request.url else { return }
+            self.loadUI(baseURL)
+        }
+
+        @MainActor
+        private func activeDownloadDelegate(for webView: WKWebView) -> WebViewDownloadDelegate {
+            let delegate = downloadDelegate ?? WebViewDownloadDelegate()
+            delegate.webView = webView
+            downloadDelegate = delegate
+            return delegate
+        }
 
         init(backend: BackendManager, notifications: NotificationManager, contacts: ContactsManager) {
             self.backend = backend
@@ -227,15 +240,67 @@ struct WebViewContainer: NSViewRepresentable {
             }
         }
 
+        /// Loads the UI through a single-use bootstrap link minted with the
+        /// control token, so the backend sets the cookie that the page's own
+        /// /api/ requests need (see LocalControlAuth). If minting fails the
+        /// UI loads anyway and explains how to authorize.
+        @MainActor
+        func loadUI(_ baseURL: URL) {
+            loadTask?.cancel()
+            let dataDirectory = backend.dataDir
+            loadTask = Task { @MainActor [weak self] in
+                let url = await LocalControlAuth.authorizedUIURL(baseURL: baseURL, dataDirectory: dataDirectory)
+                guard !Task.isCancelled, let self, let webView = self.webView else { return }
+                webView.load(URLRequest(url: url))
+            }
+        }
+
         @MainActor
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            if navigationAction.navigationType == .linkActivated || navigationAction.targetFrame == nil,
-               let targetURL = navigationAction.request.url {
+            switch WebViewDownloadPolicy.navigationActionDecision(
+                shouldPerformDownload: navigationAction.shouldPerformDownload,
+                isLinkActivated: navigationAction.navigationType == .linkActivated,
+                hasTargetFrame: navigationAction.targetFrame != nil,
+                url: navigationAction.request.url
+            ) {
+            case .download:
+                decisionHandler(.download)
+            case .openExternally(let targetURL):
                 NSWorkspace.shared.open(targetURL)
                 decisionHandler(.cancel)
+            case .cancel:
+                decisionHandler(.cancel)
+            case .allow:
+                decisionHandler(.allow)
+            }
+        }
+
+        @MainActor
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+            if WebViewDownloadPolicy.shouldDownloadResponse(
+                isForMainFrame: navigationResponse.isForMainFrame,
+                canShowMIMEType: navigationResponse.canShowMIMEType,
+                response: navigationResponse.response
+            ) {
+                decisionHandler(.download)
                 return
             }
             decisionHandler(.allow)
+        }
+
+        @MainActor
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = activeDownloadDelegate(for: webView)
+        }
+
+        @MainActor
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = activeDownloadDelegate(for: webView)
+        }
+
+        @MainActor
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            pageLoader.navigationFailed(error)
         }
 
         @MainActor
@@ -287,5 +352,51 @@ struct WebViewContainer: NSViewRepresentable {
             webView.evaluateJavaScript("window.__openMessageResolveNativeNotifications(\(requestJSON), null);")
         }
 
+    }
+}
+
+@MainActor
+final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
+    weak var webView: WKWebView?
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String
+    ) async -> URL? {
+        let resolvedName = WebViewDownloadPolicy.sanitizedFilename(
+            suggestedFilename: suggestedFilename,
+            mimeType: response.mimeType
+        )
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = resolvedName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        if let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            panel.directoryURL = downloadsURL
+        }
+        let window = webView?.window ?? NSApp.keyWindow
+        let modalResponse: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+            if let window {
+                panel.beginSheetModal(for: window) { result in
+                    continuation.resume(returning: result)
+                }
+            } else {
+                panel.begin { result in
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+        guard modalResponse == .OK, let destinationURL = panel.url else {
+            return nil
+        }
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try? FileManager.default.removeItem(at: destinationURL)
+        }
+        return destinationURL
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        NSLog("OpenMessage download failed: %@", error.localizedDescription)
     }
 }

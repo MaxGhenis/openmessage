@@ -10,6 +10,36 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
+// ResolveReplyRef resolves full quote metadata for a stored message's reply
+// target so non-outbox callers (such as v2 message edits) can preserve reply
+// context through transports that quote by author and sent time (Signal).
+func ResolveReplyRef(
+	ctx context.Context,
+	store *sqlite.Store,
+	message sqlite.Message,
+) (*bridge.MessageRef, error) {
+	if store == nil {
+		return nil, errors.New("resolve reply ref: store is nil")
+	}
+	if message.ReplyToRemoteID == nil {
+		return nil, nil
+	}
+	outbox, err := sqlite.NewOutboxRepository(store, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	messages, err := sqlite.NewMessageRepository(store, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	svc := &MessageService{store: store, outbox: outbox, messages: messages}
+	ref, _, err := svc.replyRefForLease(ctx, sqlite.OutboxItem{
+		AccountID:      message.AccountID,
+		ConversationID: message.ConversationID,
+	}, message)
+	return ref, err
+}
+
 // replyRefForLease describes the message a text or media send replies to.
 //
 // The outbox message stores only the quoted message's remote ID, as it stood

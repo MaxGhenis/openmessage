@@ -55,11 +55,14 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 			}
 			return conv, nil, fmt.Errorf("get Google conversation: %w", err)
 		}
-		payload, err := buildGoogleTextPayload(gmConv, conversationID, body)
-		if err != nil {
-			return conv, nil, err
+		if gmConv == nil {
+			return conv, nil, fmt.Errorf("get Google conversation: no conversation returned")
 		}
-		resp, err := sendGoogleTextPayload(a, payload)
+		myParticipantID, simPayload := ExtractSIMAndParticipant(gmConv)
+		dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := BuildSendPayloadWithTmpID(conversationID, body, "", myParticipantID, simPayload, wireTmpID)
+			return sendGoogleTextPayload(a, payload)
+		})
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
@@ -72,7 +75,7 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 		}
 		a.RecordGoogleSendOutcome(true)
 		msg := &db.Message{
-			MessageID:      payload.TmpID,
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: conversationID,
 			Body:           body,
 			IsFromMe:       true,
@@ -80,8 +83,16 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 			Status:         "OUTGOING_SENDING",
 			SourcePlatform: "sms",
 		}
-		if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
+		resolvedID, err := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, "")
+		if err != nil {
 			return conv, nil, fmt.Errorf("persist sent message: %w", err)
+		}
+		if resolvedID != "" && resolvedID != msg.MessageID {
+			if echoed, rerr := a.Store.GetMessageByID(resolvedID); rerr == nil && echoed != nil {
+				msg = echoed
+			} else {
+				msg.MessageID = resolvedID
+			}
 		}
 		return conv, msg, nil
 	default:
@@ -112,12 +123,4 @@ func normalizeConversationPlatform(platform string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(platform))
 	}
-}
-
-func buildGoogleTextPayload(conv *gmproto.Conversation, conversationID, body string) (*gmproto.SendMessageRequest, error) {
-	if conv == nil {
-		return nil, fmt.Errorf("get Google conversation: no conversation returned")
-	}
-	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	return BuildSendPayload(conversationID, body, "", myParticipantID, simPayload), nil
 }

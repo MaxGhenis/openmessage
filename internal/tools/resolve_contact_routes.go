@@ -95,6 +95,7 @@ func resolveContactRoutesHandler(a *app.App) server.ToolHandlerFunc {
 		}
 
 		var sb strings.Builder
+		sb.WriteString(messagePreamble)
 		fmt.Fprintf(&sb, "%d route matches for %q:\n\n", len(matches), query)
 		for _, match := range matches {
 			fmt.Fprintf(&sb, "- %s: ", match.DisplayName)
@@ -113,9 +114,10 @@ func resolveContactRoutesHandler(a *app.App) server.ToolHandlerFunc {
 		}
 
 		return structuredResult(map[string]any{
-			"query":   query,
-			"count":   len(matches),
-			"matches": matches,
+			"contains_untrusted_text": true,
+			"query":                   query,
+			"count":                   len(matches),
+			"matches":                 matches,
 		}, sb.String()), nil
 	}
 }

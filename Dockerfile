@@ -6,12 +6,12 @@
 #
 # Build:   docker build -t openmessage .
 # Run:     docker run -p 127.0.0.1:7007:7007 -v openmessage-data:/data openmessage
-# Pair:    docker exec -it <container> openmessage pair
+# Pair:    docker exec -it <container> openmessage pair --google
 #          (restart the server afterward to load the new session)
 #          (to re-pair, stop the container and run pair in a fresh one with the same volume)
-# Connect: claude mcp add -s user --transport sse openmessage http://127.0.0.1:7007/mcp/sse
+# Connect: http://127.0.0.1:7007/mcp or /mcp/sse with the Bearer token from /data/control.token
 
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
       .
 
 FROM alpine:3.22
-RUN apk add --no-cache ca-certificates tzdata && \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg && \
     addgroup -S -g 101 openmessage && \
     adduser -S -u 100 -G openmessage -h /home/openmessage openmessage && \
     mkdir -p /data && \
@@ -45,6 +45,6 @@ ENV HOME=/home/openmessage \
 VOLUME ["/data"]
 EXPOSE 7007
 
-# Default to running the server. Override with `pair`, `import`, etc.
+# Default to running the server. Override with `pair --google`, `import`, etc.
 ENTRYPOINT ["openmessage"]
 CMD ["serve", "--web", "--mcp-sse"]

@@ -13,6 +13,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
@@ -207,7 +208,7 @@ func TestPullHealthMatchesReferenceModel(t *testing.T) {
 	}
 	errs := []error{nil, nil, nil, noPayloadErr(false), noPayloadErr(true), errors.New("transport")}
 	for iter := 0; iter < 400; iter++ {
-		a := newTestApp(t, &mockGMClient{})
+		a := &App{Logger: zerolog.Nop(), gmClient: &mockGMClient{}}
 		local := 0
 		a.SetGoogleConversationCounter(func() (int, error) { return local, nil })
 		var events []pullEvent
@@ -519,7 +520,7 @@ func TestPullFromGenerationRetiredDuringCountIsIgnored(t *testing.T) {
 	}
 	t.Cleanup(func() { store.Close() })
 	a := &App{Store: store, Logger: zerolog.Nop()}
-	oldCli := &client.Client{GM: libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop())}
+	oldCli := &client.Client{GM: libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop(), exhttp.ClientSettings{})}
 	a.BeginGoogleGeneration(oldCli)
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -534,7 +535,7 @@ func TestPullFromGenerationRetiredDuringCountIsIgnored(t *testing.T) {
 		a.recordGoogleListPull(oldCli.GM, "reconcile:old", gmproto.ListConversationsRequest_INBOX, true, nil, noPayloadErr(true))
 	}()
 	<-entered
-	a.BeginGoogleGeneration(&client.Client{GM: libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop())})
+	a.BeginGoogleGeneration(&client.Client{GM: libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop(), exhttp.ClientSettings{})})
 	close(release)
 	<-done
 	if h := a.GooglePullHealth(); h != nil {

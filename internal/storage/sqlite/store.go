@@ -33,6 +33,15 @@ import (
 
 const busyTimeoutMS = 5000
 
+// journalSizeLimitBytes caps the WAL file that a checkpoint leaves behind.
+// After a checkpoint SQLite writes its WAL from the start again but never
+// shrinks the file, so without a limit the file keeps the largest size it
+// ever reached for as long as any process keeps the store open. Once a
+// checkpoint has copied every frame back and no reader still needs them, the
+// next write starts the WAL over, and with this limit set its commit
+// truncates the file to the limit (or to that one transaction, if larger).
+const journalSizeLimitBytes = 64 << 20
+
 var openMu sync.Mutex
 
 // Store owns a connection pool for an OpenMessage SQLite database.
@@ -84,6 +93,27 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Path returns the filesystem path of the main SQLite database opened by this
+// store, or "" for an in-memory database.
+func (s *Store) Path() string {
+	if s == nil || s.db == nil {
+		return ""
+	}
+	rows, err := s.db.QueryContext(context.Background(), `PRAGMA database_list`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err == nil && name == "main" {
+			return file
+		}
+	}
+	return ""
+}
+
 // StoreInstanceID returns the stable identifier assigned when the store was
 // first initialized.
 func (s *Store) StoreInstanceID() (string, error) {
@@ -107,6 +137,7 @@ func storeDSN(path string) string {
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS))
 	query.Add("_pragma", "foreign_keys(ON)")
 	query.Add("_pragma", "synchronous(NORMAL)")
+	query.Add("_pragma", fmt.Sprintf("journal_size_limit(%d)", journalSizeLimitBytes))
 	// modernc.org/sqlite maps this to BEGIN IMMEDIATE for writable
 	// database/sql transactions. Migration state is therefore rechecked only
 	// after acquiring SQLite's write reservation.
@@ -155,6 +186,7 @@ func verifyConnectionPragmas(ctx context.Context, db *sql.DB) error {
 		{pragma: "foreign_keys", want: 1},
 		{pragma: "busy_timeout", want: busyTimeoutMS},
 		{pragma: "synchronous", want: 1}, // NORMAL
+		{pragma: "journal_size_limit", want: journalSizeLimitBytes},
 	}
 	for _, check := range checks {
 		var got int
