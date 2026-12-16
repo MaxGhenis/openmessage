@@ -2,6 +2,19 @@
 
 Use this before shipping a TestFlight/App Store build, public website update, or signed macOS release.
 
+Pushing a `v*` tag runs the `Release` workflow, which builds the CLI binaries and
+the macOS app and publishes a GitHub Release. A separate job then publishes a
+`linux/amd64` and `linux/arm64` image to `ghcr.io/maxghenis/openmessage`, tagged
+with the release tag. It also gets `latest` if GitHub shows this release as the
+latest and the tag has no `-`. If the image fails, the release still goes out. A
+fork publishes to its own `ghcr.io/<owner>/<repository>`.
+
+- **Manual runs** need an existing tag. Every job builds that tag, whichever branch
+  you start the workflow from. Don't run it for v0.2.9 or earlier: it would publish
+  an image of a server that doesn't require the control token.
+- **After the first image is published,** make the package public in its settings on
+  GitHub, or people can't pull it without signing in.
+
 ## 1. Worktree And Privacy Preflight
 
 - Run `git status --short` and confirm every changed file is intentional.
@@ -42,5 +55,6 @@ Use this before shipping a TestFlight/App Store build, public website update, or
 
 - No open P1/P2 review findings or known privacy leaks.
 - No failing required CI checks.
-- Release artifacts are generated from the intended commit.
+- Release artifacts and container images are generated from the intended commit/tag.
+- Confirm both container platforms can be pulled, the Compose health check passes, and prereleases do not replace `latest`.
 - Rollback path is known before promoting a website deployment or public build.

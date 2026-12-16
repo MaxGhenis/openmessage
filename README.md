@@ -289,6 +289,53 @@ If you launch OpenMessage from the macOS app, launchd, systemd, or another super
 - GIF and link-preview proxies validate remote URLs, cap downloads, and keep provider fetches inside the local backend
 - Auth tokens auto-refresh and persist to `session.json`; expired Google cookies can be refreshed by an optional script or surfaced as a guided re-pair flow
 
+## Running as a headless server (Docker)
+
+Releases after v0.2.9 publish an image for `linux/amd64` and `linux/arm64` at
+`ghcr.io/maxghenis/openmessage`. `latest` is the newest stable release, and each
+release also has its own tag.
+
+To run the published image, from the root of this repository:
+
+```bash
+export OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:latest
+docker compose pull
+docker compose up -d --no-build
+```
+
+You can also set `OPENMESSAGE_IMAGE` in Compose's `.env` file. To build the image
+from your checkout instead, leave it unset and run `docker compose up -d --build`.
+
+To pair your Google Account, paste the cookies when prompted, confirm the emoji on
+your phone, and restart to load the new session:
+
+```bash
+docker compose exec openmessage openmessage pair --google
+docker compose restart openmessage
+```
+
+To pair again later, run `docker compose stop`, then
+`docker compose run --rm openmessage pair --google` with fresh cookies, then
+`docker compose up -d`.
+
+**Connecting.** The image serves the web UI and the HTTP MCP endpoints. Every API
+and MCP request needs the [control token](#the-control-token):
+
+- **Web UI:** open the single-use `/auth/bootstrap` link from
+  `docker compose logs openmessage`, or paste the token into the login page.
+- **MCP:** connect to `http://127.0.0.1:7007/mcp` (or `/mcp/sse`) and send
+  `Authorization: Bearer <token>`. To read the token, run
+  `docker compose exec openmessage cat /data/control.token`.
+- **From another machine:** use an SSH tunnel. Compose publishes the port only on
+  `127.0.0.1`; don't expose it to your network.
+
+**Data.** Messages and sessions are in the `/data` volume, which survives updates.
+If you mount a host directory there instead, user `100:101` must be able to write
+to it.
+
+The image includes `ffmpeg` for WhatsApp GIFs. It doesn't include `signal-cli`,
+the Node.js import helpers or the browser-based cookie refresh.
+
 ## Development
 
 ```bash
