@@ -44,8 +44,9 @@ func TestWorkerChangesBroadcastAfterProjectedDrain(t *testing.T) {
 	assertWorkerChangeOpen(t, next, "replacement channel")
 }
 
-// The database stays busy through every attempt of the startup drain. Nothing
-// else arrives, so only Run's own retry can store the message.
+// A storage fault keeps failing through every attempt of the startup drain and
+// of the first retry. Nothing else arrives, so only Run's repeated retries can
+// store the message.
 func TestRunRetriesAFrameLeftUnprocessedOnAQuietAccount(t *testing.T) {
 	harness := i01NewHarness(t, i01DecoderFunc(func(
 		context.Context,
@@ -61,7 +62,7 @@ func TestRunRetriesAFrameLeftUnprocessedOnAQuietAccount(t *testing.T) {
 	busy := hpTransientError(t)
 	var failures atomic.Int32
 	harness.worker.fault = func(point string) error {
-		if point == "conversation-upserted" && failures.Add(1) <= maxTransientRetries+1 {
+		if point == "conversation-upserted" && failures.Add(1) <= 2*(maxTransientRetries+1) {
 			return busy
 		}
 		return nil
@@ -80,8 +81,39 @@ func TestRunRetriesAFrameLeftUnprocessedOnAQuietAccount(t *testing.T) {
 		message, err := i01GetMessage(harness.messages, "retried")
 		return err == nil && message.Body == "body"
 	})
-	if failed := failures.Load(); failed <= maxTransientRetries+1 {
-		t.Fatalf("attempts = %d, want the startup drain to fail first", failed)
+	if failed := failures.Load(); failed <= 2*(maxTransientRetries+1) {
+		t.Fatalf("attempts = %d, want the startup drain and the first retry to fail first", failed)
+	}
+}
+
+// A queued replay of an older frame must run before a newer frame is applied,
+// so the timer's drain waits while anything is queued.
+func TestRetryDrainWaitsForQueuedWork(t *testing.T) {
+	var decoded atomic.Int32
+	harness := i01NewHarness(t, i01DecoderFunc(func(
+		context.Context,
+		bridge.RawIngressRecord,
+	) ([]bridge.Event, error) {
+		decoded.Add(1)
+		return nil, nil
+	}), nil)
+	if _, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID: "inbox-newer", AccountID: i01AccountID, Generation: 1,
+		Codec: i01Codec, CodecVersion: 1, Payload: []byte("newer"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	harness.worker.work <- workItem{replay: true}
+	harness.worker.retryDrain(context.Background())
+	if got := decoded.Load(); got != 0 {
+		t.Fatalf("decoded %d frames with a replay still queued, want 0", got)
+	}
+
+	<-harness.worker.work
+	harness.worker.retryDrain(context.Background())
+	if got := decoded.Load(); got != 1 {
+		t.Fatalf("decoded %d frames with nothing queued, want 1", got)
 	}
 }
 

@@ -236,8 +236,8 @@ func (w *Worker) Run(ctx context.Context) error {
 		close(stop)
 	}()
 
-	// A frame that outlasts its retries while the database is busy stays
-	// unprocessed, and on a quiet account no new frame would start another drain.
+	// A frame can outlast its retries while the database is busy and stay
+	// unprocessed. Only a new frame, Sync or a restart would drain it again.
 	retry := time.NewTicker(w.retryEvery)
 	defer retry.Stop()
 
@@ -247,7 +247,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-retry.C:
-			w.drain(ctx)
+			w.retryDrain(ctx)
 		case item := <-w.work:
 			if item.sync != nil {
 				err := w.drainWithError(ctx)
@@ -269,6 +269,16 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.drain(ctx)
 		}
 	}
+}
+
+// retryDrain looks for frames left unprocessed, unless work is queued. Every
+// queued item drains anyway, and a queued replay of an older frame must be
+// handled before a drain applies a newer one, such as a later edit.
+func (w *Worker) retryDrain(ctx context.Context) {
+	if len(w.work) > 0 {
+		return
+	}
+	w.drain(ctx)
 }
 
 // Running reports whether Run is currently active.
