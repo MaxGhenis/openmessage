@@ -1,0 +1,60 @@
+name: Emoji hover flake (temporary)
+on:
+  push:
+    branches: ["test/om-hover-emoji"]
+permissions:
+  contents: read
+jobs:
+  hover:
+    name: ${{ matrix.version }}-${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+        run: [full-1, full-2, full-3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Run
+        env:
+          VERSION: ${{ matrix.version }}
+          RUN: ${{ matrix.run }}
+        run: |
+          [ $VERSION = before ] || python3 -I fixhover-tmp.py
+          python3 - <<'PY'
+          p = "e2e/ui.spec.js"; s = open(p).read()
+          i = s.index("test('compose emoji drawer supports search/multi-pick")
+          a = "  const firstMsg = page.locator('#messages-area .msg').first();\n"
+          j = s.index(a, i)
+          log = """  await page.evaluate(() => {
+              const pane = document.querySelector('#messages-area');
+              const start = performance.now(); const seen = [];
+              const note = why => seen.push(`${Math.round(performance.now() - start)}ms ${why} top=${Math.round(pane.scrollTop)}/${pane.scrollHeight - pane.clientHeight}`);
+              note('start photos=' + pane.querySelectorAll('img').length);
+              pane.addEventListener('scroll', () => note('scroll'));
+              document.addEventListener('mousemove', () => note('mouse'), true);
+              new MutationObserver(list => note('redraw ' + list.length)).observe(pane, { childList: true });
+              pane.addEventListener('load', e => note('image ' + (e.target.src || '').slice(-24)), true);
+              const real = window.fetch; window.fetch = (...args) => { const u = String(args[0] && args[0].url || args[0]); const out = real(...args); if (/messages|send/.test(u)) out.then(() => note('answer ' + u.slice(0, 60)), () => {}); return out; };
+              window.__seen = seen;
+              setTimeout(() => console.log('HOVER ' + JSON.stringify(seen.slice(0, 30))), 3000);
+            });
+            page.on('console', m => { if (m.text().startsWith('HOVER')) console.log(m.text()); });
+          """
+          open(p, "w").write(s[:j] + log + s[j:])
+          PY
+          node --check e2e/ui.spec.js || exit 1
+          rc=0; bunx playwright test --retries=0 --reporter=list > out.log 2>&1 || rc=$?
+          grep -E 'HOVER|✘|passed|failed' out.log
+          echo "PROBE $VERSION $RUN rc=$rc"
