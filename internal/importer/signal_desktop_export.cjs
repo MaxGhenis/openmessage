@@ -318,7 +318,7 @@ function main() {
           ) first
             ON first.messageId = ma.messageId
            AND first.first_rowid = ma.rowid
-          WHERE COALESCE(ma.localKey, '') <> ''
+          WHERE COALESCE(length(ma.localKey), 0) > 0
         `).all().map((row) => row.message_id)
       );
       for (const msg of messages) {

@@ -374,3 +374,64 @@ func TestSignalDesktopImportSkipsEncryptedDesktopFiles(t *testing.T) {
 		t.Errorf("existing message with encrypted Desktop file MediaID = %q, want empty", gotExisting.MediaID)
 	}
 }
+
+func TestSignalDesktopExportLocalKeyEndToEnd(t *testing.T) {
+	schema := `
+		CREATE TABLE conversations (id TEXT, type TEXT, name TEXT, profileName TEXT, profileFamilyName TEXT,
+			profileFullName TEXT, e164 TEXT, serviceId TEXT, groupId TEXT, members TEXT, active_at INTEGER);
+		CREATE TABLE message_attachments (messageId TEXT, contentType TEXT, path TEXT, fileName TEXT, caption TEXT, localKey TEXT);
+		` + signalTestMessagesTable + `
+		INSERT INTO conversations (id, type, profileFullName, e164, active_at) VALUES ('ann', 'private', 'Ann', '+15551230001', 4000);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, source, json) VALUES
+			('enc', 'ann', 'incoming', '', 1000, '+15551230001', '{}'),
+			('nullkey', 'ann', 'incoming', '', 2000, '+15551230001', '{}'),
+			('emptykey', 'ann', 'incoming', '', 3000, '+15551230001', '{}'),
+			('emptyblob', 'ann', 'incoming', '', 4000, '+15551230001', '{}');
+		INSERT INTO message_attachments (messageId, contentType, path, localKey) VALUES
+			('enc', 'image/jpeg', 'aa/enc.jpg', 'base64-local-key'),
+			('nullkey', 'image/jpeg', 'bb/null.jpg', NULL),
+			('emptykey', 'image/jpeg', 'cc/empty.jpg', ''),
+			('emptyblob', 'image/jpeg', 'dd/blob.jpg', X'');`
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	supportDir := filepath.Dir(filepath.Dir(dbPath))
+
+	writeDesktopAttachmentFile(t, supportDir, "aa/enc.jpg", "ciphertext")
+	nullPath := writeDesktopAttachmentFile(t, supportDir, "bb/null.jpg", "plain-null")
+	emptyPath := writeDesktopAttachmentFile(t, supportDir, "cc/empty.jpg", "plain-empty")
+	blobPath := writeDesktopAttachmentFile(t, supportDir, "dd/blob.jpg", "plain-blob")
+
+	imp := &SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Me",
+		MyAddress:  "+15550000000",
+		SinceMS:    -1,
+	}
+	if _, err := imp.ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+
+	const convoID = "signal:+15551230001"
+	const sender = "+15551230001"
+	cases := []struct {
+		name      string
+		ts        int64
+		wantMedia string
+	}{
+		{"encrypted localKey", 1000, ""},
+		{"null localKey", 2000, encodeSignalDesktopLocalAttachment(nullPath)},
+		{"empty string localKey", 3000, encodeSignalDesktopLocalAttachment(emptyPath)},
+		{"empty blob localKey", 4000, encodeSignalDesktopLocalAttachment(blobPath)},
+	}
+
+	for _, tc := range cases {
+		msgID, _ := signalDesktopMessageIDs(convoID, sender, tc.ts, "[Photo]", false)
+		got, err := store.GetMessageByID(msgID)
+		if err != nil || got == nil {
+			t.Fatalf("%s: GetMessageByID(%s) = %v, %v", tc.name, msgID, got, err)
+		}
+		if got.MediaID != tc.wantMedia {
+			t.Errorf("%s: MediaID = %q, want %q", tc.name, got.MediaID, tc.wantMedia)
+		}
+	}
+}
