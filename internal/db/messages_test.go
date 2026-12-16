@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTestStore creates an in-memory Store for testing.
@@ -1099,9 +1100,10 @@ func TestRecordConfirmedSendKeepsTheStoredTimeAndStatus(t *testing.T) {
 	}{
 		{"a read message", "c1", "read", 900, true},
 		{"no time", "c1", "read", 0, false},
+		{"Go's zero time", "c1", "read", time.Time{}.UnixMilli(), false},
 		{"no status", "c1", "", 900, false},
-		// Signal message IDs are times, so two chats can have the same one.
-		{"another chat's message", "c2", "read", 900, false},
+		// Signal IDs are times, so sends to two chats can have the same one.
+		{"a send to another chat", "c2", "read", 900, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := newTestStore(t)
@@ -1112,11 +1114,13 @@ func TestRecordConfirmedSendKeepsTheStoredTimeAndStatus(t *testing.T) {
 			}
 			if err := store.UpsertMessage(&Message{
 				MessageID: "signal:1", ConversationID: test.conversationID, Body: "stored", TimestampMS: test.timestampMS, Status: test.status,
+				IsFromMe: true, SourcePlatform: "signal", SourceID: "1",
 			}); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.RecordConfirmedSend(&Message{
-				MessageID: "signal:1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent", IsFromMe: true,
+				MessageID: "signal:1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent",
+				IsFromMe: true, SourcePlatform: "signal", SourceID: "1",
 			}); err != nil {
 				t.Fatal(err)
 			}
