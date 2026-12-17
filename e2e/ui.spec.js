@@ -1498,25 +1498,33 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await page.waitForTimeout(400);
   expect(await railHeight()).toBe(oneRow);
   // Clearing the search, or pressing Escape, puts the conversations back
-  // straight away, and the rail with them, then asks for a fresh list. Both are
-  // read in the same step as the event, so a late redraw can't pass.
+  // straight away, and the rail with them, and asks for a fresh list. All of it
+  // is read in the same step as the event, so a late redraw or a refresh that
+  // was coming anyway can't pass.
   for (const how of ['clear', 'escape']) {
     const list = await holdRequests(page, url => url.pathname === '/api/conversations');
-    const listAsked = page.waitForRequest(req => new URL(req.url()).pathname === '/api/conversations');
     const after = await page.locator('#search-input').evaluate((input, how) => {
+      const realFetch = window.fetch;
+      const asked = [];
+      window.fetch = (...args) => {
+        asked.push(new URL(args[0], location.href).pathname);
+        return realFetch(...args);
+      };
       if (how === 'clear') {
         input.value = '';
         input.dispatchEvent(new Event('input', { bubbles: true }));
       } else {
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       }
+      window.fetch = realFetch;
       return {
+        asked: asked.filter(path => path === '/api/conversations').length,
+        query: input.value,
         ids: [...document.querySelectorAll('#conversation-list .convo-item')].map(row => row.dataset.id).join(' '),
         rail: document.querySelector('#favorites-rail').getBoundingClientRect().height,
       };
     }, how);
-    expect(after, how).toEqual({ ids: listBefore, rail: threeRows });
-    await listAsked;
+    expect(after, how).toEqual({ asked: 1, query: '', ids: listBefore, rail: threeRows });
     await list.release();
     await page.locator('#search-input').fill('Jordan');
     await expect(results).toHaveCount(5);
@@ -1617,13 +1625,18 @@ test('acting on a chat or a tab during a search keeps the results', async ({ pag
   await expect(page.locator('.sidebar-tab.active')).toContainText('Work');
   await resultsStay('create a tab');
 
-  // Leaving the search shows the tab that was just made, which is empty.
+  // Leaving the search shows the tab that was just made, which is empty. The
+  // fresh list is held back, so it can't cover up results that came back.
+  const list = await holdRequests(page, url => url.pathname === '/api/conversations');
   await page.locator('#search-input').fill('');
   await expect(page.locator('#conversation-list .convo-item')).toHaveCount(0);
   // Once the search is over, the same actions don't bring its results back.
   await page.locator('#select-toggle-btn').click();
   await expect(page.locator('#bulk-bar')).toBeVisible();
   expect(await listedIDs(page)).toBe('');
+  const listed = page.waitForResponse(res => new URL(res.url()).pathname === '/api/conversations');
+  await list.release();
+  await listed;
 });
 
 test('on a phone, one click on a search result opens it', async ({ page }) => {
