@@ -1940,22 +1940,37 @@ func TestUnpairFallsBackToLocalDeleteAfterRemoteFailure(t *testing.T) {
 	}
 }
 
-// The library reports a logout before it deletes the session, so the status
-// says logged out while the old device is still on disk, and keeps saying it
-// once the device is gone.
+// The library dispatches a logout on its own goroutine while it deletes the
+// session, so either can come first. Either way the status says logged out,
+// and says paired only while the old device is still on disk.
 func TestStatusKeepsALogoutWhileTheSessionIsDeleted(t *testing.T) {
-	bridge := newPairedBridgeForUnpairTest(t)
-	bridge.mu.RLock()
-	client := bridge.client
-	bridge.mu.RUnlock()
+	for _, tt := range []struct {
+		name          string
+		deletedBefore bool
+	}{
+		{"logout first", false},
+		{"session deleted first", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bridge := newPairedBridgeForUnpairTest(t)
+			bridge.mu.RLock()
+			client := bridge.client
+			bridge.mu.RUnlock()
 
-	bridge.applyEventWithSource(client, &waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
-	if status := bridge.Status(); !status.LoggedOut || !status.Paired {
-		t.Fatalf("status before the session is deleted = %+v, want logged out and still paired", status)
-	}
-	client.Store.ID = nil
-	if status := bridge.Status(); !status.LoggedOut || status.Paired {
-		t.Fatalf("status after the session is deleted = %+v, want logged out and not paired", status)
+			if tt.deletedBefore {
+				client.Store.ID = nil
+			}
+			bridge.applyEventWithSource(client, &waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+			if !tt.deletedBefore {
+				if status := bridge.Status(); !status.LoggedOut || !status.Paired {
+					t.Fatalf("status before the session is deleted = %+v, want logged out and still paired", status)
+				}
+				client.Store.ID = nil
+			}
+			if status := bridge.Status(); !status.LoggedOut || status.Paired {
+				t.Fatalf("status after the session is deleted = %+v, want logged out and not paired", status)
+			}
+		})
 	}
 }
 

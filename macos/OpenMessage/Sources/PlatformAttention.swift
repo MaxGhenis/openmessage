@@ -9,9 +9,10 @@ struct PlatformAttention: Equatable {
         /// Re-pair or reauth needed, a paired platform is disconnected, or its
         /// newest message trails the other platforms by days.
         case needsRepair
-        /// The link was ended from the phone or by the platform (`logged_out`),
-        /// so it reports unpaired. A platform that was never linked, or was
-        /// unlinked in OpenMessage, doesn't report this.
+        /// The link was ended from the phone or by the platform (`logged_out`).
+        /// The old device can still read as paired while the backend deletes
+        /// it, or longer if deleting fails. A platform that was never linked,
+        /// or was unlinked in OpenMessage, doesn't report this.
         case loggedOut
         /// Paired and disconnected, but the backend is recovering on its own:
         /// it reports `reconnecting`, or Google's `auth_expired` while it
@@ -65,7 +66,8 @@ struct PlatformAttention: Equatable {
             let authExpired = (p["auth_expired"] as? Bool) ?? false
             let reconnecting = (p["reconnecting"] as? Bool) ?? false
             // A confirmed logout wins even while the old session is still on
-            // disk: the library deletes it after reporting the logout.
+            // disk: the backend may delete it before or after the logout
+            // arrives, or fail to delete it.
             if (p["logged_out"] as? Bool) ?? false {
                 return PlatformAttention(key: platform.key, name: platform.name, reason: .loggedOut)
             }

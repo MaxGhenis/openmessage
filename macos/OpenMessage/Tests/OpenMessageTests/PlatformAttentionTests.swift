@@ -64,9 +64,11 @@ final class PlatformAttentionTests: XCTestCase {
         """))
         XCTAssertNil(PlatformAttention.loggedOutNotificationBody(linked[0]))
 
-        // The library reports the logout before it deletes the old session.
+        // The logout can arrive before the old session is deleted, while the
+        // backend still reports the old device.
         let deleting = PlatformAttention.evaluate(status: status("""
-        {"whatsapp": {"connected": false, "paired": true, "logged_out": true}}
+        {"whatsapp": {"connected": false, "paired": true, "logged_out": true,
+         "account_jid": "15551230000:12@s.whatsapp.net", "last_error": "logged out from another device"}}
         """))
         XCTAssertEqual(deleting.map(\.reason), [.loggedOut])
         XCTAssertEqual(PlatformAttention.loggedOutNotificationBody(deleting[0]), sentence)
