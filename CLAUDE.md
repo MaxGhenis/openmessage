@@ -152,8 +152,8 @@ come from the local store (v2 when the daemon reports v2-primary for the same
 data dir); sends, reactions, transcripts, and `get_status` route through the
 running daemon's HTTP API (`internal/localapi`) with the CLI's daemon-truth
 semantics. A conversation send refuses an app that serves another data
-directory: migrated stores derive the same conversation ID from the same
-Google thread number (runbook: "MCP serving").
+directory or reads the other store: migrated stores derive the same
+conversation ID from the same Google thread number (runbook: "MCP serving").
 The client opens the store via `app.NewClient`, which skips the startup repair
 sweeps — those stay daemon-owned, so N concurrent sessions don't each burst
 repair writes into the live `messages.db`.

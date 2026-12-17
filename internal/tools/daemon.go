@@ -229,7 +229,7 @@ func daemonSendToConversationHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
-		if refusal := daemonDataDirMismatch(status.Auth.DataDir, options.DataDir); refusal != "" {
+		if refusal := daemonStoreMismatch(status, options); refusal != "" {
 			return errorResult(refusal), nil
 		}
 		if status.SendsViaOutbox() {
@@ -306,6 +306,17 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
+}
+
+// daemonStoreMismatch explains why the running app could read a
+// conversation ID from this client as another conversation, or refuse it, or
+// returns "". The app must serve this client's data directory and read the
+// same store.
+func daemonStoreMismatch(status localapi.DaemonStatus, options Options) string {
+	if refusal := daemonDataDirMismatch(status.Auth.DataDir, options.DataDir); refusal != "" {
+		return refusal
+	}
+	return daemonReadModeMismatch(status.V2Primary, options.V2Primary)
 }
 
 // daemonDataDirMismatch explains why conversation IDs this client reads could
@@ -400,7 +411,7 @@ func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFun
 		if failure != nil {
 			return failure, nil
 		}
-		if refusal := daemonDataDirMismatch(status.Auth.DataDir, options.DataDir); refusal != "" {
+		if refusal := daemonStoreMismatch(status, options); refusal != "" {
 			return errorResult(refusal), nil
 		}
 		key, err := v2IdempotencyKey(args)

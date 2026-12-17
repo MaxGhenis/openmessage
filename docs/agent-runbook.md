@@ -1166,16 +1166,16 @@ running app:
   #140, with the same do-not-resend idempotency contract. With the app closed,
   send tools return an actionable "start the OpenMessage app" error — they
   never fall back to opening their own connections.
-- **A conversation send refuses an app that serves another data directory.**
-  A client pinned by `OPENMESSAGES_DATA_DIR` reads its own store while the
-  app serves another. Migrated stores derive a Google conversation's ID from
-  its thread number, so an ID read here can name another person's thread in
-  the app's store. `send_to_conversation` and `send_media_to_conversation`
-  compare the app's `auth.data_dir` with the client's and refuse a mismatch.
-  `resolve_contact_routes` then calls no route sendable and says why in
-  `send_blocked_reason`. It does the same when the app reads the other store,
-  as after the app starts or switches modes later than the client. The app
-  refuses those IDs; restart the MCP server.
+- **A conversation send refuses an app that serves another store.** A
+  client pinned by `OPENMESSAGES_DATA_DIR` reads its own store while the app
+  serves another. Migrated stores derive a Google conversation's ID from its
+  thread number, so an ID read here can name another person's thread in the
+  app's store. The client also picks its read store when it starts, so an app
+  that starts or switches stores later reads the other one.
+  `send_to_conversation` and `send_media_to_conversation` compare the app's
+  `auth.data_dir` and `v2_primary` with the client's and refuse a mismatch.
+  `resolve_contact_routes` then calls no route sendable and gives the reason
+  in `send_blocked_reason`. Fix the data directory or restart the MCP server.
 - **Transcripts save through the daemon too** (`/api/transcript`), so
   `set_message_transcript` never writes the live `messages.db` from the
   client. `draft_message` and `import_messages` still write it from the

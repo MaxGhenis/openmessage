@@ -706,6 +706,18 @@ func TestClientModeRefusesAnAppThatServesAnotherStore(t *testing.T) {
 	if reason, _ := structuredMap(t, resolved)["send_blocked_reason"].(string); !strings.Contains(reason, "this MCP server reads the legacy store") {
 		t.Fatalf("send_blocked_reason = %q, want it to say this server reads the legacy store", reason)
 	}
+	for name, arguments := range map[string]map[string]any{
+		"send_to_conversation":       {"conversation_id": "2957", "message": "for Alice", "idempotency_key": "other-mode-text"},
+		"send_media_to_conversation": {"conversation_id": "2957", "file_path": writeRouteTestImage(t), "idempotency_key": "other-mode-media"},
+	} {
+		refused := callRouteTool(t, h.ctx, routeTools(h.app, legacyReads), name, arguments)
+		if !refused.IsError || !strings.Contains(resultText(t, refused), "this MCP server reads the legacy store") {
+			t.Fatalf("%s from legacy reads to a v2 app = %q, want a refusal that names the store mismatch", name, resultText(t, refused))
+		}
+	}
+	if texts, media := h.sender.snapshotRequests(), h.media.snapshotRequests(); len(texts) != 0 || len(media) != 0 {
+		t.Fatalf("requests after the store-mismatch sends = texts %+v, media %+v, want none", texts, media)
+	}
 
 	v2Reads := v2PrimaryClientOptionsWithStatus(t, h, func(status map[string]any) {
 		status["v2_primary"] = false
