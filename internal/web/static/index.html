@@ -7099,6 +7099,7 @@ html[data-theme="light"] .theme-icon-moon {
   const PENDING_SEND_MAX_ITEMS = 50;
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
+  const PENDING_SEND_FILE_NOT_SAVED_MESSAGE = "Couldn't save this attachment in the browser. Retry sends it while this page is open.";
   let pendingSendQueue = [];
   const unsavedQueuedSendIDs = new Set();
   let pendingSendFlushInProgress = false;
@@ -12130,8 +12131,10 @@ html[data-theme="light"] .theme-icon-moon {
     pendingSendObjectURLs.delete(id);
   }
 
+  // Says whether the file was saved in the browser. A file that wasn't stays
+  // in memory, so it can still be sent while this page is open.
   async function storePendingSendFile(id, file) {
-    if (!id || !file) return;
+    if (!id || !file) return true;
     pendingSendFiles.set(id, file);
     rememberPendingSendObjectURL(id, file);
     try {
@@ -12139,9 +12142,10 @@ html[data-theme="light"] .theme-icon-moon {
       const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
+      return true;
     } catch (err) {
-      forgetPendingSendFileInMemory(id);
-      throw new Error('Could not save queued attachment to browser storage.');
+      console.warn('Pending attachment is kept only while this page stays open:', err);
+      return false;
     }
   }
 
@@ -12468,6 +12472,8 @@ html[data-theme="light"] .theme-icon-moon {
     const ids = normalizedEntries.map(entry => entry.item.id);
     const idSet = new Set(ids);
     const fileEntries = normalizedEntries.filter(entry => entry.file);
+    // This tab holds the batch until its files are saved, so a file isn't
+    // already on its way when its save fails.
     if (fileEntries.length) {
       ids.forEach(id => pendingSendFileWrites.add(id));
     }
@@ -12479,19 +12485,21 @@ html[data-theme="light"] .theme-icon-moon {
       throw new Error('Could not save queued message to browser storage.');
     }
     if (fileEntries.length) {
+      let saved = [];
       try {
-        await Promise.all(fileEntries.map(entry => storePendingSendFile(entry.item.id, entry.file)));
-      } catch (err) {
-        pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
-        saveQueuedSends(...ids);
-        await Promise.all(fileEntries.map(entry => deletePendingSendFile(entry.item.id).catch(() => {})));
-        if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
-          syncQueuedSendsForActiveConversation({stickToBottom: false});
-        }
-        throw err;
+        saved = await Promise.all(fileEntries.map(entry => storePendingSendFile(entry.item.id, entry.file)));
       } finally {
         ids.forEach(id => pendingSendFileWrites.delete(id));
       }
+      // A file that isn't saved would be lost on a reload, so it doesn't wait
+      // in the queue. It shows as failed, and Retry sends it from memory.
+      fileEntries.forEach((entry, index) => {
+        if (saved[index]) return;
+        const item = findQueuedSend(entry.item.id);
+        if (!item || item.status !== 'pending') return;
+        updateQueuedSend(item.id, { status: 'failed', last_error: PENDING_SEND_FILE_NOT_SAVED_MESSAGE });
+        if (activeConvoId === item.conversation_id) showThreadFeedback(PENDING_SEND_FILE_NOT_SAVED_MESSAGE, 'send');
+      });
     }
     if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
@@ -15976,7 +15984,8 @@ html[data-theme="light"] .theme-icon-moon {
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
-      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
+      // An attachment that couldn't be saved has failed; it isn't waiting.
+      const waitingItem = queuedItems.find(item => item.status === 'pending' && !queuedSendCanFlush(item));
       if (waitingItem) {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }

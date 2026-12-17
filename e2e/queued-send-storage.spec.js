@@ -644,90 +644,152 @@ test('damaged entries in the saved list do not hold up the others', async ({ pag
   await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
 });
 
-test('an attachment whose bytes cannot be saved is refused and restored to the composer', async ({ page }) => {
-  const text = unique('attachment idb quota');
-  const photo = newPhoto();
-  const threadID = await openThread(page);
-
-  await page.evaluate(() => {
-    const idbPut = IDBObjectStore.prototype.put;
-    window.__idbPutCalls = 0;
-    IDBObjectStore.prototype.put = function (...args) {
-      window.__idbPutCalls += 1;
-      throw new DOMException('full', 'QuotaExceededError');
+// Keeps the next attachment's IndexedDB save open until window.__endSave(),
+// which lets it finish, or makes it fail if called with true.
+const holdNextSave = page => page.evaluate(() => {
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (...args) {
+    IDBObjectStore.prototype.put = put;
+    const request = put.apply(this, args);
+    let end = null;
+    window.__endSave = fail => { end = { fail }; };
+    const wait = () => {
+      if (!end) {
+        this.count().onsuccess = wait;
+      } else if (end.fail) {
+        this.transaction.abort();
+      }
     };
-    window.__makeRoom = () => {
-      IDBObjectStore.prototype.put = idbPut;
-    };
-  });
+    request.addEventListener('success', wait);
+    return request;
+  };
+});
 
-  let sendRequests = 0;
-  await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
-    sendRequests += 1;
+// Records the send requests of every tab, and whether each came before `released()`.
+async function watchSends(context) {
+  const sends = [];
+  let isReleased = false;
+  await context.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
+    sends.push({ url: route.request().url(), early: !isReleased });
     return route.continue();
   });
+  return { sends, released: () => { isReleased = true; } };
+}
 
-  await page.locator('#file-input').setInputFiles({ name: 'blocked.png', mimeType: 'image/png', buffer: photo });
+async function attach(page, name, photo) {
+  await page.locator('#file-input').setInputFiles({ name, mimeType: 'image/png', buffer: photo });
+  await expect(page.locator('#attach-name')).toHaveText(name);
+}
+
+const unsavedNote = "Couldn't save this attachment in the browser";
+const retryButtons = page => page.locator('#messages-area .msg-retry-send');
+
+test('a photo the browser cannot save shows as failed, and Retry sends it', async ({ page, context }) => {
+  const text = unique('text with an unsaved photo');
+  const photo = newPhoto();
+  const { sends } = await watchSends(context);
+  const threadID = await openThread(page);
+  await page.evaluate(() => {
+    IDBObjectStore.prototype.put = function () { throw new DOMException('full', 'QuotaExceededError'); };
+  });
+
+  await attach(page, 'unsaved.png', photo);
   await page.locator('#compose-input').fill(text);
   await page.locator('#send-btn').click();
 
-  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  expect(await page.evaluate(() => window.__idbPutCalls)).toBe(1);
-  expect(sendRequests).toBe(0);
-  expect(await saved(page)).toEqual([]);
-  await expect(bubble(page, text)).toHaveCount(0);
-  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
-  await expect(page.locator('#compose-input')).toHaveValue(text);
-  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
-  await expect(page.locator('#attach-name')).toHaveText('blocked.png');
-
-  await page.evaluate(() => window.__makeRoom());
-  await page.locator('#send-btn').click();
+  await expect(page.locator('#thread-feedback')).toContainText(unsavedNote);
+  await expect(page.locator('#compose-input')).toHaveValue('');
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+  await expect.poll(() => saved(page)).toEqual([expect.objectContaining({
+    type: 'media',
+    file_name: 'unsaved.png',
+    status: 'failed',
+    last_error: expect.stringContaining(unsavedNote),
+  })]);
+  expect(await hasAttachment(page, threadID, photo)).toBe(false);
+  expect(sends).toHaveLength(1);
+
+  // Retry sends the copy this page still holds.
+  await expect(retryButtons(page)).toHaveCount(1);
+  await retryButtons(page).click();
   await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
   await expect.poll(() => saved(page)).toEqual([]);
-  expect(sendRequests).toBe(2);
+  expect(sends).toHaveLength(2);
 });
 
-test('an attachment-only send rolls back when IndexedDB transaction aborts and sends after retry', async ({ page }) => {
+test('a photo whose save fails after the write shows as failed, and Retry sends it', async ({ page, context }) => {
   const photo = newPhoto();
+  const { sends } = await watchSends(context);
   const threadID = await openThread(page);
+  await holdNextSave(page);
 
-  await page.evaluate(() => {
-    const origTx = IDBDatabase.prototype.transaction;
-    IDBDatabase.prototype.transaction = function (stores, mode) {
-      const tx = origTx.apply(this, arguments);
-      if (stores === 'files' && mode === 'readwrite') {
-        queueMicrotask(() => {
-          try { tx.abort(); } catch {}
-        });
-      }
-      return tx;
-    };
-    window.__restoreTx = () => {
-      IDBDatabase.prototype.transaction = origTx;
-    };
-  });
-
-  let mediaRequests = 0;
-  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route => {
-    mediaRequests += 1;
-    return route.continue();
-  });
-
-  await page.locator('#file-input').setInputFiles({ name: 'aborted.png', mimeType: 'image/png', buffer: photo });
+  await attach(page, 'aborted.png', photo);
   await page.locator('#send-btn').click();
+  await page.waitForFunction(() => window.__endSave);
+  await page.evaluate(() => window.__endSave(true));
 
-  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  expect(mediaRequests).toBe(0);
-  expect(await saved(page)).toEqual([]);
-  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
-  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
-  await expect(page.locator('#attach-name')).toHaveText('aborted.png');
+  await expect(page.locator('#thread-feedback')).toContainText(unsavedNote);
+  await expect.poll(() => savedStatuses(page)).toEqual(['failed']);
+  expect(sends).toEqual([]);
 
-  await page.evaluate(() => window.__restoreTx());
-  await page.locator('#send-btn').click();
+  await retryButtons(page).click();
   await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
   await expect.poll(() => saved(page)).toEqual([]);
-  expect(mediaRequests).toBe(1);
+  expect(sends).toHaveLength(1);
+});
+
+test('nothing in a batch goes out before its photo is saved, and typing meanwhile is kept', async ({ page, context }) => {
+  const control = unique('queued before the photo');
+  const photo = newPhoto();
+  const { sends, released } = await watchSends(context);
+  const threadID = await openThread(page);
+  await goOffline(page);
+  await queueText(page, control);
+
+  await holdNextSave(page);
+  await attach(page, 'slow.png', photo);
+  await page.locator('#compose-input').fill('Yes');
+  await page.locator('#send-btn').click();
+  await page.waitForFunction(() => window.__endSave);
+  await expect(page.locator('#compose-input')).toHaveValue('');
+
+  // Going online sends what was already queued, while the photo is still being saved.
+  await goOnline(page);
+  await expect.poll(() => delivered(page, threadID, [control])).toEqual([1]);
+  await page.locator('#compose-input').press('ControlOrMeta+a');
+  await page.locator('#compose-input').pressSequentially('Yesterday was great');
+
+  released();
+  await page.evaluate(() => window.__endSave());
+  await expect.poll(() => delivered(page, threadID, ['Yes'])).toEqual([1]);
+  await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  expect(sends.filter(send => send.early)).toHaveLength(1);
+  expect(sends).toHaveLength(3);
+  await expect(page.locator('#compose-input')).toHaveValue('Yesterday was great');
+});
+
+test('attachments are saved again once browser storage that would not open recovers', async ({ page, context }) => {
+  const first = newPhoto();
+  const second = newPhoto();
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+    window.__repair = () => { IDBFactory.prototype.open = open; };
+  });
+  const { sends } = await watchSends(context);
+  const threadID = await openThread(page);
+
+  await attach(page, 'first.png', first);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#thread-feedback')).toContainText(unsavedNote);
+  await expect.poll(() => savedStatuses(page)).toEqual(['failed']);
+
+  await page.evaluate(() => window.__repair());
+  await attach(page, 'second.png', second);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+  await expect.poll(() => savedStatuses(page)).toEqual(['failed']);
+  expect(sends).toHaveLength(1);
 });
