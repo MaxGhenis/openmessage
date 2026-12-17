@@ -258,6 +258,68 @@ test('a message with the same words does not drop a failed one', async ({ page, 
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([3]);
 });
 
+test('a failed photo retried in another tab stays when a stale tab removes it', async ({ page, context }) => {
+  const threadID = await openThread(page);
+  const photo = { name: 'photo.png', mimeType: 'image/png', buffer: newPhoto() };
+  const savedFiles = () => page.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open('openmessage-pending-sends', 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const keys = request.result.transaction('files').objectStore('files').getAllKeys();
+      keys.onerror = () => reject(keys.error);
+      keys.onsuccess = () => { request.result.close(); resolve(keys.result); };
+    };
+  }));
+  await page.route(SEND_MEDIA, route => route.fulfill({ status: 500, json: { error: 'local persistence failed' } }));
+  await page.locator('#file-input').setInputFiles(photo);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg-retry-send')).toBeVisible();
+  await page.unroute(SEND_MEDIA);
+  const [{ id }] = await saved(page);
+
+  // The other tab retries it while offline, so the retry waits in the saved list.
+  const other = await context.newPage();
+  await openThread(other);
+  await goOffline(other);
+  await other.locator('#messages-area .msg-retry-send').click();
+  await expect.poll(() => savedStatuses(page)).toEqual(['pending']);
+
+  // This tab still shows the failed copy, and its menu still offers Remove.
+  await page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') }).click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Remove failed message', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('retried in another tab');
+  expect(await saved(page)).toEqual([expect.objectContaining({ id, status: 'pending' })]);
+  expect(await savedFiles()).toEqual([id]);
+
+  await goOnline(other);
+  await expect.poll(() => hasAttachment(page, threadID, photo.buffer)).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+});
+
+test('a message that went out shows again once its failed copy is dropped', async ({ page }) => {
+  const text = unique('shown under its own ID');
+  const threadID = await openThread(page);
+  await queueFailedText(page, text);
+  const [item] = await saved(page);
+
+  // The server's message has the ID the page sent it with, as a Google send
+  // can, so the failed copy stands in for it in the thread.
+  await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    const mine = messages.find(message => message.IsFromMe) || messages[0];
+    messages.push({ ...mine, MessageID: item.id, ConversationID: threadID, Body: text, TimestampMS: item.timestamp_ms, IsFromMe: true, Status: 'OUTGOING_DELIVERED', MediaID: '', MimeType: '', ReplyToID: '' });
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/sent-keys\?/, route => route.fulfill({ json: { sent: [item.id] } }));
+  const checked = page.waitForResponse(/\/api\/sent-keys\?/);
+  await openThread(page);
+  await checked;
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect(bubble(page, text)).toHaveCount(1);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+});
+
 test('a failed message can be removed', async ({ page }) => {
   const texts = [unique('not any more'), unique('still wanted')];
   const threadID = await openThread(page);

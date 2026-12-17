@@ -12125,7 +12125,12 @@ body.sidebar-resizing {
     const ids = items.map(item => item.id);
     pendingSendQueue = pendingSendQueue.filter(item => !ids.includes(item.id));
     saveQueuedSends(...ids);
-    if (items.some(item => item.conversation_id === activeConvoId)) syncQueuedSendsForActiveConversation();
+    if (items.some(item => item.conversation_id === activeConvoId)) {
+      syncQueuedSendsForActiveConversation();
+      // A failed copy stands in for the server's message with the same ID, so
+      // ask for the thread again to show that message.
+      loadMessages(activeConvoId, {poll: true});
+    }
     ids.forEach(id => deletePendingSendFile(id));
   }
 
@@ -19528,7 +19533,14 @@ body.sidebar-resizing {
           if (action === 'remove-queued-send') {
             // The menu can outlive the failure, when another tab or a check gets it sent.
             const item = findQueuedSend(message.MessageID);
-            if (item && item.status === 'failed') dropQueuedSends([item]);
+            // Another tab may have retried it since. Then its retry waits in the
+            // saved list, and this tab's failed copy is out of date.
+            const stored = storedQueuedSends().find(candidate => candidate.id === message.MessageID);
+            if (stored && stored.status === 'pending') {
+              showThreadFeedback('This message was retried in another tab, so it stays.', 'send');
+            } else if (item && item.status === 'failed') {
+              dropQueuedSends([item]);
+            }
             return;
           }
           if (action === 'reply-message') {
