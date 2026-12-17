@@ -7047,6 +7047,9 @@ html[data-theme="light"] .theme-icon-moon {
   // each rebuilds the connection banner + header chrome and visibly flickers.
   // applyAppStatus skips the render pass when this signature is unchanged.
   let lastStatusRenderSig = null;
+  const GOOGLE_DISCONNECT_GRACE_MS = 1200;
+  let googleWasHealthy = false;
+  let googleDisconnectTimer = null;
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
   const knownMessageOrder = [];
@@ -8221,7 +8224,9 @@ html[data-theme="light"] .theme-icon-moon {
     delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
     el.dataset.mediaLoadUnavailable = 'true';
-    if (kind === 'image' && photoKeyFor(el)) unavailablePhotos.add(photoKeyFor(el));
+    // A late error check can outlive the node that failed.
+    const key = kind === 'image' && el.isConnected && photoKeyFor(el);
+    if (key) unavailablePhotos.add(key);
     el.style.display = 'none';
     syncMessageDownloadActionState(el.closest('.msg'));
     const loader = ensureMediaLoader(el, kind);
@@ -14890,6 +14895,7 @@ html[data-theme="light"] .theme-icon-moon {
                 allMsgs.forEach((message, index) => {
                   if (!message || (message.Status || '').startsWith('TOMBSTONE_') || !message.IsFromMe) return;
                   if (message._pendingSend || !message.MediaID || message.MediaID !== tmpMediaID) return;
+                  if (!isConfirmedMediaMessage(message)) return;
                   const key = threadMessageRenderKey(message, index);
                   if (!key.startsWith('msg:') || key.startsWith('msg:tmp_') || claimedRealKeys.has(key)) return;
                   exact.push(message);
@@ -18234,6 +18240,29 @@ html[data-theme="light"] .theme-icon-moon {
     };
   }
 
+  function updateGoogleDisconnectGrace() {
+    const online = !browserIsOffline();
+    const healthy = online && googleStatus.connected && googleStatus.paired
+      && googleStatus.phone_responding && !googleStatus.needs_repair && !googleStatus.needs_pairing;
+    const canRecover = online && !googleStatus.connected && googleStatus.paired
+      && !googleStatus.needs_pairing && !googleStatus.needs_repair
+      && !googleStatus.repair_failing;
+
+    // Give automatic reconnects time to finish before changing the inbox.
+    // Check the current status when the grace period ends. Sending and the
+    // Platforms dialog always use the current status.
+    if (canRecover && googleWasHealthy) {
+      googleDisconnectTimer = setTimeout(() => {
+        googleDisconnectTimer = null;
+        setConnectionState();
+      }, GOOGLE_DISCONNECT_GRACE_MS);
+    } else if (!canRecover && googleDisconnectTimer !== null) {
+      clearTimeout(googleDisconnectTimer);
+      googleDisconnectTimer = null;
+    }
+    googleWasHealthy = healthy;
+  }
+
   function updateConnectionBanner() {
     if (!$connectionBanner) return;
     if (browserIsOffline()) {
@@ -18264,7 +18293,7 @@ html[data-theme="light"] .theme-icon-moon {
       $connectionBannerAction.style.display = 'none';
       return;
     }
-    if (googleStatus.connected) {
+    if (googleStatus.connected || googleDisconnectTimer !== null) {
       $connectionBanner.style.display = 'none';
       return;
     }
@@ -18298,7 +18327,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function setConnectionState() {
+    updateGoogleDisconnectGrace();
     updateConnectionBanner();
+    renderEmptyState();
     refreshOpenComposePopoverBounds();
   }
 
@@ -18396,7 +18427,6 @@ html[data-theme="light"] .theme-icon-moon {
     lastStatusRenderSig = sig;
     setConnectionState();
     renderWhatsAppButton();
-    renderEmptyState();
     if ($waOverlay && $waOverlay.classList.contains('show')) {
       renderWhatsAppOverlay();
     }
@@ -18427,7 +18457,8 @@ html[data-theme="light"] .theme-icon-moon {
 
     const noConversations = allConversations.length === 0;
     const noPlatforms = !googleStatus.paired && !whatsAppStatus.paired && !whatsAppStatus.connected && !signalStatus.paired && !signalStatus.connected;
-    const googleDisconnected = !googleStatus.connected && googleStatus.paired && !googleStatus.needs_pairing;
+    const googleDisconnected = googleDisconnectTimer === null && !googleStatus.connected
+      && googleStatus.paired && !googleStatus.needs_pairing;
     let title = 'No conversations yet';
     let copy = 'Start a new conversation or wait for your linked platforms to finish syncing recent history.';
     let notes = [];
@@ -20728,27 +20759,35 @@ html[data-theme="light"] .theme-icon-moon {
     };
   }
 
+  function isConfirmedMediaMessage(message) {
+    return !isSendingMessageStatus(message.Status)
+      && !(message.IsFromMe && isFailedMessageStatus(message.Status));
+  }
+
   function fullscreenPhotoIndex(overlay) {
-    const at = loadedMessages.findIndex(message => messageIDString(message) === overlay._triggerMsgID);
-    if (at >= 0 || !overlay._triggerMediaID) return at;
-    // Confirmation can replace a sending placeholder's ID. Don't guess between
-    // copies, or take another placeholder: the same photo can be sent twice.
-    const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID
-      && !messageIDString(message).startsWith('tmp_'));
-    if (matches.length !== 1) return -1;
-    overlay._triggerMsgID = messageIDString(matches[0]);
-    return loadedMessages.indexOf(matches[0]);
+    let at = loadedMessages.findIndex(message => messageIDString(message) === overlay._triggerMsgID);
+    if (at < 0 && overlay._triggerMediaID) {
+      // Confirmation can replace the message ID. Don't guess between copies.
+      const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID
+        && isConfirmedMediaMessage(message));
+      if (matches.length !== 1) return -1;
+      overlay._triggerMsgID = messageIDString(matches[0]);
+      at = loadedMessages.indexOf(matches[0]);
+    }
+    if (at >= 0) overlay._lastPhotoIndex = at;
+    return at;
   }
 
   // The loaded message with the photo before or after the open one. A photo
   // that's missing or still being sent is skipped.
   function neighborPhotoMessage(overlay, offset) {
-    const at = fullscreenPhotoIndex(overlay);
+    let at = fullscreenPhotoIndex(overlay);
+    // If both IDs changed, use the last position for browsing only.
+    if (at < 0) at = Math.min(overlay._lastPhotoIndex ?? -1, loadedMessages.length - 1);
     for (let i = at + offset; at >= 0 && loadedMessages[i]; i += offset) {
       const message = loadedMessages[i];
       if (messageMediaDownloadInfo(message).kind !== 'image') continue;
-      if (isSendingMessageStatus(message.Status)) continue;
-      if (message.IsFromMe && isFailedMessageStatus(message.Status)) continue;
+      if (!isConfirmedMediaMessage(message)) continue;
       if (unavailablePhotos.has(photoKey(message))) continue;
       if (messageMediaDownloadInfo(message, messageElementByID(message.MessageID)).canDownload) return message;
     }
