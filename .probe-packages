@@ -1,0 +1,1 @@
+./internal/db/ ./internal/storage/sqlite/ ./internal/web/ ./cmd/e2e-server/
