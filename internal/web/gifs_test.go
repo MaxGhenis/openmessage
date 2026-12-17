@@ -766,22 +766,18 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 		t.Fatalf("SendWhatsAppMedia calls = %d, want 4", getCalls())
 	}
 
-	// 422 ErrMediaUnsupported marks the idempotency key failed so replaying the
-	// same idempotency_key returns 409 Conflict without invoking the sender again.
+	// 422 ErrMediaUnsupported sent nothing, so a retry gets the same reason
+	// instead of a warning that the GIF may already have been sent.
 	setNextErr(fmt.Errorf("%w: invalid gif", whatsapplive.ErrMediaUnsupported))
-	resp422 := doPost("gif-idem-422-lock")
-	resp422.Body.Close()
-	if resp422.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("422 send status = %d, want 422", resp422.StatusCode)
+	for range 2 {
+		resp422 := doPost("gif-idem-422-retry")
+		resp422.Body.Close()
+		if resp422.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("422 send status = %d, want 422", resp422.StatusCode)
+		}
 	}
-	setNextErr(nil)
-	resp409 := doPost("gif-idem-422-lock")
-	resp409.Body.Close()
-	if resp409.StatusCode != http.StatusConflict {
-		t.Fatalf("replay status after 422 = %d, want 409 Conflict (failed idempotency key must remain locked)", resp409.StatusCode)
-	}
-	if getCalls() != 5 {
-		t.Fatalf("SendWhatsAppMedia calls after 422 replay = %d, want 5", getCalls())
+	if getCalls() != 6 {
+		t.Fatalf("SendWhatsAppMedia calls after 422 retry = %d, want 6", getCalls())
 	}
 
 	// Pre-dispatch cancel (ErrMediaCanceledPreDispatch) releases idempotency key for safe retry.
@@ -797,8 +793,8 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 	if respPreCancelRetry.StatusCode != http.StatusOK {
 		t.Fatalf("retry status after pre-dispatch cancel = %d, want 200", respPreCancelRetry.StatusCode)
 	}
-	if getCalls() != 7 {
-		t.Fatalf("SendWhatsAppMedia calls after pre-dispatch cancel retry = %d, want 7", getCalls())
+	if getCalls() != 8 {
+		t.Fatalf("SendWhatsAppMedia calls after pre-dispatch cancel retry = %d, want 8", getCalls())
 	}
 
 	// Post-dispatch cancel (context.Canceled without ErrMediaCanceledPreDispatch) keeps the key locked!
@@ -814,8 +810,8 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 	if respPostReplay.StatusCode != http.StatusConflict {
 		t.Fatalf("replay status after post-dispatch cancel = %d, want 409 Conflict (must not duplicate send)", respPostReplay.StatusCode)
 	}
-	if getCalls() != 8 {
-		t.Fatalf("SendWhatsAppMedia calls after post-dispatch cancel replay = %d, want 8", getCalls())
+	if getCalls() != 9 {
+		t.Fatalf("SendWhatsAppMedia calls after post-dispatch cancel replay = %d, want 9", getCalls())
 	}
 }
 

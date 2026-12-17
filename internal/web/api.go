@@ -622,7 +622,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			case db.OutgoingSendStatusFailed:
 				payload["success"] = false
 				payload["status"] = "FAILED"
-				payload["error"] = "message send already failed for this idempotency key"
+				payload["interrupted_at"] = item.UpdatedAtMS
+				payload["error"] = "The last try failed, but the message may already have been sent. Check the conversation before you send it again."
 				w.WriteHeader(http.StatusConflict)
 			case db.OutgoingSendStatusLocalStoreFailed:
 				payload["status"] = "SENT_LOCAL_STORE_FAILED"
@@ -638,7 +639,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
-		if err == nil && !claimed && sendAgain > 0 && !claimedSends[key] {
+		// A send this process is still working on can't be repeated.
+		if err == nil && !claimed && sendAgain > 0 && (existing.Status == db.OutgoingSendStatusFailed || !claimedSends[key]) {
 			claimed, err = store.ReclaimOutgoingSendKey(key, sendAgain)
 		}
 		if err == nil && claimed {
@@ -671,6 +673,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err := store.ReleaseOutgoingSendKey(key); err != nil {
 			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release idempotent send")
 		}
+	}
+	// failIdempotentSend records a WhatsApp or Signal send that failed. If nothing
+	// went out, it gives the key back, so a retry sends the message. If it may have
+	// gone out, the key stays taken until the person asks to send it again.
+	failIdempotentSend := func(key string, nothingSent bool) {
+		if nothingSent {
+			releaseIdempotentSend(key)
+			return
+		}
+		completeIdempotentSend(key, "", db.OutgoingSendStatusFailed)
 	}
 	writeLocalStoreFailedSend := func(w http.ResponseWriter, messageID string, err error) {
 		w.Header().Set("Content-Type", "application/json")
@@ -799,7 +811,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -833,7 +845,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, err.Error(), http.StatusRequestTimeout)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaUnsupported):
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), http.StatusUnprocessableEntity)
 				return
 			case errors.Is(err, errWhatsAppLocalStore):
@@ -845,7 +857,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, nothingWentOut(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1919,7 +1931,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, nothingWentOut(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1949,7 +1961,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
 				httpError(w, err.Error(), 502)
 				return
 			}

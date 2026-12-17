@@ -818,6 +818,9 @@ func TestBridgeSendTextTimeoutNotifiesSupervisorWithoutReconnect(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendText() error = %v, want context deadline exceeded", err)
 	}
+	if errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v after the send began, but it says nothing went out", err)
+	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)
 	}
