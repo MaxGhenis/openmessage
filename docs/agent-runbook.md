@@ -959,10 +959,11 @@ request waited forever and held the backfill guard until the process restarted.
   scheduler (legacy-primary daemons) treats a scheduled SMS the same way: any
   SendMessage error other than an auth rejection or no client (an unanswered
   request, a disconnect, a network or server error) marks it `failed`, noting
-  it may have gone out, instead of re-sending it with a new TmpID. While the
-  phone stays silent, outbox intents are held, so the dispatch loop waits on
-  the phone at most once per window (see "Every send stuck behind one that
-  never returned").
+  it may have gone out, instead of re-sending it with a new TmpID. It does the
+  same for a scheduled WhatsApp send, unless the bridge marks the error
+  `ErrSendNotDispatched`. While the phone stays silent, outbox intents are
+  held, so the dispatch loop waits on the phone at most once per window (see
+  "Every send stuck behind one that never returned").
 - **What you see.**
   - A timed-out INBOX listing shows in `google.pull_health` as
     `last_outcome: error` with `last_error` containing
