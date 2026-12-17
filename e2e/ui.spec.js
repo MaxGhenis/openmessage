@@ -2788,6 +2788,31 @@ test('forwards text and media messages', async ({ page }) => {
   await expect(forwardedMedia.locator('img[src*="/api/media/"]')).toBeVisible();
 });
 
+test('does not offer to forward the placeholder of a missing attachment', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]'];
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: bodies.map((Body, i) => ({
+      ConversationID: conversationID, MessageID: `placeholder-${i}`, TimestampMS: now - i * 1000,
+      Body, IsFromMe: false, Status: 'received', MediaID: '', MimeType: '', SourcePlatform: 'signal',
+    })),
+  }));
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(bodies.length);
+  for (const [i, body] of bodies.entries()) {
+    const message = page.locator(`#messages-area .msg[data-msg-id="placeholder-${i}"]`);
+    await expect(message).toContainText(body);
+    await expect(message.locator('.action-forward')).toBeEnabled({ enabled: i === 0 });
+  }
+  const forward = page.locator('#context-menu [data-action="forward-message"]');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-1"]').click({ button: 'right' });
+  await expect(forward).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-0"]').click({ button: 'right' });
+  await expect(forward).toBeEnabled();
+});
+
 test('sends a message through the compose box', async ({ page }) => {
   const outbound = `Playwright outbound ${Date.now()}`;
 
