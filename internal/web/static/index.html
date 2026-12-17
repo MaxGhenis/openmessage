@@ -2116,9 +2116,6 @@ html, body {
   background: var(--accent-dim);
   transform: scale(1.15);
 }
-.emoji-full-panel .emoji-grid button.emoji-top-match {
-  order: -1;
-}
 .emoji-full-panel .emoji-cat-label {
   grid-column: 1 / -1;
   font-size: 11px;
@@ -7141,9 +7138,19 @@ body.sidebar-resizing {
   let threadSearchAnchorMessageID = '';
   const QUICK_EMOJIS = ['😂', '❤️', '👍', '👎', '😮', '😢', '😡', '🙏', '🔥', '🎉', '👀', '💯'];
 
-  // Shared by compose and reaction pickers; bundled locally for offline use.
-  // If the file didn't load, the pickers are empty and the app still works.
-  const EMOJI_DATA = typeof OPENMESSAGE_EMOJI_DATA === 'undefined' ? [] : OPENMESSAGE_EMOJI_DATA;
+  // Full emoji dataset by category
+  const EMOJI_CATEGORIES = [
+    { name: 'Smileys', emojis: ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','😊','😇','🥰','😍','🤩','😘','😗','😚','😙','🥲','😋','😛','😜','🤪','😝','🤑','🤗','🤭','🤫','🤔','🫡','🤐','🤨','😐','😑','😶','🫥','😏','😒','🙄','😬','🤥','😌','😔','😪','🤤','😴','😷','🤒','🤕','🤢','🤮','🥵','🥶','🥴','😵','🤯','🤠','🥳','🥸','😎','🤓','🧐','😕','🫤','😟','🙁','😮','😯','😲','😳','🥺','🥹','😦','😧','😨','😰','😥','😢','😭','😱','😖','😣','😞','😓','😩','😫','🥱','😤','😡','😠','🤬','😈','👿','💀','☠️','💩','🤡','👹','👺','👻','👽','👾','🤖'] },
+    { name: 'Gestures', emojis: ['👋','🤚','🖐️','✋','🖖','🫱','🫲','🫳','🫴','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','🫵','👍','👎','✊','👊','🤛','🤜','👏','🙌','🫶','👐','🤲','🤝','🙏','✍️','💅','🤳','💪','🦾','🦿'] },
+    { name: 'Hearts', emojis: ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❤️‍🔥','❤️‍🩹','❣️','💕','💞','💓','💗','💖','💘','💝','💟'] },
+    { name: 'Animals', emojis: ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐻‍❄️','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🙈','🙉','🙊','🐒','🐔','🐧','🐦','🐤','🐣','🐥','🦆','🦅','🦉','🦇','🐺','🐗','🐴','🦄','🐝','🪱','🐛','🦋','🐌','🐞','🐜','🪰','🪲','🪳','🦟','🦗','🕷️','🦂','🐢','🐍','🦎','🦖','🦕','🐙','🦑','🦐','🦞','🦀','🐡','🐠','🐟','🐬','🐳','🐋','🦈','🪸','🐊','🐅','🐆','🦓','🦍','🦧','🐘','🦛','🦏','🐪','🐫','🦒','🦘','🦬','🐃','🐂','🐄','🐎','🐖','🐏','🐑','🦙','🐐','🦌','🐕','🐩','🦮','🐕‍🦺','🐈','🐈‍⬛','🪶','🐓','🦃','🦤','🦚','🦜','🦢','🦩','🕊️','🐇','🦝','🦨','🦡','🦫','🦦','🦥','🐁','🐀','🐿️','🦔'] },
+    { name: 'Food', emojis: ['🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍈','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦','🥬','🥒','🌶️','🫑','🌽','🥕','🫒','🧄','🧅','🥔','🍠','🫘','🥐','🥖','🍞','🥨','🥯','🧀','🥚','🍳','🧈','🥞','🧇','🥓','🥩','🍗','🍖','🌭','🍔','🍟','🍕','🫓','🥪','🥙','🧆','🌮','🌯','🫔','🥗','🥘','🫕','🥫','🍝','🍜','🍲','🍛','🍣','🍱','🥟','🦪','🍤','🍙','🍚','🍘','🍥','🥠','🥮','🍢','🍡','🍧','🍨','🍦','🥧','🧁','🍰','🎂','🍮','🍭','🍬','🍫','🍿','🍩','🍪','🌰','🥜','🍯','🥛','🍼','🫖','☕','🍵','🧃','🥤','🧋','🍶','🍺','🍻','🥂','🍷','🥃','🍸','🍹','🧉','🍾','🧊','🥄','🍴','🍽️','🥣','🥡','🥢'] },
+    { name: 'Activities', emojis: ['⚽','🏀','🏈','⚾','🥎','🎾','🏐','🏉','🥏','🎱','🪀','🏓','🏸','🏒','🏑','🥍','🏏','🪃','🥅','⛳','🪁','🏹','🎣','🤿','🥊','🥋','🎽','🛹','🛼','🛷','⛸️','🥌','🎿','⛷️','🏂','🪂','🏋️','🤼','🤸','⛹️','🤺','🤾','🏌️','🏇','🧘','🏄','🏊','🤽','🚣','🧗','🚵','🚴','🏆','🥇','🥈','🥉','🏅','🎖️','🏵️','🎗️','🎪','🎭','🎨','🎬','🎤','🎧','🎼','🎹','🥁','🪘','🎷','🎺','🪗','🎸','🪕','🎻','🎲','♟️','🎯','🎳','🎮','🕹️','🧩'] },
+    { name: 'Travel', emojis: ['🚗','🚕','🚙','🚌','🚎','🏎️','🚓','🚑','🚒','🚐','🛻','🚚','🚛','🚜','🏍️','🛵','🚲','🛴','🛺','🚃','🚋','🚞','🚝','🚅','🚆','🚇','🚊','🚉','✈️','🛫','🛬','🛩️','💺','🛰️','🚀','🛸','🚁','🛶','⛵','🚤','🛥️','🛳️','⛴️','🚢','🗼','🏰','🏯','🏟️','🎡','🎢','🎠','⛲','⛱️','🏖️','🏝️','🏜️','🌋','⛰️','🏔️','🗻','🏕️','🛖','🏠','🏡','🏘️','🏚️','🏗️','🏭','🏢','🏬','🏣','🏤','🏥','🏦','🏨','🏪','🏫','🏩','💒','🏛️','⛪','🕌','🕍','🛕','🕋','⛩️','🗾','🎑','🏞️','🌅','🌄','🌠','🎆','🎇','🌇','🌆','🏙️','🌃','🌌','🌉','🌁'] },
+    { name: 'Objects', emojis: ['⌚','📱','💻','⌨️','🖥️','🖨️','🖱️','🖲️','💾','💿','📀','📷','📸','📹','🎥','📽️','🎞️','📞','☎️','📟','📠','📺','📻','🎙️','🎚️','🎛️','🧭','⏱️','⏲️','⏰','🕰️','⌛','⏳','📡','🔋','🪫','🔌','💡','🔦','🕯️','🧯','🛢️','💸','💵','💴','💶','💷','🪙','💰','💳','🪪','💎','⚖️','🪜','🧰','🪛','🔧','🔨','⚒️','🛠️','⛏️','🪚','🔩','⚙️','🪤','🧱','⛓️','🧲','🔫','💣','🧨','🪓','🔪','🗡️','⚔️','🛡️','🚬','⚰️','🪦','⚱️','🏺','🔮','📿','🧿','🪬','💈','⚗️','🔭','🔬','🕳️','🩹','🩺','🩻','🩼','💊','💉','🩸','🧬','🦠','🧫','🧪','🌡️','🧹','🪠','🧺','🧻','🚽','🚰','🚿','🛁','🛀','🧼','🪥','🪒','🧽','🪣','🧴','🛎️','🔑','🗝️','🚪','🪑','🛋️','🛏️','🛌','🧸','🪆','🖼️','🪞','🪟','🛍️','🛒','🎁','🎈','🎏','🎀','🪄','🪅','🎊','🎉','🎎','🎐','🧧','✉️','📩','📨','📧','💌','📥','📤','📦','🏷️','🪧','📪','📫','📬','📭','📮','📯','📜','📃','📄','📑','🧾','📊','📈','📉','🗒️','🗓️','📆','📅','🗑️','📇','🗃️','🗳️','🗄️','📋','📁','📂','🗂️','🗞️','📰','📓','📔','📒','📕','📗','📘','📙','📚','📖','🔖','🧷','🔗','📎','🖇️','📐','📏','🧮','📌','📍','✂️','🖊️','🖋️','✒️','🖌️','🖍️','📝','✏️','🔍','🔎','🔏','🔐','🔒','🔓'] },
+    { name: 'Symbols', emojis: ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❣️','💕','💞','💓','💗','💖','💘','💝','💟','☮️','✝️','☪️','🕉️','☸️','✡️','🔯','🕎','☯️','☦️','🛐','⛎','♈','♉','♊','♋','♌','♍','♎','♏','♐','♑','♒','♓','🆔','⚛️','🉑','☢️','☣️','📴','📳','🈶','🈚','🈸','🈺','🈷️','✴️','🆚','💮','🉐','㊙️','㊗️','🈴','🈵','🈹','🈲','🅰️','🅱️','🆎','🆑','🅾️','🆘','❌','⭕','🛑','⛔','📛','🚫','💯','💢','♨️','🚷','🚯','🚳','🚱','🔞','📵','🚭','❗','❕','❓','❔','‼️','⁉️','🔅','🔆','〽️','⚠️','🚸','🔱','⚜️','🔰','♻️','✅','🈯','💹','❇️','✳️','❎','🌐','💠','Ⓜ️','🌀','💤','🏧','🚾','♿','🅿️','🛗','🈳','🈂️','🛂','🛃','🛄','🛅','🚹','🚺','🚼','⚧️','🚻','🚮','🎦','📶','🈁','🔣','ℹ️','🔤','🔡','🔠','🆖','🆗','🆙','🆒','🆕','🆓','0️⃣','1️⃣','2️⃣','3️⃣','4️⃣','5️⃣','6️⃣','7️⃣','8️⃣','9️⃣','🔟','🔢','#️⃣','*️⃣','⏏️','▶️','⏸️','⏯️','⏹️','⏺️','⏭️','⏮️','⏩','⏪','⏫','⏬','◀️','🔼','🔽','➡️','⬅️','⬆️','⬇️','↗️','↘️','↙️','↖️','↕️','↔️','↪️','↩️','⤴️','⤵️','🔀','🔁','🔂','🔄','🔃','🎵','🎶','➕','➖','➗','✖️','🟰','♾️','💲','💱','™️','©️','®️','👁️‍🗨️','🔚','🔙','🔛','🔝','🔜','〰️','➰','➿','✔️','☑️','🔘','🔴','🟠','🟡','🟢','🔵','🟣','⚫','⚪','🟤','🔺','🔻','🔸','🔹','🔶','🔷','🔳','🔲','▪️','▫️','◾','◽','◼️','◻️','🟥','🟧','🟨','🟩','🟦','🟪','⬛','⬜','🟫','🔈','🔇','🔉','🔊','🔔','🔕','📣','📢','💬','💭','🗯️','♠️','♣️','♥️','♦️','🃏','🎴','🀄'] },
+    { name: 'Flags', emojis: ['🏁','🚩','🎌','🏴','🏳️','🏳️‍🌈','🏳️‍⚧️','🏴‍☠️','🇺🇸','🇬🇧','🇫🇷','🇩🇪','🇯🇵','🇰🇷','🇨🇳','🇮🇳','🇧🇷','🇨🇦','🇦🇺','🇲🇽','🇮🇹','🇪🇸','🇷🇺','🇿🇦','🇳🇬','🇦🇷','🇨🇴','🇵🇪','🇨🇱','🇻🇪','🇪🇨','🇧🇴','🇵🇾','🇺🇾','🇬🇾','🇸🇷','🇹🇷','🇸🇦','🇦🇪','🇮🇱','🇪🇬','🇰🇪','🇹🇿','🇪🇹','🇬🇭','🇨🇮','🇸🇳','🇲🇱','🇹🇭','🇻🇳','🇵🇭','🇮🇩','🇲🇾','🇸🇬','🇳🇿','🇫🇮','🇸🇪','🇳🇴','🇩🇰','🇳🇱','🇧🇪','🇨🇭','🇦🇹','🇵🇱','🇨🇿','🇭🇺','🇷🇴','🇬🇷','🇵🇹','🇮🇪','🇮🇸','🇭🇷','🇺🇦','🇬🇪','🇦🇲','🇦🇿','🇰🇿','🇺🇿','🇵🇰','🇧🇩','🇱🇰','🇳🇵','🇲🇲','🇰🇭','🇱🇦','🇲🇳','🇹🇼','🇭🇰','🇲🇴','🇯🇲','🇹🇹','🇧🇸','🇧🇧','🇭🇹','🇩🇴','🇨🇺','🇵🇷','🇵🇦','🇨🇷','🇬🇹','🇭🇳','🇸🇻','🇳🇮','🇧🇿','🇶🇦','🇰🇼','🇧🇭','🇴🇲','🇯🇴','🇱🇧','🇮🇶','🇮🇷','🇦🇫','🇱🇾','🇹🇳','🇩🇿','🇲🇦'] },
+  ];
 
   // Emoji search names (emoji → space-separated keywords)
   const EN = {
@@ -7155,31 +7162,28 @@ body.sidebar-resizing {
     '⚽':'soccer football','🏀':'basketball','🏈':'football american','⚾':'baseball','🎾':'tennis','🏐':'volleyball','🏉':'rugby','🎱':'pool billiards','🏓':'ping pong table tennis','🏸':'badminton','🏒':'ice hockey','🏑':'field hockey','🏏':'cricket','🥅':'goal net','⛳':'golf flag','🏹':'bow arrow archery','🎣':'fishing','🥊':'boxing glove','🥋':'martial arts','🛹':'skateboard','🛷':'sled','⛸️':'ice skate','🎿':'ski','🏂':'snowboard','🏄':'surfing surf','🏊':'swimming swim','🏆':'trophy winner champion','🥇':'gold medal first place','🥈':'silver medal second','🥉':'bronze medal third','🏅':'medal sports','🎪':'circus tent','🎭':'theater drama performing arts','🎨':'art painting palette','🎬':'movie film clapper','🎤':'microphone karaoke singing','🎧':'headphones music','🎼':'musical score','🎹':'piano keyboard','🥁':'drum','🎷':'saxophone','🎺':'trumpet','🎸':'guitar','🎻':'violin','🎲':'dice game','🎯':'target bullseye dart','🎳':'bowling','🎮':'video game controller','🕹️':'joystick arcade','🧩':'puzzle jigsaw',
     '🚗':'car automobile','🚕':'taxi cab','🚙':'suv','🚌':'bus','🏎️':'race car','🚓':'police car','🚑':'ambulance','🚒':'fire engine truck','🚐':'minibus','🛻':'pickup truck','🚚':'delivery truck','🚛':'semi truck','🚜':'tractor','🏍️':'motorcycle','🛵':'motor scooter','🚲':'bicycle bike','🛴':'kick scooter','🚃':'train railway','🚅':'bullet train','🚇':'metro subway','✈️':'airplane plane','🛫':'takeoff departure','🛬':'landing arrival','🚀':'rocket','🛸':'ufo flying saucer','🚁':'helicopter','⛵':'sailboat','🚤':'speedboat','🛳️':'cruise ship','🚢':'ship','🗼':'tower','🏰':'castle','🏟️':'stadium','🎡':'ferris wheel','🎢':'roller coaster','🏖️':'beach umbrella','🏝️':'island','🌋':'volcano','⛰️':'mountain','🏔️':'snow mountain','🏠':'house home','🏡':'garden house','🏢':'office building','🏥':'hospital','🏫':'school','🏛️':'classical building','⛪':'church','🕌':'mosque','🕍':'synagogue','🌅':'sunrise','🌄':'sunrise mountains','🌠':'shooting star','🎆':'fireworks','🎇':'sparkler','🌇':'sunset city','🌃':'night stars','🌌':'milky way galaxy','🌉':'bridge night',
     '⌚':'watch','📱':'phone mobile','💻':'laptop computer','⌨️':'keyboard','🖥️':'desktop computer monitor','🖨️':'printer','💾':'floppy disk save','📷':'camera','📸':'camera flash','📹':'video camera','🎥':'movie camera','📞':'telephone','📺':'television tv','📻':'radio','⏰':'alarm clock','⌛':'hourglass','📡':'satellite antenna','🔋':'battery','🔌':'plug electric','💡':'light bulb idea','🔦':'flashlight','🕯️':'candle','💸':'money wings flying','💵':'dollar bill','💴':'yen bill','💶':'euro bill','💷':'pound bill','💰':'money bag','💳':'credit card','💎':'gem diamond','🔧':'wrench','🔨':'hammer','🛠️':'hammer wrench tools','🔩':'nut bolt','⚙️':'gear settings','🔫':'water gun pistol','💣':'bomb','🔪':'knife','🗡️':'sword dagger','⚔️':'crossed swords','🛡️':'shield','🔮':'crystal ball','💈':'barber pole','🔭':'telescope','🔬':'microscope','💊':'pill medicine','💉':'syringe needle vaccine','🧬':'dna','🧹':'broom','🚽':'toilet','🚿':'shower','🛁':'bathtub bath','🧼':'soap','🔑':'key','🗝️':'old key','🚪':'door','🛋️':'couch sofa','🛏️':'bed','🧸':'teddy bear','🖼️':'picture frame','🛍️':'shopping bags','🛒':'shopping cart','🎁':'gift present wrapped','🎈':'balloon','🎀':'ribbon bow','🎊':'confetti ball','🎉':'party popper tada celebration','🎎':'dolls','✉️':'envelope mail email','📩':'envelope arrow incoming','📧':'email e-mail','💌':'love letter','📦':'package box','📪':'mailbox','📜':'scroll','📄':'document page','📊':'chart bar graph','📈':'chart up trending','📉':'chart down trending','📅':'calendar date','🗑️':'trash waste bin delete','📋':'clipboard','📁':'folder','📂':'open folder','📰':'newspaper','📓':'notebook','📕':'book red','📗':'book green','📘':'book blue','📚':'books stack','🔖':'bookmark','🔗':'link','📎':'paperclip','📌':'pushpin pin','📍':'pin location','✂️':'scissors cut','📝':'memo note writing','✏️':'pencil','🔍':'magnifying glass search','🔎':'magnifying glass search right','🔒':'lock locked','🔓':'unlock unlocked',
-    '❤️':'red heart love','☮️':'peace','✝️':'cross christian','☪️':'star crescent islam','♈':'aries zodiac','♉':'taurus zodiac','♊':'gemini zodiac','♋':'cancer zodiac','♌':'leo zodiac','♍':'virgo zodiac','♎':'libra zodiac','♏':'scorpio zodiac','♐':'sagittarius zodiac','♑':'capricorn zodiac','♒':'aquarius zodiac','♓':'pisces zodiac','🆔':'id','☢️':'radioactive','☣️':'biohazard','🆚':'versus vs','💯':'hundred perfect score','💢':'anger','♨️':'hot springs','🚫':'prohibited no forbidden','❗':'exclamation','❓':'question','‼️':'double exclamation','⁉️':'exclamation question','⚠️':'warning','♻️':'recycling recycle','✅':'check mark yes done','❌':'cross mark no wrong','❎':'cross mark no','⭕':'circle','🔴':'red circle','🟠':'orange circle','🟡':'yellow circle','🟢':'green circle','🔵':'blue circle','🟣':'purple circle','⚫':'black circle','⚪':'white circle','🔺':'red triangle up','🔻':'red triangle down','▶️':'play','⏸️':'pause','⏹️':'stop','⏺️':'record','⏩':'fast forward','⏪':'rewind','➡️':'right arrow','⬅️':'left arrow','⬆️':'up arrow','⬇️':'down arrow','🔀':'shuffle','🔁':'repeat loop','🎵':'music note','🎶':'music notes','➕':'plus add','➖':'minus subtract','✖️':'multiply','➗':'divide','♾️':'infinity','💲':'dollar sign','™️':'trademark','©️':'copyright','®️':'registered','✔️':'check mark','🔘':'radio button','🔈':'speaker low','🔇':'mute','🔉':'speaker medium','🔊':'speaker loud','🔔':'bell notification','🔕':'bell slash mute','💬':'speech bubble chat','💭':'thought bubble','♠️':'spade','♣️':'club','♥️':'heart suit','♦️':'diamond suit','🃏':'joker','🎴':'flower playing card',
+    '❤️':'red heart love','☮️':'peace','✝️':'cross christian','☪️':'star crescent islam','♈':'aries zodiac','♉':'taurus zodiac','♊':'gemini zodiac','♋':'cancer zodiac','♌':'leo zodiac','♍':'virgo zodiac','♎':'libra zodiac','♏':'scorpio zodiac','♐':'sagittarius zodiac','♑':'capricorn zodiac','♒':'aquarius zodiac','♓':'pisces zodiac','🆔':'id','☢️':'radioactive','☣️':'biohazard','🆚':'versus vs','💯':'hundred perfect score','💢':'anger','♨️':'hot springs','🚫':'prohibited no forbidden','❗':'exclamation','❓':'question','‼️':'double exclamation','⁉️':'exclamation question','⚠️':'warning','♻️':'recycling recycle','✅':'check mark yes done','❎':'cross mark no','❌':'cross mark no wrong','⭕':'circle','🔴':'red circle','🟠':'orange circle','🟡':'yellow circle','🟢':'green circle','🔵':'blue circle','🟣':'purple circle','⚫':'black circle','⚪':'white circle','🔺':'red triangle up','🔻':'red triangle down','▶️':'play','⏸️':'pause','⏹️':'stop','⏺️':'record','⏩':'fast forward','⏪':'rewind','➡️':'right arrow','⬅️':'left arrow','⬆️':'up arrow','⬇️':'down arrow','🔀':'shuffle','🔁':'repeat loop','🎵':'music note','🎶':'music notes','➕':'plus add','➖':'minus subtract','✖️':'multiply','➗':'divide','♾️':'infinity','💲':'dollar sign','™️':'trademark','©️':'copyright','®️':'registered','✔️':'check mark','🔘':'radio button','🔈':'speaker low','🔇':'mute','🔉':'speaker medium','🔊':'speaker loud','🔔':'bell notification','🔕':'bell slash mute','💬':'speech bubble chat','💭':'thought bubble','♠️':'spade','♣️':'club','♥️':'heart suit','♦️':'diamond suit','🃏':'joker','🎴':'flower playing card',
     '🏁':'checkered flag race','🚩':'red flag','🎌':'crossed flags','🏴':'black flag','🏳️':'white flag','🏳️‍🌈':'rainbow pride flag','🏳️‍⚧️':'transgender flag','🏴‍☠️':'pirate flag','🇺🇸':'usa america united states','🇬🇧':'uk britain england','🇫🇷':'france','🇩🇪':'germany','🇯🇵':'japan','🇰🇷':'korea south','🇨🇳':'china','🇮🇳':'india','🇧🇷':'brazil','🇨🇦':'canada','🇦🇺':'australia','🇲🇽':'mexico','🇮🇹':'italy','🇪🇸':'spain','🇷🇺':'russia','🇿🇦':'south africa','🇳🇬':'nigeria','🇦🇷':'argentina','🇨🇴':'colombia','🇵🇪':'peru','🇨🇱':'chile','🇻🇪':'venezuela','🇪🇨':'ecuador','🇹🇷':'turkey flag','🇸🇦':'saudi arabia','🇦🇪':'uae emirates','🇮🇱':'israel','🇪🇬':'egypt','🇰🇪':'kenya','🇹🇿':'tanzania','🇪🇹':'ethiopia','🇬🇭':'ghana','🇹🇭':'thailand','🇻🇳':'vietnam','🇵🇭':'philippines','🇮🇩':'indonesia','🇲🇾':'malaysia','🇸🇬':'singapore','🇳🇿':'new zealand','🇫🇮':'finland','🇸🇪':'sweden','🇳🇴':'norway','🇩🇰':'denmark','🇳🇱':'netherlands','🇧🇪':'belgium','🇨🇭':'switzerland','🇦🇹':'austria','🇵🇱':'poland','🇨🇿':'czech','🇭🇺':'hungary','🇷🇴':'romania','🇬🇷':'greece','🇵🇹':'portugal','🇮🇪':'ireland','🇮🇸':'iceland','🇺🇦':'ukraine','🇵🇰':'pakistan','🇧🇩':'bangladesh','🇱🇰':'sri lanka','🇳🇵':'nepal','🇹🇼':'taiwan','🇭🇰':'hong kong','🇯🇲':'jamaica','🇨🇺':'cuba','🇵🇷':'puerto rico','🇵🇦':'panama','🇨🇷':'costa rica','🇮🇶':'iraq','🇮🇷':'iran','🇦🇫':'afghanistan','🇲🇦':'morocco',
   };
 
-  function withoutEmojiVariation(text) {
-    return String(text || '').replace(/\uFE0F/g, '');
+  // Keep the original groups first, then add only new emoji in catalog order.
+  // If the catalog failed to load, both pickers stay empty.
+  const EMOJI_DATA = [];
+  if (typeof OPENMESSAGE_EMOJI_DATA !== 'undefined') {
+    const names = new Map(OPENMESSAGE_EMOJI_DATA.flatMap(group => group.emojis));
+    const original = new Set(EMOJI_CATEGORIES.flatMap(group => group.emojis));
+    for (const { name, emojis } of EMOJI_CATEGORIES) {
+      EMOJI_DATA.push({ name, emojis: emojis.map(emoji => [emoji, names.get(emoji)]) });
+    }
+    for (const { name, emojis } of OPENMESSAGE_EMOJI_DATA) {
+      const extra = emojis.filter(([emoji]) => !original.has(emoji));
+      if (extra.length) EMOJI_DATA.push({ name, emojis: extra });
+    }
   }
 
-  // The keywords above, in their order, so Enter in the picker still inserts
-  // what it did before the full catalog.
-  const MAIN_EMOJI_KEYWORDS = new Map(Object.keys(EN).map((emoji, rank) => [
-    withoutEmojiVariation(emoji), { words: EN[emoji].toLowerCase(), rank },
-  ]));
-
-  // Every catalog entry is searchable by its name, the keywords above and a
-  // few aliases. Skin tones are left out of the search, so "ski" doesn't show
-  // thousands of skin-tone variants; the full name still labels each button.
-  EMOJI_DATA.forEach(category => {
-    category.emojis.forEach(([emoji, name]) => {
-      const aliases = name.includes('facepalming') ? 'facepalm face palm smh'
-        : name.includes('shrugging') ? 'shrug idk dunno'
-        : '';
-      EN[emoji] = [name.replace(/(?:: |, )[\w-]+ skin tone/g, ''), EN[emoji], aliases].filter(Boolean).join(' ');
-    });
-  });
+  function emojiSearchName(emoji, name) {
+    return EN[emoji] ? `${EN[emoji]} ${name}` : name;
+  }
 
   // ─── Avatar Colors ───
   // Pleasant, muted palette that works on both dark and light backgrounds
@@ -13820,6 +13824,7 @@ body.sidebar-resizing {
     const input = document.createElement('input');
     input.type = 'text';
     input.placeholder = 'Search emoji...';
+    input.addEventListener('keydown', handleEmojiSearchKeydown);
     search.appendChild(input);
     const grid = document.createElement('div');
     grid.className = 'emoji-grid';
@@ -13833,7 +13838,7 @@ body.sidebar-resizing {
         const button = document.createElement('button');
         button.type = 'button';
         button.dataset.emoji = emoji;
-        button.dataset.name = EN[emoji];
+        button.dataset.name = emojiSearchName(emoji, name);
         button.setAttribute('aria-label', name);
         button.title = name;
         button.textContent = emoji;
@@ -17030,7 +17035,7 @@ body.sidebar-resizing {
     EMOJI_DATA.forEach(cat => {
       html += `<div class="emoji-cat-label">${escapeHtml(cat.name)}</div>`;
       cat.emojis.forEach(([emoji, name]) => {
-        html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(EN[emoji])}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
+        html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(emojiSearchName(emoji, name))}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
       });
     });
     html += '</div>';
@@ -17039,15 +17044,7 @@ body.sidebar-resizing {
     const search = document.getElementById('compose-emoji-search');
     if (search) {
       search.addEventListener('input', () => filterComposeEmojis(search.value));
-      search.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.repeat && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && search.value.trim()) {
-          const firstMatch = $composeEmojiPanel.querySelector('.emoji-grid button.emoji-top-match');
-          if (firstMatch) {
-            e.preventDefault();
-            insertComposeEmoji(firstMatch.dataset.emoji || firstMatch.textContent.trim());
-          }
-        }
-      });
+      search.addEventListener('keydown', handleEmojiSearchKeydown);
     }
     $composeEmojiPanel.addEventListener('touchstart', (e) => {
       if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
@@ -17121,31 +17118,25 @@ body.sidebar-resizing {
     document.querySelectorAll('.emoji-full-panel.show .emoji-grid').forEach(fitEmojiGridButtons);
   }
 
-  // Shows every emoji whose name or keywords contain the typed text, or that
-  // contains a pasted emoji. The one Enter inserts goes first: the one it
-  // inserted before the full catalog (a keyword match, in the keywords'
-  // order), else the first match.
+  function handleEmojiSearchKeydown(e) {
+    if (e.key !== 'Enter' || e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
+        e.isComposing || e.keyCode === 229 || !e.currentTarget.value.trim()) return;
+    const panel = e.currentTarget.closest('.emoji-full-panel');
+    const firstMatch = Array.from(panel.querySelectorAll('.emoji-grid button'))
+      .find(btn => btn.style.display !== 'none');
+    if (!firstMatch) return;
+    e.preventDefault();
+    firstMatch.click();
+  }
+
   function filterEmojiGrid(grid, value) {
     if (!grid) return;
-    const typed = String(value || '').trim();
-    const query = typed.toLowerCase();
-    const symbol = withoutEmojiVariation(typed);
-    let top = null;
-    let topRank = Infinity;
-    grid.querySelectorAll('button').forEach((btn, index) => {
-      const emoji = withoutEmojiVariation(btn.dataset.emoji);
-      const match = !typed || btn.dataset.name.toLowerCase().includes(query) || (!!symbol && emoji.includes(symbol));
+    const query = String(value || '').toLowerCase().trim();
+    grid.querySelectorAll('button').forEach(btn => {
+      const name = (btn.dataset.name || '').toLowerCase();
+      const match = !query || name.includes(query);
       btn.style.display = match ? '' : 'none';
-      btn.classList.remove('emoji-top-match');
-      if (!typed || !match) return;
-      const known = MAIN_EMOJI_KEYWORDS.get(emoji);
-      const rank = known && known.words.includes(query) ? known.rank : MAIN_EMOJI_KEYWORDS.size + index;
-      if (rank < topRank) {
-        top = btn;
-        topRank = rank;
-      }
     });
-    if (top) top.classList.add('emoji-top-match');
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
       let next = label.nextElementSibling;
       let anyVisible = false;

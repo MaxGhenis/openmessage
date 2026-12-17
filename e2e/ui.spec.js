@@ -2448,7 +2448,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionNarrow.overflowingButtons).toEqual([]);
   await page.setViewportSize({ width: 420, height: 820 });
 
-  for (const query of ['party', 'heart', 'paraguay', '🇵🇾']) {
+  for (const query of ['party', 'heart', 'paraguay']) {
     await reactionPanel.locator('.emoji-search input').fill(query);
     const reactionFiltered = await reactionMetrics();
     expect(reactionFiltered.visibleButtons).toBeGreaterThan(0);
@@ -2457,7 +2457,7 @@ test('compose emoji picker fills available width and height without unnecessary 
     if (query !== 'heart') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
-    if (query === 'paraguay' || query === '🇵🇾') {
+    if (query === 'paraguay') {
       expect(reactionFiltered.visibleButtons).toBe(1);
     }
   }
