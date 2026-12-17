@@ -1,4 +1,4 @@
-const CACHE_NAME = 'openmessage-static-v1';
+const CACHE_NAME = 'openmessage-static-v2';
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -6,16 +6,17 @@ const STATIC_ASSETS = [
   '/favicon.svg',
   '/platform-signal.svg',
   '/platform-whatsapp.svg',
-  '/pwa-icon-192.png',
-  '/pwa-icon-512.png',
-  '/pwa-icon-maskable-512.png',
+  '/pwa-icon-192.png?v=2',
+  '/pwa-icon-512.png?v=2',
+  '/pwa-icon-maskable-512.png?v=2',
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
+      // A failed download fails the install, so the working worker and its
+      // cache stay until the next try. Activation deletes the old cache.
       .then((cache) => cache.addAll(STATIC_ASSETS))
-      .catch(() => undefined)
       .then(() => self.skipWaiting())
   );
 });
@@ -51,7 +52,7 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith(
     caches.match(request).then((cached) => cached || fetch(request).then((response) => {
-      if (response.ok && STATIC_ASSETS.includes(url.pathname)) {
+      if (response.ok && STATIC_ASSETS.includes(url.pathname + url.search)) {
         const copy = response.clone();
         caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
       }

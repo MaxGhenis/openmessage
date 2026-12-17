@@ -16,6 +16,7 @@ type ImportResult struct {
 	ConversationsCreated int
 	ConversationsUpdated int
 	MessagesImported     int
+	MessagesUpdated      int
 	MessagesDuplicate    int
 	Errors               []string
 }
