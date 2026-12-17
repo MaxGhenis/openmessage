@@ -939,6 +939,9 @@ func (a *App) refreshPendingMediaMessageAttempt(convID, messageID string) (bool,
 			// the live channel.
 			catchUp.storeMessage(convID, nil, msg)
 			refreshed, resolved := a.pendingMediaRefreshResolved(msg)
+			if resolved && a.GoogleReadCursorObserver != nil && catchUp.token != nil && catchUp.stillCurrent() {
+				a.GoogleReadCursorObserver.ObservePendingMediaResolved(catchUp.token, convID, messageID)
+			}
 			return refreshed, resolved
 		}
 

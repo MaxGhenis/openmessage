@@ -265,9 +265,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	identityName := app.LocalIdentityName()
 	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
 	var receiptTracker *web.ReadReceiptTracker
+	var googleCursorTracker *web.GoogleReadCursorTracker
 	if opts.web && !isDemo {
 		receiptTracker = web.NewReadReceiptTracker()
 		a.OnReadReceiptCandidate = receiptTracker.Add
+		googleCursorTracker = web.NewGoogleReadCursorTracker()
+		a.GoogleReadCursorObserver = googleCursorTracker
 	}
 
 	var googleLifecycle *googleadapter.Adapter
@@ -768,6 +771,10 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		}
 		httpHandler := http.Handler(nil)
 		if opts.web {
+			var sendGoogleReadReceipt func(context.Context, any, string, string) error
+			if googleLifecycle != nil {
+				sendGoogleReadReceipt = googleLifecycle.MarkReadWithClient
+			}
 			httpHandler = web.APIHandlerWithOptions(a.Store, nil, logger, mcpHTTPHandler, web.APIOptions{
 				Auth:                    controlAuth,
 				V2:                      v2Options,
@@ -775,8 +782,10 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				Activity:                freshnessActivity,
 				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
 				ReadReceiptTracker:      receiptTracker,
+				GoogleReadCursorTracker: googleCursorTracker,
 				SendWhatsAppReadReceipt: a.SendWhatsAppReadReceiptWithClient,
 				SendSignalReadReceipt:   a.SendSignalReadReceiptWithClient,
+				SendGoogleReadReceipt:   sendGoogleReadReceipt,
 				Reads:                   reads,
 				V2Primary:               v2Primary,
 				Client:                  a.GetClient,

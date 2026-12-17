@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	googleadapter "github.com/maxghenis/openmessage/internal/bridgeadapters/google"
 	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/media"
@@ -78,7 +79,7 @@ func (a e2eAdapter) DeclaredCapabilities() bridge.CapabilitySet {
 		TextSend:     true,
 		MediaSend:    true,
 		Reactions:    true,
-		ReadReceipts: a.Platform() == bridge.PlatformWhatsApp || a.Platform() == bridge.PlatformSignal,
+		ReadReceipts: a.Platform() == bridge.PlatformWhatsApp || a.Platform() == bridge.PlatformSignal || a.Platform() == bridge.PlatformGoogle,
 	}
 }
 
@@ -88,7 +89,7 @@ func (a e2eEditableAdapter) DeclaredCapabilities() bridge.CapabilitySet {
 		MediaSend:    true,
 		Reactions:    true,
 		EditMessage:  true,
-		ReadReceipts: a.Platform() == bridge.PlatformWhatsApp || a.Platform() == bridge.PlatformSignal,
+		ReadReceipts: a.Platform() == bridge.PlatformWhatsApp || a.Platform() == bridge.PlatformSignal || a.Platform() == bridge.PlatformGoogle,
 	}
 }
 
@@ -327,6 +328,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	var accountMu sync.RWMutex
 	activeWhatsAppClient := &e2ePlatformClient{platform: "whatsapp", account: "15550000001@s.whatsapp.net"}
 	activeSignalClient := &e2ePlatformClient{platform: "signal", account: "+15551234567"}
+	activeGoogleClient := &e2ePlatformClient{platform: "sms", account: "google-primary"}
 	getActiveClient := func(platform string) *e2ePlatformClient {
 		accountMu.RLock()
 		defer accountMu.RUnlock()
@@ -335,11 +337,15 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return activeWhatsAppClient
 		case "signal":
 			return activeSignalClient
+		case "sms", "google":
+			return activeGoogleClient
 		default:
 			return nil
 		}
 	}
 	receiptTracker := web.NewReadReceiptTracker()
+	googleCursorTracker := web.NewGoogleReadCursorTracker()
+	googleCursorTracker.ObserveClientReady(activeGoogleClient, nil)
 
 	var nextID atomic.Int64
 	nextID.Store(time.Now().UnixNano())
@@ -459,7 +465,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
 		},
-		ReadReceiptTracker: receiptTracker,
+		ReadReceiptTracker:      receiptTracker,
+		GoogleReadCursorTracker: googleCursorTracker,
 		SendWhatsAppReadReceipt: func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
 			c, ok := client.(*e2ePlatformClient)
 			if !ok || c == nil || c != getActiveClient("whatsapp") {
@@ -504,6 +511,23 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 				AccountID:    "signal-primary",
 				Conversation: bridge.ConversationRef{RemoteID: conversationID},
 				Messages:     msgs,
+				ReadAt:       time.Now(),
+			})
+		},
+		SendGoogleReadReceipt: func(ctx context.Context, client any, conversationID, messageID string) error {
+			c, ok := client.(*e2ePlatformClient)
+			if !ok || c == nil || c != getActiveClient("sms") {
+				return googleadapter.ErrGoogleReadReceiptClientChanged
+			}
+			lease, err := registry.Acquire(ctx, "google-primary", bridge.CapabilityReadReceipts)
+			if err != nil {
+				return err
+			}
+			defer lease.Close()
+			return lease.ReadReceipt.MarkRead(ctx, bridge.ReadReceiptRequest{
+				AccountID:    "google-primary",
+				Conversation: bridge.ConversationRef{RemoteID: conversationID},
+				Messages:     []bridge.MessageRef{{RemoteID: messageID}},
 				ReadAt:       time.Now(),
 			})
 		},
@@ -719,18 +743,27 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if remoteMessageID == "" {
 			remoteMessageID = msg.MessageID
 		}
-		if !req.IsFromMe && !req.HistorySync && !bridge.IsReadReceiptPlaceholderBody(req.Body) {
+		if !req.IsFromMe && !req.HistorySync {
 			if conv, convErr := store.GetConversation(req.ConversationID); convErr == nil && conv != nil {
 				platform := strings.ToLower(strings.TrimSpace(conv.SourcePlatform))
 				if client := getActiveClient(platform); client != nil {
-					receiptTracker.Add(bridge.ReadReceiptCandidate{
-						Platform:             platform,
-						RemoteConversationID: conv.ConversationID,
-						RemoteMessageID:      remoteMessageID,
-						SenderID:             strings.TrimSpace(msg.SenderNumber),
-						TimestampMS:          msg.TimestampMS,
-						Client:               client,
-					})
+					if platform == "sms" {
+						googleCursorTracker.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+							Client:               client,
+							RemoteConversationID: conv.ConversationID,
+							RemoteMessageID:      remoteMessageID,
+							TimestampMS:          msg.TimestampMS,
+						})
+					} else if !bridge.IsReadReceiptPlaceholderBody(req.Body) {
+						receiptTracker.Add(bridge.ReadReceiptCandidate{
+							Platform:             platform,
+							RemoteConversationID: conv.ConversationID,
+							RemoteMessageID:      remoteMessageID,
+							SenderID:             strings.TrimSpace(msg.SenderNumber),
+							TimestampMS:          msg.TimestampMS,
+							Client:               client,
+						})
+					}
 				}
 			}
 		}
@@ -936,6 +969,37 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		writeJSON(w, map[string]any{"success": true})
 	})
 
+	mux.HandleFunc("POST /_e2e/google-read-boundary", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ConversationID  string `json:"conversation_id"`
+			Unread          bool   `json:"unread"`
+			LatestMessageID string `json:"latest_message_id"`
+			LastMessageTS   int64  `json:"last_message_ts"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		client := getActiveClient("sms")
+		googleCursorTracker.ObserveConversationSnapshot(bridge.GoogleConversationBoundary{
+			Client:               client,
+			RemoteConversationID: strings.TrimSpace(req.ConversationID),
+			Unread:               req.Unread,
+			LatestMessageID:      strings.TrimSpace(req.LatestMessageID),
+			LastMessageTS:        req.LastMessageTS,
+		})
+		writeJSON(w, map[string]any{"success": true})
+	})
+
+	mux.HandleFunc("POST /_e2e/google-read-gap", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		googleCursorTracker.ObserveRealtimeGap(getActiveClient("sms"), req.Reason)
+		writeJSON(w, map[string]any{"success": true})
+	})
+
 	mux.HandleFunc("POST /_e2e/account", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Platform         string `json:"platform"`
@@ -945,18 +1009,25 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		var newGoogleClient *e2ePlatformClient
 		accountMu.Lock()
 		switch strings.ToLower(strings.TrimSpace(req.Platform)) {
 		case "whatsapp":
 			activeWhatsAppClient = &e2ePlatformClient{platform: "whatsapp", account: strings.TrimSpace(req.ReceivingAccount)}
 		case "signal":
 			activeSignalClient = &e2ePlatformClient{platform: "signal", account: strings.TrimSpace(req.ReceivingAccount)}
+		case "sms", "google":
+			activeGoogleClient = &e2ePlatformClient{platform: "sms", account: strings.TrimSpace(req.ReceivingAccount)}
+			newGoogleClient = activeGoogleClient
 		default:
 			accountMu.Unlock()
-			http.Error(w, "platform must be whatsapp or signal", http.StatusBadRequest)
+			http.Error(w, "platform must be whatsapp, signal, sms, or google", http.StatusBadRequest)
 			return
 		}
 		accountMu.Unlock()
+		if newGoogleClient != nil {
+			googleCursorTracker.ObserveClientReady(newGoogleClient, nil)
+		}
 		writeJSON(w, map[string]any{"success": true})
 	})
 

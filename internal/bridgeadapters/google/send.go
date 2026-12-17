@@ -501,16 +501,54 @@ func (a *Adapter) SendReaction(
 	return bridge.SendResult{}, nil
 }
 
-// MarkRead advances the remote Google Messages read cursor through the
-// connected libgm client retained by the lifecycle-owned App generation.
-func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
+// ErrGoogleReadReceiptClientChanged reports that the connected Google Messages
+// transport client was replaced before an outbound read receipt could be sent.
+var ErrGoogleReadReceiptClientChanged = errors.New("Google read receipt transport client changed")
+
+func (a *Adapter) connectedReadClient() (*client.Client, error) {
 	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return notConnectedReadError()
+		return nil, notConnectedReadError()
 	}
 	cli := a.host.GetClient()
 	if cli == nil || cli.GM == nil {
-		return notConnectedReadError()
+		return nil, notConnectedReadError()
 	}
+	return cli, nil
+}
+
+// MarkReadWithClient advances the remote Google Messages read cursor strictly
+// when client matches the currently connected libgm client.
+func (a *Adapter) MarkReadWithClient(ctx context.Context, client any, conversationID, messageID string) error {
+	cli, err := a.connectedReadClient()
+	if err != nil {
+		return err
+	}
+	if client == nil || cli.GM != client {
+		return bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "mark_read",
+			Fingerprint: "google_read_receipt_client_changed",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       ErrGoogleReadReceiptClientChanged,
+		}
+	}
+	return a.markReadWithResolvedClient(ctx, cli, bridge.ReadReceiptRequest{
+		Conversation: bridge.ConversationRef{RemoteID: conversationID},
+		Messages:     []bridge.MessageRef{{RemoteID: messageID}},
+	})
+}
+
+// MarkRead advances the remote Google Messages read cursor through the
+// connected libgm client retained by the lifecycle-owned App generation.
+func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
+	cli, err := a.connectedReadClient()
+	if err != nil {
+		return err
+	}
+	return a.markReadWithResolvedClient(ctx, cli, req)
+}
+
+func (a *Adapter) markReadWithResolvedClient(ctx context.Context, cli *client.Client, req bridge.ReadReceiptRequest) error {
 	transport := readSendClientFor(cli)
 	if transport == nil {
 		return notConnectedReadError()

@@ -13102,12 +13102,15 @@ body.sidebar-resizing {
     return false;
   }
 
+  function isReadReceiptPlatform(platform) {
+    return platform === 'whatsapp' || platform === 'signal' || platform === 'sms';
+  }
+
   function canSendVisibleReadReceipts() {
     if (!readReadReceiptsPreference()) return false;
     if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
-    const platform = sourcePlatformOf(activeConversation);
-    return platform === 'whatsapp' || platform === 'signal';
+    return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
   }
 
   function scheduleVisibleReadReceiptCheck(delay = 80) {
@@ -13122,7 +13125,7 @@ body.sidebar-resizing {
     if (!canSendVisibleReadReceipts() || !$messagesArea) return;
     const convoId = activeConvoId;
     const platform = sourcePlatformOf(activeConversation);
-    if (platform !== 'whatsapp' && platform !== 'signal') return;
+    if (!isReadReceiptPlatform(platform)) return;
 
     const areaRect = $messagesArea.getBoundingClientRect();
     const vv = window.visualViewport;
@@ -13150,7 +13153,7 @@ body.sidebar-resizing {
       const msg = msgEl._renderedMessage;
       if (!msg || msg.IsFromMe) continue;
       const msgID = messageIDString(msg);
-      const sourceID = String(msg.source_id || msg.SourceID || '').trim();
+      const sourceID = String(msg.source_id || msg.SourceID || (platform === 'sms' ? msgID : '')).trim();
       const ts = Number(msg.TimestampMS || 0);
       if (!msgID || !sourceID || ts <= 0) continue;
       const sessionKey = `${convoId}\x1f${msgID}\x1f${sourceID}\x1f${ts}`;

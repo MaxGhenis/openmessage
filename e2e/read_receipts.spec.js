@@ -140,8 +140,8 @@ test('defaults off, sends WhatsApp and Signal text/caption receipts with exact I
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('#messages-area')).toContainText(`Google SMS check ${now}`);
   await page.waitForTimeout(250);
-  expect(captured).toHaveLength(beforeGoogleCount);
-  expect(askedMessageIDs(captured)).not.toContain(googleMsg.v2_message_id);
+  const googleReceipts = (await (await request.get('/_e2e/read-receipts')).json()).filter(r => r.platform === 'google');
+  expect(googleReceipts).toHaveLength(0);
 
   // Signal thread sends exact message_id + source_id.
   await openConversation(page, 'Taylor Price');
@@ -546,6 +546,7 @@ test('localStorage switch syncs immediately across tabs and treats unreadable st
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  capturedB.length = 0;
 
   await postSyntheticMessage(request, {
     conversation_id: 'conv5',
@@ -830,4 +831,77 @@ test('keeps all four 44px sidebar header buttons unclipped at 390px width and ga
   }, bubble.left);
   await expect.poll(() => askedMessageIDs(captured)).toContain(vvMsg.v2_message_id);
   expect(askedSourceIDs(captured)).toContain(vvMsg.source_id);
+});
+
+test('Google SMS cursor advances only from phone-confirmed boundary along contiguous visible live messages', async ({ page, request }) => {
+  await request.delete('/_e2e/read-receipts');
+  const baseTS = Date.now() + 2000;
+
+  // Confirm phone read boundary at a baseline message on conv1 (Sarah Chen).
+  await request.post('/_e2e/google-read-boundary', {
+    data: {
+      conversation_id: 'conv1',
+      unread: false,
+      latest_message_id: `g-base-${baseTS}`,
+      last_message_ts: baseTS,
+    },
+  });
+
+  // Live [Photo] placeholder followed by visible text: cursor must NOT jump past the unseen placeholder.
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv1',
+    body: '[Photo]',
+    sender_name: 'Sarah Chen',
+    sender_number: '+14155550105',
+    timestamp_ms: baseTS + 1,
+  });
+  const afterPlaceholder = await postSyntheticMessage(request, {
+    conversation_id: 'conv1',
+    body: `Google after placeholder ${baseTS}`,
+    sender_name: 'Sarah Chen',
+    sender_number: '+14155550105',
+    timestamp_ms: baseTS + 2,
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#messages-area')).toContainText(`Google after placeholder ${baseTS}`);
+  await setLocalReadReceipts(page, true);
+  await page.waitForTimeout(250);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  // Phone confirms unread=false past the placeholder; next visible live message advances the cursor.
+  await request.post('/_e2e/google-read-boundary', {
+    data: {
+      conversation_id: 'conv1',
+      unread: false,
+      latest_message_id: afterPlaceholder.source_id,
+      last_message_ts: baseTS + 2,
+    },
+  });
+  const gLive = await postSyntheticMessage(request, {
+    conversation_id: 'conv1',
+    body: `Google live confirmed ${baseTS}`,
+    sender_name: 'Sarah Chen',
+    sender_number: '+14155550105',
+    timestamp_ms: baseTS + 3,
+  });
+  await expect(page.locator('#messages-area')).toContainText(`Google live confirmed ${baseTS}`);
+  await expect.poll(async () => {
+    const receipts = await (await request.get('/_e2e/read-receipts')).json();
+    return receipts.filter(r => r.platform === 'google').flatMap(r => r.message_ids);
+  }).toContain(gLive.source_id);
+
+  // A realtime gap invalidates continuity until a fresh phone-confirmed boundary arrives.
+  await request.delete('/_e2e/read-receipts');
+  await request.post('/_e2e/google-read-gap', { data: { reason: 'listen_recovered' } });
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv1',
+    body: `Google after gap ${baseTS}`,
+    sender_name: 'Sarah Chen',
+    sender_number: '+14155550105',
+    timestamp_ms: baseTS + 4,
+  });
+  await expect(page.locator('#messages-area')).toContainText(`Google after gap ${baseTS}`);
+  await page.waitForTimeout(250);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 });

@@ -182,11 +182,13 @@ type APIOptions struct {
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
 
-	// Outbound read receipts (Stage 1: WhatsApp + Signal) track live incoming
-	// messages in memory pinned to the receiving transport client.
+	// Outbound read receipts (Stage 1: WhatsApp + Signal; Stage 2: Google
+	// phone-confirmed cursor boundary tracking).
 	ReadReceiptTracker      *ReadReceiptTracker
+	GoogleReadCursorTracker *GoogleReadCursorTracker
 	SendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	SendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
+	SendGoogleReadReceipt   func(ctx context.Context, client any, conversationID, messageID string) error
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {

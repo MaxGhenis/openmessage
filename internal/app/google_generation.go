@@ -48,6 +48,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		},
 		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		GoogleReadCursorObserver: a.GoogleReadCursorObserver,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
@@ -56,6 +57,9 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnSessionInvalid:        generation.SessionInvalid,
 	}
 
+	if a.GoogleReadCursorObserver != nil && cli != nil && cli.GM != nil {
+		a.GoogleReadCursorObserver.ObserveClientReady(cli.GM, nil)
+	}
 	a.clientMu.Lock()
 	a.Client = cli
 	a.EventHandler = generation.Handler

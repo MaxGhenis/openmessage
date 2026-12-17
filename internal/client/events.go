@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -44,6 +45,7 @@ type EventHandler struct {
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
+	GoogleReadCursorObserver bridge.GoogleReadCursorObserver
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -75,6 +77,9 @@ func (h *EventHandler) Handle(rawEvt any) {
 		// would force a needless re-pair. A genuine logout arrives separately
 		// as GaiaLoggedOut (handled below) and DOES drop the session.
 		h.Logger.Error().Err(evt.Error).Msg("Listen fatal error — marking connection lost")
+		if h.GoogleReadCursorObserver != nil {
+			h.GoogleReadCursorObserver.ObserveRealtimeGap(h.readCursorClient(), "listen_fatal_error")
+		}
 		if h.OnConnectionLost != nil {
 			h.OnConnectionLost()
 		}
@@ -84,6 +89,9 @@ func (h *EventHandler) Handle(rawEvt any) {
 		// replies while Connected stays true — the classic zombie where SMS
 		// silently stops for months.
 		h.Logger.Warn().Msg("Google account logged out server-side — session invalid")
+		if h.GoogleReadCursorObserver != nil {
+			h.GoogleReadCursorObserver.ObserveRealtimeGap(h.readCursorClient(), "gaia_logged_out")
+		}
 		if h.OnSessionInvalid != nil {
 			h.OnSessionInvalid()
 		}
@@ -101,16 +109,25 @@ func (h *EventHandler) Handle(rawEvt any) {
 		h.Logger.Warn().Err(evt.Error).Msg("Listen temporary error")
 	case *events.ListenRecovered:
 		h.Logger.Info().Msg("Listen recovered")
+		if h.GoogleReadCursorObserver != nil {
+			h.GoogleReadCursorObserver.ObserveRealtimeGap(h.readCursorClient(), "listen_recovered")
+		}
 		if h.OnRealtimeGapRecovered != nil {
 			h.OnRealtimeGapRecovered("listen_recovered")
 		}
 	case *events.PhoneNotResponding:
 		h.Logger.Warn().Msg("Phone not responding")
+		if h.GoogleReadCursorObserver != nil {
+			h.GoogleReadCursorObserver.ObserveRealtimeGap(h.readCursorClient(), "phone_not_responding")
+		}
 		if h.OnPhoneRespondingChange != nil {
 			h.OnPhoneRespondingChange(false)
 		}
 	case *events.PhoneRespondingAgain:
 		h.Logger.Info().Msg("Phone responding again")
+		if h.GoogleReadCursorObserver != nil {
+			h.GoogleReadCursorObserver.ObserveRealtimeGap(h.readCursorClient(), "phone_responding_again")
+		}
 		if h.OnPhoneRespondingChange != nil {
 			h.OnPhoneRespondingChange(true)
 		}
@@ -201,6 +218,9 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
+		if !dbMsg.IsFromMe {
+			h.observeGoogleIncomingMessageGap(msg, dbMsg.TimestampMS, "store_failed")
+		}
 		return
 	}
 
@@ -210,6 +230,27 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
+	if !dbMsg.IsFromMe && h.GoogleReadCursorObserver != nil {
+		if cursorClient := h.readCursorClient(); cursorClient != nil {
+			msgID := GoogleMessageID(msg)
+			convID := GoogleMessageConversationID(msg)
+			if !evt.IsOld && msgID != "" && convID != "" && dbMsg.TimestampMS > 0 {
+				h.GoogleReadCursorObserver.ObserveLiveMessage(bridge.GoogleLiveMessageCandidate{
+					Client:               cursorClient,
+					RemoteConversationID: convID,
+					RemoteMessageID:      msgID,
+					TimestampMS:          dbMsg.TimestampMS,
+					PendingMedia:         messageNeedsPendingMediaRefresh(msg, dbMsg),
+				})
+			} else {
+				reason := "untracked_incoming"
+				if evt.IsOld {
+					reason = "old_message"
+				}
+				h.observeGoogleIncomingMessageGap(msg, dbMsg.TimestampMS, reason)
+			}
+		}
+	}
 	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil {
 		h.OnIncomingMessage(dbMsg)
 	}
@@ -252,12 +293,119 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
+	if h.GoogleReadCursorObserver != nil {
+		if cursorClient := h.readCursorClient(); cursorClient != nil {
+			if snap, ok := GoogleConversationBoundaryFromProto(cursorClient, conv); ok {
+				h.GoogleReadCursorObserver.ObserveConversationSnapshot(snap)
+			}
+		}
+	}
 	if !h.storeConversation(conv) {
 		return
 	}
 	if h.OnConversationsChange != nil {
 		h.OnConversationsChange()
 	}
+}
+
+func (h *EventHandler) readCursorClient() any {
+	if h == nil || h.Client == nil || h.Client.GM == nil {
+		return nil
+	}
+	return h.Client.GM
+}
+
+// GoogleConversationBoundaryFromProto extracts a GoogleConversationBoundary
+// snapshot from a gmproto.Conversation for read-cursor tracking.
+func GoogleConversationBoundaryFromProto(cursorClient any, conv *gmproto.Conversation) (bridge.GoogleConversationBoundary, bool) {
+	if cursorClient == nil || conv == nil {
+		return bridge.GoogleConversationBoundary{}, false
+	}
+	convID := strings.TrimSpace(conv.GetConversationID())
+	if convID == "" {
+		convID = strings.TrimSpace(conv.GetSomeKindOfGroupID().GetConversationID())
+	}
+	if convID == "" {
+		return bridge.GoogleConversationBoundary{}, false
+	}
+	latestID := strings.TrimSpace(conv.GetLatestMessageID())
+	if latestID == "" {
+		latestID = strings.TrimSpace(conv.GetLatestMessageAnotherID().GetMessageID())
+	}
+	return bridge.GoogleConversationBoundary{
+		Client:               cursorClient,
+		RemoteConversationID: convID,
+		Unread:               conv.GetUnread(),
+		LatestMessageID:      latestID,
+		LastMessageTS:        conv.GetLastMessageTimestamp() / 1000,
+	}, true
+}
+
+func (h *EventHandler) observeGoogleIncomingMessageGap(msg *gmproto.Message, timestampMS int64, reason string) {
+	if h == nil || h.GoogleReadCursorObserver == nil {
+		return
+	}
+	cursorClient := h.readCursorClient()
+	if cursorClient == nil {
+		return
+	}
+	convID := GoogleMessageConversationID(msg)
+	if convID == "" {
+		h.GoogleReadCursorObserver.ObserveRealtimeGap(cursorClient, reason)
+		return
+	}
+	h.GoogleReadCursorObserver.ObserveConversationGap(bridge.GoogleConversationGap{
+		Client:               cursorClient,
+		RemoteConversationID: convID,
+		RemoteMessageID:      GoogleMessageID(msg),
+		TimestampMS:          timestampMS,
+		Reason:               reason,
+	})
+}
+
+// GoogleMessageID returns the canonical or alternate message ID from a proto Message.
+func GoogleMessageID(msg *gmproto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(msg.GetMessageID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(msg.GetAnotherMessageID().GetMessageID())
+}
+
+// GoogleMessageConversationID returns the conversation ID from a proto Message.
+func GoogleMessageConversationID(msg *gmproto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(msg.GetConversationID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(msg.GetSomeKindOfGroupID().GetConversationID())
+}
+
+// IsEmptyGoogleStubMessage reports whether a proto Message is an empty stub
+// that OpenMessage skips storing and displaying.
+func IsEmptyGoogleStubMessage(msg *gmproto.Message) bool {
+	if msg == nil {
+		return false
+	}
+	dbMsg := &db.Message{
+		MessageID:      msg.GetMessageID(),
+		ConversationID: msg.GetConversationID(),
+		Body:           ExtractMessageBody(msg),
+		TimestampMS:    msg.GetTimestamp() / 1000,
+		Status:         MessageStatusString(msg),
+		IsFromMe:       MessageIsFromMe(msg),
+	}
+	if media := ExtractMediaInfo(msg); media != nil {
+		dbMsg.MediaID = media.MediaID
+	}
+	if reactions := ExtractReactions(msg); reactions != nil {
+		dbMsg.Reactions = "[]"
+	}
+	return db.IsEmptyStubMessage(dbMsg)
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
