@@ -169,6 +169,14 @@ func TestLegacySendMediaSaysWhenNothingWentOut(t *testing.T) {
 	if !errors.Is(err, ErrSendNotDispatched) {
 		t.Fatalf("SendMedia() error = %v, want ErrSendNotDispatched", err)
 	}
+
+	clientIsConnected = func(*whatsmeow.Client) bool { return false }
+	for mime, data := range map[string]string{"image/png": "png-bytes", "image/gif": "GIF89a"} {
+		_, err := bridge.SendMediaContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte(data), "file", mime, "", "")
+		if !errors.Is(err, whatsmeow.ErrNotConnected) || !errors.Is(err, ErrSendNotDispatched) {
+			t.Fatalf("SendMediaContext(%s) while disconnected = %v, want ErrNotConnected and ErrSendNotDispatched", mime, err)
+		}
+	}
 }
 
 func assertContextDeadlineNear(t *testing.T, ctx context.Context, timeout time.Duration) {

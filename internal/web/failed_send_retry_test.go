@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +30,7 @@ func TestFailedSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 		nothingWentOut       bool
 	}{
 		{"WhatsApp not connected", whatsApp, fmt.Errorf("not connected: %w", whatsapplive.ErrSendNotDispatched), true},
-		{"WhatsApp timeout", whatsApp, errors.New("send WhatsApp message: context deadline exceeded"), false},
+		{"WhatsApp timeout", whatsApp, fmt.Errorf("send WhatsApp message: %w", context.DeadlineExceeded), false},
 		{"Signal not paired", signal, errors.New("signal is not paired"), true},
 		{"Signal daemon stopped", signal, signalNotDispatchedError{signallive.NewCommandError("send Signal message: daemon not running")}, true},
 		{"Signal timeout", signal, signallive.NewCommandError("send Signal message: timed out"), false},

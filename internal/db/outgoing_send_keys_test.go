@@ -250,11 +250,15 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 		if !want {
 			continue
 		}
-		if item, err := store.GetOutgoingSendKey(key); err != nil || item.Status != OutgoingSendStatusSending {
-			t.Fatalf("%s: reclaimed key = %+v, %v; want sending", status, item, err)
+		reclaimed, err := store.GetOutgoingSendKey(key)
+		if err != nil || reclaimed.Status != OutgoingSendStatusSending || reclaimed.UpdatedAtMS <= ahead {
+			t.Fatalf("%s: reclaimed key = %+v, %v; want sending, changed after %d", status, reclaimed, err, ahead)
 		}
 		if err := store.CompleteOutgoingSendKey(key, "", OutgoingSendStatusFailed); err != nil {
 			t.Fatal(err)
+		}
+		if failed, err := store.GetOutgoingSendKey(key); err != nil || failed.UpdatedAtMS < reclaimed.UpdatedAtMS {
+			t.Fatalf("%s: key after the second failure = %+v, %v; want a time no earlier than %d", status, failed, err, reclaimed.UpdatedAtMS)
 		}
 		if ok, err := store.ReclaimOutgoingSendKey(key, ahead); err != nil || ok {
 			t.Fatalf("%s: one decision repeated two sends (%v, %v)", status, ok, err)
