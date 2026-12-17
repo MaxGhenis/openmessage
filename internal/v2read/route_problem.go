@@ -20,8 +20,10 @@ const legacyParticipantPrefix = "legacy-participant:"
 // lets a conversation with no stored peer through (ingest.CheckSendTarget).
 // A phone change re-numbers Google threads (issue #177), so a send to such a
 // conversation can reach whoever holds its thread number now.
+//
+// The outbox trims the conversation ID it takes, so this trims it too.
 func (s *Source) ConversationRouteProblem(conversationID string) (string, error) {
-	conversation, err := s.store.GetConversation(conversationID)
+	conversation, err := s.store.GetConversation(strings.TrimSpace(conversationID))
 	if err != nil {
 		return "", err
 	}

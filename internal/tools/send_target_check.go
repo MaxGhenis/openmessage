@@ -3,6 +3,7 @@ package tools
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2read"
@@ -21,6 +22,7 @@ func conversationSendRefusal(reads any, conversationID string) string {
 	if !ok {
 		return ""
 	}
+	conversationID = strings.TrimSpace(conversationID)
 	problem, err := problems.ConversationRouteProblem(conversationID)
 	switch {
 	case errors.Is(err, sqlite.ErrNotFound):

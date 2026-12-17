@@ -57,6 +57,7 @@ func TestConversationRouteProblemFlagsThreadsNoOneCanVouchFor(t *testing.T) {
 		{"a stored peer vouches for the thread", thread("google-primary", "100", owner, alice), ""},
 		{"no one but the owner", thread("google-primary", "101", owner), "no one is on record"},
 		{"no participants at all", thread("google-primary", "102"), "no one is on record"},
+		{"a padded ID, as the outbox trims it", " " + thread("google-primary", "105", owner) + "\n", "no one is on record"},
 		{"only a nameless legacy participant", thread("google-primary", "103", owner, nameless), "no one is on record"},
 		{"another conversation took the thread", thread("google-primary", sqlite.DisplacedRemoteIDPrefix+"104:x", owner, alice), "belongs to another conversation"},
 		{"WhatsApp threads keep their own checks", thread("whatsapp-primary", "15555550123@s.whatsapp.net"), ""},

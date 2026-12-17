@@ -653,13 +653,17 @@ func TestResolveContactRoutesWithholdsRoutesThatCannotReachThePerson(t *testing.
 	// and in-process alike.
 	inProcess := routeTools(h.app, Options{Reads: v2read.New(h.deps.V2Store), V2Primary: true, V2: &h.deps})
 	for shape, sendTools := range map[string]*server.MCPServer{"client": tools, "in-process": inProcess} {
-		for who, conversationID := range map[string]string{"Dana": threads["Dana Example"], "Erin's old thread": oldErin} {
+		for who, conversationID := range map[string]string{
+			"Dana":              threads["Dana Example"],
+			"Dana, padded":      " " + threads["Dana Example"] + "\n",
+			"Erin's old thread": oldErin,
+		} {
 			for name, arguments := range map[string]map[string]any{
 				"send_to_conversation":       {"conversation_id": conversationID, "message": "hello", "idempotency_key": shape + who + "text"},
 				"send_media_to_conversation": {"conversation_id": conversationID, "file_path": writeRouteTestImage(t), "idempotency_key": shape + who + "media"},
 			} {
 				refused := callRouteTool(t, h.ctx, sendTools, name, arguments)
-				if !refused.IsError || !strings.Contains(resultText(t, refused), "Won't send to conversation "+conversationID) {
+				if !refused.IsError || !strings.Contains(resultText(t, refused), "Won't send to conversation "+strings.TrimSpace(conversationID)) {
 					t.Fatalf("%s %s to %s = %q, want a refusal", shape, name, who, resultText(t, refused))
 				}
 			}
