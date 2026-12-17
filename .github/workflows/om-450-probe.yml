@@ -1,0 +1,115 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/ui.spec.js -g 'a send that failed while Google reconnected unseen goes once per reconnect|a send that fails after Google already reconnected goes again at once' --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "wakes-on-any-status": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      Number(item.reconnect_generation || 0) > 0 && item.reconnect_generation !== generation);",
+              "      Number(item.reconnect_generation || 0) > 0);"
+             ]
+            ]
+           ],
+           "wakes-while-connecting": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (!generation || googleStatus.supervisor.state !== 'online' || !platformReadyForQueuedSend('sms')) return false;",
+              "    if (!generation || !platformReadyForQueuedSend('sms')) return false;"
+             ]
+            ]
+           ],
+           "never-wakes": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    // including one that came while a send was out.\n    wakeQueuedSendsAfterGoogleReconnect();\n",
+              "    // including one that came while a send was out.\n"
+             ]
+            ]
+           ],
+           "records-connection-at-failure": [
+            "internal/web/static/index.html",
+            [
+             [
+              "          const googleGenerationAtSend = googleConnectionGeneration();\n",
+              ""
+             ],
+             [
+              "reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,",
+              "reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleConnectionGeneration() : 0,"
+             ]
+            ]
+           ],
+           "timed-retry-while-connected": [
+            "internal/web/static/index.html",
+            [
+             [
+              "            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));",
+              "            const requiresReconnect = retryable && !platformReadyForQueuedSend(liveItem.platform);"
+             ]
+            ]
+           ],
+           "fails-instead-of-waiting": [
+            "internal/web/static/index.html",
+            [
+             [
+              "            const keepPending = requiresReconnect || canTimedRetry;",
+              "            const keepPending = canTimedRetry;"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/ui.spec.js -g 'a send that failed while Google reconnected unseen goes once per reconnect|a send that fails after Google already reconnected goes again at once' --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/ui.spec.js -g 'a send that failed while Google reconnected unseen goes once per reconnect|a send that fails after Google already reconnected goes again at once' --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
