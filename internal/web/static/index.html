@@ -14068,12 +14068,45 @@ body.sidebar-resizing {
         pop.querySelectorAll('button.drag-hover').forEach((b) => b.classList.remove('drag-hover'));
       }
     };
+    const detachWindowGestureListeners = () => {
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+    };
     const resetGestureState = () => {
       clearLongPress();
       dragSelectArmed = false;
       hasMovedDuringDrag = false;
       activePointerId = null;
+      detachWindowGestureListeners();
       clearDragHover();
+    };
+    const handlePointerUp = (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      clearLongPress();
+      activePointerId = null;
+      detachWindowGestureListeners();
+      if (!dragSelectArmed) return;
+      const wasMoved = hasMovedDuringDrag;
+      const baseEmoji = dragBaseEmoji;
+      dragSelectArmed = false;
+      hasMovedDuringDrag = false;
+      suppressClickUntil = Date.now() + 500;
+      const vBtn = wasMoved ? hitVariantButton(e.clientX, e.clientY) : null;
+      clearDragHover();
+      if (vBtn) {
+        const chosen = vBtn.dataset.emoji;
+        const pop = panel.querySelector(':scope > .emoji-variant-popover');
+        if (pop) pop.classList.remove('show');
+        if (isCompose) setComposeEmojiPointerGuard(false);
+        if (chosen) {
+          setPreferredEmojiVariant(baseEmoji, chosen);
+          onSelect(chosen);
+        }
+      }
+    };
+    const handlePointerCancel = (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      resetGestureState();
     };
     const hitVariantButton = (clientX, clientY) => {
       const pop = panel.querySelector(':scope > .emoji-variant-popover.show');
@@ -14121,6 +14154,8 @@ body.sidebar-resizing {
       activePointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
+      window.addEventListener('pointerup', handlePointerUp);
+      window.addEventListener('pointercancel', handlePointerCancel);
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
         suppressClickUntil = Date.now() + 500;
@@ -14148,34 +14183,6 @@ body.sidebar-resizing {
       clearDragHover();
       const vBtn = hitVariantButton(e.clientX, e.clientY);
       if (vBtn) vBtn.classList.add('drag-hover');
-    });
-    const handlePointerUp = (e) => {
-      if (activePointerId !== null && e.pointerId !== activePointerId) return;
-      clearLongPress();
-      activePointerId = null;
-      if (!dragSelectArmed) return;
-      const wasMoved = hasMovedDuringDrag;
-      const baseEmoji = dragBaseEmoji;
-      dragSelectArmed = false;
-      hasMovedDuringDrag = false;
-      suppressClickUntil = Date.now() + 500;
-      const vBtn = wasMoved ? hitVariantButton(e.clientX, e.clientY) : null;
-      clearDragHover();
-      if (vBtn) {
-        const chosen = vBtn.dataset.emoji;
-        const pop = panel.querySelector(':scope > .emoji-variant-popover');
-        if (pop) pop.classList.remove('show');
-        if (isCompose) setComposeEmojiPointerGuard(false);
-        if (chosen) {
-          setPreferredEmojiVariant(baseEmoji, chosen);
-          onSelect(chosen);
-        }
-      }
-    };
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', (e) => {
-      if (activePointerId !== null && e.pointerId !== activePointerId) return;
-      resetGestureState();
     });
     panel.addEventListener('contextmenu', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
