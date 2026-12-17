@@ -4407,8 +4407,17 @@ html[data-theme="light"] .theme-icon-moon {
   max-height: 50px;
 }
 
-@media (max-height: 600px), (max-width: 768px) {
+@media (max-height: 600px) {
   .favorites-rail {
+    max-height: 50px;
+  }
+}
+
+/* On a phone the keyboard is usually up while search results show, and a
+   media query can't see it, so the rail keeps to one row then. It follows
+   the results, not focus, so it stays still when focus moves. */
+@media (max-width: 768px) {
+  .favorites-rail.showing-search-results {
     max-height: 50px;
   }
 }
@@ -12908,6 +12917,7 @@ html[data-theme="light"] .theme-icon-moon {
       allConversations = convos;
     }
     renderFavoritesRail();
+    if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
     renderTabs();
     const tabConvos = isSearch ? convos : filterConversationsByTab(convos);
@@ -18071,6 +18081,15 @@ html[data-theme="light"] .theme-icon-moon {
     searchRequestID++;
   }
 
+  // Leaving search shows the list already loaded straight away, so the list
+  // and the favorites rail change together, then a fresh copy replaces it.
+  function leaveSidebarSearch() {
+    cancelSidebarSearch();
+    conversationsRefreshPendingAfterSearch = false;
+    renderConversations(allConversations);
+    loadConversations();
+  }
+
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
@@ -18106,9 +18125,7 @@ html[data-theme="light"] .theme-icon-moon {
     clearTimeout(searchTimeout);
     const q = $searchInput.value.trim();
     if (!q) {
-      cancelSidebarSearch();
-      conversationsRefreshPendingAfterSearch = false;
-      loadConversations();
+      leaveSidebarSearch();
       return;
     }
     searchTimeout = setTimeout(async () => {
@@ -21243,9 +21260,7 @@ html[data-theme="light"] .theme-icon-moon {
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
-        cancelSidebarSearch();
-        conversationsRefreshPendingAfterSearch = false;
-        loadConversations();
+        leaveSidebarSearch();
         $searchInput.blur();
         return;
       }
