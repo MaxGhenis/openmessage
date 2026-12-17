@@ -31,7 +31,7 @@ function photoHistory(length, photos) {
 async function servePhotos(page, answer = () => null) {
   await page.route(/\/api\/media\/photo-\d+(\?|$)/, async route => {
     const n = Number(/photo-(\d+)/.exec(route.request().url())[1]);
-    const status = await answer(n);
+    const status = await answer(n, route.request().method());
     if (status) return route.fulfill({ status, body: 'Not here' });
     await route.fulfill({
       contentType: 'image/svg+xml',
@@ -282,6 +282,35 @@ test('a failed photo is skipped, drawn or not, until it loads', async ({ page })
   await expectPhoto(page, 2);
 });
 
+test('a late 404 cannot hide a photo that loaded on a later visit', async ({ page }) => {
+  await page.goto('/');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let checking = false;
+  await servePhotos(page, (n, method) => {
+    if (n !== 3 || checking) return null;
+    if (method !== 'HEAD') return 404;
+    checking = true;
+    return held;
+  });
+  await openThread(page, photoHistory(200, { 10: 1, 198: 2, 199: 3 }));
+  await expect.poll(() => checking).toBe(true);
+  const old = await inlinePhoto(page, 'photo-3').elementHandle();
+
+  // Leave the first thumbnail behind, then redraw it with the same media version.
+  await inlinePhoto(page, 'photo-2').click();
+  await previous(page).click();
+  await expectPhoto(page, 1);
+  await expect(inlinePhoto(page, 'photo-3')).toHaveCount(0);
+  await next(page).click();
+  await expectPhoto(page, 2);
+  await expect(inlinePhoto(page, 'photo-3')).toHaveAttribute('data-media-loaded', 'true');
+  release(404);
+  await expect.poll(() => old.evaluate(el => el.dataset.mediaFailed)).toBe('true');
+  await next(page).click();
+  await expectPhoto(page, 3);
+});
+
 test('a failed photo is offered again once its media version changes', async ({ page }) => {
   await page.goto('/');
   let missing = true;
@@ -438,27 +467,56 @@ test('a photo that is in the thread twice keeps its own place', async ({ page })
   await expect(inlinePhoto(page, 'photo-4')).toBeFocused();
 });
 
-test('a photo being sent twice is not confused with its copy when the first is confirmed', async ({ page }) => {
+async function confirmFirstCopy(page, { first = 'tmp_v2_first', second = 'tmp_v2_second', sameMediaID = false } = {}) {
   await page.goto('/');
   await servePhotos(page);
-  await page.route(/\/api\/media\/tmp_v2_(first|second)(\?|$)/,
+  await page.route(url => url.pathname === `/api/media/${first}` || url.pathname === `/api/media/${second}`,
     route => route.fulfill({ contentType: 'image/png', body: queuedPhoto }));
   const at = Date.now() - 60_000;
   const sending = { IsFromMe: true, Status: 'OUTGOING_SENDING', MediaID: 'v2blob:same' };
   const messages = [
     photoMessage('photo-1', at),
-    photoMessage('tmp_v2_first', at + 1, sending),
-    photoMessage('tmp_v2_second', at + 2, sending),
+    photoMessage(first, at + 1, sending),
+    photoMessage(second, at + 2, sending),
   ];
   await openThread(page, messages);
-  await inlinePhoto(page, 'tmp_v2_first').press('Enter');
+  await inlinePhoto(page, first).press('Enter');
   await expect.poll(() => photo(page).evaluate(el => el.naturalWidth)).toBe(5);
-  messages[1] = photoMessage('photo-2', at + 1, { IsFromMe: true, Status: 'OUTGOING_DELIVERED' });
+  messages[1] = photoMessage('photo-2', at + 1, {
+    IsFromMe: true, Status: 'OUTGOING_DELIVERED', MediaID: sameMediaID ? sending.MediaID : 'photo-2',
+  });
   await redrawThread(page);
   await expect(inlinePhoto(page, 'photo-2')).toBeVisible();
+  await expect(inlinePhoto(page, first)).toHaveCount(0);
+}
+
+test('a photo being sent twice is not confused with its copy when the first is confirmed', async ({ page }) => {
+  await confirmFirstCopy(page);
   await page.keyboard.press('Escape');
   await expect(viewer(page)).toHaveCount(0);
   await expect(page.locator('#compose-input')).toBeFocused();
+});
+
+test('Previous still works when confirmation changes both the message and media IDs', async ({ page }) => {
+  await confirmFirstCopy(page);
+  await previous(page).click();
+  await expectPhoto(page, 1);
+});
+
+test('a sending UUID copy cannot take focus when only it keeps the old media ID', async ({ page }) => {
+  await confirmFirstCopy(page, { second: 'fb3e08d3-e887-4e0e-aaaf-ad7a0b16daba' });
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#compose-input')).toBeFocused();
+});
+
+test('Escape returns to the confirmed copy when two UUID placeholders share a media ID', async ({ page }) => {
+  await confirmFirstCopy(page, {
+    first: '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217',
+    second: 'fb3e08d3-e887-4e0e-aaaf-ad7a0b16daba',
+    sameMediaID: true,
+  });
+  await page.keyboard.press('Escape');
+  await expect(inlinePhoto(page, 'photo-2')).toBeFocused();
 });
 
 test('a photo sent again is not confused with the earlier copy when it is confirmed', async ({ page }) => {
