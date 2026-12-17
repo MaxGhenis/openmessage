@@ -149,8 +149,9 @@ test('a message sent from one tab stays gone when another tab still shows it', a
 
 test('a retry survives another tab that finds the message already sent', async ({ page, context, request }) => {
   const text = unique('sent twice on purpose');
-  const threadID = await openThread(page);
+  await openThread(page);
   await queueFailedText(page, text);
+  const [{ id }] = await saved(page);
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
@@ -169,6 +170,7 @@ test('a retry survives another tab that finds the message already sent', async (
       sender_number: '+15551234567',
       timestamp_ms: Date.now(),
       status: 'OUTGOING_DELIVERED',
+      idempotency_key: id,
     },
   });
   await expect(bubble(other, text).locator('.msg-retry-send')).toHaveCount(0);
@@ -179,6 +181,7 @@ test('an in-flight retry survives another tab that finds the message already sen
   const text = unique('sent while retrying');
   const threadID = await openThread(page);
   await queueFailedText(page, text);
+  const [{ id }] = await saved(page);
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
@@ -201,6 +204,7 @@ test('an in-flight retry survives another tab that finds the message already sen
       sender_number: '+15551234567',
       timestamp_ms: Date.now(),
       status: 'OUTGOING_DELIVERED',
+      idempotency_key: id,
     },
   });
   await expect(bubble(other, text).locator('.msg-retry-send')).toHaveCount(0);
@@ -210,13 +214,14 @@ test('an in-flight retry survives another tab that finds the message already sen
   release();
   expect((await answered).ok()).toBe(true);
   await expect.poll(() => savedTexts(page)).toEqual([]);
-  await expect.poll(() => delivered(page, threadID, [text])).toEqual([2]);
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
 });
 
 test('an abandoned sending entry is removed once confirmed', async ({ page, context, request }) => {
   const text = unique('abandoned mid-send');
   await openThread(page);
   await queueFailedText(page, text);
+  const [{ id }] = await saved(page);
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
@@ -246,6 +251,7 @@ test('an abandoned sending entry is removed once confirmed', async ({ page, cont
       sender_number: '+15551234567',
       timestamp_ms: Date.now(),
       status: 'OUTGOING_DELIVERED',
+      idempotency_key: id,
     },
   });
   await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
@@ -261,6 +267,7 @@ test('a confirmed retry is removed after its sending tab closes even without a m
   const text = unique('confirmed then closed');
   await openThread(page);
   await queueFailedText(page, text);
+  const [{ id }] = await saved(page);
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
@@ -291,6 +298,7 @@ test('a confirmed retry is removed after its sending tab closes even without a m
       sender_number: '+15551234567',
       timestamp_ms: Date.now(),
       status: 'OUTGOING_DELIVERED',
+      idempotency_key: id,
     },
   });
   await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
@@ -319,7 +327,8 @@ test('one confirming fetch removes failed and abandoned retries while keeping a 
   await queueFailedText(page, texts[0]);
   await queueFailedText(page, texts[1]);
   await queueFailedText(page, texts[2]);
-  const [retriedItem] = await saved(page);
+  const savedItems = await saved(page);
+  const [retriedItem] = savedItems;
   const retriedID = retriedItem.id;
 
   const other = await context.newPage();
@@ -374,6 +383,7 @@ test('one confirming fetch removes failed and abandoned retries while keeping a 
         sender_number: '+15551234567',
         timestamp_ms: Date.now() + i,
         status: 'OUTGOING_DELIVERED',
+        idempotency_key: savedItems[i].id,
       },
     });
   }
@@ -394,7 +404,7 @@ test('one confirming fetch removes failed and abandoned retries while keeping a 
   releaseSend();
   expect((await answered).ok()).toBe(true);
   await expect.poll(() => savedTexts(page)).toEqual([]);
-  await expect.poll(() => delivered(page, threadID, texts)).toEqual([2, 1, 1]);
+  await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
 });
 
 test('a message that could not be stored is rolled back and keeps the composer text', async ({ page }) => {
@@ -698,4 +708,153 @@ test('a photo is saved in the browser once storage that would not open recovers'
   await goOnline(page);
   await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
   await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+});
+
+test('an earlier identical echo or unkeyed echo does not delete a held failed retry', async ({ page, request }) => {
+  const text = unique('identical text');
+  const threadID = await openThread(page);
+  await queueFailedText(page, text);
+  await page.route(SEND_TEXT, route => route.fulfill({ status: 500, json: { error: 'local persistence failed' } }));
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect(bubble(page, text)).toHaveCount(2);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(2);
+  await page.unroute(SEND_TEXT);
+  const [firstItem, secondItem] = await saved(page);
+  expect(firstItem.id).not.toBe(secondItem.id);
+  expect([firstItem.status, secondItem.status]).toEqual(['failed', 'failed']);
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: text,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+      idempotency_key: firstItem.id,
+    },
+  });
+  await request.post('/_e2e/messages', {
+    data: {
+      body: text,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now() + 5_000,
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+
+  await openThread(page);
+  await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([secondItem.id]);
+  const secondBubble = bubble(page, text).filter({ has: page.locator('.msg-retry-send') });
+  await expect(secondBubble).toHaveCount(1);
+  await expect(secondBubble.locator('.msg-retry-send')).toBeVisible();
+
+  await secondBubble.locator('.msg-retry-send').click();
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([3]);
+});
+
+test('a Google failure report on a keyed media send preserves the failed retry and stored attachment', async ({ page, request }) => {
+  const photo = newPhoto();
+  const threadID = await openThread(page);
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'failed-media.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(failedBubble).toHaveCount(1);
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  const [failedItem] = await saved(page);
+  expect(failedItem.type).toBe('media');
+  await expect.poll(() => storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  // Inject a server row with the SAME idempotency_key whose status is OUTGOING_FAILED:FAILURE_2.
+  // Neither the backend nor the frontend may count it as delivered.
+  await request.post('/_e2e/messages', {
+    data: {
+      body: '[Photo]',
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_FAILED:FAILURE_2',
+      idempotency_key: failedItem.id,
+      media_mime: 'image/png',
+      media_base64: photo.toString('base64'),
+    },
+  });
+
+  await openThread(page);
+  await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([failedItem.id]);
+  await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  // Verify the server API also omits idempotency_key on the OUTGOING_FAILED* row.
+  const msgsResp = await page.request.get(`/api/conversations/${encodeURIComponent(threadID)}/messages?limit=50`);
+  const failedServerMsgs = (await msgsResp.json()).filter(m => String(m.Status || '').toUpperCase().includes('FAILED'));
+  expect(failedServerMsgs.length).toBeGreaterThan(0);
+  expect(failedServerMsgs.every(m => !m.idempotency_key)).toBe(true);
+
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 202, json: { outbox_id: 'ob-media-retry', local_message_id: failedItem.id, state: 'queued', status: 'SUCCESS', success: true } }));
+  await failedBubble.locator('.msg-retry-send').click();
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => storedFiles(page)).toEqual([]);
+});
+
+test('an in-flight attachment retry keeps its stored bytes when another tab sees it confirmed', async ({ page, context, request }) => {
+  const photo = newPhoto();
+  await openThread(page);
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'inflight-media.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(failedBubble).toHaveCount(1);
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  const [{ id }] = await saved(page);
+
+  const other = await context.newPage();
+  await openThread(other);
+  await expect(other.locator('#messages-area .msg .msg-retry-send')).toBeVisible();
+
+  await page.route(/\/messages\?/, () => {});
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async route => {
+    await held;
+    await route.fulfill({ status: 202, json: { outbox_id: 'ob-inflight-media', local_message_id: id, state: 'queued', status: 'SUCCESS', success: true } });
+  });
+  const inFlight = page.waitForRequest(/\/api\/(send-media|v1\/outbox\/media)$/);
+  await failedBubble.locator('.msg-retry-send').click();
+  await inFlight;
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: '[Photo]',
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+      idempotency_key: id,
+    },
+  });
+  await expect(other.locator('#messages-area .msg .msg-retry-send')).toHaveCount(0);
+  expect(await savedStatuses(page)).toEqual(['sending']);
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
+  release();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => storedFiles(page)).toEqual([]);
 });

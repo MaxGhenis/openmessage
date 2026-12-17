@@ -707,6 +707,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderNumber     string `json:"sender_number"`
 			TimestampMS      int64  `json:"timestamp_ms"`
 			Status           string `json:"status"`
+			IdempotencyKey   string `json:"idempotency_key"`
 			HistorySync      bool   `json:"history_sync"`
 			MediaMime          string `json:"media_mime"`
 			MediaBase64        string `json:"media_base64"`
@@ -728,6 +729,22 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		msg.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+		if msg.IdempotencyKey != "" && msg.IsFromMe {
+			if claimed, _, claimErr := store.ClaimOutgoingSendKey(msg.IdempotencyKey, req.ConversationID); claimErr != nil {
+				http.Error(w, claimErr.Error(), http.StatusInternalServerError)
+				return
+			} else if claimed {
+				keyStatus := db.OutgoingSendStatusSent
+				if bridge.IsFailedSendStatus(msg.Status) {
+					keyStatus = db.OutgoingSendStatusFailed
+				}
+				if err := store.CompleteOutgoingSendKey(msg.IdempotencyKey, msg.MessageID, keyStatus); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
 		}
 		var v2Attachment *sqlite.MessageAttachment
 		if strings.TrimSpace(req.MediaMime) != "" {
@@ -1264,6 +1281,35 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 			return "", "", fmt.Errorf("mark synthetic attachment downloaded: %w", markErr)
 		}
 	}
+	if msg.IdempotencyKey != "" && msg.IsFromMe {
+		outboxRepo, outboxErr := sqlite.NewOutboxRepository(v2Store, time.Now)
+		if outboxErr != nil {
+			return "", "", fmt.Errorf("create outbox repository: %w", outboxErr)
+		}
+		kind := sqlite.OutboxKindText
+		op := "send_text"
+		if attachment != nil {
+			kind = sqlite.OutboxKindMedia
+			op = "send_media"
+		}
+		outboxState := sqlite.OutboxConfirmed
+		if bridge.IsFailedSendStatus(msg.Status) {
+			outboxState = sqlite.OutboxRejected
+		}
+		if err := outboxRepo.SeedOutboxOutcome(context.Background(), sqlite.NewOutboxItem{
+			OutboxID:           "e2e-outbox-" + messageID,
+			AccountID:          accountID,
+			ConversationID:     conversationID,
+			Kind:               kind,
+			IdempotencyKey:     msg.IdempotencyKey,
+			PayloadHash:        syntheticPayloadHash(msg, attachment),
+			Operation:          op,
+			LocalMessageID:     messageID,
+			TransportRequestID: "e2e-req-" + msg.IdempotencyKey,
+		}, outboxState, remoteMessageID, msg.TimestampMS); err != nil {
+			return "", "", err
+		}
+	}
 	if msg.TimestampMS > conversation.LastMessageAtMS {
 		if err := v2Store.BumpConversationRecency(conversationID, msg.TimestampMS); err != nil {
 			return "", "", err
@@ -1584,6 +1630,15 @@ func setConversationPlatform(store *db.Store, conversationID, platform string) e
 		}
 	}
 	return nil
+}
+
+func syntheticPayloadHash(msg *db.Message, attachment *sqlite.MessageAttachment) string {
+	if attachment == nil {
+		if hash, err := messaging.TextPayloadHash(msg.Body, msg.ReplyToID); err == nil && hash != "" {
+			return hash
+		}
+	}
+	return "e2e-" + msg.IdempotencyKey
 }
 
 func pagedMessageTimestamp(i int) int64 {

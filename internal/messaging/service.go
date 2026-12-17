@@ -1287,6 +1287,11 @@ func validateMarkReadCommand(cmd MarkReadCommand) error {
 	return nil
 }
 
+// TextPayloadHash returns the canonical idempotency payload hash for a text send.
+func TextPayloadHash(body, replyToMessageID string) (string, error) {
+	return textPayloadHash(body, replyToMessageID)
+}
+
 func textPayloadHash(body, replyToMessageID string) (string, error) {
 	payload, err := json.Marshal(struct {
 		Body             string `json:"body"`

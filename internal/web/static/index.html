@@ -12631,16 +12631,12 @@ html[data-theme="light"] .theme-icon-moon {
     };
   }
 
-  function queuedTextConfirmedByMessage(item, message) {
-    if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
-    if (!message.IsFromMe) return false;
+  function queuedSendConfirmedByMessage(item, message) {
+    if (!item || item.status !== 'failed' || !message || message._pendingSend) return false;
+    if (!message.IsFromMe || isFailedMessageStatus(message.Status)) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
-    if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
-    if (String(message.ReplyToID || '') !== String(item.reply_to_id || '')) return false;
-    if (String(message.Body || '').trim() !== String(item.body || '').trim()) return false;
-    const queuedAt = Number(item.timestamp_ms || 0);
-    const sentAt = Number(message.TimestampMS || 0);
-    return !queuedAt || !sentAt || sentAt >= queuedAt;
+    const messageKey = String(message.idempotency_key || '').trim();
+    return !!messageKey && messageKey === item.id;
   }
 
   const confirmedSendingQueuedSends = new Map(); // id -> sending_at
@@ -12676,12 +12672,16 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function pruneQueuedSendsConfirmedByMessages(messages, conversationID, lockState = null) {
-    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && message.IsFromMe);
+    const confirmedMessages = (messages || []).filter(message => message
+      && !message._pendingSend
+      && message.IsFromMe
+      && !isFailedMessageStatus(message.Status)
+      && String(message.idempotency_key || '').trim());
     const removed = [];
     if (confirmedMessages.length) {
       pendingSendQueue = pendingSendQueue.filter(item => {
         if (!item || item.conversation_id !== conversationID) return true;
-        if (!confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
+        if (!confirmedMessages.some(message => queuedSendConfirmedByMessage(item, message))) return true;
         removed.push(item.id);
         return false;
       });
@@ -12759,6 +12759,9 @@ html[data-theme="light"] .theme-icon-moon {
     const fetchedIDs = Array.isArray(fetchedMessages)
       ? new Set(fetchedMessages.map(message => String((message && message.MessageID) || '')))
       : null;
+    const fetchedKeys = Array.isArray(fetchedMessages)
+      ? new Set(fetchedMessages.map(message => String((message && message.idempotency_key) || '').trim()).filter(Boolean))
+      : null;
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item) {
         settlingQueuedSends.delete(id);
@@ -12769,6 +12772,7 @@ html[data-theme="light"] .theme-icon-moon {
         || entry.minFetchGeneration <= fetchGeneration
         || (fetchedIDs && entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID))
         || (fetchedIDs && fetchedIDs.has(id))
+        || (fetchedKeys && fetchedKeys.has(id))
       ) {
         deleteSettlingQueuedSend(id);
       }
@@ -12789,10 +12793,18 @@ html[data-theme="light"] .theme-icon-moon {
   function syncQueuedSendsForActiveConversation({stickToBottom = null} = {}) {
     if (!activeConvoId) return;
     const shouldStick = stickToBottom === null ? isThreadNearBottom() : !!stickToBottom;
+    const previousScrollTop = $messagesArea ? $messagesArea.scrollTop : 0;
+    const previousScrollHeight = $messagesArea ? $messagesArea.scrollHeight : 0;
+    const previousAnchor = !shouldStick ? captureThreadViewportAnchor(null, { preferConfirmed: true }) : null;
     loadedMessages = mergeQueuedSends(loadedMessages, activeConvoId);
     updateLoadedMessageBounds();
     lastThreadSignature = null;
-    renderLoadedMessages({stickToBottom: shouldStick});
+    renderLoadedMessages({
+      stickToBottom: shouldStick,
+      previousScrollTop,
+      previousScrollHeight,
+      preserveAnchor: previousAnchor,
+    });
   }
 
   function findQueuedSend(id) {
@@ -14181,21 +14193,26 @@ html[data-theme="light"] .theme-icon-moon {
     threadRenderWindowStart = maxThreadRenderWindowStart();
   }
 
-  function captureThreadViewportAnchor(excludeIDs = null) {
+  function captureThreadViewportAnchor(excludeIDs = null, { preferConfirmed = false } = {}) {
     if (!$messagesArea) return null;
     const containerRect = $messagesArea.getBoundingClientRect();
     const messages = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'));
+    let fallback = null;
     for (const el of messages) {
-      if (excludeIDs && excludeIDs.has(el.dataset.msgId || '')) continue;
+      const id = el.dataset.msgId || '';
+      if (excludeIDs && excludeIDs.has(id)) continue;
       const rect = el.getBoundingClientRect();
-      if (rect.bottom >= containerRect.top) {
-        return {
-          messageID: el.dataset.msgId || '',
-          offsetTop: rect.top - containerRect.top,
-        };
+      if (rect.bottom < containerRect.top) continue;
+      const anchor = {
+        messageID: id,
+        offsetTop: rect.top - containerRect.top,
+      };
+      if (!preferConfirmed || (!id.startsWith('tmp_') && !(el._renderedMessage && el._renderedMessage._pendingSend))) {
+        return anchor;
       }
+      if (!fallback) fallback = anchor;
     }
-    return null;
+    return fallback;
   }
 
   function restoreThreadViewportAnchor(anchor) {
@@ -14290,6 +14307,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (Boolean(a.Edited) !== Boolean(b.Edited)) return true;
       if (String(a.MediaID || '') !== String(b.MediaID || '')) return true;
       if (String(a.ReplyToID || '') !== String(b.ReplyToID || '')) return true;
+      if (String(a.idempotency_key || '') !== String(b.idempotency_key || '')) return true;
       const aReacts = Array.isArray(a.Reactions) ? a.Reactions.length : 0;
       const bReacts = Array.isArray(b.Reactions) ? b.Reactions.length : 0;
       if (aReacts !== bReacts) return true;
@@ -15741,9 +15759,13 @@ html[data-theme="light"] .theme-icon-moon {
     const trackPendingLoad = !older;
     const previousScrollTop = $messagesArea.scrollTop;
     const previousScrollHeight = $messagesArea.scrollHeight;
-    const previousAnchor = older ? captureThreadViewportAnchor() : null;
     const previousWindowStart = threadRenderWindowStart;
     const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
+    const previousAnchor = older
+      ? captureThreadViewportAnchor()
+      : (poll && !wasNearBottom && !pendingInitialThreadLoad && !pendingForceBottom)
+        ? captureThreadViewportAnchor(null, { preferConfirmed: true })
+        : null;
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;

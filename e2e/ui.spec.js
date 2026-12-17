@@ -5562,6 +5562,7 @@ test('an interrupted photo or GIF names the send it repeats', async ({ page }) =
 test('prunes a stale failed queued bubble when the retry is already sent', async ({ page, request }) => {
   const outbound = `Recovered retry ${Date.now()}`;
   const now = Date.now();
+  const staleID = `tmp_stale_${now}`;
 
   await request.post('/_e2e/messages', {
     data: {
@@ -5572,6 +5573,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
       sender_number: '+15551234567',
       timestamp_ms: now,
       status: 'OUTGOING_DELIVERED',
+      idempotency_key: staleID,
     },
   });
   const sarahConversationID = await page.evaluate(async () => {
@@ -5579,9 +5581,9 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
     const conversations = await response.json();
     return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
   });
-  await page.evaluate(({ body, timestamp, conversationID }) => {
+  await page.evaluate(({ body, timestamp, conversationID, id }) => {
     localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-      id: `tmp_stale_${timestamp}`,
+      id,
       conversation_id: conversationID,
       platform: 'sms',
       type: 'text',
@@ -5590,7 +5592,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
       status: 'failed',
       last_error: 'local persistence failed',
     }]));
-  }, { body: outbound, timestamp: now, conversationID: sarahConversationID });
+  }, { body: outbound, timestamp: now, conversationID: sarahConversationID, id: staleID });
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');
@@ -16300,4 +16302,97 @@ test('the viewer says why a video could not be converted', async ({ page }) => {
     await page.keyboard.press('Escape');
     await expect(viewer).toHaveCount(0);
   }
+});
+
+test('keeps older confirmed messages and preserves scroll position when a confirmed copy is dropped', async ({ page, request }) => {
+  await openConversation(page, 'Paged Thread');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+  const olderTarget = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' });
+  const anchorMsg = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 045' });
+
+  // Scroll up to load the older 50 messages (001..050), which are older than the latest 100-message page.
+  await page.evaluate(() => {
+    const area = document.querySelector('#messages-area');
+    area.scrollTop = 0;
+    area.dispatchEvent(new Event('scroll'));
+  });
+  await expect(olderTarget).toBeVisible();
+  await expect(anchorMsg).toBeVisible();
+
+  // Queue a failed copy positioned above the reader's scrolled-up viewport (near Paged message 020).
+  const olderAboveViewport = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 020' });
+  await expect(olderAboveViewport).toBeVisible();
+  const aboveTS = await olderAboveViewport.evaluate(el => Number(el._renderedMessage?.TimestampMS || 0));
+  expect(aboveTS).toBeGreaterThan(0);
+  const droppedID = `tmp_scroll_drop_${Date.now()}`;
+  const droppedText = `Scroll anchor drop ${Date.now()}`;
+  const pagedConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Paged Thread').ConversationID;
+  });
+  await page.evaluate(({ id, body, ts, convoID }) => {
+    const list = [{
+      id,
+      conversation_id: convoID,
+      platform: 'sms',
+      type: 'text',
+      body,
+      timestamp_ms: ts - 1000,
+      status: 'failed',
+      last_error: 'transient',
+    }];
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(list));
+  }, { id: droppedID, body: droppedText, ts: aboveTS, convoID: pagedConvoID });
+  await page.reload();
+  await openConversation(page, 'Paged Thread');
+  await page.evaluate(() => {
+    const area = document.querySelector('#messages-area');
+    area.scrollTop = 0;
+    area.dispatchEvent(new Event('scroll'));
+  });
+  await expect(olderTarget).toBeVisible();
+  const droppedBubble = page.locator('#messages-area .msg').filter({ hasText: droppedText });
+  await expect(droppedBubble).toHaveCount(1);
+
+  // Position viewport at Paged message 045 (with droppedBubble above it).
+  await anchorMsg.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  await page.waitForTimeout(100);
+  const before = await page.evaluate(() => {
+    const area = document.querySelector('#messages-area');
+    const anchor = Array.from(area.querySelectorAll('.msg')).find(el => el.textContent.includes('Paged message 045'));
+    return {
+      scrollTop: area.scrollTop,
+      anchorTop: anchor.getBoundingClientRect().top - area.getBoundingClientRect().top,
+    };
+  });
+  expect(before.scrollTop).toBeGreaterThan(0);
+
+  // Confirm the failed send on the latest page; the poll drops the failed copy
+  // while keeping older confirmed messages (Paged message 040) and preserving scroll.
+  await request.post('/_e2e/messages', {
+    data: {
+      body: droppedText,
+      conversation_id: 'conv-paged',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+      idempotency_key: droppedID,
+    },
+  });
+
+  await expect(droppedBubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(olderTarget).toHaveCount(1);
+  const after = await page.evaluate(() => {
+    const area = document.querySelector('#messages-area');
+    const anchor = Array.from(area.querySelectorAll('.msg')).find(el => el.textContent.includes('Paged message 045'));
+    return {
+      scrollTop: area.scrollTop,
+      anchorTop: anchor.getBoundingClientRect().top - area.getBoundingClientRect().top,
+    };
+  });
+  expect(Math.abs(after.anchorTop - before.anchorTop)).toBeLessThanOrEqual(10);
+  expect(Math.abs(after.scrollTop - before.scrollTop)).toBeGreaterThan(40);
 });
