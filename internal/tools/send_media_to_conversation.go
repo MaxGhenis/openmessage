@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -80,20 +79,12 @@ func sendMediaToConversationTool(v2Enabled ...bool) mcp.Tool {
 // mediaTargetConversation loads the conversation a media send targets from
 // the store whose IDs that send takes. Legacy sends, and v2 sends that mirror
 // legacy state, take legacy IDs. A v2-primary send takes v2 IDs, which the
-// legacy store doesn't hold. v2 reads also take a Google thread number as an
-// alias (issue #155), but the outbox refuses one, so only an exact ID counts.
+// legacy store doesn't hold; the outbox then checks the ID itself.
 func mediaTargetConversation(a *app.App, v2 *V2Dependencies, conversationID string) (*db.Conversation, error) {
 	if v2 == nil || !v2.V2Primary {
 		return a.Store.GetConversation(conversationID)
 	}
-	conv, err := v2read.New(v2.V2Store).GetConversation(conversationID)
-	if err != nil {
-		return nil, err
-	}
-	if conv == nil || conv.ConversationID != conversationID {
-		return nil, sql.ErrNoRows
-	}
-	return conv, nil
+	return v2read.New(v2.V2Store).GetConversation(conversationID)
 }
 
 // maxMediaUploadBytes bounds a single MCP media send. It mirrors the HTTP

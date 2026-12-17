@@ -38,12 +38,15 @@ const routeFixtureOwnerNumber = "+15550009999"
 // Google thread number the legacy store files them under; RemoteThreadID is
 // the number their v2 thread carries now. A phone change re-numbers Google
 // threads (issue #177), so the two can differ, and either may be empty.
+// NamelessInV2 leaves the v2 thread with the number only, as for someone
+// missing from the phone's contacts, so only the legacy store knows the name.
 type routeFixturePerson struct {
 	Name           string
 	Number         string
 	LegacyThreadID string
 	RemoteThreadID string
 	InAddressBook  bool
+	NamelessInV2   bool
 }
 
 // seedRouteFixture writes people into the legacy store and the v2 store and
@@ -101,9 +104,13 @@ func seedRouteFixture(t *testing.T, legacy *db.Store, store *sqlite.Store, peopl
 			continue
 		}
 		identityID := "identity-" + strings.ReplaceAll(strings.ToLower(person.Name), " ", "-")
+		displayName := person.Name
+		if person.NamelessInV2 {
+			displayName = ""
+		}
 		if err := store.UpsertIdentity(sqlite.Identity{
 			IdentityID: identityID, AccountID: routeFixtureAccount, Kind: sqlite.IdentityKind("e164"),
-			CanonicalValue: person.Number, RawValue: person.Number, DisplayName: person.Name,
+			CanonicalValue: person.Number, RawValue: person.Number, DisplayName: displayName,
 			MetadataJSON: "{}", CreatedAtMS: now, UpdatedAtMS: now,
 		}); err != nil {
 			t.Fatalf("UpsertIdentity(%s): %v", identityID, err)
@@ -309,6 +316,30 @@ func TestResolveContactRoutesNeverRoutesByAReusedGoogleThreadNumber(t *testing.T
 	}
 	if requests := h.sender.snapshotRequests(); len(requests) != 1 || requests[0].Conversation.RemoteID != "3100" {
 		t.Fatalf("text requests = %+v, want one text to Alice's thread 3100", requests)
+	}
+}
+
+// A person missing from the address book and named in no v2 thread is still
+// named in their legacy thread. The tool reads their number there and finds
+// their v2 thread by it, so the route is one the outbox accepts, not the
+// legacy thread number.
+func TestResolveContactRoutesFindsAPersonNamedOnlyInALegacyThread(t *testing.T) {
+	h := newV2ToolHarness(t)
+	threads := seedRouteFixture(t, h.app.Store, h.deps.V2Store, []routeFixturePerson{
+		{Name: "Carol Example", Number: "+15555550177", LegacyThreadID: "3101", RemoteThreadID: "3102", NamelessInV2: true},
+		{Name: "Bob Example", Number: "+15555550199", RemoteThreadID: "3101"},
+	})
+	tools := routeTools(h.app, v2PrimaryClientOptions(t, h))
+
+	match := onlyRouteMatch(t, callRouteTool(t, h.ctx, tools, "resolve_contact_routes", map[string]any{"query": "Carol"}))
+	if match.PreferredReplyConversationID != threads["Carol Example"] {
+		t.Fatalf("preferred_reply_conversation_id = %q, want Carol's v2 thread %q (Bob's is %q)",
+			match.PreferredReplyConversationID, threads["Carol Example"], threads["Bob Example"])
+	}
+	for _, route := range match.Routes {
+		if route.Conversation.ConversationID != threads["Carol Example"] {
+			t.Fatalf("routes = %+v, want only Carol's thread", match.Routes)
+		}
 	}
 }
 
