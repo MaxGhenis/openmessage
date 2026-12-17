@@ -2616,6 +2616,20 @@ test('compose and reaction emoji pickers search, roll up, and long-press person-
   await expect(page.locator('#compose-input')).toHaveValue('🤦🤦‍♂️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♂️');
 
+  // Hold-and-drag onto a variant highlights it and selects on release.
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(composeVariantPop).toHaveClass(/show/);
+  const womanBox = await composeVariantPop.locator('button[data-emoji="🤦‍♀️"]').boundingBox();
+  expect(womanBox).not.toBeNull();
+  await page.mouse.move(womanBox.x + womanBox.width / 2, womanBox.y + womanBox.height / 2, { steps: 5 });
+  await expect(composeVariantPop.locator('button[data-emoji="🤦‍♀️"]')).toHaveClass(/drag-hover/);
+  await page.mouse.up();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦‍♂️🤦‍♀️');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
+
   await composeSearch.fill('idk');
   await expect(page.locator('#compose-emoji-grid button[data-base="🤷"]')).toBeVisible();
   await composeSearch.fill('sorry');

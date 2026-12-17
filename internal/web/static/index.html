@@ -2146,6 +2146,7 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 10px;
   box-shadow: var(--shadow-soft);
+  touch-action: none;
 }
 .emoji-variant-popover.show {
   display: flex;
@@ -2165,8 +2166,12 @@ html, body {
   line-height: 1;
 }
 .emoji-variant-popover button:hover,
-.emoji-variant-popover button.active {
+.emoji-variant-popover button.active,
+.emoji-variant-popover button.drag-hover {
   background: var(--accent-dim);
+}
+.emoji-variant-popover button.drag-hover {
+  transform: scale(1.15);
 }
 .emoji-full-panel .emoji-grid button:hover {
   background: var(--accent-dim);
@@ -14040,19 +14045,42 @@ body.sidebar-resizing {
     let startX = 0;
     let startY = 0;
     let suppressClickUntil = 0;
+    let dragSelectArmed = false;
+    let dragBaseEmoji = '';
+    let dragOriginX = 0;
+    let dragOriginY = 0;
+    let hasMovedDuringDrag = false;
     const clearLongPress = () => {
       if (longPressTimer) {
         clearTimeout(longPressTimer);
         longPressTimer = null;
       }
     };
+    const clearDragHover = () => {
+      const pop = panel.querySelector(':scope > .emoji-variant-popover');
+      if (pop) {
+        pop.querySelectorAll('button.drag-hover').forEach((b) => b.classList.remove('drag-hover'));
+      }
+    };
+    const hitVariantButton = (clientX, clientY) => {
+      const pop = panel.querySelector(':scope > .emoji-variant-popover.show');
+      if (!pop) return null;
+      const el = document.elementFromPoint(clientX, clientY);
+      const vBtn = el && el.closest ? el.closest('.emoji-variant-popover button') : null;
+      return vBtn && pop.contains(vBtn) ? vBtn : null;
+    };
     const grid = panel.querySelector('.emoji-grid');
     if (grid) {
       grid.addEventListener('scroll', () => {
         clearLongPress();
+        dragSelectArmed = false;
+        clearDragHover();
         closeAllEmojiVariantPopovers();
       }, { passive: true });
     }
+    panel.addEventListener('touchmove', (e) => {
+      if (dragSelectArmed) e.preventDefault();
+    }, { passive: false });
     if (isCompose) {
       panel.addEventListener('touchstart', (e) => {
         if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover button')) {
@@ -14073,6 +14101,8 @@ body.sidebar-resizing {
       }
       const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
       clearLongPress();
+      dragSelectArmed = false;
+      clearDragHover();
       if (!btn) {
         closeAllEmojiVariantPopovers();
         return;
@@ -14083,24 +14113,62 @@ body.sidebar-resizing {
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
         suppressClickUntil = Date.now() + 500;
+        dragSelectArmed = true;
+        dragBaseEmoji = btn.dataset.base || btn.dataset.emoji || '';
+        dragOriginX = startX;
+        dragOriginY = startY;
+        hasMovedDuringDrag = false;
         if (isCompose) setComposeEmojiPointerGuard(false);
         openEmojiVariantPopover(panel, btn, onSelect);
       }, 400);
     });
     panel.addEventListener('pointermove', (e) => {
-      if (!longPressTimer) return;
-      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
+      if (longPressTimer && Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
         clearLongPress();
       }
+      if (!dragSelectArmed) return;
+      if (Math.hypot(e.clientX - dragOriginX, e.clientY - dragOriginY) > 4) {
+        hasMovedDuringDrag = true;
+      }
+      clearDragHover();
+      const vBtn = hitVariantButton(e.clientX, e.clientY);
+      if (vBtn) vBtn.classList.add('drag-hover');
     });
-    panel.addEventListener('pointerup', clearLongPress);
-    panel.addEventListener('pointercancel', clearLongPress);
+    panel.addEventListener('pointerup', (e) => {
+      clearLongPress();
+      if (!dragSelectArmed) return;
+      const wasMoved = hasMovedDuringDrag;
+      const baseEmoji = dragBaseEmoji;
+      dragSelectArmed = false;
+      hasMovedDuringDrag = false;
+      const vBtn = wasMoved ? hitVariantButton(e.clientX, e.clientY) : null;
+      clearDragHover();
+      if (vBtn) {
+        suppressClickUntil = Date.now() + 500;
+        const chosen = vBtn.dataset.emoji;
+        const pop = panel.querySelector(':scope > .emoji-variant-popover');
+        if (pop) pop.classList.remove('show');
+        if (isCompose) setComposeEmojiPointerGuard(false);
+        if (chosen) {
+          setPreferredEmojiVariant(baseEmoji, chosen);
+          onSelect(chosen);
+        }
+      }
+    });
+    panel.addEventListener('pointercancel', () => {
+      clearLongPress();
+      dragSelectArmed = false;
+      hasMovedDuringDrag = false;
+      clearDragHover();
+    });
     panel.addEventListener('contextmenu', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
       if (!btn) return;
       e.preventDefault();
       e.stopPropagation();
       clearLongPress();
+      dragSelectArmed = false;
+      clearDragHover();
       openEmojiVariantPopover(panel, btn, onSelect);
     });
     panel.addEventListener('click', (e) => {
