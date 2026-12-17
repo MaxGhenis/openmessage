@@ -2875,7 +2875,8 @@ test('forwards text and media messages', async ({ page }) => {
 test('does not offer to forward the placeholder of a missing attachment', async ({ page }) => {
   const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
   const now = Date.now();
-  const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]'];
+  const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]',
+    '[Document]', '[Album]', '[View-once message]', '[Sticker pack]', '[Sticker pack: Cats]'];
   await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
     json: bodies.map((Body, i) => ({
       ConversationID: conversationID, MessageID: `placeholder-${i}`, TimestampMS: now - i * 1000,
@@ -2895,6 +2896,31 @@ test('does not offer to forward the placeholder of a missing attachment', async 
   await page.keyboard.press('Escape');
   await page.locator('#messages-area .msg[data-msg-id="placeholder-0"]').click({ button: 'right' });
   await expect(forward).toBeEnabled();
+});
+
+test('forwards a file without its placeholder text', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: [{
+      ConversationID: conversationID, MessageID: 'bare-pdf', TimestampMS: Date.now(), Body: '[Document]',
+      IsFromMe: false, Status: 'received', MediaID: 'bare-pdf', MimeType: 'application/pdf', SourcePlatform: 'whatsapp',
+    }],
+  }));
+  await page.route('**/api/media/bare-pdf', route => route.fulfill({ contentType: 'application/pdf', body: '%PDF-1.4' }));
+  await openConversation(page, 'Marcus Johnson');
+  const message = page.locator('#messages-area .msg[data-msg-id="bare-pdf"]');
+  await expect(message).toContainText('PDF document');
+  await expect(message).not.toContainText('[Document]');
+  await message.hover();
+  await message.locator('.action-forward').click();
+  await expect(page.locator('#forward-preview')).toHaveText('Attachment');
+  await page.locator('#forward-search').fill('Taylor');
+  const sent = page.waitForRequest('**/api/v1/outbox/media');
+  await page.locator('#forward-list .forward-target').filter({ hasText: 'Taylor Price' }).click();
+  const form = (await sent).postDataBuffer().toString('latin1');
+  expect(form).toContain('name="caption"');
+  expect(form).not.toContain('[Document]');
+  await expect(page.locator('#thread-feedback')).toContainText('Forwarded to Taylor Price.');
 });
 
 test('sends a message through the compose box', async ({ page }) => {

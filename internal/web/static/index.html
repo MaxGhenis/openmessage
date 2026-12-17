@@ -8599,7 +8599,9 @@ body.sidebar-resizing {
     return false;
   }
 
+  // The text the app stores for an attachment that came without words.
   function isGenericMediaBody(body) {
+    const text = String(body || '').trim();
     return [
       '[Photo]',
       '[Video]',
@@ -8607,8 +8609,12 @@ body.sidebar-resizing {
       '[Audio]',
       '[Voice note]',
       '[Sticker]',
+      '[Sticker pack]',
+      '[Document]',
+      '[Album]',
+      '[View-once message]',
       '[Attachment]',
-    ].includes(String(body || '').trim());
+    ].includes(text) || /^\[Sticker pack: .+\]$/.test(text);
   }
 
   function forwardableBody(message) {
