@@ -6215,6 +6215,22 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toContainText('unavailable');
   await expect(card).toContainText('Ask the sender to send it again.');
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
+  // The whole explanation shows: it wraps onto more lines inside the card,
+  // with nothing cut off or running past the card's edge.
+  const explanation = await card.locator('.msg-attachment-meta').evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const lines = [...range.getClientRects()];
+    const cardBox = el.closest('.msg-attachment-card').getBoundingClientRect();
+    return {
+      clipped: el.scrollWidth > el.clientWidth + 1,
+      lines: new Set(lines.map(rect => Math.round(rect.top))).size,
+      pastCard: lines.some(rect => rect.right > cardBox.right + 0.5 || rect.left < cardBox.left - 0.5),
+    };
+  });
+  expect(explanation.clipped).toBe(false);
+  expect(explanation.pastCard).toBe(false);
+  expect(explanation.lines).toBeGreaterThan(1);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
 
