@@ -10409,6 +10409,10 @@ body.sidebar-resizing {
     return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
+  function isNarrowLayout() {
+    return window.matchMedia('(max-width: 768px)').matches;
+  }
+
   function conversationIDFromURL() {
     try {
       return new URLSearchParams(window.location.search).get(URL_CONVERSATION_KEY) || '';
@@ -10417,7 +10421,7 @@ body.sidebar-resizing {
     }
   }
 
-  function syncConversationURL(conversationID) {
+  function syncConversationURL(conversationID, { push = false } = {}) {
     try {
       const url = new URL(window.location.href);
       if (conversationID) {
@@ -10425,7 +10429,14 @@ body.sidebar-resizing {
       } else {
         url.searchParams.delete(URL_CONVERSATION_KEY);
       }
-      window.history.replaceState(null, '', url.toString());
+      const nextState = conversationID && (push || window.history.state?.openmessageThread)
+        ? { openmessageThread: true, conversationId: conversationID }
+        : null;
+      if (push) {
+        window.history.pushState(nextState, '', url.toString());
+      } else {
+        window.history.replaceState(nextState, '', url.toString());
+      }
     } catch {}
   }
 
@@ -13312,7 +13323,7 @@ body.sidebar-resizing {
   }
 
   // ─── Select Conversation ───
-  async function selectConversation(convo) {
+  async function selectConversation(convo, { fromPopState = false } = {}) {
     // A menu or route button may still hold a conversation from before a list refresh.
     convo = allConversations.find(c => c.ConversationID === convo.ConversationID) || convo;
     const previousConvoId = activeConvoId;
@@ -13335,7 +13346,16 @@ body.sidebar-resizing {
     activeConversation = convo;
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
-    syncConversationURL(convo.ConversationID);
+    if (!fromPopState) {
+      const entry = window.history.state;
+      const sameThread = entry?.openmessageThread && entry.conversationId === convo.ConversationID;
+      const push = !previousConvoId && isNarrowLayout() && !sameThread;
+      if (push && conversationIDFromURL()) {
+        // Leave the list behind the new thread, even if the original link didn't resolve.
+        syncConversationURL('');
+      }
+      syncConversationURL(convo.ConversationID, { push });
+    }
 
     // Mark as read
     if (convo.UnreadCount > 0) {
@@ -19468,7 +19488,7 @@ body.sidebar-resizing {
       // but not in the narrow single-pane layout, where the right landing
       // surface is the list itself, not a thread with the list hidden
       // behind it.
-      const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
+      const narrowLayout = isNarrowLayout();
       if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
         const first = document.querySelector('.convo-item');
         if (first) first.click();
@@ -21048,7 +21068,7 @@ body.sidebar-resizing {
   }
 
   // Helper: deselect current conversation and return to empty state
-  function deselectConversation() {
+  function deselectConversation({ fromPopState = false } = {}) {
     const activeFullscreen = document.querySelector('.msg-image-fullscreen');
     if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
@@ -21067,7 +21087,13 @@ body.sidebar-resizing {
     if ($scheduledStrip) $scheduledStrip.innerHTML = '';
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
-    syncConversationURL('');
+    if (!fromPopState) {
+      if (window.history.state?.openmessageThread) {
+        window.history.back();
+      } else {
+        syncConversationURL('');
+      }
+    }
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
@@ -21594,6 +21620,27 @@ body.sidebar-resizing {
   if ($emptyStateCta) $emptyStateCta.addEventListener('click', () => {
     handleLaunchAction($emptyStateCta.dataset.action).catch(err => showThreadFeedback(err.message || 'Action failed'));
   });
+  window.addEventListener('popstate', () => {
+    const targetId = conversationIDFromURL();
+    if (!targetId) {
+      pendingDeepLinkConversationID = '';
+      closeContextMenu();
+      if ($forwardOverlay && !$forwardOverlay.hidden && !forwarding) closeForwardDialog();
+      if (activeConvoId) {
+        deselectConversation({ fromPopState: true });
+      }
+      return;
+    }
+    if (targetId !== activeConvoId) {
+      const targetConvo = conversationByID(targetId);
+      if (targetConvo) {
+        selectConversation(targetConvo, { fromPopState: true }).catch(err => {
+          console.error('Failed to restore conversation from history:', err);
+        });
+      }
+    }
+  });
+
   document.getElementById('chat-back-btn').addEventListener('click', () => {
     deselectConversation();
   });

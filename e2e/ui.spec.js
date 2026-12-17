@@ -6190,6 +6190,140 @@ test('narrow viewport uses single-pane flow with back button', async ({ page }) 
   await expect(page.locator('.sidebar')).toBeVisible();
 });
 
+test.describe('narrow viewport', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  async function backToList(page) {
+    await page.goBack();
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+  }
+
+  async function expectThread(page, name) {
+    await expect(page.locator('.sidebar')).toBeHidden();
+    await expect(page.locator('#chat-header')).toBeVisible();
+    await expect(page.locator('#chat-header-name')).toHaveText(name);
+  }
+
+  test('browser back returns from conversation to list and forward reopens it', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await expectThread(page, 'Sarah Chen');
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeTruthy();
+    const threadURL = page.url();
+    await backToList(page);
+    await page.goForward();
+    await expectThread(page, 'Sarah Chen');
+    await expect(page).toHaveURL(threadURL);
+  });
+
+  test("the app's back button steps back in history, so browser forward reopens the conversation", async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await page.locator('#chat-back-btn').click();
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+    await page.goForward();
+    await expectThread(page, 'Sarah Chen');
+  });
+
+  test('browser back from a fresh deep link shows the list in the same document', async ({ page }) => {
+    const sarahID = await conversationIDNamed(page, 'Sarah Chen');
+    // The shared beforeEach has already visited / on the fixture page.
+    const fresh = await page.context().newPage();
+    await fresh.goto(`/?conversation=${encodeURIComponent(sarahID)}`);
+    await expectThread(fresh, 'Sarah Chen');
+    await fresh.evaluate(() => { window.__marker = 1; });
+    await backToList(fresh);
+    expect(await fresh.evaluate(() => window.__marker)).toBe(1);
+    await fresh.close();
+  });
+
+  test('one browser back after reloading a conversation shows the list', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    const entries = await page.evaluate(() => window.history.length);
+    await page.reload();
+    await expectThread(page, 'Sarah Chen');
+    expect(await page.evaluate(() => window.history.length)).toBe(entries);
+    await backToList(page);
+  });
+
+  test('browser forward reopens a conversation found only by search', async ({ page }) => {
+    await page.route('**/api/search?*', route => route.fulfill({
+      json: [{ ConversationID: 'search-only', Name: 'Search Only' }],
+    }));
+    await page.route('**/api/conversations/search-only/messages?*', route => route.fulfill({ json: [] }));
+    await page.locator('#search-input').fill('Search Only');
+    await openConversation(page, 'Search Only');
+    await backToList(page);
+    await expect(page.locator('#conversation-list')).toContainText('Search Only');
+    await page.goForward();
+    await expectThread(page, 'Search Only');
+  });
+
+  test('browser back clears an unresolved deep link after opening a conversation', async ({ page }) => {
+    await page.goto('/?conversation=missing');
+    await openConversation(page, 'Sarah Chen');
+    await backToList(page);
+  });
+
+  test('a conversation that was not found does not open by itself after going back to the list', async ({ page, request }) => {
+    const listed = { ConversationID: 'search-only', Name: 'Search Only', LastMessageTS: Date.now() };
+    const refreshList = async body => {
+      await request.post('/_e2e/messages', {
+        data: { body, conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+      });
+      await expect(page.locator('#conversation-list')).toContainText(body);
+    };
+    await page.route('**/api/search?*', route => route.fulfill({ json: [listed] }));
+    await page.route('**/api/conversations/search-only/messages?*', route => route.fulfill({ json: [] }));
+    await page.locator('#search-input').fill('Search Only');
+    await openConversation(page, 'Search Only');
+    await backToList(page);
+    await page.locator('#search-input').fill('');
+    await expect(page.locator('#conversation-list')).toContainText('Sarah Chen');
+
+    // Forward can't find it now. Going back must forget it.
+    await page.goForward();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBe('search-only');
+    await refreshList(`Not found ${Date.now()}`);
+    await backToList(page);
+    await page.route('**/api/conversations?limit=200', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: [...await response.json(), listed] });
+    });
+    await refreshList(`Listed now ${Date.now()}`);
+    await expect(page.locator('#conversation-list')).toContainText('Search Only');
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+  });
+
+  test('browser back closes the header notification menu', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await page.locator('#chat-header-notification-btn').click();
+    await expect(page.locator('#context-menu')).toBeVisible();
+    await backToList(page);
+    await expect(page.locator('#context-menu')).toBeHidden();
+  });
+
+  test('browser back closes the idle Forward dialog', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg.received').filter({ hasText: 'Hey! Are you free for dinner tonight?' }).first();
+    await message.click({ button: 'right' });
+    await page.locator('#context-menu [data-action="forward-message"]').click();
+    await expect(page.locator('#forward-overlay')).toBeVisible();
+    await backToList(page);
+    await expect(page.locator('#forward-overlay')).toBeHidden();
+  });
+});
+
+test('a desktop adds no history entries when conversations open', async ({ page }) => {
+  const entries = await page.evaluate(() => window.history.length);
+  await openConversation(page, 'Sarah Chen');
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  expect(await page.evaluate(() => window.history.length)).toBe(entries);
+});
+
 test('service worker keeps APIs network-only and serves the shell offline', async ({ browser, baseURL }) => {
   const context = await browser.newContext({ baseURL, serviceWorkers: 'allow' });
   const page = await context.newPage();
