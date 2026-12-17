@@ -8614,7 +8614,7 @@ body.sidebar-resizing {
       '[Album]',
       '[View-once message]',
       '[Attachment]',
-    ].includes(text) || /^\[Sticker pack: .+\]$/.test(text);
+    ].includes(text) || /^\[Sticker pack: .+\]$/s.test(text);
   }
 
   function forwardableBody(message) {

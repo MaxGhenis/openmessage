@@ -2876,7 +2876,7 @@ test('does not offer to forward the placeholder of a missing attachment', async 
   const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
   const now = Date.now();
   const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]',
-    '[Document]', '[Album]', '[View-once message]', '[Sticker pack]', '[Sticker pack: Cats]'];
+    '[Document]', '[Album]', '[View-once message]', '[Sticker pack]', '[Sticker pack: Cats]', '[Sticker pack: Cats\nDogs]'];
   await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
     json: bodies.map((Body, i) => ({
       ConversationID: conversationID, MessageID: `placeholder-${i}`, TimestampMS: now - i * 1000,
@@ -2887,7 +2887,8 @@ test('does not offer to forward the placeholder of a missing attachment', async 
   await expect(page.locator('#messages-area .msg')).toHaveCount(bodies.length);
   for (const [i, body] of bodies.entries()) {
     const message = page.locator(`#messages-area .msg[data-msg-id="placeholder-${i}"]`);
-    await expect(message).toContainText(body);
+    // A line break shows as <br>, so look for the first line only.
+    await expect(message).toContainText(body.split('\n')[0]);
     await expect(message.locator('.action-forward')).toBeEnabled({ enabled: i === 0 });
   }
   const forward = page.locator('#context-menu [data-action="forward-message"]');
@@ -2908,6 +2909,8 @@ test('forwards a file without its placeholder text', async ({ page }) => {
   }));
   await page.route('**/api/media/bare-pdf', route => route.fulfill({ contentType: 'application/pdf', body: '%PDF-1.4' }));
   await openConversation(page, 'Marcus Johnson');
+  // Forward offers Signal chats and uses the outbox only once the status has loaded.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
   const message = page.locator('#messages-area .msg[data-msg-id="bare-pdf"]');
   await expect(message).toContainText('PDF document');
   await expect(message).not.toContainText('[Document]');
