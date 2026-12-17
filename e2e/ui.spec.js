@@ -3405,48 +3405,138 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .toBe(0);
 });
 
-test('retries a session-expired Google send when status stays connected after fast repair', async ({ page }) => {
-  const outbound = `Fast repair retry ${Date.now()}`;
-  let sendRequests = 0;
+// Google can refresh its session faster than the page checks its status, so
+// the page may never see it drop. The failed send says Google was down, so the
+// next status that says it is connected wakes the message, as a reconnect the
+// page saw would. Until then it waits for that status, not a clock.
+// Google's status as the page sees it, on its connection number `generation`.
+const legacyStatusOnConnection = (generation, state = 'online') => ({
+  v2_primary: false,
+  connected: true,
+  google: {
+    connected: true, paired: true, needs_pairing: false, needs_repair: false,
+    supervisor: { state, generation },
+  },
+  whatsapp: { connected: true, paired: true },
+  signal: { connected: false, paired: true },
+});
 
-  await page.route('**/api/status', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      v2_primary: true,
-      connected: true,
-      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
-      whatsapp: { connected: true, paired: true },
-      signal: { connected: true, paired: true },
-      backfill: { running: false },
-    }),
-  }));
-  await page.route('**/api/v1/outbox/messages', route => {
-    sendRequests += 1;
-    if (sendRequests === 1) {
-      return route.fulfill({
-        status: 502,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.' }),
-      });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: 'e2e-fast-repair-outbox', local_message_id: 'e2e-fast-repair-message', state: 'queued', deduplicated: false }),
-    });
+const sessionExpired = {
+  status: 502,
+  json: { error: 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.' },
+};
+
+test('a send that failed while Google reconnected unseen goes once per reconnect', async ({ page }) => {
+  const outbound = `Unseen reconnect ${Date.now()}`;
+  const keys = [];
+  let generation = 1;
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(generation) }));
+  await page.route('**/api/send', route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    return route.fulfill(keys.length <= 2
+      ? sessionExpired
+      : { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-unseen-reconnect' } });
   });
+  const applyStatus = () => page.evaluate(
+    status => window.__openMessageTestHooks.applyAppStatus(status),
+    legacyStatusOnConnection(generation),
+  );
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
 
   await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
   await openConversation(page, 'Sarah Chen');
   await page.locator('#compose-input').fill(outbound);
   await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+  const id = (await stored())[0].id;
+  expect(id).toBeTruthy();
 
-  await expect.poll(() => sendRequests).toBe(1);
-  await expect.poll(() => sendRequests, { timeout: 5000 }).toBe(2);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
-    .toBe(0);
+  // It waits, queued rather than failed.
+  await page.waitForTimeout(3_000);
+  expect(keys.length).toBe(1);
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+
+  // The page applies Google's status again with every WhatsApp, Signal or
+  // backfill status. Google hasn't reconnected, so nothing goes.
+  await applyStatus();
+  await page.waitForTimeout(500);
+  expect(keys.length).toBe(1);
+
+  // A new connection is numbered while it is still connecting, and a status
+  // can still say connected from the old one. Nothing goes yet.
+  await page.evaluate(
+    status => window.__openMessageTestHooks.applyAppStatus(status),
+    legacyStatusOnConnection(2, 'connecting'),
+  );
+  await page.waitForTimeout(500);
+  expect(keys.length).toBe(1);
+
+  // Google reconnects without the page seeing it go down. The text goes once,
+  // fails again, and waits for the next reconnect.
+  generation = 2;
+  await applyStatus();
+  await expect.poll(() => keys.length).toBe(2);
+  await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+  await applyStatus();
+  await page.waitForTimeout(500);
+  expect(keys.length).toBe(2);
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+
+  // The next reconnect sends it, with the queue's own key each time.
+  generation = 3;
+  await applyStatus();
+  await expect.poll(() => keys.length).toBe(3);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual([id, id, id]);
+
+  // A later status starts nothing new.
+  await applyStatus();
+  await page.waitForTimeout(500);
+  expect(keys.length).toBe(3);
+});
+
+test('a send that fails after Google already reconnected goes again at once', async ({ page }) => {
+  const outbound = `Reconnect during send ${Date.now()}`;
+  const keys = [];
+  let generation = 1;
+  let releaseFirstSend;
+  const firstSendHeld = new Promise(resolve => { releaseFirstSend = resolve; });
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(generation) }));
+  await page.route('**/api/send', async route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    if (keys.length === 1) {
+      await firstSendHeld;
+      return route.fulfill(sessionExpired);
+    }
+    return route.fulfill({ status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-reconnect-during-send' } });
+  });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  const id = (await stored())[0].id;
+  expect(id).toBeTruthy();
+
+  // Google reconnects while the send is out, and the send then fails with
+  // the error from the old connection. No status follows.
+  generation = 2;
+  await page.evaluate(
+    status => window.__openMessageTestHooks.applyAppStatus(status),
+    legacyStatusOnConnection(generation),
+  );
+  releaseFirstSend();
+  await expect.poll(() => keys.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual([id, id]);
 });
 
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
