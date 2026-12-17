@@ -1274,7 +1274,6 @@ html, body {
   animation: msgIn 0.25s ease-out;
   position: relative;
   overflow: visible;
-  overflow-wrap: anywhere;
 }
 
 @keyframes msgIn {
@@ -1473,6 +1472,7 @@ html, body {
 .msg-document-preview .msg-pdf-preview {
   display: block;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   border: 0;
   background: var(--bg-surface);
@@ -1483,6 +1483,7 @@ html, body {
   align-items: center;
   justify-content: center;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   padding: 16px;
   color: var(--text-muted);
@@ -1497,6 +1498,7 @@ html, body {
   align-items: center;
   gap: 10px;
   width: min(320px, 68vw);
+  max-width: 100%;
   padding: 10px 12px;
   margin: 4px 0;
   border: 1px solid var(--border);
@@ -2057,7 +2059,6 @@ html, body {
   z-index: 31;
   width: min(320px, calc(100vw - 32px));
   max-height: 360px;
-  overflow-wrap: normal;
 }
 .emoji-full-panel.show { display: flex; }
 .msg.sent .emoji-full-panel { right: 0; }
@@ -2111,7 +2112,6 @@ html, body {
   border-radius: 6px;
   line-height: 1;
   text-align: center;
-  white-space: nowrap;
   overflow: hidden;
 }
 .emoji-full-panel .emoji-grid button:hover {
@@ -2158,8 +2158,12 @@ html, body {
   background: rgba(232, 164, 74, 0.14);
 }
 
+/* A quote keeps its sender to one line; only the quoted text wraps. */
 .msg-reply-preview .reply-author {
   display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--accent);

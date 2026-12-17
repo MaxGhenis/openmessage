@@ -4745,6 +4745,35 @@ test('renders a sent PDF attachment as an openable file card', async ({ page }) 
   await expect(card).toHaveAttribute('href', /\/api\/media\//);
 });
 
+test('a PDF preview and its card fit inside the bubble in a 780px window', async ({ page }) => {
+  await page.setViewportSize({ width: 780, height: 800 });
+  const jordanRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  }).first();
+
+  await jordanRow.click();
+  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('WhatsApp');
+  await page.locator('#file-input').setInputFiles({
+    name: 'narrow.pdf',
+    mimeType: 'application/pdf',
+    buffer: Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+  const preview = page.locator('#messages-area .msg').last().locator('.msg-document-preview');
+  await expect(preview.locator('iframe.msg-pdf-preview')).toBeVisible();
+  await expect(preview.locator('.msg-attachment-card')).toBeVisible();
+  const overflow = await preview.evaluate((el) => {
+    const inner = el.clientWidth;
+    return [...el.querySelectorAll('iframe.msg-pdf-preview, .msg-attachment-card')]
+      .map(node => node.getBoundingClientRect().width - inner);
+  });
+  expect(overflow).toHaveLength(2);
+  for (const over of overflow) expect(over).toBeLessThanOrEqual(0.5);
+});
+
 test('sends a WhatsApp voice note attachment through the compose box', async ({ page }) => {
   const jordanRow = page.locator('#conversation-list > .convo-item').filter({
     has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
@@ -7498,6 +7527,99 @@ test('escapes crafted ReplyToID without executing JS when clicking reply preview
 
   const xssTriggered = await page.evaluate(() => Boolean(window.__replyXssTriggered));
   expect(xssTriggered).toBe(false);
+});
+
+test('at 320px a reply quote wraps inside its bubble, keeps its sender to one line, and a reaction count stays whole', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(page.locator('#messages-area')).toBeVisible();
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const stamp = Date.now();
+  const originalID = `msg-long-original-${stamp}`;
+  const replyText = `Short reply ${stamp}`;
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    const rows = [
+      {
+        MessageID: `msg-reacted-${stamp}`,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        Body: 'K',
+        TimestampMS: stamp + 2,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        SourcePlatform: 'sms',
+        // Wider than the bubble, so the reaction row has to shrink to fit.
+        Reactions: JSON.stringify([{ emoji: '👍', count: 123456789 }]),
+      },
+      {
+        MessageID: `msg-short-reply-${stamp}`,
+        ConversationID: conversationID,
+        SenderName: '',
+        Body: replyText,
+        TimestampMS: stamp + 1,
+        Status: 'OUTGOING_COMPLETE',
+        IsFromMe: true,
+        ReplyToID: originalID,
+        SourcePlatform: 'sms',
+      },
+      {
+        MessageID: originalID,
+        ConversationID: conversationID,
+        SenderName: 'N'.repeat(80),
+        Body: 'W'.repeat(60),
+        TimestampMS: stamp,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        SourcePlatform: 'sms',
+      },
+      ...seeded,
+    ];
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  const reply = page.locator('#messages-area .msg.sent').filter({ hasText: replyText });
+  await expect(reply.locator('.msg-reply-preview')).toBeVisible();
+  const count = page.locator('#messages-area .reaction-pill .reaction-count', { hasText: '123456789' });
+  await expect(count).toBeVisible();
+
+  const quote = await reply.evaluate((el) => {
+    const lines = (node) => {
+      const style = getComputedStyle(node);
+      const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+      return node.getBoundingClientRect().height / line;
+    };
+    const area = document.getElementById('messages-area').getBoundingClientRect();
+    const bubble = el.getBoundingClientRect();
+    const author = el.querySelector('.msg-reply-preview .reply-author');
+    const body = el.querySelector('.msg-reply-preview .reply-body');
+    return {
+      bubbleLeft: bubble.left - area.left,
+      bubbleRight: area.right - bubble.right,
+      bodyLines: lines(body),
+      bodyOverflow: body.scrollWidth - body.clientWidth,
+      authorLines: lines(author),
+      authorCut: author.scrollWidth > author.clientWidth,
+    };
+  });
+  expect(quote.bubbleLeft).toBeGreaterThanOrEqual(-0.5);
+  expect(quote.bubbleRight).toBeGreaterThanOrEqual(-0.5);
+  expect(quote.bodyLines).toBeGreaterThan(1.5);
+  expect(quote.bodyOverflow).toBeLessThanOrEqual(1);
+  expect(quote.authorLines).toBeLessThan(1.5);
+  expect(quote.authorCut).toBe(true);
+
+  const countLines = await count.evaluate((el) => {
+    const style = getComputedStyle(el);
+    const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+    return el.getBoundingClientRect().height / line;
+  });
+  expect(countLines).toBeLessThan(1.5);
 });
 
 test('ignores delayed poll for thread A after switching to thread B without getting stuck loading', async ({ page }) => {
