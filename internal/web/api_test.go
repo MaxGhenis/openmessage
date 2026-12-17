@@ -921,13 +921,17 @@ func TestSearchMessages(t *testing.T) {
 	ts := newTestServer(t)
 
 	ts.store.UpsertConversation(&db.Conversation{
-		ConversationID: "c1",
-		Name:           "Nathan",
-		Participants:   `[{"name":"Nathan","number":"+12675550100"}]`,
-		LastMessageTS:  200,
-		SourcePlatform: "sms",
-		IsFavorite:     true,
+		ConversationID:   "c1",
+		Name:             "Nathan",
+		Participants:     `[{"name":"Nathan","number":"+12675550100"}]`,
+		LastMessageTS:    200,
+		SourcePlatform:   "sms",
+		IsFavorite:       true,
+		NotificationMode: db.NotificationModeMuted,
 	})
+	if err := ts.store.SetConversationTab("c1", "archive"); err != nil {
+		t.Fatal(err)
+	}
 	ts.store.UpsertMessage(&db.Message{
 		MessageID: "m1", ConversationID: "c1", Body: "lunch tomorrow?",
 		TimestampMS: 100,
@@ -962,6 +966,9 @@ func TestSearchMessages(t *testing.T) {
 	}
 	if !results[0].IsFavorite {
 		t.Fatal("search result should include favorite state")
+	}
+	if results[0].NotificationMode != db.NotificationModeMuted || results[0].Tab != "archive" {
+		t.Fatalf("notification mode, tab = %q, %q, want muted, archive", results[0].NotificationMode, results[0].Tab)
 	}
 }
 

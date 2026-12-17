@@ -1639,6 +1639,74 @@ test('acting on a chat or a tab during a search keeps the results', async ({ pag
   await listed;
 });
 
+test('the menu of a search result knows its tab and notification setting', async ({ page, request }) => {
+  const save = async (tab, mode) => {
+    for (const [path, data] of [['tab', { tab }], ['notification-mode', { notification_mode: mode }]]) {
+      expect((await request.post(`/api/conversations/conv11/${path}`, { data })).ok()).toBe(true);
+    }
+  };
+  await save('archive', 'muted');
+  try {
+    await page.locator('#search-input').fill('Wrong Jordan');
+    const results = page.locator('#conversation-list .convo-item');
+    await expect(results).toHaveCount(1);
+    await results.click({ button: 'right' });
+    const items = page.locator('#context-menu .context-menu-item');
+    await expect(items.filter({ hasText: /^\s*Move to Recent\s*$/ })).toHaveCount(1);
+    await expect(items.filter({ hasText: /^\s*Archive\s*$/ })).toHaveCount(0);
+    await expect(items.filter({ hasText: 'Mute notifications' })).toContainText('Current');
+  } finally {
+    await save('', 'all');
+  }
+});
+
+test('only chats that are still listed stay selected', async ({ page }) => {
+  // The server's answer is made up here, so no chat really moves.
+  const moves = [];
+  await page.route(url => url.pathname === '/api/conversations/move', (route, req) => {
+    moves.push(req.postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  const rows = page.locator('#conversation-list .convo-item');
+  const count = page.locator('#bulk-count');
+  const targets = page.locator('#context-menu .context-menu-item');
+  const search = async (text, results) => {
+    await page.locator('#search-input').fill(text);
+    await expect(rows).toHaveCount(results);
+  };
+
+  await search('Jordan', 5);
+  await page.locator('#select-toggle-btn').click();
+  await page.locator('#conversation-list .convo-item[data-id="conv11"]').click();
+  await page.locator('#conversation-list .convo-item:not([data-id="conv11"])').first().click();
+  await expect(count).toHaveText('2 selected');
+
+  // A narrower search lists only one of them, and only that one moves.
+  await search('Wrong Jordan', 1);
+  await expect(count).toHaveText('1 selected');
+  await page.locator('#bulk-move-btn').click();
+  // Results come from every tab, so the tab that was open before is offered too.
+  await targets.getByText('Move to Recent', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved 1 thread to Recent.');
+  expect(moves).toEqual([{ ids: ['conv11'], tab: '' }]);
+
+  // A search without results leaves nothing selected.
+  await page.locator('#select-toggle-btn').click();
+  await rows.first().click();
+  await expect(count).toHaveText('1 selected');
+  await search('qqzzqq', 0);
+  await expect(count).toHaveText('0 selected');
+  await expect(page.locator('#bulk-move-btn')).toBeDisabled();
+
+  // Outside a search, the chats are already in the open tab.
+  await page.locator('#search-input').fill('');
+  await expect(rows.first()).toBeVisible();
+  await rows.first().click();
+  await page.locator('#bulk-move-btn').click();
+  await expect(targets.getByText('Archive', { exact: true })).toBeVisible();
+  await expect(targets.getByText('Move to Recent', { exact: true })).toHaveCount(0);
+});
+
 test('on a phone, one click on a search result opens it', async ({ page }) => {
   const { firstResult } = await showPhoneSearchResults(page, 390, 844);
   const resultID = await firstResult.getAttribute('data-id');

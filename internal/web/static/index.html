@@ -9686,7 +9686,8 @@ body.sidebar-resizing {
   function openBulkMoveMenu() {
     if (!$bulkMoveBtn || selectedIds.size === 0) return;
     const rect = $bulkMoveBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(currentTab), { type: 'bulk-move' });
+    // Search results come from every tab, so any tab can be a new place for them.
+    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(shownSearchResults ? null : currentTab), { type: 'bulk-move' });
   }
 
   function platformFilterOptions(convos) {
@@ -12862,6 +12863,12 @@ body.sidebar-resizing {
     renderPlatformFilters(tabConvos);
     const visibleConvos = filterConversationsByPlatform(tabConvos);
     conversations = visibleConvos;
+    if (selectionMode) {
+      // A chat that is no longer listed can't stay selected, or it would move unseen.
+      const listed = new Set(visibleConvos.map(c => c.ConversationID));
+      selectedIds.forEach(id => { if (!listed.has(id)) selectedIds.delete(id); });
+      updateBulkBar();
+    }
     if (state.v2Primary === true) renderOutboxTray();
     if (!visibleConvos.length) {
       let emptyMsg = isSearch ? 'No results found' : 'No conversations yet';
@@ -18043,6 +18050,8 @@ body.sidebar-resizing {
       DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
+      notification_mode: result.notification_mode || '',
+      tab: result.tab || '',
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',
