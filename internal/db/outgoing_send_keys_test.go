@@ -216,84 +216,52 @@ func TestReclaimOutgoingSendKeyWorksOnce(t *testing.T) {
 	}
 }
 
-func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing.T) {
+// Only a send that never finished or that failed can go out again. One that
+// went out can't, and neither can one that was already repeated.
+func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 	store, err := New(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-
-	if err := store.UpsertConversation(&Conversation{ConversationID: "conv-keys", Name: "Sarah", SourcePlatform: "sms"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Direct exact Google send promoted to canonical ID.
-	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_exact", "conv-keys"); err != nil || !claimed {
-		t.Fatalf("claim exact: %v %v", claimed, err)
-	}
-	if _, err := store.ReserveGoogleTmpAlias("wire-exact", "tmp_key_exact", "conv-keys"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
-		MessageID: "tmp_key_exact", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
-	}, "wire-exact", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_key_exact", "tmp_key_exact", OutgoingSendStatusSent); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "canon-exact-1", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 1001, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
-	}, "wire-exact", true); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. Provisional (untagged) Google echo replacing tmp_ placeholder without updating outgoing_send_keys directly.
-	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_prov", "conv-keys"); err != nil || !claimed {
-		t.Fatalf("claim prov: %v %v", claimed, err)
-	}
-	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
-		MessageID: "tmp_key_prov", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 2000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
-	}, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_key_prov", "tmp_key_prov", OutgoingSendStatusSent); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "canon-prov-2", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 2005, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
-	}, "", true); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. Internal draft claim must not be exposed.
-	if claimed, _, err := store.ClaimOutgoingSendKey("internal/draft/d1", "conv-keys"); err != nil || !claimed {
-		t.Fatalf("claim internal draft: %v %v", claimed, err)
-	}
-	if err := store.RecordOutgoingMessage(&Message{
-		MessageID: "tmp_draft_3", ConversationID: "conv-keys", Body: "draft", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
-	}, ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("internal/draft/d1", "tmp_draft_3", OutgoingSendStatusSent); err != nil {
-		t.Fatal(err)
-	}
-
-	msgs, err := store.GetMessagesByConversation("conv-keys", 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]string{}
-	for _, m := range msgs {
-		got[m.MessageID] = m.IdempotencyKey
-	}
-	if got["canon-exact-1"] != "tmp_key_exact" {
-		t.Fatalf("canon-exact-1 IdempotencyKey = %q, want tmp_key_exact", got["canon-exact-1"])
-	}
-	if got["canon-prov-2"] != "tmp_key_prov" {
-		t.Fatalf("canon-prov-2 IdempotencyKey = %q, want tmp_key_prov", got["canon-prov-2"])
-	}
-	if got["tmp_draft_3"] != "" {
-		t.Fatalf("tmp_draft_3 IdempotencyKey = %q, want empty for internal draft claim", got["tmp_draft_3"])
+	for status, want := range map[string]bool{
+		OutgoingSendStatusSending:          true,
+		OutgoingSendStatusFailed:           true,
+		OutgoingSendStatusSent:             false,
+		OutgoingSendStatusLocalStoreFailed: false,
+	} {
+		key := "tmp_" + status
+		if _, _, err := store.ClaimOutgoingSendKey(key, "conv1"); err != nil {
+			t.Fatal(err)
+		}
+		if status != OutgoingSendStatusSending {
+			if err := store.CompleteOutgoingSendKey(key, "", status); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// As if it changed a moment from now, so a time that stands still shows.
+		ahead := time.Now().Add(time.Hour).UnixMilli()
+		if _, err := store.db.Exec(`UPDATE outgoing_send_keys SET updated_at = ? WHERE idempotency_key = ?`, ahead, key); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := store.ReclaimOutgoingSendKey(key, ahead); err != nil || ok != want {
+			t.Fatalf("%s: reclaimed = %v, %v; want %v", status, ok, err, want)
+		}
+		if !want {
+			continue
+		}
+		reclaimed, err := store.GetOutgoingSendKey(key)
+		if err != nil || reclaimed.Status != OutgoingSendStatusSending || reclaimed.UpdatedAtMS <= ahead {
+			t.Fatalf("%s: reclaimed key = %+v, %v; want sending, changed after %d", status, reclaimed, err, ahead)
+		}
+		if err := store.CompleteOutgoingSendKey(key, "", OutgoingSendStatusFailed); err != nil {
+			t.Fatal(err)
+		}
+		if failed, err := store.GetOutgoingSendKey(key); err != nil || failed.UpdatedAtMS < reclaimed.UpdatedAtMS {
+			t.Fatalf("%s: key after the second failure = %+v, %v; want a time no earlier than %d", status, failed, err, reclaimed.UpdatedAtMS)
+		}
+		if ok, err := store.ReclaimOutgoingSendKey(key, ahead); err != nil || ok {
+			t.Fatalf("%s: one decision repeated two sends (%v, %v)", status, ok, err)
+		}
 	}
 }

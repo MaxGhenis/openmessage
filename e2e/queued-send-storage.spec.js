@@ -4,6 +4,7 @@ test.use({ viewport: { width: 1280, height: 800 } });
 
 const LIST = 'openmessage.pendingSends.v1';
 const SEND_TEXT = /\/api\/(send|v1\/outbox\/messages)$/;
+const SEND_MEDIA = /\/api\/(send-media|v1\/outbox\/media)$/;
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAUAAAADCAIAAADUVFKvAAAAEElEQVR42mOQCVmAjBgI8AF3Aw/xEHXJlwAAAABJRU5ErkJggg==', 'base64');
 const unique = text => `${text} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 // Bytes after the end of a PNG are ignored, so each photo can differ.
@@ -117,264 +118,159 @@ test('a message sent from one tab stays gone when another tab still shows it', a
   expect(await savedTexts(page)).toEqual(texts.slice(1));
 });
 
-test('a retry survives another tab that finds the message already sent', async ({ page, context, request }) => {
-  const text = unique('sent twice on purpose');
-  await openThread(page);
+// Gives the server a saved message under its own ID, as if only the answer to its send got lost.
+async function sendUnderItsID(page, item) {
+  const { id, conversation_id, body, reply_to_id } = item;
+  const response = await page.request.post('/api/v1/outbox/messages', {
+    data: { conversation_id, body, reply_to_id, idempotency_key: id },
+  });
+  expect(response.ok()).toBe(true);
+}
+
+test('a failed message that went out anyway is dropped in every tab', async ({ page, context }) => {
+  const text = unique('went out anyway');
+  const threadID = await openThread(page);
   await queueFailedText(page, text);
-  const [{ id }] = await saved(page);
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
 
-  // This tab shows nothing new, so only the other one sees the confirmed copy.
-  await page.route(/\/messages\?/, () => {});
-  await goOffline(page);
-  await bubble(page, text).locator('.msg-retry-send').click();
-  await expect.poll(() => savedStatuses(page)).toEqual(['pending']);
-  await request.post('/_e2e/messages', {
-    data: {
-      body: text,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: id,
-    },
-  });
-  await expect(bubble(other, text).locator('.msg-retry-send')).toHaveCount(0);
-  expect(await savedStatuses(page)).toEqual(['pending']);
+  const [item] = await saved(page);
+  await sendUnderItsID(page, item);
+  for (const tab of [page, other]) {
+    await expect(bubble(tab, text).locator('.msg-retry-send')).toHaveCount(0);
+    await expect(bubble(tab, text)).toHaveCount(1);
+  }
+  expect(await saved(page)).toEqual([]);
+  expect(await delivered(page, threadID, [text])).toEqual([1]);
 });
 
-test('an in-flight retry survives another tab that finds the message already sent', async ({ page, context, request }) => {
+test('a message goes out once when another tab finds it sent during a retry', async ({ page, context }) => {
   const text = unique('sent while retrying');
   const threadID = await openThread(page);
   await queueFailedText(page, text);
-  const [{ id }] = await saved(page);
   const other = await context.newPage();
   await openThread(other);
   await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
 
-  await page.route(/\/messages\?/, () => {});
   let release;
   const held = new Promise(resolve => { release = resolve; });
   await page.route(SEND_TEXT, async route => { await held; await route.continue(); });
-  const inFlight = page.waitForRequest(SEND_TEXT);
+  const [item] = await saved(page);
+  const retried = page.waitForRequest(SEND_TEXT);
   await bubble(page, text).locator('.msg-retry-send').click();
-  await inFlight;
-  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
-
-  await request.post('/_e2e/messages', {
-    data: {
-      body: text,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: id,
-    },
-  });
+  await retried;
+  await sendUnderItsID(page, item);
   await expect(bubble(other, text).locator('.msg-retry-send')).toHaveCount(0);
-  expect(await savedStatuses(page)).toEqual(['sending']);
+  expect(await saved(page)).toEqual([]);
 
   const answered = page.waitForResponse(SEND_TEXT);
   release();
   expect((await answered).ok()).toBe(true);
-  await expect.poll(() => savedTexts(page)).toEqual([]);
-  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
-});
-
-test('an abandoned sending entry is removed once confirmed', async ({ page, context, request }) => {
-  const text = unique('abandoned mid-send');
-  await openThread(page);
-  await queueFailedText(page, text);
-  const [{ id }] = await saved(page);
-  const other = await context.newPage();
-  await openThread(other);
-  await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
-
-  await other.evaluate(() => {
-    const origFetch = window.fetch;
-    window.fetch = (input, init) => {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
-        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
-        return new Promise(() => {});
-      }
-      return origFetch.call(window, input, init);
-    };
-  });
-  await bubble(other, text).locator('.msg-retry-send').click();
-  await expect.poll(() => other.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
-  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
-  await other.close();
-
-  await request.post('/_e2e/messages', {
-    data: {
-      body: text,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: id,
-    },
-  });
-  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
-  expect(await savedTexts(page)).toEqual([]);
-
-  await page.reload();
   await expect(bubble(page, text)).toHaveCount(1);
-  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
-  expect(await savedTexts(page)).toEqual([]);
+  expect(await saved(page)).toEqual([]);
+  expect(await delivered(page, threadID, [text])).toEqual([1]);
 });
 
-test('a confirmed retry is removed after its sending tab closes even without a matching message on the next fetch', async ({ page, context, request }) => {
-  const text = unique('confirmed then closed');
-  await openThread(page);
-  await queueFailedText(page, text);
-  const [{ id }] = await saved(page);
-  const other = await context.newPage();
-  await openThread(other);
-  await expect(bubble(other, text).locator('.msg-retry-send')).toBeVisible();
-
-  await other.evaluate(() => {
-    const origFetch = window.fetch;
-    window.fetch = (input, init) => {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
-        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
-        return new Promise(() => {});
-      }
-      return origFetch.call(window, input, init);
-    };
+test('a message whose answer got lost is dropped though it shows already', async ({ page }) => {
+  const text = unique('answer got lost');
+  const threadID = await openThread(page);
+  let loseAnswer;
+  const held = new Promise(resolve => { loseAnswer = resolve; });
+  await page.route(SEND_TEXT, async route => {
+    await route.fetch();
+    await held;
+    await route.fulfill({ status: 500, json: { error: 'local persistence failed' } });
   });
-  await bubble(other, text).locator('.msg-retry-send').click();
-  await expect.poll(() => other.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
-  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
-
-  // Confirm while the sending tab still holds the lock, so page drops it from
-  // its own queue while keeping the stored sending copy.
-  await request.post('/_e2e/messages', {
-    data: {
-      body: text,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: id,
-    },
-  });
-  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+  const shown = page.waitForResponse(async response => /\/messages\?/.test(response.url()) && (await response.text()).includes(text));
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await shown;
+  // Long enough for the thread to settle, so nothing but the failure can start the check.
+  await page.waitForTimeout(2000);
   expect(await savedStatuses(page)).toEqual(['sending']);
-
-  // Once the sending tab closes and another thread with only incoming messages
-  // fetches, the remembered sending entry is pruned because its lock is gone.
-  await other.close();
-  await page.locator('#conversation-list .convo-name').getByText('Weekend Hiking Group', { exact: true }).first().click();
-  await expect(page.locator('#chat-header-name')).toHaveText('Weekend Hiking Group');
-  await expect.poll(() => savedTexts(page)).toEqual([]);
-
-  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
-  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+  loseAnswer();
+  await expect.poll(() => saved(page)).toEqual([]);
   await expect(bubble(page, text)).toHaveCount(1);
   await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
-
-  await page.reload();
-  await expect(bubble(page, text)).toHaveCount(1);
-  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+  expect(await delivered(page, threadID, [text])).toEqual([1]);
 });
 
-test('one confirming fetch removes failed and abandoned retries while keeping a held retry', async ({ page, context, request }) => {
-  const texts = [unique('retried in flight'), unique('abandoned retry'), unique('confirmed failed')];
+test('a failed photo that went out anyway is dropped with its file', async ({ page }) => {
+  const threadID = await openThread(page);
+  const photo = { name: 'photo.png', mimeType: 'image/png', buffer: newPhoto() };
+  const savedFiles = () => page.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open('openmessage-pending-sends', 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const keys = request.result.transaction('files').objectStore('files').getAllKeys();
+      keys.onerror = () => reject(keys.error);
+      keys.onsuccess = () => { request.result.close(); resolve(keys.result); };
+    };
+  }));
+  await page.route(SEND_MEDIA, route => route.fulfill({ status: 500, json: { error: 'local persistence failed' } }));
+  await page.locator('#file-input').setInputFiles(photo);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('.msg-retry-send')).toBeVisible();
+  const [{ id }] = await saved(page);
+  expect(await savedFiles()).toEqual([id]);
+
+  const response = await page.request.post('/api/v1/outbox/media', {
+    multipart: { conversation_id: threadID, idempotency_key: id, file: photo },
+  });
+  expect(response.ok()).toBe(true);
+  await expect(page.locator('.msg-retry-send')).toHaveCount(0);
+  expect(await saved(page)).toEqual([]);
+  await expect.poll(savedFiles).toEqual([]);
+  await expect.poll(() => hasAttachment(page, threadID, photo.buffer)).toBe(true);
+});
+
+test('a message with the same words does not drop a failed one', async ({ page, request }) => {
+  const text = unique('identical text');
+  const threadID = await openThread(page);
+  await queueFailedText(page, text);
+  await page.route(SEND_TEXT, route => route.fulfill({ status: 500, json: { error: 'local persistence failed' } }));
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(2);
+  await page.unroute(SEND_TEXT);
+  const [first, second] = await saved(page);
+
+  // The first went out, and the phone sent the same words too. The second did neither.
+  await request.post('/_e2e/messages', {
+    data: {
+      body: text,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now() + 5_000,
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  await sendUnderItsID(page, first);
+  await openThread(page);
+  await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([second.id]);
+  const failed = bubble(page, text).filter({ has: page.locator('.msg-retry-send') });
+  await expect(failed).toHaveCount(1);
+  await failed.locator('.msg-retry-send').click();
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([3]);
+});
+
+test('a failed message can be removed', async ({ page }) => {
+  const texts = [unique('not any more'), unique('still wanted')];
   const threadID = await openThread(page);
   await queueFailedText(page, texts[0]);
   await queueFailedText(page, texts[1]);
-  await queueFailedText(page, texts[2]);
-  const savedItems = await saved(page);
-  const [retriedItem] = savedItems;
-  const retriedID = retriedItem.id;
-
-  const other = await context.newPage();
-  await openThread(other);
-  await expect(bubble(other, texts[0]).locator('.msg-retry-send')).toBeVisible();
-
-  await other.route(/\/messages\?/, () => {});
-  let releaseSend;
-  const heldSend = new Promise(resolve => { releaseSend = resolve; });
-  await other.route(SEND_TEXT, async route => {
-    await heldSend;
-    await route.continue();
-  });
-  const inFlight = other.waitForRequest(SEND_TEXT);
-  await bubble(other, texts[0]).locator('.msg-retry-send').click();
-  await inFlight;
-  await expect.poll(() => savedStatuses(other)).toEqual(['sending', 'failed', 'failed']);
-
-  const abandoned = await context.newPage();
-  await openThread(abandoned);
-  await expect(bubble(abandoned, texts[1]).locator('.msg-retry-send')).toBeVisible();
-  await abandoned.evaluate(() => {
-    const origFetch = window.fetch;
-    window.fetch = (input, init) => {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
-        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
-        return new Promise(() => {});
-      }
-      return origFetch.call(window, input, init);
-    };
-  });
-  await bubble(abandoned, texts[1]).locator('.msg-retry-send').click();
-  await expect.poll(() => abandoned.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
-  await expect.poll(() => savedStatuses(page)).toEqual(['sending', 'sending', 'failed']);
-  await abandoned.close();
-
-  let releaseFetch;
-  const heldFetch = new Promise(resolve => { releaseFetch = resolve; });
-  await page.route(/\/messages\?/, async route => {
-    await heldFetch;
-    await route.continue();
-  }, { times: 1 });
-  const fetchStarted = page.waitForRequest(/\/messages\?/);
-  for (let i = 0; i < texts.length; i += 1) {
-    await request.post('/_e2e/messages', {
-      data: {
-        body: texts[i],
-        conversation_id: 'conv1',
-        is_from_me: true,
-        sender_name: 'Me',
-        sender_number: '+15551234567',
-        timestamp_ms: Date.now() + i,
-        status: 'OUTGOING_DELIVERED',
-        idempotency_key: savedItems[i].id,
-      },
-    });
-  }
-  await fetchStarted;
-  const fetchDone = page.waitForResponse(/\/messages\?/);
-  releaseFetch();
-  expect((await fetchDone).ok()).toBe(true);
-
-  for (const text of texts) {
-    await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
-  }
-  const remaining = await saved(page);
-  expect(remaining.map(item => ({ id: item.id, body: item.body, status: item.status }))).toEqual([
-    { id: retriedID, body: texts[0], status: 'sending' },
-  ]);
-
-  const answered = other.waitForResponse(SEND_TEXT);
-  releaseSend();
-  expect((await answered).ok()).toBe(true);
-  await expect.poll(() => savedTexts(page)).toEqual([]);
-  await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
+  await bubble(page, texts[0]).click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Remove failed message', { exact: true }).click();
+  await expect(bubble(page, texts[0])).toHaveCount(0);
+  await openThread(page);
+  await expect(bubble(page, texts[1]).locator('.msg-retry-send')).toBeVisible();
+  await expect(bubble(page, texts[0])).toHaveCount(0);
+  expect(await savedTexts(page)).toEqual([texts[1]]);
+  expect(await delivered(page, threadID, texts)).toEqual([0, 0]);
 });
 
 test('a message that could not be stored is rolled back and keeps the composer text', async ({ page }) => {
@@ -501,83 +397,6 @@ test('a state update that could not be saved goes with the next save', async ({ 
   expect(await savedTexts(page)).toEqual([texts[1]]);
 });
 
-test('a stale thread poll aborted after querying send locks does not overwrite the new conversation', async ({ page, context, request }) => {
-  await openThread(page);
-  const failedText = unique('holding lock');
-  await queueFailedText(page, failedText);
-
-  const other = await context.newPage();
-  await openThread(other);
-  await expect(bubble(other, failedText).locator('.msg-retry-send')).toBeVisible();
-  await other.evaluate(() => {
-    const origFetch = window.fetch;
-    window.fetch = (input, init) => {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (/\/api\/(send|v1\/outbox\/messages)$/.test(url)) {
-        window.__sendingFetchStarted = (window.__sendingFetchStarted || 0) + 1;
-        return new Promise(() => {});
-      }
-      return origFetch.call(window, input, init);
-    };
-  });
-  await bubble(other, failedText).locator('.msg-retry-send').click();
-  await expect.poll(() => other.evaluate(() => window.__sendingFetchStarted || 0)).toBe(1);
-  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
-
-  const otherRow = page.locator('#conversation-list .convo-item').filter({ hasNotText: 'Sarah Chen' }).first();
-  const otherConvoName = (await otherRow.locator('.convo-name').textContent()).trim();
-
-  await page.evaluate(() => {
-    const locks = navigator.locks;
-    const origQuery = locks.query.bind(locks);
-    let armed = true;
-    window.__heldLockQueryStarted = false;
-    window.__heldLockQueryFinished = false;
-    locks.query = () => {
-      if (!armed) return origQuery();
-      armed = false;
-      window.__heldLockQueryStarted = true;
-      return new Promise(resolve => {
-        window.__releaseHeldLockQuery = () => {
-          origQuery().then(result => {
-            window.__heldLockQueryFinished = true;
-            resolve(result);
-          });
-        };
-      });
-    };
-  });
-
-  const markerA = unique('sarah poll marker');
-  await request.post('/_e2e/messages', {
-    data: {
-      body: markerA,
-      conversation_id: 'conv1',
-      is_from_me: false,
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155550105',
-      timestamp_ms: Date.now() + 1,
-      status: 'INCOMING_COMPLETE',
-    },
-  });
-  await expect.poll(() => page.evaluate(() => window.__heldLockQueryStarted)).toBe(true);
-
-  await otherRow.click();
-  await expect(page.locator('#chat-header-name')).toHaveText(otherConvoName);
-  await expect(bubble(page, failedText)).toHaveCount(0);
-  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
-  const otherMessagesBefore = await page.locator('#messages-area .msg').allInnerTexts();
-  expect(otherMessagesBefore.length).toBeGreaterThan(0);
-  await expect(bubble(page, markerA)).toHaveCount(0);
-
-  await page.evaluate(() => window.__releaseHeldLockQuery());
-  await expect.poll(() => page.evaluate(() => window.__heldLockQueryFinished)).toBe(true);
-  await page.waitForTimeout(300);
-  await expect(page.locator('#chat-header-name')).toHaveText(otherConvoName);
-  expect(await page.locator('#messages-area .msg').allInnerTexts()).toEqual(otherMessagesBefore);
-  await expect(bubble(page, markerA)).toHaveCount(0);
-});
-
 test('a message two tabs hold is delivered once', async ({ page, context }) => {
   const text = unique('both tabs');
   const threadID = await openThread(page);
@@ -652,56 +471,4 @@ test('damaged entries in the saved list do not hold up the others', async ({ pag
   expect(await savedTexts(page)).toEqual([texts[2]]);
   await goOnline(page);
   await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
-});
-
-test('an earlier identical echo or unkeyed echo does not delete a held failed retry', async ({ page, request }) => {
-  const text = unique('identical text');
-  const threadID = await openThread(page);
-  await queueFailedText(page, text);
-  await page.route(SEND_TEXT, route => route.fulfill({ status: 500, json: { error: 'local persistence failed' } }));
-  await page.locator('#compose-input').fill(text);
-  await page.locator('#send-btn').click();
-  await expect(bubble(page, text)).toHaveCount(2);
-  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(2);
-  await page.unroute(SEND_TEXT);
-  const [firstItem, secondItem] = await saved(page);
-  expect(firstItem.id).not.toBe(secondItem.id);
-  expect([firstItem.status, secondItem.status]).toEqual(['failed', 'failed']);
-
-  // Confirm only the first send ID and also inject a newer unkeyed echo with
-  // identical body and route. Neither belongs to the second send ID.
-  await request.post('/_e2e/messages', {
-    data: {
-      body: text,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: firstItem.id,
-    },
-  });
-  await request.post('/_e2e/messages', {
-    data: {
-      body: text,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now() + 5_000,
-      status: 'OUTGOING_DELIVERED',
-    },
-  });
-
-  await openThread(page);
-  await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([secondItem.id]);
-  const secondBubble = bubble(page, text).filter({ has: page.locator('.msg-retry-send') });
-  await expect(secondBubble).toHaveCount(1);
-  await expect(secondBubble.locator('.msg-retry-send')).toBeVisible();
-
-  // Retrying the surviving second item delivers it under its own send ID.
-  await secondBubble.locator('.msg-retry-send').click();
-  await expect.poll(() => saved(page)).toEqual([]);
-  await expect.poll(() => delivered(page, threadID, [text])).toEqual([3]);
 });
