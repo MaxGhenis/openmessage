@@ -14,16 +14,20 @@
   const meta = document.querySelector('meta[name="theme-color"]');
   const lightScheme = window.matchMedia('(prefers-color-scheme: light)');
   const systemTheme = () => lightScheme.matches ? 'light' : 'dark';
-  const validTheme = value => value === 'light' || value === 'dark' ? value : '';
-  let choice = '';
-  let button;
-  try { choice = validTheme(localStorage.getItem(key)); } catch {}
+  const savedChoice = () => {
+    try {
+      const value = localStorage.getItem(key);
+      return value === 'light' || value === 'dark' ? value : '';
+    } catch { return ''; }
+  };
+  let choice = savedChoice();
 
   function applyTheme() {
     if (choice) root.dataset.theme = choice;
     else root.removeAttribute('data-theme');
     const dark = (choice || systemTheme()) === 'dark';
     meta.content = dark ? '#09111c' : '#f7f9fc';
+    const button = document.getElementById('theme-toggle-btn');
     if (!button) return;
     const label = dark ? 'Dark mode on (switch to light mode)' : 'Dark mode off (switch to dark mode)';
     button.setAttribute('aria-pressed', String(dark));
@@ -38,23 +42,22 @@
   });
   window.addEventListener('storage', event => {
     if (event.key !== key && event.key !== null) return;
-    choice = validTheme(event.newValue);
+    // Read it again: a late event must not undo a newer choice.
+    choice = savedChoice();
     applyTheme();
   });
-  document.addEventListener('DOMContentLoaded', () => {
-    button = document.getElementById('theme-toggle-btn');
-    if (!button) return;
+  document.addEventListener('DOMContentLoaded', applyTheme);
+  // On the document, so the button works before the page has finished loading.
+  document.addEventListener('click', event => {
+    if (!event.target.closest?.('#theme-toggle-btn')) return;
+    const system = systemTheme();
+    const next = (choice || system) === 'dark' ? 'light' : 'dark';
+    choice = next === system ? '' : next;
     applyTheme();
-    button.addEventListener('click', () => {
-      const system = systemTheme();
-      const next = (choice || system) === 'dark' ? 'light' : 'dark';
-      choice = next === system ? '' : next;
-      applyTheme();
-      try {
-        if (choice) localStorage.setItem(key, choice);
-        else localStorage.removeItem(key);
-      } catch {}
-    });
+    try {
+      if (choice) localStorage.setItem(key, choice);
+      else localStorage.removeItem(key);
+    } catch {}
   });
 })();
 </script>
@@ -6463,7 +6466,7 @@ html[data-theme="light"] .theme-icon-moon {
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
           </button>
-          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode" aria-pressed="true">
+          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
             <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
             <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
           </button>
