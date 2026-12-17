@@ -1639,25 +1639,26 @@ test('acting on a chat or a tab during a search keeps the results', async ({ pag
   await listed;
 });
 
-test('the menu of a search result knows its tab and notification setting', async ({ page, request }) => {
-  const save = async (tab, mode) => {
-    for (const [path, data] of [['tab', { tab }], ['notification-mode', { notification_mode: mode }]]) {
-      expect((await request.post(`/api/conversations/conv11/${path}`, { data })).ok()).toBe(true);
-    }
-  };
-  await save('archive', 'muted');
-  try {
-    await page.locator('#search-input').fill('Wrong Jordan');
-    const results = page.locator('#conversation-list .convo-item');
-    await expect(results).toHaveCount(1);
-    await results.click({ button: 'right' });
-    const items = page.locator('#context-menu .context-menu-item');
-    await expect(items.filter({ hasText: /^\s*Move to Recent\s*$/ })).toHaveCount(1);
-    await expect(items.filter({ hasText: /^\s*Archive\s*$/ })).toHaveCount(0);
-    await expect(items.filter({ hasText: 'Mute notifications' })).toContainText('Current');
-  } finally {
-    await save('', 'all');
-  }
+// Answers a search with change(results, query), given the server's results for "Jordan".
+const answerSearch = (page, change) => page.route(url => url.pathname === '/api/search', async route => {
+  const url = new URL(route.request().url());
+  const query = url.searchParams.get('q');
+  url.searchParams.set('q', 'Jordan');
+  const response = await route.fetch({ url: url.href });
+  await route.fulfill({ response, json: change(await response.json(), query) });
+});
+
+test('the menu of a search result knows its tab and notification setting', async ({ page }) => {
+  // The v2 store this server reads has no tabs, so the result gets one here.
+  await answerSearch(page, ([first]) => [{ ...first, tab: 'archive', notification_mode: 'muted' }]);
+  await page.locator('#search-input').fill('Jordan');
+  const results = page.locator('#conversation-list .convo-item');
+  await expect(results).toHaveCount(1);
+  await results.click({ button: 'right' });
+  const items = page.locator('#context-menu .context-menu-item');
+  await expect(items.filter({ hasText: /^\s*Move to Recent\s*$/ })).toHaveCount(1);
+  await expect(items.filter({ hasText: /^\s*Archive\s*$/ })).toHaveCount(0);
+  await expect(items.filter({ hasText: 'Mute notifications' })).toContainText('Current');
 });
 
 test('only chats that are still listed stay selected', async ({ page }) => {
@@ -1666,6 +1667,11 @@ test('only chats that are still listed stay selected', async ({ page }) => {
   await page.route(url => url.pathname === '/api/conversations/move', (route, req) => {
     moves.push(req.postDataJSON());
     return route.fulfill({ json: {} });
+  });
+  let firstID;
+  await answerSearch(page, (results, query) => {
+    firstID = results[0].ConversationID;
+    return { Jordan: results, 'Jordan R': results.slice(0, 1) }[query] || [];
   });
   const rows = page.locator('#conversation-list .convo-item');
   const count = page.locator('#bulk-count');
@@ -1677,18 +1683,18 @@ test('only chats that are still listed stay selected', async ({ page }) => {
 
   await search('Jordan', 5);
   await page.locator('#select-toggle-btn').click();
-  await page.locator('#conversation-list .convo-item[data-id="conv11"]').click();
-  await page.locator('#conversation-list .convo-item:not([data-id="conv11"])').first().click();
+  await page.locator(`#conversation-list .convo-item[data-id="${firstID}"]`).click();
+  await page.locator(`#conversation-list .convo-item:not([data-id="${firstID}"])`).first().click();
   await expect(count).toHaveText('2 selected');
 
   // A narrower search lists only one of them, and only that one moves.
-  await search('Wrong Jordan', 1);
+  await search('Jordan R', 1);
   await expect(count).toHaveText('1 selected');
   await page.locator('#bulk-move-btn').click();
   // Results come from every tab, so the tab that was open before is offered too.
   await targets.getByText('Move to Recent', { exact: true }).click();
   await expect(page.locator('#thread-feedback')).toContainText('Moved 1 thread to Recent.');
-  expect(moves).toEqual([{ ids: ['conv11'], tab: '' }]);
+  expect(moves).toEqual([{ ids: [firstID], tab: '' }]);
 
   // A search without results leaves nothing selected.
   await page.locator('#select-toggle-btn').click();
