@@ -109,6 +109,9 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult("file_path is required"), nil
 		}
 
+		if refusal := conversationSendRefusal(v2PrimaryReads(v2), conversationID); refusal != "" {
+			return errorResult(refusal), nil
+		}
 		conv, err := mediaTargetConversation(a, v2, conversationID)
 		if err != nil {
 			return errorResult(fmt.Sprintf("failed to load conversation: %v", err)), nil

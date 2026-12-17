@@ -51,6 +51,9 @@ func sendToConversationHandler(a *app.App, v2Options ...*V2Dependencies) server.
 		if message == "" {
 			return errorResult("message is required"), nil
 		}
+		if refusal := conversationSendRefusal(v2PrimaryReads(v2), conversationID); refusal != "" {
+			return errorResult(refusal), nil
+		}
 		if v2 != nil {
 			return submitV2Text(ctx, a, v2, args, conversationID, message), nil
 		}

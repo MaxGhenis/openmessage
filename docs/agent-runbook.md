@@ -400,6 +400,9 @@ name or phone number. It also calls a Google route unsendable when its thread
 has no stored peer that the send check could compare with the phone, or when
 another conversation took its thread number (a `displaced:` remote ID, which
 the outbox refuses). The route then carries `not_sendable_because`.
+`send_to_conversation` and `send_media_to_conversation` refuse those
+conversations too. The web UI still sends to them through the dispatcher,
+which lets a Google conversation with no stored peer through (issue #464).
 
 Three more cutover artifacts worth knowing:
 

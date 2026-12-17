@@ -232,6 +232,9 @@ func daemonSendToConversationHandler(options Options) server.ToolHandlerFunc {
 		if refusal := daemonStoreMismatch(status, options); refusal != "" {
 			return errorResult(refusal), nil
 		}
+		if refusal := conversationSendRefusal(options.Reads, conversationID); refusal != "" {
+			return errorResult(refusal), nil
+		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
 		}
@@ -412,6 +415,9 @@ func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFun
 			return failure, nil
 		}
 		if refusal := daemonStoreMismatch(status, options); refusal != "" {
+			return errorResult(refusal), nil
+		}
+		if refusal := conversationSendRefusal(options.Reads, conversationID); refusal != "" {
 			return errorResult(refusal), nil
 		}
 		key, err := v2IdempotencyKey(args)
