@@ -12623,7 +12623,8 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('New scheduled draft');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await page.locator('#compose-input').fill('');
@@ -12851,7 +12852,8 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('Draft while IDB waits');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await expect(page.locator('#schedule-custom')).toBeVisible();
 
