@@ -3,6 +3,7 @@ package importer
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -54,7 +55,7 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Desktop has an edit live never saw: updates text, sets Edited, records edit times, and increments MessagesUpdated.
+	// 1. Desktop has an edit live never saw: updates text and records edit times, unedited as on main, and increments MessagesUpdated.
 	res, err := desktop.ImportFromDB(store)
 	if err != nil || len(res.Errors) > 0 {
 		t.Fatalf("first ImportFromDB: %+v, err=%v", res, err)
@@ -66,8 +67,8 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Body != "desktop edit 2" || !got.Edited {
-		t.Fatalf("after desktop edit: body=%q edited=%v, want 'desktop edit 2', true", got.Body, got.Edited)
+	if got.Body != "desktop edit 2" || got.Edited {
+		t.Fatalf("after desktop edit: body=%q edited=%v, want 'desktop edit 2', unedited", got.Body, got.Edited)
 	}
 	for _, at := range []int64{edit1, edit2} {
 		matches, err := store.SignalMessagesEditedAt(conversationID, at)
@@ -166,5 +167,83 @@ func TestSignalDesktopEditDoesNotDisplaceAnEditedOlderIDRow(t *testing.T) {
 	got, err := store.GetMessageByID("signal:legacy-edited")
 	if err != nil || got == nil || got.Body != "OK" || !got.Edited {
 		t.Fatalf("live row = %+v, %v; want 'OK', edited", got, err)
+	}
+}
+
+// Desktop's edit times go on a row only when Desktop knows the message by its
+// sent time. A received time can belong to another message from the sender.
+func TestSignalDesktopKeepsNoEditTimesForAReceivedTime(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-received"
+		sender         = "+15551230099"
+		receivedAt     = int64(1_700_000_100_000)
+		editAt         = receivedAt + 5_000
+	)
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Received Group', 'group-received', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('desktop-received', 'group', 'incoming', 'edited text', NULL, %d, '%s',
+			'{"editMessageTimestamp":%d}');`, receivedAt, receivedAt, sender, editAt)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	desktop := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
+	res, err := desktop.ImportFromDB(store)
+	if err != nil || len(res.Errors) > 0 || res.MessagesImported != 1 {
+		t.Fatalf("ImportFromDB = %+v, %v; want one message imported", res, err)
+	}
+	if matches, err := store.SignalMessagesEditedAt(conversationID, editAt); err != nil || len(matches) != 0 {
+		t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v; want none", editAt, matches, err)
+	}
+}
+
+// An incremental import takes messages sent before its cutoff that were edited
+// at or after it, and only those.
+func TestSignalDesktopIncrementalImportTakesEditsFromTheCutoff(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-cutoff"
+		sender         = "+15551230099"
+		cutoff         = int64(1_700_000_200_000)
+	)
+	edits := []int64{cutoff - 1, cutoff, cutoff + 1}
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Cutoff Group', 'group-cutoff', %d);`, cutoff)
+	ids := make([]string, len(edits))
+	for i, editAt := range edits {
+		sentAt := cutoff - 60_000 + int64(i)*1_000
+		schema += fmt.Sprintf(`
+			INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+			VALUES ('desktop-%d', 'group', 'incoming', 'edited %d', %d, %d, '%s', '{"editMessageTimestamp":%d}');`,
+			i, i, sentAt, sentAt, sender, editAt)
+		sourceID := v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+		ids[i] = "signal:" + sourceID
+	}
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	for i := range edits {
+		sentAt := cutoff - 60_000 + int64(i)*1_000
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: ids[i], ConversationID: conversationID, SenderName: "Ann", SenderNumber: sender,
+			Body: fmt.Sprintf("original %d", i), TimestampMS: sentAt, Status: "received",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(ids[i], "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inc := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: cutoff}
+	res, err := inc.ImportFromDB(store)
+	if err != nil || len(res.Errors) > 0 {
+		t.Fatalf("incremental ImportFromDB: %+v, err=%v", res, err)
+	}
+	if res.MessagesUpdated != 2 {
+		t.Fatalf("incremental ImportFromDB = %+v, want updated=2", res)
+	}
+	for i, want := range []string{"original 0", "edited 1", "edited 2"} {
+		got, err := store.GetMessageByID(ids[i])
+		if err != nil || got == nil || got.Body != want {
+			t.Fatalf("message edited at %d = %+v, %v; want %q", edits[i], got, err, want)
+		}
 	}
 }
