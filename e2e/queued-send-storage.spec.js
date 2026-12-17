@@ -741,6 +741,9 @@ test('a photo whose save fails after the write shows as failed, and Retry sends 
 
 test('nothing in a batch goes out before its photo is saved, and typing meanwhile is kept', async ({ page, context }) => {
   const control = unique('queued before the photo');
+  // What is typed next starts with what was sent.
+  const sent = unique('Yes');
+  const typed = `${sent} and more`;
   const photo = newPhoto();
   const { sends, released } = await watchSends(context);
   const threadID = await openThread(page);
@@ -749,7 +752,7 @@ test('nothing in a batch goes out before its photo is saved, and typing meanwhil
 
   await holdNextSave(page);
   await attach(page, 'slow.png', photo);
-  await page.locator('#compose-input').fill('Yes');
+  await page.locator('#compose-input').fill(sent);
   await page.locator('#send-btn').click();
   await page.waitForFunction(() => window.__endSave);
   await expect(page.locator('#compose-input')).toHaveValue('');
@@ -758,16 +761,16 @@ test('nothing in a batch goes out before its photo is saved, and typing meanwhil
   await goOnline(page);
   await expect.poll(() => delivered(page, threadID, [control])).toEqual([1]);
   await page.locator('#compose-input').press('ControlOrMeta+a');
-  await page.locator('#compose-input').pressSequentially('Yesterday was great');
+  await page.locator('#compose-input').pressSequentially(typed);
 
   released();
   await page.evaluate(() => window.__endSave());
-  await expect.poll(() => delivered(page, threadID, ['Yes'])).toEqual([1]);
+  await expect.poll(() => delivered(page, threadID, [sent, typed])).toEqual([1, 0]);
   await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
   await expect.poll(() => saved(page)).toEqual([]);
   expect(sends.filter(send => send.early)).toHaveLength(1);
   expect(sends).toHaveLength(3);
-  await expect(page.locator('#compose-input')).toHaveValue('Yesterday was great');
+  await expect(page.locator('#compose-input')).toHaveValue(typed);
 });
 
 test('attachments are saved again once browser storage that would not open recovers', async ({ page, context }) => {
