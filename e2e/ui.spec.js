@@ -1486,27 +1486,37 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   expect(await railHeight()).toBe(threeRows);
   const listBefore = await listedIDs(page);
   const search = await holdRequests(page, url => url.pathname === '/api/search');
+  const searchAsked = page.waitForRequest(req => new URL(req.url()).pathname === '/api/search');
   await page.locator('#search-input').fill('Jordan');
-  await page.waitForTimeout(600);
+  await searchAsked;
   expect(await listedIDs(page)).toBe(listBefore);
   expect(await railHeight()).toBe(threeRows);
   await search.release();
   await expect(results).toHaveCount(5);
   expect(await railHeight()).toBe(oneRow);
-  const resultIDs = await listedIDs(page);
   await page.locator('#search-input').blur();
   await page.waitForTimeout(400);
   expect(await railHeight()).toBe(oneRow);
   // Clearing the search, or pressing Escape, puts the conversations back
-  // straight away, and the rail with them, before a fresh list arrives.
-  for (const leave of [
-    () => page.locator('#search-input').fill(''),
-    () => page.locator('#search-input').press('Escape'),
-  ]) {
+  // straight away, and the rail with them, then asks for a fresh list. Both are
+  // read in the same step as the event, so a late redraw can't pass.
+  for (const how of ['clear', 'escape']) {
     const list = await holdRequests(page, url => url.pathname === '/api/conversations');
-    await leave();
-    await expect.poll(() => listedIDs(page)).not.toBe(resultIDs);
-    expect(await railHeight()).toBe(threeRows);
+    const listAsked = page.waitForRequest(req => new URL(req.url()).pathname === '/api/conversations');
+    const after = await page.locator('#search-input').evaluate((input, how) => {
+      if (how === 'clear') {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }
+      return {
+        ids: [...document.querySelectorAll('#conversation-list .convo-item')].map(row => row.dataset.id).join(' '),
+        rail: document.querySelector('#favorites-rail').getBoundingClientRect().height,
+      };
+    }, how);
+    expect(after, how).toEqual({ ids: listBefore, rail: threeRows });
+    await listAsked;
     await list.release();
     await page.locator('#search-input').fill('Jordan');
     await expect(results).toHaveCount(5);
@@ -1553,6 +1563,67 @@ test('on a small phone, naming a new tab leaves the search results where they ar
   await page.waitForTimeout(400);
   expect(await railHeight()).toBe(50);
   expect(await resultTop()).toBe(before);
+});
+
+test('acting on a chat or a tab during a search keeps the results', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const results = await listedIDs(page);
+  const resultsStay = async action => {
+    await expect(page.locator('#search-input'), action).toHaveValue('Jordan');
+    expect(await listedIDs(page), action).toBe(results);
+    expect(await railHeight(), action).toBe(50);
+  };
+  // The server's answers are made up here, so no chat or tab really changes.
+  const answer = (path, status, json) => page.route(
+    url => path.test(url.pathname),
+    (route, req) => (req.method() === 'POST' ? route.fulfill({ status, json }) : route.fallback()),
+  );
+  const feedback = page.locator('#thread-feedback');
+  const chooseFromMenu = async label => {
+    await firstResult.click({ button: 'right' });
+    await page.locator('#context-menu .context-menu-item').getByText(label, { exact: true }).click();
+  };
+  const nameNewTab = async name => {
+    await page.locator('#sidebar-tab-add').click();
+    await page.locator('.sidebar-tab-input').fill(name);
+    await page.locator('.sidebar-tab-input').press('Enter');
+  };
+
+  await answer(/^\/api\/conversations\/[^/]+\/notification-mode$/, 200, { notification_mode: 'muted' });
+  await chooseFromMenu('Mute notifications');
+  await expect(feedback).toContainText('Notifications set to muted.');
+  await resultsStay('mute');
+
+  await answer(/^\/api\/conversations\/[^/]+\/tab$/, 200, {});
+  await chooseFromMenu('Archive');
+  await expect(feedback).toContainText('Moved to Archive.');
+  await resultsStay('move to a tab');
+
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(5);
+  await resultsStay('start selecting');
+  await page.locator('#bulk-cancel-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(0);
+  await resultsStay('stop selecting');
+
+  await answer(/^\/api\/tabs$/, 500, { error: 'No room for another tab' });
+  await nameNewTab('Work');
+  await expect(feedback).toContainText('No room for another tab');
+  await expect(page.locator('#sidebar-tab-add')).toBeVisible();
+  await resultsStay('fail to create a tab');
+
+  await answer(/^\/api\/tabs$/, 200, { tab_id: 'tab-work', name: 'Work' });
+  await nameNewTab('Work');
+  await expect(page.locator('.sidebar-tab.active')).toContainText('Work');
+  await resultsStay('create a tab');
+
+  // Leaving the search shows the tab that was just made, which is empty.
+  await page.locator('#search-input').fill('');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(0);
+  // Once the search is over, the same actions don't bring its results back.
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#bulk-bar')).toBeVisible();
+  expect(await listedIDs(page)).toBe('');
 });
 
 test('on a phone, one click on a search result opens it', async ({ page }) => {
