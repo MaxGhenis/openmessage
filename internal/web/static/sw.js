@@ -13,8 +13,9 @@ const STATIC_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
+      // A failed download fails the install, so the working worker and its
+      // cache stay until the next try. Activation deletes the old cache.
       .then((cache) => cache.addAll(STATIC_ASSETS))
-      .catch(() => undefined)
       .then(() => self.skipWaiting())
   );
 });

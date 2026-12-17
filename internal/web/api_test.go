@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -2750,7 +2752,9 @@ func TestPWAStaticAssets(t *testing.T) {
 	}
 	var manifest struct {
 		Icons []struct {
-			Src string `json:"src"`
+			Src     string `json:"src"`
+			Sizes   string `json:"sizes"`
+			Purpose string `json:"purpose"`
 		} `json:"icons"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
@@ -2764,12 +2768,31 @@ func TestPWAStaticAssets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fetch icon %q: %v", icon.Src, err)
 		}
+		img, decodeErr := png.Decode(iconResp.Body)
 		iconResp.Body.Close()
 		if iconResp.StatusCode != http.StatusOK {
 			t.Fatalf("icon %q status = %d, want 200", icon.Src, iconResp.StatusCode)
 		}
 		if got := iconResp.Header.Get("Content-Type"); !strings.HasPrefix(got, "image/png") {
 			t.Fatalf("icon %q content-type = %q", icon.Src, got)
+		}
+		if decodeErr != nil {
+			t.Fatalf("decode icon %q: %v", icon.Src, decodeErr)
+		}
+		b := img.Bounds()
+		if got := fmt.Sprintf("%dx%d", b.Dx(), b.Dy()); got != icon.Sizes {
+			t.Fatalf("icon %q is %s, manifest says %s", icon.Src, got, icon.Sizes)
+		}
+		// A maskable icon is opaque to its edges. A standard icon may have
+		// see-through corners, but is opaque inside the circle that fits it.
+		center := float64(b.Dx()-1) / 2
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				inside := math.Hypot(float64(x-b.Min.X)-center, float64(y-b.Min.Y)-center) <= float64(b.Dx())/2
+				if _, _, _, a := img.At(x, y).RGBA(); a != 0xffff && (icon.Purpose == "maskable" || inside) {
+					t.Fatalf("icon %q (purpose %q) is see-through at %d,%d", icon.Src, icon.Purpose, x, y)
+				}
+			}
 		}
 	}
 
