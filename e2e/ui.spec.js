@@ -1340,6 +1340,24 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
 
+// Holds the matching requests until release(), so a test can look at the page
+// while they are on the way. Held requests go on to the routes set up before.
+async function holdRequests(page, match) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const handler = async route => { await held; await route.fallback(); };
+  await page.route(match, handler);
+  return {
+    release: async () => {
+      release();
+      await page.unroute(match, handler);
+    },
+  };
+}
+
+const listedIDs = page => page.locator('#conversation-list .convo-item')
+  .evaluateAll(rows => rows.map(row => row.dataset.id).join(' '));
+
 async function showFavorites(page, count) {
   await page.route(url => url.pathname === '/api/conversations', async route => {
     const response = await route.fetch();
@@ -1454,10 +1472,48 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 601, threeRows, 200);
   await expectLayout(1100, 600, oneRow, 300);
   await expectLayout(820, 360, oneRow, 45);
-  // On a phone, an open thread covers the list.
+  // On a phone in portrait, an open thread covers the list, and the rail wraps up to three rows.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-back-btn').click();
-  await expectLayout(390, 844, oneRow, 500);
+  await expectLayout(390, 844, threeRows, 408);
+  // While search results show, the keyboard is usually up and the layout can't
+  // see it, so the rail keeps to one row. The rail follows the list on screen,
+  // not the search box: focus alone, or a search still waiting for its
+  // results, changes nothing, and the rail doesn't move when focus leaves.
+  const results = page.locator('#conversation-list .convo-item');
+  await page.locator('#search-input').focus();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(threeRows);
+  const listBefore = await listedIDs(page);
+  const search = await holdRequests(page, url => url.pathname === '/api/search');
+  await page.locator('#search-input').fill('Jordan');
+  await page.waitForTimeout(600);
+  expect(await listedIDs(page)).toBe(listBefore);
+  expect(await railHeight()).toBe(threeRows);
+  await search.release();
+  await expect(results).toHaveCount(5);
+  expect(await railHeight()).toBe(oneRow);
+  const resultIDs = await listedIDs(page);
+  await page.locator('#search-input').blur();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(oneRow);
+  // Clearing the search, or pressing Escape, puts the conversations back
+  // straight away, and the rail with them, before a fresh list arrives.
+  for (const leave of [
+    () => page.locator('#search-input').fill(''),
+    () => page.locator('#search-input').press('Escape'),
+  ]) {
+    const list = await holdRequests(page, url => url.pathname === '/api/conversations');
+    await leave();
+    await expect.poll(() => listedIDs(page)).not.toBe(resultIDs);
+    expect(await railHeight()).toBe(threeRows);
+    await list.release();
+    await page.locator('#search-input').fill('Jordan');
+    await expect(results).toHaveCount(5);
+    expect(await railHeight()).toBe(oneRow);
+  }
+  await page.locator('#search-input').fill('');
+  await expect.poll(railHeight).toBe(threeRows);
 
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.locator('#outbox-toggle-btn').click();
@@ -1465,6 +1521,49 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 800, oneRow, 45);
   await page.locator('#outbox-tray-close').click();
   await expectLayout(1100, 800, threeRows, 350);
+  // A desktop has no on-screen keyboard, so search results keep three rows.
+  await page.locator('#search-input').fill('Jordan');
+  await expect(results).toHaveCount(5);
+  expect(await railHeight()).toBe(threeRows);
+});
+
+// On a phone, search results stay put while focus moves.
+const showPhoneSearchResults = async (page, width, height) => {
+  const rail = await showFavorites(page, 40);
+  await page.setViewportSize({ width, height });
+  if (await page.locator('#chat-back-btn').isVisible()) await page.locator('#chat-back-btn').click();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  const railHeight = () => rail.evaluate(el => el.getBoundingClientRect().height);
+  await expect.poll(railHeight).toBe(142);
+  await page.locator('#search-input').fill('Jordan');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(5);
+  expect(await railHeight()).toBe(50);
+  const firstResult = page.locator('#conversation-list .convo-item').first();
+  return { railHeight, firstResult };
+};
+
+test('on a small phone, naming a new tab leaves the search results where they are', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 360, 640);
+  const resultTop = () => firstResult.evaluate(el => el.getBoundingClientRect().top);
+  const before = await resultTop();
+
+  // The new tab's name box takes focus from the search box, with the keyboard still up.
+  await page.locator('#sidebar-tab-add').click();
+  await expect(page.locator('.sidebar-tab-input')).toBeFocused();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(50);
+  expect(await resultTop()).toBe(before);
+});
+
+test('on a phone, one click on a search result opens it', async ({ page }) => {
+  const { firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const resultID = await firstResult.getAttribute('data-id');
+  await page.locator('#search-input').focus();
+  // Pressing the mouse takes focus from the search box before the click lands.
+  await firstResult.click();
+  await expect(page.locator('.sidebar')).toBeHidden();
+  await expect(page.locator('#chat-header')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => new URL(location.href).searchParams.get('conversation'))).toBe(resultID);
 });
 
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
