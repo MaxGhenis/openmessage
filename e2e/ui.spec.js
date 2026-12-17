@@ -3405,49 +3405,57 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .toBe(0);
 });
 
-// Google can refresh its session faster than the page checks the status, so
-// the page never sees it drop and no reconnect arrives to wake the message. It
-// tries again on a timer, waiting longer each time, and never gives up while
-// the platform says it is connected: the sixth failure is not the last.
-test('keeps retrying a send that failed while Google reconnected unseen', async ({ page }) => {
+// Google can refresh its session faster than the page checks its status, so
+// the page may never see it drop. The failed send says Google was down, so the
+// next status that says it is connected wakes the message, as a reconnect the
+// page saw would. Until then it waits for that status, not a clock.
+test('a send that failed while Google reconnected unseen goes at the next status', async ({ page }) => {
   const outbound = `Unseen reconnect ${Date.now()}`;
-  const failures = 8;
   const keys = [];
+  const connected = {
+    v2_primary: false,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: false, paired: true },
+  };
   await serveLegacySends(page);
   await page.route('**/api/send', route => {
     keys.push(route.request().postDataJSON().idempotency_key);
-    return route.fulfill(keys.length <= failures
+    return route.fulfill(keys.length === 1
       ? { status: 502, json: { error: 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.' } }
       : { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-unseen-reconnect' } });
   });
   const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
 
   await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
   await openConversation(page, 'Sarah Chen');
-  await page.clock.install();
   await page.locator('#compose-input').fill(outbound);
   await page.locator('#send-btn').click();
   await expect.poll(() => keys.length).toBe(1);
-  await page.waitForTimeout(300);
+  await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+
+  // It waits, queued rather than failed, with no timer of its own.
+  await page.waitForTimeout(3_000);
   expect(keys.length).toBe(1);
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  const id = (await stored())[0].id;
 
-  // 2 s, 4 s, 8 s, 16 s, 32 s, then a minute each time.
-  const waits = [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000];
-  for (let i = 0; i < waits.length; i++) {
-    await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
-    await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
-    // The page clock keeps running in real time, so test each wait by halves.
-    await page.clock.fastForward(waits[i] / 2);
-    await page.waitForTimeout(100);
-    expect(keys.length).toBe(i + 1);
-    await page.clock.fastForward(waits[i] / 2);
-    await expect.poll(() => keys.length).toBe(i + 2);
-  }
-
-  // The stub server never stores the sent message, so the bubble leaves the
-  // thread once the queue lets go of it.
+  // The status after Google reconnects says connected, as every status did.
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), connected);
+  await expect.poll(() => keys.length).toBe(2);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
-  expect(new Set(keys).size).toBe(1);
+  expect(id).toBeTruthy();
+  expect(keys).toEqual([id, id]);
+
+  // A later status starts nothing new.
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), connected);
+  await page.waitForTimeout(500);
+  expect(keys.length).toBe(2);
 });
 
 test('queues a text message while Google Messages needs repair', async ({ page }) => {

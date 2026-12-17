@@ -12391,22 +12391,6 @@ body.sidebar-resizing {
     return true;
   }
 
-  // A send can fail with "reconnecting" after the platform has already come
-  // back, as when Google refreshes its session in a fraction of a second. The
-  // page never sees the platform drop, so no reconnect arrives to wake the
-  // message. Check again later instead, as a reconnect would, waiting longer
-  // each time up to a minute. The message stays queued until it sends.
-  const queuedSendReconnectChecks = {};
-
-  function scheduleQueuedSendReconnectCheck(platform, attempts) {
-    if (queuedSendReconnectChecks[platform]) return;
-    const delayMs = Math.min(60000, 2000 * Math.pow(2, Math.min(Math.max(attempts, 1) - 1, 5)));
-    queuedSendReconnectChecks[platform] = setTimeout(() => {
-      delete queuedSendReconnectChecks[platform];
-      if (platformReadyForQueuedSend(platform)) resetQueuedSendsWaitingForReconnect(platform);
-    }, delayMs);
-  }
-
   function updateQueuedSendPlatformReadiness() {
     const next = {
       sms: platformReadyForQueuedSend('sms'),
@@ -12576,6 +12560,12 @@ body.sidebar-resizing {
               : (canTimedRetry
                 ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
                 : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
+            // Google can drop and come back faster than the page checks its
+            // status, so the page may never see the platform go down, and the
+            // reconnect that wakes a parked message never arrives. The failure
+            // says the platform was down: record that, so the next status that
+            // says it is connected wakes this message, as a reconnect would.
+            if (requiresReconnect) queuedSendPlatformReady[liveItem.platform] = false;
             updateQueuedSend(liveItem.id, {
               status: keepPending ? 'pending' : 'failed',
               sending_at: 0,
@@ -12586,9 +12576,6 @@ body.sidebar-resizing {
               // Sending this back repeats that one send. A 409 says whether that's still possible.
               interrupted_at: err.status === 409 ? err.interruptedAt : liveItem.interrupted_at,
             });
-            if (requiresReconnect && platformReadyForQueuedSend(liveItem.platform)) {
-              scheduleQueuedSendReconnectCheck(liveItem.platform, attempts);
-            }
             if (!keepPending && activeConvoId === liveItem.conversation_id) {
               showThreadFeedback(message, 'send');
             }
