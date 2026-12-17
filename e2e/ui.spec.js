@@ -8577,15 +8577,19 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.setViewportSize({ width: 1280, height: 720 });
   await openConversation(page, 'Sarah Chen');
 
-  await page.locator('#file-input').setInputFiles({
-    name: 'modal-photo.png',
-    mimeType: 'image/png',
-    buffer: makeSolidPNG(1600, 1200),
-  });
-  await page.locator('#send-btn').click();
-  const inlineImg = page.locator('#messages-area .msg .msg-media img').last();
-  await expect(inlineImg).toBeVisible();
-  await expect.poll(() => inlineImg.evaluate(el => el.naturalWidth)).toBe(1600);
+  // Wait for both photos to load from the server so Previous has a confirmed neighbor.
+  const inlineImg = page.locator('#messages-area .msg.sent:not(:has(.status-sending, .status-failed))')
+    .locator('.msg-media img[src^="/api/media/"]').last();
+  for (const [width, height] of [[400, 300], [1600, 1200]]) {
+    await page.locator('#file-input').setInputFiles({
+      name: `modal-photo-${width}.png`,
+      mimeType: 'image/png',
+      buffer: makeSolidPNG(width, height),
+    });
+    await page.locator('#send-btn').click();
+    await expect(inlineImg).toBeVisible();
+    await expect(inlineImg).toHaveJSProperty('naturalWidth', width);
+  }
 
   await page.locator('#file-input').setInputFiles({
     name: 'modal-clip.webm',
@@ -8648,11 +8652,13 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.keyboard.press('Enter');
   await expect(zoomResetBtn).toHaveText('150%');
 
-  // Cycling Shift+Tab wraps inside the modal from first focusable to last focusable,
-  // which is Next photo, because the thread has other photos.
+  // Shift+Tab wraps from Close to Next, then reaches Previous.
   await closeBtn.focus();
   await page.keyboard.press('Shift+Tab');
   await expect(overlay.locator('.fullscreen-next')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(overlay.locator('.fullscreen-prev')).toBeFocused();
+  await expect(overlay.locator('.fullscreen-prev')).toBeEnabled();
 
   // Disabling zoomOutBtn at 100% keeps focus inside the modal (never document.body).
   await zoomOutBtn.focus();
