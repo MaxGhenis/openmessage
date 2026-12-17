@@ -1,0 +1,196 @@
+name: Container probe (temporary)
+on:
+  push:
+    branches: [test/om-279-small]
+permissions:
+  contents: read
+jobs:
+  workflows:
+    name: lint and release scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Lint
+        run: |
+          docker run --rm -v "$PWD:/r" -w /r rhysd/actionlint:1.7.7 -no-color -shellcheck= .github/workflows/release.yml .github/workflows/test.yml && echo "PROBE lint PASS"
+      - name: The probe uses the same tag rules
+        run: |
+          for k in tags labels flavor context images; do
+            diff <(yq '.jobs.publish-container.steps[] | select(.id=="meta") | .with.'$k .github/workflows/release.yml) <(yq '.jobs.tags.steps[] | select(.id=="meta") | .with.'$k .github/workflows/om-279-probe.yml)
+          done
+          echo "PROBE same tag rules PASS"
+      - name: Release scripts on real tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          yq '.jobs.publish-container.steps[] | select(.id=="image") | .run' .github/workflows/release.yml > /tmp/image.sh
+          N="Check the tag still names this commit" yq '.jobs.publish-container.steps[] | select(.name==strenv(N)) | .run' .github/workflows/release.yml > /tmp/guard.sh
+          test -s /tmp/image.sh; test -s /tmp/guard.sh
+          bad=0
+          check() { if [ "$2" = "$3" ]; then echo "PROBE $1 PASS ($2)"; else echo "PROBE $1 FAIL: got '$2', want '$3'"; bad=1; fi; }
+          t128="v1.2.3-$(printf 'a%.0s' $(seq 121))"; t129="${t128}a"
+          for c in v0.2.9:ok v0.2.8:ok v0.2.9-rc.1:ok v0.3.0+build.1:refused latest:refused v1.2:refused v0.2.9-:refused "$t128:ok" "$t129:refused"; do
+            RELEASE_TAG=${c%%:*} GITHUB_OUTPUT=/tmp/out-$$; export RELEASE_TAG GITHUB_OUTPUT; : > $GITHUB_OUTPUT
+            if bash -e /tmp/image.sh >/dev/null 2>&1; then got=ok; else got=refused; fi
+            check "tag of ${#RELEASE_TAG} characters ${RELEASE_TAG:0:20}" "$got" "${c#*:}"
+            [ "$got" = ok ] && check "name for $RELEASE_TAG" "$(grep ^name= $GITHUB_OUTPUT)" "name=ghcr.io/maxghenis/openmessage"
+            check "no latest output for $RELEASE_TAG" "$(grep -c ^latest= $GITHUB_OUTPUT || true)" "0"
+          done
+          check "images only from a tag push" "$(yq '.jobs.publish-container.if' .github/workflows/release.yml)" "github.event_name == 'push'"
+          check "one image publish per tag at a time" "$(yq '.jobs.publish-container.concurrency.group' .github/workflows/release.yml) $(yq '.jobs.publish-container.concurrency.cancel-in-progress' .github/workflows/release.yml)" 'publish-container-$''{{ github.ref_name }} false'
+          check "the image job checks out the pushed commit" "$(yq '.jobs.publish-container.steps[] | select(.uses == "actions/checkout*") | .with' .github/workflows/release.yml)" "null"
+          check "the guard can stop the job" "$(N="Check the tag still names this commit" yq '.jobs.publish-container.steps[] | select(.name==strenv(N)) | .continue-on-error' .github/workflows/release.yml)" "null"
+          bp() { yq ".jobs.$1.steps[] | select(.uses == \"docker/build-push-action*\") | .with.$2" "$3"; }
+          R=.github/workflows/release.yml; P=.github/workflows/om-279-probe.yml
+          check "the image job pushes both platforms" "$(bp publish-container platforms $R) $(bp publish-container push $R) $(bp publish-container context $R)" "linux/amd64,linux/arm64 true ."
+          check "the probe builds what the image job builds" "$(bp platforms platforms $P) $(bp platforms context $P)" "linux/amd64,linux/arm64 ."
+          check "release jobs as on main" "$(diff <(yq -P 'del(.jobs.publish-container)' .github/workflows/release.yml) <(git show origin/main:.github/workflows/release.yml | yq -P '.') >/dev/null && echo same || echo changed)" "same"
+          # The tag guard, against a real origin
+          g=$(mktemp -d); git init -q --bare "$g/origin.git"; git clone -q "$g/origin.git" "$g/w" 2>/dev/null; cd "$g/w"
+          git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one; one=$(git rev-parse HEAD)
+          git -c user.name=t -c user.email=t@t commit -q --allow-empty -m two; two=$(git rev-parse HEAD); git push -q origin HEAD:refs/heads/main
+          git checkout -q "$one"
+          guard() { if RELEASE_TAG="$1" bash -e /tmp/guard.sh >/dev/null 2>&1; then echo ok; else echo refused; fi; }
+          git push -q origin "$one:refs/tags/v1.0.0"; check "guard: tag names this commit" "$(guard v1.0.0)" ok
+          git -c user.name=t -c user.email=t@t tag -a -m a v1.1.0 "$one"; git push -q origin v1.1.0; check "guard: annotated tag names this commit" "$(guard v1.1.0)" ok
+          git push -q -f origin "$two:refs/tags/v1.0.0"; check "guard: tag moved" "$(guard v1.0.0)" refused
+          git -c user.name=t -c user.email=t@t tag -f -a -m b v1.1.0 "$two" >/dev/null; git push -q -f origin v1.1.0; check "guard: annotated tag moved" "$(guard v1.1.0)" refused
+          git -c user.name=t -c user.email=t@t tag -a -m c archive/refs/tags/v1.0.0 "$one"; git push -q origin archive/refs/tags/v1.0.0
+          check "guard: tag moved, and another tag ending in its name is at this commit" "$(guard v1.0.0)" refused
+          git push -q origin "$one:refs/tags/archive/refs/tags/v2.0.0"; check "guard: no such tag, only one ending in its name" "$(guard v2.0.0)" refused
+          check "guard: no such tag" "$(guard v9.9.9)" refused
+          cd "$GITHUB_WORKSPACE"
+          exit $bad
+  tags:
+    name: image tags for ${{ matrix.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {tag: v0.2.9, want: "ghcr.io/maxghenis/openmessage:v0.2.9"}
+          - {tag: v0.2.9-rc.1, want: "ghcr.io/maxghenis/openmessage:v0.2.9-rc.1"}
+          - {tag: v0.2.8, want: "ghcr.io/maxghenis/openmessage:v0.2.8"}
+    env:
+      RELEASE_TAG: ${{ matrix.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: image
+        run: |
+          yq '.jobs.publish-container.steps[] | select(.id=="image") | .run' .github/workflows/release.yml > /tmp/image.sh
+          bash -e /tmp/image.sh
+      - id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          context: git
+          images: ${{ steps.image.outputs.name }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ env.RELEASE_TAG }}
+          labels: |
+            org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+      - env:
+          GOT: ${{ steps.meta.outputs.tags }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          WANT: ${{ matrix.want }}
+        run: |
+          got=$(printf '%s\n' "$GOT" | sort | xargs); echo "$LABELS"
+          [ "$got" = "$WANT" ] && echo "PROBE tags $RELEASE_TAG PASS ($got)" || { echo "PROBE tags $RELEASE_TAG FAIL ($got)"; exit 1; }
+  platforms:
+    name: both platforms, and arm64 runs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v4.4.0
+        with: {platforms: arm64}
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: VERSION=v9.9.9
+      - run: |
+          docker buildx build --platform linux/arm64 --load --build-arg VERSION=v9.9.9 -t om:arm64 .
+          echo "PROBE arch $(docker image inspect om:arm64 --format '{{.Architecture}}')"
+          echo "PROBE machine $(docker run --rm --platform linux/arm64 --entrypoint uname om:arm64 -m)"
+          # e_machine in the ELF header: b7 00 is AArch64, 3e 00 is x86-64.
+          m=$(docker run --rm --platform linux/arm64 --entrypoint sh om:arm64 -c 'head -c 20 /usr/local/bin/openmessage | tail -c 2 | od -An -tx1' | xargs)
+          [ "$m" = "b7 00" ] && echo "PROBE arm64 binary PASS ($m)" || { echo "PROBE arm64 binary FAIL ($m)"; exit 1; }
+          docker run -d --name arm --platform linux/arm64 om:arm64
+          for i in $(seq 60); do docker exec arm wget -qO- http://localhost:7007/healthz >/dev/null 2>&1 && { echo "PROBE arm64 serves PASS"; docker exec arm ffmpeg -version | head -1; docker logs arm 2>&1 | tail -3; exit 0; }; sleep 2; done
+          docker logs arm; echo "PROBE arm64 serves FAIL"; exit 1
+  context:
+    name: what the build sends, and the old user ID
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - run: |
+          decoys="session.json cookies.txt .env messages.db data/control.token internal/web/static/control.token internal/web/static/session.json.bak-1 cmd/session.json.bak-2 cmd/session.json cmd/cookies-new.txt cmd/.env cmd/.env.local cmd/x/cookies.txt internal/messages.db internal/messages.db-wal internal/store.sqlite3"
+          mkdir -p data cmd/x && touch $decoys
+          printf 'FROM busybox\nCOPY . /ctx\n' > /tmp/Ctx
+          docker build -q -f /tmp/Ctx -t ctx . && docker run --rm ctx sh -c 'cd /ctx; find . -type f' | sort > /tmp/sent
+          wc -l < /tmp/sent
+          for d in $decoys; do if grep -Fx "./$d" /tmp/sent; then echo "PROBE decoys FAIL: $d"; exit 1; fi; done
+          echo "PROBE decoys PASS"; cut -d/ -f2 /tmp/sent | sort | uniq -c
+          git ls-files cmd internal main.go go.mod go.sum | sort > /tmp/want; sed 's|^\./||' /tmp/sent > /tmp/have
+          diff /tmp/want <(sort /tmp/have) && echo "PROBE every tracked source file is sent PASS"
+      - run: |
+          git worktree add -q /tmp/main origin/main && docker build -q -t main /tmp/main
+          echo "PROBE main's user: $(docker run --rm --entrypoint id main)"
+  broken:
+    name: the smoke test notices ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: nothing broken, edit: "true", want: pass}
+          - {name: no MCP endpoints, edit: "sed -i 's/^CMD .*/CMD [\"serve\"]/' Dockerfile", want: fail}
+          - {name: a root user, edit: "sed -i '/^USER /d' Dockerfile", want: fail}
+          - {name: no ffmpeg, edit: "sed -i 's/ tzdata ffmpeg/ tzdata/' Dockerfile", want: fail}
+          - {name: no time zones, edit: "sed -i 's/ tzdata ffmpeg/ ffmpeg/' Dockerfile", want: fail}
+          - {name: a missing version, edit: "sed -i 's/ -X main.version=[^\"]*//' Dockerfile", want: fail}
+          - {name: a port open to the network, edit: "sed -i 's/127.0.0.1:7007:7007/7007:7007/' docker-compose.yml", want: fail}
+          - {name: data it can't write, edit: "sed -i 's/chown 100:101 .data/true/' Dockerfile", want: fail}
+          - {name: a server the host can't reach, edit: "sed -i 's/OPENMESSAGES_HOST: 0.0.0.0/OPENMESSAGES_HOST: 127.0.0.1/' docker-compose.yml", want: fail}
+          - {name: a smoke test using Compose's default name, edit: "sed -i 's/OPENMESSAGE_IMAGE: openmessage:test/OPENMESSAGE_IMAGE: openmessage:latest/' .github/workflows/test.yml", want: fail, stage: build}
+          - {name: Compose ignoring OPENMESSAGE_IMAGE, edit: "sed -i 's/image: ${OPENMESSAGE_IMAGE:-openmessage:latest}/image: openmessage:latest/' docker-compose.yml", want: fail, stage: build}
+    env:
+      OPENMESSAGE_IMAGE: openmessage:test
+      COMPOSE_PROJECT_NAME: openmessage-container-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Break it
+        env:
+          EDIT: ${{ matrix.edit }}
+        run: |
+          bash -ec "$EDIT"; git diff --stat -- Dockerfile docker-compose.yml .github/workflows/test.yml
+          if [ "$EDIT" != true ] && git diff --quiet -- Dockerfile docker-compose.yml .github/workflows/test.yml; then echo "PROBE ${{ matrix.name }} FAIL: the edit changed nothing"; exit 1; fi
+      - name: Smoke test
+        env:
+          NAME: ${{ matrix.name }}
+          WANT: ${{ matrix.want }}
+          STAGE: ${{ matrix.stage }}
+        run: |
+          # Use the smoke job's own environment, not this probe's.
+          OPENMESSAGE_IMAGE=$(yq '.jobs.container.env.OPENMESSAGE_IMAGE' .github/workflows/test.yml); export OPENMESSAGE_IMAGE
+          COMPOSE_PROJECT_NAME=$(yq '.jobs.container.env.COMPOSE_PROJECT_NAME' .github/workflows/test.yml); export COMPOSE_PROJECT_NAME
+          for n in "Build container" "Verify runtime and Compose health check"; do N="$n" yq '.jobs.container.steps[] | select(.name==strenv(N)) | .run' .github/workflows/test.yml > "/tmp/$n.sh"; test -s "/tmp/$n.sh"; done
+          if ! bash -e "/tmp/Build container.sh" > /tmp/build.log 2>&1; then
+            tail -20 /tmp/build.log
+            [ "$STAGE" = build ] && [ "$WANT" = fail ] && { echo "PROBE $NAME PASS (build step: fail)"; exit 0; }
+            echo "PROBE $NAME FAIL: it didn't build"; exit 1
+          fi
+          [ "$STAGE" = build ] && { echo "PROBE $NAME FAIL: the build step passed"; exit 1; }
+          if bash -ex "/tmp/Verify runtime and Compose health check.sh" > /tmp/v.log 2>&1; then got=pass; else got=fail; fi
+          tail -12 /tmp/v.log; docker compose logs 2>&1 | tail -8
+          [ "$got" = "$WANT" ] && echo "PROBE $NAME PASS (smoke test: $got)" || { echo "PROBE $NAME FAIL (smoke test: $got)"; exit 1; }
