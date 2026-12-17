@@ -5350,53 +5350,6 @@ test('an interrupted photo or GIF names the send it repeats', async ({ page }) =
   expect(keys).toEqual(['tmp_gif', 'tmp_gif', expect.stringMatching(/^tmp_/), keys[2]]);
 });
 
-test('prunes a stale failed queued bubble when the retry is already sent', async ({ page, request }) => {
-  const outbound = `Recovered retry ${Date.now()}`;
-  const now = Date.now();
-  const staleID = `tmp_stale_${now}`;
-
-  await request.post('/_e2e/messages', {
-    data: {
-      body: outbound,
-      conversation_id: 'conv1',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: now,
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: staleID,
-    },
-  });
-  const sarahConversationID = await page.evaluate(async () => {
-    const response = await fetch('/api/conversations?limit=200');
-    const conversations = await response.json();
-    return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
-  });
-  await page.evaluate(({ body, timestamp, conversationID, id }) => {
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-      id,
-      conversation_id: conversationID,
-      platform: 'sms',
-      type: 'text',
-      body,
-      timestamp_ms: timestamp - 1000,
-      status: 'failed',
-      last_error: 'local persistence failed',
-    }]));
-  }, { body: outbound, timestamp: now, conversationID: sarahConversationID, id: staleID });
-
-  await page.reload();
-  await openConversation(page, 'Sarah Chen');
-
-  await expect(page.locator('#messages-area .msg').filter({ hasText: outbound })).toHaveCount(1);
-  const recoveredMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
-  await expect(recoveredMessage.locator('.msg-status.status-failed')).toHaveCount(0);
-  await expect(recoveredMessage.locator('.msg-retry-send')).toHaveCount(0);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
-    .toBe(0);
-});
-
 test('refreshes the active thread from SSE invalidations', async ({ page, request }) => {
   const inbound = `SSE inbound ${Date.now()}`;
 

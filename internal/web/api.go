@@ -989,9 +989,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishMessages(convID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"message_id": resolvedMsgID,
-			"status":     resp.GetStatus().String(),
-			"success":    success,
+			"status":  resp.GetStatus().String(),
+			"success": success,
 		})
 	}
 
@@ -1883,6 +1882,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		_, _ = w.Write(data)
 	})
 
+	mux.HandleFunc("GET /api/sent-keys", handleSentKeys(store, opts.V2))
+
 	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			httpError(w, "method not allowed", 405)
@@ -2082,9 +2083,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishMessages(req.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"message_id": resolvedMsgID,
-			"status":     resp.GetStatus().String(),
-			"success":    success,
+			"status":  resp.GetStatus().String(),
+			"success": success,
 		})
 	})
 
@@ -3163,9 +3163,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishDrafts(draft.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"message_id": resolvedMsgID,
-			"status":     resp.GetStatus().String(),
-			"success":    success,
+			"status":  resp.GetStatus().String(),
+			"success": success,
 		})
 	})
 

@@ -1114,6 +1114,26 @@ func isRequestBoundOrConfirmedRemoteID(remoteMessageID string, item OutboxItem) 
 	return item.ResultRemoteID != nil && remoteMessageID == *item.ResultRemoteID
 }
 
+// HoldsIntent reports whether the outbox has a send with this idempotency key in
+// the conversation, whatever became of it. Sending it again would find that row
+// and send nothing.
+func (r *OutboxRepository) HoldsIntent(ctx context.Context, conversationID, idempotencyKey string) (bool, error) {
+	var held bool
+	err := r.store.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM outbox
+			WHERE account_id = (SELECT account_id FROM conversations WHERE conversation_id = ?)
+				AND idempotency_key = ?
+				AND conversation_id = ?
+		)
+	`, conversationID, idempotencyKey, conversationID).Scan(&held)
+	if err != nil {
+		return false, fmt.Errorf("look up idempotency key in conversation %q: %w", conversationID, err)
+	}
+	return held, nil
+}
+
 // EarliestDue returns the wall-clock time at which the earliest queued or
 // not-dispatched row becomes leaseable, or ok=false when none exist.
 func (r *OutboxRepository) EarliestDue(ctx context.Context) (time.Time, bool, error) {
@@ -3140,7 +3160,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
+	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, '')
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3154,47 +3174,13 @@ type LocalMessageDelivery struct {
 	ConfirmedAtMS  int64
 	UpdatedAtMS    int64
 	ResultRemoteID string
-	IdempotencyKey string
-}
-
-// SeedConfirmedOutbox records an already-confirmed outbox entry for an existing
-// outgoing message (used by test/E2E harnesses to simulate confirmed sends with
-// a known idempotency key).
-func (r *OutboxRepository) SeedConfirmedOutbox(
-	ctx context.Context,
-	item NewOutboxItem,
-	resultRemoteID string,
-	confirmedAtMS int64,
-) error {
-	if confirmedAtMS <= 0 {
-		confirmedAtMS = 1
-	}
-	if item.ScheduledForMS <= 0 {
-		item.ScheduledForMS = confirmedAtMS
-	}
-	if _, err := r.store.db.ExecContext(ctx, `
-		INSERT INTO outbox (
-			outbox_id, account_id, conversation_id, kind, idempotency_key,
-			payload_hash, operation, state, local_message_id, transport_request_id,
-			result_remote_id, attempt_count, scheduled_for_ms, confirmed_at_ms,
-			created_at_ms, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, 1, ?, ?, ?, ?)
-	`,
-		item.OutboxID, item.AccountID, item.ConversationID, item.Kind, item.IdempotencyKey,
-		item.PayloadHash, item.Operation, item.LocalMessageID, item.TransportRequestID,
-		resultRemoteID, item.ScheduledForMS, confirmedAtMS,
-		confirmedAtMS, confirmedAtMS,
-	); err != nil {
-		return fmt.Errorf("seed confirmed outbox %q: %w", item.OutboxID, err)
-	}
-	return nil
 }
 
 // LatestDeliveryForLocalMessage returns the delivery state, first transport
 // confirmation timestamp (falling back to updated_at_ms on legacy rows), last
-// update timestamp, transport result remote ID (populated on confirmed and
-// store-failed sends), and idempotency key of the most recent outbox row for
-// an optimistic outgoing message.
+// update timestamp, and transport result remote ID (populated on confirmed and
+// store-failed sends) of the most recent outbox row for an optimistic outgoing
+// message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
@@ -3202,7 +3188,7 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
+	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}

@@ -11287,6 +11287,11 @@ body.sidebar-resizing {
         label: 'Copy link',
         action: 'copy-link',
       } : null,
+      failedQueuedSend ? { type: 'divider' } : null,
+      failedQueuedSend ? {
+        label: 'Remove failed message',
+        action: 'remove-queued-send',
+      } : null,
     ];
   }
 
@@ -11830,57 +11835,6 @@ body.sidebar-resizing {
   }
 
   const PENDING_SEND_PRUNE_GRACE_MS = 60 * 1000;
-  const PENDING_SEND_LOCK_PREFIX = 'openmessage.pendingSend:';
-
-  function queuedSendLockName(id) {
-    return `${PENDING_SEND_LOCK_PREFIX}${id}`;
-  }
-
-  function withQueuedSendLock(id, fn) {
-    if (typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.request !== 'function') {
-      return Promise.resolve().then(fn);
-    }
-    return navigator.locks.request(queuedSendLockName(id), { mode: 'shared' }, fn);
-  }
-
-  function hasStoredSendingQueuedSends() {
-    return storedQueuedSends().some(item => String(item.status || '').trim() === 'sending');
-  }
-
-  async function queryLiveQueuedSendLockState() {
-    const checkedIDs = new Map();
-    storedQueuedSends().forEach(item => {
-      if (String(item.status || '').trim() === 'sending') {
-        checkedIDs.set(item.id, Number(item.sending_at || 0));
-      }
-    });
-    if (!checkedIDs.size) {
-      return { liveIDs: new Set(), checkedIDs };
-    }
-    if (typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.query !== 'function') {
-      return null;
-    }
-    const state = await navigator.locks.query();
-    const liveIDs = new Set();
-    (state && Array.isArray(state.held) ? state.held : []).forEach(lock => {
-      if (lock && typeof lock.name === 'string' && lock.name.startsWith(PENDING_SEND_LOCK_PREFIX)) {
-        liveIDs.add(lock.name.slice(PENDING_SEND_LOCK_PREFIX.length));
-      }
-    });
-    return { liveIDs, checkedIDs };
-  }
-
-  function storedSendingQueuedSendIsLive(item, lockState) {
-    const sendingAt = Number(item && item.sending_at || 0);
-    const canQueryLocks = typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.query === 'function';
-    if (!canQueryLocks) {
-      return sendingAt > 0 && Date.now() - sendingAt < PENDING_SEND_PRUNE_GRACE_MS;
-    }
-    if (!lockState || !lockState.checkedIDs || !lockState.checkedIDs.has(item.id) || lockState.checkedIDs.get(item.id) !== sendingAt) {
-      return null;
-    }
-    return lockState.liveIDs.has(item.id);
-  }
 
   function queuedSendIDTimestampMS(id) {
     const match = /^tmp_([0-9a-z]+)_/i.exec(String(id || ''));
@@ -12150,119 +12104,29 @@ body.sidebar-resizing {
     };
   }
 
-  function queuedSendConfirmedByMessage(item, message) {
-    if (!item || item.status !== 'failed' || !message || message._pendingSend) return false;
-    if (!message.IsFromMe || isFailedMessageStatus(message.Status)) return false;
-    if (String(message.ConversationID || '') !== item.conversation_id) return false;
-    const messageKey = String(message.idempotency_key || '').trim();
-    return !!messageKey && messageKey === item.id;
+  // A send can fail here and go out anyway, say when only its answer got lost.
+  // The server knows by the ID each was sent with; a message with the same words
+  // proves nothing.
+  async function dropFailedSendsThatWentOut(conversationID) {
+    const failed = queuedSendsForConversation(conversationID).filter(item => item.status === 'failed');
+    if (!failed.length) return;
+    const params = new URLSearchParams({ conversation_id: conversationID });
+    failed.forEach(item => params.append('key', item.id));
+    try {
+      const { sent } = await fetchJSON(`/api/sent-keys?${params}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      dropQueuedSends(failed.filter(item => sent.includes(item.id)));
+    } catch (err) {
+      console.warn('Failed to check whether failed messages went out:', err);
+    }
   }
 
-  const confirmedSendingQueuedSends = new Map(); // id -> sending_at
-
-  function removePrunedQueuedSends(toRemove) {
-    if (!toRemove || !toRemove.length) return;
-    saveQueuedSends(...toRemove);
-    toRemove.forEach(id => {
-      deletePendingSendFile(id).catch(err => console.warn('Failed to delete confirmed queued send attachment:', err));
-    });
-  }
-
-  function pruneUnverifiedSendingQueuedSends(candidateIDs) {
-    if (!candidateIDs || !candidateIDs.length) return;
-    queryLiveQueuedSendLockState().then(lockState => {
-      if (!lockState) return;
-      const candidateSet = new Set(candidateIDs);
-      const inMemoryIDs = new Set(pendingSendQueue.map(item => item && item.id).filter(Boolean));
-      const toRemove = storedQueuedSends()
-        .filter(item => {
-          if (!candidateSet.has(item.id) || inMemoryIDs.has(item.id)) return false;
-          if (String(item.status || '').trim() !== 'sending') return false;
-          if (confirmedSendingQueuedSends.has(item.id)
-            && confirmedSendingQueuedSends.get(item.id) !== Number(item.sending_at || 0)) {
-            return false;
-          }
-          return storedSendingQueuedSendIsLive(item, lockState) === false;
-        })
-        .map(item => item.id);
-      toRemove.forEach(id => confirmedSendingQueuedSends.delete(id));
-      removePrunedQueuedSends(toRemove);
-    }).catch(() => {});
-  }
-
-  function pruneQueuedSendsConfirmedByMessages(messages, conversationID, lockState = null) {
-    const confirmedMessages = (messages || []).filter(message => message
-      && !message._pendingSend
-      && message.IsFromMe
-      && !isFailedMessageStatus(message.Status)
-      && String(message.idempotency_key || '').trim());
-    const removed = [];
-    if (confirmedMessages.length) {
-      pendingSendQueue = pendingSendQueue.filter(item => {
-        if (!item || item.conversation_id !== conversationID) return true;
-        if (!confirmedMessages.some(message => queuedSendConfirmedByMessage(item, message))) return true;
-        removed.push(item.id);
-        return false;
-      });
-    }
-    if (!removed.length && !confirmedSendingQueuedSends.size) return;
-    // Another tab may have retried one of these, and its newer copy stays while
-    // pending or while a live tab still holds the send lock. Remember confirmed
-    // sending entries with their sending_at so we prune them once the lock is gone.
-    const retried = new Set();
-    const unverifiedSendingIDs = [];
-    const removedSet = new Set(removed);
-    const inMemoryIDs = new Set(pendingSendQueue.map(item => item && item.id).filter(Boolean));
-    const abandonedSendingToRemove = [];
-    const storedIDs = new Set();
-    storedQueuedSends().forEach(item => {
-      storedIDs.add(item.id);
-      const normalized = normalizeQueuedSend(item);
-      if (!normalized) return;
-      if (normalized.status === 'pending') {
-        confirmedSendingQueuedSends.delete(item.id);
-        if (removedSet.has(item.id)) retried.add(item.id);
-        return;
-      }
-      if (String(item.status || '').trim() === 'sending') {
-        const sendingAt = Number(item.sending_at || 0);
-        const matchesConfirmedSending = !inMemoryIDs.has(item.id)
-          && confirmedSendingQueuedSends.has(item.id)
-          && confirmedSendingQueuedSends.get(item.id) === sendingAt;
-        if (!removedSet.has(item.id) && !matchesConfirmedSending) {
-          if (confirmedSendingQueuedSends.has(item.id)) {
-            confirmedSendingQueuedSends.delete(item.id);
-          }
-          return;
-        }
-        const live = storedSendingQueuedSendIsLive(item, lockState);
-        if (live === true) {
-          retried.add(item.id);
-          confirmedSendingQueuedSends.set(item.id, sendingAt);
-        } else if (live === null) {
-          retried.add(item.id);
-          confirmedSendingQueuedSends.set(item.id, sendingAt);
-          unverifiedSendingIDs.push(item.id);
-        } else {
-          confirmedSendingQueuedSends.delete(item.id);
-          if (!removedSet.has(item.id) && matchesConfirmedSending) {
-            abandonedSendingToRemove.push(item.id);
-          }
-        }
-      } else {
-        confirmedSendingQueuedSends.delete(item.id);
-      }
-    });
-    for (const id of [...confirmedSendingQueuedSends.keys()]) {
-      if (!storedIDs.has(id)) {
-        confirmedSendingQueuedSends.delete(id);
-      }
-    }
-    const toRemove = removed.filter(id => !retried.has(id)).concat(abandonedSendingToRemove);
-    removePrunedQueuedSends(toRemove);
-    if (unverifiedSendingIDs.length) {
-      pruneUnverifiedSendingQueuedSends(unverifiedSendingIDs);
-    }
+  function dropQueuedSends(items) {
+    if (!items.length) return;
+    const ids = items.map(item => item.id);
+    pendingSendQueue = pendingSendQueue.filter(item => !ids.includes(item.id));
+    saveQueuedSends(...ids);
+    if (items.some(item => item.conversation_id === activeConvoId)) syncQueuedSendsForActiveConversation();
+    ids.forEach(id => deletePendingSendFile(id));
   }
 
   function deleteSettlingQueuedSend(id) {
@@ -12278,9 +12142,6 @@ body.sidebar-resizing {
     const fetchedIDs = Array.isArray(fetchedMessages)
       ? new Set(fetchedMessages.map(message => String((message && message.MessageID) || '')))
       : null;
-    const fetchedKeys = Array.isArray(fetchedMessages)
-      ? new Set(fetchedMessages.map(message => String((message && message.idempotency_key) || '').trim()).filter(Boolean))
-      : null;
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item) {
         settlingQueuedSends.delete(id);
@@ -12291,15 +12152,13 @@ body.sidebar-resizing {
         || entry.minFetchGeneration <= fetchGeneration
         || (fetchedIDs && entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID))
         || (fetchedIDs && fetchedIDs.has(id))
-        || (fetchedKeys && fetchedKeys.has(id))
       ) {
         deleteSettlingQueuedSend(id);
       }
     }
   }
 
-  function mergeQueuedSends(messages, conversationID, lockState = null) {
-    pruneQueuedSendsConfirmedByMessages(messages, conversationID, lockState);
+  function mergeQueuedSends(messages, conversationID) {
     const base = (messages || []).filter(message => !message._pendingSend);
     const queued = queuedSendsForConversation(conversationID).map(queuedSendMessage);
     const queuedIDs = new Set(queued.map(m => m.MessageID));
@@ -12609,51 +12468,47 @@ body.sidebar-resizing {
     const attemptedIDs = new Set();
     try {
       while (true) {
-        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
-        if (!item) break;
-        attemptedIDs.add(item.id);
-        await withQueuedSendLock(item.id, async () => {
-          const liveItem = findQueuedSend(item.id);
-          if (!liveItem || !queuedSendCanFlush(liveItem)) return;
-          const googleGenerationAtSend = googleConnectionGeneration();
-          updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
-          try {
-            const acceptedMessageID = await sendQueuedItem(liveItem);
-            await removeQueuedSend(liveItem.id, { preserveVisible: true, acceptedMessageID });
-            settledIDs.push(liveItem.id);
-            sentAny = true;
-          } catch (err) {
-            const openFs = document.querySelector('.msg-image-fullscreen');
-            if (openFs && openFs._triggerMsgID === liveItem.id) {
-              delete openFs._pendingTmpMedia;
-            }
-            const attempts = Number(liveItem.attempts || 0) + 1;
-            const retryable = queuedSendErrorIsRetryable(err);
-            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
-            const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
-            const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
-            const keepPending = requiresReconnect || canTimedRetry;
-            const message = requiresReconnect
-              ? queuedSendWaitingMessage(liveItem)
-              : (canTimedRetry
-                ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
-                : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
-            updateQueuedSend(liveItem.id, {
-              status: keepPending ? 'pending' : 'failed',
-              sending_at: 0,
-              attempts,
-              wait_for_reconnect: requiresReconnect,
-              reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,
-              next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
-              last_error: message,
-              // Sending this back repeats that one send. A 409 says whether that's still possible.
-              interrupted_at: err.status === 409 ? err.interruptedAt : liveItem.interrupted_at,
-            });
-            if (!keepPending && activeConvoId === liveItem.conversation_id) {
-              showThreadFeedback(message, 'send');
-            }
+        const liveItem = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
+        if (!liveItem) break;
+        attemptedIDs.add(liveItem.id);
+        const googleGenerationAtSend = googleConnectionGeneration();
+        updateQueuedSend(liveItem.id, { status: 'sending', last_error: '' });
+        try {
+          const acceptedMessageID = await sendQueuedItem(liveItem);
+          await removeQueuedSend(liveItem.id, { preserveVisible: true, acceptedMessageID });
+          settledIDs.push(liveItem.id);
+          sentAny = true;
+        } catch (err) {
+          const openFs = document.querySelector('.msg-image-fullscreen');
+          if (openFs && openFs._triggerMsgID === liveItem.id) {
+            delete openFs._pendingTmpMedia;
           }
-        });
+          const attempts = Number(liveItem.attempts || 0) + 1;
+          const retryable = queuedSendErrorIsRetryable(err);
+          const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
+          const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+          const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
+          const keepPending = requiresReconnect || canTimedRetry;
+          const message = requiresReconnect
+            ? queuedSendWaitingMessage(liveItem)
+            : (canTimedRetry
+              ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
+              : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
+          updateQueuedSend(liveItem.id, {
+            status: keepPending ? 'pending' : 'failed',
+            attempts,
+            wait_for_reconnect: requiresReconnect,
+            reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,
+            next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
+            last_error: message,
+            // Sending this back repeats that one send. A 409 says whether that's still possible.
+            interrupted_at: err.status === 409 ? err.interruptedAt : liveItem.interrupted_at,
+          });
+          if (!keepPending) {
+            if (activeConvoId === liveItem.conversation_id) showThreadFeedback(message, 'send');
+            dropFailedSendsThatWentOut(liveItem.conversation_id);
+          }
+        }
       }
     } finally {
       pendingSendFlushInProgress = false;
@@ -12703,7 +12558,6 @@ body.sidebar-resizing {
     }
     const updated = updateQueuedSend(id, {
       status: 'pending',
-      sending_at: 0,
       wait_for_reconnect: false,
       next_attempt_at: 0,
       last_error: '',
@@ -13714,7 +13568,6 @@ body.sidebar-resizing {
       if (Boolean(a.Edited) !== Boolean(b.Edited)) return true;
       if (String(a.MediaID || '') !== String(b.MediaID || '')) return true;
       if (String(a.ReplyToID || '') !== String(b.ReplyToID || '')) return true;
-      if (String(a.idempotency_key || '') !== String(b.idempotency_key || '')) return true;
       const aReacts = Array.isArray(a.Reactions) ? a.Reactions.length : 0;
       const bReacts = Array.isArray(b.Reactions) ? b.Reactions.length : 0;
       if (aReacts !== bReacts) return true;
@@ -15214,10 +15067,8 @@ body.sidebar-resizing {
         if (threadInvalidationSeq === startInvalidationSeq) {
           threadMessagesInvalidated = false;
         }
-        const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
-        if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
-        loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
+        loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
@@ -15353,8 +15204,6 @@ body.sidebar-resizing {
           return;
         }
 
-        const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
-        if (!canCommitThreadFetch(fetchGeneration)) return;
         latestMsgs.forEach(m => {
           const id = messageIDString(m);
           if (id) {
@@ -15390,7 +15239,7 @@ body.sidebar-resizing {
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
-        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId, queuedSendLockState);
+        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         if (!hadCommitted || pendingInitialThreadLoad) {
@@ -15434,6 +15283,7 @@ body.sidebar-resizing {
         preserveAnchor: previousAnchor,
       });
       scheduleThreadDateDividerRefresh();
+      if (!older) dropFailedSendsThatWentOut(convoId);
     } catch (err) {
       console.error('Failed to load messages:', err);
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
@@ -19673,6 +19523,12 @@ body.sidebar-resizing {
           const primaryURL = context.targetURL || urls[0] || '';
           if (action === 'retry-queued-send') {
             await retryQueuedSend(message.MessageID);
+            return;
+          }
+          if (action === 'remove-queued-send') {
+            // The menu can outlive the failure, when another tab or a check gets it sent.
+            const item = findQueuedSend(message.MessageID);
+            if (item && item.status === 'failed') dropQueuedSends([item]);
             return;
           }
           if (action === 'reply-message') {
