@@ -5471,6 +5471,45 @@ html[data-theme="light"] .theme-icon-moon {
   backdrop-filter: none;
 }
 
+/* Sits in the gap between the thread and the typed text, so it covers neither. */
+.scroll-to-latest-btn {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-accent);
+  border-radius: 13px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-50%);
+  transition: opacity 0.15s, visibility 0.15s;
+}
+
+.scroll-to-latest-btn.show {
+  opacity: 1;
+  visibility: visible;
+}
+
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.scroll-to-latest-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
 .compose-row {
   display: flex;
   width: 100%;
@@ -6406,6 +6445,11 @@ html[data-theme="light"] .theme-icon-moon {
     gap: 6px;
   }
 
+  .scroll-to-latest-btn {
+    top: -6px;
+    height: 22px;
+  }
+
   .compose-input {
     min-height: 36px;
     padding-top: 8px;
@@ -6737,6 +6781,9 @@ html[data-theme="light"] .theme-icon-moon {
       </div>
     </div>
     <div class="compose-bar" id="compose-bar" style="display:none">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
       <div class="compose-row">
         <input type="file" id="file-input" accept="image/*,video/*,audio/*" style="display:none">
         <button class="attach-btn" id="attach-btn" title="Attach media" aria-label="Attach media">
@@ -7073,6 +7120,7 @@ html[data-theme="light"] .theme-icon-moon {
   const $messagesArea = document.getElementById('messages-area');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
   const $composeGifPanel = document.getElementById('compose-gif-panel');
   const $composeEmojiBtn = document.getElementById('compose-emoji-btn');
@@ -13591,6 +13639,7 @@ html[data-theme="light"] .theme-icon-moon {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -13602,6 +13651,21 @@ html[data-theme="light"] .theme-icon-moon {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
   }
+
+  // A search result has its own way back: clearing the search.
+  function syncScrollToLatestButton() {
+    const away = !isThreadNearBottom() || lastRenderedWindowEnd < loadedMessages.length;
+    $scrollToLatestBtn.classList.toggle('show', away && loadedMessages.length > 0 && threadSearchMode !== 'centered');
+  }
+
+  // Does what happens after you send a message.
+  $scrollToLatestBtn.addEventListener('click', event => {
+    if (!activeConvoId || !loadedMessages.length) return;
+    renderLoadedMessages({ stickToBottom: true });
+    loadMessages(activeConvoId, { poll: true, forceBottom: true });
+    // The button hides now. After a key press, the focus goes on to the message box.
+    if (event.detail === 0) $composeInput.focus();
+  });
 
   function syncThreadBottomFollowState() {
     threadShouldFollowBottom = isThreadNearBottom();
@@ -13662,6 +13726,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -13677,6 +13742,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -15053,6 +15119,7 @@ html[data-theme="light"] .theme-icon-moon {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(60);
   }
 
@@ -15715,6 +15782,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
