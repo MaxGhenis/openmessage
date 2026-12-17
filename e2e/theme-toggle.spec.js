@@ -2,130 +2,135 @@ const { test, expect } = require('@playwright/test');
 
 const THEME_STORAGE_KEY = 'openmessage:theme';
 
-async function readThemeState(page) {
-  return page.evaluate((storageKey) => {
-    const html = document.documentElement;
-    const rootStyle = window.getComputedStyle(html);
-    const meta = document.querySelector('meta[name="theme-color"]');
-    const sidebarBtn = document.getElementById('theme-toggle-btn');
-    const chatBtn = document.getElementById('chat-header-theme-btn');
-    return {
-      dataTheme: html.getAttribute('data-theme'),
-      colorScheme: rootStyle.colorScheme,
-      bgSurface: rootStyle.getPropertyValue('--bg-surface').trim(),
-      themeColorMeta: meta ? meta.getAttribute('content') : null,
-      storedTheme: window.localStorage.getItem(storageKey),
-      sidebarPressed: sidebarBtn ? sidebarBtn.getAttribute('aria-pressed') : null,
-      sidebarLabel: sidebarBtn ? sidebarBtn.getAttribute('aria-label') : null,
-      chatPressed: chatBtn ? chatBtn.getAttribute('aria-pressed') : null,
-      chatDisplay: chatBtn ? window.getComputedStyle(chatBtn).display : null,
-      sunDisplay: sidebarBtn ? window.getComputedStyle(sidebarBtn.querySelector('.theme-icon-sun')).display : null,
-      moonDisplay: sidebarBtn ? window.getComputedStyle(sidebarBtn.querySelector('.theme-icon-moon')).display : null,
-    };
-  }, THEME_STORAGE_KEY);
+function storedTheme(page) {
+  return page.evaluate(key => localStorage.getItem(key), THEME_STORAGE_KEY);
+}
+
+async function expectTheme(page, theme, { automatic = false } = {}) {
+  const dark = theme === 'dark';
+  const button = page.locator('#theme-toggle-btn');
+  if (automatic) {
+    await expect(page.locator('html[data-theme]')).toHaveCount(0);
+  } else {
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+  }
+  await expect(page.locator('html')).toHaveCSS('color-scheme', theme);
+  await expect(page.locator('#sidebar')).toHaveCSS('background-color', dark ? 'rgb(13, 23, 40)' : 'rgb(247, 249, 252)');
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', dark ? '#09111c' : '#f7f9fc');
+  await expect(button).toHaveAttribute('aria-pressed', String(dark));
+  await expect(button).toHaveAttribute('aria-label', dark
+    ? 'Dark mode on (switch to light mode)'
+    : 'Dark mode off (switch to dark mode)');
+  await expect(button.locator('.theme-icon-sun')).toBeVisible({ visible: dark });
+  await expect(button.locator('.theme-icon-moon')).toBeVisible({ visible: !dark });
 }
 
 test.describe('Dark mode toggle button', () => {
-  test('follows system preference by default, toggles between dark and light, persists across reloads, and hides duplicate chat toggle on desktop', async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.emulateMedia({ colorScheme: 'dark' });
+  test.use({ viewport: { width: 1280, height: 800 }, colorScheme: 'dark' });
+
+  test('follows the system until overridden and keeps the override across system changes and reloads', async ({ page }) => {
     await page.goto('/');
-    await expect(page.locator('#theme-toggle-btn')).toBeVisible();
-
-    // Default follows dark system preference with no stored override.
-    let state = await readThemeState(page);
-    expect(state.dataTheme).toBeNull();
-    expect(state.colorScheme).toBe('dark');
-    expect(state.bgSurface).toBe('#0d1728');
-    expect(state.themeColorMeta).toBe('#09111c');
-    expect(state.storedTheme).toBeNull();
-    expect(state.sidebarPressed).toBe('true');
-    expect(state.chatPressed).toBe('true');
-    expect(state.chatDisplay).toBe('none');
-    expect(state.sunDisplay).not.toBe('none');
-    expect(state.moonDisplay).toBe('none');
-
-    // System preference changes apply automatically while no manual override is saved.
+    await expectTheme(page, 'dark', { automatic: true });
     await page.emulateMedia({ colorScheme: 'light' });
-    await expect.poll(async () => (await readThemeState(page)).sidebarPressed).toBe('false');
-    state = await readThemeState(page);
-    expect(state.dataTheme).toBeNull();
-    expect(state.colorScheme).toBe('light');
-    expect(state.bgSurface).toBe('#f7f9fc');
-    expect(state.themeColorMeta).toBe('#f7f9fc');
-    expect(state.storedTheme).toBeNull();
-    expect(state.sunDisplay).toBe('none');
-    expect(state.moonDisplay).not.toBe('none');
+    await expectTheme(page, 'light', { automatic: true });
+    expect(await storedTheme(page)).toBeNull();
 
-    // Clicking the header button stores an explicit dark override even while OS prefers light.
     await page.locator('#theme-toggle-btn').click();
-    state = await readThemeState(page);
-    expect(state.dataTheme).toBe('dark');
-    expect(state.colorScheme).toBe('dark');
-    expect(state.themeColorMeta).toBe('#09111c');
-    expect(state.storedTheme).toBe('dark');
-    expect(state.sidebarPressed).toBe('true');
+    await expectTheme(page, 'dark');
+    expect(await storedTheme(page)).toBe('dark');
 
-    // Clicking again switches to light and persists across reloads on a dark OS.
     await page.emulateMedia({ colorScheme: 'dark' });
+    await expectTheme(page, 'dark');
     await page.locator('#theme-toggle-btn').click();
-    state = await readThemeState(page);
-    expect(state.dataTheme).toBe('light');
-    expect(state.colorScheme).toBe('light');
-    expect(state.storedTheme).toBe('light');
-    expect(state.sidebarPressed).toBe('false');
-
+    await expectTheme(page, 'light');
+    expect(await storedTheme(page)).toBe('light');
     await page.reload();
-    await expect(page.locator('#theme-toggle-btn')).toBeVisible();
-    state = await readThemeState(page);
-    expect(state.dataTheme).toBe('light');
-    expect(state.colorScheme).toBe('light');
-    expect(state.storedTheme).toBe('light');
-    expect(state.sidebarPressed).toBe('false');
+    await expectTheme(page, 'light');
+    expect(await storedTheme(page)).toBe('light');
+  });
+
+  test('toggles twice when storage is unavailable', async ({ page }) => {
+    await page.addInitScript(themeKey => {
+      for (const method of ['getItem', 'setItem', 'removeItem']) {
+        const original = Storage.prototype[method];
+        Storage.prototype[method] = function (key, ...args) {
+          if (this === localStorage && key === themeKey) throw new DOMException('Storage blocked', 'SecurityError');
+          return original.call(this, key, ...args);
+        };
+      }
+    }, THEME_STORAGE_KEY);
+    await page.goto('/');
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(page, 'light');
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(page, 'dark', { automatic: true });
+  });
+
+  test('choosing the system theme clears the override and resumes following system changes', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(page, 'light');
+    expect(await storedTheme(page)).toBe('light');
+
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(page, 'dark', { automatic: true });
+    expect(await storedTheme(page)).toBeNull();
+    await page.emulateMedia({ colorScheme: 'light' });
+    await expectTheme(page, 'light', { automatic: true });
+  });
+
+  test('syncs theme changes, removal and storage clearing between tabs', async ({ page, context }) => {
+    const other = await context.newPage();
+    await page.goto('/');
+    await other.goto('/');
+    await expectTheme(other, 'dark', { automatic: true });
+
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(other, 'light');
+    await other.locator('#theme-toggle-btn').click();
+    await expectTheme(other, 'dark', { automatic: true });
+    await expectTheme(page, 'dark', { automatic: true });
+
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(other, 'light');
+    await page.evaluate(() => localStorage.clear());
+    await expectTheme(other, 'dark', { automatic: true });
+  });
+
+  test('applies the saved light theme before the body loads', async ({ page }) => {
+    await page.addInitScript(key => localStorage.setItem(key, 'light'), THEME_STORAGE_KEY);
+    await page.route('/', async route => {
+      const response = await route.fetch();
+      const body = (await response.text()).replace(/<body\b[\s\S]*/i, '<body></body></html>');
+      await route.fulfill({ response, body });
+    });
+    await page.goto('/');
+    await expect(page.locator('body > *')).toHaveCount(0);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#f7f9fc');
   });
 
   test.describe('touch mobile (@media hover: none)', () => {
     test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
-    test('exposes top-bar theme toggle on both mobile conversation list and open mobile thread header without sticky hover styles', async ({ page }) => {
-      await page.emulateMedia({ colorScheme: 'dark' });
+    test('offers a 44px theme toggle only in the sidebar', async ({ page }) => {
       await page.goto('/');
-      await expect(page.locator('#theme-toggle-btn')).toBeVisible();
+      const button = page.locator('#sidebar .sidebar-header #theme-toggle-btn');
+      await expect(button).toBeVisible();
+      const bounds = await button.boundingBox();
+      expect(bounds.width).toBeGreaterThanOrEqual(44);
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+      await button.tap();
+      await expectTheme(page, 'light');
+      await button.hover();
+      await expect(button).toHaveCSS('background-color', 'rgb(255, 255, 255)');
 
-      // Open a thread on mobile: sidebar hides, chat header theme toggle stays accessible at top right.
-      await page.locator('#conversation-list .convo-item').first().click();
+      await page.locator('#conversation-list .convo-item').first().tap();
       await expect(page.locator('#chat-header')).toBeVisible();
-      await expect(page.locator('#chat-header-theme-btn')).toBeVisible();
-
-      // Verify chat header actions refresh does not clobber #chat-header-theme-btn and clicking toggles theme.
-      const layout = await page.evaluate(() => {
-        const header = document.getElementById('chat-header').getBoundingClientRect();
-        const fav = document.getElementById('chat-header-favorite-btn').getBoundingClientRect();
-        const theme = document.getElementById('chat-header-theme-btn').getBoundingClientRect();
-        return { header, fav, theme };
-      });
-      expect(layout.theme.left).toBeGreaterThanOrEqual(layout.fav.right - 1);
-      expect(layout.theme.right).toBeLessThanOrEqual(layout.header.right + 1);
-
-      await page.locator('#chat-header-theme-btn').hover();
-      await page.locator('#chat-header-theme-btn').click();
-      const afterChatToggle = await readThemeState(page);
-      expect(afterChatToggle.dataTheme).toBe('light');
-      expect(afterChatToggle.storedTheme).toBe('light');
-      expect(afterChatToggle.chatPressed).toBe('false');
-      expect(afterChatToggle.sidebarPressed).toBe('false');
-
-      // Under @media (hover: none), sticky :hover on #chat-header-theme-btn keeps resting --bg-surface (#f7f9fc), not --bg-hover (#eef3fb).
-      const chatBtnBg = await page.locator('#chat-header-theme-btn').evaluate((el) => window.getComputedStyle(el).backgroundColor);
-      expect(chatBtnBg).toBe('rgb(247, 249, 252)');
-
-      // Navigating back to the mobile list preserves the toggled theme and button state without sticky hover.
-      await page.locator('#chat-back-btn').click();
-      await expect(page.locator('#theme-toggle-btn')).toBeVisible();
-      await expect(page.locator('#theme-toggle-btn')).toHaveAttribute('aria-pressed', 'false');
-      await page.locator('#theme-toggle-btn').hover();
-      const sidebarBtnBg = await page.locator('#theme-toggle-btn').evaluate((el) => window.getComputedStyle(el).backgroundColor);
-      expect(sidebarBtnBg).toBe('rgb(255, 255, 255)');
+      await expect(page.locator('#chat-header-theme-btn')).toHaveCount(0);
+      await expect(page.locator('#chat-header').getByRole('button', { name: /dark mode/i, includeHidden: true })).toHaveCount(0);
+      await page.locator('#chat-back-btn').tap();
+      await expectTheme(page, 'light');
     });
   });
 });

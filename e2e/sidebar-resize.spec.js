@@ -16,8 +16,11 @@ async function readSidebarLayout(page) {
     const buttons = btnIds.map((id) => {
       const el = document.getElementById(id);
       const r = el.getBoundingClientRect();
+      const icons = Array.from(el.querySelectorAll('svg'), (svg) => svg.getBoundingClientRect());
       return {
         id,
+        visibleIcons: icons.filter((icon) => icon.width > 0),
+        hit: el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
         display: window.getComputedStyle(el).display,
         width: r.width,
         height: r.height,
@@ -62,8 +65,10 @@ function expectHeaderUnclipped(layout, mode = 'any') {
   for (let i = 0; i < layout.buttons.length; i++) {
     const btn = layout.buttons[i];
     expect(btn.display).not.toBe('none');
-    expect(Math.round(btn.width)).toBe(36);
-    expect(Math.round(btn.height)).toBe(36);
+    expect(Math.round(btn.width)).toBe(44);
+    expect(Math.round(btn.height)).toBe(44);
+    expect(btn.visibleIcons).toMatchObject([{ width: 20, height: 20 }]);
+    expect(btn.hit).toBe(true);
     expect(btn.left).toBeGreaterThanOrEqual(layout.sidebar.left);
     expect(btn.right).toBeLessThanOrEqual(layout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(layout.header.top);
@@ -275,6 +280,7 @@ test.describe('Desktop sidebar header layout and resize handle', () => {
     expect(mobile.resizerDisplay).toBe('none');
     expect(mobile.gridTemplateColumns.trim().split(/\s+/)).toHaveLength(1);
     expect(Math.round(mobile.sidebar.width)).toBe(mobile.appClientWidth);
-    expectHeaderUnclipped(mobile);
+    expect(mobile.header.height).toBeLessThanOrEqual(72);
+    expectHeaderUnclipped(mobile, 'inline');
   });
 });

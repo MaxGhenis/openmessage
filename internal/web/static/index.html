@@ -7,6 +7,57 @@
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#09111c">
+<script>
+(function initThemeMode() {
+  const key = 'openmessage:theme';
+  const root = document.documentElement;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  const lightScheme = window.matchMedia('(prefers-color-scheme: light)');
+  const systemTheme = () => lightScheme.matches ? 'light' : 'dark';
+  const validTheme = value => value === 'light' || value === 'dark' ? value : '';
+  let choice = '';
+  let button;
+  try { choice = validTheme(localStorage.getItem(key)); } catch {}
+
+  function applyTheme() {
+    if (choice) root.dataset.theme = choice;
+    else root.removeAttribute('data-theme');
+    const dark = (choice || systemTheme()) === 'dark';
+    meta.content = dark ? '#09111c' : '#f7f9fc';
+    if (!button) return;
+    const label = dark ? 'Dark mode on (switch to light mode)' : 'Dark mode off (switch to dark mode)';
+    button.setAttribute('aria-pressed', String(dark));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  }
+
+  // Apply the saved choice before the body can paint.
+  applyTheme();
+  lightScheme.addEventListener?.('change', () => {
+    if (!choice) applyTheme();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== key && event.key !== null) return;
+    choice = validTheme(event.newValue);
+    applyTheme();
+  });
+  document.addEventListener('DOMContentLoaded', () => {
+    button = document.getElementById('theme-toggle-btn');
+    if (!button) return;
+    applyTheme();
+    button.addEventListener('click', () => {
+      const system = systemTheme();
+      const next = (choice || system) === 'dark' ? 'light' : 'dark';
+      choice = next === system ? '' : next;
+      applyTheme();
+      try {
+        if (choice) localStorage.setItem(key, choice);
+        else localStorage.removeItem(key);
+      } catch {}
+    });
+  });
+})();
+</script>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="OpenMessage">
@@ -3019,6 +3070,7 @@ body::after {
     --text-primary: #111827;
     --text-secondary: #556274;
     --text-muted: #8a94a5;
+    --media-placeholder-text: var(--text-secondary);
     --accent: #315cff;
     --accent-strong: #1841c9;
     --accent-dim: rgba(49, 92, 255, 0.1);
@@ -3110,6 +3162,7 @@ body::after {
   --text-primary: #111827;
   --text-secondary: #556274;
   --text-muted: #8a94a5;
+  --media-placeholder-text: var(--text-secondary);
   --accent: #315cff;
   --accent-strong: #1841c9;
   --accent-dim: rgba(49, 92, 255, 0.1);
@@ -3270,7 +3323,7 @@ body.sidebar-resizing {
 .sidebar-header {
   align-items: center;
   gap: 8px;
-  padding: 12px 16px 10px;
+  padding: 12px 8px 10px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3292,13 +3345,14 @@ body.sidebar-resizing {
   gap: 0;
   max-width: 100%;
   min-width: 0;
-  flex-shrink: 0;
+  /* Let the title ellipsize before wrapping the actions as a group. */
+  flex: 1 1 7rem;
 }
 
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -3325,7 +3379,7 @@ body.sidebar-resizing {
 
 .sidebar-header h1 {
   font-family: var(--font-sans);
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.05em;
   line-height: 1;
@@ -3339,18 +3393,13 @@ body.sidebar-resizing {
 }
 
 .new-msg-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
   box-shadow: none;
-}
-
-.new-msg-btn svg {
-  width: 18px;
-  height: 18px;
 }
 
 .new-msg-btn:hover {
@@ -3360,9 +3409,9 @@ body.sidebar-resizing {
 }
 
 .notif-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -3383,12 +3432,6 @@ body.sidebar-resizing {
 
 .notif-btn.blocked {
   color: #b96f55;
-}
-
-html.theme-switching *,
-html.theme-switching *::before,
-html.theme-switching *::after {
-  transition: none !important;
 }
 
 .theme-icon-moon {
@@ -3412,29 +3455,10 @@ html[data-theme="light"] .theme-icon-moon {
   }
 }
 
-.chat-header-action-btn.chat-theme-toggle-btn {
-  display: none;
-  flex-shrink: 0;
-}
-
-.chat-header-actions + .chat-theme-toggle-btn {
-  margin-left: -4px;
-}
-
-@media (max-width: 768px) {
-  .chat-header-action-btn.chat-theme-toggle-btn {
-    display: inline-flex;
-  }
-}
-
 @media (hover: none) {
   .new-msg-btn.notif-btn.theme-toggle-btn:hover {
     background: var(--bg-elevated);
     color: var(--text-secondary);
-  }
-  .chat-header-action-btn.chat-theme-toggle-btn:hover {
-    background: var(--bg-surface);
-    color: var(--text-muted);
   }
 }
 
@@ -6036,15 +6060,11 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   .sidebar-header {
-    padding: 10px 16px;
+    padding: 10px 8px;
   }
 
   .sidebar-resizer {
     display: none;
-  }
-
-  .sidebar-header-main {
-    gap: 10px;
   }
 
   .sidebar-brand {
@@ -6418,7 +6438,7 @@ html[data-theme="light"] .theme-icon-moon {
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
           </button>
-          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" data-theme-toggle="1" title="Toggle dark mode" aria-label="Toggle dark mode" aria-pressed="true">
+          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode" aria-pressed="true">
             <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
             <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
           </button>
@@ -6665,10 +6685,6 @@ html[data-theme="light"] .theme-icon-moon {
           <div class="thread-search-results" id="thread-search-results" hidden></div>
         </div>
         <div class="chat-header-actions" id="chat-header-actions"></div>
-        <button class="chat-header-action-btn chat-theme-toggle-btn" id="chat-header-theme-btn" type="button" data-theme-toggle="1" title="Toggle dark mode" aria-label="Toggle dark mode" aria-pressed="true">
-          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
-        </button>
       </div>
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
@@ -6741,86 +6757,6 @@ html[data-theme="light"] .theme-icon-moon {
 <script>
 (function() {
   'use strict';
-
-  const THEME_STORAGE_KEY = 'openmessage:theme';
-  const lightSchemeMql = (() => {
-    try {
-      return window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
-    } catch {
-      return null;
-    }
-  })();
-
-  (function initThemeMode() {
-    function readStoredTheme() {
-      try {
-        const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-        if (stored === 'dark' || stored === 'light') return stored;
-      } catch {}
-      return '';
-    }
-
-    function resolveEffectiveTheme(stored = readStoredTheme()) {
-      if (stored) return stored;
-      return lightSchemeMql && lightSchemeMql.matches ? 'light' : 'dark';
-    }
-
-    function syncThemeButtons(effectiveTheme) {
-      const isDark = effectiveTheme === 'dark';
-      const label = isDark
-        ? 'Dark mode on (switch to light mode)'
-        : 'Dark mode off (switch to dark mode)';
-      const buttons = document.querySelectorAll('[data-theme-toggle]');
-      for (const btn of buttons) {
-        btn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
-        btn.setAttribute('title', label);
-        btn.setAttribute('aria-label', label);
-      }
-    }
-
-    function applyTheme(stored = readStoredTheme(), instant = false) {
-      const effective = resolveEffectiveTheme(stored);
-      if (instant) {
-        document.documentElement.classList.add('theme-switching');
-      }
-      if (stored === 'dark' || stored === 'light') {
-        document.documentElement.setAttribute('data-theme', stored);
-      } else {
-        document.documentElement.removeAttribute('data-theme');
-      }
-      const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) {
-        meta.setAttribute('content', effective === 'light' ? '#f7f9fc' : '#09111c');
-      }
-      syncThemeButtons(effective);
-      if (instant) {
-        void document.documentElement.offsetWidth;
-        document.documentElement.classList.remove('theme-switching');
-      }
-    }
-
-    applyTheme();
-
-    document.addEventListener('click', (event) => {
-      const btn = event.target instanceof Element ? event.target.closest('[data-theme-toggle]') : null;
-      if (!btn) return;
-      event.preventDefault();
-      const current = resolveEffectiveTheme();
-      const next = current === 'dark' ? 'light' : 'dark';
-      try {
-        window.localStorage.setItem(THEME_STORAGE_KEY, next);
-      } catch {}
-      applyTheme(next, true);
-    });
-
-    if (lightSchemeMql && typeof lightSchemeMql.addEventListener === 'function') {
-      lightSchemeMql.addEventListener('change', () => {
-        if (!readStoredTheme()) {
-          applyTheme('', true);
-        }
-      });
-    }
-  })();
 
   // Every /api/ request needs the control token; a browser carries it as the
   // om_control cookie. When the app answers 401, show how to authorize this
@@ -14464,7 +14400,7 @@ html[data-theme="light"] .theme-icon-moon {
       } else if (!hasMediaID && (isImage || isAudio || isVideo)) {
         const icon = isImage ? '\uD83D\uDDBC\uFE0F' : (isAudio ? '\uD83C\uDFA4' : '\uD83C\uDFA5');
         const label = isImage ? 'Image' : (isAudio ? 'Audio' : 'Video');
-        html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--text-muted, #999);font-size:13px">${icon} ${label} from phone</div>`;
+        html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--media-placeholder-text, var(--text-muted));font-size:13px">${icon} ${label} from phone</div>`;
       } else if (hasMediaID) {
         html += renderAttachmentCardHTML(message, mediaSrc);
       } else {
