@@ -10,7 +10,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
-func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
+func TestSignalDesktopImportSyncsEdits(t *testing.T) {
 	const (
 		conversationID = "signal-group:group-edit"
 		sender         = "+15551230099"
@@ -55,7 +55,7 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Desktop has an edit live never saw: updates text and records edit times, unedited as on main, and increments MessagesUpdated.
+	// 1. Desktop has an edit live never saw: it updates the text, stays unedited as on main, and counts as updated.
 	res, err := desktop.ImportFromDB(store)
 	if err != nil || len(res.Errors) > 0 {
 		t.Fatalf("first ImportFromDB: %+v, err=%v", res, err)
@@ -70,14 +70,12 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 	if got.Body != "desktop edit 2" || got.Edited {
 		t.Fatalf("after desktop edit: body=%q edited=%v, want 'desktop edit 2', unedited", got.Body, got.Edited)
 	}
-	for _, at := range []int64{edit1, edit2} {
-		matches, err := store.SignalMessagesEditedAt(conversationID, at)
-		if err != nil || len(matches) != 1 || matches[0].MessageID != messageID {
-			t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v, want %s", at, matches, err, messageID)
+	// Desktop's edit times are not kept: a live edit that names one finds its
+	// message as on main, so an import can't steer a live edit to another row.
+	for _, at := range []int64{sentAt, edit1, edit2} {
+		if matches, err := store.SignalMessagesEditedAt(conversationID, at); err != nil || len(matches) != 0 {
+			t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v, want none", at, matches, err)
 		}
-	}
-	if matches, err := store.SignalMessagesEditedAt(conversationID, sentAt); err != nil || len(matches) != 0 {
-		t.Fatalf("SignalMessagesEditedAt(sentAt) = %v, %v, want none", matches, err)
 	}
 
 	// 2. Re-importing with no newer edit does not report MessagesUpdated again.
@@ -118,9 +116,8 @@ func TestSignalDesktopImportSyncsEditsAndEditTimes(t *testing.T) {
 	}
 }
 
-// A live row stored under an older ID, edited, must survive Desktop's copy of
-// an older edit with longer text: if that copy were stored too, the startup
-// cleanup would keep the longer text and delete the newer live edit.
+// A live row stored under an older ID and edited there gets no second copy
+// from Desktop: Desktop's copy of the same message is a duplicate, as on main.
 func TestSignalDesktopEditDoesNotDisplaceAnEditedOlderIDRow(t *testing.T) {
 	const (
 		conversationID = "signal-group:group-dedupe-edit"
@@ -162,38 +159,11 @@ func TestSignalDesktopEditDoesNotDisplaceAnEditedOlderIDRow(t *testing.T) {
 	}
 	canonicalID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
 	if got, _ := store.GetMessageByID(canonicalID); got != nil {
-		t.Fatalf("Desktop's copy was stored as %s (%q); the startup cleanup would delete the live edit", canonicalID, got.Body)
+		t.Fatalf("Desktop's copy was stored as %s (%q) beside the live row", canonicalID, got.Body)
 	}
 	got, err := store.GetMessageByID("signal:legacy-edited")
 	if err != nil || got == nil || got.Body != "OK" || !got.Edited {
 		t.Fatalf("live row = %+v, %v; want 'OK', edited", got, err)
-	}
-}
-
-// Desktop's edit times go on a row only when Desktop knows the message by its
-// sent time. A received time can belong to another message from the sender.
-func TestSignalDesktopKeepsNoEditTimesForAReceivedTime(t *testing.T) {
-	const (
-		conversationID = "signal-group:group-received"
-		sender         = "+15551230099"
-		receivedAt     = int64(1_700_000_100_000)
-		editAt         = receivedAt + 5_000
-	)
-	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
-		INSERT INTO conversations (id, type, name, groupId, active_at)
-		VALUES ('group', 'group', 'Received Group', 'group-received', %d);
-		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
-		VALUES ('desktop-received', 'group', 'incoming', 'edited text', NULL, %d, '%s',
-			'{"editMessageTimestamp":%d}');`, receivedAt, receivedAt, sender, editAt)
-
-	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
-	desktop := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
-	res, err := desktop.ImportFromDB(store)
-	if err != nil || len(res.Errors) > 0 || res.MessagesImported != 1 {
-		t.Fatalf("ImportFromDB = %+v, %v; want one message imported", res, err)
-	}
-	if matches, err := store.SignalMessagesEditedAt(conversationID, editAt); err != nil || len(matches) != 0 {
-		t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v; want none", editAt, matches, err)
 	}
 }
 
@@ -245,5 +215,91 @@ func TestSignalDesktopIncrementalImportTakesEditsFromTheCutoff(t *testing.T) {
 		if err != nil || got == nil || got.Body != want {
 			t.Fatalf("message edited at %d = %+v, %v; want %q", edits[i], got, err, want)
 		}
+	}
+}
+
+// A live edit stays when Desktop has other text for the message, even when no
+// edit time was recorded with it.
+func TestSignalDesktopNeverReplacesALiveEdit(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-live-edit"
+		sender         = "+15551230099"
+		sentAt         = int64(1_700_000_300_000)
+		editAt         = sentAt + 5_000
+	)
+	sourceID := v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+	messageID := "signal:" + sourceID
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Live Edit Group', 'group-live-edit', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('desktop-edit', 'group', 'incoming', 'desktop text', %d, %d, '%s', '{"editMessageTimestamp":%d}');`,
+		sentAt, sentAt, sentAt, sender, editAt)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: messageID, ConversationID: conversationID, SenderName: "Ann", SenderNumber: sender,
+		Body: "live edit", TimestampMS: sentAt, Status: "received", Edited: true,
+		SourcePlatform: "signal", SourceID: sourceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	desktop := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
+	res, err := desktop.ImportFromDB(store)
+	if err != nil || len(res.Errors) > 0 {
+		t.Fatalf("ImportFromDB: %+v, err=%v", res, err)
+	}
+	if res.MessagesImported != 0 || res.MessagesUpdated != 0 || res.MessagesDuplicate != 1 {
+		t.Fatalf("ImportFromDB = %+v, want imported=0 updated=0 duplicate=1", res)
+	}
+	got, err := store.GetMessageByID(messageID)
+	if err != nil || got == nil || got.Body != "live edit" || !got.Edited {
+		t.Fatalf("live row = %+v, %v; want 'live edit', edited", got, err)
+	}
+	if matches, err := store.SignalMessagesEditedAt(conversationID, editAt); err != nil || len(matches) != 0 {
+		t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v, want none", editAt, matches, err)
+	}
+}
+
+// Two Desktop rows can resolve to one message. Each import writes both, but a
+// rescan that ends where the last one did reports no update, so it doesn't
+// refresh open chats for nothing.
+func TestSignalDesktopRescanOfASharedMessageReportsNoUpdate(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-shared"
+		sender         = "+15551230099"
+		sentAt         = int64(1_700_000_400_000)
+	)
+	messageID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Shared Group', 'group-shared', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-a', 'group', 'incoming', 'first copy', %d, %d, '%s', '{}');
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-b', 'group', 'incoming', 'second copy', %d, %d, '%s', '{}');`,
+		sentAt, sentAt, sentAt, sender, sentAt, sentAt, sender)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	desktop := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
+	if res, err := desktop.ImportFromDB(store); err != nil || len(res.Errors) > 0 || res.MessagesImported != 1 {
+		t.Fatalf("first ImportFromDB = %+v, %v; want one message imported", res, err)
+	}
+	stored, err := store.GetMessageByID(messageID)
+	if err != nil || stored == nil {
+		t.Fatalf("shared message = %+v, %v", stored, err)
+	}
+	for i := 0; i < 2; i++ {
+		res, err := desktop.ImportFromDB(store)
+		if err != nil || len(res.Errors) > 0 {
+			t.Fatalf("rescan %d: %+v, err=%v", i+1, res, err)
+		}
+		if res.MessagesUpdated != 0 {
+			t.Fatalf("rescan %d = %+v, want updated=0", i+1, res)
+		}
+	}
+	if got, _ := store.GetMessageByID(messageID); got == nil || got.Body != stored.Body {
+		t.Fatalf("shared message after rescans = %+v, want %q", got, stored.Body)
 	}
 }
