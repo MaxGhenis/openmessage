@@ -877,24 +877,7 @@ func (s *Store) SearchConversationsByPhoneLine(line string, limit int) ([]Conver
 	if limit <= 0 {
 		return []Conversation{}, nil
 	}
-	rows, err := s.db.QueryContext(
-		context.Background(),
-		"SELECT "+conversationColumns+`
-		 FROM conversations
-		 WHERE conversation_id IN (
-		        SELECT cp.conversation_id
-		        FROM conversation_participants cp
-		        JOIN identities i ON i.identity_id = cp.identity_id
-		        WHERE i.is_self = 0 AND `+phoneline.SQL("?", "i.canonical_value")+`
-		    )
-		 ORDER BY last_message_at_ms DESC, conversation_id
-		 LIMIT ?`,
-		line, limit,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("search conversations by phone line: %w", err)
-	}
-	conversations, err := collectRows(rows, scanConversation)
+	conversations, err := s.searchConversationsByIdentity(phoneline.SQL("?", "i.canonical_value"), line, limit)
 	if err != nil {
 		return nil, fmt.Errorf("search conversations by phone line: %w", err)
 	}
@@ -918,28 +901,48 @@ func (s *Store) SearchConversationsByAddress(address string, limit int) ([]Conve
 	if limit <= 0 || key == "" {
 		return []Conversation{}, nil
 	}
-	rows, err := s.db.QueryContext(
-		context.Background(),
-		"SELECT "+conversationColumns+`
-		 FROM conversations
-		 WHERE conversation_id IN (
-		        SELECT cp.conversation_id
-		        FROM conversation_participants cp
-		        JOIN identities i ON i.identity_id = cp.identity_id
-		        WHERE i.is_self = 0 AND `+addressmatch.SQL("?", "i.canonical_value")+`
-		    )
-		 ORDER BY last_message_at_ms DESC, conversation_id
-		 LIMIT ?`,
-		key, limit,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("search conversations by address: %w", err)
-	}
-	conversations, err := collectRows(rows, scanConversation)
+	conversations, err := s.searchConversationsByIdentity(addressmatch.SQL("?", "i.canonical_value"), key, limit)
 	if err != nil {
 		return nil, fmt.Errorf("search conversations by address: %w", err)
 	}
 	return conversations, nil
+}
+
+// searchConversationsByIdentity returns the conversations with a participant
+// whose identity passes match, newest first, then in conversation ID order,
+// and at most limit. match writes an SQL test of the identity i against one
+// bound argument, value. The account's owner (the self identity) passes
+// nothing. SQLite runs the innermost query once and scans identities in it,
+// so a Go function in match runs at most once for each identity, however
+// many threads it joins.
+func (s *Store) searchConversationsByIdentity(match, value string, limit int) ([]Conversation, error) {
+	rows, err := s.db.QueryContext(context.Background(), identitySearchSQL(match), value, limit)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, scanConversation)
+}
+
+// identitySearchSQL returns searchConversationsByIdentity's query for match.
+// It reads identities NOT INDEXED. Under some sqlite_stat1 statistics, SQLite
+// would otherwise build an automatic partial index of the identities that
+// pass match: it tests each identity as it fills the index, and tests those
+// that pass again as it reads the index. Without statistics, NOT INDEXED
+// leaves the plan unchanged.
+func identitySearchSQL(match string) string {
+	return "SELECT " + conversationColumns + `
+		 FROM conversations
+		 WHERE conversation_id IN (
+		        SELECT conversation_id
+		        FROM conversation_participants
+		        WHERE identity_id IN (
+		            SELECT i.identity_id
+		            FROM identities i NOT INDEXED
+		            WHERE i.is_self = 0 AND ` + match + `
+		        )
+		    )
+		 ORDER BY last_message_at_ms DESC, conversation_id
+		 LIMIT ?`
 }
 
 // escapeLikePattern makes user text match literally inside a LIKE pattern

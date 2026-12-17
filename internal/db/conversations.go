@@ -426,10 +426,10 @@ func (s *Store) SearchConversationsByPhoneLine(line string, limit int) ([]*Conve
 	return scanConversations(rows)
 }
 
-// phoneLineSearchSQL is SearchConversationsByPhoneLine's query. match writes
-// a call of the SQL function that tests values against the line, as
-// phoneline.SQL does. The query takes the line twice, then the limit. A
-// thread can hold thousands of messages from a few numbers, so match tests
+// SearchConversationsByPhoneLine runs phoneLineSearchSQL. match writes a call
+// of the SQL function that tests values against the line, as phoneline.SQL
+// does. The query takes the line twice, then the limit.
+// A thread can hold thousands of messages from a few numbers, so match tests
 // each distinct sender number once, in sender_numbers, and the messages from
 // the numbers on the line then give their threads. SQLite pushes no WHERE
 // term down into a MATERIALIZED CTE, so match never reaches the scan of
@@ -489,7 +489,7 @@ func (s *Store) SearchConversationsByAddress(address string, limit int) ([]*Conv
 	return scanConversations(rows)
 }
 
-// addressSearchSQL is SearchConversationsByAddress's query. It takes the
+// SearchConversationsByAddress runs addressSearchSQL, which takes the
 // address's key twice, then the limit. Go writes each entry's addresses as
 // keys, in address_keys, so the query compares those keys byte by byte. It
 // compares sender numbers through addressmatch.SQL, which can't use the
