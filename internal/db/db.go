@@ -57,6 +57,10 @@ type Conversation struct {
 	IsFavorite         bool   `json:"is_favorite,omitempty"`
 	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
 	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+
+	// V2 reads can identify non-phone peers whose canonical address looks
+	// like a phone number. This flag is only for in-memory protocol matching.
+	HasNonPhonePeer bool `json:"-"`
 }
 
 type Message struct {

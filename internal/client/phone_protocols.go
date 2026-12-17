@@ -79,7 +79,7 @@ func (p *PhoneProtocols) Reset() {
 // Google hasn't reported on these people since the app started, or has two
 // conversations with them that disagree.
 func (p *PhoneProtocols) Label(conv *db.Conversation) string {
-	if p == nil || conv == nil || conv.SourcePlatform != "sms" {
+	if p == nil || conv == nil || conv.SourcePlatform != "sms" || conv.HasNonPhonePeer {
 		return ""
 	}
 	var people []rosterPerson

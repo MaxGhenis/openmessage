@@ -4656,24 +4656,7 @@ func normalizeInternationalNumber(raw string) (string, error) {
 // canonicalGoogleE164 validates an international E.164 number (7-15 digits
 // after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
 func canonicalGoogleE164(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 // canonicalGoogleSeedNumber accepts unambiguous canonical Google wire

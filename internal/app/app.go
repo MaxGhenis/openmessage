@@ -673,6 +673,7 @@ func (a *App) LoadAndConnect() error {
 		OnSessionInvalid: func() {
 			a.Connected.Store(false)
 			a.setClient(nil)
+			a.PhoneProtocols.Reset()
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 			}

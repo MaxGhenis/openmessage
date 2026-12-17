@@ -147,6 +147,16 @@ func classifyGooglePull(count int, err error) GooglePullOutcome {
 	}
 }
 
+// Keep the client guard for the whole page so unpairing can't reset the
+// reports between a client check and the last Note.
+func (a *App) noteGooglePhoneProtocols(clientToken any, convs ...*gmproto.Conversation) {
+	a.whileGoogleClientCurrent(clientToken, func() {
+		for _, conv := range convs {
+			a.PhoneProtocols.Note(conv)
+		}
+	})
+}
+
 // recordGoogleListPull records a ListConversations pull, and whether the phone
 // calls each conversation RCS or Text. Only first pages of INBOX count toward
 // the health signal: other folders and later pages can be empty legitimately.
@@ -154,11 +164,7 @@ func classifyGooglePull(count int, err error) GooglePullOutcome {
 // a retired client are dropped.
 func (a *App) recordGoogleListPull(clientToken any, trigger string, folder gmproto.ListConversationsRequest_Folder, firstPage bool, resp *gmproto.ListConversationsResponse, err error) {
 	counted := firstPage && folder == gmproto.ListConversationsRequest_INBOX
-	if clientToken == nil || a.backfillClientStillCurrent(clientToken) {
-		for _, conv := range resp.GetConversations() {
-			a.PhoneProtocols.Note(conv)
-		}
-	}
+	a.noteGooglePhoneProtocols(clientToken, resp.GetConversations()...)
 	a.recordGooglePull(clientToken, trigger, folder.String(), len(resp.GetConversations()), err, counted)
 }
 
@@ -168,6 +174,9 @@ func (a *App) recordGoogleLookupPull(clientToken any, trigger string, conv *gmpr
 	found := 0
 	if conv != nil {
 		found = 1
+		if err == nil {
+			a.noteGooglePhoneProtocols(clientToken, conv)
+		}
 	}
 	a.recordGooglePull(clientToken, trigger, "", found, err, true)
 }
