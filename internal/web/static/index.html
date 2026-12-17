@@ -21614,8 +21614,6 @@ body.sidebar-resizing {
         selectConversation(targetConvo, { fromPopState: true }).catch(err => {
           console.error('Failed to restore conversation from history:', err);
         });
-      } else {
-        pendingDeepLinkConversationID = targetId;
       }
     }
   });
