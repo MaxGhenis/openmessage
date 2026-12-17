@@ -11321,16 +11321,16 @@ html[data-theme="light"] .theme-icon-moon {
   function messageContextMenuItems(message, targetURL = '', msgEl = null) {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const primaryURL = targetURL || urls[0] || '';
-    const failedQueuedSend = message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const downloadInfo = messageMediaDownloadInfo(message, msgEl);
     const loadUnavailable = !!(msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]'));
     const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
     return [
-      failedQueuedSend ? {
+      retryableQueuedSend ? {
         label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
-        action: 'retry-queued-send',
+        action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
-      failedQueuedSend ? { type: 'divider' } : null,
+      retryableQueuedSend ? { type: 'divider' } : null,
       {
         label: 'Reply',
         action: 'reply-message',
@@ -14195,8 +14195,9 @@ html[data-theme="light"] .theme-icon-moon {
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
+      canRetry: canRetryQueuedSend(message),
       // Sending an interrupted message again needs a warning, and an icon can't show one.
-      retryShortcut: isFailedQueuedSend(message) && !message._pendingSendItem.interrupted_at,
+      retryShortcut: canRetryQueuedSend(message) && !message._pendingSendItem.interrupted_at,
     };
 
     return {
@@ -14210,8 +14211,13 @@ html[data-theme="light"] .theme-icon-moon {
     };
   }
 
-  function isFailedQueuedSend(message) {
-    return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
+  // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
+  function queuedSendCanRetry(item) {
+    return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
+  }
+
+  function canRetryQueuedSend(message) {
+    return !!(message && message._pendingSend && queuedSendCanRetry(message._pendingSendItem));
   }
 
   const pendingReactions = new Map();
@@ -14310,9 +14316,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function messageTimeInnerHTML(message) {
-    const failedQueuedSend = isFailedQueuedSend(message);
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -19762,8 +19768,12 @@ html[data-theme="light"] .theme-icon-moon {
           const message = context.message;
           const urls = extractMessageURLs(message.Body || '');
           const primaryURL = context.targetURL || urls[0] || '';
-          if (action === 'retry-queued-send') {
-            await retryQueuedSend(message.MessageID);
+          if (action === 'retry-queued-send' || action === 'send-queued-again') {
+            // The queue can send the message while the menu is open. Then the
+            // menu's item may no longer apply, or may need the warning it lacks.
+            const item = findQueuedSend(message.MessageID);
+            const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
+            if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
             return;
           }
           if (action === 'reply-message') {

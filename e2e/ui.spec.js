@@ -3694,12 +3694,13 @@ test('a send that failed while Google reconnected unseen goes once per reconnect
   const id = (await stored())[0].id;
   expect(id).toBeTruthy();
 
-  // It waits, queued rather than failed.
+  // It waits, queued rather than failed, with a manual Retry button.
   await page.waitForTimeout(3_000);
   expect(keys.length).toBe(1);
   await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
   await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
-  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
 
   // The page applies Google's status again with every WhatsApp, Signal or
   // backfill status. Google hasn't reconnected, so nothing goes.
@@ -3783,6 +3784,98 @@ test('a send that fails after Google already reconnected goes again at once', as
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect(keys).toEqual([id, id]);
 });
+
+// Sends a text that fails with a reconnect error, so it waits for a reconnect.
+// Each later try gets the next of `answers`.
+async function queueWaitingText(page, answers) {
+  const outbound = `Waiting for reconnect ${Date.now()}`;
+  const sends = [];
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(1) }));
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON());
+    return route.fulfill([sessionExpired, ...answers][sends.length - 1]);
+  });
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
+  expect(sends).toHaveLength(1);
+  return { bubble, outbound, sends };
+}
+
+const sentOnRetry = { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-waiting-retried' } };
+const sendOf = ({ message, idempotency_key, send_again }) => ({ message, idempotency_key, send_again });
+
+test('Retry sends a message that waits for a reconnect, from the button, the shortcut and the menu', async ({ page }) => {
+  const { bubble, outbound, sends } = await queueWaitingText(page, [sessionExpired, sessionExpired, sentOnRetry]);
+  const retry = bubble.locator('.msg-retry-send');
+
+  // Still no session, so it waits again.
+  await retry.click();
+  await expect.poll(() => sends.length).toBe(2);
+  await expect(retry).toHaveText('Retry');
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+
+  await bubble.hover();
+  await bubble.locator('.action-retry-send').click();
+  await expect.poll(() => sends.length).toBe(3);
+  await expect(retry).toHaveText('Retry');
+
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await page.locator('#context-menu').getByText('Retry send').click();
+  await expect.poll(() => sends.length).toBe(4);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  await expect(retry).toHaveCount(0);
+  // The same message each time, under the same key.
+  expect(sends[0].message).toBe(outbound);
+  expect(sends[0].idempotency_key).toBeTruthy();
+  expect(sends.map(sendOf)).toEqual(Array(4).fill(sendOf(sends[0])));
+});
+
+test('Retry while offline sends the waiting message once the page is back online', async ({ page }) => {
+  const { bubble, sends } = await queueWaitingText(page, [sentOnRetry]);
+  // Alone, going offline and back on the same Google connection sends nothing.
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(500);
+  expect(sends).toHaveLength(1);
+
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await bubble.locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toContainText('It will send when you are back online.');
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  expect(sends).toHaveLength(1);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => sends.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(sendOf(sends[1])).toEqual(sendOf(sends[0]));
+});
+
+for (const [change, answer, buttonText] of [
+  ['may have gone out', { status: 409, json: { success: false, status: 'FAILED', interrupted_at: 1_700_000_000_000, error: 'The last try failed, but it may have gone out.' } }, 'Send again (may duplicate)'],
+  ['is retried later', { status: 429, json: { error: 'Too many messages. Try again soon.' } }, null],
+]) {
+  test(`a menu opened before a reconnect sends nothing once the message ${change}`, async ({ page }) => {
+    const { bubble, sends } = await queueWaitingText(page, [answer, sentOnRetry]);
+    const retry = bubble.locator('.msg-retry-send');
+    const menu = page.locator('#context-menu');
+    await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+    await expect(menu).toContainText('Retry send');
+    await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), legacyStatusOnConnection(2));
+    await expect.poll(() => sends.length).toBe(2);
+    if (buttonText) await expect(retry).toHaveText(buttonText);
+    else await expect(retry).toHaveCount(0);
+
+    // The menu still says "Retry send", which gives no warning.
+    await menu.getByText('Retry send').dispatchEvent('click');
+    await page.waitForTimeout(500);
+    expect(sends).toHaveLength(2);
+  });
+}
 
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
