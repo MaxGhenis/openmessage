@@ -8669,7 +8669,9 @@ html[data-theme="light"] .theme-icon-moon {
     return false;
   }
 
+  // The text the app stores for an attachment that came without words.
   function isGenericMediaBody(body) {
+    const text = String(body || '').trim();
     return [
       '[Photo]',
       '[Video]',
@@ -8677,8 +8679,12 @@ html[data-theme="light"] .theme-icon-moon {
       '[Audio]',
       '[Voice note]',
       '[Sticker]',
+      '[Sticker pack]',
+      '[Document]',
+      '[Album]',
+      '[View-once message]',
       '[Attachment]',
-    ].includes(String(body || '').trim());
+    ].includes(text) || /^\[Sticker pack: .+\]$/s.test(text);
   }
 
   function forwardableBody(message) {
