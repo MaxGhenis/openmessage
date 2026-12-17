@@ -71,17 +71,7 @@ func (s *Store) AddSignalEditTime(messageID string, editedMS int64) error {
 }
 
 func addSignalEditTime(tx *sql.Tx, messageID string, editedMS int64) error {
-	return addSignalEditTimes(tx, messageID, []int64{editedMS})
-}
-
-func addSignalEditTimes(tx *sql.Tx, messageID string, editTimes []int64) error {
-	var valid []int64
-	for _, editedMS := range editTimes {
-		if editedMS > 0 {
-			valid = append(valid, editedMS)
-		}
-	}
-	if len(valid) == 0 {
+	if editedMS <= 0 {
 		return nil
 	}
 	var stored string
@@ -92,57 +82,9 @@ func addSignalEditTimes(tx *sql.Tx, messageID string, editTimes []int64) error {
 	if err != nil {
 		return err
 	}
-	formatted := formatSignalEditTimes(append(parseSignalEditTimes(stored), valid...))
-	if formatted == stored {
-		return nil
-	}
-	_, err = tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`, formatted, messageID)
+	_, err = tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`,
+		formatSignalEditTimes(append(parseSignalEditTimes(stored), editedMS)), messageID)
 	return err
-}
-
-// UpsertArchivedSignalMessage stores a Signal message read from Signal
-// Desktop's archive, as UpsertArchivedMessage does. Desktop's copy is never
-// marked edited, so, as on main, its text never replaces a row that live has
-// edited, and the startup cleanup keeps live's edited row over Desktop's copy.
-// When Desktop's text is the one stored (the row is new or unedited), its
-// edit times go on the row, so a later edit that names one of them finds it.
-// Pass no editTimes for a message Desktop knows only by its received time,
-// which another message can share.
-// It reports whether an existing message's text changed.
-func (s *Store) UpsertArchivedSignalMessage(m *Message, editTimes []int64) (bool, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
-	m.Edited = false
-	var storedBody string
-	var mentionsMe, edited, existed bool
-	err = tx.QueryRow(`SELECT body, mentions_me, edited FROM messages WHERE message_id = ?`, m.MessageID).
-		Scan(&storedBody, &mentionsMe, &edited)
-	if err == nil {
-		existed = true
-		m.MentionsMe = mentionsMe || (m.MentionsMe && !edited)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return false, err
-	}
-	if !edited {
-		if err := addSignalEditTimes(tx, m.MessageID, editTimes); err != nil {
-			return false, err
-		}
-	}
-	var body string
-	if err := tx.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, m.MessageID).Scan(&body); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return existed && body != storedBody, nil
 }
 
 func parseSignalEditTimes(stored string) []int64 {

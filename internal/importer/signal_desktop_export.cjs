@@ -253,8 +253,6 @@ function main() {
         m.mentionsMe IS 1 AND CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.editMessageTimestamp') END IS NULL AS mentions_me,
         CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.quote') END, '') AS TEXT) AS quote_json,
         CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.reactions') END, '') AS TEXT) AS reactions_json,
-        CASE WHEN json_valid(m.json) AND typeof(json_extract(m.json, '$.editMessageTimestamp')) IN ('integer','real') THEN CAST(json_extract(m.json, '$.editMessageTimestamp') AS INTEGER) ELSE 0 END AS edit_message_timestamp,
-        CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.editHistory') END, '') AS TEXT) AS edit_history_json,
         COALESCE(a.contentType, '') AS content_type,
         COALESCE(a.path, '') AS attachment_path,
         COALESCE(a.fileName, '') AS file_name,
