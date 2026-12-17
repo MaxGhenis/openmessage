@@ -153,6 +153,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 	}
+	supportDir, err := filepath.Abs(supportDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve Signal Desktop profile: %w", err)
+	}
 	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("check Signal Desktop database: %w", err)
@@ -254,12 +258,19 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	attachments, err := openSignalDesktopAttachments(supportDir)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("open Signal Desktop attachments: %v", err))
+	}
+	if attachments != nil {
+		defer attachments.Close()
+	}
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
 			continue
 		}
-		msg, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
+		msg, err := s.openMessageMessage(attachments, rawConvo, row, byServiceID, byE164)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
@@ -424,7 +435,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 	}, true
 }
 
-func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, error) {
+func (s *SignalDesktop) openMessageMessage(attachments *os.Root, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, error) {
 	conversationID := signalDesktopConversationID(rawConvo)
 	if conversationID == "" {
 		return nil, nil
@@ -496,12 +507,9 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		SourceID:       sourceID,
 	}
 
-	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
-		fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
-		if _, err := os.Stat(fullPath); err == nil {
-			msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
-			msg.MimeType = strings.TrimSpace(row.ContentType)
-		}
+	if mediaID := signalDesktopLocalMediaID(attachments, row.AttachmentPath); mediaID != "" {
+		msg.MediaID = mediaID
+		msg.MimeType = strings.TrimSpace(row.ContentType)
 	}
 
 	return msg, nil
@@ -811,6 +819,34 @@ func signalDesktopAttachmentPlaceholder(mimeType string) string {
 	default:
 		return "[Attachment]"
 	}
+}
+
+func openSignalDesktopAttachments(profilePath string) (*os.Root, error) {
+	path := filepath.Join(profilePath, "attachments.noindex")
+	root, err := os.OpenRoot(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// Profiles without attachments may omit this directory. Report a
+		// broken link if the directory entry itself is present.
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+	}
+	return root, err
+}
+
+func signalDesktopLocalMediaID(attachments *os.Root, name string) string {
+	name = filepath.FromSlash(strings.TrimSpace(name))
+	if attachments == nil || !filepath.IsLocal(name) {
+		return ""
+	}
+	name = filepath.Clean(name)
+	info, err := attachments.Stat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	// Keep the profile's logical path so supported versioned installs (such as
+	// Snap's current symlink) still find the attachment after a refresh.
+	return encodeSignalDesktopLocalAttachment(filepath.Join(attachments.Name(), name))
 }
 
 func encodeSignalDesktopLocalAttachment(path string) string {

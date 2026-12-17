@@ -27,12 +27,16 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(supportDir, "sql", "db.sqlite"), []byte("stub"), 0o600); err != nil {
 		t.Fatalf("write stub db: %v", err)
 	}
-	attachmentPath := filepath.Join(supportDir, "attachments.noindex", "bd", "file.png")
+	attachmentDir := filepath.Join(tempDir, "desktop-media")
+	attachmentPath := filepath.Join(attachmentDir, "bd", "file.png")
 	if err := os.MkdirAll(filepath.Dir(attachmentPath), 0o700); err != nil {
 		t.Fatalf("mkdir attachment dir: %v", err)
 	}
 	if err := os.WriteFile(attachmentPath, []byte("png"), 0o600); err != nil {
 		t.Fatalf("write attachment: %v", err)
+	}
+	if err := os.Symlink(attachmentDir, filepath.Join(supportDir, "attachments.noindex")); err != nil {
+		t.Fatalf("link attachment directory: %v", err)
 	}
 
 	exported := signalDesktopExport{
@@ -67,6 +71,8 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 				ConversationID:  "priv-ashley",
 				Type:            "incoming",
 				Body:            "hello there",
+				ContentType:     "image/png",
+				AttachmentPath:  "bd/missing.png",
 				SentAt:          1_000,
 				SourceServiceID: "cdebb474-9b7a-4cb5-8bbc-b0ce740a513a",
 				ReactionsJSON:   `[{"emoji":"❤️","fromId":"cdebb474-9b7a-4cb5-8bbc-b0ce740a513a"}]`,
@@ -83,10 +89,11 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 				ID:              "msg-3",
 				ConversationID:  "group-row",
 				Type:            "incoming",
+				Body:            "photo caption",
 				SentAt:          3_000,
 				SourceServiceID: "000a58a9-e8cc-4204-bf5e-e52c3d5b234c",
 				ContentType:     "image/png",
-				AttachmentPath:  "bd/file.png",
+				AttachmentPath:  "bd/./file.png",
 				ReactionsJSON:   `[{"emoji":"👍","fromId":"cdebb474-9b7a-4cb5-8bbc-b0ce740a513a"}]`,
 			},
 		},
@@ -171,6 +178,9 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMessageByID incoming: %v", err)
 	}
+	if incomingMsg == nil || incomingMsg.Body != "hello there" || incomingMsg.MediaID != "" || incomingMsg.MimeType != "" {
+		t.Fatalf("message with missing attachment should retain only its text: %+v", incomingMsg)
+	}
 	if incomingMsg.SenderName != "Ashley N" {
 		t.Fatalf("incoming sender = %q, want Ashley N", incomingMsg.SenderName)
 	}
@@ -187,15 +197,19 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 		t.Fatalf("outgoing ReplyToID = %q, want %q", outgoingMsg.ReplyToID, incomingID)
 	}
 
-	groupID, _ := signalDesktopMessageIDs("signal-group:group-id-1", "000a58a9-e8cc-4204-bf5e-e52c3d5b234c", 3_000, "[Photo]", false)
+	groupID, _ := signalDesktopMessageIDs("signal-group:group-id-1", "000a58a9-e8cc-4204-bf5e-e52c3d5b234c", 3_000, "photo caption", false)
 	groupMsg, err := store.GetMessageByID(groupID)
 	if err != nil {
 		t.Fatalf("GetMessageByID group: %v", err)
 	}
+	if groupMsg == nil || groupMsg.Body != "photo caption" {
+		t.Fatalf("message with valid attachment should retain its text: %+v", groupMsg)
+	}
 	if groupMsg.SenderName != "Paul" {
 		t.Fatalf("group sender = %q, want Paul", groupMsg.SenderName)
 	}
-	if !strings.HasPrefix(groupMsg.MediaID, "signallocal:") {
+	expectedMediaID := encodeSignalDesktopLocalAttachment(filepath.Join(supportDir, "attachments.noindex", "bd", "file.png"))
+	if groupMsg.MediaID != expectedMediaID {
 		t.Fatalf("group media id = %q, want local signal attachment ref", groupMsg.MediaID)
 	}
 	if groupMsg.MimeType != "image/png" {
@@ -253,6 +267,17 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	incomingAfter, err := store.GetMessageByID(incomingID)
 	if err != nil || incomingAfter == nil || incomingAfter.Body != "edited incoming body" || !incomingAfter.Edited {
 		t.Fatalf("incomingID after desktop re-import = %+v, err=%v; want edited incoming body/edited=true", incomingAfter, err)
+	}
+
+	if err := os.Rename(attachmentDir, attachmentDir+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	brokenLinkResult, err := importer.ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("import with broken attachment link: %v", err)
+	}
+	if len(brokenLinkResult.Errors) != 1 || !strings.Contains(brokenLinkResult.Errors[0], "open Signal Desktop attachments") {
+		t.Fatalf("import errors = %v, want one attachment directory error", brokenLinkResult.Errors)
 	}
 }
 

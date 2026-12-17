@@ -51,6 +51,8 @@ func resolvedLinuxSignalHome(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Keep profile discovery and the expected paths on the same spelling.
+	t.Setenv("HOME", home)
 	return home
 }
 
@@ -364,8 +366,8 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 			}
 		}
 		const uid = 1000
-		got, err := trustedSignalAddonWithOwner(addon, uid, func(os.FileInfo) (int, int, bool) {
-			return uid, uid, true
+		got, err := trustedSignalAddonWithOwner(addon, uid, func(os.FileInfo) (int, bool) {
+			return uid, true
 		})
 		if err == nil {
 			t.Fatalf("trustedSignalAddonWithOwner() = %q, want a refusal", got)
@@ -433,13 +435,39 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 	})
 }
 
+func TestSignalDesktopLocalMediaIDStaysInProfile(t *testing.T) {
+	profile := t.TempDir()
+	attachmentDir := filepath.Join(profile, "attachments.noindex")
+	valid := filepath.Join(attachmentDir, "ab", "photo.png")
+	outside := filepath.Join(profile, "fixture.txt")
+	writeSignalTestFile(t, valid, "photo", 0o600)
+	writeSignalTestFile(t, outside, "fixture", 0o600)
+	if err := os.Symlink(outside, filepath.Join(attachmentDir, "outside")); err != nil {
+		t.Fatal(err)
+	}
+
+	attachments, err := openSignalDesktopAttachments(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attachments.Close()
+
+	if got := signalDesktopLocalMediaID(attachments, "ab/photo.png"); got != encodeSignalDesktopLocalAttachment(valid) {
+		t.Fatal("attachment inside the profile was not imported")
+	}
+	for _, name := range []string{filepath.Join("..", "fixture.txt"), outside, "outside", "ab"} {
+		if signalDesktopLocalMediaID(attachments, name) != "" {
+			t.Errorf("unexpected attachment reference for %q", name)
+		}
+	}
+}
+
 func TestSignalAddonEntryTrusted(t *testing.T) {
 	const uid = 1000
 	tests := []struct {
 		name              string
 		mode              os.FileMode
 		owner             int
-		group             int
 		uid               int
 		allowSticky       bool
 		wantTrusted       bool
@@ -449,7 +477,6 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:        "root owned 0755 dir",
 			mode:        0o755,
 			owner:       0,
-			group:       0,
 			uid:         uid,
 			allowSticky: true,
 			wantTrusted: true,
@@ -458,55 +485,32 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:        "user owned private 0600 file",
 			mode:        0o600,
 			owner:       uid,
-			group:       uid,
 			uid:         uid,
 			allowSticky: false,
 			wantTrusted: true,
 		},
 		{
-			name:              "former private-group exception uid equals gid 0775 must be refused",
+			name:              "group-writable directory is refused",
 			mode:              0o775,
 			owner:             uid,
-			group:             uid,
 			uid:               uid,
 			allowSticky:       true,
 			wantTrusted:       false,
 			wantGroupWritable: true,
 		},
 		{
-			name:              "former private-group exception uid equals gid 0660 file must be refused",
+			name:              "group-writable addon file is refused",
 			mode:              0o660,
 			owner:             uid,
-			group:             uid,
 			uid:               uid,
 			allowSticky:       false,
 			wantTrusted:       false,
 			wantGroupWritable: true,
 		},
 		{
-			name:              "distinct nonzero group 0770 must be refused",
-			mode:              0o770,
-			owner:             uid,
-			group:             2000,
-			uid:               uid,
-			allowSticky:       true,
-			wantTrusted:       false,
-			wantGroupWritable: true,
-		},
-		{
-			name:        "root group 0 with 0775 is trusted",
-			mode:        0o775,
-			owner:       uid,
-			group:       0,
-			uid:         uid,
-			allowSticky: true,
-			wantTrusted: true,
-		},
-		{
-			name:              "root owned with nonzero group 0775 must be refused",
+			name:              "even a root-owned group-writable directory is refused",
 			mode:              0o775,
 			owner:             0,
-			group:             2000,
 			uid:               uid,
 			allowSticky:       true,
 			wantTrusted:       false,
@@ -516,7 +520,6 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:        "another owner is refused without chmod g-w",
 			mode:        0o600,
 			owner:       uid + 1,
-			group:       uid + 1,
 			uid:         uid,
 			allowSticky: false,
 			wantTrusted: false,
@@ -525,7 +528,6 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:        "world-writable without sticky is refused without chmod g-w",
 			mode:        0o777,
 			owner:       uid,
-			group:       uid,
 			uid:         uid,
 			allowSticky: true,
 			wantTrusted: false,
@@ -534,7 +536,6 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:        "sticky world-writable ancestor is allowed",
 			mode:        0o777 | os.ModeSticky,
 			owner:       0,
-			group:       0,
 			uid:         uid,
 			allowSticky: true,
 			wantTrusted: true,
@@ -543,7 +544,6 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:        "sticky world-writable parent or file is refused",
 			mode:        0o777 | os.ModeSticky,
 			owner:       0,
-			group:       0,
 			uid:         uid,
 			allowSticky: false,
 			wantTrusted: false,
@@ -552,7 +552,6 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 			name:              "sticky group-writable parent is refused with chmod g-w",
 			mode:              0o775 | os.ModeSticky,
 			owner:             uid,
-			group:             uid,
 			uid:               uid,
 			allowSticky:       false,
 			wantTrusted:       false,
@@ -562,26 +561,14 @@ func TestSignalAddonEntryTrusted(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			trusted, groupWritable := signalAddonEntryTrusted(tt.mode, tt.owner, tt.group, tt.uid, tt.allowSticky)
+			trusted, groupWritable := signalAddonEntryTrusted(tt.mode, tt.owner, tt.uid, tt.allowSticky)
 			if trusted != tt.wantTrusted || groupWritable != tt.wantGroupWritable {
-				t.Fatalf("signalAddonEntryTrusted(%#o, %d, %d, %d, %v) = (%v, %v), want (%v, %v)",
-					tt.mode, tt.owner, tt.group, tt.uid, tt.allowSticky,
+				t.Fatalf("signalAddonEntryTrusted(%#o, %d, %d, %v) = (%v, %v), want (%v, %v)",
+					tt.mode, tt.owner, tt.uid, tt.allowSticky,
 					trusted, groupWritable, tt.wantTrusted, tt.wantGroupWritable)
 			}
 		})
 	}
-
-	t.Run("current host uid and gid 0775 is refused when gid nonzero", func(t *testing.T) {
-		hostUID, hostGID := os.Getuid(), os.Getgid()
-		if hostUID == 0 || hostGID == 0 {
-			t.Skip("requires non-root uid and gid")
-		}
-		trusted, groupWritable := signalAddonEntryTrusted(0o775, hostUID, hostGID, hostUID, true)
-		if trusted || !groupWritable {
-			t.Fatalf("signalAddonEntryTrusted(0775, %d, %d, %d, true) = (%v, %v), want (false, true)",
-				hostUID, hostGID, hostUID, trusted, groupWritable)
-		}
-	})
 }
 
 func TestImporterDoesNotImportOSUser(t *testing.T) {

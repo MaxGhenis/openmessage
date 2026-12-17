@@ -171,7 +171,7 @@ func trustedSignalAddon(path string, uid int) (string, error) {
 	return trustedSignalAddonWithOwner(path, uid, fileOwner)
 }
 
-func trustedSignalAddonWithOwner(path string, uid int, ownerFn func(os.FileInfo) (int, int, bool)) (string, error) {
+func trustedSignalAddonWithOwner(path string, uid int, ownerFn func(os.FileInfo) (int, bool)) (string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -189,12 +189,12 @@ func trustedSignalAddonWithOwner(path string, uid int, ownerFn func(os.FileInfo)
 		if part == path && !info.Mode().IsRegular() {
 			return "", fmt.Errorf("Signal Desktop SQLCipher addon %s is not a regular file", path)
 		}
-		owner, group, ok := ownerFn(info)
+		owner, ok := ownerFn(info)
 		allowSticky := part != path && part != filepath.Dir(path)
 		if !ok {
 			badParts = append(badParts, part)
 			allGroupWritableOnly = false
-		} else if trusted, groupWritableOnly := signalAddonEntryTrusted(info.Mode(), owner, group, uid, allowSticky); !trusted {
+		} else if trusted, groupWritableOnly := signalAddonEntryTrusted(info.Mode(), owner, uid, allowSticky); !trusted {
 			badParts = append(badParts, part)
 			if !groupWritableOnly {
 				allGroupWritableOnly = false
@@ -227,11 +227,12 @@ func shellSingleQuote(s string) string {
 // signalAddonEntryTrusted reports whether a single path component is safe from
 // tampering by users other than owner or root, and whether a refusal can be
 // resolved solely by removing group write permission.
-func signalAddonEntryTrusted(mode os.FileMode, owner, group, uid int, allowSticky bool) (trusted, groupWritableOnly bool) {
+func signalAddonEntryTrusted(mode os.FileMode, owner, uid int, allowSticky bool) (trusted, groupWritableOnly bool) {
 	if owner != 0 && owner != uid {
 		return false, false
 	}
-	groupWritable := mode.Perm()&0o020 != 0 && group != 0
+	// A privileged group ID does not guarantee that all its members run as root.
+	groupWritable := mode.Perm()&0o020 != 0
 	worldWritable := mode.Perm()&0o002 != 0
 	sticky := allowSticky && mode&os.ModeSticky != 0
 	if (worldWritable || groupWritable) && !sticky {
