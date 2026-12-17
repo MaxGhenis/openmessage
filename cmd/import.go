@@ -148,6 +148,9 @@ func printResult(source string, result *importer.ImportResult) {
 		fmt.Printf("  Conversations updated: %d\n", result.ConversationsUpdated)
 	}
 	fmt.Printf("  Messages imported:     %d\n", result.MessagesImported)
+	if result.MessagesUpdated > 0 {
+		fmt.Printf("  Messages updated:      %d\n", result.MessagesUpdated)
+	}
 	fmt.Printf("  Messages duplicate:    %d\n", result.MessagesDuplicate)
 	if len(result.Errors) > 0 {
 		fmt.Printf("  Errors:                %d\n", len(result.Errors))

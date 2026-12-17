@@ -1265,7 +1265,8 @@ html, body {
 }
 
 .msg {
-  max-width: 520px;
+  max-width: min(520px, 100%);
+  min-width: 0;
   padding: 10px 16px;
   border-radius: var(--radius-lg);
   font-size: 14.5px;
@@ -1301,7 +1302,7 @@ html, body {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  max-width: 560px;
+  max-width: min(560px, 100%);
   animation: msgIn 0.25s ease-out;
 }
 
@@ -1471,6 +1472,7 @@ html, body {
 .msg-document-preview .msg-pdf-preview {
   display: block;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   border: 0;
   background: var(--bg-surface);
@@ -1481,6 +1483,7 @@ html, body {
   align-items: center;
   justify-content: center;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   padding: 16px;
   color: var(--text-muted);
@@ -1495,6 +1498,7 @@ html, body {
   align-items: center;
   gap: 10px;
   width: min(320px, 68vw);
+  max-width: 100%;
   padding: 10px 12px;
   margin: 4px 0;
   border: 1px solid var(--border);
@@ -1521,6 +1525,12 @@ html, body {
 .msg-attachment-unavailable .msg-attachment-icon {
   background: var(--bg-hover);
   color: var(--text-muted);
+}
+
+/* The explanation is a sentence the reader needs whole, so it wraps inside
+   the card instead of ending in an ellipsis like a file's details. */
+.msg-attachment-unavailable .msg-attachment-meta {
+  white-space: normal;
 }
 
 .msg-attachment-card:hover {
@@ -1550,6 +1560,7 @@ html, body {
 
 .msg-attachment-title,
 .msg-attachment-meta {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2154,8 +2165,12 @@ html, body {
   background: rgba(232, 164, 74, 0.14);
 }
 
+/* A quote keeps its sender to one line; only the quoted text wraps. */
 .msg-reply-preview .reply-author {
   display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--accent);
@@ -2168,9 +2183,9 @@ html, body {
 
 .msg-reply-preview .reply-body {
   display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--text-muted);
   font-size: 12px;
 }
@@ -2748,7 +2763,7 @@ body::after {
 }
 
 .msg {
-  max-width: 580px;
+  max-width: min(580px, 100%);
   padding: 12px 16px;
   border-radius: 24px;
   box-shadow: 0 16px 32px rgba(4, 6, 10, 0.16);
@@ -2765,7 +2780,7 @@ body::after {
 }
 
 .msg-row {
-  max-width: 620px;
+  max-width: min(620px, 100%);
   gap: 10px;
 }
 
@@ -4950,12 +4965,12 @@ body.sidebar-resizing {
 }
 
 .msg-row {
-  max-width: 760px;
+  max-width: min(760px, 100%);
   gap: 10px;
 }
 
 .msg {
-  max-width: 560px;
+  max-width: min(560px, 100%);
   padding: 12px 14px;
   border-radius: 16px;
   border: 1px solid var(--border);
@@ -5051,6 +5066,8 @@ body.sidebar-resizing {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  /* A title with no spaces wraps instead of running out of a narrow bubble. */
+  overflow-wrap: anywhere;
 }
 
 .msg-link-preview-site {
@@ -10149,6 +10166,14 @@ body.sidebar-resizing {
     hydrateNativeAvatars($favoritesRail);
   }
 
+  function updateChatHeaderAvatar(convo) {
+    const props = conversationAvatarProps(convo);
+    const signature = avatarPropsSignature(props);
+    if ($chatHeaderAvatar.dataset.avatarSignature === signature) return;
+    renderAvatarElement($chatHeaderAvatar, props);
+    $chatHeaderAvatar.dataset.avatarSignature = signature;
+  }
+
   function updateChatHeaderPlatform() {
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
@@ -10310,6 +10335,15 @@ body.sidebar-resizing {
       }
     }
     $composeInput.placeholder = canCompose ? 'Write a message...' : routeUnavailablePlaceholder(activeConversation);
+    if (!conversationSupportsOutbound(activeConversation)) {
+      const draftButtons = $messagesArea.querySelectorAll('.draft-send-btn:disabled');
+      if (draftButtons.length) {
+        const title = routeUnavailableMessage('send drafts', activeConversation);
+        draftButtons.forEach(button => {
+          if (button.title !== title) button.title = title;
+        });
+      }
+    }
     if (!canQueueMedia && pendingFile) {
       clearAttachment();
     }
@@ -12388,11 +12422,12 @@ body.sidebar-resizing {
       && platformReadyForQueuedSend(item.platform);
   }
 
-  function resetQueuedSendsWaitingForReconnect(platform) {
+  function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
     const changed = [];
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
+      if (!shouldWake(item)) return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
       changed.push(item.id);
@@ -12405,6 +12440,29 @@ body.sidebar-resizing {
     }
     scheduleQueuedSendFlush(0);
     return true;
+  }
+
+  function googleConnectionGeneration() {
+    return Number((googleStatus.supervisor && googleStatus.supervisor.generation) || 0);
+  }
+
+  // Google can drop and come back faster than the page checks its status,
+  // so the page may never see it go down, and the reconnect that wakes a
+  // waiting message never arrives. Google's status numbers the supervisor's
+  // connections. A text whose send failed records the number the page saw
+  // when it went out, and wakes once the page sees Google online under
+  // another number. The same number applied again wakes nothing, so a send
+  // that keeps failing goes once for each new number. A recovery inside one
+  // connection keeps its number, and the text then waits, as on main. A new
+  // connection is numbered while it is still connecting, before the page is
+  // told the old one is gone, so only an online one counts. This runs at the
+  // end of every flush of the queue, and a status starts a flush while
+  // messages are queued.
+  function wakeQueuedSendsAfterGoogleReconnect() {
+    const generation = googleConnectionGeneration();
+    if (!generation || googleStatus.supervisor.state !== 'online' || !platformReadyForQueuedSend('sms')) return false;
+    return resetQueuedSendsWaitingForReconnect('sms', item =>
+      Number(item.reconnect_generation || 0) > 0 && item.reconnect_generation !== generation);
   }
 
   function updateQueuedSendPlatformReadiness() {
@@ -12554,6 +12612,7 @@ body.sidebar-resizing {
         await withQueuedSendLock(item.id, async () => {
           const liveItem = findQueuedSend(item.id);
           if (!liveItem || !queuedSendCanFlush(liveItem)) return;
+          const googleGenerationAtSend = googleConnectionGeneration();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
           try {
             const acceptedMessageID = await sendQueuedItem(liveItem);
@@ -12581,6 +12640,7 @@ body.sidebar-resizing {
               sending_at: 0,
               attempts,
               wait_for_reconnect: requiresReconnect,
+              reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,
               next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
               last_error: message,
               // Sending this back repeats that one send. A 409 says whether that's still possible.
@@ -12595,6 +12655,9 @@ body.sidebar-resizing {
     } finally {
       pendingSendFlushInProgress = false;
     }
+    // Every status starts a flush, so this sees each new Google connection,
+    // including one that came while a send was out.
+    wakeQueuedSendsAfterGoogleReconnect();
     if (sentAny) {
       try {
         if (activeConvoId && threadSearchMode !== 'centered') {
@@ -13243,6 +13306,8 @@ body.sidebar-resizing {
 
   // ─── Select Conversation ───
   async function selectConversation(convo, { fromPopState = false } = {}) {
+    // A menu or route button may still hold a conversation from before a list refresh.
+    convo = allConversations.find(c => c.ConversationID === convo.ConversationID) || convo;
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
@@ -13295,18 +13360,7 @@ body.sidebar-resizing {
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
-    const avatarRefs = conversationAvatarRefs(convo);
-    renderAvatarElement($chatHeaderAvatar, {
-      name: convo.Name,
-      numbers: conversationAvatarNumbers(convo),
-      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-      avatarSource: avatarRefs.source,
-      participantIDs: avatarRefs.participantIDs,
-      contactIDs: avatarRefs.contactIDs,
-      platforms: avatarPlatformsForConversation(convo),
-      text: initials(convo.Name),
-      background: avatarColor(convo.Name),
-    });
+    updateChatHeaderAvatar(convo);
     $chatHeaderName.textContent = convo.Name || 'Unknown';
     closeContactPopover();
     clearThreadSearchUI();
@@ -18032,6 +18086,7 @@ body.sidebar-resizing {
       last_error: raw.last_error || '',
       supervisor: {
         state: supervisor.state || '',
+        generation: Number(supervisor.generation || 0),
         block_reason: supervisor.block_reason || '',
         error_class: supervisor.error_class || '',
         retry_at_ms: Number(supervisor.retry_at_ms || 0),
@@ -19374,32 +19429,26 @@ body.sidebar-resizing {
           }
         }
       }
-      if ($searchInput.value.trim()) {
+      const searching = !!$searchInput.value.trim();
+      conversationsRefreshPendingAfterSearch = searching;
+      if (searching) {
         allConversations = convos;
-        conversationsRefreshPendingAfterSearch = true;
         renderTabs();
-        if (activeConversation) {
-          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-          if (refreshedActive) {
-            activeConversation = refreshedActive;
-            if (activeConvoId === refreshedActive.ConversationID) {
-              refreshConversationChrome();
-            }
-          }
-        }
-        return;
+      } else {
+        renderConversations(convos);
       }
-      conversationsRefreshPendingAfterSearch = false;
-      renderConversations(convos);
+      if ($newMsgOverlay.classList.contains('show')) updateNewMessageRoutes();
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
         if (refreshedActive) {
           activeConversation = refreshedActive;
           if (activeConvoId === refreshedActive.ConversationID) {
+            updateChatHeaderAvatar(refreshedActive);
             refreshConversationChrome();
           }
         }
       }
+      if (searching) return;
       const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);

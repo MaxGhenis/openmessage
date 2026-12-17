@@ -203,6 +203,7 @@ type App struct {
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
+	PhoneProtocols            client.PhoneProtocols
 }
 
 type GoogleStatusSnapshot struct {
@@ -648,6 +649,7 @@ func (a *App) LoadAndConnect() error {
 		},
 		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
@@ -671,6 +673,7 @@ func (a *App) LoadAndConnect() error {
 		OnSessionInvalid: func() {
 			a.Connected.Store(false)
 			a.setClient(nil)
+			a.PhoneProtocols.Reset()
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 			}
@@ -747,6 +750,7 @@ func (a *App) Unpair() error {
 		cli.GM.Disconnect()
 		a.setClient(nil)
 	}
+	a.PhoneProtocols.Reset()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove session: %w", err)
 	}

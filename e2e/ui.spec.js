@@ -3405,6 +3405,148 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .toBe(0);
 });
 
+// Google can refresh its session faster than the page checks its status, so
+// the page may never see it drop. A text that failed with a reconnect error
+// wakes once the page sees Google online on a connection with a new number,
+// as a reconnect the page saw would. Until then it waits, as on main.
+// Google's status as the page sees it, on its connection number `generation`.
+const legacyStatusOnConnection = (generation, state = 'online') => ({
+  v2_primary: false,
+  connected: true,
+  google: {
+    connected: true, paired: true, needs_pairing: false, needs_repair: false,
+    supervisor: { state, generation },
+  },
+  whatsapp: { connected: true, paired: true },
+  signal: { connected: false, paired: true },
+});
+
+const sessionExpired = {
+  status: 502,
+  json: { error: 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.' },
+};
+
+test('a send that failed while Google reconnected unseen goes once per reconnect', async ({ page }) => {
+  // Eight sends, with a wait after each to show nothing else goes.
+  test.setTimeout(60_000);
+  const outbound = `Unseen reconnect ${Date.now()}`;
+  const keys = [];
+  // Every status, the page's own fetches included, is the one the test set last.
+  let status = legacyStatusOnConnection(1);
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/send', route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    return route.fulfill(keys.length <= 7
+      ? sessionExpired
+      : { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-unseen-reconnect' } });
+  });
+  const applyStatus = (generation, state = 'online') => {
+    status = legacyStatusOnConnection(generation, state);
+    return page.evaluate(next => window.__openMessageTestHooks.applyAppStatus(next), status);
+  };
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+  const id = (await stored())[0].id;
+  expect(id).toBeTruthy();
+
+  // It waits, queued rather than failed.
+  await page.waitForTimeout(3_000);
+  expect(keys.length).toBe(1);
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+
+  // The page applies Google's status again with every WhatsApp, Signal or
+  // backfill status. Google hasn't reconnected, so nothing goes.
+  await applyStatus(1);
+  await page.waitForTimeout(1_000);
+  expect(keys.length).toBe(1);
+
+  // A new connection is numbered while it is still connecting, and a status
+  // can still say connected from the old one. Nothing goes yet.
+  await applyStatus(2, 'connecting');
+  await page.waitForTimeout(1_000);
+  expect(keys.length).toBe(1);
+
+  // Google reconnects without the page seeing it go down. The text goes once,
+  // fails again, and waits for the next reconnect, however many that takes:
+  // seven failures here, one more than the queue's timed retries allow.
+  for (let generation = 2; generation <= 7; generation++) {
+    await applyStatus(generation);
+    await expect.poll(() => keys.length).toBe(generation);
+    await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+    await applyStatus(generation);
+    await page.waitForTimeout(1_000);
+    expect(keys.length).toBe(generation);
+    await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  }
+
+  // The next reconnect sends it, with the queue's own key each time.
+  await applyStatus(8);
+  await expect.poll(() => keys.length).toBe(8);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual(Array(8).fill(id));
+
+  // A later status starts nothing new.
+  await applyStatus(8);
+  await page.waitForTimeout(1_000);
+  expect(keys.length).toBe(8);
+});
+
+test('a send that fails after Google already reconnected goes again at once', async ({ page }) => {
+  const outbound = `Reconnect during send ${Date.now()}`;
+  const keys = [];
+  let generation = 1;
+  let statusesHeld = false;
+  let releaseFirstSend;
+  const firstSendHeld = new Promise(resolve => { releaseFirstSend = resolve; });
+  // Once Google has reconnected, the page gets no further status, so only the
+  // send's own failure can start the retry.
+  await page.route('**/api/status', async route => {
+    if (statusesHeld) return;
+    await route.fulfill({ json: legacyStatusOnConnection(generation) });
+  });
+  await page.route('**/api/send', async route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    if (keys.length === 1) {
+      await firstSendHeld;
+      return route.fulfill(sessionExpired);
+    }
+    return route.fulfill({ status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-reconnect-during-send' } });
+  });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  const id = (await stored())[0].id;
+  expect(id).toBeTruthy();
+
+  // Google reconnects while the send is out, and the send then fails with
+  // the error from the old connection. No status follows.
+  generation = 2;
+  statusesHeld = true;
+  await page.evaluate(
+    status => window.__openMessageTestHooks.applyAppStatus(status),
+    legacyStatusOnConnection(generation),
+  );
+  releaseFirstSend();
+  await expect.poll(() => keys.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual([id, id]);
+});
+
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
   let sendRequests = 0;
@@ -4745,6 +4887,53 @@ test('renders a sent PDF attachment as an openable file card', async ({ page }) 
   await expect(card).toHaveAttribute('href', /\/api\/media\//);
 });
 
+test('a PDF preview and its card fit inside the bubble in a 780px window', async ({ page }) => {
+  await page.setViewportSize({ width: 780, height: 800 });
+  const jordanRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  }).first();
+
+  // The send is held, so the card shows the file's own long name. The page
+  // sends media through /api/send-media only when the store isn't v2.
+  await serveLegacySends(page);
+  await page.route('**/api/send-media', () => {});
+  await page.reload();
+  await jordanRow.click();
+  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('WhatsApp');
+  await page.locator('#file-input').setInputFiles({
+    name: 'quarterly-report-for-the-board-with-a-name-too-long-for-its-card.pdf',
+    mimeType: 'application/pdf',
+    buffer: Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+  const preview = page.locator('#messages-area .msg').last().locator('.msg-document-preview');
+  await expect(preview.locator('iframe.msg-pdf-preview')).toBeVisible();
+  await expect(preview.locator('.msg-attachment-card')).toBeVisible();
+  const overflow = await preview.evaluate((el) => {
+    const inner = el.clientWidth;
+    return [...el.querySelectorAll('iframe.msg-pdf-preview, .msg-attachment-card')]
+      .map(node => node.getBoundingClientRect().width - inner);
+  });
+  expect(overflow).toHaveLength(2);
+  for (const over of overflow) expect(over).toBeLessThanOrEqual(0.5);
+
+  // The long name stops at the card's edge with an ellipsis.
+  const name = await preview.locator('.msg-attachment-card').evaluate((card) => {
+    const title = card.querySelector('.msg-attachment-title');
+    return {
+      text: title.textContent,
+      past: title.getBoundingClientRect().right - card.getBoundingClientRect().right,
+      cut: title.scrollWidth > title.clientWidth,
+    };
+  });
+  expect(name.text).toContain('quarterly-report');
+  expect(name.past).toBeLessThanOrEqual(0.5);
+  expect(name.cut).toBe(true);
+});
+
 test('sends a WhatsApp voice note attachment through the compose box', async ({ page }) => {
   const jordanRow = page.locator('#conversation-list > .convo-item').filter({
     has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
@@ -5914,13 +6103,13 @@ test('service worker keeps APIs network-only and serves the shell offline', asyn
       .toBe(true);
 
     const cacheKeys = await page.evaluate(async () => caches.keys());
-    expect(cacheKeys).toContain('openmessage-static-v1');
+    expect(cacheKeys).toContain('openmessage-static-v2');
     expect(cacheKeys).not.toContain('openmessage-static-old-test');
 
     const apiCached = await page.evaluate(async () => {
       const response = await fetch('/api/status');
       if (!response.ok) return 'api-failed';
-      const cache = await caches.open('openmessage-static-v1');
+      const cache = await caches.open('openmessage-static-v2');
       return !!(await cache.match('/api/status'));
     });
     expect(apiCached).toBe(false);
@@ -6269,6 +6458,22 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toContainText('unavailable');
   await expect(card).toContainText('Ask the sender to send it again.');
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
+  // The whole explanation shows: it wraps onto more lines inside the card,
+  // with nothing cut off or running past the card's edge.
+  const explanation = await card.locator('.msg-attachment-meta').evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const lines = [...range.getClientRects()];
+    const cardBox = el.closest('.msg-attachment-card').getBoundingClientRect();
+    return {
+      clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
+      lines: new Set(lines.map(rect => Math.round(rect.top))).size,
+      pastCard: lines.some(rect => rect.right > cardBox.right + 0.5 || rect.left < cardBox.left - 0.5),
+    };
+  });
+  expect(explanation.clipped).toBe(false);
+  expect(explanation.pastCard).toBe(false);
+  expect(explanation.lines).toBeGreaterThan(1);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
 
@@ -7599,6 +7804,118 @@ test('escapes crafted ReplyToID without executing JS when clicking reply preview
 
   const xssTriggered = await page.evaluate(() => Boolean(window.__replyXssTriggered));
   expect(xssTriggered).toBe(false);
+});
+
+test('at 320px a reply quote wraps inside its bubble, keeps its sender to one line, and a reaction count stays whole', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(page.locator('#messages-area')).toBeVisible();
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const stamp = Date.now();
+  const originalID = `msg-long-original-${stamp}`;
+  const replyText = `Short reply ${stamp} example.com/wide-preview`;
+  await page.route('**/api/link-preview?**', route => route.fulfill({
+    json: { url: 'https://example.com/wide-preview', site_name: 'Example', title: 'W'.repeat(40) },
+  }));
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    const rows = [
+      {
+        MessageID: `msg-reacted-${stamp}`,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        Body: 'K',
+        TimestampMS: stamp + 2,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        SourcePlatform: 'sms',
+        // Wider than the bubble, so the reaction row has to shrink to fit.
+        Reactions: JSON.stringify([{ emoji: '👍', count: 123456789 }]),
+      },
+      {
+        MessageID: `msg-short-reply-${stamp}`,
+        ConversationID: conversationID,
+        SenderName: '',
+        Body: replyText,
+        TimestampMS: stamp + 1,
+        Status: 'OUTGOING_COMPLETE',
+        IsFromMe: true,
+        ReplyToID: originalID,
+        SourcePlatform: 'sms',
+      },
+      {
+        MessageID: originalID,
+        ConversationID: conversationID,
+        SenderName: Array.from({ length: 12 }, (_, i) => `Name${i}`).join(' '),
+        Body: 'W'.repeat(60),
+        TimestampMS: stamp,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        SourcePlatform: 'sms',
+      },
+      ...seeded,
+    ];
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  const reply = page.locator('#messages-area .msg.sent').filter({ hasText: replyText });
+  await expect(reply.locator('.msg-reply-preview')).toBeVisible();
+  await expect(reply.locator('.msg-link-preview-title')).toBeVisible();
+  const count = page.locator('#messages-area .reaction-pill .reaction-count', { hasText: '123456789' });
+  await expect(count).toBeVisible();
+
+  const quote = await reply.evaluate((el) => {
+    const lines = (node) => {
+      const style = getComputedStyle(node);
+      const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+      return node.getBoundingClientRect().height / line;
+    };
+    const area = document.getElementById('messages-area').getBoundingClientRect();
+    const bubble = el.getBoundingClientRect();
+    const author = el.querySelector('.msg-reply-preview .reply-author');
+    const body = el.querySelector('.msg-reply-preview .reply-body');
+    const title = el.querySelector('.msg-link-preview-title');
+    return {
+      bubbleLeft: bubble.left - area.left,
+      bubbleRight: area.right - bubble.right,
+      bodyLines: lines(body),
+      bodyOverflow: body.scrollWidth - body.clientWidth,
+      authorLines: lines(author),
+      authorCut: author.scrollWidth > author.clientWidth,
+      authorEllipsis: getComputedStyle(author).textOverflow,
+      titleLines: lines(title),
+      titleOverflow: title.scrollWidth - title.clientWidth,
+      titleRight: area.right - title.getBoundingClientRect().right,
+    };
+  });
+  expect(quote.bubbleLeft).toBeGreaterThanOrEqual(-0.5);
+  expect(quote.bubbleRight).toBeGreaterThanOrEqual(-0.5);
+  expect(quote.bodyLines).toBeGreaterThan(1.5);
+  expect(quote.bodyOverflow).toBeLessThanOrEqual(1);
+  // The sender has spaces, so only the one-line rule keeps it on one line.
+  expect(quote.authorLines).toBeLessThan(1.5);
+  expect(quote.authorCut).toBe(true);
+  expect(quote.authorEllipsis).toBe('ellipsis');
+  // A link preview's unbroken title wraps inside the bubble.
+  expect(quote.titleLines).toBeGreaterThan(1.5);
+  expect(quote.titleOverflow).toBeLessThanOrEqual(1);
+  expect(quote.titleRight).toBeGreaterThanOrEqual(-0.5);
+
+  const countLines = await count.evaluate((el) => {
+    // A fixed narrow bubble, so the room the time label leaves doesn't matter.
+    const bubble = el.closest('.msg');
+    bubble.style.width = '48px';
+    bubble.style.maxWidth = '48px';
+    const style = getComputedStyle(el);
+    const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+    return el.getBoundingClientRect().height / line;
+  });
+  expect(countLines).toBeLessThan(1.5);
 });
 
 test('ignores delayed poll for thread A after switching to thread B without getting stuck loading', async ({ page }) => {
