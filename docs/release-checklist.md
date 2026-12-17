@@ -55,4 +55,4 @@ gh release view vX.Y.Z --repo MaxGhenis/openmessage --json assets \
 ```
 
 - In `Casks/openmessage.rb`, set `sha256` to that hash and `version` to the tag without its `v`. If `LSMinimumSystemVersion` in `macos/OpenMessage/Sources/Info.plist` changed, update `depends_on macos:` too. Then open a PR.
-- Never replace a published DMG. The cask's hash would no longer match, and every new `brew install` would fail. Publish a new version instead.
+- Never replace a published DMG. If the cask pins that version, Homebrew rejects the new bytes and `brew install` fails. Publish a new version instead.

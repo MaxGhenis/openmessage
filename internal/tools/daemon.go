@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,10 +12,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/maxghenis/openmessage/internal/app"
-	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/localapi"
 	"github.com/maxghenis/openmessage/internal/messaging"
-	"github.com/maxghenis/openmessage/internal/readsource"
 )
 
 // Daemon-routed MCP handlers back the transportless "client mode" serve. The
@@ -276,13 +273,9 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
 			}
-			conversation, err := findDirectSMSConversation(options.Reads, recipient)
-			if err != nil {
-				return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
-			}
-			if conversation != nil {
-				conversationID = strings.TrimSpace(conversation.ConversationID)
-			}
+			// Google Messages decides which chat a number belongs to. A stored
+			// chat that merely lists the number can be someone else's: every
+			// direct chat lists your own number too.
 			ensureRecipient = recipient
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
@@ -291,9 +284,6 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		status, failure := daemonStatusOrResult(ctx, daemon)
 		if failure != nil {
 			return failure, nil
-		}
-		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
-			conversationID = ""
 		}
 		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
 			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
@@ -313,18 +303,6 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
-}
-
-func isUsableCachedSMSConversationID(id string, v2Primary bool) bool {
-	trimmed := strings.TrimSpace(id)
-	if trimmed == "" {
-		return false
-	}
-	isV2 := isHexV2ConversationID(trimmed)
-	if v2Primary {
-		return isV2
-	}
-	return !isV2
 }
 
 func isHexV2ConversationID(id string) bool {
@@ -518,65 +496,6 @@ func daemonReactDelivery(result localapi.ReactResult) messaging.Delivery {
 		ErrorClass: result.ErrorClass,
 		ErrorCode:  result.ErrorCode,
 	}
-}
-
-// findDirectSMSConversation scans recent conversations for a non-group
-// SMS/RCS thread with one participant whose number matches the phone.
-// Matching compares each participant's number individually by digit suffix
-// (so +1 (650) 555-0100, 6505550100, and +16505550100 all meet) — never a
-// substring search over concatenated participant digits, which could match a
-// sequence straddling two different numbers and route the send to the wrong
-// person.
-func findDirectSMSConversation(reads readsource.ReadSource, phone string) (*db.Conversation, error) {
-	if reads == nil {
-		return nil, fmt.Errorf("no read source available")
-	}
-	digits := digitsOnly(phone)
-	if digits == "" {
-		return nil, fmt.Errorf("recipient %q has no digits", phone)
-	}
-	if len(digits) > 10 {
-		digits = digits[len(digits)-10:]
-	}
-	conversations, err := reads.ListConversations(2000)
-	if err != nil {
-		return nil, err
-	}
-	for _, conversation := range conversations {
-		if conversation == nil || conversation.IsGroup {
-			continue
-		}
-		if normalizedPlatform(conversation.SourcePlatform) != "sms" {
-			continue
-		}
-		var participants []struct {
-			Number string `json:"number"`
-			Phone  string `json:"phone"`
-		}
-		if err := json.Unmarshal([]byte(conversation.Participants), &participants); err != nil {
-			continue
-		}
-		for _, participant := range participants {
-			if phoneDigitsMatch(digits, firstNonEmpty(participant.Number, participant.Phone)) {
-				return conversation, nil
-			}
-		}
-	}
-	return nil, nil
-}
-
-// phoneDigitsMatch reports whether a stored participant number denotes the
-// same line as the wanted digits (already trimmed to the last 10). One side
-// may carry a country prefix the other lacks, so the shorter digit string
-// must be a suffix of the longer; a 7-digit floor keeps short fragments from
-// matching everything.
-func phoneDigitsMatch(wantedDigits, participantNumber string) bool {
-	participantDigits := digitsOnly(participantNumber)
-	if len(participantDigits) < 7 || len(wantedDigits) < 7 {
-		return false
-	}
-	return strings.HasSuffix(participantDigits, wantedDigits) ||
-		strings.HasSuffix(wantedDigits, participantDigits)
 }
 
 // smsPathStatusText warns, in one line, when the daemon reports that carrier

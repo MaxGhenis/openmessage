@@ -233,6 +233,10 @@ function main() {
       ? "CASE WHEN typeof(m.serverTimestamp) IN ('integer','real') THEN CAST(m.serverTimestamp AS INTEGER) ELSE 0 END"
       : '0';
 
+    // Desktop encrypts newer attachments on disk and keeps the key in localKey.
+    const attachmentColumns = new Set(db.pragma('table_info(message_attachments)').map((col) => col.name));
+    const encryptedExpr = attachmentColumns.has('localKey') ? 'COALESCE(length(ma.localKey), 0) > 0' : '0';
+
     const messagesSQL = `
       SELECT
         m.id AS id,
@@ -252,7 +256,8 @@ function main() {
         COALESCE(a.contentType, '') AS content_type,
         COALESCE(a.path, '') AS attachment_path,
         COALESCE(a.fileName, '') AS file_name,
-        COALESCE(a.caption, '') AS caption
+        COALESCE(a.caption, '') AS caption,
+        COALESCE(a.encrypted, 0) AS attachment_encrypted
       FROM messages m
       LEFT JOIN (
         SELECT
@@ -260,7 +265,8 @@ function main() {
           ma.contentType,
           ma.path,
           ma.fileName,
-          ma.caption
+          ma.caption,
+          ${encryptedExpr} AS encrypted
         FROM message_attachments ma
         JOIN (
           SELECT messageId, MIN(rowid) AS first_rowid

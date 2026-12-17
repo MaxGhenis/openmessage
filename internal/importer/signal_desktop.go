@@ -103,22 +103,23 @@ type signalDesktopConversationRow struct {
 }
 
 type signalDesktopMessageRow struct {
-	ID              string `json:"id"`
-	ConversationID  string `json:"conversation_id"`
-	Type            string `json:"type"`
-	Body            string `json:"body"`
-	SentAt          int64  `json:"sent_at"`
-	ReceivedAt      int64  `json:"received_at"`
-	ServerTimestamp int64  `json:"server_timestamp"`
-	Source          string `json:"source"`
-	SourceServiceID string `json:"source_service_id"`
-	QuoteJSON       string `json:"quote_json"`
-	ReactionsJSON   string `json:"reactions_json"`
-	ContentType     string `json:"content_type"`
-	AttachmentPath  string `json:"attachment_path"`
-	FileName        string `json:"file_name"`
-	Caption         string `json:"caption"`
-	MentionsMe      int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
+	ID                  string `json:"id"`
+	ConversationID      string `json:"conversation_id"`
+	Type                string `json:"type"`
+	Body                string `json:"body"`
+	SentAt              int64  `json:"sent_at"`
+	ReceivedAt          int64  `json:"received_at"`
+	ServerTimestamp     int64  `json:"server_timestamp"`
+	Source              string `json:"source"`
+	SourceServiceID     string `json:"source_service_id"`
+	QuoteJSON           string `json:"quote_json"`
+	ReactionsJSON       string `json:"reactions_json"`
+	ContentType         string `json:"content_type"`
+	AttachmentPath      string `json:"attachment_path"`
+	AttachmentEncrypted int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
+	FileName            string `json:"file_name"`
+	Caption             string `json:"caption"`
+	MentionsMe          int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
 }
 
 type signalDesktopIdentity struct {
@@ -514,11 +515,15 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		SourceID:       sourceID,
 	}
 
-	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
-		fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
-		if _, err := os.Stat(fullPath); err == nil {
-			msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
-			msg.MimeType = strings.TrimSpace(row.ContentType)
+	// OpenMessage can't decrypt Desktop's encrypted attachments, so it leaves
+	// the media empty and the stored copy, if any, stays.
+	if row.AttachmentEncrypted == 0 {
+		if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
+			fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
+			if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
+				msg.MimeType = strings.TrimSpace(row.ContentType)
+			}
 		}
 	}
 
