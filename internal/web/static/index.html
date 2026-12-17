@@ -2983,64 +2983,11 @@ body::after {
   }
 
   /* Single-pane flow: the conversation list IS the screen until a thread
-     is opened (body.thread-open); the chat header's back button or
-     browser back gesture slides back to the list. */
-  .app {
-    position: relative;
-    overflow: hidden;
-  }
-  .sidebar,
-  .chat-pane {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    will-change: transform, opacity;
-  }
-  .sidebar {
-    display: flex;
-    border-right: none;
-    z-index: 1;
-    transform: translateX(0);
-    opacity: 1;
-    pointer-events: auto;
-    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-                opacity 200ms ease;
-  }
-  .chat-pane {
-    display: flex;
-    z-index: 2;
-    transform: translateX(100%);
-    opacity: 0;
-    pointer-events: none;
-    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-                opacity 180ms ease 60ms;
-  }
-  body.thread-open .sidebar {
-    transform: translateX(-28%);
-    opacity: 0.72;
-    pointer-events: none;
-    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-                opacity 240ms ease;
-  }
-  body.thread-open .chat-pane {
-    transform: translateX(0);
-    opacity: 1;
-    pointer-events: auto;
-    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.18);
-    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-                opacity 180ms ease;
-  }
-  body.thread-open:not(.thread-animating) .sidebar { display: none; }
-  body:not(.thread-open):not(.thread-animating) .chat-pane { display: none; }
-  @media (prefers-reduced-motion: reduce) {
-    .sidebar,
-    .chat-pane,
-    body.thread-open .sidebar,
-    body.thread-open .chat-pane {
-      transition: none;
-    }
-  }
+     is opened (body.thread-open); the chat header's back button returns
+     to the list. */
+  .sidebar { display: flex; }
+  body.thread-open .sidebar { display: none; }
+  body:not(.thread-open) .chat-pane { display: none; }
   .chat-header,
   .messages-area {
     padding-left: 18px;
@@ -10438,7 +10385,7 @@ body.sidebar-resizing {
       } else {
         url.searchParams.delete(URL_CONVERSATION_KEY);
       }
-      const nextState = conversationID && (push || (window.history.state && window.history.state.openmessageThread))
+      const nextState = conversationID && (push || window.history.state?.openmessageThread)
         ? { openmessageThread: true, conversationId: conversationID }
         : null;
       if (push) {
@@ -13295,35 +13242,7 @@ body.sidebar-resizing {
   }
 
   // ─── Select Conversation ───
-  let pendingThreadClearTimer = null;
-  let pendingThreadAnimTimer = null;
-  function finishThreadAnimation(onDone) {
-    if (pendingThreadAnimTimer) {
-      clearTimeout(pendingThreadAnimTimer);
-      pendingThreadAnimTimer = null;
-    }
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (!isNarrowLayout() || reduceMotion) {
-      document.body.classList.remove('thread-animating');
-      if (onDone) onDone();
-      return false;
-    }
-    document.body.classList.add('thread-animating');
-    void document.body.offsetWidth;
-    pendingThreadAnimTimer = setTimeout(() => {
-      pendingThreadAnimTimer = null;
-      document.body.classList.remove('thread-animating');
-      if (onDone) onDone();
-    }, 250);
-    return true;
-  }
-
-  async function selectConversation(convo, options = {}) {
-    if (pendingThreadClearTimer) {
-      clearTimeout(pendingThreadClearTimer);
-      pendingThreadClearTimer = null;
-    }
-    const { fromPopState = false } = options;
+  async function selectConversation(convo, { fromPopState = false } = {}) {
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
@@ -13343,17 +13262,16 @@ body.sidebar-resizing {
     activeConvoId = convo.ConversationID;
     activeConversation = convo;
     pendingDeepLinkConversationID = '';
-    if (!previousConvoId) {
-      finishThreadAnimation();
-    }
     document.body.classList.add('thread-open');
     if (!fromPopState) {
-      const shouldPush = !previousConvoId && isNarrowLayout();
-      if (shouldPush && conversationIDFromURL() === convo.ConversationID && !(window.history.state && window.history.state.openmessageThread)) {
-        // Seed a list entry behind a deep-linked conversation so Back returns to the list.
-        syncConversationURL('', { push: false });
+      const entry = window.history.state;
+      const sameThread = entry?.openmessageThread && entry.conversationId === convo.ConversationID;
+      const push = !previousConvoId && isNarrowLayout() && !sameThread;
+      if (push && conversationIDFromURL()) {
+        // Leave the list behind the new thread, even if the original link didn't resolve.
+        syncConversationURL('');
       }
-      syncConversationURL(convo.ConversationID, { push: shouldPush });
+      syncConversationURL(convo.ConversationID, { push });
     }
 
     // Mark as read
@@ -21076,8 +20994,7 @@ body.sidebar-resizing {
   }
 
   // Helper: deselect current conversation and return to empty state
-  function deselectConversation(options = {}) {
-    const { fromPopState = false } = options;
+  function deselectConversation({ fromPopState = false } = {}) {
     const activeFullscreen = document.querySelector('.msg-image-fullscreen');
     if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
@@ -21095,29 +21012,9 @@ body.sidebar-resizing {
     $messagesArea.removeAttribute('aria-busy');
     if ($scheduledStrip) $scheduledStrip.innerHTML = '';
     hideScheduleCustom();
-    const clearThreadDOM = () => {
-      if (activeConvoId) return;
-      $emptyState.style.display = '';
-      $chatHeader.style.display = 'none';
-      $messagesArea.style.display = 'none';
-      $composeBar.style.display = 'none';
-      cleanupPDFPreviewURLs($messagesArea);
-      $messagesArea.innerHTML = '';
-      clearThreadFeedback();
-      refreshConversationChrome();
-      renderEmptyState();
-    };
-    if (pendingThreadClearTimer) {
-      clearTimeout(pendingThreadClearTimer);
-      pendingThreadClearTimer = null;
-    }
-    const animating = finishThreadAnimation(clearThreadDOM);
     document.body.classList.remove('thread-open');
-    if (!animating) {
-      clearThreadDOM();
-    }
     if (!fromPopState) {
-      if (window.history.state && window.history.state.openmessageThread) {
+      if (window.history.state?.openmessageThread) {
         window.history.back();
       } else {
         syncConversationURL('');
@@ -21129,6 +21026,10 @@ body.sidebar-resizing {
     clearThreadSearchUI();
     document.querySelectorAll('.convo-item').forEach(el => el.classList.remove('active'));
     syncSidebarSelectionState();
+    $emptyState.style.display = '';
+    $chatHeader.style.display = 'none';
+    $messagesArea.style.display = 'none';
+    $composeBar.style.display = 'none';
     if (pendingBottomScrollFrame) {
       cancelAnimationFrame(pendingBottomScrollFrame);
       pendingBottomScrollFrame = 0;
@@ -21136,6 +21037,11 @@ body.sidebar-resizing {
     if (threadContentResizeObserver) {
       threadContentResizeObserver.disconnect();
     }
+    cleanupPDFPreviewURLs($messagesArea);
+    $messagesArea.innerHTML = '';
+    clearThreadFeedback();
+    refreshConversationChrome();
+    renderEmptyState();
     clearTransientComposerState();
     $composeInput.value = '';
     composeSyncedText = '';
@@ -21646,13 +21552,15 @@ body.sidebar-resizing {
     const targetId = conversationIDFromURL();
     if (!targetId) {
       pendingDeepLinkConversationID = '';
+      closeContextMenu();
+      if ($forwardOverlay && !$forwardOverlay.hidden && !forwarding) closeForwardDialog();
       if (activeConvoId) {
         deselectConversation({ fromPopState: true });
       }
       return;
     }
     if (targetId !== activeConvoId) {
-      const targetConvo = allConversations.find(c => c.ConversationID === targetId);
+      const targetConvo = conversationByID(targetId);
       if (targetConvo) {
         selectConversation(targetConvo, { fromPopState: true }).catch(err => {
           console.error('Failed to restore conversation from history:', err);
