@@ -5861,7 +5861,7 @@ test('status flap from a flapping bridge does not re-render the main UI', async 
       backfill: { running: false },
     };
     const flap = JSON.parse(JSON.stringify(base)); flap.signal.connected = false; // bridge crash; paired stays
-    const gDown = JSON.parse(JSON.stringify(base)); gDown.google.connected = false; gDown.connected = false;
+    const gDown = { ...base, connected: false, google: { ...base.google, connected: false, needs_repair: true } };
 
     H.applyAppStatus(base);
     const sig0 = H.lastStatusRenderSig(); const banner0 = banner();
@@ -5873,6 +5873,63 @@ test('status flap from a flapping bridge does not re-render the main UI', async 
   });
   expect(r.flapStable).toBe(true);   // Signal flapping must not churn the banner
   expect(r.realChanged).toBe(true);  // a genuine Google disconnect still renders
+});
+
+test('a brief Google reconnect keeps the inbox stable and a sustained outage shows guidance', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#empty-state-title')).toBeVisible();
+  const now = new Date('2026-12-01T12:00:00Z');
+  await page.clock.install({ time: new Date(now.getTime() - 60_000) });
+  await page.clock.pauseAt(now);
+  const healthy = { connected: true, paired: true };
+  const disconnected = { connected: false, paired: true };
+  const backoff = { ...disconnected, reconnecting: true,
+    supervisor: { state: 'backoff', retry_at_ms: now.getTime() + 60_000 } };
+  const refreshing = { ...disconnected, auth_expired: true, reconnecting: true,
+    supervisor: { state: 'connecting' } };
+  const applyGoogle = google => page.evaluate(google => {
+    window.__openMessageTestHooks.applyAppStatus({ connected: google.connected, google });
+  }, google);
+  const banner = page.locator('#connection-banner');
+  const emptyTitle = page.locator('#empty-state-title');
+
+  await applyGoogle(healthy);
+  const initialTitle = await emptyTitle.textContent();
+  await applyGoogle(backoff);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(300);
+  await applyGoogle(refreshing);
+  expect(await banner.isVisible()).toBe(false);
+  await page.clock.runFor(300);
+  await applyGoogle(healthy);
+
+  // Start another outage before the cancelled first deadline, so a stale
+  // callback cannot end this outage's grace period early.
+  await page.clock.runFor(100);
+  await applyGoogle(backoff);
+  await page.clock.runFor(501);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(299);
+  await applyGoogle(refreshing);
+  await page.clock.runFor(399);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(1);
+  expect(await banner.isVisible()).toBe(true);
+  expect(await banner.textContent()).toContain('refreshing it from Chrome');
+  expect(await emptyTitle.textContent()).toBe('Reconnecting Google Messages');
+
+  await applyGoogle(healthy);
+  await applyGoogle(refreshing);
+  await expect(banner).toBeHidden();
+  await applyGoogle({ ...disconnected, needs_repair: true });
+  // Read synchronously so this verifies the grace period is bypassed.
+  expect(await banner.isVisible()).toBe(true);
+  await expect(page.locator('#connection-banner-action')).toHaveText('Re-pair');
 });
 
 test('a stuck Google session (connected + needs_repair) surfaces a re-pair banner', async ({ page }) => {
@@ -8520,15 +8577,19 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.setViewportSize({ width: 1280, height: 720 });
   await openConversation(page, 'Sarah Chen');
 
-  await page.locator('#file-input').setInputFiles({
-    name: 'modal-photo.png',
-    mimeType: 'image/png',
-    buffer: makeSolidPNG(1600, 1200),
-  });
-  await page.locator('#send-btn').click();
-  const inlineImg = page.locator('#messages-area .msg .msg-media img').last();
-  await expect(inlineImg).toBeVisible();
-  await expect.poll(() => inlineImg.evaluate(el => el.naturalWidth)).toBe(1600);
+  // Wait for both photos to load from the server so Previous has a confirmed neighbor.
+  const inlineImg = page.locator('#messages-area .msg.sent:not(:has(.status-sending, .status-failed))')
+    .locator('.msg-media img[src^="/api/media/"]').last();
+  for (const [width, height] of [[400, 300], [1600, 1200]]) {
+    await page.locator('#file-input').setInputFiles({
+      name: `modal-photo-${width}.png`,
+      mimeType: 'image/png',
+      buffer: makeSolidPNG(width, height),
+    });
+    await page.locator('#send-btn').click();
+    await expect(inlineImg).toBeVisible();
+    await expect(inlineImg).toHaveJSProperty('naturalWidth', width);
+  }
 
   await page.locator('#file-input').setInputFiles({
     name: 'modal-clip.webm',
@@ -8591,11 +8652,13 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.keyboard.press('Enter');
   await expect(zoomResetBtn).toHaveText('150%');
 
-  // Cycling Shift+Tab wraps inside the modal from first focusable to last focusable,
-  // which is Next photo, because the thread has other photos.
+  // Shift+Tab wraps from Close to Next, then reaches Previous.
   await closeBtn.focus();
   await page.keyboard.press('Shift+Tab');
   await expect(overlay.locator('.fullscreen-next')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(overlay.locator('.fullscreen-prev')).toBeFocused();
+  await expect(overlay.locator('.fullscreen-prev')).toBeEnabled();
 
   // Disabling zoomOutBtn at 100% keeps focus inside the modal (never document.body).
   await zoomOutBtn.focus();

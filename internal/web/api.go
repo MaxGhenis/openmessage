@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -4238,10 +4239,25 @@ func WaitForVideoConversion() {
 }
 
 func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) error {
+	etag := w.Header().Get("ETag")
 	w.Header().Del("ETag")
 	w.Header().Del(importSHA256Header)
 	w.Header().Del("Content-Disposition")
 	w.Header().Set("Cache-Control", "no-store")
+	whole := http.Header{"X-Media-Converted": {"h264"}}
+	if etag != "" {
+		// The browser may keep the whole result, but must ask before reusing it.
+		// Change the ETag's suffix when the conversion changes.
+		etag = strings.TrimSuffix(etag, `"`) + `-h264"`
+		whole.Set("ETag", etag)
+		whole.Set("Cache-Control", "private, no-cache")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			maps.Copy(w.Header(), whole)
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+	}
 	if !videoSlot.TryLock() {
 		httpError(w, "another video is converting", 503)
 		return nil
@@ -4298,7 +4314,7 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
 	http.ServeContent(
-		&status200HeaderWriter{ResponseWriter: w, header: "X-Media-Converted", value: "h264"},
+		&status200HeaderWriter{ResponseWriter: w, header: whole},
 		prepareMediaRangeRequest(r, output, info.Size()),
 		"", time.Time{}, output,
 	)
@@ -4307,8 +4323,7 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 
 type status200HeaderWriter struct {
 	http.ResponseWriter
-	header string
-	value  string
+	header http.Header
 	wrote  bool
 }
 
@@ -4316,7 +4331,7 @@ func (w *status200HeaderWriter) WriteHeader(code int) {
 	if !w.wrote {
 		w.wrote = true
 		if code == http.StatusOK {
-			w.Header().Set(w.header, w.value)
+			maps.Copy(w.Header(), w.header)
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)
