@@ -139,7 +139,8 @@ test('the page script runs under a CSP that refuses inline handlers', async ({ p
   );
   expect(directives['script-src']).toContain("'self'");
   expect(directives['script-src']).not.toContain("'unsafe-inline'");
-  expect(directives['script-src'].filter(value => value.startsWith("'sha256-"))).toHaveLength(1);
+  // One for the theme script in the head, one for the app.
+  expect(directives['script-src'].filter(value => value.startsWith("'sha256-"))).toHaveLength(2);
   expect(directives['script-src-attr']).toEqual(["'none'"]);
 
   // The hashed script ran: the inbox rendered.
