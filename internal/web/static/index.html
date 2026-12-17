@@ -11816,6 +11816,7 @@ body.sidebar-resizing {
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
       interrupted_at: Number(raw.interrupted_at || 0),
+      sent_twice: !!raw.sent_twice,
     };
   }
 
@@ -12142,6 +12143,7 @@ body.sidebar-resizing {
 
   function queuedTextConfirmedByMessage(item, message) {
     if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
+    if (item.sent_twice) return false;
     if (!message.IsFromMe) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
@@ -12359,6 +12361,24 @@ body.sidebar-resizing {
     }
   }
 
+  // Sending the same words again replaces a text that already failed. One that
+  // is still waiting is a separate message, so seeing those words in the thread
+  // must not clear it if it fails later.
+  function markTextsSentTwice(newItems) {
+    const changedIDs = [];
+    pendingSendQueue.forEach(item => {
+      const again = item.type === 'text' && newItems.some(next =>
+        next.conversation_id === item.conversation_id
+        && next.reply_to_id === item.reply_to_id
+        && next.body.trim() === item.body.trim());
+      const sentTwice = item.status !== 'failed';
+      if (!again || !!item.sent_twice === sentTwice) return;
+      item.sent_twice = sentTwice;
+      changedIDs.push(item.id);
+    });
+    return changedIDs;
+  }
+
   async function enqueueQueuedSends(entries) {
     const normalizedEntries = (entries || []).map(entry => {
       const normalized = normalizeQueuedSend(entry && entry.item);
@@ -12371,8 +12391,9 @@ body.sidebar-resizing {
     }
     const ids = normalizedEntries.map(entry => entry.item.id);
     const idSet = new Set(ids);
+    const changedIDs = markTextsSentTwice(normalizedEntries.map(entry => entry.item));
     normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
-    if (!saveQueuedSends(...ids)) {
+    if (!saveQueuedSends(...ids, ...changedIDs)) {
       pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
       ids.forEach(id => unsavedQueuedSendIDs.delete(id));
       throw new Error('Could not save queued message to browser storage.');

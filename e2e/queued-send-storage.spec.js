@@ -183,6 +183,45 @@ test('an in-flight retry survives another tab that finds the message already sen
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([2]);
 });
 
+test('a waiting text that fails after the same words were sent again keeps its Retry', async ({ page }) => {
+  const text = unique('sent twice');
+  const threadID = await openThread(page);
+  await goOffline(page);
+  await queueText(page, text);
+  const [first] = await saved(page);
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => savedTexts(page)).toEqual([text, text]);
+
+  // Back online after a reload: the first copy fails and the second one goes.
+  await page.route(SEND_TEXT, route => route.request().postDataJSON().idempotency_key === first.id
+    ? route.fulfill({ status: 500, json: { error: 'database is busy' } })
+    : route.continue());
+  await openThread(page);
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+  await expect.poll(() => savedStatuses(page)).toEqual(['failed']);
+  await openThread(page);
+  await expect(bubble(page, text)).toHaveCount(2);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(1);
+
+  await page.unroute(SEND_TEXT);
+  await bubble(page, text).locator('.msg-retry-send').click();
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([2]);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+});
+
+test('sending the words of a failed text again clears the failed copy', async ({ page }) => {
+  const text = unique('sent again');
+  const threadID = await openThread(page);
+  await queueFailedText(page, text);
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+  await expect(bubble(page, text)).toHaveCount(1);
+  await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
+});
+
 test('an abandoned sending entry is removed once confirmed', async ({ page, context, request }) => {
   const text = unique('abandoned mid-send');
   await openThread(page);
