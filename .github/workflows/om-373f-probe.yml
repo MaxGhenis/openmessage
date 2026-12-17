@@ -1,0 +1,93 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/photo-viewer.spec.js e2e/ui.spec.js -g "late 404|being sent twice|both the message and media IDs|sending UUID copy|two UUID placeholders|fullscreen modal traps focus" --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "stops-when-both-IDs-change": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (at < 0) at = Math.min(overlay._lastPhotoIndex ?? -1, loadedMessages.length - 1);\n",
+              ""
+             ]
+            ]
+           ],
+           "media-ID-match-takes-a-sending-copy": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID\n        && isConfirmedMediaMessage(message));",
+              "      const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID);"
+             ]
+            ]
+           ],
+           "retarget-takes-a-sending-copy": [
+            "internal/web/static/index.html",
+            [
+             [
+              "                  if (!isConfirmedMediaMessage(message)) return;\n",
+              ""
+             ]
+            ]
+           ],
+           "late-404-hides-the-photo": [
+            "internal/web/static/index.html",
+            [
+             [
+              "const key = kind === 'image' && el.isConnected && photoKeyFor(el);",
+              "const key = kind === 'image' && photoKeyFor(el);"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/photo-viewer.spec.js e2e/ui.spec.js -g "late 404|being sent twice|both the message and media IDs|sending UUID copy|two UUID placeholders|fullscreen modal traps focus" --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/photo-viewer.spec.js e2e/ui.spec.js -g "late 404|being sent twice|both the message and media IDs|sending UUID copy|two UUID placeholders|fullscreen modal traps focus" --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
