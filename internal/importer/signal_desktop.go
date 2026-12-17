@@ -264,6 +264,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	textBefore := map[string]string{} // existing message ID -> its text before this import
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -308,6 +309,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		result.MessagesDuplicate++
 		desktopReactions := msg.Reactions
 		msg.Reactions = ""
+		if _, seen := textBefore[msg.MessageID]; !seen {
+			textBefore[msg.MessageID] = existing.Body
+		}
 		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
@@ -317,6 +321,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	// A message counts as updated once, and only if its text ended up
+	// different. Two Desktop rows can share one message, and counting each
+	// write would report the same back-and-forth on every rescan.
+	for messageID, before := range textBefore {
+		if after, _ := store.GetMessageByID(messageID); after != nil && after.Body != before {
+			result.MessagesUpdated++
+		}
+	}
 	return result, nil
 }
 
