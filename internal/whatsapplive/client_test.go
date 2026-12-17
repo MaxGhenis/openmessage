@@ -537,8 +537,8 @@ func TestBridgeSendTextNotifiesSupervisorForStaleClient(t *testing.T) {
 	}
 
 	_, err := bridge.SendText("whatsapp:15551234567@s.whatsapp.net", "hello after reconnect", "")
-	if !errors.Is(err, whatsmeow.ErrNotConnected) {
-		t.Fatalf("SendText() error = %v, want ErrNotConnected", err)
+	if !errors.Is(err, whatsmeow.ErrNotConnected) || !errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v, want ErrNotConnected and ErrSendNotDispatched", err)
 	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)
@@ -817,6 +817,9 @@ func TestBridgeSendTextTimeoutNotifiesSupervisorWithoutReconnect(t *testing.T) {
 	_, err := bridge.SendText("whatsapp:15551234567@s.whatsapp.net", "hello timeout", "")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendText() error = %v, want context deadline exceeded", err)
+	}
+	if errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v after the send began, but it says nothing went out", err)
 	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)

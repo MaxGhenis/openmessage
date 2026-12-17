@@ -6822,6 +6822,7 @@ body.sidebar-resizing {
   let conversationsRefreshTimer = null;
   let conversationsRefreshTimerIsRetry = false;
   let conversationsRefreshPendingAfterSearch = false;
+  let shownSearchResults = null; // the search results on screen, or null when the list shows conversations
   let conversationsRefreshNeedSeq = 0;
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
@@ -7037,7 +7038,6 @@ body.sidebar-resizing {
   const pendingSendFiles = new Map();
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
-  const pendingSendFileWrites = new Set();
   const settlingQueuedSends = new Map();
   const acceptedTempMessageIDs = new Map();
   let latestThreadFetchGeneration = 0;
@@ -8614,7 +8614,7 @@ body.sidebar-resizing {
   function forwardableBody(message) {
     const body = String(message && message.Body || '').trim();
     if (!body) return '';
-    return message && message.MediaID && isGenericMediaBody(body) ? '' : body;
+    return isGenericMediaBody(body) ? '' : body;
   }
 
   function messageHasForwardableContent(message) {
@@ -9561,7 +9561,7 @@ body.sidebar-resizing {
         showThreadFeedback(err.message || 'Failed to create tab.');
       }
       renderTabs({ force: true });
-      renderConversations(allConversations);
+      redrawConversationList();
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -9633,7 +9633,7 @@ body.sidebar-resizing {
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID && tab !== currentTab) {
       deselectConversation();
     }
-    renderConversations(allConversations);
+    redrawConversationList();
     showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`);
   }
 
@@ -9658,7 +9658,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.add('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function exitSelectionMode() {
@@ -9666,7 +9666,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.remove('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function toggleSelectionMode() {
@@ -10880,7 +10880,7 @@ body.sidebar-resizing {
       NotificationMode: updated.NotificationMode || updated.notification_mode || normalized,
       notification_mode: updated.NotificationMode || updated.notification_mode || normalized,
     });
-    renderConversations(allConversations);
+    redrawConversationList();
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID) {
       refreshConversationChrome();
     }
@@ -12058,8 +12058,9 @@ body.sidebar-resizing {
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
     } catch (err) {
-      forgetPendingSendFileInMemory(id);
-      throw new Error('Could not save queued attachment to browser storage.');
+      console.warn('Failed to save pending attachment:', err);
+      pendingSendsDBPromise = null; // The connection may be dead. The next save opens a new one.
+      throw new Error('The attachment could not be saved to browser storage, so nothing was sent. Try again.');
     }
   }
 
@@ -12385,31 +12386,23 @@ body.sidebar-resizing {
     }
     const ids = normalizedEntries.map(entry => entry.item.id);
     const idSet = new Set(ids);
+    // Files go first: once the entries are in the list, any open tab can send them.
     const fileEntries = normalizedEntries.filter(entry => entry.file);
-    if (fileEntries.length) {
-      ids.forEach(id => pendingSendFileWrites.add(id));
-    }
-    normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
-    if (!saveQueuedSends(...ids)) {
-      ids.forEach(id => pendingSendFileWrites.delete(id));
-      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
-      ids.forEach(id => unsavedQueuedSendIDs.delete(id));
-      throw new Error('Could not save queued message to browser storage.');
-    }
+    const dropFiles = () => fileEntries.forEach(entry => deletePendingSendFile(entry.item.id));
     if (fileEntries.length) {
       try {
         await Promise.all(fileEntries.map(entry => storePendingSendFile(entry.item.id, entry.file)));
       } catch (err) {
-        pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
-        saveQueuedSends(...ids);
-        await Promise.all(fileEntries.map(entry => deletePendingSendFile(entry.item.id).catch(() => {})));
-        if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
-          syncQueuedSendsForActiveConversation({stickToBottom: false});
-        }
+        dropFiles();
         throw err;
-      } finally {
-        ids.forEach(id => pendingSendFileWrites.delete(id));
       }
+    }
+    normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
+    if (!saveQueuedSends(...ids)) {
+      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+      ids.forEach(id => unsavedQueuedSendIDs.delete(id));
+      dropFiles();
+      throw new Error('Could not save queued message to browser storage.');
     }
     if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
@@ -12434,7 +12427,6 @@ body.sidebar-resizing {
   function queuedSendCanFlush(item) {
     return item
       && item.status === 'pending'
-      && !pendingSendFileWrites.has(item.id)
       && !item.wait_for_reconnect
       && Number(item.next_attempt_at || 0) <= Date.now()
       && platformReadyForQueuedSend(item.platform);
@@ -12862,10 +12854,17 @@ body.sidebar-resizing {
   }
 
   // ─── Render Conversations ───
+  // Redraws the list on screen, so an action taken during a search keeps the results.
+  function redrawConversationList() {
+    if (shownSearchResults) renderConversations(shownSearchResults, true);
+    else renderConversations(allConversations);
+  }
+
   function renderConversations(convos, isSearch) {
     if (!isSearch) {
       allConversations = convos;
     }
+    shownSearchResults = isSearch ? convos : null;
     renderFavoritesRail();
     if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
@@ -15831,14 +15830,7 @@ body.sidebar-resizing {
     const initialScheduleSessionID = scheduleCustomSessionID;
     composeSendInFlight = true;
     clearThreadFeedback();
-    $composeInput.value = '';
-    forgetComposeText(sendConvoId);
-    if (hasMedia) {
-      clearAttachment();
-    }
-    clearReply();
     closeComposeEmojiPanel();
-    autoResize();
 
     try {
       const entries = [];
@@ -15874,7 +15866,11 @@ body.sidebar-resizing {
           },
         });
       }
+      // The message stays in the composer until it's saved.
       const queuedItems = await enqueueQueuedSends(entries);
+      removeSentComposeText(sendConvoId, originalText);
+      if (hasMedia && pendingFile === originalPendingFile) clearAttachment();
+      if (replyToMsg === originalReplyToMsg) clearReply();
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
@@ -15883,21 +15879,8 @@ body.sidebar-resizing {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
     } catch (err) {
-      if (originalText) {
-        rememberComposeText(sendConvoId, originalText);
-        if (activeConvoId === sendConvoId) {
-          $composeInput.value = originalText;
-        }
-      }
-      if (activeConvoId === sendConvoId) {
-        if (hasMedia && originalPendingFile && originalPendingFile.file) {
-          restoreAttachment(originalPendingFile.file);
-        }
-        if (originalReplyToMsg) {
-          setReply(originalReplyToMsg);
-        }
-      }
-      showThreadFeedback(err.message || 'Failed to send message', 'send');
+      const chat = activeConvoId === sendConvoId ? '' : `${sendConversation.Name || 'Message'}: `;
+      showThreadFeedback(chat + (err.message || 'Failed to send message'), 'send');
       console.error('Failed to send:', err);
     } finally {
       composeSendInFlight = false;
@@ -16026,6 +16009,16 @@ body.sidebar-resizing {
 
   function forgetComposeText(convoId) {
     rememberComposeText(convoId, '');
+  }
+
+  // Takes a sent text out of its conversation's draft. What was typed after
+  // it, while an attachment was being saved, stays.
+  function removeSentComposeText(convoId, sentText) {
+    const isActive = convoId === activeConvoId;
+    const text = isActive ? $composeInput.value : currentComposeDraft(convoId);
+    const rest = text.startsWith(sentText) ? text.slice(sentText.length) : text;
+    if (isActive) $composeInput.value = rest;
+    rememberComposeText(convoId, rest);
   }
 
   function rememberActiveComposeText(convoId = activeConvoId) {

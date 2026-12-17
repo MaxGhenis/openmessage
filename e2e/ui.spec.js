@@ -1486,27 +1486,45 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   expect(await railHeight()).toBe(threeRows);
   const listBefore = await listedIDs(page);
   const search = await holdRequests(page, url => url.pathname === '/api/search');
+  const searchAsked = page.waitForRequest(req => new URL(req.url()).pathname === '/api/search');
   await page.locator('#search-input').fill('Jordan');
-  await page.waitForTimeout(600);
+  await searchAsked;
   expect(await listedIDs(page)).toBe(listBefore);
   expect(await railHeight()).toBe(threeRows);
   await search.release();
   await expect(results).toHaveCount(5);
   expect(await railHeight()).toBe(oneRow);
-  const resultIDs = await listedIDs(page);
   await page.locator('#search-input').blur();
   await page.waitForTimeout(400);
   expect(await railHeight()).toBe(oneRow);
   // Clearing the search, or pressing Escape, puts the conversations back
-  // straight away, and the rail with them, before a fresh list arrives.
-  for (const leave of [
-    () => page.locator('#search-input').fill(''),
-    () => page.locator('#search-input').press('Escape'),
-  ]) {
+  // straight away, and the rail with them, and asks for a fresh list. All of it
+  // is read in the same step as the event, so a late redraw or a refresh that
+  // was coming anyway can't pass.
+  for (const how of ['clear', 'escape']) {
     const list = await holdRequests(page, url => url.pathname === '/api/conversations');
-    await leave();
-    await expect.poll(() => listedIDs(page)).not.toBe(resultIDs);
-    expect(await railHeight()).toBe(threeRows);
+    const after = await page.locator('#search-input').evaluate((input, how) => {
+      const realFetch = window.fetch;
+      const asked = [];
+      window.fetch = (...args) => {
+        asked.push(new URL(args[0], location.href).pathname);
+        return realFetch(...args);
+      };
+      if (how === 'clear') {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }
+      window.fetch = realFetch;
+      return {
+        asked: asked.filter(path => path === '/api/conversations').length,
+        query: input.value,
+        ids: [...document.querySelectorAll('#conversation-list .convo-item')].map(row => row.dataset.id).join(' '),
+        rail: document.querySelector('#favorites-rail').getBoundingClientRect().height,
+      };
+    }, how);
+    expect(after, how).toEqual({ asked: 1, query: '', ids: listBefore, rail: threeRows });
     await list.release();
     await page.locator('#search-input').fill('Jordan');
     await expect(results).toHaveCount(5);
@@ -1553,6 +1571,72 @@ test('on a small phone, naming a new tab leaves the search results where they ar
   await page.waitForTimeout(400);
   expect(await railHeight()).toBe(50);
   expect(await resultTop()).toBe(before);
+});
+
+test('acting on a chat or a tab during a search keeps the results', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const results = await listedIDs(page);
+  const resultsStay = async action => {
+    await expect(page.locator('#search-input'), action).toHaveValue('Jordan');
+    expect(await listedIDs(page), action).toBe(results);
+    expect(await railHeight(), action).toBe(50);
+  };
+  // The server's answers are made up here, so no chat or tab really changes.
+  const answer = (path, status, json) => page.route(
+    url => path.test(url.pathname),
+    (route, req) => (req.method() === 'POST' ? route.fulfill({ status, json }) : route.fallback()),
+  );
+  const feedback = page.locator('#thread-feedback');
+  const chooseFromMenu = async label => {
+    await firstResult.click({ button: 'right' });
+    await page.locator('#context-menu .context-menu-item').getByText(label, { exact: true }).click();
+  };
+  const nameNewTab = async name => {
+    await page.locator('#sidebar-tab-add').click();
+    await page.locator('.sidebar-tab-input').fill(name);
+    await page.locator('.sidebar-tab-input').press('Enter');
+  };
+
+  await answer(/^\/api\/conversations\/[^/]+\/notification-mode$/, 200, { notification_mode: 'muted' });
+  await chooseFromMenu('Mute notifications');
+  await expect(feedback).toContainText('Notifications set to muted.');
+  await resultsStay('mute');
+
+  await answer(/^\/api\/conversations\/[^/]+\/tab$/, 200, {});
+  await chooseFromMenu('Archive');
+  await expect(feedback).toContainText('Moved to Archive.');
+  await resultsStay('move to a tab');
+
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(5);
+  await resultsStay('start selecting');
+  await page.locator('#bulk-cancel-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(0);
+  await resultsStay('stop selecting');
+
+  await answer(/^\/api\/tabs$/, 500, { error: 'No room for another tab' });
+  await nameNewTab('Work');
+  await expect(feedback).toContainText('No room for another tab');
+  await expect(page.locator('#sidebar-tab-add')).toBeVisible();
+  await resultsStay('fail to create a tab');
+
+  await answer(/^\/api\/tabs$/, 200, { tab_id: 'tab-work', name: 'Work' });
+  await nameNewTab('Work');
+  await expect(page.locator('.sidebar-tab.active')).toContainText('Work');
+  await resultsStay('create a tab');
+
+  // Leaving the search shows the tab that was just made, which is empty. The
+  // fresh list is held back, so it can't cover up results that came back.
+  const list = await holdRequests(page, url => url.pathname === '/api/conversations');
+  await page.locator('#search-input').fill('');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(0);
+  // Once the search is over, the same actions don't bring its results back.
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#bulk-bar')).toBeVisible();
+  expect(await listedIDs(page)).toBe('');
+  const listed = page.waitForResponse(res => new URL(res.url()).pathname === '/api/conversations');
+  await list.release();
+  await listed;
 });
 
 test('on a phone, one click on a search result opens it', async ({ page }) => {
@@ -2786,6 +2870,31 @@ test('forwards text and media messages', async ({ page }) => {
   await openConversation(page, 'Taylor Price');
   const forwardedMedia = page.locator('#messages-area .msg').filter({ hasText: 'Lisbon photo' }).last();
   await expect(forwardedMedia.locator('img[src*="/api/media/"]')).toBeVisible();
+});
+
+test('does not offer to forward the placeholder of a missing attachment', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]'];
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: bodies.map((Body, i) => ({
+      ConversationID: conversationID, MessageID: `placeholder-${i}`, TimestampMS: now - i * 1000,
+      Body, IsFromMe: false, Status: 'received', MediaID: '', MimeType: '', SourcePlatform: 'signal',
+    })),
+  }));
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(bodies.length);
+  for (const [i, body] of bodies.entries()) {
+    const message = page.locator(`#messages-area .msg[data-msg-id="placeholder-${i}"]`);
+    await expect(message).toContainText(body);
+    await expect(message.locator('.action-forward')).toBeEnabled({ enabled: i === 0 });
+  }
+  const forward = page.locator('#context-menu [data-action="forward-message"]');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-1"]').click({ button: 'right' });
+  await expect(forward).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-0"]').click({ button: 'right' });
+  await expect(forward).toBeEnabled();
 });
 
 test('sends a message through the compose box', async ({ page }) => {
@@ -5120,6 +5229,7 @@ test('asks before resending a message whose send was interrupted', async ({ page
   const outbound = `Interrupted send ${Date.now()}`;
   const first = Date.now() - 60_000;
   const second = first + 30_000;
+  const third = second + 10_000;
   const interrupted = at => ({
     status: 409,
     json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'OpenMessage disconnected while this was sending.' },
@@ -5129,7 +5239,8 @@ test('asks before resending a message whose send was interrupted', async ({ page
     interrupted(first),
     { status: 503, json: { error: 'temporarily unavailable' } },
     interrupted(second),
-    { status: 409, json: { success: false, status: 'FAILED', error: 'message send failed for this idempotency key' } },
+    { status: 409, json: { success: false, status: 'SENDING', error: 'message send already in progress' } },
+    { status: 409, json: { success: false, status: 'FAILED', interrupted_at: third, error: 'The last try failed, but it may have gone out.' } },
     { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-sent-again' } },
   ];
   const asked = [];
@@ -5184,10 +5295,13 @@ test('asks before resending a message whose send was interrupted', async ({ page
   await menu.getByText('Send again (may duplicate)').click();
   await expect.poll(() => asked).toEqual([0, 0, first, first, second]);
 
-  // That send failed for good, so there's nothing left to repeat.
+  // Another tab is sending it, so there's nothing to repeat. Then that send
+  // fails, and it may have gone out, so it's a new question too.
   await expect(retry).toHaveText('Retry');
   await retry.click();
-  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0]);
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await retry.click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0, third]);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect([...keys]).toEqual([key]);
 });
@@ -12623,7 +12737,8 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('New scheduled draft');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await page.locator('#compose-input').fill('');
@@ -12851,7 +12966,8 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('Draft while IDB waits');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await expect(page.locator('#schedule-custom')).toBeVisible();
 

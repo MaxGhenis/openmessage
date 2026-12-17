@@ -213,12 +213,12 @@ func TestLegacySendTextContractIsPreserved(t *testing.T) {
 	}
 }
 
-func TestLegacySendTextPreDispatchErrorContractIsPreserved(t *testing.T) {
+func TestLegacySendTextSaysWhenNothingWentOut(t *testing.T) {
 	_, err := (&Bridge{}).SendText("invalid", "hello", "")
 	if err == nil || err.Error() != "invalid WhatsApp conversation id: invalid" {
 		t.Fatalf("SendText() error = %v, want unchanged parse error", err)
 	}
-	if errors.Is(err, ErrSendNotDispatched) {
-		t.Fatalf("legacy SendText() error gained the v2-only marker: %v", err)
+	if !errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v, want ErrSendNotDispatched", err)
 	}
 }
