@@ -6879,6 +6879,8 @@ body.sidebar-resizing {
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
+  // Going back in history takes a moment. Until it is done, the URL still names the thread.
+  let leavingThread = false;
   let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
   const state = {
     v2Primary: null,
@@ -10430,7 +10432,7 @@ body.sidebar-resizing {
         url.searchParams.delete(URL_CONVERSATION_KEY);
       }
       const nextState = conversationID && (push || window.history.state?.openmessageThread)
-        ? { openmessageThread: true, conversationId: conversationID }
+        ? { openmessageThread: true }
         : null;
       if (push) {
         window.history.pushState(nextState, '', url.toString());
@@ -13347,9 +13349,8 @@ body.sidebar-resizing {
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
     if (!fromPopState) {
-      const entry = window.history.state;
-      const sameThread = entry?.openmessageThread && entry.conversationId === convo.ConversationID;
-      const push = !previousConvoId && isNarrowLayout() && !sameThread;
+      // A thread's own entry already has the list behind it, so reuse that one.
+      const push = !previousConvoId && isNarrowLayout() && !window.history.state?.openmessageThread;
       if (push && conversationIDFromURL()) {
         // Leave the list behind the new thread, even if the original link didn't resolve.
         syncConversationURL('');
@@ -19474,7 +19475,7 @@ body.sidebar-resizing {
         }
       }
       if (searching) return;
-      const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
+      const requestedConversationID = leavingThread ? '' : conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
         if (requestedConvo) {
@@ -21089,6 +21090,7 @@ body.sidebar-resizing {
     document.body.classList.remove('thread-open');
     if (!fromPopState) {
       if (window.history.state?.openmessageThread) {
+        leavingThread = true;
         window.history.back();
       } else {
         syncConversationURL('');
@@ -21621,10 +21623,11 @@ body.sidebar-resizing {
     handleLaunchAction($emptyStateCta.dataset.action).catch(err => showThreadFeedback(err.message || 'Action failed'));
   });
   window.addEventListener('popstate', () => {
+    leavingThread = false;
+    closeContextMenu();
     const targetId = conversationIDFromURL();
     if (!targetId) {
       pendingDeepLinkConversationID = '';
-      closeContextMenu();
       if ($forwardOverlay && !$forwardOverlay.hidden && !forwarding) closeForwardDialog();
       if (activeConvoId) {
         deselectConversation({ fromPopState: true });
@@ -21633,11 +21636,14 @@ body.sidebar-resizing {
     }
     if (targetId !== activeConvoId) {
       const targetConvo = conversationByID(targetId);
-      if (targetConvo) {
-        selectConversation(targetConvo, { fromPopState: true }).catch(err => {
-          console.error('Failed to restore conversation from history:', err);
-        });
+      if (!targetConvo) {
+        // Forward led to a conversation that isn't loaded any more.
+        window.history.back();
+        return;
       }
+      selectConversation(targetConvo, { fromPopState: true }).catch(err => {
+        console.error('Failed to restore conversation from history:', err);
+      });
     }
   });
 
