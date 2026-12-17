@@ -291,55 +291,60 @@ If you launch OpenMessage from the macOS app, launchd, systemd, or another super
 
 ## Running as a headless server (Docker)
 
-The release workflow publishes `ghcr.io/<owner>/<repository>` (lowercase) for
-`linux/amd64` and `linux/arm64` after the GitHub Release goes live. Compose
-defaults to the local `openmessage:latest` image. Set `OPENMESSAGE_IMAGE` in
-your shell or Compose `.env` file to opt into a published image. Use `:latest`
-for the most recently published stable image, or pin a release tag. Prerelease
-tags do not update `:latest`.
+Release tags of the form `vX.Y.Z` or `vX.Y.Z-suffix` publish an image for
+`linux/amd64` and `linux/arm64` at `ghcr.io/maxghenis/openmessage`, tagged with
+that version. The suffix takes letters, digits and dots, the whole tag is at most
+128 characters, and the tagged commit must include the image job, so v0.2.9 and
+earlier have no image. There is no `latest`
+tag, so pick a version listed under Packages on the repository page.
 
-The image uses Alpine with CA certificates, timezone data, and `ffmpeg` for
-WhatsApp GIFs. It starts the web UI and HTTP MCP endpoints by default with
-`serve --web --mcp-sse`. Messages and sessions persist in `/data`.
-Optional `signal-cli`/Java, Node.js-based desktop import helpers, and
-browser-based cookie refresh tools are not included.
-
-From the repository root, after an image has been published:
+To run the published image, from the root of this repository:
 
 ```bash
-export OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:latest
+export OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:vX.Y.Z   # a release tag
 docker compose pull
 docker compose up -d --no-build
 ```
 
-To build locally instead, leave `OPENMESSAGE_IMAGE` unset in your shell and
-`.env` file and run `docker compose up -d --build`.
+You can also set `OPENMESSAGE_IMAGE` in Compose's `.env` file. To build the image
+from your checkout instead, leave it unset and run `docker compose up -d --build`.
 
-For one-time Google Account pairing, paste the cookies when prompted, confirm
-the emoji on your phone, and restart to load the new session:
+To pair your Google Account, paste the cookies when prompted, confirm the emoji on
+your phone, and restart to load the new session:
+
 ```bash
-docker compose exec openmessage openmessage pair --google
+docker compose exec -e OPENMESSAGES_HOST=127.0.0.1 openmessage openmessage pair --google
 docker compose restart openmessage
 ```
 
-The named volume retains your data across container updates. For re-pairing,
-run `docker compose stop`, then `docker compose run --rm openmessage pair --google`
-with fresh cookies. Start the server again with `docker compose up -d`.
+The server inside the container listens on `0.0.0.0`, but its API and MCP
+endpoints (`/api/` and `/mcp`) answer only requests addressed to a loopback host
+such as `127.0.0.1`. The pairing command calls the API at `OPENMESSAGES_HOST`, so
+it needs that address.
 
-The non-root UID/GID remains `100:101`, matching the previous Alpine image;
-bind-mounted data directories must be writable by that identity. Compose
-publishes port 7007 only on `127.0.0.1`. Every API and MCP request needs the
-[control token](#the-control-token). Read it with
-`docker compose exec openmessage cat /data/control.token` and send it as
-`Authorization: Bearer <token>` to `http://127.0.0.1:7007/mcp` (or `/mcp/sse`).
-For the web UI, use the single-use `/auth/bootstrap` link from
-`docker compose logs openmessage`, or paste the token into the login page.
-For remote clients, use an SSH tunnel to the server's loopback port rather
-than exposing the service on the network.
+To pair again later, run `docker compose stop`, then
+`docker compose run --rm openmessage pair --google` with fresh cookies, then
+`docker compose up -d`.
 
-Publishing uses `GITHUB_TOKEN` with package-write permission; no separate
-registry secret is needed. After the first publish, make the GHCR package
-public in its package settings if anonymous pulls are desired.
+**Connecting.** The image serves the web UI and the HTTP MCP endpoints. Every API
+and MCP request needs the [control token](#the-control-token):
+
+- **Web UI:** open the most recent single-use `/auth/bootstrap` link from
+  `docker compose logs openmessage` (each start prints a new one), or paste the
+  token into the login page.
+- **MCP:** connect to `http://127.0.0.1:7007/mcp` (or `/mcp/sse`) and send
+  `Authorization: Bearer <token>`. To read the token, run
+  `docker compose exec openmessage cat /data/control.token`.
+- **From another machine:** use an SSH tunnel. Compose publishes the port only on
+  `127.0.0.1`; don't expose it to your network.
+
+**Data.** Messages and sessions are in the `/data` volume, which survives updates.
+If you mount a host directory there instead, it must be owned by user `100`,
+because the server sets its mode to `0700` at startup.
+
+The image includes `ffmpeg` for WhatsApp GIFs. It doesn't include `signal-cli`,
+the Node.js runtime that the Signal Desktop import needs, or a browser profile for
+the cookie refresh.
 
 ## Development
 

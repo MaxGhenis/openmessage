@@ -101,6 +101,14 @@ func NewMessageRepository(
 	return &MessageRepository{store: store, now: now}, nil
 }
 
+// inboxByDedupeKeyQuery repeats the condition of the partial index
+// inbox_dedupe_uq. Without it SQLite can't use that index and reads the inbox.
+const inboxByDedupeKeyQuery = `
+	SELECT inbox_id
+	FROM inbox
+	WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''
+`
+
 // AppendInbox commits a raw transport frame before decoding. A nonempty
 // account-scoped dedupe key returns the original inbox ID without changing the
 // stored frame.
@@ -154,11 +162,9 @@ func (r *MessageRepository) AppendInbox(
 	}
 
 	var existingID string
-	if err := r.store.db.QueryRowContext(ctx, `
-		SELECT inbox_id
-		FROM inbox
-		WHERE account_id = ? AND dedupe_key = ?
-	`, record.AccountID, record.DedupeKey).Scan(&existingID); err != nil {
+	if err := r.store.db.QueryRowContext(
+		ctx, inboxByDedupeKeyQuery, record.AccountID, record.DedupeKey,
+	).Scan(&existingID); err != nil {
 		return "", fmt.Errorf(
 			"append inbox %q: read existing deduplicated row: %w",
 			record.InboxID,

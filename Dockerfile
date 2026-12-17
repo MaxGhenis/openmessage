@@ -6,7 +6,7 @@
 #
 # Build:   docker build -t openmessage .
 # Run:     docker run -p 127.0.0.1:7007:7007 -v openmessage-data:/data openmessage
-# Pair:    docker exec -it <container> openmessage pair --google
+# Pair:    docker exec -it -e OPENMESSAGES_HOST=127.0.0.1 <container> openmessage pair --google
 #          (restart the server afterward to load the new session)
 #          (to re-pair, stop the container and run pair in a fresh one with the same volume)
 # Connect: http://127.0.0.1:7007/mcp or /mcp/sse with the Bearer token from /data/control.token

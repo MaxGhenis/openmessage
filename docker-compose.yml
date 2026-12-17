@@ -2,7 +2,7 @@
 #
 # Usage:
 #     docker compose up -d
-#     docker compose exec openmessage openmessage pair --google    # one-time
+#     docker compose exec -e OPENMESSAGES_HOST=127.0.0.1 openmessage openmessage pair --google    # one-time
 #     docker compose restart openmessage                           # load the new session
 #     # re-pairing later: docker compose stop, then
 #     #   docker compose run --rm openmessage pair --google, then up -d

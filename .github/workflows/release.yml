@@ -11,10 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: read
-
-env:
-  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  contents: write
 
 jobs:
   build-cross-platform:
@@ -34,8 +31,6 @@ jobs:
             goarch: amd64
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: actions/setup-go@v5
         with:
@@ -48,7 +43,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
         run: |
-          version="$RELEASE_TAG"
+          version="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
           mkdir -p dist
           go build -trimpath -ldflags "-s -w -X main.version=${version}" -o dist/openmessage .
           tar -C dist -czf "openmessage-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" openmessage
@@ -66,8 +61,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: actions/setup-go@v5
         with:
@@ -121,7 +114,6 @@ jobs:
           # so a stale dev build can never shadow the installed app in
           # LaunchServices. Shipping artifacts must carry the real id.
           RELEASE: "1"
-          VERSION: ${{ env.RELEASE_TAG }}
           DEVELOPER_ID: ${{ secrets.DEVELOPER_ID }}
           AC_USERNAME: ${{ secrets.AC_USERNAME }}
           AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
@@ -168,22 +160,112 @@ jobs:
           path: macos/build/OpenMessage.dmg
           retention-days: 7
 
-  publish-container:
-    name: Publish container image
-    needs: release
+  release:
+    name: Publish GitHub Release
+    needs: [build-cross-platform, build-macos-app]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
 
-      - name: Determine image name
+      - name: Determine tag
+        id: tag
+        run: |
+          tag="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Stage release files
+        run: |
+          mkdir -p release
+          cp artifacts/openmessage-darwin-arm64/openmessage-darwin-arm64.tar.gz release/
+          cp artifacts/openmessage-darwin-amd64/openmessage-darwin-amd64.tar.gz release/
+          cp artifacts/openmessage-linux-arm64/openmessage-linux-arm64.tar.gz release/
+          cp artifacts/openmessage-linux-amd64/openmessage-linux-amd64.tar.gz release/
+          cp artifacts/OpenMessage-dmg/OpenMessage.dmg release/
+
+          # Generate SHA256 checksums for verification + Homebrew updates
+          (cd release && shasum -a 256 * > SHA256SUMS)
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          tag="${{ steps.tag.outputs.tag }}"
+          previous=$(git tag --sort=-v:refname | grep -v "^${tag}$" | head -n1)
+          if [ -z "$previous" ]; then
+            git log --pretty=format:"- %s (%h)" > NOTES.md
+          else
+            git log "${previous}..${tag}" --pretty=format:"- %s (%h)" > NOTES.md
+          fi
+          echo "Generated notes from ${previous:-beginning} to ${tag}"
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.tag.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+            gh release edit "$tag" --notes-file NOTES.md
+          else
+            gh release create "$tag" \
+              --title "OpenMessage ${tag}" \
+              --notes-file NOTES.md \
+              release/*
+          fi
+
+  publish-container:
+    name: Publish container image
+    needs: release
+    # Only a tag push publishes an image, from the commit the push named. A
+    # manual run can rebuild an old tag, such as v0.2.9, whose server doesn't
+    # require the control token.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # One image publish per tag at a time, so a rerun can't race a newer run.
+    concurrency:
+      group: publish-container-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Name the image
         id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          # Docker tags can't hold "+" or run past 128 characters, so take only
+          # vX.Y.Z or vX.Y.Z-suffix.
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || [ "${#RELEASE_TAG}" -gt 128 ]; then
+            echo "::error::$RELEASE_TAG is not a vX.Y.Z or vX.Y.Z-suffix tag of at most 128 characters, so no image is published."
+            exit 1
+          fi
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the tag still names this commit
+        run: |
+          # A rerun of an old run must not overwrite the image of a tag that
+          # has since moved.
+          # ls-remote also matches tags that merely end in this name, such as
+          # archive/refs/tags/v1.2.3, so keep only the exact refs.
+          refs=$(git ls-remote origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")
+          remote=$(awk -v r="refs/tags/${RELEASE_TAG}^{}" '$2 == r { print $1 }' <<<"$refs")
+          [ -n "$remote" ] || remote=$(awk -v r="refs/tags/${RELEASE_TAG}" '$2 == r { print $1 }' <<<"$refs")
+          here=$(git rev-parse HEAD)
+          if [ "$remote" != "$here" ]; then
+            echo "::error::$RELEASE_TAG now names ${remote:-nothing}, not $here, so this run publishes no image."
+            exit 1
+          fi
 
       - uses: docker/setup-qemu-action@v4.4.0
         with:
@@ -207,7 +289,6 @@ jobs:
           flavor: latest=false
           tags: |
             type=raw,value=${{ env.RELEASE_TAG }}
-            type=raw,value=latest,enable=${{ !contains(env.RELEASE_TAG, '-') }}
           labels: |
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}
 
@@ -220,63 +301,3 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ env.RELEASE_TAG }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  release:
-    name: Publish GitHub Release
-    needs: [build-cross-platform, build-macos-app]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-          fetch-depth: 0
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Stage release files
-        run: |
-          mkdir -p release
-          cp artifacts/openmessage-darwin-arm64/openmessage-darwin-arm64.tar.gz release/
-          cp artifacts/openmessage-darwin-amd64/openmessage-darwin-amd64.tar.gz release/
-          cp artifacts/openmessage-linux-arm64/openmessage-linux-arm64.tar.gz release/
-          cp artifacts/openmessage-linux-amd64/openmessage-linux-amd64.tar.gz release/
-          cp artifacts/OpenMessage-dmg/OpenMessage.dmg release/
-
-          # Generate SHA256 checksums for verification + Homebrew updates
-          (cd release && shasum -a 256 * > SHA256SUMS)
-
-      - name: Generate release notes
-        id: notes
-        run: |
-          tag="$RELEASE_TAG"
-          previous=$(git tag --merged "$tag" --sort=-v:refname | awk -v tag="$tag" '$0 != tag && !found {print; found=1}')
-          if [ -z "$previous" ]; then
-            git log --pretty=format:"- %s (%h)" > NOTES.md
-          else
-            git log "${previous}..${tag}" --pretty=format:"- %s (%h)" > NOTES.md
-          fi
-          echo "Generated notes from ${previous:-beginning} to ${tag}"
-
-      - name: Create or update release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          tag="$RELEASE_TAG"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release/* --clobber
-            gh release edit "$tag" --notes-file NOTES.md
-          else
-            gh release create "$tag" \
-              --verify-tag \
-              --title "OpenMessage ${tag}" \
-              --notes-file NOTES.md \
-              release/*
-          fi

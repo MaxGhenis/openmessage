@@ -1084,6 +1084,43 @@ func TestSignalDesktopDarwinFullImportIncludesOlderProfile(t *testing.T) {
 	}
 }
 
+// Signal Desktop declares messages.source as STRING, which SQLite treats as a
+// number, so the sender's "+15551230001" comes back as 15551230001.
+func TestSignalDesktopImportsASenderStoredAsANumber(t *testing.T) {
+	table := strings.Replace(signalTestMessagesTable, "source TEXT", "source STRING", 1)
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", signalTestSchema+table+`
+		INSERT INTO conversations (id, type, name, groupId) VALUES ('club', 'group', 'Book club', 'Z3JvdXA=');
+		INSERT INTO messages (id, conversationId, type, body, sent_at, source, sourceServiceId) VALUES
+			('1', 'club', 'incoming', 'number', 1000, '+15551230001', NULL),
+			('2', 'club', 'incoming', 'service ID', 2000, NULL, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');`)
+	desktop, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	err = desktop.QueryRow("SELECT typeof(source) FROM messages WHERE id = '1'").Scan(&stored)
+	desktop.Close()
+	if err != nil || stored != "integer" {
+		t.Fatalf("the test's sender is stored as %q (%v), want integer", stored, err)
+	}
+
+	if _, err := (&SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+	messages, err := store.GetMessagesByConversation("signal-group:Z3JvdXA=", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	senders := map[string]string{}
+	for _, message := range messages {
+		senders[message.Body] = message.SenderName + " " + message.SenderNumber
+	}
+	if len(senders) != 2 || senders["number"] != "Ann +15551230001" ||
+		!strings.HasSuffix(senders["service ID"], " aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") {
+		t.Fatalf("senders = %v, want Ann's number and the service ID", senders)
+	}
+}
+
 func TestSignalDesktopFractionalSentAtConsistentAcrossImportModes(t *testing.T) {
 	const fractionalSchema = signalTestSchema + `
 		CREATE TABLE messages (id TEXT, conversationId TEXT, type TEXT, body TEXT, sent_at REAL, received_at INTEGER,

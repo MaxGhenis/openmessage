@@ -10,5 +10,6 @@
 **/.env.*
 **/*.db*
 **/*.sqlite*
-**/session.json
+**/session.json*
+**/control.token
 **/cookies*.txt
