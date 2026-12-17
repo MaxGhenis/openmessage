@@ -128,95 +128,102 @@ func TestSignalEditTimesColumnIsAddedToAnOldDatabase(t *testing.T) {
 	}
 }
 
-func TestUpsertArchivedSignalMessageEditPrecedence(t *testing.T) {
+// Desktop's copy is stored unedited with its edit times while its text is the
+// one stored. Once live edits the row, Desktop's copy changes neither the text
+// nor the times, however new its edit: live writes an edit's text before its
+// time, so a stored time can't say which edit is newer.
+func TestUpsertArchivedSignalMessageNeverReplacesAnEdit(t *testing.T) {
 	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
-	base := func(body string, edited bool) *Message {
-		return &Message{
-			MessageID:      "signal:1000",
-			ConversationID: "signal:+1",
-			SenderNumber:   "+1",
-			TimestampMS:    1_000,
-			SourcePlatform: "signal",
-			Body:           body,
-			Edited:         edited,
-		}
+	desktop := func(body string) *Message {
+		return &Message{MessageID: "signal:1000", ConversationID: "signal:+1", SenderNumber: "+1",
+			TimestampMS: 1_000, SourcePlatform: "signal", Body: body}
 	}
-
-	// New message with Desktop edit times records edited=true and all edit times.
-	updated, err := store.UpsertArchivedSignalMessage(base("desktop v1", false), []int64{2_000, 3_000})
-	if err != nil || updated {
-		t.Fatalf("new insert: updated=%v, err=%v, want false, nil", updated, err)
-	}
-	got, err := store.GetMessageByID("signal:1000")
-	if err != nil || got.Body != "desktop v1" || !got.Edited {
-		t.Fatalf("stored = %+v, err=%v", got, err)
-	}
-
-	// Older or equal Desktop edit does not overwrite stored text, but merges times.
-	updated, err = store.UpsertArchivedSignalMessage(base("stale desktop", true), []int64{1_500, 3_000})
-	if err != nil || updated {
-		t.Fatalf("stale/same edit: updated=%v, err=%v, want false, nil", updated, err)
-	}
-	got, _ = store.GetMessageByID("signal:1000")
-	if got.Body != "desktop v1" || !got.Edited {
-		t.Fatalf("after stale edit: body=%q edited=%v, want desktop v1, true", got.Body, got.Edited)
-	}
-
-	// Newer Desktop edit overwrites stored text and merges its edit time.
-	updated, err = store.UpsertArchivedSignalMessage(base("desktop v2", true), []int64{4_000})
-	if err != nil || !updated {
-		t.Fatalf("newer edit: updated=%v, err=%v, want true, nil", updated, err)
-	}
-	got, _ = store.GetMessageByID("signal:1000")
-	if got.Body != "desktop v2" || !got.Edited {
-		t.Fatalf("after newer edit: body=%q edited=%v, want desktop v2, true", got.Body, got.Edited)
-	}
-
-	// Unedited Desktop copy does not overwrite a stored edited message.
-	updated, err = store.UpsertArchivedSignalMessage(base("unedited desktop", false), nil)
-	if err != nil || updated {
-		t.Fatalf("unedited desktop: updated=%v, err=%v, want false, nil", updated, err)
-	}
-	got, _ = store.GetMessageByID("signal:1000")
-	if got.Body != "desktop v2" || !got.Edited {
-		t.Fatalf("after unedited desktop: body=%q edited=%v, want desktop v2, true", got.Body, got.Edited)
-	}
-
-	for _, at := range []int64{1_500, 2_000, 3_000, 4_000} {
+	editedAt := func(at int64) bool {
+		t.Helper()
 		matches, err := store.SignalMessagesEditedAt("signal:+1", at)
-		if err != nil || len(matches) != 1 || matches[0].MessageID != "signal:1000" {
-			t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v, want signal:1000", at, matches, err)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return len(matches) == 1 && matches[0].MessageID == "signal:1000"
+	}
+	check := func(step, body string, edited bool) {
+		t.Helper()
+		got, err := store.GetMessageByID("signal:1000")
+		if err != nil || got == nil || got.Body != body || got.Edited != edited {
+			t.Fatalf("%s: stored = %+v, %v; want %q, edited=%v", step, got, err, body, edited)
+		}
+	}
+
+	updated, err := store.UpsertArchivedSignalMessage(desktop("desktop v1"), []int64{2_000, 3_000})
+	if err != nil || updated {
+		t.Fatalf("new message: updated=%v, err=%v, want false, nil", updated, err)
+	}
+	check("new message", "desktop v1", false)
+	if !editedAt(2_000) || !editedAt(3_000) {
+		t.Fatal("a new message lost Desktop's edit times")
+	}
+
+	updated, err = store.UpsertArchivedSignalMessage(desktop("desktop v2"), []int64{4_000})
+	if err != nil || !updated {
+		t.Fatalf("newer Desktop text: updated=%v, err=%v, want true, nil", updated, err)
+	}
+	check("newer Desktop text", "desktop v2", false)
+	if !editedAt(4_000) {
+		t.Fatal("an unedited row lost Desktop's edit time")
+	}
+
+	updated, err = store.UpsertArchivedSignalMessage(desktop("desktop v2"), []int64{4_000})
+	if err != nil || updated {
+		t.Fatalf("same copy again: updated=%v, err=%v, want false, nil", updated, err)
+	}
+
+	if err := store.EditMessage("signal:1000", "live C"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = store.UpsertArchivedSignalMessage(desktop("desktop v3"), []int64{9_000})
+	if err != nil || updated {
+		t.Fatalf("Desktop copy over a live edit: updated=%v, err=%v, want false, nil", updated, err)
+	}
+	check("after a live edit", "live C", true)
+	if editedAt(9_000) {
+		t.Fatal("Desktop's edit time went on a row live had edited")
 	}
 }
 
-// Live can apply an edit without recording its time. Such a row keeps its
-// text against any Desktop edit until a stored time says which is newer.
-func TestUpsertArchivedSignalMessageKeepsAnEditOfUnknownAge(t *testing.T) {
-	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
+// When live holds a message under another ID than Desktop's copy, the startup
+// cleanup must keep live's edit, even when Desktop's copy has longer text.
+func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertArchivedSignalMessage(&Message{MessageID: "signal:desktop-copy",
+		ConversationID: "signal:+1", SenderNumber: "+1", TimestampMS: 1_000, SourcePlatform: "signal",
+		Body: "the longer text Desktop kept"}, []int64{2_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{MessageID: "signal:1000", ConversationID: "signal:+1",
+		SenderNumber: "+1", TimestampMS: 1_000, SourcePlatform: "signal", Body: "C", Edited: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-
-	live := &Message{MessageID: "signal:1000", ConversationID: "signal:+1", SenderNumber: "+1",
-		TimestampMS: 1_000, SourcePlatform: "signal", Body: "live edit C", Edited: true}
-	if err := store.UpsertMessage(live); err != nil {
-		t.Fatal(err)
+	if got, err := store.GetMessageByID("signal:1000"); err != nil || got == nil || got.Body != "C" {
+		t.Fatalf("live edit after restart = %+v, %v; want C", got, err)
 	}
-	desktop := &Message{MessageID: "signal:1000", ConversationID: "signal:+1", SenderNumber: "+1",
-		TimestampMS: 1_000, SourcePlatform: "signal", Body: "desktop edit B"}
-	updated, err := store.UpsertArchivedSignalMessage(desktop, []int64{5_000})
-	if err != nil || updated {
-		t.Fatalf("Desktop edit over an edit of unknown age: updated=%v, err=%v, want false, nil", updated, err)
-	}
-	got, _ := store.GetMessageByID("signal:1000")
-	if got.Body != "live edit C" || !got.Edited {
-		t.Fatalf("body=%q edited=%v, want the live edit kept", got.Body, got.Edited)
+	if got, _ := store.GetMessageByID("signal:desktop-copy"); got != nil {
+		t.Fatalf("Desktop's copy survived the cleanup: %+v", got)
 	}
 }
