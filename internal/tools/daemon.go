@@ -229,6 +229,9 @@ func daemonSendToConversationHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
+		if refusal := daemonDataDirMismatch(status.Auth.DataDir, options.DataDir); refusal != "" {
+			return errorResult(refusal), nil
+		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
 		}
@@ -305,6 +308,55 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 	}
 }
 
+// daemonDataDirMismatch explains why conversation IDs this client reads could
+// name other conversations in the running app, or returns "". A client
+// pinned to another data directory reads another store. Migrated stores
+// derive a Google conversation's ID from its thread number, so the same ID
+// can name another person's thread in the app's store. It passes when the
+// app reports no data directory or the client knows none.
+func daemonDataDirMismatch(appDataDir, clientDataDir string) string {
+	appDataDir, clientDataDir = strings.TrimSpace(appDataDir), strings.TrimSpace(clientDataDir)
+	if appDataDir == "" || clientDataDir == "" || sameDataDir(appDataDir, clientDataDir) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"The running OpenMessage app serves %s, but this MCP server reads %s. A conversation ID from this server can name another conversation in the app. Point OPENMESSAGES_DATA_DIR at the app's data directory, or unset it, then restart the MCP server.",
+		appDataDir,
+		clientDataDir,
+	)
+}
+
+// daemonReadModeMismatch explains why the running app won't take the
+// conversation IDs this client reads, or returns "". The client picks its
+// read store when it starts, so an app that started or switched later can
+// read the other one.
+func daemonReadModeMismatch(appV2Primary, clientV2Primary bool) string {
+	switch {
+	case appV2Primary == clientV2Primary:
+		return ""
+	case appV2Primary:
+		return "The running OpenMessage app reads the v2 store, but this MCP server reads the legacy store, whose conversation IDs the app refuses. Restart the MCP server."
+	default:
+		return "The running OpenMessage app reads the legacy store, but this MCP server reads the v2 store, whose conversation IDs the app doesn't hold. Restart the MCP server."
+	}
+}
+
+// sameDataDir reports whether two data directory paths name one directory.
+func sameDataDir(a, b string) bool {
+	if abs, err := filepath.Abs(a); err == nil {
+		a = abs
+	}
+	if abs, err := filepath.Abs(b); err == nil {
+		b = abs
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
 func isHexV2ConversationID(id string) bool {
 	if len(id) != 32 {
 		return false
@@ -347,6 +399,9 @@ func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFun
 		status, failure := daemonStatusOrResult(ctx, daemon)
 		if failure != nil {
 			return failure, nil
+		}
+		if refusal := daemonDataDirMismatch(status.Auth.DataDir, options.DataDir); refusal != "" {
+			return errorResult(refusal), nil
 		}
 		key, err := v2IdempotencyKey(args)
 		if err != nil {

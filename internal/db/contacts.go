@@ -67,6 +67,38 @@ func (s *Store) ListContacts(query string, limit int) ([]*Contact, error) {
 // from JSON-decoding every conversation in the store. The row LIMIT bounds
 // worst-case work; it is generous because one row can fan out to many
 // participants and duplicates are dropped.
+// SenderNumbersByName returns the numbers that sent messages under a name
+// containing query, most recent first. A message keeps the name its sender
+// had when it arrived, so it still names someone the address book has since
+// renamed. It skips messages the owner sent.
+func (s *Store) SenderNumbersByName(query string, limit int) ([]string, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT sender_number
+		FROM messages
+		WHERE is_from_me = 0 AND sender_number != '' AND instr(lower(sender_name), ?) > 0
+		GROUP BY sender_number
+		ORDER BY MAX(timestamp_ms) DESC
+		LIMIT ?
+	`, strings.ToLower(query), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var numbers []string
+	for rows.Next() {
+		var number string
+		if err := rows.Scan(&number); err != nil {
+			return nil, err
+		}
+		numbers = append(numbers, number)
+	}
+	return numbers, rows.Err()
+}
+
 func (s *Store) ListContactsFromConversations(query string, limit int) ([]*Contact, error) {
 	queryFilter := strings.ToLower(query)
 	rows, err := s.db.Query(`

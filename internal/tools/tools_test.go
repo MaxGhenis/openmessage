@@ -732,6 +732,10 @@ func TestResolveContactRoutesPrefersSMSThread(t *testing.T) {
 	if match.Routes[0].Conversation.SourcePlatform != "sms" {
 		t.Fatalf("expected sms route first, got %#v", match.Routes)
 	}
+	// This process's WhatsApp bridge reports connected, so its route can send.
+	if route := match.Routes[1]; route.Conversation.SourcePlatform != "whatsapp" || !route.Sendable {
+		t.Fatalf("whatsapp route = %#v, want it sendable while the bridge is connected", route)
+	}
 }
 
 func TestSendToConversationSignal(t *testing.T) {
