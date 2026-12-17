@@ -643,3 +643,91 @@ test('damaged entries in the saved list do not hold up the others', async ({ pag
   await goOnline(page);
   await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
 });
+
+test('an attachment whose bytes cannot be saved is refused and restored to the composer', async ({ page }) => {
+  const text = unique('attachment idb quota');
+  const photo = newPhoto();
+  const threadID = await openThread(page);
+
+  await page.evaluate(() => {
+    const idbPut = IDBObjectStore.prototype.put;
+    window.__idbPutCalls = 0;
+    IDBObjectStore.prototype.put = function (...args) {
+      window.__idbPutCalls += 1;
+      throw new DOMException('full', 'QuotaExceededError');
+    };
+    window.__makeRoom = () => {
+      IDBObjectStore.prototype.put = idbPut;
+    };
+  });
+
+  let sendRequests = 0;
+  await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
+    sendRequests += 1;
+    return route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles({ name: 'blocked.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
+  expect(await page.evaluate(() => window.__idbPutCalls)).toBe(1);
+  expect(sendRequests).toBe(0);
+  expect(await saved(page)).toEqual([]);
+  await expect(bubble(page, text)).toHaveCount(0);
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
+  await expect(page.locator('#compose-input')).toHaveValue(text);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#attach-name')).toHaveText('blocked.png');
+
+  await page.evaluate(() => window.__makeRoom());
+  await page.locator('#send-btn').click();
+  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
+  await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  expect(sendRequests).toBe(2);
+});
+
+test('an attachment-only send rolls back when IndexedDB transaction aborts and sends after retry', async ({ page }) => {
+  const photo = newPhoto();
+  const threadID = await openThread(page);
+
+  await page.evaluate(() => {
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (stores, mode) {
+      const tx = origTx.apply(this, arguments);
+      if (stores === 'files' && mode === 'readwrite') {
+        queueMicrotask(() => {
+          try { tx.abort(); } catch {}
+        });
+      }
+      return tx;
+    };
+    window.__restoreTx = () => {
+      IDBDatabase.prototype.transaction = origTx;
+    };
+  });
+
+  let mediaRequests = 0;
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route => {
+    mediaRequests += 1;
+    return route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles({ name: 'aborted.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
+  expect(mediaRequests).toBe(0);
+  expect(await saved(page)).toEqual([]);
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#attach-name')).toHaveText('aborted.png');
+
+  await page.evaluate(() => window.__restoreTx());
+  await page.locator('#send-btn').click();
+  await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  expect(mediaRequests).toBe(1);
+});

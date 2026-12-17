@@ -7037,6 +7037,7 @@ body.sidebar-resizing {
   const pendingSendFiles = new Map();
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
+  const pendingSendFileWrites = new Set();
   const settlingQueuedSends = new Map();
   const acceptedTempMessageIDs = new Map();
   let latestThreadFetchGeneration = 0;
@@ -12002,6 +12003,9 @@ body.sidebar-resizing {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error('open pending-send storage'));
       req.onblocked = () => reject(new Error('pending-send storage is blocked'));
+    }).catch(err => {
+      pendingSendsDBPromise = null;
+      throw err;
     });
     return pendingSendsDBPromise;
   }
@@ -12054,7 +12058,8 @@ body.sidebar-resizing {
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
     } catch (err) {
-      console.warn('Pending attachment will retry only while this page stays open:', err);
+      forgetPendingSendFileInMemory(id);
+      throw new Error('Could not save queued attachment to browser storage.');
     }
   }
 
@@ -12380,17 +12385,31 @@ body.sidebar-resizing {
     }
     const ids = normalizedEntries.map(entry => entry.item.id);
     const idSet = new Set(ids);
+    const fileEntries = normalizedEntries.filter(entry => entry.file);
+    if (fileEntries.length) {
+      ids.forEach(id => pendingSendFileWrites.add(id));
+    }
     normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
     if (!saveQueuedSends(...ids)) {
+      ids.forEach(id => pendingSendFileWrites.delete(id));
       pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
       ids.forEach(id => unsavedQueuedSendIDs.delete(id));
       throw new Error('Could not save queued message to browser storage.');
     }
-    const fileWrites = normalizedEntries
-      .filter(entry => entry.file)
-      .map(entry => storePendingSendFile(entry.item.id, entry.file));
-    if (fileWrites.length) {
-      await Promise.all(fileWrites);
+    if (fileEntries.length) {
+      try {
+        await Promise.all(fileEntries.map(entry => storePendingSendFile(entry.item.id, entry.file)));
+      } catch (err) {
+        pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+        saveQueuedSends(...ids);
+        await Promise.all(fileEntries.map(entry => deletePendingSendFile(entry.item.id).catch(() => {})));
+        if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
+          syncQueuedSendsForActiveConversation({stickToBottom: false});
+        }
+        throw err;
+      } finally {
+        ids.forEach(id => pendingSendFileWrites.delete(id));
+      }
     }
     if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
@@ -12415,6 +12434,7 @@ body.sidebar-resizing {
   function queuedSendCanFlush(item) {
     return item
       && item.status === 'pending'
+      && !pendingSendFileWrites.has(item.id)
       && !item.wait_for_reconnect
       && Number(item.next_attempt_at || 0) <= Date.now()
       && platformReadyForQueuedSend(item.platform);
