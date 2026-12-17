@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -132,6 +133,7 @@ type APIOptions struct {
 	IdentityName                        string
 	IsConnected                         StatusChecker
 	GoogleStatus                        func() any
+	GooglePhoneProtocol                 func(*db.Conversation) string
 	RecordGoogleSend                    func(success bool) // tracks Google send outcomes for stuck-session detection
 	RecordGoogleSendError               func(error)        // tracks auth/dead-session send errors for needs_repair
 	GooglePhoneResponding               func() bool
@@ -1057,6 +1059,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation previews: "+err.Error(), 500)
 			return
 		}
+		for _, conv := range convos {
+			opts.setPhoneProtocol(conv)
+		}
 		writeJSON(w, convos)
 	})
 
@@ -1719,7 +1724,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			logger.Warn().Err(err).Msg("conversation metadata search failed; serving message hits only")
 			convos = nil
 		}
-		results := mergeSearchResults(reads, identityStore, msgs, convos, limit)
+		results := mergeSearchResults(reads, identityStore, opts.setPhoneProtocol, msgs, convos, limit)
 		writeJSON(w, results)
 	})
 
@@ -3803,7 +3808,20 @@ func splitHostPortDefault(hostport, defaultPort string) (string, string, bool) {
 	return u.Hostname(), port, true
 }
 
-func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
+// setPhoneProtocol labels a conversation that has no label with what the phone
+// reports. A label from the chat's newest protocol notice stays: Google adds a
+// notice each time a chat switches between RCS and Text, so the notice can be
+// newer than the last report this process saw.
+func (opts APIOptions) setPhoneProtocol(conv *db.Conversation) {
+	if opts.GooglePhoneProtocol == nil || conv.DisplayProtocol != "" {
+		return
+	}
+	if label := opts.GooglePhoneProtocol(conv); label != "" {
+		conv.DisplayProtocol = label
+	}
+}
+
+func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, setPhoneProtocol func(*db.Conversation), msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
 	results := make([]SearchResult, 0, limit)
 	seen := make(map[string]struct{}, limit)
 	var identityIndex map[string]unifiedConversationIdentity
@@ -3824,6 +3842,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err != nil || conv == nil {
 			continue
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, msg.TimestampMS, searchPreviewForMessage(msg), identityIndex))
 	}
 
@@ -3836,6 +3855,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err == nil && len(msgs) > 0 {
 			preview = searchPreviewForMessage(msgs[0])
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, conv.LastMessageTS, preview, identityIndex))
 	}
 
@@ -4219,10 +4239,25 @@ func WaitForVideoConversion() {
 }
 
 func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) error {
+	etag := w.Header().Get("ETag")
 	w.Header().Del("ETag")
 	w.Header().Del(importSHA256Header)
 	w.Header().Del("Content-Disposition")
 	w.Header().Set("Cache-Control", "no-store")
+	whole := http.Header{"X-Media-Converted": {"h264"}}
+	if etag != "" {
+		// The browser may keep the whole result, but must ask before reusing it.
+		// Change the ETag's suffix when the conversion changes.
+		etag = strings.TrimSuffix(etag, `"`) + `-h264"`
+		whole.Set("ETag", etag)
+		whole.Set("Cache-Control", "private, no-cache")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			maps.Copy(w.Header(), whole)
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+	}
 	if !videoSlot.TryLock() {
 		httpError(w, "another video is converting", 503)
 		return nil
@@ -4279,7 +4314,7 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
 	http.ServeContent(
-		&status200HeaderWriter{ResponseWriter: w, header: "X-Media-Converted", value: "h264"},
+		&status200HeaderWriter{ResponseWriter: w, header: whole},
 		prepareMediaRangeRequest(r, output, info.Size()),
 		"", time.Time{}, output,
 	)
@@ -4288,8 +4323,7 @@ func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) err
 
 type status200HeaderWriter struct {
 	http.ResponseWriter
-	header string
-	value  string
+	header http.Header
 	wrote  bool
 }
 
@@ -4297,7 +4331,7 @@ func (w *status200HeaderWriter) WriteHeader(code int) {
 	if !w.wrote {
 		w.wrote = true
 		if code == http.StatusOK {
-			w.Header().Set(w.header, w.value)
+			maps.Copy(w.Header(), w.header)
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -4639,24 +4673,7 @@ func normalizeInternationalNumber(raw string) (string, error) {
 // canonicalGoogleE164 validates an international E.164 number (7-15 digits
 // after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
 func canonicalGoogleE164(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 // canonicalGoogleSeedNumber accepts unambiguous canonical Google wire
