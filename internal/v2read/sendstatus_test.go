@@ -94,8 +94,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 
 	// queued → sending
 	enqueue(t, "queued-msg")
-	if got := statusFor(t, "queued-msg").Status; got != db.OutgoingSendStatusSending {
-		t.Fatalf("queued status = %q, want sending", got)
+	if got := statusFor(t, "queued-msg"); got.Status != db.OutgoingSendStatusSending || got.IdempotencyKey != "key-queued-msg" {
+		t.Fatalf("queued DTO = %+v, want Status=sending IdempotencyKey=key-queued-msg", got)
 	}
 
 	// confirmed → sent
@@ -117,8 +117,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Confirm(): %v", err)
 	}
-	if got := statusFor(t, "confirmed-msg").Status; got != db.OutgoingSendStatusSent {
-		t.Fatalf("confirmed status = %q, want sent", got)
+	if got := statusFor(t, "confirmed-msg"); got.Status != db.OutgoingSendStatusSent || got.IdempotencyKey != "key-confirmed-msg" {
+		t.Fatalf("confirmed DTO = %+v, want Status=sent IdempotencyKey=key-confirmed-msg", got)
 	}
 
 	// store_failed → sent, repaired SourceID from result_remote_id, and later SentAtMS

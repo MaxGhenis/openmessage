@@ -5353,6 +5353,7 @@ test('an interrupted photo or GIF names the send it repeats', async ({ page }) =
 test('prunes a stale failed queued bubble when the retry is already sent', async ({ page, request }) => {
   const outbound = `Recovered retry ${Date.now()}`;
   const now = Date.now();
+  const staleID = `tmp_stale_${now}`;
 
   await request.post('/_e2e/messages', {
     data: {
@@ -5363,6 +5364,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
       sender_number: '+15551234567',
       timestamp_ms: now,
       status: 'OUTGOING_DELIVERED',
+      idempotency_key: staleID,
     },
   });
   const sarahConversationID = await page.evaluate(async () => {
@@ -5370,9 +5372,9 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
     const conversations = await response.json();
     return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
   });
-  await page.evaluate(({ body, timestamp, conversationID }) => {
+  await page.evaluate(({ body, timestamp, conversationID, id }) => {
     localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-      id: `tmp_stale_${timestamp}`,
+      id,
       conversation_id: conversationID,
       platform: 'sms',
       type: 'text',
@@ -5381,7 +5383,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
       status: 'failed',
       last_error: 'local persistence failed',
     }]));
-  }, { body: outbound, timestamp: now, conversationID: sarahConversationID });
+  }, { body: outbound, timestamp: now, conversationID: sarahConversationID, id: staleID });
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');

@@ -533,14 +533,15 @@ func TestGoogleSendProvisionalOutOfOrderReturnsStableKeyAndPromotesOnExact(t *te
 		t.Fatalf("/api/send status = %d (%s), want 200", rec.Code, rec.Body.String())
 	}
 	var respPayload struct {
-		Status  string `json:"status"`
-		Success bool   `json:"success"`
+		MessageID string `json:"message_id"`
+		Status    string `json:"status"`
+		Success   bool   `json:"success"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &respPayload); err != nil {
 		t.Fatal(err)
 	}
-	if !respPayload.Success || respPayload.Status != "SUCCESS" {
-		t.Fatalf("/api/send payload = %+v, want success=true status=SUCCESS", respPayload)
+	if !respPayload.Success || respPayload.Status != "SUCCESS" || respPayload.MessageID != "tmp_mx_r2web1" {
+		t.Fatalf("/api/send payload = %+v, want success=true status=SUCCESS message_id=tmp_mx_r2web1", respPayload)
 	}
 	sendKey, err := store.GetOutgoingSendKey("tmp_mx_r2web1")
 	if err != nil || sendKey == nil || sendKey.MessageID != "tmp_mx_r2web1" {
@@ -574,6 +575,28 @@ func TestGoogleSendProvisionalOutOfOrderReturnsStableKeyAndPromotesOnExact(t *te
 	// Displaced tentative placeholder must have been restored or canonical kept cleanly without duplicate tmp_mx_r2web1.
 	if m, _ := store.GetMessageByID("tmp_mx_r2web1"); m != nil {
 		t.Fatalf("superseded placeholder tmp_mx_r2web1 should not linger in DB: %+v", m)
+	}
+
+	// /api/conversations/.../messages must report the originating idempotency_key even after Google replaced the tmp_ ID.
+	msgsReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7007/api/conversations/"+convID+"/messages", nil)
+	msgsRec := httptest.NewRecorder()
+	handler.ServeHTTP(msgsRec, msgsReq)
+	if msgsRec.Code != http.StatusOK {
+		t.Fatalf("GET messages status = %d (%s), want 200", msgsRec.Code, msgsRec.Body.String())
+	}
+	var fetched []db.Message
+	if err := json.Unmarshal(msgsRec.Body.Bytes(), &fetched); err != nil {
+		t.Fatal(err)
+	}
+	var gotKey string
+	for _, msg := range fetched {
+		if msg.MessageID == "canon-r2-true-web" {
+			gotKey = msg.IdempotencyKey
+			break
+		}
+	}
+	if gotKey != "tmp_mx_r2web1" {
+		t.Fatalf("canon-r2-true-web idempotency_key = %q, want tmp_mx_r2web1 (fetched=%+v)", gotKey, fetched)
 	}
 }
 
