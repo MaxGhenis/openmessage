@@ -1,0 +1,129 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/ui.spec.js -g "320px a reply quote|PDF preview and its card fit" --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "bubble-wraps-anywhere": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  position: relative;\n  overflow: visible;\n}\n\n@keyframes msgIn",
+              "  position: relative;\n  overflow: visible;\n  overflow-wrap: anywhere;\n}\n\n@keyframes msgIn"
+             ]
+            ]
+           ],
+           "quote-one-line": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  white-space: normal;\n  overflow-wrap: anywhere;\n  word-break: break-word;\n  color: var(--text-muted);",
+              "  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  color: var(--text-muted);"
+             ]
+            ]
+           ],
+           "author-wraps": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  overflow: hidden;\n  white-space: nowrap;\n  text-overflow: ellipsis;\n  font-size: 11.5px;",
+              "  font-size: 11.5px;"
+             ]
+            ]
+           ],
+           "author-no-ellipsis": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  white-space: nowrap;\n  text-overflow: ellipsis;\n  font-size: 11.5px;",
+              "  white-space: nowrap;\n  font-size: 11.5px;"
+             ]
+            ]
+           ],
+           "pdf-fixed-width": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  width: min(320px, 68vw);\n  max-width: 100%;\n  height: 220px;\n  border: 0;",
+              "  width: min(320px, 68vw);\n  height: 220px;\n  border: 0;"
+             ]
+            ]
+           ],
+           "card-fixed-width": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  gap: 10px;\n  width: min(320px, 68vw);\n  max-width: 100%;\n  padding: 10px 12px;",
+              "  gap: 10px;\n  width: min(320px, 68vw);\n  padding: 10px 12px;"
+             ]
+            ]
+           ],
+           "link-title-unwrapped": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  gap: 5px;\n  /* A title with no spaces wraps instead of running out of a narrow bubble. */\n  overflow-wrap: anywhere;\n",
+              "  gap: 5px;\n"
+             ]
+            ]
+           ],
+           "attachment-name-inline": [
+            "internal/web/static/index.html",
+            [
+             [
+              ".msg-attachment-meta {\n  display: block;\n  overflow: hidden;",
+              ".msg-attachment-meta {\n  overflow: hidden;"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/ui.spec.js -g "320px a reply quote|PDF preview and its card fit" --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/ui.spec.js -g "320px a reply quote|PDF preview and its card fit" --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
