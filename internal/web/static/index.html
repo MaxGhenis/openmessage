@@ -1527,6 +1527,12 @@ html, body {
   color: var(--text-muted);
 }
 
+/* The explanation is a sentence the reader needs whole, so it wraps inside
+   the card instead of ending in an ellipsis like a file's details. */
+.msg-attachment-unavailable .msg-attachment-meta {
+  white-space: normal;
+}
+
 .msg-attachment-card:hover {
   border-color: var(--border-accent);
   background: var(--bg-hover);
