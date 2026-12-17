@@ -1024,26 +1024,26 @@ running app:
   encoding/json reads 10,000 deep and rejects bytes after a NUL. Two registered
   functions take each list whole, as a BLOB, since the driver cuts a TEXT
   argument at its first NUL, and read it in Go. Where a key repeats, the owner
-  rule and the address search take its last value, and the metadata search
-  matches every value. The line search passes each value to the Go matcher
-  through `phoneline.SQL`, as a BLOB too. The keys of the owner's lines
-  (`phoneline.LineKeys`) go into an index that SQLite builds once per query, and
-  an entry's owner test looks up at most ten keys there, however many lines the
-  owner has. The rule names any object entry that carries `is_me` or `isMe` set
-  to JSON true, and any entry, a bare string included, in any thread, on the
-  phone line of a flagged entry whose number reads as a phone number or a
+  rule, the line search and the address search take its last value, and the
+  metadata search matches every value. The line search passes each value to the
+  Go matcher through `phoneline.SQL`, as a BLOB too. The keys of the owner's
+  lines (`phoneline.LineKeys`) go into an index that SQLite builds once per
+  query, and an entry's owner test looks up at most ten keys there, however many
+  lines the owner has. The rule names any object entry that carries `is_me` or
+  `isMe` set to JSON true, and any entry, a bare string included, in any thread,
+  on the phone line of a flagged entry whose number reads as a phone number or a
   WhatsApp JID of one: the line is the number's `phoneline.Line`, and an entry
   sits on it when `phoneline.Match` says so. So the owner's WhatsApp JID sits on
   the owner's line, while a flagged WhatsApp LID marks no line, and a `tel:` URI
   or an email address that holds the owner's digits sits on none. The rule reads
   each element of a participants list on its own, so an odd element hides no one
   beside it. Google's participant lists often name the owner a second time
-  without the flag, so the flag alone misses the copy; v2 folds the copy into the
-  owner's self identity. In one live legacy store, 211 of 1,355 one-to-one SMS
-  threads carry the copy, and WhatsApp and Signal threads list the owner only
-  without the flag. Every search skips the owner before its limit, so
-  newer threads that list only the owner and one other person can't push a
-  match out of the results, and the text searches, like the address-book
+  without the flag, so the flag alone misses the copy; v2 folds the copy into
+  the owner's self identity. In one live legacy store, about one in six
+  one-to-one SMS threads carry the copy, and WhatsApp and Signal threads list
+  the owner only without the flag. Every search skips the owner before its
+  limit, so newer threads that list only the owner and one other person can't
+  push a match out of the results, and the text searches, like the address-book
   lookup (`ListContacts`), match `%` and `_` literally. The route tool keeps
   every hit of either search. For text that isn't a number, it also reads the
   contacts in legacy threads (`ListContactsFromConversations`), even when a

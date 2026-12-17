@@ -66,7 +66,7 @@ type routeFixturePerson struct {
 // show that name. InAddressBook files the owner's own card in the address
 // book, as a phone's "my card" does. LegacyUnflaggedCopy lists the owner a
 // second time in each legacy thread, under the same name and number but
-// without is_me, as Google's participant lists do in 211 of the 1,355
+// without is_me, as Google's participant lists do in about one in six
 // one-to-one SMS threads of one live legacy store. v2 folds that copy into
 // the owner's self identity.
 type routeFixtureOwner struct {
