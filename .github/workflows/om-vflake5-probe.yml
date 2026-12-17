@@ -1,0 +1,76 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [suite-fixed-a, suite-fixed-b, suite-fixed-c, suite-fixed-d, suite-fixed-e, suite-fixed-f, suite-oldsig-a, suite-oldsig-b, suite-oldsig-c, suite-oldsig-d]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Put back the test from main and label each phase
+        if: contains(matrix.arm, 'unfixed')
+        run: |
+          git checkout -q dfa02a1a83a4d75c2f6efb54a651662acb93af8b -- e2e/ui.spec.js
+          python3 - <<'PY'
+          p = 'e2e/ui.spec.js'; s = open(p).read()
+          i = s.index("test('hydrates a queued pending video preview after page reload'"); j = s.index("\n});\n", i)
+          t = s[i:j]
+          t = t.replace("const blobFailures = [];", "const blobFailures = [];\n  let phase = 'start';", 1)
+          t = t.replace("blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'}`);", "blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'} [phase ${phase}]`);", 1)
+          t = t.replace("blobFailures.push(msg.text());", "blobFailures.push(`${msg.text()} [phase ${phase}]`);", 1)
+          r = "await page.reload();"
+          k = t.index(r); t = t[:k] + "phase = 'reload-1';\n  " + r + "\n  phase = 'after-reload-1';" + t[k + len(r):]
+          k = t.index(r, k + 60); t = t[:k] + "phase = 'reload-2';\n  " + r + "\n  phase = 'after-reload-2';" + t[k + len(r):]
+          k = t.index("needsRepair = false;"); t = t[:k] + "phase = 'flush';\n  " + t[k:]
+          assert t.count("phase = '") == 6 and t.count("[phase ${phase}]") == 2, t
+          open(p, 'w').write(s[:i] + t + s[j:])
+          print("PROBE instrumented the test from main")
+          PY
+      - name: Put back the old captioned Signal check
+        if: contains(matrix.arm, 'oldsig')
+        run: |
+          python3 - <<'PY'
+          p = 'e2e/ui.spec.js'; s = open(p).read()
+          new = "  // The queued message shows before its upload starts.\n  await expect.poll(() => sendMediaRequests.length).toBe(1);\n"
+          assert s.count(new) == 1
+          open(p, 'w').write(s.replace(new, "  expect(sendMediaRequests).toHaveLength(1);\n"))
+          print("PROBE put back the old check")
+          PY
+      - name: Load every core
+        if: startsWith(matrix.arm, 'stress')
+        run: for i in $(seq 1 $(( $(nproc) * 2 ))); do (while :; do :; done) & done; echo "PROBE hogs $(( $(nproc) * 2 ))"
+      - name: The test alone, 60 times, on a loaded runner
+        if: startsWith(matrix.arm, 'stress')
+        run: |
+          bunx playwright test e2e/ui.spec.js -g 'hydrates a queued pending video preview' --retries=0 --repeat-each=60 --reporter=line > /tmp/out 2>&1 || true
+          grep -E '[0-9]+ (failed|passed|flaky)' /tmp/out | sed "s/^/PROBE ${{ matrix.arm }} summary: /" || true
+      - name: The whole suite
+        if: startsWith(matrix.arm, 'suite')
+        run: |
+          bun run test:e2e > /tmp/out 2>&1 || true
+          grep -E '[0-9]+ (failed|passed|flaky)' /tmp/out | sed "s/^/PROBE ${{ matrix.arm }} summary: /" || true
+          grep -E '[0-9]+\) .*' /tmp/out | sed "s/^/PROBE ${{ matrix.arm }} failed test: /" | head -10 || true
+          grep -A14 -E '^ +[0-9]+\) ' /tmp/out | grep -E 'Error|Expected|Received|> +[0-9]+ \|' | sed "s/^/PROBE ${{ matrix.arm }} detail: /" | head -12 || true
+      - name: Which phase each cancelled load came in
+        run: |
+          grep -oE 'net::[A-Z_]+ \[phase [a-z0-9-]+\]|net::[A-Z_]+' /tmp/out | sort | uniq -c | sed "s/^/PROBE ${{ matrix.arm }} reasons: /" || true
