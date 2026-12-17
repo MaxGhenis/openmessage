@@ -6223,7 +6223,7 @@ test('marks an attachment this app has no copy of as unavailable instead of link
     const lines = [...range.getClientRects()];
     const cardBox = el.closest('.msg-attachment-card').getBoundingClientRect();
     return {
-      clipped: el.scrollWidth > el.clientWidth + 1,
+      clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
       lines: new Set(lines.map(rect => Math.round(rect.top))).size,
       pastCard: lines.some(rect => rect.right > cardBox.right + 0.5 || rect.left < cardBox.left - 0.5),
     };
