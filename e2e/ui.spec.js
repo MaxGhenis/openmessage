@@ -2566,6 +2566,55 @@ test('compose emoji picker fills available width and height without unnecessary 
   await expect.poll(() => reactedEmoji).toBe('🇵🇾');
 });
 
+test('compose and reaction emoji pickers search and select person-gesture emojis', async ({ page }) => {
+  let reactedEmoji = null;
+  await page.route('**/api/react', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    reactedEmoji = body.emoji;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"state":"confirmed"}' });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-emoji-btn').click();
+  const composePanel = page.locator('#compose-emoji-panel');
+  const composeSearch = page.locator('#compose-emoji-search');
+  await expect(composePanel).toHaveClass(/show/);
+
+  await composeSearch.fill('facepalm');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤦"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤦‍♂️"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤦‍♀️"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="😀"]')).toBeHidden();
+
+  await composeSearch.fill('smh');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤦‍♂️"]')).toBeVisible();
+  await page.locator('#compose-emoji-grid button[data-emoji="🤦‍♂️"]').click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦‍♂️');
+
+  await composeSearch.fill('idk');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤷"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤷‍♂️"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🤷‍♀️"]')).toBeVisible();
+
+  await composeSearch.fill('sorry');
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🙇"]')).toBeVisible();
+
+  const msg = page.locator('#messages-area .msg').last();
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  const reactionPanel = msg.locator('.emoji-full-panel');
+  await expect(reactionPanel).toHaveClass(/show/);
+
+  await reactionPanel.locator('.emoji-search input').fill('shrug');
+  const womanShrug = reactionPanel.locator('.emoji-grid button[data-emoji="🤷‍♀️"]');
+  await expect(womanShrug).toBeVisible();
+  await womanShrug.click();
+  await expect(reactionPanel).not.toHaveClass(/show/);
+  await expect.poll(() => reactedEmoji).toBe('🤷‍♀️');
+});
+
 test('GIF picker keeps room for a full row of tiles in a short pane with a wrapped header', async ({ page }) => {
   await page.route('**/api/status', route => route.fulfill({
     status: 200,
