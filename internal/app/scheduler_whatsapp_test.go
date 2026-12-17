@@ -25,12 +25,16 @@ func TestScheduledWhatsAppSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 	}{
 		{"no answer", fmt.Errorf("send WhatsApp message: %w", whatsmeow.ErrMessageTimedOut), 1, db.ScheduleStatusFailed},
 		{"cut off", fmt.Errorf("send WhatsApp message: %w", context.DeadlineExceeded), 1, db.ScheduleStatusFailed},
+		{"connection lost after sending", fmt.Errorf("send WhatsApp message: %w", whatsmeow.ErrNotConnected), 1, db.ScheduleStatusFailed},
+		{"upload timed out", fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, context.DeadlineExceeded), scheduleMaxAttempts, db.ScheduleStatusFailed},
 		{"not connected", fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsmeow.ErrNotConnected), scheduleMaxAttempts, db.ScheduleStatusFailed},
 		{"sent", nil, 1, db.ScheduleStatusSent},
 	} {
 		for _, kind := range []string{"text", "media"} {
 			t.Run(c.name+"/"+kind, func(t *testing.T) {
 				a := newSchedulerTestApp(t)
+				var changed []string
+				a.OnMessagesChange = func(conversationID string) { changed = append(changed, conversationID) }
 				sends := map[string]int{}
 				send := func(kind string) (*db.Message, error) {
 					sends[kind]++
@@ -74,6 +78,9 @@ func TestScheduledWhatsAppSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 				unclear := c.status == db.ScheduleStatusFailed && c.sends == 1
 				if got.Status != c.status || strings.Contains(got.LastError, "may have gone out") != unclear {
 					t.Fatalf("at the end = %+v, want %s, saying it may have gone out: %t", got, c.status, unclear)
+				}
+				if len(changed) != 1 || changed[0] != sm.ConversationID {
+					t.Fatalf("threads told to refresh = %v, want this one once, at the end", changed)
 				}
 			})
 		}

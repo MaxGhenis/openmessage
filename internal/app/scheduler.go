@@ -161,8 +161,7 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 		a.Logger.Warn().Err(err).Str("scheduled_id", sm.ID).Msg("Scheduler: send failed")
 		if errors.Is(err, errScheduledSendUnconfirmed) ||
 			(signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
-			_ = a.Store.MarkScheduledMessageFailed(sm.ID, err.Error())
-			a.emitConversationsChange()
+			a.failScheduledMessage(sm, err.Error())
 			return
 		}
 		a.retryOrFail(sm, err.Error())
@@ -185,11 +184,18 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 // or marks it permanently failed once attempts are exhausted.
 func (a *App) retryOrFail(sm *db.ScheduledMessage, reason string) {
 	if sm.Attempts+1 >= scheduleMaxAttempts {
-		_ = a.Store.MarkScheduledMessageFailed(sm.ID, reason)
-		a.emitConversationsChange()
+		a.failScheduledMessage(sm, reason)
 		return
 	}
 	_ = a.Store.RevertScheduledMessageToPending(sm.ID, reason)
+}
+
+// failScheduledMessage marks a message as failed for good. An open thread
+// reloads its scheduled messages only when that thread changes, so say it did.
+func (a *App) failScheduledMessage(sm *db.ScheduledMessage, reason string) {
+	_ = a.Store.MarkScheduledMessageFailed(sm.ID, reason)
+	a.emitMessagesChange(sm.ConversationID)
+	a.emitConversationsChange()
 }
 
 // sendScheduledText sends a scheduled text message to an existing conversation,
