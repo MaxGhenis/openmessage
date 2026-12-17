@@ -1,10 +1,14 @@
 package client
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,201 +151,6 @@ func TestHandleMessage_BumpsConversationTimestamp(t *testing.T) {
 	if convo.LastMessageTS != 3000 {
 		t.Fatalf("conversation last_message_ts = %d, want 3000", convo.LastMessageTS)
 	}
-}
-
-func protocolHandler(t *testing.T, path string) *EventHandler {
-	t.Helper()
-	store, err := db.New(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-	return &EventHandler{Store: store, Logger: zerolog.Nop()}
-}
-
-func reportedConversation(t *testing.T, store *db.Store, id string) *db.Conversation {
-	t.Helper()
-	conv, err := store.GetConversation(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return conv
-}
-
-func checkPhoneProtocol(t *testing.T, conv *db.Conversation, want string) {
-	t.Helper()
-	if conv.PhoneProtocol != want {
-		t.Fatalf("%s phone protocol = %q, want %q", conv.ConversationID, conv.PhoneProtocol, want)
-	}
-}
-
-func TestLiveConversationProtocolSwitches(t *testing.T) {
-	h := protocolHandler(t, ":memory:")
-	conv := &gmproto.Conversation{
-		ConversationID: "c1",
-		Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}},
-	}
-	for _, step := range []struct {
-		kind gmproto.ConversationType
-		want string
-	}{
-		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, ""},
-		{gmproto.ConversationType_RCS, "RCS"},
-		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, "RCS"},
-		{gmproto.ConversationType_SMS, "Text"},
-		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, "Text"},
-		{gmproto.ConversationType_RCS, "RCS"},
-	} {
-		conv.Type = step.kind
-		h.Handle(conv)
-		checkPhoneProtocol(t, reportedConversation(t, h.Store, "c1"), step.want)
-	}
-}
-
-func TestClientReadyConversationProtocols(t *testing.T) {
-	h := protocolHandler(t, ":memory:")
-	alice := []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}}
-	group := []*gmproto.Participant{
-		{ID: &gmproto.SmallInfo{Number: "+15555550101"}},
-		{ID: &gmproto.SmallInfo{Number: "+15555550102"}},
-	}
-	h.Handle(&gmproto.Conversation{ConversationID: "c1", Type: gmproto.ConversationType_RCS, Participants: alice})
-	changes := 0
-	h.OnConversationsChange = func() { changes++ }
-	h.Handle(&events.ClientReady{Conversations: []*gmproto.Conversation{
-		{ConversationID: "c1", Type: gmproto.ConversationType_SMS, Participants: alice},
-		{ConversationID: "c2", Type: gmproto.ConversationType_RCS, IsGroupChat: true, Participants: group},
-		{ConversationID: "c3", Type: gmproto.ConversationType_RCS}, // unidentifiable peerless roster
-	}})
-	rows, err := h.Store.ListConversations(3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 3 || changes != 1 {
-		t.Fatalf("got %d rows and %d changes, want 3 rows and one change", len(rows), changes)
-	}
-	want := map[string]string{"c1": "Text", "c2": "RCS", "c3": ""}
-	for _, row := range rows {
-		checkPhoneProtocol(t, row, want[row.ConversationID])
-	}
-}
-
-func TestMessageStatusesNeverSetPhoneProtocol(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "protocol.db")
-	h := protocolHandler(t, path)
-	if err := h.Store.UpsertConversation(&db.Conversation{
-		ConversationID: "c1",
-		Participants:   `[{"number":"+15555550101"}]`,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	status := func(id, value, fallback, phone string) {
-		t.Helper()
-		if err := h.Store.UpsertMessage(&db.Message{MessageID: id, ConversationID: "c1", Status: value}); err != nil {
-			t.Fatal(err)
-		}
-		conv := reportedConversation(t, h.Store, "c1")
-		checkPhoneProtocol(t, conv, phone)
-		if conv.DisplayProtocol != fallback {
-			t.Fatalf("fallback after %s = %q, want %q", value, conv.DisplayProtocol, fallback)
-		}
-	}
-	status("m1", "TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "RCS", "")
-	status("m2", "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT", "Text", "")
-	h.Handle(&gmproto.Conversation{
-		ConversationID: "c1",
-		Type:           gmproto.ConversationType_RCS,
-		Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}},
-	})
-	status("m3", "TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "RCS", "RCS")
-	status("m4", "TOMBSTONE_ONE_ON_ONE_SMS_CREATED", "Text", "RCS")
-	other := protocolHandler(t, path)
-	checkPhoneProtocol(t, reportedConversation(t, other.Store, "c1"), "RCS")
-}
-
-func TestPhoneProtocolSwitchPreservesUnread(t *testing.T) {
-	h := protocolHandler(t, ":memory:")
-	conv := &gmproto.Conversation{
-		ConversationID: "c1", Name: "Alice", Unread: true, LastMessageTimestamp: 200000,
-		Type:         gmproto.ConversationType_RCS,
-		Participants: []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550101"}}},
-	}
-	h.Handle(conv)
-	conv.Type = gmproto.ConversationType_SMS
-	conv.LastMessageTimestamp = 100000
-	h.Handle(conv)
-	got := reportedConversation(t, h.Store, "c1")
-	if got.UnreadCount != 1 || got.LastMessageTS != 200 || got.Name != "Alice" {
-		t.Fatalf("unexpected snapshot after switch: %+v", got)
-	}
-	checkPhoneProtocol(t, got, "Text")
-}
-
-func TestPhoneProtocolDoesNotFollowReusedID(t *testing.T) {
-	h := protocolHandler(t, ":memory:")
-	reportRCS := func(conv *gmproto.Conversation, want string) {
-		t.Helper()
-		h.Handle(conv)
-		checkPhoneProtocol(t, reportedConversation(t, h.Store, "7"), want)
-	}
-	alice := &gmproto.Conversation{
-		ConversationID: "7", Name: "Alice", Type: gmproto.ConversationType_RCS,
-		Participants: []*gmproto.Participant{
-			{ID: &gmproto.SmallInfo{Number: "+15555550100"}, IsMe: true},
-			{ID: &gmproto.SmallInfo{Number: "+15555550101"}},
-		},
-	}
-	snapshot := func(name, participants string, group bool, want string) {
-		t.Helper()
-		if err := h.Store.ApplyConversationSnapshot(&db.Conversation{
-			ConversationID: "7", Name: name, Participants: participants, IsGroup: group,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		got := reportedConversation(t, h.Store, "7")
-		if got.Name != name || got.Participants != participants || got.IsGroup != group {
-			t.Fatalf("snapshot did not replace the old participants: %+v", got)
-		}
-		checkPhoneProtocol(t, got, want)
-	}
-
-	const bob = `[{"name":"Bob","number":"+15555550102"}]`
-	reportRCS(alice, "RCS")
-	snapshot("Alice Smith", `[{"name":"Alice Smith","number":"+15555550101"}]`, false, "RCS")
-	snapshot("Bob", bob, false, "")
-
-	reportRCS(alice, "RCS")
-	snapshot("Unknown", "[]", false, "")
-	snapshot("Bob", bob, false, "")
-
-	// Unidentifiable rosters never store a report or transfer one to another
-	// unidentifiable roster.
-	reportRCS(&gmproto.Conversation{ConversationID: "7", Type: gmproto.ConversationType_RCS}, "")
-	snapshot("Still unknown", `[{"name":"Someone Else"}]`, false, "")
-	reportRCS(&gmproto.Conversation{
-		ConversationID: "7", Type: gmproto.ConversationType_RCS,
-		Participants: []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15555550100"}, IsMe: true}},
-	}, "")
-	snapshot("Other self-only", `[{"number":"+15555550199","is_me":true}]`, false, "")
-
-	reportRCS(alice, "RCS")
-	snapshot("Missing number", `[{"name":"Bob"}]`, false, "")
-
-	reportRCS(alice, "RCS")
-	snapshot("Malformed", `[{`, false, "")
-
-	group := &gmproto.Conversation{
-		ConversationID: "7", IsGroupChat: true, Type: gmproto.ConversationType_RCS,
-		Participants: []*gmproto.Participant{
-			{ID: &gmproto.SmallInfo{Number: "+15555550101"}},
-			{ID: &gmproto.SmallInfo{Number: "+15555550102"}},
-		},
-	}
-	reportRCS(group, "RCS")
-	snapshot("Same members", `[{"number":"+15555550102"},{"number":"+15555550101"}]`, true, "RCS")
-	snapshot("Partial overlap", `[{"number":"+15555550101"},{"number":"+15555550103"}]`, true, "")
-	reportRCS(group, "RCS")
-	snapshot("New members", `[{"number":"+15555550103"},{"number":"+15555550104"}]`, true, "")
 }
 
 func TestHandlePingFailed_EndsGenerationAfterThreeConsecutiveFailures(t *testing.T) {
@@ -493,6 +302,163 @@ func TestMaybePersistRotatedCookies(t *testing.T) {
 	}
 	if !info.ModTime().Equal(secondSentinel) {
 		t.Fatalf("unchanged cookies rewrote session: mtime = %v, want %v", info.ModTime(), secondSentinel)
+	}
+}
+
+// Both saves read the cookies through SessionData, which takes libgm's cookie
+// lock itself. Holding that lock around the call hangs the event handler as
+// soon as a response is waiting to write new cookies.
+func TestSavingSessionWhileCookiesChangeDoesNotDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event any
+	}{
+		{"token refresh", &events.AuthTokenRefreshed{}},
+		{"rotated cookies", &events.ListenRecovered{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authData := libgm.NewAuthData()
+			authData.SetCookies(map[string]string{"SID": "initial"})
+			authData.TachyonAuthToken = []byte("token")
+			// A file where the session's directory belongs fails each save before
+			// it reaches the disk, so many rounds stay fast.
+			blocker := filepath.Join(t.TempDir(), "blocked")
+			if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+				t.Fatalf("write blocker: %v", err)
+			}
+			now := time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)
+			handler := &EventHandler{
+				Logger:      zerolog.Nop(),
+				SessionPath: filepath.Join(blocker, "session.json"),
+				Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+				// Each event is past the last one's throttle window.
+				Now: func() time.Time { now = now.Add(time.Hour); return now },
+			}
+
+			stop, stopped := make(chan struct{}), make(chan struct{})
+			stopWriting := sync.OnceFunc(func() { close(stop) })
+			defer stopWriting()
+			go func() {
+				defer close(stopped)
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+						authData.SetCookies(map[string]string{"SID": strconv.Itoa(i)})
+					}
+				}
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for range 2000 {
+					handler.Handle(tc.event)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("saving the session deadlocked with a cookie update")
+			}
+
+			// With nothing in the way, the same event saves the session. A second
+			// one, with the same cookies, must not keep the lock either.
+			stopWriting()
+			<-stopped
+			handler.SessionPath = filepath.Join(t.TempDir(), "session.json")
+			handler.Handle(tc.event)
+			handler.Handle(tc.event)
+			if !authData.CookiesLock.TryLock() {
+				t.Fatal("saving the session left the cookies locked")
+			}
+			authData.CookiesLock.Unlock()
+			session, err := LoadSession(handler.SessionPath)
+			if err != nil {
+				t.Fatalf("the session wasn't saved: %v", err)
+			}
+			var saved libgm.AuthData
+			if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+				t.Fatalf("unmarshal saved auth data: %v", err)
+			}
+			if string(saved.TachyonAuthToken) != "token" || saved.Cookies["SID"] != authData.Cookies["SID"] {
+				t.Fatalf("saved token %q and SID %q, want %q and %q", saved.TachyonAuthToken, saved.Cookies["SID"], "token", authData.Cookies["SID"])
+			}
+		})
+	}
+}
+
+// The next check compares the cookies with the ones it remembers. If those
+// weren't the ones it saved, it could take a real change for no change.
+func TestRotatedCookieSaveRemembersTheCookiesItSaved(t *testing.T) {
+	authData := libgm.NewAuthData()
+	authData.SetCookies(map[string]string{"SID": "initial"})
+	now := time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)
+	handler := &EventHandler{
+		Logger:      zerolog.Nop(),
+		SessionPath: filepath.Join(t.TempDir(), "session.json"),
+		Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+		Now:         func() time.Time { now = now.Add(time.Hour); return now },
+	}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-stopped }()
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				authData.SetCookies(map[string]string{"SID": strconv.Itoa(i)})
+			}
+		}
+	}()
+
+	for range 50 {
+		handler.Handle(&events.ListenRecovered{})
+		session, err := LoadSession(handler.SessionPath)
+		if err != nil {
+			t.Fatalf("LoadSession(): %v", err)
+		}
+		var saved libgm.AuthData
+		if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+			t.Fatalf("unmarshal saved auth data: %v", err)
+		}
+		cookies, err := json.Marshal(saved.Cookies)
+		if err != nil {
+			t.Fatalf("marshal saved cookies: %v", err)
+		}
+		if sha256.Sum256(cookies) != handler.lastCookieHash {
+			t.Fatalf("saved %s but remembers other cookies", cookies)
+		}
+	}
+}
+
+// A refresh changes the token and often nothing else.
+func TestAuthRefreshSavesTheTokenWhenCookiesAreUnchanged(t *testing.T) {
+	authData := libgm.NewAuthData()
+	authData.SetCookies(map[string]string{"SID": "unchanged"})
+	handler := &EventHandler{
+		Logger:      zerolog.Nop(),
+		SessionPath: filepath.Join(t.TempDir(), "session.json"),
+		Client:      &Client{GM: libgm.NewClient(authData, nil, zerolog.Nop(), exhttp.ClientSettings{}), Logger: zerolog.Nop()},
+	}
+	for _, token := range []string{"first", "second"} {
+		authData.TachyonAuthToken = []byte(token)
+		handler.Handle(&events.AuthTokenRefreshed{})
+		session, err := LoadSession(handler.SessionPath)
+		if err != nil {
+			t.Fatalf("LoadSession(): %v", err)
+		}
+		var saved libgm.AuthData
+		if err := json.Unmarshal(session.AuthDataJSON, &saved); err != nil {
+			t.Fatalf("unmarshal saved auth data: %v", err)
+		}
+		if string(saved.TachyonAuthToken) != token {
+			t.Fatalf("saved token = %q, want %q", saved.TachyonAuthToken, token)
+		}
 	}
 }
 
@@ -696,6 +662,105 @@ func TestHandleMessage_SchedulesPendingMediaRefreshForUndownloadedMMS(t *testing
 	}
 	if got.messageID != "incoming-mms" {
 		t.Fatalf("messageID = %q, want incoming-mms", got.messageID)
+	}
+}
+
+func TestHandleTyping_SkipsExactSelfInDirectThread(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "d1",
+		Name:           "Dana",
+		Participants: `[
+			{"name":"Dana","number":"+15550102"},
+			{"name":"Me","number":"+14793456789","is_me":true}
+		]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, number string
+		want         int
+	}{
+		{"exact self", "+14793456789", 0},
+		{"peer", "+15550102", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+			handler.OnTypingChange = func(string, string, string, bool) { calls++ }
+			handler.Handle(&gmproto.TypingData{
+				ConversationID: "d1",
+				User:           &gmproto.User{Number: tc.number},
+				Type:           gmproto.TypingTypes_STARTED_TYPING,
+			})
+			if calls != tc.want {
+				t.Fatalf("typing callbacks = %d, want %d", calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleTyping_SkipsSelfByNormalizedNumber(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Weekend Hiking Group",
+		IsGroup:        true,
+		// Eve shares self's normalized number after the self entry: self still wins.
+		Participants: `[
+			{"name":"Me","number":"(479) 345-6789","is_me":true},
+			{"name":"Eve","number":"4793456789"},
+			{"name":"Alice","number":"+4793456789"},
+			{"name":"Bob","number":"\u00a0+15550100"},
+			{"name":"Carol","number":"+1 555-0100"},
+			{"name":"Dana","number":"+1 (479) 345-6789"},
+			{"name":"Me","number":"+14793456789","is_me":true}
+		]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, number string
+		wantNames    []string
+	}{
+		{"self", "479.345.6789", nil},
+		{"Norwegian peer with same digits as US self", "+4793456789", []string{"Alice"}},
+		{"first match wins over a padded stored number", "+15550100", []string{"Bob"}},
+		{"padded sender", " +15550100\t", []string{"Bob"}},
+		// An exact raw match on the later self entry must not win over Dana's earlier normalized match.
+		{"later self does not hide peer", "+14793456789", []string{"Dana"}},
+		{"unknown group sender", "+15559999", []string{""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var names []string
+			handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+			handler.OnTypingChange = func(conversationID, name, number string, typing bool) {
+				if conversationID != "c1" || !typing {
+					t.Errorf("typing callback = %q typing=%v, want c1 typing=true", conversationID, typing)
+				}
+				if want := strings.TrimSpace(tc.number); number != want {
+					t.Errorf("sender number = %q, want %q", number, want)
+				}
+				names = append(names, name)
+			}
+			handler.Handle(&gmproto.TypingData{
+				ConversationID: "c1",
+				User:           &gmproto.User{Number: tc.number},
+				Type:           gmproto.TypingTypes_STARTED_TYPING,
+			})
+			if !slices.Equal(names, tc.wantNames) {
+				t.Fatalf("typing senders = %q, want %q", names, tc.wantNames)
+			}
+		})
 	}
 }
 

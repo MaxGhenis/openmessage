@@ -44,6 +44,7 @@ type EventHandler struct {
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
+	PhoneProtocols           *PhoneProtocols
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -260,10 +261,8 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	}
 }
 
-// ConversationFromProto converts a Google Messages conversation proto into a
-// legacy db.Conversation snapshot and optional avatar candidates when
-// avatarSource is non-empty.
-func ConversationFromProto(conv *gmproto.Conversation, avatarSource string) (*db.Conversation, []db.ContactAvatarCandidate) {
+func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	h.PhoneProtocols.Note(conv)
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -274,7 +273,7 @@ func ConversationFromProto(conv *gmproto.Conversation, avatarSource string) (*db
 			ID        string `json:"id,omitempty"` // participant ID, used to resolve reaction actors to names
 			ContactID string `json:"contact_id,omitempty"`
 		}
-		infos := make([]pInfo, 0, len(ps))
+		var infos []pInfo
 		for _, p := range ps {
 			info := pInfo{
 				Name:      p.GetFullName(),
@@ -288,14 +287,14 @@ func ConversationFromProto(conv *gmproto.Conversation, avatarSource string) (*db
 			if info.Number == "" {
 				info.Number = p.GetFormattedNumber()
 			}
-			if avatarSource != "" && !info.IsMe {
+			if !info.IsMe {
 				avatarCandidates = append(avatarCandidates, db.ContactAvatarCandidate{
 					SourcePlatform: "sms",
 					ParticipantID:  info.ID,
 					ContactID:      info.ContactID,
 					PhoneNumber:    info.Number,
 					DisplayName:    info.Name,
-					Source:         avatarSource,
+					Source:         "live",
 				})
 			}
 			infos = append(infos, info)
@@ -310,20 +309,15 @@ func ConversationFromProto(conv *gmproto.Conversation, avatarSource string) (*db
 		unread = 1
 	}
 
-	return &db.Conversation{
+	dbConv := &db.Conversation{
 		ConversationID: conv.GetConversationID(),
 		Name:           conv.GetName(),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,
 		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000, // microseconds to milliseconds
 		UnreadCount:    unread,
-		SourcePlatform: "sms",
-		PhoneProtocol:  ConversationDisplayProtocol(conv),
-	}, avatarCandidates
-}
+	}
 
-func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
-	dbConv, avatarCandidates := ConversationFromProto(conv, "live")
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")
 		return false
@@ -335,22 +329,6 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 	return true
 }
 
-// ConversationDisplayProtocol maps Google Messages' conversation type into a
-// normalized display protocol label ("RCS" or "Text", or "" if unknown).
-func ConversationDisplayProtocol(conv *gmproto.Conversation) string {
-	if conv == nil {
-		return ""
-	}
-	switch conv.GetType() {
-	case gmproto.ConversationType_RCS:
-		return "RCS"
-	case gmproto.ConversationType_SMS:
-		return "Text"
-	default:
-		return ""
-	}
-}
-
 func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	if evt == nil || h.OnTypingChange == nil {
 		return
@@ -359,8 +337,12 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	if conversationID == "" {
 		return
 	}
-	senderNumber := strings.TrimSpace(evt.GetUser().GetNumber())
-	senderName := h.typingSenderName(conversationID, senderNumber)
+	senderNumber := evt.GetUser().GetNumber()
+	senderName, isMe := h.typingSender(conversationID, senderNumber)
+	if isMe {
+		return
+	}
+	senderNumber = strings.TrimSpace(senderNumber)
 	typing := evt.GetType() == gmproto.TypingTypes_STARTED_TYPING
 	h.Logger.Debug().
 		Str("conv_id", conversationID).
@@ -370,10 +352,10 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	h.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
-func (h *EventHandler) typingSenderName(conversationID, senderNumber string) string {
+func (h *EventHandler) typingSender(conversationID, senderNumber string) (name string, isMe bool) {
 	conv, err := h.Store.GetConversation(conversationID)
 	if err != nil || conv == nil {
-		return ""
+		return "", false
 	}
 
 	type participant struct {
@@ -385,19 +367,16 @@ func (h *EventHandler) typingSenderName(conversationID, senderNumber string) str
 	if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
 		normalizedSender := normalizeTypingParticipant(senderNumber)
 		for _, participant := range participants {
-			if participant.IsMe {
-				continue
-			}
 			if normalizedSender != "" && normalizeTypingParticipant(participant.Number) == normalizedSender {
-				return strings.TrimSpace(participant.Name)
+				return strings.TrimSpace(participant.Name), participant.IsMe
 			}
 		}
 	}
 
 	if !conv.IsGroup {
-		return strings.TrimSpace(conv.Name)
+		return strings.TrimSpace(conv.Name), false
 	}
-	return ""
+	return "", false
 }
 
 func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bool {
@@ -414,23 +393,20 @@ func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bo
 	return body != "" && strings.HasSuffix(body, "from phone")
 }
 
+// Keep the international prefix distinct from a national number with the same digits.
+var typingNumberFormat = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "")
+
 func normalizeTypingParticipant(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	replacer := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "")
-	return replacer.Replace(value)
+	return typingNumberFormat.Replace(strings.TrimSpace(value))
 }
 
 func (h *EventHandler) handleAuthRefresh() {
 	if h.Client == nil || h.SessionPath == "" {
 		return
 	}
-	authData := h.Client.GM.AuthData
-	authData.CookiesLock.RLock()
+	// SessionData takes CookiesLock itself. Holding it here as well deadlocks
+	// when a response is waiting to write new cookies between the two reads.
 	sessionData, err := h.Client.SessionData()
-	authData.CookiesLock.RUnlock()
 	if err != nil {
 		h.Logger.Error().Err(err).Msg("Failed to get session data for save")
 		return
@@ -470,26 +446,23 @@ func (h *EventHandler) maybePersistRotatedCookies() {
 	h.nextCookieSaveAt = now.Add(interval)
 	retryAt := now.Add(interval / cookieSaveRetryDivisor)
 
-	authData := h.Client.GM.AuthData
-	authData.CookiesLock.RLock()
-	cookiesJSON, err := json.Marshal(authData.Cookies)
-	if err != nil {
-		// Keeps the full interval on purpose: a marshal failure is deterministic
-		// for these cookies, so an early retry only repeats it.
-		authData.CookiesLock.RUnlock()
-		h.Logger.Warn().Err(err).Msg("Failed to marshal rotated Google cookies")
-		return
-	}
-	cookieHash := sha256.Sum256(cookiesJSON)
-	if cookieHash == h.lastCookieHash {
-		authData.CookiesLock.RUnlock()
-		return
-	}
+	// One snapshot supplies both the cookies to compare and the session to save,
+	// so the hash always describes what was saved. SessionData takes CookiesLock
+	// itself, so nothing here may hold it.
 	sessionData, err := h.Client.SessionData()
-	authData.CookiesLock.RUnlock()
+	var auth struct {
+		Cookies json.RawMessage `json:"cookies"`
+	}
+	if err == nil {
+		err = json.Unmarshal(sessionData.AuthDataJSON, &auth)
+	}
 	if err != nil {
 		h.nextCookieSaveAt = retryAt
 		h.Logger.Warn().Err(err).Msg("Failed to get session data for rotated cookie save")
+		return
+	}
+	cookieHash := sha256.Sum256(auth.Cookies)
+	if cookieHash == h.lastCookieHash {
 		return
 	}
 	if err := SaveSession(h.SessionPath, sessionData); err != nil {

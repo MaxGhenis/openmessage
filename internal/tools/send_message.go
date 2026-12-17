@@ -367,12 +367,43 @@ func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
 	if conv == nil {
 		return fmt.Errorf("conversation is nil")
 	}
-	dbConv, _ := client.ConversationFromProto(conv, "")
-	dbConv.Name = firstNonEmpty(dbConv.Name, conv.GetConversationID())
-	if dbConv.LastMessageTS == 0 {
-		dbConv.LastMessageTS = time.Now().UnixMilli()
+	type participantInfo struct {
+		Name   string `json:"name"`
+		Number string `json:"number"`
+		IsMe   bool   `json:"is_me,omitempty"`
 	}
-	return a.Store.UpsertConversation(dbConv)
+	participantsJSON := "[]"
+	if ps := conv.GetParticipants(); len(ps) > 0 {
+		infos := make([]participantInfo, 0, len(ps))
+		for _, p := range ps {
+			info := participantInfo{
+				Name: p.GetFullName(),
+				IsMe: p.GetIsMe(),
+			}
+			if id := p.GetID(); id != nil {
+				info.Number = id.GetNumber()
+			}
+			if info.Number == "" {
+				info.Number = p.GetFormattedNumber()
+			}
+			infos = append(infos, info)
+		}
+		if b, err := json.Marshal(infos); err == nil {
+			participantsJSON = string(b)
+		}
+	}
+	lastTS := conv.GetLastMessageTimestamp() / 1000
+	if lastTS == 0 {
+		lastTS = time.Now().UnixMilli()
+	}
+	return a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: conv.GetConversationID(),
+		Name:           firstNonEmpty(conv.GetName(), conv.GetConversationID()),
+		IsGroup:        conv.GetIsGroupChat(),
+		Participants:   participantsJSON,
+		LastMessageTS:  lastTS,
+		SourcePlatform: "sms",
+	})
 }
 
 func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
@@ -503,24 +534,7 @@ func canonicalGoogleSeedParticipant(raw string, allowShortCode bool) (string, bo
 }
 
 func canonicalE164Phone(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 func firstNonEmpty(values ...string) string {

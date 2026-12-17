@@ -199,6 +199,40 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	}
 }
 
+// An edit can arrive before the message it edits. The edited text stays, so
+// the mention flag must be the edit's too.
+func TestSignalEarlyEditDecidesTheMentionFlag(t *testing.T) {
+	const account = "+15551230000"
+	mentions := map[bool][]signalMention{true: {{Number: account}}}
+	for _, edited := range []bool{true, false} {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		b := &Bridge{account: account, connected: true, store: store, logger: zerolog.Nop()}
+		if err := b.handleEditMessage(account, &signalEnvelope{
+			Source: "+15551234567", Timestamp: 1700090001000,
+			EditMessage: &signalEditMessage{
+				TargetSentTimestamp: 1700090000000,
+				DataMessage:         &signalDataMessage{Timestamp: 1700090001000, Message: "edited", Mentions: mentions[edited]},
+			},
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.handleDataMessage(account, &signalEnvelope{
+			Source: "+15551234567", Timestamp: 1700090000000,
+			DataMessage: &signalDataMessage{Timestamp: 1700090000000, Message: "original", Mentions: mentions[!edited]},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		messages, err := store.GetMessagesByConversation("signal:+15551234567", 10)
+		if err != nil || len(messages) != 1 || messages[0].Body != "edited" || messages[0].MentionsMe != edited {
+			t.Errorf("messages = %+v, %v; want only the edit, with mentions_me = %v", messages, err, edited)
+		}
+	}
+}
+
 func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
 	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 	if err != nil {

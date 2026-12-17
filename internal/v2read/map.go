@@ -14,7 +14,6 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
-	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // participantDTO mirrors the legacy participants JSON, including the
@@ -86,54 +85,22 @@ func (s *Source) mapConversation(
 		// threads render blank and unfindable in every conversation list.
 		name = directPeerName(infos)
 	}
-	sourcePlatform := platformForBridgeKey(account.BridgeKey)
-	isGroup := conversation.Kind == sqlite.ConversationKindGroup
-	phoneProtocol, phoneProtocolPeer := verifiedV2PhoneProtocol(sourcePlatform, isGroup, conversation.MetadataJSON, infos)
 	return &db.Conversation{
-		ConversationID:    conversation.ConversationID,
-		Name:              name,
-		IsGroup:           isGroup,
-		Participants:      participants,
-		LastMessageTS:     conversation.LastMessageAtMS,
-		UnreadCount:       0,
-		SourcePlatform:    sourcePlatform,
-		PhoneProtocol:     phoneProtocol,
-		PhoneProtocolPeer: phoneProtocolPeer,
-		IsFavorite:        conversation.IsFavorite,
-		NotificationMode:  string(conversation.NotificationMode),
+		ConversationID:   conversation.ConversationID,
+		Name:             name,
+		IsGroup:          conversation.Kind == sqlite.ConversationKindGroup,
+		Participants:     participants,
+		LastMessageTS:    conversation.LastMessageAtMS,
+		UnreadCount:      0,
+		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
+		IsFavorite:       conversation.IsFavorite,
+		NotificationMode: string(conversation.NotificationMode),
 	}, nil
 }
 
 type participantInfo struct {
-	dto       participantDTO
-	isSelf    bool
-	isActive  bool
-	kind      sqlite.IdentityKind
-	canonical string
-}
-
-func verifiedV2PhoneProtocol(sourcePlatform string, isGroup bool, metadataJSON string, infos []participantInfo) (string, string) {
-	if sourcePlatform != "sms" {
-		return "", ""
-	}
-	proto, peer := db.ParsePhoneProtocolMetadata(metadataJSON)
-	if proto == "" || peer == "" {
-		return "", ""
-	}
-	peers := make([]v2keys.Identity, 0, len(infos))
-	for _, info := range infos {
-		if info.isSelf || !info.isActive {
-			continue
-		}
-		peers = append(peers, v2keys.Identity{
-			Kind:      string(info.kind),
-			Canonical: info.canonical,
-		})
-	}
-	if currentPeer := v2keys.PeerRosterKey(isGroup, peers); currentPeer == "" || currentPeer != peer {
-		return "", ""
-	}
-	return proto, peer
+	dto    participantDTO
+	isSelf bool
 }
 
 func (s *Source) participantInfos(conversationID string) ([]participantInfo, error) {
@@ -162,10 +129,7 @@ func (s *Source) participantInfos(conversationID string) ([]participantInfo, err
 				Number: identity.CanonicalValue,
 				IsMe:   identity.IsSelf,
 			},
-			isSelf:    identity.IsSelf,
-			isActive:  participant.IsActive,
-			kind:      identity.Kind,
-			canonical: identity.CanonicalValue,
+			isSelf: identity.IsSelf,
 		})
 	}
 	return infos, nil
@@ -174,9 +138,6 @@ func (s *Source) participantInfos(conversationID string) ([]participantInfo, err
 func participantsJSON(conversationID string, infos []participantInfo) (string, error) {
 	dtos := make([]participantDTO, 0, len(infos))
 	for _, info := range infos {
-		if !info.isActive {
-			continue
-		}
 		dtos = append(dtos, info.dto)
 	}
 	encoded, err := json.Marshal(dtos)
@@ -190,17 +151,15 @@ func participantsJSON(conversationID string, infos []participantInfo) (string, e
 // remote peer, preferring the peer's name and falling back to the canonical
 // address so the thread is at least addressable by number.
 func directPeerName(infos []participantInfo) string {
-	for _, activeOnly := range []bool{true, false} {
-		for _, info := range infos {
-			if info.isSelf || (activeOnly && !info.isActive) {
-				continue
-			}
-			if name := strings.TrimSpace(info.dto.Name); name != "" {
-				return name
-			}
-			if number := strings.TrimSpace(info.dto.Number); number != "" {
-				return number
-			}
+	for _, info := range infos {
+		if info.isSelf {
+			continue
+		}
+		if name := strings.TrimSpace(info.dto.Name); name != "" {
+			return name
+		}
+		if number := strings.TrimSpace(info.dto.Number); number != "" {
+			return number
 		}
 	}
 	return ""

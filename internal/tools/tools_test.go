@@ -468,62 +468,6 @@ func TestSendMessageSMSPersistsConversationAndOutgoingMessage(t *testing.T) {
 	}
 }
 
-func TestSendMessageSMSPersistsPeerBoundPhoneProtocol(t *testing.T) {
-	a := testApp(t)
-
-	originalGetOrCreateGoogleConversation := getOrCreateGoogleConversation
-	originalSendGoogleTextPayload := sendGoogleTextPayload
-	t.Cleanup(func() {
-		getOrCreateGoogleConversation = originalGetOrCreateGoogleConversation
-		sendGoogleTextPayload = originalSendGoogleTextPayload
-	})
-
-	convType := gmproto.ConversationType_RCS
-	getOrCreateGoogleConversation = func(_ *app.App, phone string) (*gmproto.Conversation, error) {
-		return &gmproto.Conversation{
-			ConversationID: "sms-proto-1",
-			Type:           convType,
-			Participants: []*gmproto.Participant{
-				{FullName: "Me", IsMe: true, ID: &gmproto.SmallInfo{Number: "+15550000000"}},
-				{FullName: "Alice", ID: &gmproto.SmallInfo{Number: phone}},
-			},
-		}, nil
-	}
-	sendGoogleTextPayload = func(_ *app.App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
-		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
-	}
-
-	handler := sendMessageHandler(a)
-	for _, tc := range []struct {
-		kind gmproto.ConversationType
-		want string
-	}{
-		{gmproto.ConversationType_RCS, "RCS"},
-		{gmproto.ConversationType_SMS, "Text"},
-	} {
-		convType = tc.kind
-		req := mcp.CallToolRequest{}
-		req.Params.Arguments = map[string]any{
-			"phone_number": "+15551230001",
-			"message":      "hello",
-		}
-		result, err := handler(context.Background(), req)
-		if err != nil || result.IsError {
-			t.Fatalf("sendMessage(%v): result=%+v err=%v", tc.kind, result, err)
-		}
-		convo, err := a.Store.GetConversation("sms-proto-1")
-		if err != nil {
-			t.Fatalf("GetConversation: %v", err)
-		}
-		if convo.Name != "sms-proto-1" || convo.LastMessageTS <= 0 {
-			t.Fatalf("unexpected fallback metadata: %+v", convo)
-		}
-		if convo.PhoneProtocol != tc.want || convo.EffectiveDisplayProtocol() != tc.want {
-			t.Fatalf("kind %v -> PhoneProtocol=%q Effective=%q, want %q", tc.kind, convo.PhoneProtocol, convo.EffectiveDisplayProtocol(), tc.want)
-		}
-	}
-}
-
 func TestSendMessageLookupAuthErrorMarksDisconnected(t *testing.T) {
 	a := testApp(t)
 	a.Connected.Store(true)

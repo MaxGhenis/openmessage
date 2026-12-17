@@ -2,16 +2,56 @@ package db
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+)
 
-	"github.com/maxghenis/openmessage/internal/v2keys"
+// Google Messages puts a notice in a chat when the chat starts and each time it
+// switches between SMS/MMS ("Text") and RCS. These are the statuses that say
+// which one it is. End-to-end encryption (E2EE) and business messaging (RBM) are
+// RCS features.
+const (
+	textNoticeStatuses = `'TOMBSTONE_MMS_GROUP_CREATED',
+		'TOMBSTONE_SMS_BROADCAST_CREATED',
+		'TOMBSTONE_ONE_ON_ONE_SMS_CREATED',
+		'TOMBSTONE_SWITCH_TO_GROUP_MMS',
+		'TOMBSTONE_SWITCH_TO_BROADCAST_SMS',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT',
+		'MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_MMS'`
+	rcsNoticeStatuses = `'TOMBSTONE_RCS_GROUP_CREATED',
+		'TOMBSTONE_ONE_ON_ONE_RCS_CREATED',
+		'TOMBSTONE_ENCRYPTED_ONE_ON_ONE_RCS_CREATED',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_RCS',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS',
+		'TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS_INFO',
+		'MESSAGE_STATUS_TOMBSTONE_ENCRYPTED_GROUP_CREATED',
+		'MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE',
+		'MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_RCS',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE',
+		'MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS',
+		'MESSAGE_STATUS_TOMBSTONE_RCS_GROUP_SELF_CREATED',
+		'MESSAGE_STATUS_TOMBSTONE_RBM_INCOMING_CONVERSATION_CREATED'`
+
+	// isProtocolNotice is also the condition of idx_messages_protocol_notice.
+	// SQLite uses that index only while the two match, so a change here needs
+	// the index dropped and created again.
+	isProtocolNotice = `status IN (` + textNoticeStatuses + `, ` + rcsNoticeStatuses + `)`
 )
 
 // conversationColumns is the canonical column list for SELECT queries on conversations.
-const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, phone_protocol, phone_protocol_peer, is_favorite, notification_mode, tab`
+// The newest notice decides display_protocol each time it's read, so it can't
+// depend on the order notices arrived in or go stale when one changes. The
+// stored column only answers for a conversation without a notice.
+const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, COALESCE((
+		SELECT CASE WHEN status IN (` + textNoticeStatuses + `) THEN 'Text' ELSE 'RCS' END
+		FROM messages
+		WHERE messages.conversation_id = conversations.conversation_id AND ` + isProtocolNotice + `
+		ORDER BY timestamp_ms DESC, message_id DESC
+		LIMIT 1
+	), display_protocol) AS display_protocol, is_favorite, notification_mode, tab`
 
 const (
 	NotificationModeAll      = "all"
@@ -56,15 +96,26 @@ func parseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
 	}
-	defer tx.Rollback()
-	if err := upsertConversationExec(tx, c); err != nil {
-		return err
-	}
-	return tx.Commit()
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
+	_, err := s.db.Exec(`
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+			ON CONFLICT(conversation_id) DO UPDATE SET
+				name=excluded.name,
+				is_group=excluded.is_group,
+				participants=excluded.participants,
+				last_message_ts=excluded.last_message_ts,
+				unread_count=excluded.unread_count,
+				source_platform=excluded.source_platform,
+				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
+				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
+				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+	return err
 }
 
 // InsertConversationIfAbsent inserts a legacy conversation only when no row
@@ -75,13 +126,12 @@ func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
-	phoneProtocol, phoneProtocolPeer, _ := prepareConversationPhoneProtocol(c)
 	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
 	res, err := s.db.Exec(`
-		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, phone_protocol, phone_protocol_peer, is_favorite, notification_mode)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 		ON CONFLICT(conversation_id) DO NOTHING
-	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, phoneProtocol, phoneProtocolPeer, c.IsFavorite, notificationMode)
+	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode)
 	if err != nil {
 		return false, err
 	}
@@ -97,11 +147,12 @@ func (s *Store) GetConversation(id string) (*Conversation, error) {
 	err := s.db.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
-		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.PhoneProtocol, &c.PhoneProtocolPeer, &c.IsFavorite, &c.NotificationMode, &c.Tab)
+		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
 	if err != nil {
 		return nil, err
 	}
-	sanitizeConversationProtocol(c)
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	c.NotificationMode = normalizeStoredNotificationMode(c.NotificationMode)
 	return c, nil
 }
 
@@ -127,30 +178,15 @@ func (s *Store) execConversationMetadataUpdate(id, name string, isGroup bool, pa
 	if sourcePlatform == "" {
 		sourcePlatform = "sms"
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	peerKey := ConversationPeerKey(sourcePlatform, isGroup, participants)
-	clearDisplay, err := shouldClearExistingDisplayProtocol(tx, id, peerKey)
-	if err != nil {
-		return err
-	}
-	setClause := "name = ?, is_group = ?, participants = ?, source_platform = ?, " +
-		"display_protocol = CASE WHEN ? THEN '' ELSE display_protocol END, " +
-		"phone_protocol = CASE WHEN ? != '' AND phone_protocol_peer = ? THEN phone_protocol ELSE '' END, " +
-		"phone_protocol_peer = CASE WHEN ? != '' AND phone_protocol_peer = ? THEN phone_protocol_peer ELSE '' END"
-	args := []any{name, isGroup, participants, sourcePlatform, clearDisplay, peerKey, peerKey, peerKey, peerKey}
+	setClause := "name = ?, is_group = ?, participants = ?, source_platform = ?"
+	args := []any{name, isGroup, participants, sourcePlatform}
 	if subjectState != nil {
 		setClause += ", subject_state = ?"
 		args = append(args, *subjectState)
 	}
 	args = append(args, id)
-	if _, err := tx.Exec(`UPDATE conversations SET `+setClause+` WHERE conversation_id = ?`, args...); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.db.Exec(`UPDATE conversations SET `+setClause+` WHERE conversation_id = ?`, args...)
+	return err
 }
 
 // GetConversationSubjectState returns the stored subject provenance marker for a conversation.
@@ -172,11 +208,6 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
-}
-
-type sqlQueryExecer interface {
-	sqlExecer
-	QueryRow(query string, args ...any) *sql.Row
 }
 
 func bumpConversationTimestampExec(exec sqlExecer, id string, ts int64) error {
@@ -481,10 +512,11 @@ func scanConversations(rows interface {
 	var convs []*Conversation
 	for rows.Next() {
 		c := &Conversation{}
-		if err := rows.Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.PhoneProtocol, &c.PhoneProtocolPeer, &c.IsFavorite, &c.NotificationMode, &c.Tab); err != nil {
+		if err := rows.Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab); err != nil {
 			return nil, err
 		}
-		sanitizeConversationProtocol(c)
+		c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+		c.NotificationMode = normalizeStoredNotificationMode(c.NotificationMode)
 		convs = append(convs, c)
 	}
 	return convs, rows.Err()
@@ -495,39 +527,27 @@ func getConversationTx(tx *sql.Tx, id string) (*Conversation, error) {
 	err := tx.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
-	`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.PhoneProtocol, &c.PhoneProtocolPeer, &c.IsFavorite, &c.NotificationMode, &c.Tab)
+	`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
 	}
-	sanitizeConversationProtocol(c)
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	c.NotificationMode = normalizeStoredNotificationMode(c.NotificationMode)
 	return c, nil
 }
 
 func upsertConversationTx(tx *sql.Tx, c *Conversation) error {
-	return upsertConversationExec(tx, c)
-}
-
-func upsertConversationExec(exec sqlQueryExecer, c *Conversation) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
-	phoneProtocol, phoneProtocolPeer, incomingPeer := prepareConversationPhoneProtocol(c)
-	clearDisplay := false
-	if c.DisplayProtocol == "" {
-		var err error
-		clearDisplay, err = shouldClearExistingDisplayProtocol(exec, c.ConversationID, incomingPeer)
-		if err != nil {
-			return err
-		}
-	}
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := exec.Exec(`
-			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, phone_protocol, phone_protocol_peer, is_favorite, notification_mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+	_, err := tx.Exec(`
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET
 				name=excluded.name,
 				is_group=excluded.is_group,
@@ -535,52 +555,19 @@ func upsertConversationExec(exec sqlQueryExecer, c *Conversation) error {
 				last_message_ts=excluded.last_message_ts,
 				unread_count=excluded.unread_count,
 				source_platform=excluded.source_platform,
-				display_protocol=CASE
-					WHEN excluded.display_protocol != '' THEN excluded.display_protocol
-					WHEN ? THEN ''
-					ELSE conversations.display_protocol END,
-				phone_protocol=CASE
-					WHEN excluded.phone_protocol != '' THEN excluded.phone_protocol
-					WHEN ? != '' AND conversations.phone_protocol_peer = ? THEN conversations.phone_protocol
-					ELSE '' END,
-				phone_protocol_peer=CASE
-					WHEN excluded.phone_protocol != '' THEN excluded.phone_protocol_peer
-					WHEN ? != '' AND conversations.phone_protocol_peer = ? THEN conversations.phone_protocol_peer
-					ELSE '' END,
+				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
 				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, phoneProtocol, phoneProtocolPeer, c.IsFavorite, notificationMode, clearDisplay, incomingPeer, incomingPeer, incomingPeer, incomingPeer, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
 	return err
-}
-
-func shouldClearExistingDisplayProtocol(q sqlQueryExecer, id, incomingPeer string) (bool, error) {
-	var sourcePlatform, participants, displayProto, phonePeer string
-	var isGroup bool
-	err := q.QueryRow(
-		`SELECT source_platform, is_group, participants, display_protocol, phone_protocol_peer FROM conversations WHERE conversation_id = ?`,
-		id,
-	).Scan(&sourcePlatform, &isGroup, &participants, &displayProto, &phonePeer)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	if displayProto == "" {
-		return false, nil
-	}
-	if phonePeer != "" {
-		return incomingPeer == "" || phonePeer != incomingPeer, nil
-	}
-	oldPeer := ConversationPeerKey(sourcePlatform, isGroup, participants)
-	return oldPeer != "" && oldPeer != incomingPeer, nil
 }
 
 func mergeConversationRecords(source, target *Conversation, targetID string) *Conversation {
 	if target == nil {
 		merged := *source
 		merged.ConversationID = targetID
-		sanitizeConversationProtocol(&merged)
+		merged.DisplayProtocol = normalizeDisplayProtocol(merged.DisplayProtocol)
+		merged.NotificationMode = normalizeStoredNotificationMode(merged.NotificationMode)
 		return &merged
 	}
 
@@ -602,174 +589,17 @@ func mergeConversationRecords(source, target *Conversation, targetID string) *Co
 	if merged.SourcePlatform == "" {
 		merged.SourcePlatform = source.SourcePlatform
 	}
-	mergedPeer := ConversationPeerKey(merged.SourcePlatform, merged.IsGroup, merged.Participants)
-	sourcePeer := ConversationPeerKey(source.SourcePlatform, source.IsGroup, source.Participants)
-	samePeer := sourcePeer != "" && sourcePeer == mergedPeer
-	if merged.DisplayProtocol == "" && samePeer {
+	if merged.DisplayProtocol == "" {
 		merged.DisplayProtocol = normalizeDisplayProtocol(source.DisplayProtocol)
 	} else {
 		merged.DisplayProtocol = normalizeDisplayProtocol(merged.DisplayProtocol)
-	}
-	if merged.verifiedPhoneProtocol() == "" && source != nil && samePeer {
-		merged.PhoneProtocol = source.PhoneProtocol
-		merged.PhoneProtocolPeer = source.PhoneProtocolPeer
 	}
 	if normalizeStoredNotificationMode(merged.NotificationMode) == NotificationModeAll && normalizeStoredNotificationMode(source.NotificationMode) != NotificationModeAll {
 		merged.NotificationMode = normalizeStoredNotificationMode(source.NotificationMode)
 	} else {
 		merged.NotificationMode = normalizeStoredNotificationMode(merged.NotificationMode)
 	}
-	sanitizeConversationProtocol(&merged)
 	return &merged
-}
-
-// ConversationPeerKey returns a canonical peer-roster key for a Google
-// conversation whose non-self peer roster can be positively identified.
-// Returns "" for non-Google platforms, empty/malformed rosters, or any roster
-// with no identifiable non-self peer (or any unidentifiable peer entry).
-func ConversationPeerKey(sourcePlatform string, isGroup bool, participantsJSON string) string {
-	if p := strings.TrimSpace(strings.ToLower(sourcePlatform)); p != "" && p != "sms" {
-		return ""
-	}
-	raw := strings.TrimSpace(participantsJSON)
-	if raw == "" || raw == "[]" {
-		return ""
-	}
-	var participants []struct {
-		Number    string `json:"number"`
-		IsMe      bool   `json:"is_me"`
-		IsMeCamel bool   `json:"isMe"`
-	}
-	if err := json.Unmarshal([]byte(raw), &participants); err != nil {
-		return ""
-	}
-	candidates := make([]v2keys.RosterPeer, 0, len(participants))
-	for _, p := range participants {
-		isSelf := p.IsMe || p.IsMeCamel
-		key, err := v2keys.IdentityKey("", "sms", p.Number)
-		if err != nil {
-			if isSelf {
-				continue
-			}
-			return ""
-		}
-		candidates = append(candidates, v2keys.RosterPeer{Identity: key, IsSelf: isSelf})
-	}
-	return v2keys.PeerRosterKey(isGroup, v2keys.NonSelfPeers(candidates))
-}
-
-func prepareConversationPhoneProtocol(c *Conversation) (phoneProtocol, phoneProtocolPeer, incomingPeer string) {
-	incomingPeer = ConversationPeerKey(c.SourcePlatform, c.IsGroup, c.Participants)
-	if incomingPeer == "" {
-		return "", "", ""
-	}
-	normalized := normalizeDisplayProtocol(c.PhoneProtocol)
-	if normalized == "" {
-		return "", "", incomingPeer
-	}
-	if c.PhoneProtocolPeer != "" && c.PhoneProtocolPeer != incomingPeer {
-		return "", "", incomingPeer
-	}
-	return normalized, incomingPeer, incomingPeer
-}
-
-func sanitizeConversationProtocol(c *Conversation) {
-	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
-	c.NotificationMode = normalizeStoredNotificationMode(c.NotificationMode)
-	if p := c.verifiedPhoneProtocol(); p != "" {
-		c.PhoneProtocol = p
-		return
-	}
-	if c.PhoneProtocolPeer != "" {
-		c.DisplayProtocol = ""
-	}
-	c.PhoneProtocol = ""
-	c.PhoneProtocolPeer = ""
-}
-
-const (
-	metaPhoneProtocolKey     = "phone_protocol"
-	metaPhoneProtocolPeerKey = "phone_protocol_peer"
-)
-
-func parseMetadataObject(metadataJSON string) (map[string]any, bool) {
-	raw := strings.TrimSpace(metadataJSON)
-	if raw == "" || raw == "{}" {
-		return nil, false
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(raw), &meta); err != nil || meta == nil {
-		return nil, false
-	}
-	return meta, true
-}
-
-// ParsePhoneProtocolMetadata extracts the stored phone protocol and bound peer
-// key from a v2 conversation's metadata_json.
-func ParsePhoneProtocolMetadata(metadataJSON string) (string, string) {
-	meta, ok := parseMetadataObject(metadataJSON)
-	if !ok {
-		return "", ""
-	}
-	proto, _ := meta[metaPhoneProtocolKey].(string)
-	peer, _ := meta[metaPhoneProtocolPeerKey].(string)
-	proto = normalizeDisplayProtocol(proto)
-	if proto == "" || peer == "" {
-		return "", ""
-	}
-	return proto, peer
-}
-
-// HasPhoneProtocolMetadata reports whether metadataJSON carries either phone
-// protocol key (even if invalid or unbound).
-func HasPhoneProtocolMetadata(metadataJSON string) bool {
-	meta, ok := parseMetadataObject(metadataJSON)
-	if !ok {
-		return false
-	}
-	_, hasProto := meta[metaPhoneProtocolKey]
-	_, hasPeer := meta[metaPhoneProtocolPeerKey]
-	return hasProto || hasPeer
-}
-
-// SetPhoneProtocolMetadata updates or clears the phone protocol keys inside a
-// v2 conversation's metadata_json without disturbing unrelated metadata keys.
-func SetPhoneProtocolMetadata(metadataJSON, protocol, peer string) string {
-	protocol = normalizeDisplayProtocol(protocol)
-	if protocol == "" || peer == "" {
-		protocol = ""
-		peer = ""
-	}
-	meta, ok := parseMetadataObject(metadataJSON)
-	if protocol == "" {
-		if !ok {
-			if strings.TrimSpace(metadataJSON) == "" {
-				return "{}"
-			}
-			return metadataJSON
-		}
-		_, hasProto := meta[metaPhoneProtocolKey]
-		_, hasPeer := meta[metaPhoneProtocolPeerKey]
-		if !hasProto && !hasPeer {
-			return metadataJSON
-		}
-		delete(meta, metaPhoneProtocolKey)
-		delete(meta, metaPhoneProtocolPeerKey)
-	} else {
-		if meta == nil {
-			meta = map[string]any{}
-		}
-		meta[metaPhoneProtocolKey] = protocol
-		meta[metaPhoneProtocolPeerKey] = peer
-	}
-	if len(meta) == 0 {
-		return "{}"
-	}
-	encoded, err := json.Marshal(meta)
-	if err != nil {
-		return metadataJSON
-	}
-	return string(encoded)
 }
 
 func maybeNotificationModeArg(hasMode bool, mode string) string {
@@ -794,16 +624,8 @@ func maybeNotificationModeArg(hasMode bool, mode string) string {
 // Live-transport handlers that compute unread deltas themselves (WhatsApp,
 // Signal) should keep using UpsertConversation directly.
 func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	existing, err := getConversationTx(tx, c.ConversationID)
-	if err != nil {
-		return err
-	}
-	if existing != nil {
+	existing, err := s.GetConversation(c.ConversationID)
+	if err == nil && existing != nil {
 		snapshotTS := c.LastMessageTS
 		if snapshotTS < existing.LastMessageTS {
 			c.LastMessageTS = existing.LastMessageTS
@@ -812,8 +634,5 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 			c.UnreadCount = 0
 		}
 	}
-	if err := upsertConversationExec(tx, c); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.UpsertConversation(c)
 }

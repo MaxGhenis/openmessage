@@ -48,6 +48,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		},
 		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},

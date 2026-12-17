@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -52,47 +51,12 @@ type Conversation struct {
 	UnreadCount        int
 	SourcePlatform     string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
 	DisplayProtocol    string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
-	PhoneProtocol      string `json:"-"`                          // last known Google conversation type, bound to PhoneProtocolPeer
-	PhoneProtocolPeer  string `json:"-"`                          // canonical peer roster key when PhoneProtocol was recorded
 	LastMessagePreview string `json:"last_message_preview,omitempty"`
 	UnifiedID          string `json:"unified_id,omitempty"`
 	UnifiedName        string `json:"unified_name,omitempty"`
 	IsFavorite         bool   `json:"is_favorite,omitempty"`
 	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
 	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
-}
-
-// EffectiveDisplayProtocol prefers the phone's report while its bound peer
-// identity still matches the conversation's positively identified roster,
-// falling back to the message-status hint only when no conflicting peer binding
-// exists.
-func (c Conversation) EffectiveDisplayProtocol() string {
-	if p := c.verifiedPhoneProtocol(); p != "" {
-		return p
-	}
-	if c.PhoneProtocolPeer != "" {
-		return ""
-	}
-	return c.DisplayProtocol
-}
-
-func (c Conversation) verifiedPhoneProtocol() string {
-	p := normalizeDisplayProtocol(c.PhoneProtocol)
-	if p == "" || c.PhoneProtocolPeer == "" {
-		return ""
-	}
-	peer := ConversationPeerKey(c.SourcePlatform, c.IsGroup, c.Participants)
-	if peer == "" || c.PhoneProtocolPeer != peer {
-		return ""
-	}
-	return p
-}
-
-// MarshalJSON replaces the hint only on the copy being sent to the client.
-func (c Conversation) MarshalJSON() ([]byte, error) {
-	type raw Conversation
-	c.DisplayProtocol = c.EffectiveDisplayProtocol()
-	return json.Marshal(raw(c))
 }
 
 type Message struct {
@@ -179,7 +143,7 @@ type Draft struct {
 const defaultBusyTimeoutMS = 5000
 
 func New(dsn string) (*Store, error) {
-	db, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
+	db, err := sql.Open("sqlite", withStoreSettings(withJournalSizeLimit(withImmediateWriteTransactions(dsn))))
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -192,25 +156,6 @@ func New(dsn string) (*Store, error) {
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set WAL mode: %w", err)
-	}
-	if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("enable foreign keys: %w", err)
-	}
-	// The daemon (serve) and one-shot CLI commands (read/status/send/import)
-	// open the same DB concurrently. Without a busy timeout, a second writer
-	// gets an immediate SQLITE_BUSY and the write is lost; wait-and-retry
-	// instead so concurrent writes serialize rather than drop.
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set busy timeout: %w", err)
-	}
-	// NORMAL is the recommended durability level under WAL: safe across app
-	// crashes (only an OS crash/power loss can lose the last transaction) and
-	// markedly faster on the write-heavy live-sync path.
-	if _, err := db.Exec("PRAGMA synchronous=NORMAL"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
 	openedFile := mainDatabaseFile(db)
 	openedPath := openedFile
@@ -237,22 +182,14 @@ func New(dsn string) (*Store, error) {
 // never created.
 func OpenMaintenance(path string) (*Store, error) {
 	dsn := sqliteMaintenanceDSN(path)
-	database, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
+	database, err := sql.Open("sqlite", withStoreSettings(withJournalSizeLimit(withImmediateWriteTransactions(dsn))))
 	if err != nil {
 		return nil, fmt.Errorf("open db for maintenance: %w", err)
 	}
 	database.SetMaxOpenConns(1)
-	if _, err := database.Exec("PRAGMA foreign_keys=ON"); err != nil {
+	if err := database.Ping(); err != nil {
 		database.Close()
-		return nil, fmt.Errorf("enable foreign keys: %w", err)
-	}
-	if _, err := database.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
-		database.Close()
-		return nil, fmt.Errorf("set busy timeout: %w", err)
-	}
-	if _, err := database.Exec("PRAGMA synchronous=NORMAL"); err != nil {
-		database.Close()
-		return nil, fmt.Errorf("set synchronous mode: %w", err)
+		return nil, fmt.Errorf("open db for maintenance: %w", err)
 	}
 	openedFile := mainDatabaseFile(database)
 	if openedFile == "" {
@@ -345,6 +282,30 @@ func withJournalSizeLimit(dsn string) string {
 		return dsn
 	}
 	return withDSNOption(dsn, fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimitBytes))
+}
+
+// withStoreSettings sets the store's other per-connection pragmas through the
+// DSN, for the same reason. The driver drops a connection whose query timed
+// out, and the one that replaces it needs these just as much.
+func withStoreSettings(dsn string) string {
+	if dsn == "" {
+		return dsn
+	}
+	for _, pragma := range []string{
+		// The daemon (serve) and one-shot CLI commands (read/status/send/import)
+		// open the same DB concurrently. Without a busy timeout, a second writer
+		// gets an immediate SQLITE_BUSY and the write is lost; wait-and-retry
+		// instead so concurrent writes serialize rather than drop.
+		fmt.Sprintf("busy_timeout(%d)", defaultBusyTimeoutMS),
+		"foreign_keys(ON)",
+		// NORMAL is the recommended durability level under WAL: safe across app
+		// crashes (only an OS crash/power loss can lose the last transaction) and
+		// markedly faster on the write-heavy live-sync path.
+		"synchronous(NORMAL)",
+	} {
+		dsn = withDSNOption(dsn, "_pragma="+pragma)
+	}
+	return dsn
 }
 
 func hasQueryParam(dsn, key string) bool {
@@ -680,14 +641,6 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	for _, col := range []string{
-		"ALTER TABLE conversations ADD COLUMN phone_protocol TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE conversations ADD COLUMN phone_protocol_peer TEXT NOT NULL DEFAULT ''",
-	} {
-		if _, err := s.db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
-			return fmt.Errorf("migrate conversations protocol column: %w", err)
-		}
-	}
 	// Migrate existing DBs: add columns if missing (ignore errors if they already exist)
 	for _, col := range []string{
 		"ALTER TABLE messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0",
@@ -703,6 +656,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN signal_edit_times TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
@@ -724,6 +678,10 @@ func (s *Store) migrate() error {
 			s.db.Exec(col) // ignore "duplicate column" errors
 		}
 	}
+	// Storing a Signal edit needs this, so don't open without it.
+	if _, err := s.db.Exec(`SELECT signal_edit_times FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add the Signal edit times column: %w", err)
+	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
 	}
@@ -744,6 +702,10 @@ func (s *Store) migrate() error {
 	// so its check on every open scans this index instead of sorting every
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
+	// Finds an edited message by the time of one of its edits.
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_edits ON messages(conversation_id) WHERE signal_edit_times != ''`)
+	// Finds the newest protocol notice in each conversation for conversationColumns.
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 	if hadAliasesTable {
 		var echoedIdxSQL string

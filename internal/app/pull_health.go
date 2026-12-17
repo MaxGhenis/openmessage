@@ -147,12 +147,18 @@ func classifyGooglePull(count int, err error) GooglePullOutcome {
 	}
 }
 
-// recordGoogleListPull records a ListConversations pull. Only first pages of
-// INBOX count toward the health signal: other folders and later pages can be
-// empty legitimately. clientToken identifies the client generation that made
-// the pull; results from a retired client are dropped.
+// recordGoogleListPull records a ListConversations pull, and whether the phone
+// calls each conversation RCS or Text. Only first pages of INBOX count toward
+// the health signal: other folders and later pages can be empty legitimately.
+// clientToken identifies the client generation that made the pull; results from
+// a retired client are dropped.
 func (a *App) recordGoogleListPull(clientToken any, trigger string, folder gmproto.ListConversationsRequest_Folder, firstPage bool, resp *gmproto.ListConversationsResponse, err error) {
 	counted := firstPage && folder == gmproto.ListConversationsRequest_INBOX
+	if clientToken == nil || a.backfillClientStillCurrent(clientToken) {
+		for _, conv := range resp.GetConversations() {
+			a.PhoneProtocols.Note(conv)
+		}
+	}
 	a.recordGooglePull(clientToken, trigger, folder.String(), len(resp.GetConversations()), err, counted)
 }
 

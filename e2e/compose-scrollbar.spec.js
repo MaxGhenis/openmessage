@@ -6,6 +6,11 @@ test.use({
   viewport: { width: 1280, height: 800 },
 });
 
+// The window widths below were picked for a 336px sidebar.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('openmessage:sidebar-width', '336'));
+});
+
 async function waitAnimationFrames(page, count = 2) {
   await page.evaluate(n => new Promise(resolve => {
     const step = remaining => (remaining <= 0 ? resolve() : requestAnimationFrame(() => step(remaining - 1)));

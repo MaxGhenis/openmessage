@@ -52,7 +52,6 @@ type ConversationEvent struct {
 	Title                string
 	Participants         []Participant
 	RemoteRevision       string
-	PhoneProtocol        string
 
 	// Optional merge controls (zero value preserves full-snapshot replacement):
 	// UpdateOnlyIfExists skips minting a conversation when absent in v2,

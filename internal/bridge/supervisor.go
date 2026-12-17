@@ -926,27 +926,24 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	l.clearTimer()
 
 	if timedOut {
-		if result.err != nil {
-			failure := classifyFailure(result.err, "probe", "probe_failed")
-			switch failure.Class {
-			case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
-				l.retireCurrent()
-				l.routeFailure(failure)
-				return
-			}
-		}
-		l.retireCurrent()
-		l.routeFailure(OpError{
+		failure := OpError{
 			Class:       FailureTransient,
 			Operation:   "probe",
 			Fingerprint: "probe_timeout",
 			Cause:       errors.New("liveness probe deadline exceeded"),
-		})
+		}
+		if result.err != nil {
+			classified := classifyFailure(result.err, "probe", "probe_failed")
+			switch classified.Class {
+			case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
+				failure = classified
+			}
+		}
+		l.retireAndRouteProbeFailure(failure)
 		return
 	}
 	if result.err != nil {
-		l.retireCurrent()
-		l.routeFailure(classifyFailure(result.err, "probe", "probe_failed"))
+		l.retireAndRouteProbeFailure(classifyFailure(result.err, "probe", "probe_failed"))
 		return
 	}
 	if l.run == nil || l.snapshot.State != StateDegraded {
@@ -1493,6 +1490,27 @@ func (l *supervisorLoop) retireCurrent() error {
 	l.probeFailure = nil
 	l.probeTimedOut = false
 	return l.retireCurrentPreservingProbe()
+}
+
+// retireAndRouteProbeFailure retires the active generation and lets a
+// concurrent server logout (FailureReauthRequired) override a probe failure
+// (such as 401 or probe timeout).
+func (l *supervisorLoop) retireAndRouteProbeFailure(probeFailure OpError) {
+	done := l.done
+	_ = l.retireCurrent()
+	if done != nil {
+		select {
+		case runErr, ok := <-done:
+			if ok && runErr != nil && !errors.Is(runErr, context.Canceled) {
+				runFailure := classifyFailure(runErr, "run", "run_completed")
+				if runFailure.Class == FailureReauthRequired {
+					probeFailure = runFailure
+				}
+			}
+		default:
+		}
+	}
+	l.routeFailure(probeFailure)
 }
 
 func (l *supervisorLoop) retireCurrentPreservingProbe() error {

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
-	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -100,6 +99,8 @@ type googleReactionSnapshot struct {
 	entries        []sqlite.ReactionSnapshotEntry
 }
 
+const defaultWorkerRetryInterval = 30 * time.Second
+
 // Worker drains durable inbox records and applies normalized events without
 // touching the legacy store.
 type Worker struct {
@@ -119,6 +120,9 @@ type Worker struct {
 
 	changeMu sync.Mutex
 	changed  chan struct{}
+
+	// retryEvery is how often Run looks for frames left unprocessed.
+	retryEvery time.Duration
 
 	// fault lets tests inject a storage failure at a named point between two
 	// of a frame's commits (see faultAt). Nil outside tests.
@@ -201,6 +205,8 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 		decoders:  decoders,
 		work:      make(chan workItem, config.QueueCapacity),
 		changed:   make(chan struct{}),
+
+		retryEvery: defaultWorkerRetryInterval,
 	}, nil
 }
 
@@ -230,11 +236,18 @@ func (w *Worker) Run(ctx context.Context) error {
 		close(stop)
 	}()
 
+	// A frame can outlast its retries while the database is busy and stay
+	// unprocessed. Only a new frame, Sync or a restart would drain it again.
+	retry := time.NewTicker(w.retryEvery)
+	defer retry.Stop()
+
 	w.drain(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-retry.C:
+			w.retryDrain(ctx)
 		case item := <-w.work:
 			if item.sync != nil {
 				err := w.drainWithError(ctx)
@@ -256,6 +269,16 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.drain(ctx)
 		}
 	}
+}
+
+// retryDrain looks for frames left unprocessed, unless work is queued. Every
+// queued item drains anyway, and a queued replay of an older frame must be
+// handled before a drain applies a newer one, such as a later edit.
+func (w *Worker) retryDrain(ctx context.Context) {
+	if len(w.work) > 0 {
+		return
+	}
+	w.drain(ctx)
 }
 
 // Running reports whether Run is currently active.
@@ -666,14 +689,6 @@ func (w *Worker) applyEvents(
 				if created {
 					w.counters.account(accountID).historyConversations.Add(1)
 					changed = true
-				} else if platform == bridge.PlatformGoogle && event.Conversation.PhoneProtocol != "" {
-					updated, syncErr := w.fillHistoryPhoneProtocol(accountID, *event.Conversation)
-					if syncErr != nil {
-						return false, syncErr
-					}
-					if updated {
-						changed = true
-					}
 				}
 			case isTransientDBError(err):
 				return false, err
@@ -1216,147 +1231,7 @@ func (w *Worker) refreshConversation(
 			}
 		}
 	}
-	if platform == bridge.PlatformGoogle && (event.PhoneProtocol != "" || db.HasPhoneProtocolMetadata(conversation.MetadataJSON)) {
-		var err error
-		conversation, err = w.syncGooglePhoneProtocol(accountID, conversation, event.PhoneProtocol)
-		if err != nil {
-			return sqlite.Conversation{}, err
-		}
-	}
 	return conversation, nil
-}
-
-func (w *Worker) syncGooglePhoneProtocol(
-	accountID string,
-	conversation sqlite.Conversation,
-	incomingProtocol string,
-) (sqlite.Conversation, error) {
-	peers, err := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
-	if err != nil {
-		return sqlite.Conversation{}, err
-	}
-	peerKey := peerRosterKey(conversation.Kind == sqlite.ConversationKindGroup, peers)
-	curProto, curPeer := db.ParsePhoneProtocolMetadata(conversation.MetadataJSON)
-	nextProto, nextPeer := "", ""
-	if peerKey != "" {
-		if incomingProtocol != "" {
-			nextProto, nextPeer = incomingProtocol, peerKey
-		} else if curProto != "" && curPeer == peerKey {
-			nextProto, nextPeer = curProto, curPeer
-		}
-	}
-	nextMeta := db.SetPhoneProtocolMetadata(conversation.MetadataJSON, nextProto, nextPeer)
-	if nextMeta == conversation.MetadataJSON {
-		return conversation, nil
-	}
-	conversation.MetadataJSON = nextMeta
-	if err := w.store.UpsertOwnedConversation(conversation); err != nil {
-		return sqlite.Conversation{}, err
-	}
-	return conversation, nil
-}
-
-func (w *Worker) fillHistoryPhoneProtocol(accountID string, event bridge.ConversationEvent) (bool, error) {
-	bound, _, err := w.existingConversation(accountID, bridge.PlatformGoogle, event.RemoteConversationID)
-	if err != nil {
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	peers, err := w.store.ListConversationPeerIdentities(accountID, bound.ConversationID)
-	if err != nil {
-		return false, err
-	}
-	boundKey := peerRosterKey(bound.Kind == sqlite.ConversationKindGroup, peers)
-	if boundKey == "" {
-		return false, nil
-	}
-	resolved, ok, err := w.resolveNonSelfEventPeers(accountID, bridge.PlatformGoogle, event.Participants, true)
-	if err != nil || !ok {
-		return false, err
-	}
-	keys := make([]v2keys.Identity, 0, len(resolved))
-	for _, peer := range resolved {
-		keys = append(keys, peer.key)
-	}
-	if v2keys.PeerRosterKey(event.Kind == string(sqlite.ConversationKindGroup), keys) != boundKey {
-		return false, nil
-	}
-	if curProto, curPeer := db.ParsePhoneProtocolMetadata(bound.MetadataJSON); curProto != "" && curPeer == boundKey {
-		return false, nil
-	}
-	nextMeta := db.SetPhoneProtocolMetadata(bound.MetadataJSON, event.PhoneProtocol, boundKey)
-	if nextMeta == bound.MetadataJSON {
-		return false, nil
-	}
-	bound.MetadataJSON = nextMeta
-	if err := w.store.UpsertOwnedConversation(bound); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-type resolvedEventPeer struct {
-	key        v2keys.Identity
-	identityID string
-}
-
-func (w *Worker) resolveNonSelfEventPeers(
-	accountID string,
-	platform bridge.Platform,
-	participants []bridge.Participant,
-	strict bool,
-) ([]resolvedEventPeer, bool, error) {
-	candidates := make([]v2keys.RosterPeer, 0, len(participants))
-	for _, participant := range participants {
-		raw := identityRaw(participant.Identity)
-		if !strict && raw == "" {
-			continue
-		}
-		key, err := v2keys.IdentityKey(accountID, string(platform), raw)
-		if err != nil {
-			if participant.Identity.IsSelf {
-				continue
-			}
-			if strict {
-				return nil, false, nil
-			}
-			return nil, false, err
-		}
-		candidates = append(candidates, v2keys.RosterPeer{
-			Identity: key,
-			IsSelf:   participant.Identity.IsSelf,
-		})
-	}
-	nonSelf := v2keys.NonSelfPeers(candidates)
-	resolved := make([]resolvedEventPeer, 0, len(nonSelf))
-	for _, key := range nonSelf {
-		identityID := v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical)
-		identity, err := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
-		switch {
-		case err == nil:
-			if identity.IsSelf {
-				continue
-			}
-			identityID = identity.IdentityID
-		case !errors.Is(err, sqlite.ErrNotFound):
-			return nil, false, err
-		}
-		resolved = append(resolved, resolvedEventPeer{key: key, identityID: identityID})
-	}
-	return resolved, true, nil
-}
-
-func peerRosterKey(isGroup bool, peers []sqlite.Identity) string {
-	keys := make([]v2keys.Identity, 0, len(peers))
-	for _, peer := range peers {
-		keys = append(keys, v2keys.Identity{
-			Kind:      string(peer.Kind),
-			Canonical: peer.CanonicalValue,
-		})
-	}
-	return v2keys.PeerRosterKey(isGroup, keys)
 }
 
 const waSubjectProvenanceKey = "wa_subject_provenance"
@@ -1573,15 +1448,9 @@ func (w *Worker) applyHistoryConversation(
 	for _, participant := range event.Participants {
 		raw := identityRaw(participant.Identity)
 		if raw == "" {
-			if !participant.Identity.IsSelf {
-				event.PhoneProtocol = ""
-			}
 			continue
 		}
 		if _, err := v2keys.IdentityKey(accountID, string(platform), raw); err != nil {
-			if !participant.Identity.IsSelf {
-				event.PhoneProtocol = ""
-			}
 			continue
 		}
 		usable = append(usable, participant)
@@ -1661,13 +1530,32 @@ func (w *Worker) historySnapshotContradicts(
 	if kind != bound.Kind {
 		return true, nil
 	}
-	resolved, _, err := w.resolveNonSelfEventPeers(accountID, platform, event.Participants, false)
-	if err != nil {
-		return false, err
-	}
-	eventPeers := make([]sqlite.Identity, 0, len(resolved))
-	for _, peer := range resolved {
-		eventPeers = append(eventPeers, sqlite.Identity{IdentityID: peer.identityID})
+	eventPeers := make([]sqlite.Identity, 0, len(event.Participants))
+	seen := make(map[string]struct{}, len(event.Participants))
+	for _, participant := range event.Participants {
+		if participant.Identity.IsSelf || identityRaw(participant.Identity) == "" {
+			continue
+		}
+		key, err := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
+		if err != nil {
+			return false, err
+		}
+		identityID := v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical)
+		identity, err := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
+		switch {
+		case err == nil:
+			if identity.IsSelf {
+				continue
+			}
+			identityID = identity.IdentityID
+		case !errors.Is(err, sqlite.ErrNotFound):
+			return false, err
+		}
+		if _, duplicate := seen[identityID]; duplicate {
+			continue
+		}
+		seen[identityID] = struct{}{}
+		eventPeers = append(eventPeers, sqlite.Identity{IdentityID: identityID})
 	}
 	if len(eventPeers) == 0 {
 		return false, nil

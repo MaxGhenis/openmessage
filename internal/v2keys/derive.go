@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -121,76 +120,4 @@ func SignalReceivedSourceID(conversationID, source string, receivedAt int64) str
 // local Signal message.
 func SignalLocalAlias(conversationID string, timestamp int64) string {
 	return "local:" + SignalIncomingSourceID(conversationID, "me", timestamp)
-}
-
-// RosterPeer pairs a keyed identity with whether it belongs to the local
-// account.
-type RosterPeer struct {
-	Identity Identity
-	IsSelf   bool
-}
-
-// NonSelfPeers folds duplicate canonical identities with OR semantics for
-// IsSelf (matching Google snapshots that list self both flagged and unflagged)
-// and returns the unique non-self identities in encounter order.
-func NonSelfPeers(peers []RosterPeer) []Identity {
-	byKey := make(map[string]RosterPeer, len(peers))
-	order := make([]string, 0, len(peers))
-	for _, p := range peers {
-		natural := p.Identity.Kind + "\x1f" + p.Identity.Canonical
-		if existing, ok := byKey[natural]; ok {
-			existing.IsSelf = existing.IsSelf || p.IsSelf
-			byKey[natural] = existing
-			continue
-		}
-		byKey[natural] = p
-		order = append(order, natural)
-	}
-	out := make([]Identity, 0, len(order))
-	for _, natural := range order {
-		if entry := byKey[natural]; !entry.IsSelf {
-			out = append(out, entry.Identity)
-		}
-	}
-	return out
-}
-
-// PeerRosterKey builds a canonical key for a positively identified non-self
-// peer roster, returning "" when any peer lacks a usable address or when a
-// direct roster does not name a single distinct peer.
-func PeerRosterKey(isGroup bool, identities []Identity) string {
-	if len(identities) == 0 {
-		return ""
-	}
-	peers := make([]string, 0, len(identities))
-	for _, id := range identities {
-		if id.Kind == "" || id.Kind == "legacy_participant" || !hasAlphanumeric(id.Canonical) {
-			return ""
-		}
-		peers = append(peers, id.Kind+":"+id.Canonical)
-	}
-	sort.Strings(peers)
-	deduped := peers[:0]
-	for _, peer := range peers {
-		if len(deduped) == 0 || deduped[len(deduped)-1] != peer {
-			deduped = append(deduped, peer)
-		}
-	}
-	if !isGroup && len(deduped) != 1 {
-		return ""
-	}
-	prefix := "direct:"
-	if isGroup {
-		prefix = "group:"
-	}
-	return prefix + strings.Join(deduped, ",")
-}
-
-func hasAlphanumeric(value string) bool {
-	for _, r := range value {
-		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			return true
-		}
-	}
-	return false
 }
