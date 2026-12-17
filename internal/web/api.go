@@ -133,6 +133,7 @@ type APIOptions struct {
 	IdentityName                        string
 	IsConnected                         StatusChecker
 	GoogleStatus                        func() any
+	GooglePhoneProtocol                 func(*db.Conversation) string
 	RecordGoogleSend                    func(success bool) // tracks Google send outcomes for stuck-session detection
 	RecordGoogleSendError               func(error)        // tracks auth/dead-session send errors for needs_repair
 	GooglePhoneResponding               func() bool
@@ -1058,6 +1059,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation previews: "+err.Error(), 500)
 			return
 		}
+		for _, conv := range convos {
+			opts.setPhoneProtocol(conv)
+		}
 		writeJSON(w, convos)
 	})
 
@@ -1720,7 +1724,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			logger.Warn().Err(err).Msg("conversation metadata search failed; serving message hits only")
 			convos = nil
 		}
-		results := mergeSearchResults(reads, identityStore, msgs, convos, limit)
+		results := mergeSearchResults(reads, identityStore, opts.setPhoneProtocol, msgs, convos, limit)
 		writeJSON(w, results)
 	})
 
@@ -3804,7 +3808,20 @@ func splitHostPortDefault(hostport, defaultPort string) (string, string, bool) {
 	return u.Hostname(), port, true
 }
 
-func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
+// setPhoneProtocol labels a conversation that has no label with what the phone
+// reports. A label from the chat's newest protocol notice stays: Google adds a
+// notice each time a chat switches between RCS and Text, so the notice can be
+// newer than the last report this process saw.
+func (opts APIOptions) setPhoneProtocol(conv *db.Conversation) {
+	if opts.GooglePhoneProtocol == nil || conv.DisplayProtocol != "" {
+		return
+	}
+	if label := opts.GooglePhoneProtocol(conv); label != "" {
+		conv.DisplayProtocol = label
+	}
+}
+
+func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, setPhoneProtocol func(*db.Conversation), msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
 	results := make([]SearchResult, 0, limit)
 	seen := make(map[string]struct{}, limit)
 	var identityIndex map[string]unifiedConversationIdentity
@@ -3825,6 +3842,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err != nil || conv == nil {
 			continue
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, msg.TimestampMS, searchPreviewForMessage(msg), identityIndex))
 	}
 
@@ -3837,6 +3855,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err == nil && len(msgs) > 0 {
 			preview = searchPreviewForMessage(msgs[0])
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, conv.LastMessageTS, preview, identityIndex))
 	}
 
@@ -4654,24 +4673,7 @@ func normalizeInternationalNumber(raw string) (string, error) {
 // canonicalGoogleE164 validates an international E.164 number (7-15 digits
 // after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
 func canonicalGoogleE164(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 // canonicalGoogleSeedNumber accepts unambiguous canonical Google wire
