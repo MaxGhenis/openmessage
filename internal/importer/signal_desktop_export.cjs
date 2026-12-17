@@ -227,6 +227,12 @@ function main() {
       ORDER BY c.active_at DESC, c.id ASC
     `).all();
 
+    const messageColumns = new Set(db.prepare('PRAGMA table_info(messages)').all().map((col) => col.name));
+    const hasServerTimestamp = messageColumns.has('serverTimestamp');
+    const serverTimestampExpr = hasServerTimestamp
+      ? "CASE WHEN typeof(m.serverTimestamp) IN ('integer','real') THEN CAST(m.serverTimestamp AS INTEGER) ELSE 0 END"
+      : '0';
+
     // Desktop encrypts newer attachments on disk and keeps the key in localKey.
     const attachmentColumns = new Set(db.pragma('table_info(message_attachments)').map((col) => col.name));
     const encryptedExpr = attachmentColumns.has('localKey') ? 'COALESCE(length(ma.localKey), 0) > 0' : '0';
@@ -239,6 +245,7 @@ function main() {
         COALESCE(m.body, '') AS body,
         CASE WHEN typeof(m.sent_at) IN ('integer','real') THEN CAST(m.sent_at AS INTEGER) ELSE 0 END AS sent_at,
         CASE WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END AS received_at,
+        ${serverTimestampExpr} AS server_timestamp,
         -- Signal declares this column STRING, so SQLite keeps '+15551234567' as a number.
         CASE WHEN typeof(m.source) = 'integer' THEN '+' || m.source ELSE COALESCE(m.source, '') END AS source,
         COALESCE(m.sourceServiceId, '') AS source_service_id,
@@ -312,7 +319,15 @@ function main() {
             `
         ).all();
 
-    return { conversations, messages };
+    const maxServerTSRow = hasServerTimestamp
+      ? db.prepare(`
+          SELECT COALESCE(MAX(CASE WHEN typeof(serverTimestamp) IN ('integer','real') THEN CAST(serverTimestamp AS INTEGER) ELSE 0 END), 0) AS max_server_timestamp
+          FROM messages
+        `).get()
+      : null;
+    const max_server_timestamp = maxServerTSRow ? maxServerTSRow.max_server_timestamp : 0;
+
+    return { conversations, messages, max_server_timestamp };
   } finally {
     db.close();
   }
