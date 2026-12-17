@@ -54,6 +54,7 @@ test('a conversation never opens with the label of the one before it', async ({ 
   await row(page, 'Ann Lee').click();
   await expect(page.locator('#messages-area')).toContainText('Hello from ann');
   await expectLabel('Ann Lee', 'RCS');
+  await expect(row(page, 'Bob Ray').locator('.platform-chip').first()).toHaveText('SMS');
 
   for (const [id, name, label] of [['bob', 'Bob Ray', 'SMS'], ['cy', 'Cy Fox', 'RCS']]) {
     await row(page, name).click();
@@ -75,6 +76,58 @@ test('an open conversation follows its label in the list, not the notices in its
   app.conversations = person('RCS');
   app.notices.di = 'Text';
   await refreshList(request);
+  await expect(headerSource(page)).toHaveText('RCS');
+  await expect(page.locator('#chat-header-avatar .platform-chip')).toHaveText('RCS');
+});
+
+test('the header avatar follows the active tab when a list refresh finishes during search', async ({ page, request }) => {
+  const person = label => [
+    conversation('eli-google', 'Eli Wu', '+14155550109', label),
+    conversation('eli-wa', 'Eli Wu', '+14155550109', '', { source_platform: 'whatsapp' }),
+  ];
+  const app = { conversations: person('RCS') };
+  await serve(page, app);
+  await row(page, 'Eli Wu').click();
+  await expect(page.locator('#messages-area')).toContainText('Hello from eli-google');
+  const activeTab = tab(page, 'eli-google');
+  const markers = page.locator('#chat-header-avatar .platform-chip');
+  await expect(activeTab).toHaveClass(/active/);
+  await expect(activeTab).toContainText('RCS');
+  await expect(markers).toHaveText(['RCS', 'WhatsApp']);
+
+  // Search defers new list requests, so start it while the response is in flight.
+  const search = page.locator('#search-input');
+  await page.route(/\/api\/conversations\?/, async route => {
+    await search.fill('Eli');
+    await route.fallback();
+  }, { times: 1 });
+  app.conversations = person('Text');
+  await refreshList(request);
+  await expect(search).toHaveValue('Eli');
+  await expect(activeTab).toContainText('SMS');
+  await expect(markers).toHaveText(['SMS', 'WhatsApp']);
+});
+
+test('Open thread uses the group label refreshed while its menu was open', async ({ page, request }) => {
+  const conversations = label => [
+    conversation('ann', 'Ann Lee', '+14155550101', 'Text'),
+    conversation('team', 'Team Chat', '+14155550111', label, { IsGroup: true }),
+  ];
+  const app = { conversations: conversations('Text') };
+  await serve(page, app);
+  await row(page, 'Ann Lee').click();
+  await expect(page.locator('#messages-area')).toContainText('Hello from ann');
+  const group = row(page, 'Team Chat');
+  await expect(group.locator('.platform-chip')).toHaveText('SMS');
+  await group.click({ button: 'right' });
+  const openThread = page.locator('#context-menu [data-action="open-thread"]');
+  await expect(openThread).toBeVisible();
+
+  app.conversations = conversations('RCS');
+  await refreshList(request);
+  await expect(group.locator('.platform-chip')).toHaveText('RCS');
+  await openThread.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Team Chat');
   await expect(headerSource(page)).toHaveText('RCS');
 });
 
@@ -118,7 +171,7 @@ test('a conversation opened from New Message takes its label from the list', asy
   await page.locator('#new-msg-phone').fill('+14155550110');
   const route = page.locator('#new-msg-routes .route-switch-btn');
   await expect(route.locator('.platform-chip')).toHaveText('SMS');
-  // The list learns the label while the dialog still holds the conversation without one.
+  // The list learns the label while the dialog is open.
   app.conversations = person('RCS');
   await refreshList(request);
   await expect(row(page, 'Gil Roe').locator('.platform-chip').first()).toHaveText('RCS');
@@ -127,17 +180,41 @@ test('a conversation opened from New Message takes its label from the list', asy
   await expect(headerSource(page)).toHaveText('RCS');
 });
 
-test('a read-only conversation names the route to reply on by its label', async ({ page }) => {
+test('New Message updates an existing route from RCS to SMS without further input', async ({ page, request }) => {
+  const person = label => [conversation('gil', 'Gil Roe', '+14155550110', label)];
+  const app = { conversations: person('RCS') };
+  await serve(page, app);
+  await expect(row(page, 'Gil Roe')).toBeVisible();
+  await page.locator('#new-msg-btn').click();
+  await page.locator('#new-msg-phone').fill('+14155550110');
+  const chip = page.locator('#new-msg-routes .platform-chip');
+  await expect(chip).toHaveText('RCS');
+  app.conversations = person('Text');
+  await refreshList(request);
+  await expect(chip).toHaveText('SMS');
+  await expect(chip).toBeVisible();
+});
+
+test('a read-only conversation names the route to reply on by its label', async ({ page, request }) => {
   const person = { unified_id: 'person-fay' };
   await page.route(/\/api\/drafts\?conversation_id=fay-chat/, route => route.fulfill({ json: [
     { DraftID: 'fay-draft', ConversationID: 'fay-chat', Body: 'A draft', CreatedAt: at },
   ] }));
-  await serve(page, { conversations: [
-    conversation('fay-google', 'Fay Hall', '+14155550107', 'RCS', person),
+  const routes = label => [
+    conversation('fay-google', 'Fay Hall', '+14155550107', label, person),
     conversation('fay-chat', 'Fay Hall', '+14155550107', '', { ...person, source_platform: 'gchat' }),
-  ] });
+  ];
+  const app = { conversations: routes('RCS') };
+  await serve(page, app);
   await row(page, 'Fay Hall').click();
   await tab(page, 'fay-chat').click();
+  const send = page.locator('.draft-send-btn');
   await expect(page.locator('#compose-input')).toHaveAttribute('placeholder', 'Open the RCS route to reply');
-  await expect(page.locator('.draft-send-btn')).toHaveAttribute('title', 'Open the RCS route to send drafts from OpenMessage.');
+  await expect(send).toBeDisabled();
+  await expect(send).toHaveAttribute('title', 'Open the RCS route to send drafts from OpenMessage.');
+  app.conversations = routes('Text');
+  await refreshList(request);
+  await expect(page.locator('#compose-input')).toHaveAttribute('placeholder', 'Open the SMS route to reply');
+  await expect(send).toBeDisabled();
+  await expect(send).toHaveAttribute('title', 'Open the SMS route to send drafts from OpenMessage.');
 });
