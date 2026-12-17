@@ -157,8 +157,8 @@ test.describe('Desktop sidebar header layout and resize handle', () => {
 
     // Narrower desktop viewport (900px) clamps max width to 50vw (450px).
     await page.setViewportSize({ width: 900, height: 800 });
+    await expect.poll(async () => Math.round((await readSidebarLayout(page)).sidebar.width)).toBe(450);
     const clampedAt900 = await readSidebarLayout(page);
-    expect(Math.round(clampedAt900.sidebar.width)).toBe(450);
     expectHeaderUnclipped(clampedAt900, 'inline');
 
     // Restore 1280px and double-click handle -> resets to 390px and clears storage.
