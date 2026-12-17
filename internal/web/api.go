@@ -1614,7 +1614,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 	})
 
-	// DELETE /api/schedule/{id} — cancel a still-pending scheduled message.
+	// DELETE /api/schedule/{id} — cancel a still-pending scheduled message, or
+	// dismiss one that failed.
 	mux.HandleFunc("/api/schedule/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
 			httpError(w, "method not allowed", 405)
