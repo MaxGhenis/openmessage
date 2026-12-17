@@ -5145,6 +5145,7 @@ test('asks before resending a message whose send was interrupted', async ({ page
   const outbound = `Interrupted send ${Date.now()}`;
   const first = Date.now() - 60_000;
   const second = first + 30_000;
+  const third = second + 10_000;
   const interrupted = at => ({
     status: 409,
     json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'OpenMessage disconnected while this was sending.' },
@@ -5154,7 +5155,8 @@ test('asks before resending a message whose send was interrupted', async ({ page
     interrupted(first),
     { status: 503, json: { error: 'temporarily unavailable' } },
     interrupted(second),
-    { status: 409, json: { success: false, status: 'FAILED', error: 'message send failed for this idempotency key' } },
+    { status: 409, json: { success: false, status: 'SENDING', error: 'message send already in progress' } },
+    { status: 409, json: { success: false, status: 'FAILED', interrupted_at: third, error: 'The last try failed, but it may have gone out.' } },
     { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-sent-again' } },
   ];
   const asked = [];
@@ -5209,10 +5211,13 @@ test('asks before resending a message whose send was interrupted', async ({ page
   await menu.getByText('Send again (may duplicate)').click();
   await expect.poll(() => asked).toEqual([0, 0, first, first, second]);
 
-  // That send failed for good, so there's nothing left to repeat.
+  // Another tab is sending it, so there's nothing to repeat. Then that send
+  // fails, and it may have gone out, so it's a new question too.
   await expect(retry).toHaveText('Retry');
   await retry.click();
-  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0]);
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await retry.click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0, third]);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect([...keys]).toEqual([key]);
 });

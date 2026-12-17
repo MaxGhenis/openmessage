@@ -215,3 +215,53 @@ func TestReclaimOutgoingSendKeyWorksOnce(t *testing.T) {
 		t.Fatalf("%d of 8 took it over, and its time went from %d to %d", wins, ahead, item.UpdatedAtMS)
 	}
 }
+
+// Only a send that never finished or that failed can go out again. One that
+// went out can't, and neither can one that was already repeated.
+func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for status, want := range map[string]bool{
+		OutgoingSendStatusSending:          true,
+		OutgoingSendStatusFailed:           true,
+		OutgoingSendStatusSent:             false,
+		OutgoingSendStatusLocalStoreFailed: false,
+	} {
+		key := "tmp_" + status
+		if _, _, err := store.ClaimOutgoingSendKey(key, "conv1"); err != nil {
+			t.Fatal(err)
+		}
+		if status != OutgoingSendStatusSending {
+			if err := store.CompleteOutgoingSendKey(key, "", status); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// As if it changed a moment from now, so a time that stands still shows.
+		ahead := time.Now().Add(time.Hour).UnixMilli()
+		if _, err := store.db.Exec(`UPDATE outgoing_send_keys SET updated_at = ? WHERE idempotency_key = ?`, ahead, key); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := store.ReclaimOutgoingSendKey(key, ahead); err != nil || ok != want {
+			t.Fatalf("%s: reclaimed = %v, %v; want %v", status, ok, err, want)
+		}
+		if !want {
+			continue
+		}
+		reclaimed, err := store.GetOutgoingSendKey(key)
+		if err != nil || reclaimed.Status != OutgoingSendStatusSending || reclaimed.UpdatedAtMS <= ahead {
+			t.Fatalf("%s: reclaimed key = %+v, %v; want sending, changed after %d", status, reclaimed, err, ahead)
+		}
+		if err := store.CompleteOutgoingSendKey(key, "", OutgoingSendStatusFailed); err != nil {
+			t.Fatal(err)
+		}
+		if failed, err := store.GetOutgoingSendKey(key); err != nil || failed.UpdatedAtMS < reclaimed.UpdatedAtMS {
+			t.Fatalf("%s: key after the second failure = %+v, %v; want a time no earlier than %d", status, failed, err, reclaimed.UpdatedAtMS)
+		}
+		if ok, err := store.ReclaimOutgoingSendKey(key, ahead); err != nil || ok {
+			t.Fatalf("%s: one decision repeated two sends (%v, %v)", status, ok, err)
+		}
+	}
+}
