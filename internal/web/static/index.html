@@ -9638,7 +9638,7 @@ body.sidebar-resizing {
   }
 
   async function moveSelectedToTab(tab) {
-    const ids = Array.from(selectedIds);
+    const ids = listedSelection();
     if (!ids.length) return;
     try {
       await postJSON('/api/conversations/move', { ids, tab });
@@ -9653,6 +9653,12 @@ body.sidebar-resizing {
   }
 
   // ─── Multi-select ───
+  // Only chats you can see count and move. A chat that a search or a filter
+  // hides keeps its mark until it is listed again.
+  function listedSelection() {
+    return conversations.map(c => c.ConversationID).filter(id => selectedIds.has(id));
+  }
+
   function enterSelectionMode() {
     selectionMode = true;
     selectedIds.clear();
@@ -9678,13 +9684,13 @@ body.sidebar-resizing {
     if (!$bulkBar) return;
     if (!selectionMode) { $bulkBar.hidden = true; return; }
     $bulkBar.hidden = false;
-    const n = selectedIds.size;
+    const n = listedSelection().length;
     if ($bulkCount) $bulkCount.textContent = `${n} selected`;
     if ($bulkMoveBtn) $bulkMoveBtn.disabled = n === 0;
   }
 
   function openBulkMoveMenu() {
-    if (!$bulkMoveBtn || selectedIds.size === 0) return;
+    if (!$bulkMoveBtn || !listedSelection().length) return;
     const rect = $bulkMoveBtn.getBoundingClientRect();
     // Search results come from every tab, so any tab can be a new place for them.
     openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(shownSearchResults ? null : currentTab), { type: 'bulk-move' });
@@ -12863,12 +12869,7 @@ body.sidebar-resizing {
     renderPlatformFilters(tabConvos);
     const visibleConvos = filterConversationsByPlatform(tabConvos);
     conversations = visibleConvos;
-    if (selectionMode) {
-      // A chat that is no longer listed can't stay selected, or it would move unseen.
-      const listed = new Set(visibleConvos.map(c => c.ConversationID));
-      selectedIds.forEach(id => { if (!listed.has(id)) selectedIds.delete(id); });
-      updateBulkBar();
-    }
+    updateBulkBar();
     if (state.v2Primary === true) renderOutboxTray();
     if (!visibleConvos.length) {
       let emptyMsg = isSearch ? 'No results found' : 'No conversations yet';

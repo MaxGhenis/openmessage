@@ -951,8 +951,12 @@ func TestSearchMessages(t *testing.T) {
 		t.Fatalf("got status %d, want 200", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var results []SearchResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := json.Unmarshal(body, &results); err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 {
@@ -967,8 +971,11 @@ func TestSearchMessages(t *testing.T) {
 	if !results[0].IsFavorite {
 		t.Fatal("search result should include favorite state")
 	}
-	if results[0].NotificationMode != db.NotificationModeMuted || results[0].Tab != "archive" {
-		t.Fatalf("notification mode, tab = %q, %q, want muted, archive", results[0].NotificationMode, results[0].Tab)
+	// The page reads these two by name.
+	for _, field := range []string{`"notification_mode":"muted"`, `"tab":"archive"`} {
+		if !strings.Contains(string(body), field) {
+			t.Fatalf("search result is missing %s: %s", field, body)
+		}
 	}
 }
 

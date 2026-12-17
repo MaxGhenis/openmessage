@@ -1661,7 +1661,7 @@ test('the menu of a search result knows its tab and notification setting', async
   await expect(items.filter({ hasText: 'Mute notifications' })).toContainText('Current');
 });
 
-test('only chats that are still listed stay selected', async ({ page }) => {
+test('only selected chats that are listed count and move', async ({ page }) => {
   // The server's answer is made up here, so no chat really moves.
   const moves = [];
   await page.route(url => url.pathname === '/api/conversations/move', (route, req) => {
@@ -1696,7 +1696,7 @@ test('only chats that are still listed stay selected', async ({ page }) => {
   await expect(page.locator('#thread-feedback')).toContainText('Moved 1 thread to Recent.');
   expect(moves).toEqual([{ ids: [firstID], tab: '' }]);
 
-  // A search without results leaves nothing selected.
+  // A search without results has nothing to move.
   await page.locator('#select-toggle-btn').click();
   await rows.first().click();
   await expect(count).toHaveText('1 selected');
@@ -1704,10 +1704,10 @@ test('only chats that are still listed stay selected', async ({ page }) => {
   await expect(count).toHaveText('0 selected');
   await expect(page.locator('#bulk-move-btn')).toBeDisabled();
 
-  // Outside a search, the chats are already in the open tab.
+  // Without a search, the chat is listed again and still selected. It is
+  // already in the open tab, so that one isn't offered.
   await page.locator('#search-input').fill('');
-  await expect(rows.first()).toBeVisible();
-  await rows.first().click();
+  await expect(count).toHaveText('1 selected');
   await page.locator('#bulk-move-btn').click();
   await expect(targets.getByText('Archive', { exact: true })).toBeVisible();
   await expect(targets.getByText('Move to Recent', { exact: true })).toHaveCount(0);
