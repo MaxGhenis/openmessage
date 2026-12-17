@@ -127,3 +127,36 @@ func TestSignalEditTimesColumnIsAddedToAnOldDatabase(t *testing.T) {
 		t.Errorf("edited at 61000: %v, want signal:1000", got)
 	}
 }
+
+// When live holds a message under another ID than Desktop's copy, the startup
+// cleanup must keep live's edit, even when Desktop's copy has longer text.
+func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertArchivedMessage(&Message{MessageID: "signal:desktop-copy",
+		ConversationID: "signal:+1", SenderNumber: "+1", TimestampMS: 1_000, SourcePlatform: "signal",
+		Body: "the longer text Desktop kept"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{MessageID: "signal:1000", ConversationID: "signal:+1",
+		SenderNumber: "+1", TimestampMS: 1_000, SourcePlatform: "signal", Body: "C", Edited: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if got, err := store.GetMessageByID("signal:1000"); err != nil || got == nil || got.Body != "C" {
+		t.Fatalf("live edit after restart = %+v, %v; want C", got, err)
+	}
+	if got, _ := store.GetMessageByID("signal:desktop-copy"); got != nil {
+		t.Fatalf("Desktop's copy survived the cleanup: %+v", got)
+	}
+}

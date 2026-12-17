@@ -83,8 +83,9 @@ type SignalDesktop struct {
 }
 
 type signalDesktopExport struct {
-	Conversations []signalDesktopConversationRow `json:"conversations"`
-	Messages      []signalDesktopMessageRow      `json:"messages"`
+	Conversations      []signalDesktopConversationRow `json:"conversations"`
+	Messages           []signalDesktopMessageRow      `json:"messages"`
+	MaxServerTimestamp int64                          `json:"max_server_timestamp"`
 }
 
 type signalDesktopConversationRow struct {
@@ -102,21 +103,23 @@ type signalDesktopConversationRow struct {
 }
 
 type signalDesktopMessageRow struct {
-	ID              string `json:"id"`
-	ConversationID  string `json:"conversation_id"`
-	Type            string `json:"type"`
-	Body            string `json:"body"`
-	SentAt          int64  `json:"sent_at"`
-	ReceivedAt      int64  `json:"received_at"`
-	Source          string `json:"source"`
-	SourceServiceID string `json:"source_service_id"`
-	QuoteJSON       string `json:"quote_json"`
-	ReactionsJSON   string `json:"reactions_json"`
-	ContentType     string `json:"content_type"`
-	AttachmentPath  string `json:"attachment_path"`
-	FileName        string `json:"file_name"`
-	Caption         string `json:"caption"`
-	MentionsMe      int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
+	ID                  string `json:"id"`
+	ConversationID      string `json:"conversation_id"`
+	Type                string `json:"type"`
+	Body                string `json:"body"`
+	SentAt              int64  `json:"sent_at"`
+	ReceivedAt          int64  `json:"received_at"`
+	ServerTimestamp     int64  `json:"server_timestamp"`
+	Source              string `json:"source"`
+	SourceServiceID     string `json:"source_service_id"`
+	QuoteJSON           string `json:"quote_json"`
+	ReactionsJSON       string `json:"reactions_json"`
+	ContentType         string `json:"content_type"`
+	AttachmentPath      string `json:"attachment_path"`
+	AttachmentEncrypted int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
+	FileName            string `json:"file_name"`
+	Caption             string `json:"caption"`
+	MentionsMe          int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
 }
 
 type signalDesktopIdentity struct {
@@ -254,6 +257,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	desktopServerTS := exported.MaxServerTimestamp
+	for _, row := range exported.Messages {
+		if row.ServerTimestamp > desktopServerTS {
+			desktopServerTS = row.ServerTimestamp
+		}
+	}
+
+	textBefore := map[string]string{} // existing message ID -> its text before this import
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -290,14 +301,34 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-		} else {
-			result.MessagesDuplicate++
+			if err := store.UpsertArchivedMessage(msg); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			}
+			continue
+		}
+		result.MessagesDuplicate++
+		desktopReactions := msg.Reactions
+		msg.Reactions = ""
+		if _, seen := textBefore[msg.MessageID]; !seen {
+			textBefore[msg.MessageID] = existing.Body
 		}
 		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			continue
+		}
+		if _, err := store.ReplaceSignalDesktopReactions(msg.MessageID, desktopReactions, desktopServerTS); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
 		}
 	}
 
+	// A message counts as updated once, and only if its text ended up
+	// different. Two Desktop rows can share one message, and counting each
+	// write would report the same back-and-forth on every rescan.
+	for messageID, before := range textBefore {
+		if after, _ := store.GetMessageByID(messageID); after != nil && after.Body != before {
+			result.MessagesUpdated++
+		}
+	}
 	return result, nil
 }
 
@@ -496,11 +527,15 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		SourceID:       sourceID,
 	}
 
-	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
-		fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
-		if _, err := os.Stat(fullPath); err == nil {
-			msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
-			msg.MimeType = strings.TrimSpace(row.ContentType)
+	// OpenMessage can't decrypt Desktop's encrypted attachments, so it leaves
+	// the media empty and the stored copy, if any, stays.
+	if row.AttachmentEncrypted == 0 {
+		if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
+			fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
+			if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
+				msg.MimeType = strings.TrimSpace(row.ContentType)
+			}
 		}
 	}
 
