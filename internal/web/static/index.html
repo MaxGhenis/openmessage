@@ -12372,12 +12372,12 @@ body.sidebar-resizing {
       && platformReadyForQueuedSend(item.platform);
   }
 
-  function resetQueuedSendsWaitingForReconnect(platform) {
+  function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
     const changed = [];
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
-      if (item.platform !== platform || item.status !== 'pending') return;
-      if (!item.wait_for_reconnect && !(Number(item.next_attempt_at || 0) > 0)) return;
+      if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
+      if (!shouldWake(item)) return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
       changed.push(item.id);
@@ -12390,6 +12390,29 @@ body.sidebar-resizing {
     }
     scheduleQueuedSendFlush(0);
     return true;
+  }
+
+  function googleConnectionGeneration() {
+    return Number((googleStatus.supervisor && googleStatus.supervisor.generation) || 0);
+  }
+
+  // Google can drop and come back faster than the page checks its status,
+  // so the page may never see it go down, and the reconnect that wakes a
+  // waiting message never arrives. Google's status numbers the supervisor's
+  // connections. A text whose send failed records the number the page saw
+  // when it went out, and wakes once the page sees Google online under
+  // another number. The same number applied again wakes nothing, so a send
+  // that keeps failing goes once for each new number. A recovery inside one
+  // connection keeps its number, and the text then waits, as on main. A new
+  // connection is numbered while it is still connecting, before the page is
+  // told the old one is gone, so only an online one counts. This runs at the
+  // end of every flush of the queue, and a status starts a flush while
+  // messages are queued.
+  function wakeQueuedSendsAfterGoogleReconnect() {
+    const generation = googleConnectionGeneration();
+    if (!generation || googleStatus.supervisor.state !== 'online' || !platformReadyForQueuedSend('sms')) return false;
+    return resetQueuedSendsWaitingForReconnect('sms', item =>
+      Number(item.reconnect_generation || 0) > 0 && item.reconnect_generation !== generation);
   }
 
   function updateQueuedSendPlatformReadiness() {
@@ -12539,6 +12562,7 @@ body.sidebar-resizing {
         await withQueuedSendLock(item.id, async () => {
           const liveItem = findQueuedSend(item.id);
           if (!liveItem || !queuedSendCanFlush(liveItem)) return;
+          const googleGenerationAtSend = googleConnectionGeneration();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
           try {
             const acceptedMessageID = await sendQueuedItem(liveItem);
@@ -12552,10 +12576,7 @@ body.sidebar-resizing {
             }
             const attempts = Number(liveItem.attempts || 0) + 1;
             const retryable = queuedSendErrorIsRetryable(err);
-            // Only park on wait_for_reconnect when the frontend actually sees the platform as not ready;
-            // if a fast backend repair (e.g. 100ms Google cookie refresh) already reconnected without a
-            // visible false->true status transition, fall back to a timed retry instead of stalling forever.
-            const requiresReconnect = retryable && !platformReadyForQueuedSend(liveItem.platform);
+            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
             const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
             const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
             const keepPending = requiresReconnect || canTimedRetry;
@@ -12569,6 +12590,7 @@ body.sidebar-resizing {
               sending_at: 0,
               attempts,
               wait_for_reconnect: requiresReconnect,
+              reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,
               next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
               last_error: message,
               // Sending this back repeats that one send. A 409 says whether that's still possible.
@@ -12583,6 +12605,9 @@ body.sidebar-resizing {
     } finally {
       pendingSendFlushInProgress = false;
     }
+    // Every status starts a flush, so this sees each new Google connection,
+    // including one that came while a send was out.
+    wakeQueuedSendsAfterGoogleReconnect();
     if (sentAny) {
       try {
         if (activeConvoId && threadSearchMode !== 'centered') {
@@ -18010,6 +18035,7 @@ body.sidebar-resizing {
       last_error: raw.last_error || '',
       supervisor: {
         state: supervisor.state || '',
+        generation: Number(supervisor.generation || 0),
         block_reason: supervisor.block_reason || '',
         error_class: supervisor.error_class || '',
         retry_at_ms: Number(supervisor.retry_at_ms || 0),
