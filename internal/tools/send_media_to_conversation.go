@@ -96,7 +96,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 	v2 := activeV2(v2Options)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		filePath := strArg(args, "file_path")
 		caption := strArg(args, "caption")
 		mimeType := strArg(args, "mime_type")
@@ -128,7 +128,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult(fmt.Sprintf("file too large (%d bytes; limit %d MB)", info.Size(), maxMediaUploadBytes>>20)), nil
 		}
 		if v2 != nil {
-			return submitV2MediaFile(ctx, a, v2, args, conv.SourcePlatform, filePath, mimeType, caption, replyToID), nil
+			return submitV2MediaFile(ctx, a, v2, args, conversationID, conv.SourcePlatform, filePath, mimeType, caption, replyToID), nil
 		}
 		data, err := os.ReadFile(filePath)
 		if err != nil {
@@ -223,6 +223,7 @@ func submitV2MediaFile(
 	a *app.App,
 	v2 *V2Dependencies,
 	args map[string]any,
+	conversationID string,
 	sourcePlatform string,
 	filePath string,
 	mimeType string,
@@ -257,7 +258,7 @@ func submitV2MediaFile(
 		return errorResult(err.Error())
 	}
 	submission, err := v2.submitMedia(ctx, a, v2wire.MediaInput{
-		ConversationID: strArg(args, "conversation_id"),
+		ConversationID: conversationID,
 		Content:        file,
 		Filename:       filename,
 		MIME:           mimeType,

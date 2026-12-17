@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -42,7 +43,7 @@ func sendToConversationHandler(a *app.App, v2Options ...*V2Dependencies) server.
 	v2 := activeV2(v2Options)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		message := strArg(args, "message")
 
 		if conversationID == "" {

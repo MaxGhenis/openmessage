@@ -217,7 +217,7 @@ func daemonSendToConversationHandler(options Options) server.ToolHandlerFunc {
 	daemon := options.Daemon
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		message := strArg(args, "message")
 		if conversationID == "" {
 			return errorResult("conversation_id is required"), nil
@@ -387,7 +387,7 @@ func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFun
 	daemon := options.Daemon
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		filePath := strArg(args, "file_path")
 		if conversationID == "" {
 			return errorResult("conversation_id is required"), nil
