@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -75,6 +77,25 @@ func sendMediaToConversationTool(v2Enabled ...bool) mcp.Tool {
 	return mcp.NewTool("send_media_to_conversation", options...)
 }
 
+// mediaTargetConversation loads the conversation a media send targets from
+// the store whose IDs that send takes. Legacy sends, and v2 sends that mirror
+// legacy state, take legacy IDs. A v2-primary send takes v2 IDs, which the
+// legacy store doesn't hold. v2 reads also take a Google thread number as an
+// alias (issue #155), but the outbox refuses one, so only an exact ID counts.
+func mediaTargetConversation(a *app.App, v2 *V2Dependencies, conversationID string) (*db.Conversation, error) {
+	if v2 == nil || !v2.V2Primary {
+		return a.Store.GetConversation(conversationID)
+	}
+	conv, err := v2read.New(v2.V2Store).GetConversation(conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil || conv.ConversationID != conversationID {
+		return nil, sql.ErrNoRows
+	}
+	return conv, nil
+}
+
 // maxMediaUploadBytes bounds a single MCP media send. It mirrors the HTTP
 // upload cap so an MCP client cannot read an arbitrarily large local file fully
 // into memory and take the backend down.
@@ -97,7 +118,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult("file_path is required"), nil
 		}
 
-		conv, err := a.Store.GetConversation(conversationID)
+		conv, err := mediaTargetConversation(a, v2, conversationID)
 		if err != nil {
 			return errorResult(fmt.Sprintf("failed to load conversation: %v", err)), nil
 		}

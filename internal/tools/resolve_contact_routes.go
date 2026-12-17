@@ -12,6 +12,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/readsource"
 )
 
 type resolvedRoute struct {
@@ -60,7 +61,17 @@ func resolveContactRoutesTool() mcp.Tool {
 	)
 }
 
-func resolveContactRoutesHandler(a *app.App) server.ToolHandlerFunc {
+// resolveContactRoutesHandler finds routes in the serving store, so every
+// conversation ID it returns is one the send tools accept. On a v2-primary
+// install that is the v2 store, whose outbox takes only v2 conversation IDs.
+// The legacy store files Google conversations under the phone's thread
+// numbers, which the outbox refuses and a phone change re-numbers (issue
+// #177). The legacy address book still supplies people's names and numbers.
+func resolveContactRoutesHandler(a *app.App, options Options) server.ToolHandlerFunc {
+	reads := options.Reads
+	if reads == nil {
+		reads = a.Store
+	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
 		query := strings.TrimSpace(strArg(args, "query"))
@@ -80,12 +91,16 @@ func resolveContactRoutesHandler(a *app.App) server.ToolHandlerFunc {
 			}
 		}
 
-		convos, err := findRouteConversations(a, query, limit*8)
+		convos, err := findRouteConversations(reads, a.Store, query, limit*8)
 		if err != nil {
 			return errorResult(fmt.Sprintf("resolve routes: %v", err)), nil
 		}
 
-		matches := buildResolvedRouteMatches(a, convos, limit)
+		var matches []resolvedRouteMatch
+		if len(convos) > 0 {
+			whatsAppConnected, signalConnected := routePlatformsConnected(ctx, a, options)
+			matches = buildResolvedRouteMatches(a.Store, convos, limit, whatsAppConnected, signalConnected)
+		}
 		if len(matches) == 0 {
 			return structuredResult(map[string]any{
 				"query":   query,
@@ -122,7 +137,11 @@ func resolveContactRoutesHandler(a *app.App) server.ToolHandlerFunc {
 	}
 }
 
-func findRouteConversations(a *app.App, query string, limit int) ([]*db.Conversation, error) {
+// findRouteConversations returns the query's conversations from reads, the
+// serving store. The legacy store in people turns a name into numbers, from
+// the address book or, when nothing else matches, from its own threads'
+// participants, and reads finds each number's conversations.
+func findRouteConversations(reads readsource.ReadSource, people *db.Store, query string, limit int) ([]*db.Conversation, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -140,24 +159,28 @@ func findRouteConversations(a *app.App, query string, limit int) ([]*db.Conversa
 		}
 	}
 
-	if conv, err := a.Store.GetConversation(query); err == nil && conv != nil {
+	// Only an exact ID names a conversation. v2 reads also take a platform's
+	// thread ID as an alias (issue #155), but a stale Google thread number can
+	// name another person's thread now (issue #177), and the outbox refuses
+	// thread numbers.
+	if conv, err := reads.GetConversation(query); err == nil && conv != nil && conv.ConversationID == query {
 		addConversation(conv)
 	}
 
-	convos, err := a.Store.SearchConversationsByMetadata(query, limit)
+	convos, err := reads.SearchConversationsByMetadata(query, limit)
 	if err != nil {
 		return nil, err
 	}
 	addConversations(convos)
 
-	contacts, err := a.Store.ListContacts(query, limit)
+	contacts, err := people.ListContacts(query, limit)
 	if err == nil {
 		for _, contact := range contacts {
 			if contact == nil {
 				continue
 			}
 			if number := strings.TrimSpace(contact.Number); number != "" {
-				numberConvos, err := a.Store.SearchConversationsByMetadata(number, limit)
+				numberConvos, err := reads.SearchConversationsByMetadata(number, limit)
 				if err == nil {
 					addConversations(numberConvos)
 				}
@@ -166,14 +189,14 @@ func findRouteConversations(a *app.App, query string, limit int) ([]*db.Conversa
 	}
 
 	if len(seen) == 0 {
-		fallbackContacts, err := a.Store.ListContactsFromConversations(query, limit)
+		fallbackContacts, err := people.ListContactsFromConversations(query, limit)
 		if err == nil {
 			for _, contact := range fallbackContacts {
 				if contact == nil {
 					continue
 				}
 				if number := strings.TrimSpace(contact.Number); number != "" {
-					numberConvos, err := a.Store.SearchConversationsByMetadata(number, limit)
+					numberConvos, err := reads.SearchConversationsByMetadata(number, limit)
 					if err == nil {
 						addConversations(numberConvos)
 					}
@@ -198,14 +221,12 @@ func findRouteConversations(a *app.App, query string, limit int) ([]*db.Conversa
 	return results, nil
 }
 
-func buildResolvedRouteMatches(a *app.App, convos []*db.Conversation, limit int) []resolvedRouteMatch {
+func buildResolvedRouteMatches(people *db.Store, convos []*db.Conversation, limit int, whatsAppConnected, signalConnected bool) []resolvedRouteMatch {
 	if len(convos) == 0 {
 		return nil
 	}
 
-	identityIndex := loadRouteIdentityIndex(a.Store)
-	whatsAppConnected := whatsAppStatus(a).Connected
-	signalConnected := signalStatus(a).Connected
+	identityIndex := loadRouteIdentityIndex(people)
 
 	type routeBucket struct {
 		MatchID       string
@@ -307,6 +328,28 @@ func resolveRouteBucketIdentity(conv *db.Conversation, identityIndex map[string]
 	}
 
 	return "participant:" + normalizeRouteIdentifier(participantID), "person", firstNonEmpty(displayName, participantID), "", participantID
+}
+
+// routePlatformsConnected reports whether WhatsApp and Signal can send now.
+// In client mode this process holds no transports, so the running app
+// answers, and with the app down neither can send.
+func routePlatformsConnected(ctx context.Context, a *app.App, options Options) (whatsApp, signal bool) {
+	if options.Daemon != nil {
+		raw, err := options.Daemon.RawStatus(ctx)
+		if err != nil {
+			return false, false
+		}
+		return daemonPlatformConnected(raw, "whatsapp"), daemonPlatformConnected(raw, "signal")
+	}
+	return whatsAppStatus(a).Connected, signalStatus(a).Connected
+}
+
+// daemonPlatformConnected reads one platform's "connected" flag from the
+// app's /api/status document.
+func daemonPlatformConnected(raw map[string]any, platform string) bool {
+	status, _ := raw[platform].(map[string]any)
+	connected, _ := status["connected"].(bool)
+	return connected
 }
 
 func preferredReplyConversationID(routes []resolvedRoute) string {

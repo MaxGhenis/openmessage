@@ -699,7 +699,7 @@ func TestResolveContactRoutesPrefersSMSThread(t *testing.T) {
 		signalStatus = originalSignalStatus
 	})
 
-	handler := resolveContactRoutesHandler(a)
+	handler := resolveContactRoutesHandler(a, Options{Reads: a.Store})
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "Leigh"}
 
