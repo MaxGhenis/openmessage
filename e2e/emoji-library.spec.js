@@ -44,9 +44,52 @@ async function expectCatalog(grid) {
     }
     const original = groups.slice(0, 10);
     const existing = new Set(original.flatMap(group => group.emojis));
+    const skinToneRe = /[\u{1F3FB}-\u{1F3FF}]/gu;
+    const hasSkinToneRe = /[\u{1F3FB}-\u{1F3FF}]/u;
+    const skinToneNameRe = /(?::|,)\s*(?:light|medium-light|medium|medium-dark|dark) skin tone/g;
+    const stripFe0f = (s) => s.replace(/\uFE0F/g, '');
+    const noSkinByNorm = new Map();
+    const noSkinByName = new Map();
+    for (const group of OPENMESSAGE_EMOJI_DATA) {
+      for (const [emoji, name] of group.emojis) {
+        if (!hasSkinToneRe.test(emoji)) {
+          noSkinByNorm.set(stripFe0f(emoji), emoji);
+          noSkinByName.set(name, emoji);
+        }
+      }
+    }
+    const baseOf = (emoji, name) => {
+      let parent = emoji;
+      if (hasSkinToneRe.test(emoji)) {
+        const norm = stripFe0f(emoji.replace(skinToneRe, ''));
+        if (noSkinByNorm.has(norm)) {
+          parent = noSkinByNorm.get(norm);
+        } else {
+          const strippedName = name.replace(skinToneNameRe, '');
+          if (noSkinByName.has(strippedName)) {
+            parent = noSkinByName.get(strippedName);
+          } else if (strippedName.endsWith(': person, person')) {
+            const shortName = strippedName.slice(0, -': person, person'.length);
+            if (noSkinByName.has(shortName)) parent = noSkinByName.get(shortName);
+          }
+        }
+      }
+      const s = stripFe0f(parent);
+      if (s.includes('\u200D♂') || s.includes('\u200D♀')) {
+        const cand = s.replace(/\u200D♂|\u200D♀/g, '');
+        if (noSkinByNorm.has(cand)) return noSkinByNorm.get(cand);
+      }
+      if (s.startsWith('👨\u200D') || s.startsWith('👩\u200D')) {
+        const cand = '🧑' + s.slice(2);
+        if (noSkinByNorm.has(cand)) return noSkinByNorm.get(cand);
+      }
+      return parent;
+    };
     const expectedExtra = OPENMESSAGE_EMOJI_DATA.map(({ name, emojis }) => ({
       name,
-      emojis: emojis.map(([emoji]) => emoji).filter(emoji => !existing.has(emoji)),
+      emojis: emojis
+        .filter(([emoji, emojiName]) => !existing.has(emoji) && baseOf(emoji, emojiName) === emoji)
+        .map(([emoji]) => emoji),
     })).filter(group => group.emojis.length);
     return {
       original,
@@ -67,8 +110,8 @@ async function expectCatalog(grid) {
   expect(original).not.toContain('🙃');
   expect(catalog.extra).toEqual(catalog.expectedExtra);
   const extra = catalog.extra.flatMap(group => group.emojis);
-  expect(extra).toHaveLength(2775);
-  expect(new Set([...original, ...extra]).size).toBe(3944);
+  expect(extra).toHaveLength(583);
+  expect(new Set([...original, ...extra]).size).toBe(1752);
   expect(catalog.mislabeled).toEqual([]);
   expect(catalog.fits).toBe(true);
 }
