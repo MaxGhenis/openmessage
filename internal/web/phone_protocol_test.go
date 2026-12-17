@@ -28,14 +28,20 @@ func TestPhoneProtocolReachesConversationsAndSearch(t *testing.T) {
 	ts := newTestServerWithOptions(t, APIOptions{GooglePhoneProtocol: protocols.Label})
 	protocols.Note(googleProtocolReport("1", "+12025550101", gmproto.ConversationType_RCS))
 	protocols.Note(googleProtocolReport("2", "+12025550102", gmproto.ConversationType_SMS))
-	for _, chat := range []struct{ id, number, hint string }{
-		{"now-rcs", "+12025550101", "Text"},
-		{"now-text", "+12025550102", "RCS"},
-		{"unreported", "+12025550103", "Text"},
+	protocols.Note(googleProtocolReport("3", "+12025550103", gmproto.ConversationType_RCS))
+	protocols.Note(googleProtocolReport("4", "+12025550104", gmproto.ConversationType_SMS))
+	// The first two have a protocol notice that disagrees with the report. The
+	// notice can be newer than the report, so it decides.
+	for _, chat := range []struct{ id, number, notice string }{
+		{"notice-text", "+12025550101", "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"},
+		{"notice-rcs", "+12025550102", "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS"},
+		{"no-notice-rcs", "+12025550103", ""},
+		{"no-notice-text", "+12025550104", ""},
+		{"unreported", "+12025550105", ""},
 	} {
 		if err := ts.store.UpsertConversation(&db.Conversation{
 			ConversationID: chat.id, Name: "Nathan " + chat.id, LastMessageTS: 100, SourcePlatform: "sms",
-			Participants: `[{"number":"` + chat.number + `"}]`, DisplayProtocol: chat.hint,
+			Participants: `[{"number":"` + chat.number + `"}]`,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -44,9 +50,16 @@ func TestPhoneProtocolReachesConversationsAndSearch(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if chat.notice != "" {
+			if err := ts.store.UpsertMessage(&db.Message{
+				MessageID: "n-" + chat.id, ConversationID: chat.id, TimestampMS: 90, Status: chat.notice, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
-	want := map[string]string{"now-rcs": "RCS", "now-text": "Text", "unreported": "Text"}
+	want := map[string]string{"notice-text": "Text", "notice-rcs": "RCS", "no-notice-rcs": "RCS", "no-notice-text": "Text", "unreported": ""}
 	checkPhoneLabels(t, ts, "/api/conversations", want)
 	checkPhoneLabels(t, ts, "/api/search?q=lunch", want)
 	checkPhoneLabels(t, ts, "/api/search?q=Nathan", want)

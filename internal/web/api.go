@@ -3807,10 +3807,12 @@ func splitHostPortDefault(hostport, defaultPort string) (string, string, bool) {
 	return u.Hostname(), port, true
 }
 
-// setPhoneProtocol labels a conversation with what the phone reports. Without a
-// report, it leaves the label taken from message statuses.
+// setPhoneProtocol labels a conversation that has no label with what the phone
+// reports. A label from the chat's newest protocol notice stays: Google adds a
+// notice each time a chat switches between RCS and Text, so the notice can be
+// newer than the last report this process saw.
 func (opts APIOptions) setPhoneProtocol(conv *db.Conversation) {
-	if opts.GooglePhoneProtocol == nil {
+	if opts.GooglePhoneProtocol == nil || conv.DisplayProtocol != "" {
 		return
 	}
 	if label := opts.GooglePhoneProtocol(conv); label != "" {
