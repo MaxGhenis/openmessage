@@ -569,7 +569,8 @@ func (s *Store) migrate() error {
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
 		reply_to_id TEXT NOT NULL DEFAULT '',
-		edited INTEGER NOT NULL DEFAULT 0
+		edited INTEGER NOT NULL DEFAULT 0,
+		signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS db_sequences (
@@ -657,6 +658,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN signal_edit_times TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
@@ -681,6 +683,9 @@ func (s *Store) migrate() error {
 	// Storing a Signal edit needs this, so don't open without it.
 	if _, err := s.db.Exec(`SELECT signal_edit_times FROM messages LIMIT 0`); err != nil {
 		return fmt.Errorf("add the Signal edit times column: %w", err)
+	}
+	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add the Signal reaction server timestamp column: %w", err)
 	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
