@@ -12960,15 +12960,18 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
   await page.keyboard.press('ControlOrMeta+n');
   await expect(page.locator('#compose-input')).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  // The photo stays in the composer until it is saved.
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
   await expect(page.locator('#context-menu')).toBeVisible();
   await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('Draft while IDB waits');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
   await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-btn')).toBeEnabled();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await expect(page.locator('#compose-input')).toHaveValue('Draft while IDB waits');
   await expect(page.locator('#schedule-custom')).toBeVisible();
 
   // Emoji and GIF pickers stay completely above #compose-accessories without covering #schedule-custom-go across narrow & wide viewports.
