@@ -6822,6 +6822,7 @@ body.sidebar-resizing {
   let conversationsRefreshTimer = null;
   let conversationsRefreshTimerIsRetry = false;
   let conversationsRefreshPendingAfterSearch = false;
+  let shownSearchResults = null; // the search results on screen, or null when the list shows conversations
   let conversationsRefreshNeedSeq = 0;
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
@@ -8613,7 +8614,7 @@ body.sidebar-resizing {
   function forwardableBody(message) {
     const body = String(message && message.Body || '').trim();
     if (!body) return '';
-    return message && message.MediaID && isGenericMediaBody(body) ? '' : body;
+    return isGenericMediaBody(body) ? '' : body;
   }
 
   function messageHasForwardableContent(message) {
@@ -9560,7 +9561,7 @@ body.sidebar-resizing {
         showThreadFeedback(err.message || 'Failed to create tab.');
       }
       renderTabs({ force: true });
-      renderConversations(allConversations);
+      redrawConversationList();
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -9632,7 +9633,7 @@ body.sidebar-resizing {
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID && tab !== currentTab) {
       deselectConversation();
     }
-    renderConversations(allConversations);
+    redrawConversationList();
     showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`);
   }
 
@@ -9657,7 +9658,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.add('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function exitSelectionMode() {
@@ -9665,7 +9666,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.remove('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function toggleSelectionMode() {
@@ -10879,7 +10880,7 @@ body.sidebar-resizing {
       NotificationMode: updated.NotificationMode || updated.notification_mode || normalized,
       notification_mode: updated.NotificationMode || updated.notification_mode || normalized,
     });
-    renderConversations(allConversations);
+    redrawConversationList();
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID) {
       refreshConversationChrome();
     }
@@ -11240,7 +11241,7 @@ body.sidebar-resizing {
     return [
       retryableQueuedSend ? {
         label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
-        action: 'retry-queued-send',
+        action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
       retryableQueuedSend ? { type: 'divider' } : null,
       {
@@ -12696,13 +12697,12 @@ body.sidebar-resizing {
       showThreadFeedback('Queued message is no longer available.', 'send');
       return;
     }
-    const keepWaitingForReconnect = !!(item.wait_for_reconnect && !platformReadyForQueuedSend(item.platform));
     const updated = updateQueuedSend(id, {
       status: 'pending',
       sending_at: 0,
-      wait_for_reconnect: keepWaitingForReconnect,
+      wait_for_reconnect: false,
       next_attempt_at: 0,
-      last_error: keepWaitingForReconnect ? item.last_error : '',
+      last_error: '',
     }) || item;
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
@@ -12843,10 +12843,17 @@ body.sidebar-resizing {
   }
 
   // ─── Render Conversations ───
+  // Redraws the list on screen, so an action taken during a search keeps the results.
+  function redrawConversationList() {
+    if (shownSearchResults) renderConversations(shownSearchResults, true);
+    else renderConversations(allConversations);
+  }
+
   function renderConversations(convos, isSearch) {
     if (!isSearch) {
       allConversations = convos;
     }
+    shownSearchResults = isSearch ? convos : null;
     renderFavoritesRail();
     if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
@@ -14092,7 +14099,7 @@ body.sidebar-resizing {
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
-      waitingForReconnect: isWaitingForReconnectQueuedSend(message),
+      canRetry: canRetryQueuedSend(message),
       // Sending an interrupted message again needs a warning, and an icon can't show one.
       retryShortcut: canRetryQueuedSend(message) && !message._pendingSendItem.interrupted_at,
     };
@@ -14108,17 +14115,13 @@ body.sidebar-resizing {
     };
   }
 
-  function isFailedQueuedSend(message) {
-    return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
-  }
-
-  function isWaitingForReconnectQueuedSend(message) {
-    const item = message && message._pendingSend ? message._pendingSendItem : null;
-    return !!(item && item.status === 'pending' && item.wait_for_reconnect);
+  // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
+  function queuedSendCanRetry(item) {
+    return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
   }
 
   function canRetryQueuedSend(message) {
-    return isFailedQueuedSend(message) || isWaitingForReconnectQueuedSend(message);
+    return !!(message && message._pendingSend && queuedSendCanRetry(message._pendingSendItem));
   }
 
   const pendingReactions = new Map();
@@ -19669,8 +19672,12 @@ body.sidebar-resizing {
           const message = context.message;
           const urls = extractMessageURLs(message.Body || '');
           const primaryURL = context.targetURL || urls[0] || '';
-          if (action === 'retry-queued-send') {
-            await retryQueuedSend(message.MessageID);
+          if (action === 'retry-queued-send' || action === 'send-queued-again') {
+            // The queue can send the message while the menu is open. Then the
+            // menu's item may no longer apply, or may need the warning it lacks.
+            const item = findQueuedSend(message.MessageID);
+            const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
+            if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
             return;
           }
           if (action === 'reply-message') {
