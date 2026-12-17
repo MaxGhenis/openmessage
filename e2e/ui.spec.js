@@ -1457,7 +1457,12 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   // On a phone in portrait, an open thread covers the list, and the rail wraps up to three rows.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-back-btn').click();
-  await expectLayout(390, 844, threeRows, 400);
+  await expectLayout(390, 844, threeRows, 408);
+  // Searching opens the keyboard, which the layout can't see, so the rail keeps to one row.
+  await page.locator('#search-input').focus();
+  await expect.poll(railHeight).toBe(oneRow);
+  await page.locator('#search-input').blur();
+  await expect.poll(railHeight).toBe(threeRows);
 
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.locator('#outbox-toggle-btn').click();
@@ -1465,6 +1470,9 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 800, oneRow, 45);
   await page.locator('#outbox-tray-close').click();
   await expectLayout(1100, 800, threeRows, 350);
+  // A desktop has no on-screen keyboard, so searching keeps three rows.
+  await page.locator('#search-input').focus();
+  await expect.poll(railHeight).toBe(threeRows);
 });
 
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {

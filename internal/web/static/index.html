@@ -4340,6 +4340,14 @@ body.sidebar-resizing {
   }
 }
 
+/* On a phone, searching opens the keyboard, which a media query can't see,
+   so the rail keeps to one row while the search box has focus. */
+@media (max-width: 768px) {
+  .search-box:focus-within ~ .favorites-rail {
+    max-height: 50px;
+  }
+}
+
 .favorites-rail[hidden] {
   display: none;
 }
