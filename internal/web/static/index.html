@@ -2057,6 +2057,7 @@ html, body {
   z-index: 31;
   width: min(320px, calc(100vw - 32px));
   max-height: 360px;
+  overflow-wrap: normal;
 }
 .emoji-full-panel.show { display: flex; }
 .msg.sent .emoji-full-panel { right: 0; }
@@ -2110,6 +2111,7 @@ html, body {
   border-radius: 6px;
   line-height: 1;
   text-align: center;
+  white-space: nowrap;
   overflow: hidden;
 }
 .emoji-full-panel .emoji-grid button:hover {
