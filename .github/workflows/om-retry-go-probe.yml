@@ -1,0 +1,116 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-retry-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestFailedSend|TestInterruptedSend|OutgoingSendKey|TestAPIDraftSendNamespace|TestLegacySend|TestSendGIFReleases|TestPreflightGIF|TestBridgeSendText'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "mains-rule": [
+            "internal/web/api.go",
+            "\t\tif nothingSent {\n",
+            "\t\tif false {\n"
+           ],
+           "always-resends": [
+            "internal/web/api.go",
+            "\t\tif nothingSent {\n",
+            "\t\tif true {\n"
+           ],
+           "no-question": [
+            "internal/web/api.go",
+            "payload[\"status\"] = \"FAILED\"\n\t\t\t\tpayload[\"interrupted_at\"] = item.UpdatedAtMS\n",
+            "payload[\"status\"] = \"FAILED\"\n"
+           ],
+           "failed-here-not-repeatable": [
+            "internal/web/api.go",
+            "(existing.Status == db.OutgoingSendStatusFailed || !claimedSends[key])",
+            "!claimedSends[key]"
+           ],
+           "running-send-repeatable": [
+            "internal/web/api.go",
+            "(existing.Status == db.OutgoingSendStatusFailed || !claimedSends[key])",
+            "true"
+           ],
+           "unsupported-file-asks": [
+            "internal/web/api.go",
+            "\t\t\t\treleaseIdempotentSend(idempotencyKey)\n\t\t\t\thttpError(w, err.Error(), http.StatusUnprocessableEntity)",
+            "\t\t\t\tcompleteIdempotentSend(idempotencyKey, \"\", db.OutgoingSendStatusFailed)\n\t\t\t\thttpError(w, err.Error(), http.StatusUnprocessableEntity)"
+           ],
+           "signal-plain-error-asks": [
+            "internal/web/read_receipts.go",
+            "!signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)",
+            "signallive.IsSendNotDispatchedError(err)"
+           ],
+           "signal-mark-ignored": [
+            "internal/web/read_receipts.go",
+            "!signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)",
+            "!signallive.IsCommandError(err)"
+           ],
+           "failed-not-reclaimed": [
+            "internal/db/outgoing_send_keys.go",
+            "OutgoingSendStatusSending, OutgoingSendStatusFailed, changedAtMS)",
+            "OutgoingSendStatusSending, OutgoingSendStatusSending, changedAtMS)"
+           ],
+           "status-left-failed": [
+            "internal/db/outgoing_send_keys.go",
+            "SET status = ?, updated_at = MAX(?, updated_at + 1)",
+            "SET status = COALESCE(status, ?), updated_at = MAX(?, updated_at + 1)"
+           ],
+           "time-goes-back": [
+            "internal/db/outgoing_send_keys.go",
+            "SET message_id = ?, status = ?, updated_at = MAX(?, updated_at)",
+            "SET message_id = ?, status = ?, updated_at = ?"
+           ],
+           "whatsapp-disconnected-media-unmarked": [
+            "internal/whatsapplive/client.go",
+            "\tcli, err := b.ensureSendClient()\n\tif err != nil {\n\t\treturn sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)",
+            "\tcli, err := b.ensureSendClient()\n\tif err != nil {\n\t\treturn sendMediaResult{}, err"
+           ],
+           "timeout-counts-as-unsent": [
+            "internal/web/read_receipts.go",
+            "errors.Is(err, whatsapplive.ErrSendNotDispatched) ||",
+            "errors.Is(err, whatsapplive.ErrSendNotDispatched) || errors.Is(err, context.DeadlineExceeded) ||"
+           ],
+           "whatsapp-text-unmarked": [
+            "internal/whatsapplive/client.go",
+            "b.sendTextRequest(conversationID, body, replyToID, \"\", true)",
+            "b.sendTextRequest(conversationID, body, replyToID, \"\", false)"
+           ],
+           "whatsapp-media-unmarked": [
+            "internal/whatsapplive/client.go",
+            "mime, caption, replyToID, \"\", true)",
+            "mime, caption, replyToID, \"\", false)"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/web/ ./internal/db/ ./internal/whatsapplive/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/web/ ./internal/db/ ./internal/whatsapplive/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/web/ ./internal/db/ ./internal/whatsapplive/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
