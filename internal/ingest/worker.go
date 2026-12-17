@@ -99,6 +99,8 @@ type googleReactionSnapshot struct {
 	entries        []sqlite.ReactionSnapshotEntry
 }
 
+const defaultWorkerRetryInterval = 30 * time.Second
+
 // Worker drains durable inbox records and applies normalized events without
 // touching the legacy store.
 type Worker struct {
@@ -118,6 +120,9 @@ type Worker struct {
 
 	changeMu sync.Mutex
 	changed  chan struct{}
+
+	// retryEvery is how often Run looks for frames left unprocessed.
+	retryEvery time.Duration
 
 	// fault lets tests inject a storage failure at a named point between two
 	// of a frame's commits (see faultAt). Nil outside tests.
@@ -200,6 +205,8 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 		decoders:  decoders,
 		work:      make(chan workItem, config.QueueCapacity),
 		changed:   make(chan struct{}),
+
+		retryEvery: defaultWorkerRetryInterval,
 	}, nil
 }
 
@@ -229,11 +236,18 @@ func (w *Worker) Run(ctx context.Context) error {
 		close(stop)
 	}()
 
+	// A frame can outlast its retries while the database is busy and stay
+	// unprocessed. Only a new frame, Sync or a restart would drain it again.
+	retry := time.NewTicker(w.retryEvery)
+	defer retry.Stop()
+
 	w.drain(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-retry.C:
+			w.retryDrain(ctx)
 		case item := <-w.work:
 			if item.sync != nil {
 				err := w.drainWithError(ctx)
@@ -255,6 +269,16 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.drain(ctx)
 		}
 	}
+}
+
+// retryDrain looks for frames left unprocessed, unless work is queued. Every
+// queued item drains anyway, and a queued replay of an older frame must be
+// handled before a drain applies a newer one, such as a later edit.
+func (w *Worker) retryDrain(ctx context.Context) {
+	if len(w.work) > 0 {
+		return
+	}
+	w.drain(ctx)
 }
 
 // Running reports whether Run is currently active.

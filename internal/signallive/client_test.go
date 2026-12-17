@@ -1913,6 +1913,41 @@ func TestReplayReceiveRecoveryQueueKeepsUnresolvedSignalPayloads(t *testing.T) {
 	}
 }
 
+// Older versions queued stray "{" lines that replay could never resolve, so
+// they counted as messages waiting for recovery forever.
+func TestReplayReceiveRecoveryQueueDropsStrayBraces(t *testing.T) {
+	bridge := &Bridge{logger: zerolog.Nop(), configDir: t.TempDir()}
+	cutOff := `{"envelope":{"source":"+15551230001"`
+	var queue []byte
+	for _, raw := range []string{"{", cutOff, "{\n"} {
+		encoded, err := json.Marshal(signalReceiveRecoveryRecord{
+			TimestampMS: 1700000000123, Account: "+15551230000", Reason: "unmarshal_failed", Raw: raw,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue = append(append(queue, encoded...), '\n')
+	}
+	if err := os.WriteFile(bridge.receiveRecoveryPath(), queue, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bridge.replayReceiveRecoveryQueue("+15551230000")
+
+	status := bridge.receiveRecoveryStatus()
+	if status == nil || status.PendingCount != 1 {
+		t.Fatalf("status = %+v, want only the cut-off message pending", status)
+	}
+	kept, err := os.ReadFile(bridge.receiveRecoveryPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record signalReceiveRecoveryRecord
+	if err := json.Unmarshal(kept, &record); err != nil || record.Raw != cutOff {
+		t.Fatalf("queue = %q (%v), want the cut-off message", kept, err)
+	}
+}
+
 func TestReplayReceiveRecoveryQueueMaterializesMissingIncomingSignalEdit(t *testing.T) {
 	dataDir := t.TempDir()
 	store, err := db.New(filepath.Join(dataDir, "messages.db"))

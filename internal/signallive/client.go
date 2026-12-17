@@ -2686,6 +2686,11 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 			remaining = append(remaining, append([]byte(nil), recordLine...))
 			continue
 		}
+		if strings.TrimSpace(record.Raw) == "{" {
+			// Versions that ran `signal-cli receive` queued stray braces from
+			// its output. They hold no message, so replay can't resolve them.
+			continue
+		}
 		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
 		resolved, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), false, record.AttachmentErrors)

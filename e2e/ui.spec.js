@@ -535,6 +535,61 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#chat-header-source')).toContainText('WhatsApp');
 });
 
+test('says a Google message is still downloading until its content arrives', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const at = Date.now();
+  const incoming = { ConversationID: threadID, Body: '', source_platform: 'sms', IsFromMe: false };
+  const download = { ...incoming, MessageID: 'google-auto-download', TimestampMS: at, Status: 'INCOMING_AUTO_DOWNLOADING' };
+  const manual = { ...incoming, MessageID: 'google-manual-download', TimestampMS: at + 1, Status: 'INCOMING_MANUAL_DOWNLOADING' };
+  const empty = { ...incoming, MessageID: 'google-empty', TimestampMS: at + 2, Status: 'INCOMING_COMPLETE' };
+  const clip = { ...download, MessageID: 'google-clip', TimestampMS: at + 3, MediaID: 'google-clip', MimeType: 'video/webm' };
+  const text = { ...download, MessageID: 'google-text', TimestampMS: at + 4, Body: 'The text came first' };
+  // A failed download with nothing in it is kept only when someone reacted to it.
+  const failed = { ...incoming, MessageID: 'google-failed', TimestampMS: at + 5, Status: 'INCOMING_DOWNLOAD_FAILED', Reactions: '[{"emoji":"👍","count":1}]' };
+  await page.route(/\/api\/media\/google-/, route => route.fulfill(
+    route.request().url().includes('google-clip')
+      ? { contentType: 'video/webm', body: tinyWebM }
+      : { contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="321" height="200"/>' },
+  ));
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: [failed, text, clip, empty, manual, download, ...await response.json()] });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  const body = id => page.locator(`#messages-area [data-msg-id="${id}"] .msg-body`);
+  for (const message of [download, manual]) {
+    await expect(body(message.MessageID)).toHaveText('This message hasn’t downloaded yet. If it doesn’t arrive, check your phone.');
+    await expect(body(message.MessageID)).toBeVisible();
+  }
+  for (const message of [empty, failed]) {
+    await expect(body(message.MessageID)).toHaveText('Empty message');
+  }
+  await expect(body(text.MessageID)).toHaveText('The text came first');
+  const video = page.locator(`#messages-area [data-msg-id="${clip.MessageID}"] video`);
+  await expect(video).toBeVisible();
+  await expect(body(clip.MessageID)).toHaveCount(0);
+  for (const drawn of [video, body(text.MessageID)]) {
+    await drawn.evaluate(el => { el.dataset.sameElement = 'yes'; });
+  }
+
+  // Google sends the content under the same ID, and the status may not change.
+  download.Body = 'The download finished';
+  Object.assign(manual, { MediaID: 'google-photo', MimeType: 'image/png' });
+  clip.Status = 'INCOMING_COMPLETE';
+  text.Status = 'INCOMING_COMPLETE';
+  await page.evaluate(id => window.__openMessageTestHooks.scheduleThreadRefresh(id), threadID);
+  await expect(body(download.MessageID)).toHaveText('The download finished');
+  const photo = page.locator(`#messages-area [data-msg-id="${manual.MessageID}"] .msg-media img`);
+  await expect.poll(() => photo.evaluate(el => el.naturalWidth)).toBe(321);
+  await expect(body(manual.MessageID)).toHaveCount(0);
+  // These two already had their content, so nothing redrew them.
+  for (const drawn of [video, body(text.MessageID)]) {
+    await expect(drawn).toHaveAttribute('data-same-element', 'yes');
+  }
+});
+
 test('opens the platforms screen from the empty-state onboarding CTA', async ({ page }) => {
   await page.route('**/api/status', async route => {
     await route.fulfill({
@@ -4489,6 +4544,48 @@ test('sends a WhatsApp text message through the compose box', async ({ page }) =
   await expect(page.locator('#messages-area')).toContainText(outbound);
 });
 
+test('shows legacy sent checks for confirmed Signal and WhatsApp sends and keeps SMS and read markers unchanged', async ({ page }) => {
+  await useLegacyPrimaryMode(page);
+  await openConversation(page, 'Marcus Johnson');
+  for (const [name, platform] of [['Taylor Price', 'signal'], ['Mia Torres', 'whatsapp'], ['Sarah Chen', 'sms']]) {
+    const conversationID = await conversationIDNamed(page, name);
+    const now = Date.now();
+    // The e2e server uses v2 reads, which drop the sent status of synthetic messages.
+    // Real Desktop and missing-edit IDs end in 40 hex characters (signal_desktop.go signalDesktopMessageIDs);
+    // these start and end with nonzero digits, so a check that only looks for trailing or leading digits fails.
+    const unconfirmed = platform === 'signal'
+      ? ['signal:local:76e7cfa080913f4dae18d802d041de7d664b10e7', 'signal:missing-edit:3ead47a82a0d25985f22f10651d1f93b3abba319']
+      : [];
+    // WhatsApp IDs are 3EB0 plus 18 uppercase hex characters, not numbers.
+    const sentID = platform === 'whatsapp'
+      ? `whatsapp:3EB0${now.toString(16).toUpperCase().padStart(18, '0')}`
+      : `${platform}:${now}`;
+    const readID = `${platform}:${now - 1}`;
+    const messages = [sentID, readID, ...unconfirmed].map((id, i) => ({
+      ...syntheticOutgoingMessage({
+        id, conversationID, timestampMS: now - i, status: id === readID ? 'read' : 'sent', body: id, platform,
+      }),
+      // The server also sends the ID without its platform, so a check that reads this one instead fails.
+      source_id: id.slice(id.indexOf(':') + 1),
+    }));
+    await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
+    await openConversation(page, name);
+
+    const row = id => page.locator(`#messages-area .msg.sent[data-msg-id="${id}"]`);
+    await expect(row(sentID)).toBeVisible();
+    if (platform === 'sms') {
+      await expect(row(sentID).locator('.msg-status')).toHaveCount(0);
+    } else {
+      await expect(row(sentID).locator('.msg-status.status-sent:visible')).toHaveText('✓');
+    }
+    await expect(row(readID).locator('.msg-status.status-read:visible')).toHaveText('✓✓');
+    for (const id of unconfirmed) {
+      await expect(row(id)).toBeVisible();
+      await expect(row(id).locator('.msg-status')).toHaveCount(0);
+    }
+  }
+});
+
 test('renders read receipts for read messages', async ({ page, request }) => {
   const outbound = `Read receipt ${Date.now()}`;
 
@@ -5767,7 +5864,7 @@ test('status flap from a flapping bridge does not re-render the main UI', async 
       backfill: { running: false },
     };
     const flap = JSON.parse(JSON.stringify(base)); flap.signal.connected = false; // bridge crash; paired stays
-    const gDown = JSON.parse(JSON.stringify(base)); gDown.google.connected = false; gDown.connected = false;
+    const gDown = { ...base, connected: false, google: { ...base.google, connected: false, needs_repair: true } };
 
     H.applyAppStatus(base);
     const sig0 = H.lastStatusRenderSig(); const banner0 = banner();
@@ -5779,6 +5876,63 @@ test('status flap from a flapping bridge does not re-render the main UI', async 
   });
   expect(r.flapStable).toBe(true);   // Signal flapping must not churn the banner
   expect(r.realChanged).toBe(true);  // a genuine Google disconnect still renders
+});
+
+test('a brief Google reconnect keeps the inbox stable and a sustained outage shows guidance', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#empty-state-title')).toBeVisible();
+  const now = new Date('2026-12-01T12:00:00Z');
+  await page.clock.install({ time: new Date(now.getTime() - 60_000) });
+  await page.clock.pauseAt(now);
+  const healthy = { connected: true, paired: true };
+  const disconnected = { connected: false, paired: true };
+  const backoff = { ...disconnected, reconnecting: true,
+    supervisor: { state: 'backoff', retry_at_ms: now.getTime() + 60_000 } };
+  const refreshing = { ...disconnected, auth_expired: true, reconnecting: true,
+    supervisor: { state: 'connecting' } };
+  const applyGoogle = google => page.evaluate(google => {
+    window.__openMessageTestHooks.applyAppStatus({ connected: google.connected, google });
+  }, google);
+  const banner = page.locator('#connection-banner');
+  const emptyTitle = page.locator('#empty-state-title');
+
+  await applyGoogle(healthy);
+  const initialTitle = await emptyTitle.textContent();
+  await applyGoogle(backoff);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(300);
+  await applyGoogle(refreshing);
+  expect(await banner.isVisible()).toBe(false);
+  await page.clock.runFor(300);
+  await applyGoogle(healthy);
+
+  // Start another outage before the cancelled first deadline, so a stale
+  // callback cannot end this outage's grace period early.
+  await page.clock.runFor(100);
+  await applyGoogle(backoff);
+  await page.clock.runFor(501);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(299);
+  await applyGoogle(refreshing);
+  await page.clock.runFor(399);
+  expect(await banner.isVisible()).toBe(false);
+  expect(await emptyTitle.textContent()).toBe(initialTitle);
+  await page.clock.runFor(1);
+  expect(await banner.isVisible()).toBe(true);
+  expect(await banner.textContent()).toContain('refreshing it from Chrome');
+  expect(await emptyTitle.textContent()).toBe('Reconnecting Google Messages');
+
+  await applyGoogle(healthy);
+  await applyGoogle(refreshing);
+  await expect(banner).toBeHidden();
+  await applyGoogle({ ...disconnected, needs_repair: true });
+  // Read synchronously so this verifies the grace period is bypassed.
+  expect(await banner.isVisible()).toBe(true);
+  await expect(page.locator('#connection-banner-action')).toHaveText('Re-pair');
 });
 
 test('a stuck Google session (connected + needs_repair) surfaces a re-pair banner', async ({ page }) => {
@@ -6159,7 +6313,7 @@ async function triggerConversationMessagesSSE(request, legacyConversationID, sen
   expect(response.ok()).toBeTruthy();
 }
 
-function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '' }) {
+function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '', platform = 'sms' }) {
   const message = {
     MessageID: id,
     ConversationID: conversationID,
@@ -6169,7 +6323,7 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
     TimestampMS: timestampMS,
     Status: status,
     IsFromMe: true,
-    source_platform: 'sms',
+    source_platform: platform,
   };
   if (mediaID) message.MediaID = mediaID;
   if (mimeType) message.MimeType = mimeType;
@@ -8426,15 +8580,19 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.setViewportSize({ width: 1280, height: 720 });
   await openConversation(page, 'Sarah Chen');
 
-  await page.locator('#file-input').setInputFiles({
-    name: 'modal-photo.png',
-    mimeType: 'image/png',
-    buffer: makeSolidPNG(1600, 1200),
-  });
-  await page.locator('#send-btn').click();
-  const inlineImg = page.locator('#messages-area .msg .msg-media img').last();
-  await expect(inlineImg).toBeVisible();
-  await expect.poll(() => inlineImg.evaluate(el => el.naturalWidth)).toBe(1600);
+  // Wait for both photos to load from the server so Previous has a confirmed neighbor.
+  const inlineImg = page.locator('#messages-area .msg.sent:not(:has(.status-sending, .status-failed))')
+    .locator('.msg-media img[src^="/api/media/"]').last();
+  for (const [width, height] of [[400, 300], [1600, 1200]]) {
+    await page.locator('#file-input').setInputFiles({
+      name: `modal-photo-${width}.png`,
+      mimeType: 'image/png',
+      buffer: makeSolidPNG(width, height),
+    });
+    await page.locator('#send-btn').click();
+    await expect(inlineImg).toBeVisible();
+    await expect(inlineImg).toHaveJSProperty('naturalWidth', width);
+  }
 
   await page.locator('#file-input').setInputFiles({
     name: 'modal-clip.webm',
@@ -8497,10 +8655,13 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.keyboard.press('Enter');
   await expect(zoomResetBtn).toHaveText('150%');
 
-  // Cycling Shift+Tab wraps inside the modal from first focusable to last focusable.
+  // Shift+Tab wraps from Close to Next, then reaches Previous.
   await closeBtn.focus();
   await page.keyboard.press('Shift+Tab');
-  await expect(zoomInBtn).toBeFocused();
+  await expect(overlay.locator('.fullscreen-next')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(overlay.locator('.fullscreen-prev')).toBeFocused();
+  await expect(overlay.locator('.fullscreen-prev')).toBeEnabled();
 
   // Disabling zoomOutBtn at 100% keeps focus inside the modal (never document.body).
   await zoomOutBtn.focus();
