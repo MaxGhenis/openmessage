@@ -2121,6 +2121,8 @@ html, body {
   text-align: center;
   overflow: hidden;
   position: relative;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 .emoji-full-panel .emoji-grid button.has-variants::after {
   content: '';
@@ -2164,6 +2166,8 @@ html, body {
   cursor: pointer;
   border-radius: 6px;
   line-height: 1;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 .emoji-variant-popover button:hover,
 .emoji-variant-popover button.active,
@@ -13931,7 +13935,7 @@ body.sidebar-resizing {
       const raw = localStorage.getItem(EMOJI_VARIANT_STORAGE_KEY);
       if (!raw) return {};
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     } catch {
       return {};
     }
@@ -13960,6 +13964,7 @@ body.sidebar-resizing {
       btn.textContent = chosenEmoji;
       btn.title = label;
       btn.setAttribute('aria-label', label);
+      btn.style.fontSize = '';
       delete btn.dataset.fittedWidth;
     });
     fitOpenEmojiGrids();
@@ -14050,6 +14055,7 @@ body.sidebar-resizing {
     let dragOriginX = 0;
     let dragOriginY = 0;
     let hasMovedDuringDrag = false;
+    let activePointerId = null;
     const clearLongPress = () => {
       if (longPressTimer) {
         clearTimeout(longPressTimer);
@@ -14062,6 +14068,13 @@ body.sidebar-resizing {
         pop.querySelectorAll('button.drag-hover').forEach((b) => b.classList.remove('drag-hover'));
       }
     };
+    const resetGestureState = () => {
+      clearLongPress();
+      dragSelectArmed = false;
+      hasMovedDuringDrag = false;
+      activePointerId = null;
+      clearDragHover();
+    };
     const hitVariantButton = (clientX, clientY) => {
       const pop = panel.querySelector(':scope > .emoji-variant-popover.show');
       if (!pop) return null;
@@ -14072,9 +14085,7 @@ body.sidebar-resizing {
     const grid = panel.querySelector('.emoji-grid');
     if (grid) {
       grid.addEventListener('scroll', () => {
-        clearLongPress();
-        dragSelectArmed = false;
-        clearDragHover();
+        resetGestureState();
         closeAllEmojiVariantPopovers();
       }, { passive: true });
     }
@@ -14096,18 +14107,18 @@ body.sidebar-resizing {
     }
     panel.addEventListener('pointerdown', (e) => {
       if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover')) {
+        resetGestureState();
         if (isCompose && isComposeEmojiPrimaryPointer(e)) setComposeEmojiPointerGuard(true);
         return;
       }
       const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
-      clearLongPress();
-      dragSelectArmed = false;
-      clearDragHover();
+      resetGestureState();
       if (!btn) {
         closeAllEmojiVariantPopovers();
         return;
       }
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      activePointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
       longPressTimer = setTimeout(() => {
@@ -14123,6 +14134,10 @@ body.sidebar-resizing {
       }, 400);
     });
     panel.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'mouse' && e.buttons === 0 && (longPressTimer || dragSelectArmed)) {
+        resetGestureState();
+        return;
+      }
       if (longPressTimer && Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
         clearLongPress();
       }
@@ -14134,17 +14149,19 @@ body.sidebar-resizing {
       const vBtn = hitVariantButton(e.clientX, e.clientY);
       if (vBtn) vBtn.classList.add('drag-hover');
     });
-    panel.addEventListener('pointerup', (e) => {
+    const handlePointerUp = (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
       clearLongPress();
+      activePointerId = null;
       if (!dragSelectArmed) return;
       const wasMoved = hasMovedDuringDrag;
       const baseEmoji = dragBaseEmoji;
       dragSelectArmed = false;
       hasMovedDuringDrag = false;
+      suppressClickUntil = Date.now() + 500;
       const vBtn = wasMoved ? hitVariantButton(e.clientX, e.clientY) : null;
       clearDragHover();
       if (vBtn) {
-        suppressClickUntil = Date.now() + 500;
         const chosen = vBtn.dataset.emoji;
         const pop = panel.querySelector(':scope > .emoji-variant-popover');
         if (pop) pop.classList.remove('show');
@@ -14154,21 +14171,19 @@ body.sidebar-resizing {
           onSelect(chosen);
         }
       }
-    });
-    panel.addEventListener('pointercancel', () => {
-      clearLongPress();
-      dragSelectArmed = false;
-      hasMovedDuringDrag = false;
-      clearDragHover();
+    };
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      resetGestureState();
     });
     panel.addEventListener('contextmenu', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
       if (!btn) return;
       e.preventDefault();
       e.stopPropagation();
-      clearLongPress();
-      dragSelectArmed = false;
-      clearDragHover();
+      if (dragSelectArmed) return;
+      resetGestureState();
       openEmojiVariantPopover(panel, btn, onSelect);
     });
     panel.addEventListener('click', (e) => {

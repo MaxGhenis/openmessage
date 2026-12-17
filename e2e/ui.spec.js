@@ -2592,28 +2592,45 @@ test('compose and reaction emoji pickers search, roll up, and long-press person-
   await facepalmTile.click();
   await expect(page.locator('#compose-input')).toHaveValue('🤦');
 
-  // Long-press (>400ms) opens the variant popover without inserting on release.
+  // Long-press held >= 950ms without dragging opens the variant popover without inserting on release.
   const box = await facepalmTile.boundingBox();
   expect(box).not.toBeNull();
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
-  await page.waitForTimeout(450);
+  await page.waitForTimeout(950);
   const composeVariantPop = composePanel.locator('.emoji-variant-popover');
   await expect(composeVariantPop).toHaveClass(/show/);
   await page.mouse.up();
   await expect(page.locator('#compose-input')).toHaveValue('🤦');
+  await expect(composeVariantPop).toHaveClass(/show/);
 
   // Escape closes only the variant popover, keeping the emoji drawer open.
   await page.keyboard.press('Escape');
   await expect(composeVariantPop).not.toHaveClass(/show/);
   await expect(composePanel).toHaveClass(/show/);
 
+  // Pressing on a tile and releasing outside the panel cleans up gesture state without leaking a click or double-inserting.
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦');
+  await page.locator('#compose-emoji-btn').click();
+  await expect(composePanel).toHaveClass(/show/);
+  await composeSearch.fill('woman facepalm');
+  await facepalmTile.click({ button: 'right' });
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await composeVariantPop.locator('button[data-emoji="🤦"]').click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦');
+
   // Right-click also opens the variant popover; selecting 🤦‍♂️ inserts it and updates the tile.
   await facepalmTile.click({ button: 'right' });
   await expect(composeVariantPop).toHaveClass(/show/);
   await composeVariantPop.locator('button[data-emoji="🤦‍♂️"]').click();
   await expect(composeVariantPop).not.toHaveClass(/show/);
-  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦‍♂️');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦🤦‍♂️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♂️');
 
   // Hold-and-drag onto a variant highlights it and selects on release.
@@ -2627,7 +2644,7 @@ test('compose and reaction emoji pickers search, roll up, and long-press person-
   await expect(composeVariantPop.locator('button[data-emoji="🤦‍♀️"]')).toHaveClass(/drag-hover/);
   await page.mouse.up();
   await expect(composeVariantPop).not.toHaveClass(/show/);
-  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦‍♂️🤦‍♀️');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦🤦‍♂️🤦‍♀️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
 
   await composeSearch.fill('idk');
