@@ -4340,6 +4340,15 @@ body.sidebar-resizing {
   }
 }
 
+/* On a phone the keyboard is usually up while search results show, and a
+   media query can't see it, so the rail keeps to one row then. It follows
+   the results, not focus, so it stays still when focus moves. */
+@media (max-width: 768px) {
+  .favorites-rail.showing-search-results {
+    max-height: 50px;
+  }
+}
+
 .favorites-rail[hidden] {
   display: none;
 }
@@ -12770,6 +12779,7 @@ body.sidebar-resizing {
       allConversations = convos;
     }
     renderFavoritesRail();
+    if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
     renderTabs();
     const tabConvos = isSearch ? convos : filterConversationsByTab(convos);

@@ -1457,7 +1457,20 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   // On a phone in portrait, an open thread covers the list, and the rail wraps up to three rows.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-back-btn').click();
-  await expectLayout(390, 844, threeRows, 400);
+  await expectLayout(390, 844, threeRows, 408);
+  // While search results show, the keyboard is usually up and the layout can't
+  // see it, so the rail keeps to one row. Focus alone changes nothing, and the
+  // rail doesn't move when focus leaves the search box.
+  await page.locator('#search-input').focus();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(threeRows);
+  await page.locator('#search-input').fill('Jordan');
+  await expect.poll(railHeight).toBe(oneRow);
+  await page.locator('#search-input').blur();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(oneRow);
+  await page.locator('#search-input').fill('');
+  await expect.poll(railHeight).toBe(threeRows);
 
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.locator('#outbox-toggle-btn').click();
@@ -1465,6 +1478,48 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 800, oneRow, 45);
   await page.locator('#outbox-tray-close').click();
   await expectLayout(1100, 800, threeRows, 350);
+  // A desktop has no on-screen keyboard, so searching keeps three rows.
+  await page.locator('#search-input').fill('Jordan');
+  await expect(page.locator('#conversation-list .convo-item').first()).toBeVisible();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(threeRows);
+});
+
+// On a phone, search results stay put while focus moves.
+const showPhoneSearchResults = async (page, width, height) => {
+  const rail = await showFavorites(page, 40);
+  await page.setViewportSize({ width, height });
+  if (await page.locator('#chat-back-btn').isVisible()) await page.locator('#chat-back-btn').click();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  const railHeight = () => rail.evaluate(el => el.getBoundingClientRect().height);
+  await expect.poll(railHeight).toBe(142);
+  await page.locator('#search-input').fill('Jordan');
+  await expect.poll(railHeight).toBe(50);
+  const firstResult = page.locator('#conversation-list .convo-item').first();
+  await expect(firstResult).toBeVisible();
+  return { railHeight, firstResult };
+};
+
+test('on a small phone, naming a new tab leaves the search results where they are', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 360, 640);
+  const resultTop = () => firstResult.evaluate(el => el.getBoundingClientRect().top);
+  const before = await resultTop();
+
+  // The new tab's name box takes focus from the search box, with the keyboard still up.
+  await page.locator('#sidebar-tab-add').click();
+  await expect(page.locator('.sidebar-tab-input')).toBeFocused();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(50);
+  expect(await resultTop()).toBe(before);
+});
+
+test('on a phone, one click on a search result opens it', async ({ page }) => {
+  const { firstResult } = await showPhoneSearchResults(page, 390, 844);
+  await page.locator('#search-input').focus();
+  // Pressing the mouse takes focus from the search box before the click lands.
+  await firstResult.click();
+  await expect(page.locator('.sidebar')).toBeHidden();
+  await expect(page.locator('#chat-header')).toBeVisible();
 });
 
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
