@@ -2120,6 +2120,62 @@ html, body {
   line-height: 1;
   text-align: center;
   overflow: hidden;
+  position: relative;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.emoji-full-panel .emoji-grid button.has-variants::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 0 0 5px 5px;
+  border-color: transparent transparent var(--text-muted) transparent;
+  opacity: 0.7;
+  pointer-events: none;
+}
+.emoji-variant-popover {
+  position: absolute;
+  z-index: 80;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-soft);
+  touch-action: none;
+}
+.emoji-variant-popover.show {
+  display: flex;
+}
+.emoji-variant-popover button {
+  background: none;
+  border: none;
+  font-size: 24px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 6px;
+  line-height: 1;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.emoji-variant-popover button:hover,
+.emoji-variant-popover button.active,
+.emoji-variant-popover button.drag-hover {
+  background: var(--accent-dim);
+}
+.emoji-variant-popover button.drag-hover {
+  transform: scale(1.15);
 }
 .emoji-full-panel .emoji-grid button:hover {
   background: var(--accent-dim);
@@ -7165,7 +7221,7 @@ body.sidebar-resizing {
   // Full emoji dataset by category
   const EMOJI_CATEGORIES = [
     { name: 'Smileys', emojis: ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','😊','😇','🥰','😍','🤩','😘','😗','😚','😙','🥲','😋','😛','😜','🤪','😝','🤑','🤗','🤭','🤫','🤔','🫡','🤐','🤨','😐','😑','😶','🫥','😏','😒','🙄','😬','🤥','😌','😔','😪','🤤','😴','😷','🤒','🤕','🤢','🤮','🥵','🥶','🥴','😵','🤯','🤠','🥳','🥸','😎','🤓','🧐','😕','🫤','😟','🙁','😮','😯','😲','😳','🥺','🥹','😦','😧','😨','😰','😥','😢','😭','😱','😖','😣','😞','😓','😩','😫','🥱','😤','😡','😠','🤬','😈','👿','💀','☠️','💩','🤡','👹','👺','👻','👽','👾','🤖'] },
-    { name: 'Gestures', emojis: ['👋','🤚','🖐️','✋','🖖','🫱','🫲','🫳','🫴','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','🫵','👍','👎','✊','👊','🤛','🤜','👏','🙌','🫶','👐','🤲','🤝','🙏','✍️','💅','🤳','💪','🦾','🦿'] },
+    { name: 'Gestures', emojis: ['👋','🤚','🖐️','✋','🖖','🫱','🫲','🫳','🫴','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','🫵','👍','👎','✊','👊','🤛','🤜','👏','🙌','🫶','👐','🤲','🤝','🙏','✍️','💅','🤳','💪','🦾','🦿','🤦','🤷','🙅','🙆','💁','🙋','🙇','🧏','🙍','🙎'] },
     { name: 'Hearts', emojis: ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❤️‍🔥','❤️‍🩹','❣️','💕','💞','💓','💗','💖','💘','💝','💟'] },
     { name: 'Animals', emojis: ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐻‍❄️','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🙈','🙉','🙊','🐒','🐔','🐧','🐦','🐤','🐣','🐥','🦆','🦅','🦉','🦇','🐺','🐗','🐴','🦄','🐝','🪱','🐛','🦋','🐌','🐞','🐜','🪰','🪲','🪳','🦟','🦗','🕷️','🦂','🐢','🐍','🦎','🦖','🦕','🐙','🦑','🦐','🦞','🦀','🐡','🐠','🐟','🐬','🐳','🐋','🦈','🪸','🐊','🐅','🐆','🦓','🦍','🦧','🐘','🦛','🦏','🐪','🐫','🦒','🦘','🦬','🐃','🐂','🐄','🐎','🐖','🐏','🐑','🦙','🐐','🦌','🐕','🐩','🦮','🐕‍🦺','🐈','🐈‍⬛','🪶','🐓','🦃','🦤','🦚','🦜','🦢','🦩','🕊️','🐇','🦝','🦨','🦡','🦫','🦦','🦥','🐁','🐀','🐿️','🦔'] },
     { name: 'Food', emojis: ['🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍈','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦','🥬','🥒','🌶️','🫑','🌽','🥕','🫒','🧄','🧅','🥔','🍠','🫘','🥐','🥖','🍞','🥨','🥯','🧀','🥚','🍳','🧈','🥞','🧇','🥓','🥩','🍗','🍖','🌭','🍔','🍟','🍕','🫓','🥪','🥙','🧆','🌮','🌯','🫔','🥗','🥘','🫕','🥫','🍝','🍜','🍲','🍛','🍣','🍱','🥟','🦪','🍤','🍙','🍚','🍘','🍥','🥠','🥮','🍢','🍡','🍧','🍨','🍦','🥧','🧁','🍰','🎂','🍮','🍭','🍬','🍫','🍿','🍩','🍪','🌰','🥜','🍯','🥛','🍼','🫖','☕','🍵','🧃','🥤','🧋','🍶','🍺','🍻','🥂','🍷','🥃','🍸','🍹','🧉','🍾','🧊','🥄','🍴','🍽️','🥣','🥡','🥢'] },
@@ -7176,10 +7232,24 @@ body.sidebar-resizing {
     { name: 'Flags', emojis: ['🏁','🚩','🎌','🏴','🏳️','🏳️‍🌈','🏳️‍⚧️','🏴‍☠️','🇺🇸','🇬🇧','🇫🇷','🇩🇪','🇯🇵','🇰🇷','🇨🇳','🇮🇳','🇧🇷','🇨🇦','🇦🇺','🇲🇽','🇮🇹','🇪🇸','🇷🇺','🇿🇦','🇳🇬','🇦🇷','🇨🇴','🇵🇪','🇨🇱','🇻🇪','🇪🇨','🇧🇴','🇵🇾','🇺🇾','🇬🇾','🇸🇷','🇹🇷','🇸🇦','🇦🇪','🇮🇱','🇪🇬','🇰🇪','🇹🇿','🇪🇹','🇬🇭','🇨🇮','🇸🇳','🇲🇱','🇹🇭','🇻🇳','🇵🇭','🇮🇩','🇲🇾','🇸🇬','🇳🇿','🇫🇮','🇸🇪','🇳🇴','🇩🇰','🇳🇱','🇧🇪','🇨🇭','🇦🇹','🇵🇱','🇨🇿','🇭🇺','🇷🇴','🇬🇷','🇵🇹','🇮🇪','🇮🇸','🇭🇷','🇺🇦','🇬🇪','🇦🇲','🇦🇿','🇰🇿','🇺🇿','🇵🇰','🇧🇩','🇱🇰','🇳🇵','🇲🇲','🇰🇭','🇱🇦','🇲🇳','🇹🇼','🇭🇰','🇲🇴','🇯🇲','🇹🇹','🇧🇸','🇧🇧','🇭🇹','🇩🇴','🇨🇺','🇵🇷','🇵🇦','🇨🇷','🇬🇹','🇭🇳','🇸🇻','🇳🇮','🇧🇿','🇶🇦','🇰🇼','🇧🇭','🇴🇲','🇯🇴','🇱🇧','🇮🇶','🇮🇷','🇦🇫','🇱🇾','🇹🇳','🇩🇿','🇲🇦'] },
   ];
 
+  // Rolled-up emoji variants (base emoji → [default, ...variants])
+  const EMOJI_VARIANTS = {
+    '🤦': ['🤦', '🤦‍♂️', '🤦‍♀️'],
+    '🤷': ['🤷', '🤷‍♂️', '🤷‍♀️'],
+    '🙅': ['🙅', '🙅‍♂️', '🙅‍♀️'],
+    '🙆': ['🙆', '🙆‍♂️', '🙆‍♀️'],
+    '💁': ['💁', '💁‍♂️', '💁‍♀️'],
+    '🙋': ['🙋', '🙋‍♂️', '🙋‍♀️'],
+    '🙇': ['🙇', '🙇‍♂️', '🙇‍♀️'],
+    '🧏': ['🧏', '🧏‍♂️', '🧏‍♀️'],
+    '🙍': ['🙍', '🙍‍♂️', '🙍‍♀️'],
+    '🙎': ['🙎', '🙎‍♂️', '🙎‍♀️'],
+  };
+
   // Emoji search names (emoji → space-separated keywords)
   const EN = {
     '😀':'grinning happy','😃':'grinning big eyes happy','😄':'grinning squinting happy','😁':'beaming grin','😆':'squinting laughing','😅':'sweat grinning nervous','🤣':'rofl rolling floor laughing','😂':'joy crying laughing tears','🙂':'slightly smiling','😊':'smiling blush','😇':'angel innocent halo','🥰':'smiling hearts love','😍':'heart eyes love','🤩':'star struck excited','😘':'kiss blowing','😗':'kissing','😚':'kissing closed eyes','😙':'kissing smiling','🥲':'smiling tear sad happy','😋':'yummy delicious tongue','😛':'tongue out','😜':'winking tongue','🤪':'zany crazy wild','😝':'squinting tongue','🤑':'money face rich','🤗':'hugging hug','🤭':'hand over mouth giggle','🤫':'shushing quiet secret','🤔':'thinking hmm','🫡':'salute','🤐':'zipper mouth shut','🤨':'raised eyebrow skeptical','😐':'neutral face','😑':'expressionless','😶':'no mouth silent','🫥':'dotted line invisible','😏':'smirking smug','😒':'unamused','🙄':'eye roll','😬':'grimacing awkward','🤥':'lying pinocchio','😌':'relieved','😔':'pensive sad','😪':'sleepy tired','🤤':'drooling','😴':'sleeping zzz','😷':'mask sick','🤒':'thermometer sick fever','🤕':'bandage hurt injured','🤢':'nauseated green sick','🤮':'vomiting sick throw up','🥵':'hot sweating','🥶':'cold freezing','🥴':'woozy dizzy drunk','😵':'dizzy knocked out','🤯':'exploding head mind blown','🤠':'cowboy hat','🥳':'party celebration','🥸':'disguise glasses nose','😎':'sunglasses cool','🤓':'nerd glasses','🧐':'monocle','😕':'confused','🫤':'diagonal mouth','😟':'worried','🙁':'frowning sad','😮':'open mouth surprised','😯':'hushed','😲':'astonished shocked','😳':'flushed embarrassed','🥺':'pleading puppy eyes','🥹':'holding back tears','😦':'frowning open mouth','😧':'anguished','😨':'fearful scared','😰':'anxious sweat','😥':'sad relieved','😢':'crying tear','😭':'loudly crying sobbing','😱':'screaming fear','😖':'confounded','😣':'persevering','😞':'disappointed','😓':'downcast sweat','😩':'weary tired','😫':'tired exhausted','🥱':'yawning boring','😤':'huffing angry steam','😡':'pouting angry red','😠':'angry','🤬':'swearing cursing','😈':'smiling devil','👿':'angry devil','💀':'skull dead','☠️':'skull crossbones death','💩':'poop poo','🤡':'clown','👹':'ogre monster','👺':'goblin','👻':'ghost boo','👽':'alien','👾':'space invader game','🤖':'robot',
-    '👋':'wave waving hello hi bye','🤚':'raised back hand','🖐️':'hand fingers splayed','✋':'raised hand stop high five','🖖':'vulcan spock','🫱':'rightward hand','🫲':'leftward hand','🫳':'palm down','🫴':'palm up','👌':'ok okay perfect','🤌':'pinched fingers italian','🤏':'pinching small tiny','✌️':'peace victory','🤞':'crossed fingers luck','🫰':'hand with index and thumb crossed','🤟':'love you sign','🤘':'rock on metal','🤙':'call me shaka hang loose','👈':'pointing left','👉':'pointing right','👆':'pointing up','🖕':'middle finger','👇':'pointing down','☝️':'index pointing up','🫵':'pointing at viewer','👍':'thumbs up like yes good','👎':'thumbs down dislike no bad','✊':'raised fist','👊':'fist bump punch','🤛':'left fist bump','🤜':'right fist bump','👏':'clapping clap applause','🙌':'raising hands celebration','🫶':'heart hands love','👐':'open hands','🤲':'palms up','🤝':'handshake deal','🙏':'pray please thank you folded hands namaste','✍️':'writing','💅':'nail polish','🤳':'selfie','💪':'muscle strong bicep flex','🦾':'mechanical arm prosthetic','🦿':'mechanical leg prosthetic',
+    '👋':'wave waving hello hi bye','🤚':'raised back hand','🖐️':'hand fingers splayed','✋':'raised hand stop high five','🖖':'vulcan spock','🫱':'rightward hand','🫲':'leftward hand','🫳':'palm down','🫴':'palm up','👌':'ok okay perfect','🤌':'pinched fingers italian','🤏':'pinching small tiny','✌️':'peace victory','🤞':'crossed fingers luck','🫰':'hand with index and thumb crossed','🤟':'love you sign','🤘':'rock on metal','🤙':'call me shaka hang loose','👈':'pointing left','👉':'pointing right','👆':'pointing up','🖕':'middle finger','👇':'pointing down','☝️':'index pointing up','🫵':'pointing at viewer','👍':'thumbs up like yes good','👎':'thumbs down dislike no bad','✊':'raised fist','👊':'fist bump punch','🤛':'left fist bump','🤜':'right fist bump','👏':'clapping clap applause','🙌':'raising hands celebration','🫶':'heart hands love','👐':'open hands','🤲':'palms up','🤝':'handshake deal','🙏':'pray please thank you folded hands namaste','✍️':'writing','💅':'nail polish','🤳':'selfie','💪':'muscle strong bicep flex','🦾':'mechanical arm prosthetic','🦿':'mechanical leg prosthetic','🤦':'person facepalming facepalm face palm smh','🤦‍♂️':'man facepalming facepalm face palm smh','🤦‍♀️':'woman facepalming facepalm face palm smh','🤷':'person shrugging shrug idk dunno','🤷‍♂️':'man shrugging shrug idk dunno','🤷‍♀️':'woman shrugging shrug idk dunno','🙅':'person gesturing no stop nope','🙅‍♂️':'man gesturing no stop nope','🙅‍♀️':'woman gesturing no stop nope','🙆':'person gesturing ok okay','🙆‍♂️':'man gesturing ok okay','🙆‍♀️':'woman gesturing ok okay','💁':'person tipping hand information sassy help','💁‍♂️':'man tipping hand information sassy help','💁‍♀️':'woman tipping hand information sassy help','🙋':'person raising hand question volunteer hi','🙋‍♂️':'man raising hand question volunteer hi','🙋‍♀️':'woman raising hand question volunteer hi','🙇':'person bowing bow sorry apologize respect','🙇‍♂️':'man bowing bow sorry apologize respect','🙇‍♀️':'woman bowing bow sorry apologize respect','🧏':'deaf person hearing','🧏‍♂️':'deaf man hearing','🧏‍♀️':'deaf woman hearing','🙍':'person frowning frown sad','🙍‍♂️':'man frowning frown sad','🙍‍♀️':'woman frowning frown sad','🙎':'person pouting pout upset','🙎‍♂️':'man pouting pout upset','🙎‍♀️':'woman pouting pout upset',
     '❤️':'red heart love','🧡':'orange heart','💛':'yellow heart','💚':'green heart','💙':'blue heart','💜':'purple heart','🖤':'black heart','🤍':'white heart','🤎':'brown heart','💔':'broken heart','❤️‍🔥':'heart fire burning','❤️‍🩹':'mending heart bandage','❣️':'heart exclamation','💕':'two hearts','💞':'revolving hearts','💓':'beating heart','💗':'growing heart','💖':'sparkling heart','💘':'heart arrow cupid','💝':'heart ribbon gift','💟':'heart decoration',
     '🐶':'dog puppy','🐱':'cat kitty','🐭':'mouse face','🐹':'hamster','🐰':'rabbit bunny','🦊':'fox','🐻':'bear','🐼':'panda','🐻‍❄️':'polar bear','🐨':'koala','🐯':'tiger face','🦁':'lion','🐮':'cow face','🐷':'pig face','🐸':'frog','🐵':'monkey face','🙈':'see no evil monkey','🙉':'hear no evil monkey','🙊':'speak no evil monkey','🐒':'monkey','🐔':'chicken','🐧':'penguin','🐦':'bird','🐤':'baby chick','🐣':'hatching chick','🐥':'front facing chick','🦆':'duck','🦅':'eagle','🦉':'owl','🦇':'bat','🐺':'wolf','🐗':'boar','🐴':'horse','🦄':'unicorn','🐝':'bee honeybee','🐛':'bug caterpillar','🦋':'butterfly','🐌':'snail','🐞':'ladybug','🐜':'ant','🐢':'turtle tortoise','🐍':'snake','🦎':'lizard','🦖':'trex dinosaur','🦕':'dinosaur sauropod','🐙':'octopus','🦑':'squid','🦐':'shrimp','🦞':'lobster','🦀':'crab','🐡':'blowfish','🐠':'tropical fish','🐟':'fish','🐬':'dolphin','🐳':'whale spouting','🐋':'whale','🦈':'shark','🐊':'crocodile','🐅':'tiger','🐆':'leopard','🦓':'zebra','🦍':'gorilla','🦧':'orangutan','🐘':'elephant','🦛':'hippo','🦏':'rhino','🐪':'camel','🐫':'two hump camel','🦒':'giraffe','🦘':'kangaroo','🐃':'water buffalo','🐂':'ox','🐄':'cow','🐎':'horse racing','🐖':'pig','🐏':'ram','🐑':'sheep','🦙':'llama','🐐':'goat','🦌':'deer','🐕':'dog','🐩':'poodle','🐈':'cat','🐈‍⬛':'black cat','🐓':'rooster','🦃':'turkey','🦚':'peacock','🦜':'parrot','🦢':'swan','🦩':'flamingo','🕊️':'dove peace','🐇':'rabbit','🦝':'raccoon','🦨':'skunk','🦡':'badger','🦫':'beaver','🦦':'otter','🦥':'sloth','🐁':'mouse','🐀':'rat','🐿️':'chipmunk squirrel','🦔':'hedgehog',
     '🍎':'red apple','🍐':'pear','🍊':'orange tangerine','🍋':'lemon','🍌':'banana','🍉':'watermelon','🍇':'grapes','🍓':'strawberry','🫐':'blueberries','🍈':'melon','🍒':'cherries','🍑':'peach','🥭':'mango','🍍':'pineapple','🥥':'coconut','🥝':'kiwi','🍅':'tomato','🍆':'eggplant aubergine','🥑':'avocado','🥦':'broccoli','🥬':'leafy green','🥒':'cucumber','🌶️':'hot pepper chili','🫑':'bell pepper','🌽':'corn','🥕':'carrot','🧄':'garlic','🧅':'onion','🥔':'potato','🍠':'sweet potato','🥐':'croissant','🥖':'baguette bread','🍞':'bread','🥨':'pretzel','🥯':'bagel','🧀':'cheese','🥚':'egg','🍳':'cooking fried egg','🥞':'pancakes','🧇':'waffle','🥓':'bacon','🥩':'steak meat','🍗':'poultry leg chicken','🍖':'meat bone','🌭':'hot dog','🍔':'hamburger burger','🍟':'french fries','🍕':'pizza','🥪':'sandwich','🥙':'pita falafel','🌮':'taco','🌯':'burrito','🥗':'salad','🥘':'stew','🍝':'spaghetti pasta','🍜':'noodles ramen','🍲':'pot food','🍛':'curry rice','🍣':'sushi','🍱':'bento box','🍤':'fried shrimp','🍙':'rice ball','🍚':'rice','🍘':'rice cracker','🍥':'fish cake','🍢':'oden','🍡':'dango','🍧':'shaved ice','🍨':'ice cream','🍦':'soft serve ice cream','🥧':'pie','🧁':'cupcake','🍰':'cake shortcake','🎂':'birthday cake','🍮':'custard pudding','🍭':'lollipop candy','🍬':'candy sweet','🍫':'chocolate bar','🍿':'popcorn','🍩':'donut doughnut','🍪':'cookie','🥜':'peanuts','🍯':'honey pot','🥛':'milk glass','🍼':'baby bottle','☕':'coffee hot','🍵':'tea','🧃':'juice box','🥤':'cup straw soda','🧋':'boba bubble tea','🍶':'sake','🍺':'beer mug','🍻':'clinking beers cheers','🥂':'champagne toast cheers','🍷':'wine glass','🥃':'whiskey tumbler','🍸':'cocktail martini','🍹':'tropical drink','🍾':'champagne bottle celebrate',
@@ -13866,6 +13936,283 @@ body.sidebar-resizing {
     return String(fallbackMessageId || '');
   }
 
+  const EMOJI_VARIANT_STORAGE_KEY = 'openmessage_emoji_variants';
+
+  function loadEmojiVariantPrefs() {
+    try {
+      const raw = localStorage.getItem(EMOJI_VARIANT_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function getPreferredEmojiVariant(baseEmoji) {
+    const variants = EMOJI_VARIANTS[baseEmoji];
+    if (!variants) return baseEmoji;
+    const prefs = loadEmojiVariantPrefs();
+    const chosen = prefs[baseEmoji];
+    return variants.includes(chosen) ? chosen : baseEmoji;
+  }
+
+  function setPreferredEmojiVariant(baseEmoji, chosenEmoji) {
+    const variants = EMOJI_VARIANTS[baseEmoji];
+    if (!variants || !variants.includes(chosenEmoji)) return;
+    try {
+      const prefs = loadEmojiVariantPrefs();
+      prefs[baseEmoji] = chosenEmoji;
+      localStorage.setItem(EMOJI_VARIANT_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {}
+    const label = EN[chosenEmoji] || chosenEmoji;
+    document.querySelectorAll('.emoji-grid button[data-base]').forEach((btn) => {
+      if (btn.dataset.base !== baseEmoji) return;
+      btn.dataset.emoji = chosenEmoji;
+      btn.textContent = chosenEmoji;
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.style.fontSize = '';
+      delete btn.dataset.fittedWidth;
+    });
+    fitOpenEmojiGrids();
+  }
+
+  function emojiSearchKeywords(baseEmoji) {
+    const variants = EMOJI_VARIANTS[baseEmoji];
+    if (!variants) return EN[baseEmoji] || baseEmoji;
+    const seen = new Set();
+    const words = [];
+    for (const v of variants) {
+      const kw = EN[v] || '';
+      for (const w of kw.split(/\s+/)) {
+        if (w && !seen.has(w)) {
+          seen.add(w);
+          words.push(w);
+        }
+      }
+    }
+    return words.length ? words.join(' ') : (EN[baseEmoji] || baseEmoji);
+  }
+
+  function closeAllEmojiVariantPopovers(exceptPanel = null) {
+    document.querySelectorAll('.emoji-variant-popover.show').forEach((pop) => {
+      if (exceptPanel && pop.parentElement === exceptPanel) return;
+      pop.classList.remove('show');
+    });
+  }
+
+  function openEmojiVariantPopover(panel, btn, onSelect) {
+    if (!panel || !btn) return;
+    const baseEmoji = btn.dataset.base || btn.dataset.emoji || '';
+    const variants = EMOJI_VARIANTS[baseEmoji];
+    if (!variants || variants.length < 2) return;
+    closeAllEmojiVariantPopovers(panel);
+    let pop = panel.querySelector(':scope > .emoji-variant-popover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.className = 'emoji-variant-popover';
+      pop.setAttribute('role', 'menu');
+      pop.setAttribute('aria-label', 'Emoji variants');
+      panel.appendChild(pop);
+    }
+    const activeEmoji = btn.dataset.emoji || baseEmoji;
+    const buttons = variants.map((variant) => {
+      const vBtn = document.createElement('button');
+      vBtn.type = 'button';
+      vBtn.setAttribute('role', 'menuitem');
+      const vLabel = EN[variant] || variant;
+      vBtn.dataset.emoji = variant;
+      vBtn.setAttribute('aria-label', vLabel);
+      vBtn.title = vLabel;
+      vBtn.textContent = variant;
+      if (variant === activeEmoji) vBtn.classList.add('active');
+      vBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (panel === $composeEmojiPanel) setComposeEmojiPointerGuard(false);
+        pop.classList.remove('show');
+        setPreferredEmojiVariant(baseEmoji, variant);
+        onSelect(variant);
+      });
+      return vBtn;
+    });
+    pop.replaceChildren(...buttons);
+    pop.classList.add('show');
+
+    const panelRect = panel.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    let left = btnRect.left - panelRect.left + (btnRect.width - popRect.width) / 2;
+    left = Math.max(8, Math.min(left, Math.max(8, panelRect.width - popRect.width - 8)));
+    let top = btnRect.top - panelRect.top - popRect.height - 4;
+    if (top < 4) top = btnRect.bottom - panelRect.top + 4;
+    top = Math.max(4, Math.min(top, Math.max(4, panelRect.height - popRect.height - 4)));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function attachEmojiVariantHandlers(panel, onSelect, { isCompose = false } = {}) {
+    if (!panel || panel.dataset.variantHandlers === 'true') return;
+    panel.dataset.variantHandlers = 'true';
+    let longPressTimer = null;
+    let startX = 0;
+    let startY = 0;
+    let suppressClickUntil = 0;
+    let dragSelectArmed = false;
+    let dragBaseEmoji = '';
+    let dragOriginX = 0;
+    let dragOriginY = 0;
+    let hasMovedDuringDrag = false;
+    let activePointerId = null;
+    const clearLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
+    const clearDragHover = () => {
+      const pop = panel.querySelector(':scope > .emoji-variant-popover');
+      if (pop) {
+        pop.querySelectorAll('button.drag-hover').forEach((b) => b.classList.remove('drag-hover'));
+      }
+    };
+    const detachWindowGestureListeners = () => {
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+    };
+    const resetGestureState = () => {
+      clearLongPress();
+      dragSelectArmed = false;
+      hasMovedDuringDrag = false;
+      activePointerId = null;
+      detachWindowGestureListeners();
+      clearDragHover();
+    };
+    const handlePointerUp = (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      clearLongPress();
+      activePointerId = null;
+      detachWindowGestureListeners();
+      if (!dragSelectArmed) return;
+      const wasMoved = hasMovedDuringDrag;
+      const baseEmoji = dragBaseEmoji;
+      dragSelectArmed = false;
+      hasMovedDuringDrag = false;
+      suppressClickUntil = Date.now() + 500;
+      const vBtn = wasMoved ? hitVariantButton(e.clientX, e.clientY) : null;
+      clearDragHover();
+      if (vBtn) {
+        const chosen = vBtn.dataset.emoji;
+        const pop = panel.querySelector(':scope > .emoji-variant-popover');
+        if (pop) pop.classList.remove('show');
+        if (isCompose) setComposeEmojiPointerGuard(false);
+        if (chosen) {
+          setPreferredEmojiVariant(baseEmoji, chosen);
+          onSelect(chosen);
+        }
+      }
+    };
+    const handlePointerCancel = (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      resetGestureState();
+    };
+    const hitVariantButton = (clientX, clientY) => {
+      const pop = panel.querySelector(':scope > .emoji-variant-popover.show');
+      if (!pop) return null;
+      const el = document.elementFromPoint(clientX, clientY);
+      const vBtn = el && el.closest ? el.closest('.emoji-variant-popover button') : null;
+      return vBtn && pop.contains(vBtn) ? vBtn : null;
+    };
+    const grid = panel.querySelector('.emoji-grid');
+    if (grid) {
+      grid.addEventListener('scroll', () => {
+        resetGestureState();
+        closeAllEmojiVariantPopovers();
+      }, { passive: true });
+    }
+    panel.addEventListener('touchmove', (e) => {
+      if (dragSelectArmed) e.preventDefault();
+    }, { passive: false });
+    if (isCompose) {
+      panel.addEventListener('touchstart', (e) => {
+        if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover button')) {
+          setComposeEmojiPointerGuard(true);
+        }
+      }, { passive: true });
+      panel.addEventListener('mousedown', (e) => {
+        if (isComposeEmojiPrimaryPointer(e) && e.target && e.target.closest && e.target.closest('.emoji-variant-popover button')) {
+          setComposeEmojiPointerGuard(true);
+          e.preventDefault();
+        }
+      });
+    }
+    panel.addEventListener('pointerdown', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover')) {
+        resetGestureState();
+        if (isCompose && isComposeEmojiPrimaryPointer(e)) setComposeEmojiPointerGuard(true);
+        return;
+      }
+      const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
+      resetGestureState();
+      if (!btn) {
+        closeAllEmojiVariantPopovers();
+        return;
+      }
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      activePointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      window.addEventListener('pointerup', handlePointerUp);
+      window.addEventListener('pointercancel', handlePointerCancel);
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        suppressClickUntil = Date.now() + 500;
+        dragSelectArmed = true;
+        dragBaseEmoji = btn.dataset.base || btn.dataset.emoji || '';
+        dragOriginX = startX;
+        dragOriginY = startY;
+        hasMovedDuringDrag = false;
+        if (isCompose) setComposeEmojiPointerGuard(false);
+        openEmojiVariantPopover(panel, btn, onSelect);
+      }, 400);
+    });
+    panel.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'mouse' && e.buttons === 0 && (longPressTimer || dragSelectArmed)) {
+        resetGestureState();
+        return;
+      }
+      if (longPressTimer && Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
+        clearLongPress();
+      }
+      if (!dragSelectArmed) return;
+      if (Math.hypot(e.clientX - dragOriginX, e.clientY - dragOriginY) > 4) {
+        hasMovedDuringDrag = true;
+      }
+      clearDragHover();
+      const vBtn = hitVariantButton(e.clientX, e.clientY);
+      if (vBtn) vBtn.classList.add('drag-hover');
+    });
+    panel.addEventListener('contextmenu', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button.has-variants') : null;
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (dragSelectArmed) return;
+      resetGestureState();
+      openEmojiVariantPopover(panel, btn, onSelect);
+    });
+    panel.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover')) return;
+      if (Date.now() < suppressClickUntil) {
+        suppressClickUntil = 0;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      closeAllEmojiVariantPopovers();
+    }, true);
+  }
+
   // Build emoji full panel from DOM nodes (no inline handlers; the CSP
   // refuses them and the parent .emoji-full-panel delegates input/click).
   function populateEmojiFullPanel(panel, messageId) {
@@ -13883,15 +14230,19 @@ body.sidebar-resizing {
       label.className = 'emoji-cat-label';
       label.textContent = cat.name;
       grid.appendChild(label);
-      cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || emoji;
+      cat.emojis.forEach(baseEmoji => {
+        const displayEmoji = getPreferredEmojiVariant(baseEmoji);
+        const labelText = EN[displayEmoji] || displayEmoji;
+        const searchName = emojiSearchKeywords(baseEmoji);
         const button = document.createElement('button');
         button.type = 'button';
-        button.dataset.emoji = emoji;
-        button.dataset.name = name;
-        button.setAttribute('aria-label', name);
-        button.title = name;
-        button.textContent = emoji;
+        button.dataset.base = baseEmoji;
+        button.dataset.emoji = displayEmoji;
+        button.dataset.name = searchName;
+        if (EMOJI_VARIANTS[baseEmoji]) button.classList.add('has-variants');
+        button.setAttribute('aria-label', labelText);
+        button.title = labelText;
+        button.textContent = displayEmoji;
         grid.appendChild(button);
       });
     });
@@ -14493,6 +14844,10 @@ body.sidebar-resizing {
         if (!btn) return;
         const resolvedId = emojiPanelMessageID(fullPanelEl, message.MessageID);
         if (resolvedId) sendReactionFromGrid(btn, resolvedId);
+      });
+      attachEmojiVariantHandlers(fullPanelEl, (chosenEmoji) => {
+        const resolvedId = emojiPanelMessageID(fullPanelEl, message.MessageID);
+        if (resolvedId) sendReaction(resolvedId, chosenEmoji);
       });
     }
     el.querySelector('.action-react').addEventListener('click', (e) => {
@@ -17084,9 +17439,12 @@ body.sidebar-resizing {
     html += '<div class="emoji-grid" id="compose-emoji-grid">';
     EMOJI_CATEGORIES.forEach(cat => {
       html += `<div class="emoji-cat-label">${escapeHtml(cat.name)}</div>`;
-      cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || emoji;
-        html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(name)}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
+      cat.emojis.forEach(baseEmoji => {
+        const displayEmoji = getPreferredEmojiVariant(baseEmoji);
+        const labelText = EN[displayEmoji] || displayEmoji;
+        const searchName = emojiSearchKeywords(baseEmoji);
+        const variantClass = EMOJI_VARIANTS[baseEmoji] ? ' class="has-variants"' : '';
+        html += `<button type="button"${variantClass} data-base="${escapeHtml(baseEmoji)}" data-emoji="${escapeHtml(displayEmoji)}" data-name="${escapeHtml(searchName)}" aria-label="${escapeHtml(labelText)}" title="${escapeHtml(labelText)}">${escapeHtml(displayEmoji)}</button>`;
       });
     });
     html += '</div>';
@@ -17128,6 +17486,9 @@ body.sidebar-resizing {
       setComposeEmojiPointerGuard(false);
       insertComposeEmoji(btn.dataset.emoji || btn.textContent.trim());
     });
+    attachEmojiVariantHandlers($composeEmojiPanel, (chosenEmoji) => {
+      insertComposeEmoji(chosenEmoji);
+    }, { isCompose: true });
   }
 
   function fitEmojiGridButtons(grid) {
@@ -17179,10 +17540,12 @@ body.sidebar-resizing {
 
   function filterEmojiGrid(grid, value) {
     if (!grid) return;
+    closeAllEmojiVariantPopovers();
     const query = String(value || '').toLowerCase().trim();
+    const tokens = query ? query.split(/\s+/) : [];
     grid.querySelectorAll('button').forEach(btn => {
       const name = (btn.dataset.name || '').toLowerCase();
-      const match = !query || name.includes(query);
+      const match = !tokens.length || tokens.every(tok => name.includes(tok));
       btn.style.display = match ? '' : 'none';
     });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
@@ -17204,6 +17567,7 @@ body.sidebar-resizing {
   function closeComposeEmojiPanel(restoreFocusOrOpts = false) {
     if (!$composeEmojiPanel) return;
     clearComposeEmojiPointerGuard();
+    closeAllEmojiVariantPopovers();
     const restoreFocus = typeof restoreFocusOrOpts === 'object' && restoreFocusOrOpts !== null
       ? !!restoreFocusOrOpts.restoreFocus
       : !!restoreFocusOrOpts;
@@ -17217,6 +17581,7 @@ body.sidebar-resizing {
   }
 
   function closeAllEmojiPanels(exceptPanel = null, restoreFocusOrOpts = false) {
+    closeAllEmojiVariantPopovers();
     let closedAny = false;
     document.querySelectorAll('.emoji-picker.show').forEach(p => {
       p.classList.remove('show');
@@ -21177,6 +21542,11 @@ body.sidebar-resizing {
       if ($outboxTray && !$outboxTray.hidden) { closeOutboxTray(true); return; }
       if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(true); return; }
       // Close any open emoji pickers or full panels
+      const openVariantPopovers = document.querySelectorAll('.emoji-variant-popover.show');
+      if (openVariantPopovers.length) {
+        closeAllEmojiVariantPopovers();
+        return;
+      }
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');
       if (openPanels.length) {
         closeAllEmojiPanels(null, { restoreFocus: true });
