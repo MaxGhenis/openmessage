@@ -572,6 +572,106 @@ func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 			t.Fatalf("payload = %v", payload)
 		}
 	})
+
+	// Every direct chat lists your own number, so a note to yourself must not
+	// go to the newest chat that lists it. Stored chats don't always flag your
+	// own number, and when Google can't say which chat it is, nothing is sent.
+	for _, mode := range []struct {
+		name       string
+		status     map[string]any
+		bobID      string
+		sendPath   string
+		accepted   map[string]any
+		wantSelfID string
+	}{
+		{"v2", map[string]any{"v2_send": true, "v2_primary": true, "connected": true}, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "/api/v1/outbox/messages", map[string]any{"outbox_id": "out-1", "state": "queued"}, "33333333333333333333333333333333"},
+		{"v2 sending, legacy reads", map[string]any{"v2_send": true, "v2_primary": false, "connected": true}, "bob-legacy", "/api/v1/outbox/messages", map[string]any{"outbox_id": "out-1", "state": "queued"}, "self-legacy"},
+		{"legacy", map[string]any{"connected": true}, "bob-legacy", "/api/send", map[string]any{"message_id": "sent-1"}, "self-legacy"},
+	} {
+		for _, owner := range []struct{ name, participant string }{
+			{"flagged", `{"name":"Me","number":"+15550009999","is_me":true}`},
+			{"unflagged", `{"name":"Me","number":"+15550009999"}`},
+		} {
+			for _, lookupFails := range []bool{false, true} {
+				name := "sms to your own number asks Google, not another person's chat (" + mode.name + ", owner " + owner.name
+				if lookupFails {
+					name += ", Google can't say"
+				}
+				t.Run(name+")", func(t *testing.T) {
+					store, err := db.New(":memory:")
+					if err != nil {
+						t.Fatalf("create db: %v", err)
+					}
+					t.Cleanup(func() { store.Close() })
+					if err := store.UpsertConversation(&db.Conversation{
+						ConversationID: mode.bobID,
+						Name:           "Bob",
+						Participants:   `[{"name":"Bob","number":"+15550000001"},` + owner.participant + `]`,
+						SourcePlatform: "sms",
+					}); err != nil {
+						t.Fatalf("seed Bob's chat: %v", err)
+					}
+					var asked, sentTo []string
+					mux := http.NewServeMux()
+					mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+						json.NewEncoder(w).Encode(mode.status)
+					})
+					mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+						var req map[string]string
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							t.Errorf("decode new-conversation: %v", err)
+						}
+						asked = append(asked, req["phone_number"])
+						if lookupFails {
+							http.Error(w, `{"error":"not connected"}`, http.StatusServiceUnavailable)
+							return
+						}
+						json.NewEncoder(w).Encode(map[string]any{"conversation_id": mode.wantSelfID, "name": "Me"})
+					})
+					for _, path := range []string{"/api/v1/outbox/messages", "/api/send"} {
+						mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+							var req map[string]any
+							if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+								t.Errorf("decode send: %v", err)
+							}
+							id, _ := req["conversation_id"].(string)
+							sentTo = append(sentTo, path+" "+id)
+							if path != mode.sendPath {
+								http.Error(w, "unexpected send path", http.StatusInternalServerError)
+								return
+							}
+							json.NewEncoder(w).Encode(mode.accepted)
+						})
+					}
+					mux.HandleFunc("/api/v1/outbox/out-1", func(w http.ResponseWriter, r *http.Request) {
+						json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "confirmed"})
+					})
+					handler := daemonSendMessageHandler(Options{Daemon: daemonClientFor(t, mux), Reads: store})
+					req := mcp.CallToolRequest{}
+					req.Params.Arguments = map[string]any{"recipient": "+15550009999", "message": "note to self"}
+					result, err := handler(context.Background(), req)
+					if err != nil {
+						t.Fatalf("handler: %v", err)
+					}
+					if strings.Join(asked, ",") != "+15550009999" {
+						t.Fatalf("asked Google for %q, want +15550009999 once", asked)
+					}
+					if lookupFails {
+						if !result.IsError || len(sentTo) != 0 {
+							t.Fatalf("IsError=%v, sent %q; want an error and nothing sent (Bob's chat is %q)", result.IsError, sentTo, mode.bobID)
+						}
+						return
+					}
+					if result.IsError {
+						t.Fatalf("send failed: %+v", result)
+					}
+					if want := mode.sendPath + " " + mode.wantSelfID; strings.Join(sentTo, ",") != want {
+						t.Fatalf("sent %q, want only %q (Bob's chat is %q)", sentTo, want, mode.bobID)
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestDaemonSendGroupMessageAlwaysDirectsToApp(t *testing.T) {

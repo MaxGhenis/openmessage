@@ -227,6 +227,10 @@ function main() {
       ORDER BY c.active_at DESC, c.id ASC
     `).all();
 
+    // Desktop encrypts newer attachments on disk and keeps the key in localKey.
+    const attachmentColumns = new Set(db.pragma('table_info(message_attachments)').map((col) => col.name));
+    const encryptedExpr = attachmentColumns.has('localKey') ? 'COALESCE(length(ma.localKey), 0) > 0' : '0';
+
     const messagesSQL = `
       SELECT
         m.id AS id,
@@ -235,7 +239,8 @@ function main() {
         COALESCE(m.body, '') AS body,
         CASE WHEN typeof(m.sent_at) IN ('integer','real') THEN CAST(m.sent_at AS INTEGER) ELSE 0 END AS sent_at,
         CASE WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END AS received_at,
-        COALESCE(m.source, '') AS source,
+        -- Signal declares this column STRING, so SQLite keeps '+15551234567' as a number.
+        CASE WHEN typeof(m.source) = 'integer' THEN '+' || m.source ELSE COALESCE(m.source, '') END AS source,
         COALESCE(m.sourceServiceId, '') AS source_service_id,
         -- An edit changes the text but not this column, so it says nothing after one.
         m.mentionsMe IS 1 AND CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.editMessageTimestamp') END IS NULL AS mentions_me,
@@ -246,7 +251,8 @@ function main() {
         COALESCE(a.contentType, '') AS content_type,
         COALESCE(a.path, '') AS attachment_path,
         COALESCE(a.fileName, '') AS file_name,
-        COALESCE(a.caption, '') AS caption
+        COALESCE(a.caption, '') AS caption,
+        COALESCE(a.encrypted, 0) AS attachment_encrypted
       FROM messages m
       LEFT JOIN (
         SELECT
@@ -254,7 +260,8 @@ function main() {
           ma.contentType,
           ma.path,
           ma.fileName,
-          ma.caption
+          ma.caption,
+          ${encryptedExpr} AS encrypted
         FROM message_attachments ma
         JOIN (
           SELECT messageId, MIN(rowid) AS first_rowid

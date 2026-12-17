@@ -116,6 +116,7 @@ type signalDesktopMessageRow struct {
 	EditHistoryJSON      string `json:"edit_history_json"`
 	ContentType          string `json:"content_type"`
 	AttachmentPath       string `json:"attachment_path"`
+	AttachmentEncrypted  int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
 	FileName             string `json:"file_name"`
 	Caption              string `json:"caption"`
 	MentionsMe           int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
@@ -511,11 +512,15 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		SourceID:       sourceID,
 	}
 
-	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
-		fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
-		if _, err := os.Stat(fullPath); err == nil {
-			msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
-			msg.MimeType = strings.TrimSpace(row.ContentType)
+	// OpenMessage can't decrypt Desktop's encrypted attachments, so it leaves
+	// the media empty and the stored copy, if any, stays.
+	if row.AttachmentEncrypted == 0 {
+		if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
+			fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
+			if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
+				msg.MimeType = strings.TrimSpace(row.ContentType)
+			}
 		}
 	}
 

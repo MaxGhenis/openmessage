@@ -48,6 +48,32 @@ final class PlatformAttentionTests: XCTestCase {
         )
     }
 
+    // testHealthyOrUnpairedPlatformsStayQuiet covers WhatsApp that was never linked.
+    func testLoggedOutWhatsAppAsksToLinkAgain() {
+        let items = PlatformAttention.evaluate(status: status("""
+        {"google": {"connected": true, "paired": true},
+         "whatsapp": {"connected": false, "paired": false, "logged_out": true}}
+        """))
+        XCTAssertEqual(items, [PlatformAttention(key: "whatsapp", name: "WhatsApp", reason: .loggedOut)])
+        let sentence = "WhatsApp was logged out. Open OpenMessage to scan the QR code and reconnect."
+        XCTAssertEqual(PlatformAttention.alertText(for: items), sentence)
+        XCTAssertEqual(PlatformAttention.loggedOutNotificationBody(items[0]), sentence)
+
+        let linked = PlatformAttention.evaluate(status: status("""
+        {"whatsapp": {"connected": false, "paired": true}}
+        """))
+        XCTAssertNil(PlatformAttention.loggedOutNotificationBody(linked[0]))
+
+        // The logout can arrive before the old session is deleted, while the
+        // backend still reports the old device.
+        let deleting = PlatformAttention.evaluate(status: status("""
+        {"whatsapp": {"connected": false, "paired": true, "logged_out": true,
+         "account_jid": "15551230000:12@s.whatsapp.net", "last_error": "logged out from another device"}}
+        """))
+        XCTAssertEqual(deleting.map(\.reason), [.loggedOut])
+        XCTAssertEqual(PlatformAttention.loggedOutNotificationBody(deleting[0]), sentence)
+    }
+
     // A backend from before stale_reason existed only says "stale".
     func testStaleWithoutReasonReadsAsRepair() {
         let json = status("""

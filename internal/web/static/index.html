@@ -1847,6 +1847,39 @@ html, body {
   cursor: default;
 }
 
+.msg-image-fullscreen .fullscreen-prev,
+.msg-image-fullscreen .fullscreen-next {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  margin-top: -22px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 28px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.msg-image-fullscreen .fullscreen-prev { left: 16px; }
+.msg-image-fullscreen .fullscreen-next { right: 16px; }
+
+.msg-image-fullscreen .fullscreen-prev:focus-visible,
+.msg-image-fullscreen .fullscreen-next:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Not disabled, so the button keeps focus at either end. */
+.msg-image-fullscreen .fullscreen-prev[aria-disabled="true"],
+.msg-image-fullscreen .fullscreen-next[aria-disabled="true"] {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* ─── Reactions ─── */
 .msg-reactions {
   display: flex;
@@ -6816,7 +6849,6 @@ body.sidebar-resizing {
   let scheduledMessagesRetryTimer = null;
   let scheduledMessagesRefreshFailures = 0;
   let scheduledStripConvoId = '';
-  let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
@@ -6880,6 +6912,9 @@ body.sidebar-resizing {
   // each rebuilds the connection banner + header chrome and visibly flickers.
   // applyAppStatus skips the render pass when this signature is unchanged.
   let lastStatusRenderSig = null;
+  const GOOGLE_DISCONNECT_GRACE_MS = 1200;
+  let googleWasHealthy = false;
+  let googleDisconnectTimer = null;
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
   const knownMessageOrder = [];
@@ -7183,10 +7218,7 @@ body.sidebar-resizing {
   function displayPlatformForRoute(route) {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = route && route.ConversationID === activeConvoId
-      ? (activeProtocolDetail || displayProtocolOf(route))
-      : displayProtocolOf(route);
-    return protocol === 'RCS' ? 'rcs' : 'sms';
+    return displayProtocolOf(route) === 'RCS' ? 'rcs' : 'sms';
   }
 
   function platformMeta(platform) {
@@ -7996,6 +8028,7 @@ body.sidebar-resizing {
   function handleMediaLoad(el) {
     el.dataset.mediaLoaded = 'true';
     delete el.dataset.mediaLoadUnavailable;
+    if (unavailablePhotos.delete(photoKeyFor(el))) syncFullscreenPhotoNav();
     syncMessageDownloadActionState(el.closest('.msg'));
     if (el.tagName !== 'VIDEO') {
       // Keep video retry/HEAD budget on the node so post-metadata decode errors
@@ -8029,6 +8062,20 @@ body.sidebar-resizing {
   const MEDIA_RETRY_MAX_DELAY_MS = 60000;
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
   const mediaRetriesInFlight = new WeakSet();
+  // Photos that last failed to load. Browsing skips them, drawn or not.
+  const unavailablePhotos = new Set();
+
+  function photoKey(message) {
+    const conversation = message.ConversationID || activeConvoId;
+    return JSON.stringify([conversation, messageIDString(message), String(message.media_version || '')]);
+  }
+
+  // The key for a thumbnail, or for the photo in the viewer.
+  function photoKeyFor(el) {
+    const thumbnail = el.closest('.msg-image-fullscreen')?._triggerEl || el;
+    const message = thumbnail.closest('.msg')?._renderedMessage;
+    return message && (!message.ConversationID || message.ConversationID === activeConvoId) ? photoKey(message) : '';
+  }
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
@@ -8042,6 +8089,9 @@ body.sidebar-resizing {
     delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
     el.dataset.mediaLoadUnavailable = 'true';
+    // A late error check can outlive the node that failed.
+    const key = kind === 'image' && el.isConnected && photoKeyFor(el);
+    if (key) unavailablePhotos.add(key);
     el.style.display = 'none';
     syncMessageDownloadActionState(el.closest('.msg'));
     const loader = ensureMediaLoader(el, kind);
@@ -8050,6 +8100,7 @@ body.sidebar-resizing {
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    syncFullscreenPhotoNav();
     // A v2 store has said whether the file is there. A legacy store isn't asked.
     if (kind === 'video' && (state.v2Primary === false || el.dataset.mediaHeadOk === 'true')) {
       offerVideoConversion(el);
@@ -8843,7 +8894,9 @@ body.sidebar-resizing {
       const candidateIdentity = conversationPersonIdentity(candidate);
       return candidateIdentity && candidateIdentity.key === identity.key;
     });
-    return sortRouteConversations(routes.length ? routes : [convo]);
+    // The list can leave convo out, when only a search finds it.
+    if (!routes.some(route => route.ConversationID === convo.ConversationID)) routes.push(convo);
+    return sortRouteConversations(routes);
   }
 
   function matchingRoutesForPhone(phone) {
@@ -9308,7 +9361,7 @@ body.sidebar-resizing {
   function routeUnavailableMessage(action, convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to ${action} from OpenMessage.`;
+      return `Open the ${routeDisplayLabel(sibling)} route to ${action} from OpenMessage.`;
     }
     const platformLabel = convo ? platformMeta(sourcePlatformOf(convo)).label : 'This';
     return `${platformLabel} ${action} is not available from OpenMessage yet.`;
@@ -9317,7 +9370,7 @@ body.sidebar-resizing {
   function routeUnavailablePlaceholder(convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to reply`;
+      return `Open the ${routeDisplayLabel(sibling)} route to reply`;
     }
     return 'Read-only route';
   }
@@ -9339,7 +9392,7 @@ body.sidebar-resizing {
     list.className = 'route-switch-list';
     routes.forEach(route => {
       const btn = document.createElement('button');
-      const routePlatform = sourcePlatformOf(route);
+      const routePlatform = displayPlatformForRoute(route);
       const isActive = route.ConversationID === activeID;
       const queueable = conversationCanQueueOutbound(route);
       btn.type = 'button';
@@ -10096,8 +10149,15 @@ body.sidebar-resizing {
     hydrateNativeAvatars($favoritesRail);
   }
 
-  function updateChatHeaderPlatform(protocolDetail = '') {
-    activeProtocolDetail = protocolDetail || displayProtocolOf(activeConversation);
+  function updateChatHeaderAvatar(convo) {
+    const props = conversationAvatarProps(convo);
+    const signature = avatarPropsSignature(props);
+    if ($chatHeaderAvatar.dataset.avatarSignature === signature) return;
+    renderAvatarElement($chatHeaderAvatar, props);
+    $chatHeaderAvatar.dataset.avatarSignature = signature;
+  }
+
+  function updateChatHeaderPlatform() {
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
       if ($chatHeaderActions.dataset.headerActionsSignature !== 'empty') {
@@ -10258,6 +10318,15 @@ body.sidebar-resizing {
       }
     }
     $composeInput.placeholder = canCompose ? 'Write a message...' : routeUnavailablePlaceholder(activeConversation);
+    if (!conversationSupportsOutbound(activeConversation)) {
+      const draftButtons = $messagesArea.querySelectorAll('.draft-send-btn:disabled');
+      if (draftButtons.length) {
+        const title = routeUnavailableMessage('send drafts', activeConversation);
+        draftButtons.forEach(button => {
+          if (button.title !== title) button.title = title;
+        });
+      }
+    }
     if (!canQueueMedia && pendingFile) {
       clearAttachment();
     }
@@ -10274,8 +10343,8 @@ body.sidebar-resizing {
     autoResize();
   }
 
-  function refreshConversationChrome(protocolDetail = activeProtocolDetail) {
-    updateChatHeaderPlatform(protocolDetail);
+  function refreshConversationChrome() {
+    updateChatHeaderPlatform();
     renderFavoritesRail();
     refreshComposeRouteUI();
   }
@@ -11457,7 +11526,8 @@ body.sidebar-resizing {
       s.includes('NOT_DELIVERED_YET');
   }
 
-  function formatStatusIndicator(status) {
+  function formatStatusIndicator(message) {
+    const status = message.Status;
     if (!status) return '';
     const s = String(status).toUpperCase();
     // Failed states (checked before sending/delivered so error text cannot misclassify)
@@ -11476,8 +11546,11 @@ body.sidebar-resizing {
     if (s.includes('DELIVERED')) {
       return '<span class="msg-status status-delivered" title="Delivered">\u2713\u2713</span>';
     }
-    // Sent/complete (default for outgoing)
-    if ((state.v2Primary === true && s === 'SENT') || s.includes('COMPLETE') || s.includes('OUTGOING')) {
+    // Desktop imports can say "sent" without a confirmed Signal transport ID.
+    const platform = sourcePlatformOf(message);
+    const plainSent = s === 'SENT' && (state.v2Primary === true || platform === 'whatsapp' ||
+      (platform === 'signal' && /^signal:[1-9]\d*$/.test(message.MessageID)));
+    if (plainSent || s.includes('COMPLETE') || s.includes('OUTGOING')) {
       return '<span class="msg-status status-sent" title="Sent">\u2713</span>';
     }
     return '';
@@ -13176,6 +13249,8 @@ body.sidebar-resizing {
 
   // ─── Select Conversation ───
   async function selectConversation(convo) {
+    // A menu or route button may still hold a conversation from before a list refresh.
+    convo = allConversations.find(c => c.ConversationID === convo.ConversationID) || convo;
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
@@ -13187,6 +13262,7 @@ body.sidebar-resizing {
         activeReadReceiptController = null;
         activeReadReceiptConvoId = '';
       }
+      unavailablePhotos.clear();
       const activeFullscreen = document.querySelector('.msg-image-fullscreen');
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
@@ -13218,23 +13294,11 @@ body.sidebar-resizing {
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
-    const avatarRefs = conversationAvatarRefs(convo);
-    renderAvatarElement($chatHeaderAvatar, {
-      name: convo.Name,
-      numbers: conversationAvatarNumbers(convo),
-      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-      avatarSource: avatarRefs.source,
-      participantIDs: avatarRefs.participantIDs,
-      contactIDs: avatarRefs.contactIDs,
-      platforms: avatarPlatformsForConversation(convo),
-      text: initials(convo.Name),
-      background: avatarColor(convo.Name),
-    });
+    updateChatHeaderAvatar(convo);
     $chatHeaderName.textContent = convo.Name || 'Unknown';
     closeContactPopover();
     clearThreadSearchUI();
     activeConvoIsGroup = !!convo.IsGroup;
-    activeProtocolDetail = '';
     if (isConversationSwitch) {
       clearTransientComposerState();
       restoreComposeText(convo.ConversationID);
@@ -13351,7 +13415,6 @@ body.sidebar-resizing {
     threadRenderWindowStart = 0;
     lastRenderedWindowStart = 0;
     lastRenderedWindowEnd = 0;
-    activeProtocolDetail = '';
     if (!preserveThreadSearch) {
       threadSearchMode = 'latest';
       threadSearchAnchorMessageID = '';
@@ -13937,6 +14000,8 @@ body.sidebar-resizing {
       transcript,
       transcriptModel,
       body: (message && message.Body) || '',
+      // Only while there's nothing to show, so a new status can't redraw a playing video.
+      downloading: !isFromMe && !message?.Body && !message?.MediaID && /DOWNLOADING/.test(message?.Status || ''),
       platform: sourcePlatformOf(message),
       showMixedSourceChips: !!context.showMixedSourceChips,
       isGroup: !!activeConvoIsGroup,
@@ -14087,7 +14152,7 @@ body.sidebar-resizing {
   function messageTimeInnerHTML(message) {
     const failedQueuedSend = isFailedQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -14288,7 +14353,10 @@ body.sidebar-resizing {
       }
     }
     if (!content.body && !structural.mediaID) {
-      html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">Empty message</div>`;
+      const note = content.downloading
+        ? 'This message hasn’t downloaded yet. If it doesn’t arrive, check your phone.'
+        : 'Empty message';
+      html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">${note}</div>`;
     }
 
     const reactionsHTML = messageReactionsInnerHTML(message);
@@ -14555,6 +14623,7 @@ body.sidebar-resizing {
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
+      syncFullscreenPhotoNav();
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
       }
@@ -14699,6 +14768,7 @@ body.sidebar-resizing {
                 allMsgs.forEach((message, index) => {
                   if (!message || (message.Status || '').startsWith('TOMBSTONE_') || !message.IsFromMe) return;
                   if (message._pendingSend || !message.MediaID || message.MediaID !== tmpMediaID) return;
+                  if (!isConfirmedMediaMessage(message)) return;
                   const key = threadMessageRenderKey(message, index);
                   if (!key.startsWith('msg:') || key.startsWith('msg:tmp_') || claimedRealKeys.has(key)) return;
                   exact.push(message);
@@ -14794,23 +14864,14 @@ body.sidebar-resizing {
     reconcileKeyedChildren($messagesArea, renderItems);
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
 
-    // Update protocol indicator in header from most recent tombstone.
-    const lastTombstone = allMsgs.findLast(m => (m.Status || '').startsWith('TOMBSTONE_'));
-    let protocolDetail = '';
-    if (lastTombstone) {
-      if (lastTombstone.Status.includes('RCS')) {
-        protocolDetail = 'RCS';
-      } else if (lastTombstone.Status.includes('TEXT') || lastTombstone.Status.includes('SMS')) {
-        protocolDetail = 'Text';
-      }
-    }
-    refreshConversationChrome(protocolDetail);
+    refreshConversationChrome();
     hydrateLinkPreviews();
     hydrateNativeAvatars($messagesArea);
     hydrateMediaElements($messagesArea);
     hydratePDFPreviews($messagesArea);
     hydrateQueuedAttachmentPreviews();
     scheduleMediaLoaderLabels($messagesArea);
+    syncFullscreenPhotoNav();
     observeThreadContentResize();
     observeThreadViewportResize();
 
@@ -18052,6 +18113,29 @@ body.sidebar-resizing {
     };
   }
 
+  function updateGoogleDisconnectGrace() {
+    const online = !browserIsOffline();
+    const healthy = online && googleStatus.connected && googleStatus.paired
+      && googleStatus.phone_responding && !googleStatus.needs_repair && !googleStatus.needs_pairing;
+    const canRecover = online && !googleStatus.connected && googleStatus.paired
+      && !googleStatus.needs_pairing && !googleStatus.needs_repair
+      && !googleStatus.repair_failing;
+
+    // Give automatic reconnects time to finish before changing the inbox.
+    // Check the current status when the grace period ends. Sending and the
+    // Platforms dialog always use the current status.
+    if (canRecover && googleWasHealthy) {
+      googleDisconnectTimer = setTimeout(() => {
+        googleDisconnectTimer = null;
+        setConnectionState();
+      }, GOOGLE_DISCONNECT_GRACE_MS);
+    } else if (!canRecover && googleDisconnectTimer !== null) {
+      clearTimeout(googleDisconnectTimer);
+      googleDisconnectTimer = null;
+    }
+    googleWasHealthy = healthy;
+  }
+
   function updateConnectionBanner() {
     if (!$connectionBanner) return;
     if (browserIsOffline()) {
@@ -18082,7 +18166,7 @@ body.sidebar-resizing {
       $connectionBannerAction.style.display = 'none';
       return;
     }
-    if (googleStatus.connected) {
+    if (googleStatus.connected || googleDisconnectTimer !== null) {
       $connectionBanner.style.display = 'none';
       return;
     }
@@ -18116,7 +18200,9 @@ body.sidebar-resizing {
   }
 
   function setConnectionState() {
+    updateGoogleDisconnectGrace();
     updateConnectionBanner();
+    renderEmptyState();
     refreshOpenComposePopoverBounds();
   }
 
@@ -18214,7 +18300,6 @@ body.sidebar-resizing {
     lastStatusRenderSig = sig;
     setConnectionState();
     renderWhatsAppButton();
-    renderEmptyState();
     if ($waOverlay && $waOverlay.classList.contains('show')) {
       renderWhatsAppOverlay();
     }
@@ -18245,7 +18330,8 @@ body.sidebar-resizing {
 
     const noConversations = allConversations.length === 0;
     const noPlatforms = !googleStatus.paired && !whatsAppStatus.paired && !whatsAppStatus.connected && !signalStatus.paired && !signalStatus.connected;
-    const googleDisconnected = !googleStatus.connected && googleStatus.paired && !googleStatus.needs_pairing;
+    const googleDisconnected = googleDisconnectTimer === null && !googleStatus.connected
+      && googleStatus.paired && !googleStatus.needs_pairing;
     let title = 'No conversations yet';
     let copy = 'Start a new conversation or wait for your linked platforms to finish syncing recent history.';
     let notes = [];
@@ -19276,32 +19362,26 @@ body.sidebar-resizing {
           }
         }
       }
-      if ($searchInput.value.trim()) {
+      const searching = !!$searchInput.value.trim();
+      conversationsRefreshPendingAfterSearch = searching;
+      if (searching) {
         allConversations = convos;
-        conversationsRefreshPendingAfterSearch = true;
         renderTabs();
-        if (activeConversation) {
-          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-          if (refreshedActive) {
-            activeConversation = refreshedActive;
-            if (activeConvoId === refreshedActive.ConversationID) {
-              refreshConversationChrome();
-            }
-          }
-        }
-        return;
+      } else {
+        renderConversations(convos);
       }
-      conversationsRefreshPendingAfterSearch = false;
-      renderConversations(convos);
+      if ($newMsgOverlay.classList.contains('show')) updateNewMessageRoutes();
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
         if (refreshedActive) {
           activeConversation = refreshedActive;
           if (activeConvoId === refreshedActive.ConversationID) {
+            updateChatHeaderAvatar(refreshedActive);
             refreshConversationChrome();
           }
         }
       }
+      if (searching) return;
       const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
@@ -20189,7 +20269,9 @@ body.sidebar-resizing {
         }
       }
     });
-    if (restoreFocus) {
+    if (restoreFocus && !vid && overlay._triggerMsgID && overlay._restoreFocusOnClose) {
+      restoreFullscreenPhotoFocus(overlay, triggerEl);
+    } else if (restoreFocus) {
       if (overlay._restoreFocusOnClose && triggerEl && triggerEl.isConnected && typeof triggerEl.focus === 'function') {
         triggerEl.focus();
       } else if (
@@ -20544,6 +20626,109 @@ body.sidebar-resizing {
     };
   }
 
+  function isConfirmedMediaMessage(message) {
+    return !isSendingMessageStatus(message.Status)
+      && !(message.IsFromMe && isFailedMessageStatus(message.Status));
+  }
+
+  function fullscreenPhotoIndex(overlay) {
+    let at = loadedMessages.findIndex(message => messageIDString(message) === overlay._triggerMsgID);
+    if (at < 0 && overlay._triggerMediaID) {
+      // Confirmation can replace the message ID. Don't guess between copies.
+      const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID
+        && isConfirmedMediaMessage(message));
+      if (matches.length !== 1) return -1;
+      overlay._triggerMsgID = messageIDString(matches[0]);
+      at = loadedMessages.indexOf(matches[0]);
+    }
+    if (at >= 0) overlay._lastPhotoIndex = at;
+    return at;
+  }
+
+  // The loaded message with the photo before or after the open one. A photo
+  // that's missing or still being sent is skipped.
+  function neighborPhotoMessage(overlay, offset) {
+    let at = fullscreenPhotoIndex(overlay);
+    // If both IDs changed, use the last position for browsing only.
+    if (at < 0) at = Math.min(overlay._lastPhotoIndex ?? -1, loadedMessages.length - 1);
+    for (let i = at + offset; at >= 0 && loadedMessages[i]; i += offset) {
+      const message = loadedMessages[i];
+      if (messageMediaDownloadInfo(message).kind !== 'image') continue;
+      if (!isConfirmedMediaMessage(message)) continue;
+      if (unavailablePhotos.has(photoKey(message))) continue;
+      if (messageMediaDownloadInfo(message, messageElementByID(message.MessageID)).canDownload) return message;
+    }
+    return null;
+  }
+
+  function syncFullscreenPhotoNav() {
+    const overlay = document.querySelector('.msg-image-fullscreen');
+    const buttons = overlay ? Array.from(overlay.querySelectorAll('.fullscreen-prev, .fullscreen-next')) : [];
+    const photos = buttons.map(button => neighborPhotoMessage(overlay, button._photoOffset));
+    buttons.forEach((button, i) => {
+      button.setAttribute('aria-disabled', String(!photos[i]));
+      // Once shown, the buttons stay, so a redraw can't take focus away.
+      if (photos.some(Boolean)) button.hidden = false;
+    });
+  }
+
+  function revealFullscreenPhoto(message) {
+    if (!messageElementByID(message.MessageID)) {
+      // It's loaded but too far away to be drawn, so draw the part around it.
+      threadRenderWindowStart = loadedMessages.indexOf(message) - THREAD_RENDER_WINDOW_SIZE / 2;
+      renderLoadedMessages();
+    }
+    window.scrollToMessage(message.MessageID);
+    return messageElementByID(message.MessageID)?.querySelector('.msg-media img');
+  }
+
+  function restoreFullscreenPhotoFocus(overlay, triggerEl) {
+    const tryFocus = el => {
+      if (!el?.isConnected || el.disabled) return false;
+      el.focus();
+      return document.activeElement === el;
+    };
+    if (tryFocus(triggerEl)) return;
+    const message = loadedMessages[fullscreenPhotoIndex(overlay)];
+    if (message && !triggerEl?.isConnected && tryFocus(revealFullscreenPhoto(message))) return;
+    if (tryFocus($composeInput)) return;
+    // A thumbnail awaiting a retry is hidden, and the thread may be read-only.
+    const row = messageElementByID(overlay._triggerMsgID) || $messagesArea.querySelector('.msg') || $messagesArea;
+    row.tabIndex = -1;
+    tryFocus(row);
+  }
+
+  // Opens the photo before or after the open one, the same way as clicking it,
+  // and brings the thread to it. Closing returns there.
+  function moveFullscreenPhoto(overlay, offset) {
+    const message = neighborPhotoMessage(overlay, offset);
+    if (!message) return;
+    const button = document.activeElement?.closest('.fullscreen-prev, .fullscreen-next');
+    openMediaElementFullscreen(revealFullscreenPhoto(message), { fromKeyboard: true });
+    const opened = document.querySelector('.msg-image-fullscreen');
+    // Not on Close, where opening from the keyboard puts focus: Space would then
+    // close the viewer.
+    opened.focus({ preventScroll: true });
+    if (button) opened.querySelector(`.${button.className}`).focus({ preventScroll: true });
+  }
+
+  function setupFullscreenPhotoNav(overlay) {
+    [['fullscreen-prev', 'Previous photo', '‹', -1], ['fullscreen-next', 'Next photo', '›', 1]].forEach(([className, label, text, offset]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.hidden = true;
+      button._photoOffset = offset;
+      button.setAttribute('aria-label', label);
+      button.textContent = text;
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        moveFullscreenPhoto(overlay, offset);
+      });
+      overlay.appendChild(button);
+    });
+  }
+
   window.showFullscreen = function(src, type, options = {}) {
     if ($contextMenu && !$contextMenu.hidden) closeContextMenu();
     closeMessageAndComposePopovers();
@@ -20576,6 +20761,7 @@ body.sidebar-resizing {
     const triggerMsg = triggerMsgEl && triggerMsgEl._renderedMessage ? triggerMsgEl._renderedMessage : null;
     overlay._triggerEl = triggerEl;
     overlay._triggerMsgID = triggerMsgEl && triggerMsgEl.dataset ? (triggerMsgEl.dataset.msgId || '') : '';
+    overlay._triggerMediaID = triggerMsg?.MediaID;
     overlay._triggerConvoID = String((triggerMsg && triggerMsg.ConversationID) || activeConvoId || '');
     overlay._triggerSelector = mediaTriggerSelector(triggerEl);
     overlay._restoreFocusOnClose = !!(options && options.fromKeyboard);
@@ -20701,6 +20887,7 @@ body.sidebar-resizing {
     overlay.appendChild(downloadBtn);
     const stopConversion = convert ? loadConvertedVideo(mediaEl, src) : null;
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
+    if (!isVideo) setupFullscreenPhotoNav(overlay);
     overlay.appendChild(focusEndSentinel);
 
     const shouldSkipVideoToggle = isVideo ? attachVideoToggleClickFilter(mediaEl, overlay) : null;
@@ -20725,7 +20912,17 @@ body.sidebar-resizing {
     });
 
     if (imageZoom) {
-      overlay._handleKeydown = (e) => imageZoom.handleKeydown(e);
+      overlay._handleKeydown = (e) => {
+        if (e.target.matches?.('input, textarea, select') || e.target.isContentEditable) return;
+        const browses = (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+          && !e.metaKey && !e.ctrlKey && !e.altKey && !overlay.classList.contains('is-zoomed');
+        if (browses) {
+          e.preventDefault();
+          moveFullscreenPhoto(overlay, e.key === 'ArrowLeft' ? -1 : 1);
+          return;
+        }
+        imageZoom.handleKeydown(e);
+      };
     } else {
       overlay._handleKeydown = (e) => {
         if (document.activeElement !== mediaEl && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -20745,6 +20942,7 @@ body.sidebar-resizing {
       if (stopConversion) stopConversion();
     };
     document.body.appendChild(overlay);
+    syncFullscreenPhotoNav();
     syncFullscreenMedia();
     if (isVideo) {
       mediaEl.play().catch(() => {});
@@ -20789,6 +20987,7 @@ body.sidebar-resizing {
       }
     }
     activeConvoId = null;
+    unavailablePhotos.clear();
     activeConvoIsGroup = false;
     activeConversation = null;
     resetLoadedThreadState();
@@ -20797,7 +20996,6 @@ body.sidebar-resizing {
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
     syncConversationURL('');
-    activeProtocolDetail = '';
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
