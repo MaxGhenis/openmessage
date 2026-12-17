@@ -3556,12 +3556,12 @@ test('a send that failed while Google reconnected unseen goes once per reconnect
   const id = (await stored())[0].id;
   expect(id).toBeTruthy();
 
-  // It waits, queued rather than failed.
+  // It waits, queued rather than failed, with a manual Retry button.
   await page.waitForTimeout(3_000);
   expect(keys.length).toBe(1);
   await expect(bubble).toHaveCount(1);
   await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
-  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toBeVisible();
 
   // The page applies Google's status again with every WhatsApp, Signal or
   // backfill status. Google hasn't reconnected, so nothing goes.
@@ -3641,6 +3641,49 @@ test('a send that fails after Google already reconnected goes again at once', as
     legacyStatusOnConnection(generation),
   );
   releaseFirstSend();
+  await expect.poll(() => keys.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual([id, id]);
+});
+
+test('a message waiting for reconnect offers Retry and sends when clicked', async ({ page }) => {
+  const outbound = `Waiting retry ${Date.now()}`;
+  const keys = [];
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(1) }));
+  await page.route('**/api/send', route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    return route.fulfill(keys.length === 1
+      ? sessionExpired
+      : { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-waiting-retried' } });
+  });
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+  const id = (await stored())[0].id;
+
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  await expect(bubble.locator('.action-retry-send')).toHaveCount(1);
+
+  // Clicking Retry while offline keeps wait_for_reconnect and the Retry button.
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await bubble.locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toContainText('back online');
+  expect((await stored())[0]?.wait_for_reconnect).toBe(true);
+  await expect(bubble.locator('.msg-retry-send')).toBeVisible();
+  expect(keys.length).toBe(1);
+
+  // Back online (still on the same connection): Retry sends at once with the same key.
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(300);
+  expect(keys.length).toBe(1);
+  await bubble.locator('.msg-retry-send').click();
   await expect.poll(() => keys.length).toBe(2);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect(keys).toEqual([id, id]);
