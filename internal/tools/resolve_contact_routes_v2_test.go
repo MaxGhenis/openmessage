@@ -703,8 +703,20 @@ func TestClientModeRefusesAnAppThatServesAnotherStore(t *testing.T) {
 	if len(match.Routes) != 1 || match.Routes[0].Sendable || match.PreferredReplyConversationID != "" {
 		t.Fatalf("legacy reads against a v2 app: routes = %+v, preferred %q; want none sendable", match.Routes, match.PreferredReplyConversationID)
 	}
-	if reason, _ := structuredMap(t, resolved)["send_blocked_reason"].(string); !strings.Contains(reason, "legacy store") {
+	if reason, _ := structuredMap(t, resolved)["send_blocked_reason"].(string); !strings.Contains(reason, "this MCP server reads the legacy store") {
 		t.Fatalf("send_blocked_reason = %q, want it to say this server reads the legacy store", reason)
+	}
+
+	v2Reads := v2PrimaryClientOptionsWithStatus(t, h, func(status map[string]any) {
+		status["v2_primary"] = false
+	})
+	resolved = callRouteTool(t, h.ctx, routeTools(h.app, v2Reads), "resolve_contact_routes", map[string]any{"query": "Alice"})
+	match = onlyRouteMatch(t, resolved)
+	if len(match.Routes) != 1 || match.Routes[0].Sendable || match.PreferredReplyConversationID != "" {
+		t.Fatalf("v2 reads against a legacy app: routes = %+v, preferred %q; want none sendable", match.Routes, match.PreferredReplyConversationID)
+	}
+	if reason, _ := structuredMap(t, resolved)["send_blocked_reason"].(string); !strings.Contains(reason, "this MCP server reads the v2 store") {
+		t.Fatalf("send_blocked_reason = %q, want it to say this server reads the v2 store", reason)
 	}
 }
 
