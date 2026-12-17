@@ -1,0 +1,96 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-201-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'GoogleReused|MessageUpdatesKeep|GoogleOutgoingEchoAfterRekey|Search'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "default-never-displaces": [
+            "internal/db/messages.go",
+            "func displaceReusedGoogleMessageTx(tx *sql.Tx, m *Message) (bool, error) {\n",
+            "func displaceReusedGoogleMessageTx(tx *sql.Tx, m *Message) (bool, error) {\n\tif true {\n\t\treturn false, nil\n\t}\n"
+           ],
+           "default-displaces-replayed-history": [
+            "internal/db/messages.go",
+            "AND timestamp_ms > 0 AND timestamp_ms <> ? AND trim(body) <> '' AND body <> ?",
+            "AND timestamp_ms > 0 AND ? IS NOT NULL AND trim(body) <> '' AND ? IS NOT NULL"
+           ],
+           "default-displaces-receipts": [
+            "internal/db/messages.go",
+            "m.ConversationID == \"\" || m.TimestampMS <= 0 || strings.TrimSpace(m.Body) == \"\" {",
+            "m.ConversationID == \"\" || m.TimestampMS <= 0 {"
+           ],
+           "default-displaces-edits": [
+            "internal/db/messages.go",
+            "\tif m.IsFromMe || m.Edited || (platform",
+            "\tif m.IsFromMe || (platform"
+           ],
+           "default-references-stay": [
+            "internal/db/messages.go",
+            "\treturn true, migrateMessageReferencesTx(tx, m.MessageID, displaced)\n",
+            "\treturn true, nil\n"
+           ],
+           "default-ingest-order-stays": [
+            "internal/db/messages.go",
+            "\tif _, err := tx.Exec(`UPDATE message_ingest_seq SET message_id = ? WHERE message_id = ?`, displaced, m.MessageID); err != nil {\n\t\treturn false, err\n\t}\n",
+            ""
+           ],
+           "default-reindexes-the-old-row": [
+            "internal/db/messages.go",
+            "\tupdated := existed && beforeRowID == afterRowID\n",
+            "\tupdated := existed\n"
+           ],
+           "v2-never-displaces": [
+            "internal/storage/sqlite/messages.go",
+            "func displaceReusedGoogleMessage(ctx context.Context, tx *sql.Tx, m Message, nowMS int64) error {\n",
+            "func displaceReusedGoogleMessage(ctx context.Context, tx *sql.Tx, m Message, nowMS int64) error {\n\tif true {\n\t\treturn nil\n\t}\n"
+           ],
+           "v2-displaces-replayed-history": [
+            "internal/storage/sqlite/messages.go",
+            "AND occurred_at_ms <> ? AND trim(body) <> '' AND body <> ?",
+            "AND ? IS NOT NULL AND trim(body) <> '' AND ? IS NOT NULL"
+           ],
+           "v2-displaces-echoes": [
+            "internal/storage/sqlite/messages.go",
+            "\tif m.Direction != MessageDirectionIncoming || m.State",
+            "\tif m.State"
+           ],
+           "v2-replies-stay": [
+            "internal/storage/sqlite/messages.go",
+            "\t// Reactions and attachments use the stable local key. Replies use the wire ID.\n",
+            "\tif true {\n\t\treturn nil\n\t}\n"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/db/ ./internal/storage/sqlite/ ./internal/ingest/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db/ ./internal/storage/sqlite/ ./internal/ingest/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/db/ ./internal/storage/sqlite/ ./internal/ingest/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
