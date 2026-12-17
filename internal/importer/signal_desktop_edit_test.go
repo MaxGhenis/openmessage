@@ -303,3 +303,40 @@ func TestSignalDesktopRescanOfASharedMessageReportsNoUpdate(t *testing.T) {
 		t.Fatalf("shared message after rescans = %+v, want %q", got, stored.Body)
 	}
 }
+
+// When two Desktop rows resolve to one message and only one was edited, a full
+// scan exports both and an incremental one exports only the edited row. Both
+// must end with the edited text, or it changes back and forth between scans.
+func TestSignalDesktopSharedMessageKeepsTheEditedCopy(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-shared-edit"
+		sender         = "+15551230099"
+		sentAt         = int64(1_700_000_500_000)
+		editAt         = sentAt + 60_000
+	)
+	messageID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Shared Edit Group', 'group-shared-edit', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-a', 'group', 'incoming', 'edited text', %d, %d, '%s', '{"editMessageTimestamp":%d}');
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-b', 'group', 'incoming', 'original text', %d, %d, '%s', '{}');`,
+		sentAt, sentAt, sentAt, sender, editAt, sentAt, sentAt, sender)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	supportDir := filepath.Dir(filepath.Dir(dbPath))
+	for i, sinceMS := range []int64{-1, editAt, -1} {
+		desktop := &SignalDesktop{SupportDir: supportDir, SinceMS: sinceMS}
+		res, err := desktop.ImportFromDB(store)
+		if err != nil || len(res.Errors) > 0 {
+			t.Fatalf("scan %d: %+v, err=%v", i+1, res, err)
+		}
+		if i > 0 && res.MessagesUpdated != 0 {
+			t.Errorf("scan %d = %+v, want updated=0", i+1, res)
+		}
+		if got, err := store.GetMessageByID(messageID); err != nil || got == nil || got.Body != "edited text" {
+			t.Fatalf("after scan %d: %+v, %v; want the edited text", i+1, got, err)
+		}
+	}
+}
