@@ -8,12 +8,10 @@ import (
 	"strings"
 )
 
-// The web UI is one page with one inline <script>. The CSP allows exactly
-// that script by its SHA-256 instead of 'unsafe-inline', so markup that a
-// missed escaping bug lets into the page cannot run: inline event handlers
-// (onclick=, onerror=, ...) and injected <script> elements are both refused.
-// The hash is computed from the embedded page at startup, so editing
-// index.html never needs a hand-updated header.
+// The CSP allows the page's inline scripts by SHA-256. It blocks inline
+// event handlers (onclick=, onerror=, ...) and injected scripts even if
+// an escaping bug lets markup into the page. The hashes are computed from
+// the embedded page at startup, so editing index.html needs no header change.
 
 // uiPagePath is the embedded page whose inline scripts the CSP allows.
 const uiPagePath = "static/index.html"

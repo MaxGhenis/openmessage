@@ -303,3 +303,42 @@ func TestSignalDesktopRescanOfASharedMessageReportsNoUpdate(t *testing.T) {
 		t.Fatalf("shared message after rescans = %+v, want %q", got, stored.Body)
 	}
 }
+
+// When two Desktop rows resolve to one message, a full scan exports both and an
+// incremental one can export only the row edited last. Every scan must end with
+// the latest edit, or the text changes back and forth between scans.
+func TestSignalDesktopSharedMessageKeepsTheLatestEdit(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-shared-edit"
+		sender         = "+15551230099"
+		sentAt         = int64(1_700_000_500_000)
+		firstEditAt    = sentAt + 30_000
+		lastEditAt     = sentAt + 60_000
+	)
+	messageID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Shared Edit Group', 'group-shared-edit', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-a', 'group', 'incoming', 'second edit', %d, %d, '%s', '{"editMessageTimestamp":%d}');
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-b', 'group', 'incoming', 'first edit', %d, %d, '%s', '{"editMessageTimestamp":%d}');`,
+		sentAt, sentAt, sentAt, sender, lastEditAt, sentAt, sentAt, sender, firstEditAt)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	supportDir := filepath.Dir(filepath.Dir(dbPath))
+	// The scan from lastEditAt exports only shared-a, the one from sentAt both.
+	for i, sinceMS := range []int64{-1, lastEditAt, sentAt, -1} {
+		desktop := &SignalDesktop{SupportDir: supportDir, SinceMS: sinceMS}
+		res, err := desktop.ImportFromDB(store)
+		if err != nil || len(res.Errors) > 0 {
+			t.Fatalf("scan %d: %+v, err=%v", i+1, res, err)
+		}
+		if i > 0 && res.MessagesUpdated != 0 {
+			t.Errorf("scan %d = %+v, want updated=0", i+1, res)
+		}
+		if got, err := store.GetMessageByID(messageID); err != nil || got == nil || got.Body != "second edit" {
+			t.Fatalf("after scan %d: %+v, %v; want the latest edit", i+1, got, err)
+		}
+	}
+}
