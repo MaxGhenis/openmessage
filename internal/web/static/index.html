@@ -4349,8 +4349,17 @@ body.sidebar-resizing {
   max-height: 50px;
 }
 
-@media (max-height: 600px), (max-width: 768px) {
+@media (max-height: 600px) {
   .favorites-rail {
+    max-height: 50px;
+  }
+}
+
+/* On a phone the keyboard is usually up while search results show, and a
+   media query can't see it, so the rail keeps to one row then. It follows
+   the results, not focus, so it stays still when focus moves. */
+@media (max-width: 768px) {
+  .favorites-rail.showing-search-results {
     max-height: 50px;
   }
 }
@@ -6813,6 +6822,7 @@ body.sidebar-resizing {
   let conversationsRefreshTimer = null;
   let conversationsRefreshTimerIsRetry = false;
   let conversationsRefreshPendingAfterSearch = false;
+  let shownSearchResults = null; // the search results on screen, or null when the list shows conversations
   let conversationsRefreshNeedSeq = 0;
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
@@ -8604,7 +8614,7 @@ body.sidebar-resizing {
   function forwardableBody(message) {
     const body = String(message && message.Body || '').trim();
     if (!body) return '';
-    return message && message.MediaID && isGenericMediaBody(body) ? '' : body;
+    return isGenericMediaBody(body) ? '' : body;
   }
 
   function messageHasForwardableContent(message) {
@@ -9551,7 +9561,7 @@ body.sidebar-resizing {
         showThreadFeedback(err.message || 'Failed to create tab.');
       }
       renderTabs({ force: true });
-      renderConversations(allConversations);
+      redrawConversationList();
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -9623,7 +9633,7 @@ body.sidebar-resizing {
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID && tab !== currentTab) {
       deselectConversation();
     }
-    renderConversations(allConversations);
+    redrawConversationList();
     showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`);
   }
 
@@ -9648,7 +9658,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.add('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function exitSelectionMode() {
@@ -9656,7 +9666,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.remove('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function toggleSelectionMode() {
@@ -10881,7 +10891,7 @@ body.sidebar-resizing {
       NotificationMode: updated.NotificationMode || updated.notification_mode || normalized,
       notification_mode: updated.NotificationMode || updated.notification_mode || normalized,
     });
-    renderConversations(allConversations);
+    redrawConversationList();
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID) {
       refreshConversationChrome();
     }
@@ -12844,11 +12854,19 @@ body.sidebar-resizing {
   }
 
   // ─── Render Conversations ───
+  // Redraws the list on screen, so an action taken during a search keeps the results.
+  function redrawConversationList() {
+    if (shownSearchResults) renderConversations(shownSearchResults, true);
+    else renderConversations(allConversations);
+  }
+
   function renderConversations(convos, isSearch) {
     if (!isSearch) {
       allConversations = convos;
     }
+    shownSearchResults = isSearch ? convos : null;
     renderFavoritesRail();
+    if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
     renderTabs();
     const tabConvos = isSearch ? convos : filterConversationsByTab(convos);
@@ -18021,6 +18039,15 @@ body.sidebar-resizing {
     searchRequestID++;
   }
 
+  // Leaving search shows the list already loaded straight away, so the list
+  // and the favorites rail change together, then a fresh copy replaces it.
+  function leaveSidebarSearch() {
+    cancelSidebarSearch();
+    conversationsRefreshPendingAfterSearch = false;
+    renderConversations(allConversations);
+    loadConversations();
+  }
+
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
@@ -18056,9 +18083,7 @@ body.sidebar-resizing {
     clearTimeout(searchTimeout);
     const q = $searchInput.value.trim();
     if (!q) {
-      cancelSidebarSearch();
-      conversationsRefreshPendingAfterSearch = false;
-      loadConversations();
+      leaveSidebarSearch();
       return;
     }
     searchTimeout = setTimeout(async () => {
@@ -21199,9 +21224,7 @@ body.sidebar-resizing {
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
-        cancelSidebarSearch();
-        conversationsRefreshPendingAfterSearch = false;
-        loadConversations();
+        leaveSidebarSearch();
         $searchInput.blur();
         return;
       }
