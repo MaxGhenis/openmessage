@@ -1247,3 +1247,37 @@ func TestSignalDesktopHelperLeavesDatabaseUnchanged(t *testing.T) {
 		}
 	})
 }
+
+// How far Desktop has got comes from every message row, not only the rows the
+// export returns: here the newest server time is on a group change, which the
+// export leaves out. A live reaction older than it must give way to Desktop's.
+func TestSignalDesktopCaughtUpCountsRowsTheExportLeavesOut(t *testing.T) {
+	table := strings.Replace(signalTestMessagesTable, "mentionsMe INTEGER", "mentionsMe INTEGER, serverTimestamp INTEGER", 1)
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", signalTestSchema+table+`
+		INSERT INTO messages (id, conversationId, type, body, sent_at, serverTimestamp, json) VALUES
+			('1', 'ann', 'incoming', 'hello', 1000, 1100, '{"reactions":[{"emoji":"x","fromId":"ann"}]}'),
+			('2', 'ann', 'group-v2-change', '', 2000, 9000, '{}');`)
+	importer := &SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}
+	if _, err := importer.ImportFromDB(store); err != nil {
+		t.Fatalf("first ImportFromDB: %v", err)
+	}
+	messages, err := store.GetMessagesByConversation("signal:+15551230001", 10)
+	if err != nil || len(messages) != 1 || messages[0].Reactions == "" {
+		t.Fatalf("stored messages = %+v, %v; want one, with Desktop's reaction", messages, err)
+	}
+	id, desktopReactions := messages[0].MessageID, messages[0].Reactions
+
+	const live = `[{"emoji":"y","count":1,"actors":["+15551230001"]}]`
+	if _, err := store.UpdateMessageReactionsWithServerTS(id, 5000, func(string) (string, bool, error) {
+		return live, true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importer.ImportFromDB(store); err != nil {
+		t.Fatalf("second ImportFromDB: %v", err)
+	}
+	got, err := store.GetMessageByID(id)
+	if err != nil || got.Reactions != desktopReactions {
+		t.Fatalf("reactions = %q, %v; want Desktop's %q, since Desktop reached 9000 after the live change at 5000", got.Reactions, err, desktopReactions)
+	}
+}

@@ -47,12 +47,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             let paired: Bool?
             let needs_repair: Bool?
         }
-        struct WhatsApp: Decodable {
-            let connected: Bool?
-            let paired: Bool?
-        }
         let google: Google?
-        let whatsapp: WhatsApp?
     }
 
     private let logger = Logger(subsystem: "com.openmessage.app", category: "Notifications")
@@ -370,11 +365,12 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             title: "Google Messages needs attention",
             body: "SMS/RCS sync stopped and couldn't recover on its own. Open OpenMessage to see what it needs."
         )
+        let loggedOut = attention.first { $0.key == "whatsapp" }.flatMap(PlatformAttention.loggedOutNotificationBody)
         evaluatePlatformHealth(
             key: "whatsapp",
-            broken: !(status.whatsapp?.paired ?? true),
+            broken: loggedOut != nil,
             title: "WhatsApp needs attention",
-            body: "WhatsApp was logged out. Open OpenMessage to scan the QR code and reconnect."
+            body: loggedOut ?? ""
         )
         let newlySilent = silenceLatch.newlySilent(attention)
         if !newlySilent.isEmpty {
