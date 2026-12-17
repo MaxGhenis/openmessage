@@ -6667,6 +6667,31 @@ test('replays a reaction whose response was lost under the same key', async ({ p
   expect(bodies[2].idempotency_key).not.toBe(bodies[0].idempotency_key);
 });
 
+test('uses secondary text in light mode for media without an ID', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const messages = ['image/png', 'audio/ogg', 'video/mp4'].map((mime, i) => ({
+    ConversationID: conversationID, MessageID: `no-media-id-${i}`, TimestampMS: now - i,
+    Body: '', IsFromMe: false, Status: 'RECEIVED', MediaID: '', MimeType: mime,
+  }));
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
+  await openConversation(page, 'Marcus Johnson');
+
+  const secondary = await page.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--text-secondary)';
+    document.body.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  for (const kind of ['Image', 'Audio', 'Video']) {
+    await expect(page.locator('#messages-area').getByText(`${kind} from phone`)).toHaveCSS('color', secondary);
+  }
+});
+
 test('marks an attachment this app has no copy of as unavailable instead of linking it', async ({ page }) => {
   const marcusConversationID = await page.evaluate(async () => {
     const response = await fetch('/api/conversations?limit=200');
