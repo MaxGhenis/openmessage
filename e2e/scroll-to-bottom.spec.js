@@ -188,6 +188,8 @@ test('the button shows at the end of a part of the thread', async ({ page }) => 
   }).toBe(2);
   await expect(area(page).locator('.msg[data-msg-id="jump-300"]')).toHaveCount(0);
   await scrollTo(page, await scrollEnd(page));
+  // The button was already showing; give it time to go away.
+  await page.waitForTimeout(400);
   await expect(button(page)).toBeVisible();
   await button(page).click();
   await expectAtLatest(page, 300);
