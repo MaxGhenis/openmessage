@@ -98,16 +98,21 @@ test.describe('Dark mode toggle button', () => {
   });
 
   test('applies the saved light theme before the body loads', async ({ page }) => {
-    await page.addInitScript(key => localStorage.setItem(key, 'light'), THEME_STORAGE_KEY);
-    await page.route('/', async route => {
-      const response = await route.fetch();
-      const body = (await response.text()).replace(/<body\b[\s\S]*/i, '<body></body></html>');
-      await route.fulfill({ response, body });
-    });
+    // Note the theme at the moment the body appears: a later one would flash dark first.
+    await page.addInitScript(key => {
+      localStorage.setItem(key, 'light');
+      new MutationObserver((_, observer) => {
+        if (!document.body) return;
+        observer.disconnect();
+        window.__themeWhenBodyAppeared = {
+          theme: document.documentElement.getAttribute('data-theme'),
+          color: document.querySelector('meta[name="theme-color"]').content,
+        };
+      }).observe(document, { childList: true, subtree: true });
+    }, THEME_STORAGE_KEY);
     await page.goto('/');
-    await expect(page.locator('body > *')).toHaveCount(0);
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#f7f9fc');
+    expect(await page.evaluate(() => window.__themeWhenBodyAppeared)).toEqual({ theme: 'light', color: '#f7f9fc' });
+    await expectTheme(page, 'light');
   });
 
   test.describe('touch mobile (@media hover: none)', () => {
