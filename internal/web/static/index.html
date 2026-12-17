@@ -6141,7 +6141,6 @@ html[data-theme="light"] .theme-icon-moon {
     height: 100vh;
     height: var(--vvh, 100dvh);
     max-height: var(--vvh, 100dvh);
-    border: none;
     border-radius: 0;
   }
 
@@ -6164,17 +6163,6 @@ html[data-theme="light"] .theme-icon-moon {
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
-  }
-
-  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
-  .compose-input,
-  #search-input,
-  #thread-search-input,
-  .new-msg-phone,
-  .gif-search input,
-  .forward-search,
-  #contacts-search-input {
-    font-size: 16px;
   }
 
   .sidebar-header {
@@ -6509,6 +6497,19 @@ html[data-theme="light"] .theme-icon-moon {
     padding-top: 8px;
     padding-bottom: 8px;
     max-height: min(96px, 24vh);
+  }
+}
+
+@media (max-width: 500px), (hover: none) and (pointer: coarse) {
+  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
+  .compose-input,
+  #search-input,
+  #thread-search-input,
+  .new-msg-phone,
+  .gif-search input,
+  .forward-search,
+  #contacts-search-input {
+    font-size: 16px;
   }
 }
 
