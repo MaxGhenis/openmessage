@@ -7199,7 +7199,8 @@ body.sidebar-resizing {
   }
 
   function emojiSearchName(emoji, name) {
-    return EN[emoji] ? `${EN[emoji]} ${name}` : name;
+    const everyday = name.includes('facepalming') ? 'face palm smh' : name.includes('shrugging') ? 'idk dunno' : '';
+    return [EN[emoji], name, everyday].filter(Boolean).join(' ');
   }
 
   // ─── Avatar Colors ───

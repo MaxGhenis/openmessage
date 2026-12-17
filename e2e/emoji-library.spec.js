@@ -87,6 +87,10 @@ async function searchAndSelectOk(panel) {
 
   await search.fill('applau');
   await expect(grid.locator('button[data-emoji="👏"]')).toBeVisible();
+  for (const [words, emoji] of [['face palm', '🤦'], ['smh', '🤦'], ['idk', '🤷'], ['dunno', '🤷']]) {
+    await search.fill(words);
+    await expect(grid.locator('button:visible').first()).toHaveAttribute('data-emoji', emoji);
+  }
   await search.fill('no-such-emoji');
   await expect(grid.locator('button:visible, .emoji-cat-label:visible')).toHaveCount(0);
 
