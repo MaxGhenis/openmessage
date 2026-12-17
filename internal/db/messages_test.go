@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -220,6 +221,46 @@ func TestGoogleReusedMessageIDKeepsBothThreadsAndReferences(t *testing.T) {
 	}
 	if store.ftsEnabled && !reflect.DeepEqual(searchIndexEntries(t, store), messageEntries(t, store)) {
 		t.Fatal("search index lost a message during displacement")
+	}
+}
+
+// A displaced sent message keeps its send order, and the incoming message that
+// takes its number doesn't inherit it.
+func TestGoogleReusedMessageIDMovesTheSendOrder(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.UpsertMessage(&Message{
+		MessageID: "700", ConversationID: "2916", SourceID: "700", TimestampMS: 1000,
+		Body: "sent", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ingestSeq := func(id string) int64 {
+		var seq int64
+		err := store.db.QueryRow(`SELECT ingest_seq FROM message_ingest_seq WHERE message_id = ?`, id).Scan(&seq)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		return seq
+	}
+	sent := ingestSeq("700")
+	if sent <= 0 {
+		t.Fatalf("sent message ingest_seq = %d, want one", sent)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "700", ConversationID: "4100", SourceID: "700", TimestampMS: 86_400_000,
+		Body: "new text", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetMessagesByConversation("2916", 10)
+	if err != nil || len(rows) != 1 || !strings.HasPrefix(rows[0].MessageID, "displaced:700:") {
+		t.Fatalf("old thread = %+v, %v", rows, err)
+	}
+	if got := ingestSeq(rows[0].MessageID); got != sent {
+		t.Fatalf("displaced message ingest_seq = %d, want %d", got, sent)
+	}
+	if got := ingestSeq("700"); got != 0 {
+		t.Fatalf("incoming message ingest_seq = %d, want none", got)
 	}
 }
 
