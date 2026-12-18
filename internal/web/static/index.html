@@ -16244,14 +16244,7 @@ html[data-theme="light"] .theme-icon-moon {
     const files = pendingFiles.map(entry => entry.file);
     const hasMedia = files.length > 0;
     const replyToID = replyToMsg ? String(replyToMsg.MessageID || '') : '';
-    let captionMediaIndex = -1;
-    if (hasMedia && text) {
-      if (activePlatform === 'whatsapp') {
-        captionMediaIndex = files.findIndex(file => !(file?.type || '').startsWith('audio/'));
-      } else if (activePlatform === 'signal') {
-        captionMediaIndex = 0;
-      }
-    }
+    const captionMediaIndex = hasMedia && text ? captionMediaIndexForFiles(files, activePlatform) : -1;
     const sendsCaptionedMedia = captionMediaIndex >= 0;
     if ((!text && !hasMedia) || !sendConvoId) return;
     const queuedSendCount = files.length + (text && !sendsCaptionedMedia ? 1 : 0);
@@ -16971,6 +16964,17 @@ html[data-theme="light"] .theme-icon-moon {
     return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString([], opts);
   }
 
+  function captionMediaIndexForFiles(files, platform) {
+    if (!files || !files.length) return -1;
+    if (platform === 'whatsapp') {
+      return files.findIndex(file => !(file?.type || '').startsWith('audio/'));
+    }
+    if (platform === 'signal') {
+      return 0;
+    }
+    return -1;
+  }
+
   async function scheduleSend(sendAt) {
     if (!activeConvoId || editingMsg || composeSendInFlight) return;
     const text = $composeInput.value.trim();
@@ -16991,16 +16995,23 @@ html[data-theme="light"] .theme-icon-moon {
     clearThreadFeedback();
     refreshComposeRouteUI();
     autoResize();
+    const sendConvoId = activeConvoId;
+    const rawText = $composeInput.value;
+    const scheduledReply = replyToMsg;
+    const replyId = scheduledReply ? scheduledReply.MessageID : '';
+    const activePlatform = sourcePlatformOf(activeConversation);
+    let captionIdx = -1;
+    if (hasMedia && text) {
+      const preferred = captionMediaIndexForFiles(scheduledFiles, activePlatform);
+      captionIdx = preferred >= 0 ? preferred : 0;
+    }
+    let scheduledCount = 0;
     try {
       if (state.v2Primary === true) {
-        const sendConvoId = activeConvoId;
-        const rawText = $composeInput.value;
-        const scheduledReply = replyToMsg;
-        const replyId = scheduledReply ? scheduledReply.MessageID : '';
         if (hasMedia) {
           for (let i = 0; i < scheduledFiles.length; i++) {
             const itemFile = scheduledFiles[i];
-            const itemCaption = i === 0 ? text : '';
+            const itemCaption = i === captionIdx ? text : '';
             const itemReplyId = i === 0 ? replyId : '';
             const itemSendAt = sendAt + i;
             const intent = scheduledV2Intent(sendConvoId, itemSendAt, itemCaption, itemFile, itemReplyId);
@@ -17008,6 +17019,7 @@ html[data-theme="light"] .theme-icon-moon {
             if (scheduledV2IntentKeys.get(intent.fingerprint) === intent.key) {
               scheduledV2IntentKeys.delete(intent.fingerprint);
             }
+            scheduledCount += 1;
           }
         } else {
           const intent = scheduledV2Intent(sendConvoId, sendAt, text, null, replyId);
@@ -17022,17 +17034,13 @@ html[data-theme="light"] .theme-icon-moon {
         return;
       }
 
-      const sendConvoId = activeConvoId;
-      const rawText = $composeInput.value;
-      const scheduledReply = replyToMsg;
-      const replyId = scheduledReply ? scheduledReply.MessageID : '';
       if (hasMedia) {
         for (let i = 0; i < scheduledFiles.length; i++) {
           const itemFile = scheduledFiles[i];
           const form = new FormData();
           form.append('conversation_id', sendConvoId);
           form.append('file', itemFile);
-          form.append('caption', i === 0 ? text : '');
+          form.append('caption', i === captionIdx ? text : '');
           form.append('reply_to_id', i === 0 ? replyId : '');
           form.append('send_at', String(sendAt + i));
           const resp = await fetch(API + '/api/schedule-media', { method: 'POST', body: form });
@@ -17040,6 +17048,7 @@ html[data-theme="light"] .theme-icon-moon {
             const msg = await resp.text();
             throw new Error(msg || 'Failed to schedule attachment.');
           }
+          scheduledCount += 1;
         }
       } else {
         await postJSON('/api/schedule', {
@@ -17053,6 +17062,32 @@ html[data-theme="light"] .theme-icon-moon {
         loadScheduledMessages(sendConvoId);
       }
     } catch (err) {
+      if (scheduledCount > 0) {
+        const sameConvo = activeConvoId === sendConvoId;
+        if (sameConvo) {
+          const prefixMatches = pendingFiles.length >= scheduledCount
+            && scheduledFiles.slice(0, scheduledCount).every((file, idx) => pendingFiles[idx].file === file);
+          if (prefixMatches) {
+            const removed = pendingFiles.splice(0, scheduledCount);
+            removed.forEach(revokePendingFileEntry);
+            renderAttachmentPreview();
+          }
+          if (captionIdx >= 0 && captionIdx < scheduledCount && $composeInput.value === rawText) {
+            $composeInput.value = '';
+            forgetComposeText(sendConvoId);
+          }
+          if (scheduledReply && replyToMsg === scheduledReply) {
+            clearReply();
+          }
+        } else if (captionIdx >= 0 && captionIdx < scheduledCount && currentComposeDraft(sendConvoId) === rawText) {
+          forgetComposeText(sendConvoId);
+        }
+        if (state.v2Primary === true) {
+          loadOutboxRows();
+        } else if (sameConvo) {
+          loadScheduledMessages(sendConvoId);
+        }
+      }
       showThreadFeedback(err.message || 'Failed to schedule message.');
     } finally {
       composeSendInFlight = false;
@@ -18747,12 +18782,12 @@ html[data-theme="light"] .theme-icon-moon {
 
 	  function openAttachMenu() {
 	    if (!$attachBtn || $attachBtn.disabled) return;
+	    closeMessageAndComposePopovers();
 	    if ($contextMenu && !$contextMenu.hidden && contextMenuState && contextMenuState.context && contextMenuState.context.type === 'attach') {
 	      closeContextMenu();
 	      return;
 	    }
 	    if (!conversationCanQueueMediaOutbound(activeConversation)) {
-	      closeMessageAndComposePopovers();
 	      showThreadFeedback('Attachments are unavailable on this route right now.');
 	      return;
 	    }

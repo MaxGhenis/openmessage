@@ -160,9 +160,11 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
     const raw = req.postDataBuffer() ? req.postDataBuffer().toString('latin1') : '';
     const nameMatch = /filename="([^"]+)"/.exec(raw);
     const captionMatch = /name="caption"\r\n\r\n([^\r]*)/.exec(raw);
+    const replyMatch = /name="reply_to_id"\r\n\r\n([^\r]*)/.exec(raw);
     waSent.push({
       filename: nameMatch ? nameMatch[1] : '',
       caption: captionMatch ? captionMatch[1] : '',
+      replyToId: replyMatch ? replyMatch[1] : '',
     });
     await route.continue();
   });
@@ -171,7 +173,7 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
     await route.continue();
   });
 
-  // Ensure an editable sent message exists for ArrowUp edit-preservation test.
+  // Ensure an editable sent message exists for ArrowUp edit-preservation and reply tests.
   await page.locator('#compose-input').fill('Editable WA line');
   await page.locator('#send-btn').click();
   await expect(page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' })).toBeVisible();
@@ -186,6 +188,7 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
 
   // Start and cancel editing a message: all 3 attachments should restore cleanly.
   const editableMsg = page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' }).last();
+  const editableMsgID = await editableMsg.getAttribute('data-msg-id');
   await editableMsg.hover();
   await editableMsg.locator('.action-edit').click();
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
@@ -196,12 +199,17 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
   await expect(page.locator('#attach-preview-list .attach-preview-item')).toHaveCount(3);
   await expect(page.locator('#compose-input')).toHaveValue('Weekend batch');
 
+  // Reply to the message and send the 3-photo batch: caption + reply_to_id go on the first photo only.
+  await editableMsg.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+
   await page.locator('#send-btn').click();
   await expect.poll(() => waSent.length).toBe(3);
   expect(waSent).toEqual([
-    { filename: 'wa-1.png', caption: 'Weekend batch' },
-    { filename: 'wa-2.png', caption: '' },
-    { filename: 'wa-3.png', caption: '' },
+    { filename: 'wa-1.png', caption: 'Weekend batch', replyToId: editableMsgID || '' },
+    { filename: 'wa-2.png', caption: '', replyToId: '' },
+    { filename: 'wa-3.png', caption: '', replyToId: '' },
   ]);
   expect(waTextSends).toBe(0);
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
@@ -209,7 +217,44 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
   await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
   await page.unroute(/\/api\/(send|v1\/outbox\/messages)$/);
 
-  // 2. SMS/RCS: 2 photos + text sends 2 media requests without caption followed by 1 text request.
+  // 2. Signal: 2 photos + caption sends 2 media requests with caption on the first photo only.
+  await openConversation(page, 'Taylor Price');
+  await expect(page.locator('#chat-header-source')).toContainText('Signal');
+  const signalSent = [];
+  let signalTextSends = 0;
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
+    const raw = route.request().postDataBuffer() ? route.request().postDataBuffer().toString('latin1') : '';
+    const nameMatch = /filename="([^"]+)"/.exec(raw);
+    const captionMatch = /name="caption"\r\n\r\n([^\r]*)/.exec(raw);
+    signalSent.push({
+      filename: nameMatch ? nameMatch[1] : '',
+      caption: captionMatch ? captionMatch[1] : '',
+    });
+    await route.continue();
+  });
+  await page.route(/\/api\/(send|v1\/outbox\/messages)$/, async (route) => {
+    signalTextSends += 1;
+    await route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'sig-1.png', mimeType: 'image/png', buffer: onePixelPNG },
+    { name: 'sig-2.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await page.locator('#compose-input').fill('Signal batch');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => signalSent.length).toBe(2);
+  expect(signalSent).toEqual([
+    { filename: 'sig-1.png', caption: 'Signal batch' },
+    { filename: 'sig-2.png', caption: '' },
+  ]);
+  expect(signalTextSends).toBe(0);
+
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  await page.unroute(/\/api\/(send|v1\/outbox\/messages)$/);
+
+  // 3. SMS/RCS: 2 photos + text sends 2 media requests without caption followed by 1 text request.
   await openConversation(page, 'Sarah Chen');
   const smsEvents = [];
   await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
@@ -242,6 +287,46 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
     { kind: 'media', filename: 'sms-2.png', caption: '' },
     { kind: 'text', body: 'SMS caption' },
   ]);
+});
+
+test('scheduleSend partial failure drops already-scheduled prefix and retries only remaining files', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Taylor Price');
+
+  let mediaAttempt = 0;
+  const scheduledFilenames = [];
+  await page.route(/\/api\/(schedule-media|v1\/outbox\/media)$/, async (route) => {
+    mediaAttempt += 1;
+    const raw = route.request().postDataBuffer() ? route.request().postDataBuffer().toString('latin1') : '';
+    const nameMatch = /filename="([^"]+)"/.exec(raw);
+    const filename = nameMatch ? nameMatch[1] : '';
+    if (mediaAttempt === 2) {
+      await route.fulfill({ status: 500, contentType: 'text/plain', body: 'Injected second-file failure' });
+      return;
+    }
+    scheduledFilenames.push(filename);
+    await route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'sched-1.png', mimeType: 'image/png', buffer: onePixelPNG },
+    { name: 'sched-2.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await page.locator('#compose-input').fill('Scheduled batch');
+
+  await page.locator('#schedule-btn').click();
+  await page.locator('.context-menu-item[data-action="sched:9"]').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('Injected second-file failure');
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#attach-name')).toHaveText('sched-2.png');
+  await expect(page.locator('#compose-input')).toHaveValue('');
+
+  // Retrying schedules only sched-2.png without duplicating sched-1.png.
+  await page.locator('#schedule-btn').click();
+  await page.locator('.context-menu-item[data-action="sched:9"]').click();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  expect(scheduledFilenames).toEqual(['sched-1.png', 'sched-2.png']);
 });
 
 test('receives multiple shared photos from PWA share_target via service worker and attaches them on thread selection', async ({ browser }) => {
