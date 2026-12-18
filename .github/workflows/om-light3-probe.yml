@@ -1,0 +1,138 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/theme-toggle.spec.js -g 'panels are readable' --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "dark-panel": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  background: var(--panel-strong);\n  border: 1px solid var(--border);\n  border-radius: 20px;\n  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.38);",
+              "  background: rgba(9, 17, 28, 0.96);\n  border: 1px solid var(--border);\n  border-radius: 20px;\n  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.38);"
+             ]
+            ]
+           ],
+           "dark-green-in-light-system": [
+            "internal/web/static/index.html",
+            [
+             [
+              "\n    --good-text: #17663f;\n",
+              "\n"
+             ]
+            ]
+           ],
+           "dark-red-in-chosen-light": [
+            "internal/web/static/index.html",
+            [
+             [
+              "\n  --bad-text: #a83f30;\n",
+              "\n"
+             ]
+            ]
+           ],
+           "light-green-on-dark": [
+            "internal/web/static/index.html",
+            [
+             [
+              "--good-text: #8fddb1;",
+              "--good-text: #17663f;"
+             ]
+            ]
+           ],
+           "light-red-on-dark": [
+            "internal/web/static/index.html",
+            [
+             [
+              "--bad-text: #ff9b8c;",
+              "--bad-text: #a83f30;"
+             ]
+            ]
+           ],
+           "faint-details": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  font-size: 12px;\n  color: var(--text-secondary);\n  line-height: 1.4;",
+              "  font-size: 12px;\n  color: var(--text-muted);\n  line-height: 1.4;"
+             ]
+            ]
+           ],
+           "faint-token-edge": [
+            "internal/web/static/index.html",
+            [
+             [
+              "border-radius: 10px; border: 1px solid var(--text-secondary); background: var(--bg-tertiary);",
+              "border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary);"
+             ]
+            ]
+           ],
+           "faint-phone-edge": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  border-radius: 12px;\n  border: 1px solid var(--text-secondary);\n  background: rgba(255, 255, 255, 0.02);",
+              "  border-radius: 12px;\n  border: 1px solid var(--border);\n  background: rgba(255, 255, 255, 0.02);"
+             ]
+            ]
+           ],
+           "light-blue-logo": [
+            "internal/web/static/index.html",
+            [
+             [
+              ".platform-logo--signal {\n  width: auto;\n  min-width: 74px;\n  padding: 0 10px;\n  font-size: 10px;\n  letter-spacing: 0.06em;\n  background: var(--accent-dim);\n  color: var(--accent-strong);",
+              ".platform-logo--signal {\n  width: auto;\n  min-width: 74px;\n  padding: 0 10px;\n  font-size: 10px;\n  letter-spacing: 0.06em;\n  background: var(--accent-dim);\n  color: #a8cbff;"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/theme-toggle.spec.js -g 'panels are readable' --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/theme-toggle.spec.js -g 'panels are readable' --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
