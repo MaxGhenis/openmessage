@@ -81,6 +81,8 @@
   --accent-strong: #84a2ff;
   --accent-dim: rgba(92, 124, 255, 0.16);
   --accent-glow: rgba(92, 124, 255, 0.08);
+  --good-text: #8fddb1;
+  --bad-text: #ff9b8c;
   --cream: #edf2fb;
   --cream-soft: rgba(237, 242, 251, 0.06);
   --sent-bg: rgba(92, 124, 255, 0.16);
@@ -263,15 +265,15 @@ html, body {
 .auth-body code { font-size: 12px; padding: 1px 5px; border-radius: 6px; background: var(--bg-hover); color: var(--text-primary); }
 .auth-form { display: flex; gap: 8px; }
 .auth-form input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
-.auth-error { color: #ff6b6b; margin: 0; }
+.auth-error { color: var(--bad-text); margin: 0; }
 
 .wa-panel {
   width: min(680px, calc(100vw - 56px));
   max-height: calc(100vh - 56px);
   display: flex;
   flex-direction: column;
-  background: rgba(9, 17, 28, 0.96);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--panel-strong);
+  border: 1px solid var(--border);
   border-radius: 20px;
   box-shadow: 0 28px 72px rgba(0, 0, 0, 0.38);
   overflow: hidden;
@@ -398,7 +400,7 @@ html, body {
 .new-msg-go:disabled { opacity: 0.4; cursor: default; }
 .new-msg-error {
   font-size: 13px;
-  color: #dc503c;
+  color: var(--bad-text);
   margin-top: 8px;
   display: none;
 }
@@ -458,7 +460,7 @@ html, body {
   font-size: 10px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .platforms-intro p {
@@ -479,10 +481,8 @@ html, body {
   gap: 10px;
   padding: 16px;
   border-radius: 18px;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.02)),
-    rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  background: var(--cream-soft);
 }
 
 .wa-section-head {
@@ -519,19 +519,19 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  background: var(--cream-soft);
   color: var(--text-secondary);
 }
 
 .platform-logo--google {
-  background: rgba(61, 110, 240, 0.14);
-  color: #9db7ff;
+  background: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 .platform-logo--whatsapp {
   background: rgba(54, 151, 101, 0.14);
-  color: #8fddb1;
+  color: var(--good-text);
 }
 
 .platform-logo--signal {
@@ -540,8 +540,8 @@ html, body {
   padding: 0 10px;
   font-size: 10px;
   letter-spacing: 0.06em;
-  background: rgba(86, 147, 255, 0.16);
-  color: #a8cbff;
+  background: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 .platform-card-copy {
@@ -560,7 +560,7 @@ html, body {
 
 .platform-card-meta {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.4;
 }
 
@@ -583,12 +583,12 @@ html, body {
 
 .wa-state-pill.connected {
   background: rgba(54, 151, 101, 0.14);
-  color: #1d7a52;
+  color: var(--good-text);
 }
 
 .wa-state-pill.error {
   background: rgba(220, 80, 60, 0.12);
-  color: #b34d3e;
+  color: var(--bad-text);
 }
 
 .wa-helper {
@@ -608,7 +608,7 @@ html, body {
   padding: 16px;
   border-radius: 16px;
   border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--cream-soft);
 }
 
 .wa-qr-card.active {
@@ -627,7 +627,7 @@ html, body {
 .wa-qr-caption {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   text-align: center;
 }
 
@@ -765,7 +765,7 @@ html, body {
 .platforms-support {
   margin-top: 2px;
   padding: 14px 16px 0;
-  border-top: 1px solid rgba(148, 163, 184, 0.12);
+  border-top: 1px solid var(--border);
 }
 
 .platforms-support .wa-actions-row {
@@ -788,7 +788,7 @@ html, body {
 .platforms-support-head span {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .search-box {
@@ -3093,6 +3093,8 @@ body::after {
     --accent-strong: #1841c9;
     --accent-dim: rgba(49, 92, 255, 0.1);
     --accent-glow: rgba(49, 92, 255, 0.05);
+    --good-text: #17663f;
+    --bad-text: #a83f30;
     --cream: #111827;
     --cream-soft: rgba(17, 24, 39, 0.04);
     --sent-bg: #e9efff;
@@ -3185,6 +3187,8 @@ body::after {
   --accent-strong: #1841c9;
   --accent-dim: rgba(49, 92, 255, 0.1);
   --accent-glow: rgba(49, 92, 255, 0.05);
+  --good-text: #17663f;
+  --bad-text: #a83f30;
   --cream: #111827;
   --cream-soft: rgba(17, 24, 39, 0.04);
   --sent-bg: #e9efff;
@@ -5075,7 +5079,7 @@ html[data-theme="light"] .theme-icon-moon {
   font-size: 10px;
   letter-spacing: 0;
   text-transform: none;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .msg-body {
@@ -5157,7 +5161,7 @@ html[data-theme="light"] .theme-icon-moon {
   font-size: 10px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .msg-link-preview-title {

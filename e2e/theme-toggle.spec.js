@@ -25,6 +25,38 @@ async function expectTheme(page, theme, { automatic = false } = {}) {
   await expect(button.locator('.theme-icon-moon')).toBeVisible({ visible: !dark });
 }
 
+// Runs in the page. Lists the panels' text whose contrast with its background is under 4.2:1.
+function faintText(panels) {
+  const parse = color => {
+    const [r, g, b, alpha = 1] = color.match(/[\d.]+/g).map(Number);
+    return { rgb: [r, g, b], alpha };
+  };
+  const over = (top, below) => top.rgb.map((value, i) => value * top.alpha + below[i] * (1 - top.alpha));
+  const background = el => {
+    const color = parse(getComputedStyle(el).backgroundColor);
+    if (color.alpha === 1) return color.rgb;
+    return over(color, el.parentElement ? background(el.parentElement) : [255, 255, 255]);
+  };
+  const luminance = rgb => {
+    const [r, g, b] = rgb.map(value => value / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const faint = [];
+  for (const panel of panels) {
+    const texts = [...document.querySelectorAll(`${panel} *`)].filter(el => el.getClientRects().length
+      && !el.matches('.new-msg-close')
+      && [...el.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim()));
+    if (texts.length < 5) faint.push(`${panel} shows only ${texts.length} texts`);
+    for (const el of texts) {
+      const below = background(el);
+      const [dark, light] = [luminance(below), luminance(over(parse(getComputedStyle(el).color), below))].sort((x, y) => x - y);
+      const contrast = (light + 0.05) / (dark + 0.05);
+      if (contrast < 4.2) faint.push(`${contrast.toFixed(2)} ${el.textContent.trim().slice(0, 40)}`);
+    }
+  }
+  return faint;
+}
+
 test.describe('Dark mode toggle button', () => {
   test.use({ viewport: { width: 1280, height: 800 }, colorScheme: 'dark' });
 
@@ -144,6 +176,37 @@ test.describe('Dark mode toggle button', () => {
     expect(await page.evaluate(() => window.__themeWhenBodyAppeared)).toEqual({ theme: 'light', color: '#f7f9fc' });
     await expectTheme(page, 'light');
   });
+
+  for (const [name, system, toggled] of [
+    ['dark system theme', 'dark', false],
+    ['light system theme', 'light', false],
+    ['dark theme chosen by hand', 'light', true],
+    ['light theme chosen by hand', 'dark', true],
+  ]) {
+    test(`the Platforms and Authorize panels are readable in a ${name}`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: system });
+      await page.goto('/');
+      if (toggled) await page.locator('#theme-toggle-btn').click();
+      await page.evaluate(async () => {
+        // Show every part of both panels, with each status color.
+        await window.openWhatsAppOverlay();
+        document.getElementById('auth-overlay').classList.add('show');
+        document.querySelectorAll('#wa-overlay [hidden], #auth-overlay [hidden]').forEach(el => { el.hidden = false; });
+        document.getElementById('wa-qr-card').classList.add('active');
+        document.getElementById('wa-qr-caption').textContent = 'Scan this code';
+        document.getElementById('wa-pair-code-value').textContent = 'ABCD-1234';
+        // The page refreshes its own status labels, so add some that stay.
+        for (const kind of ['wa-state-pill', 'wa-state-pill connected', 'wa-state-pill error', 'new-msg-error']) {
+          const label = document.createElement('span');
+          label.className = kind;
+          label.textContent = kind;
+          label.style.display = 'block';
+          document.querySelector('#wa-overlay .wa-section').append(label);
+        }
+      });
+      await expect.poll(() => page.evaluate(faintText, ['#wa-overlay .wa-panel', '#auth-overlay .wa-panel'])).toEqual([]);
+    });
+  }
 
   test.describe('touch mobile (@media hover: none)', () => {
     test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
