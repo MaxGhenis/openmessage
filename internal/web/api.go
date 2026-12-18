@@ -133,6 +133,7 @@ type APIOptions struct {
 	IdentityName                        string
 	IsConnected                         StatusChecker
 	GoogleStatus                        func() any
+	GooglePhoneProtocol                 func(*db.Conversation) string
 	RecordGoogleSend                    func(success bool) // tracks Google send outcomes for stuck-session detection
 	RecordGoogleSendError               func(error)        // tracks auth/dead-session send errors for needs_repair
 	GooglePhoneResponding               func() bool
@@ -221,18 +222,20 @@ func (o APIOptions) whatsAppMediaTranscoderReady(data []byte) bool {
 }
 
 type SearchResult struct {
-	ConversationID  string `json:"ConversationID"`
-	Name            string `json:"Name"`
-	IsGroup         bool   `json:"IsGroup"`
-	Participants    string `json:"Participants,omitempty"`
-	LastMessageTS   int64  `json:"LastMessageTS"`
-	UnreadCount     int    `json:"UnreadCount"`
-	SourcePlatform  string `json:"source_platform,omitempty"`
-	DisplayProtocol string `json:"display_protocol,omitempty"`
-	IsFavorite      bool   `json:"is_favorite,omitempty"`
-	UnifiedID       string `json:"unified_id,omitempty"`
-	UnifiedName     string `json:"unified_name,omitempty"`
-	Preview         string `json:"preview,omitempty"`
+	ConversationID   string `json:"ConversationID"`
+	Name             string `json:"Name"`
+	IsGroup          bool   `json:"IsGroup"`
+	Participants     string `json:"Participants,omitempty"`
+	LastMessageTS    int64  `json:"LastMessageTS"`
+	UnreadCount      int    `json:"UnreadCount"`
+	SourcePlatform   string `json:"source_platform,omitempty"`
+	DisplayProtocol  string `json:"display_protocol,omitempty"`
+	IsFavorite       bool   `json:"is_favorite,omitempty"`
+	NotificationMode string `json:"notification_mode,omitempty"`
+	Tab              string `json:"tab,omitempty"`
+	UnifiedID        string `json:"unified_id,omitempty"`
+	UnifiedName      string `json:"unified_name,omitempty"`
+	Preview          string `json:"preview,omitempty"`
 }
 
 // APIHandler creates a handler with minimal options (used by tests).
@@ -629,7 +632,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			case db.OutgoingSendStatusFailed:
 				payload["success"] = false
 				payload["status"] = "FAILED"
-				payload["error"] = "message send already failed for this idempotency key"
+				payload["interrupted_at"] = item.UpdatedAtMS
+				payload["error"] = "The last try failed, but the message may already have been sent. Check the conversation before you send it again."
 				w.WriteHeader(http.StatusConflict)
 			case db.OutgoingSendStatusLocalStoreFailed:
 				payload["status"] = "SENT_LOCAL_STORE_FAILED"
@@ -645,7 +649,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
-		if err == nil && !claimed && sendAgain > 0 && !claimedSends[key] {
+		// A send this process is still working on can't be repeated.
+		if err == nil && !claimed && sendAgain > 0 && (existing.Status == db.OutgoingSendStatusFailed || !claimedSends[key]) {
 			claimed, err = store.ReclaimOutgoingSendKey(key, sendAgain)
 		}
 		if err == nil && claimed {
@@ -678,6 +683,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err := store.ReleaseOutgoingSendKey(key); err != nil {
 			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release idempotent send")
 		}
+	}
+	// failIdempotentSend records a WhatsApp or Signal send that failed. If nothing
+	// went out, it gives the key back, so a retry sends the message. If it may have
+	// gone out, the key stays taken until the person asks to send it again.
+	failIdempotentSend := func(key string, nothingSent bool) {
+		if nothingSent {
+			releaseIdempotentSend(key)
+			return
+		}
+		completeIdempotentSend(key, "", db.OutgoingSendStatusFailed)
 	}
 	writeLocalStoreFailedSend := func(w http.ResponseWriter, messageID string, err error) {
 		w.Header().Set("Content-Type", "application/json")
@@ -809,7 +824,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -843,7 +858,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, err.Error(), http.StatusRequestTimeout)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaUnsupported):
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), http.StatusUnprocessableEntity)
 				return
 			case errors.Is(err, errWhatsAppLocalStore):
@@ -855,7 +870,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, nothingWentOut(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1068,6 +1083,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err := enrichConversationPreviews(reads, convos); err != nil {
 			httpError(w, "conversation previews: "+err.Error(), 500)
 			return
+		}
+		for _, conv := range convos {
+			opts.setPhoneProtocol(conv)
 		}
 		writeJSON(w, convos)
 	})
@@ -1612,7 +1630,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 	})
 
-	// DELETE /api/schedule/{id} — cancel a still-pending scheduled message.
+	// DELETE /api/schedule/{id} — cancel a still-pending scheduled message, or
+	// dismiss one that failed.
 	mux.HandleFunc("/api/schedule/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
 			httpError(w, "method not allowed", 405)
@@ -1737,7 +1756,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			logger.Warn().Err(err).Msg("conversation metadata search failed; serving message hits only")
 			convos = nil
 		}
-		results := mergeSearchResults(reads, identityStore, msgs, convos, limit)
+		results := mergeSearchResults(reads, identityStore, opts.setPhoneProtocol, msgs, convos, limit)
 		writeJSON(w, results)
 	})
 
@@ -1935,7 +1954,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, nothingWentOut(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1965,7 +1984,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -3702,7 +3721,7 @@ func isProtectedLocalPath(path string) bool {
 }
 
 // setSecurityHeaders adds defense-in-depth headers. script-src allows only
-// same-origin files and the UI's one inline script, by hash (see csp.go): the
+// same-origin files and the UI's inline scripts, by hash (see csp.go): the
 // UI attaches every event handler from script, so injected markup cannot run
 // code even if an escaping bug lets it in. The rest of the policy contains a
 // missed sink's blast radius: fetches, images and media can't reach
@@ -3827,7 +3846,20 @@ func splitHostPortDefault(hostport, defaultPort string) (string, string, bool) {
 	return u.Hostname(), port, true
 }
 
-func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
+// setPhoneProtocol labels a conversation that has no label with what the phone
+// reports. A label from the chat's newest protocol notice stays: Google adds a
+// notice each time a chat switches between RCS and Text, so the notice can be
+// newer than the last report this process saw.
+func (opts APIOptions) setPhoneProtocol(conv *db.Conversation) {
+	if opts.GooglePhoneProtocol == nil || conv.DisplayProtocol != "" {
+		return
+	}
+	if label := opts.GooglePhoneProtocol(conv); label != "" {
+		conv.DisplayProtocol = label
+	}
+}
+
+func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, setPhoneProtocol func(*db.Conversation), msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
 	results := make([]SearchResult, 0, limit)
 	seen := make(map[string]struct{}, limit)
 	var identityIndex map[string]unifiedConversationIdentity
@@ -3848,6 +3880,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err != nil || conv == nil {
 			continue
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, msg.TimestampMS, searchPreviewForMessage(msg), identityIndex))
 	}
 
@@ -3860,6 +3893,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err == nil && len(msgs) > 0 {
 			preview = searchPreviewForMessage(msgs[0])
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, conv.LastMessageTS, preview, identityIndex))
 	}
 
@@ -3960,16 +3994,18 @@ func loadUnifiedIdentityIndex(store *db.Store) map[string]unifiedConversationIde
 
 func searchResultForConversation(conv *db.Conversation, timestamp int64, preview string, identityIndex map[string]unifiedConversationIdentity) SearchResult {
 	result := SearchResult{
-		ConversationID:  conv.ConversationID,
-		Name:            conv.Name,
-		IsGroup:         conv.IsGroup,
-		Participants:    conv.Participants,
-		LastMessageTS:   timestamp,
-		UnreadCount:     conv.UnreadCount,
-		SourcePlatform:  conv.SourcePlatform,
-		DisplayProtocol: conv.DisplayProtocol,
-		IsFavorite:      conv.IsFavorite,
-		Preview:         preview,
+		ConversationID:   conv.ConversationID,
+		Name:             conv.Name,
+		IsGroup:          conv.IsGroup,
+		Participants:     conv.Participants,
+		LastMessageTS:    timestamp,
+		UnreadCount:      conv.UnreadCount,
+		SourcePlatform:   conv.SourcePlatform,
+		DisplayProtocol:  conv.DisplayProtocol,
+		IsFavorite:       conv.IsFavorite,
+		NotificationMode: conv.NotificationMode,
+		Tab:              conv.Tab,
+		Preview:          preview,
 	}
 	if identity, ok := unifiedIdentityForConversation(conv, identityIndex); ok {
 		result.UnifiedID = identity.ID
@@ -4677,24 +4713,7 @@ func normalizeInternationalNumber(raw string) (string, error) {
 // canonicalGoogleE164 validates an international E.164 number (7-15 digits
 // after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
 func canonicalGoogleE164(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 // canonicalGoogleSeedNumber accepts unambiguous canonical Google wire

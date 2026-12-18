@@ -784,6 +784,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				IdentityName:            identityName,
 				IsConnected:             isConnected,
 				GoogleStatus:            googleStatus,
+				GooglePhoneProtocol:     a.PhoneProtocols.Label,
 				RecordGoogleSend:        recordGoogleSend,
 				RecordGoogleSendError:   recordGoogleSendError,
 				GooglePhoneResponding:   a.GooglePhoneResponding,

@@ -1340,6 +1340,24 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
 
+// Holds the matching requests until release(), so a test can look at the page
+// while they are on the way. Held requests go on to the routes set up before.
+async function holdRequests(page, match) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const handler = async route => { await held; await route.fallback(); };
+  await page.route(match, handler);
+  return {
+    release: async () => {
+      release();
+      await page.unroute(match, handler);
+    },
+  };
+}
+
+const listedIDs = page => page.locator('#conversation-list .convo-item')
+  .evaluateAll(rows => rows.map(row => row.dataset.id).join(' '));
+
 async function showFavorites(page, count) {
   await page.route(url => url.pathname === '/api/conversations', async route => {
     const response = await route.fetch();
@@ -1454,10 +1472,66 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 601, threeRows, 200);
   await expectLayout(1100, 600, oneRow, 300);
   await expectLayout(820, 360, oneRow, 45);
-  // On a phone, an open thread covers the list.
+  // On a phone in portrait, an open thread covers the list, and the rail wraps up to three rows.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-back-btn').click();
-  await expectLayout(390, 844, oneRow, 500);
+  await expectLayout(390, 844, threeRows, 408);
+  // While search results show, the keyboard is usually up and the layout can't
+  // see it, so the rail keeps to one row. The rail follows the list on screen,
+  // not the search box: focus alone, or a search still waiting for its
+  // results, changes nothing, and the rail doesn't move when focus leaves.
+  const results = page.locator('#conversation-list .convo-item');
+  await page.locator('#search-input').focus();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(threeRows);
+  const listBefore = await listedIDs(page);
+  const search = await holdRequests(page, url => url.pathname === '/api/search');
+  const searchAsked = page.waitForRequest(req => new URL(req.url()).pathname === '/api/search');
+  await page.locator('#search-input').fill('Jordan');
+  await searchAsked;
+  expect(await listedIDs(page)).toBe(listBefore);
+  expect(await railHeight()).toBe(threeRows);
+  await search.release();
+  await expect(results).toHaveCount(5);
+  expect(await railHeight()).toBe(oneRow);
+  await page.locator('#search-input').blur();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(oneRow);
+  // Clearing the search, or pressing Escape, puts the conversations back
+  // straight away, and the rail with them, and asks for a fresh list. All of it
+  // is read in the same step as the event, so a late redraw or a refresh that
+  // was coming anyway can't pass.
+  for (const how of ['clear', 'escape']) {
+    const list = await holdRequests(page, url => url.pathname === '/api/conversations');
+    const after = await page.locator('#search-input').evaluate((input, how) => {
+      const realFetch = window.fetch;
+      const asked = [];
+      window.fetch = (...args) => {
+        asked.push(new URL(args[0], location.href).pathname);
+        return realFetch(...args);
+      };
+      if (how === 'clear') {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }
+      window.fetch = realFetch;
+      return {
+        asked: asked.filter(path => path === '/api/conversations').length,
+        query: input.value,
+        ids: [...document.querySelectorAll('#conversation-list .convo-item')].map(row => row.dataset.id).join(' '),
+        rail: document.querySelector('#favorites-rail').getBoundingClientRect().height,
+      };
+    }, how);
+    expect(after, how).toEqual({ asked: 1, query: '', ids: listBefore, rail: threeRows });
+    await list.release();
+    await page.locator('#search-input').fill('Jordan');
+    await expect(results).toHaveCount(5);
+    expect(await railHeight()).toBe(oneRow);
+  }
+  await page.locator('#search-input').fill('');
+  await expect.poll(railHeight).toBe(threeRows);
 
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.locator('#outbox-toggle-btn').click();
@@ -1465,6 +1539,189 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 800, oneRow, 45);
   await page.locator('#outbox-tray-close').click();
   await expectLayout(1100, 800, threeRows, 350);
+  // A desktop has no on-screen keyboard, so search results keep three rows.
+  await page.locator('#search-input').fill('Jordan');
+  await expect(results).toHaveCount(5);
+  expect(await railHeight()).toBe(threeRows);
+});
+
+// On a phone, search results stay put while focus moves.
+const showPhoneSearchResults = async (page, width, height) => {
+  const rail = await showFavorites(page, 40);
+  await page.setViewportSize({ width, height });
+  if (await page.locator('#chat-back-btn').isVisible()) await page.locator('#chat-back-btn').click();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  const railHeight = () => rail.evaluate(el => el.getBoundingClientRect().height);
+  await expect.poll(railHeight).toBe(142);
+  await page.locator('#search-input').fill('Jordan');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(5);
+  expect(await railHeight()).toBe(50);
+  const firstResult = page.locator('#conversation-list .convo-item').first();
+  return { railHeight, firstResult };
+};
+
+test('on a small phone, naming a new tab leaves the search results where they are', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 360, 640);
+  const resultTop = () => firstResult.evaluate(el => el.getBoundingClientRect().top);
+  const before = await resultTop();
+
+  // The new tab's name box takes focus from the search box, with the keyboard still up.
+  await page.locator('#sidebar-tab-add').click();
+  await expect(page.locator('.sidebar-tab-input')).toBeFocused();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(50);
+  expect(await resultTop()).toBe(before);
+});
+
+test('acting on a chat or a tab during a search keeps the results', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const results = await listedIDs(page);
+  const resultsStay = async action => {
+    await expect(page.locator('#search-input'), action).toHaveValue('Jordan');
+    expect(await listedIDs(page), action).toBe(results);
+    expect(await railHeight(), action).toBe(50);
+  };
+  // The server's answers are made up here, so no chat or tab really changes.
+  const answer = (path, status, json) => page.route(
+    url => path.test(url.pathname),
+    (route, req) => (req.method() === 'POST' ? route.fulfill({ status, json }) : route.fallback()),
+  );
+  const feedback = page.locator('#thread-feedback');
+  const chooseFromMenu = async label => {
+    await firstResult.click({ button: 'right' });
+    await page.locator('#context-menu .context-menu-item').getByText(label, { exact: true }).click();
+  };
+  const nameNewTab = async name => {
+    await page.locator('#sidebar-tab-add').click();
+    await page.locator('.sidebar-tab-input').fill(name);
+    await page.locator('.sidebar-tab-input').press('Enter');
+  };
+
+  await answer(/^\/api\/conversations\/[^/]+\/notification-mode$/, 200, { notification_mode: 'muted' });
+  await chooseFromMenu('Mute notifications');
+  await expect(feedback).toContainText('Notifications set to muted.');
+  await resultsStay('mute');
+
+  await answer(/^\/api\/conversations\/[^/]+\/tab$/, 200, {});
+  await chooseFromMenu('Archive');
+  await expect(feedback).toContainText('Moved to Archive.');
+  await resultsStay('move to a tab');
+
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(5);
+  await resultsStay('start selecting');
+  await page.locator('#bulk-cancel-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(0);
+  await resultsStay('stop selecting');
+
+  await answer(/^\/api\/tabs$/, 500, { error: 'No room for another tab' });
+  await nameNewTab('Work');
+  await expect(feedback).toContainText('No room for another tab');
+  await expect(page.locator('#sidebar-tab-add')).toBeVisible();
+  await resultsStay('fail to create a tab');
+
+  await answer(/^\/api\/tabs$/, 200, { tab_id: 'tab-work', name: 'Work' });
+  await nameNewTab('Work');
+  await expect(page.locator('.sidebar-tab.active')).toContainText('Work');
+  await resultsStay('create a tab');
+
+  // Leaving the search shows the tab that was just made, which is empty. The
+  // fresh list is held back, so it can't cover up results that came back.
+  const list = await holdRequests(page, url => url.pathname === '/api/conversations');
+  await page.locator('#search-input').fill('');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(0);
+  // Once the search is over, the same actions don't bring its results back.
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#bulk-bar')).toBeVisible();
+  expect(await listedIDs(page)).toBe('');
+  const listed = page.waitForResponse(res => new URL(res.url()).pathname === '/api/conversations');
+  await list.release();
+  await listed;
+});
+
+// Answers a search with change(results, query), given the server's results for "Jordan".
+const answerSearch = (page, change) => page.route(url => url.pathname === '/api/search', async route => {
+  const url = new URL(route.request().url());
+  const query = url.searchParams.get('q');
+  url.searchParams.set('q', 'Jordan');
+  const response = await route.fetch({ url: url.href });
+  await route.fulfill({ response, json: change(await response.json(), query) });
+});
+
+test('the menu of a search result knows its tab and notification setting', async ({ page }) => {
+  // The v2 store this server reads has no tabs, so the result gets one here.
+  await answerSearch(page, ([first]) => [{ ...first, tab: 'archive', notification_mode: 'muted' }]);
+  await page.locator('#search-input').fill('Jordan');
+  const results = page.locator('#conversation-list .convo-item');
+  await expect(results).toHaveCount(1);
+  await results.click({ button: 'right' });
+  const items = page.locator('#context-menu .context-menu-item');
+  await expect(items.filter({ hasText: /^\s*Move to Recent\s*$/ })).toHaveCount(1);
+  await expect(items.filter({ hasText: /^\s*Archive\s*$/ })).toHaveCount(0);
+  await expect(items.filter({ hasText: 'Mute notifications' })).toContainText('Current');
+});
+
+test('only selected chats that are listed count and move', async ({ page }) => {
+  // The server's answer is made up here, so no chat really moves.
+  const moves = [];
+  await page.route(url => url.pathname === '/api/conversations/move', (route, req) => {
+    moves.push(req.postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  let firstID;
+  await answerSearch(page, (results, query) => {
+    firstID = results[0].ConversationID;
+    return { Jordan: results, 'Jordan R': results.slice(0, 1) }[query] || [];
+  });
+  const rows = page.locator('#conversation-list .convo-item');
+  const count = page.locator('#bulk-count');
+  const targets = page.locator('#context-menu .context-menu-item');
+  const search = async (text, results) => {
+    await page.locator('#search-input').fill(text);
+    await expect(rows).toHaveCount(results);
+  };
+
+  await search('Jordan', 5);
+  await page.locator('#select-toggle-btn').click();
+  await page.locator(`#conversation-list .convo-item[data-id="${firstID}"]`).click();
+  await page.locator(`#conversation-list .convo-item:not([data-id="${firstID}"])`).first().click();
+  await expect(count).toHaveText('2 selected');
+
+  // A narrower search lists only one of them, and only that one moves.
+  await search('Jordan R', 1);
+  await expect(count).toHaveText('1 selected');
+  await page.locator('#bulk-move-btn').click();
+  // Results come from every tab, so the tab that was open before is offered too.
+  await targets.getByText('Move to Recent', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved 1 thread to Recent.');
+  expect(moves).toEqual([{ ids: [firstID], tab: '' }]);
+
+  // A search without results has nothing to move.
+  await page.locator('#select-toggle-btn').click();
+  await rows.first().click();
+  await expect(count).toHaveText('1 selected');
+  await search('qqzzqq', 0);
+  await expect(count).toHaveText('0 selected');
+  await expect(page.locator('#bulk-move-btn')).toBeDisabled();
+
+  // Without a search, the chat is listed again and still selected. It is
+  // already in the open tab, so that one isn't offered.
+  await page.locator('#search-input').fill('');
+  await expect(count).toHaveText('1 selected');
+  await page.locator('#bulk-move-btn').click();
+  await expect(targets.getByText('Archive', { exact: true })).toBeVisible();
+  await expect(targets.getByText('Move to Recent', { exact: true })).toHaveCount(0);
+});
+
+test('on a phone, one click on a search result opens it', async ({ page }) => {
+  const { firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const resultID = await firstResult.getAttribute('data-id');
+  await page.locator('#search-input').focus();
+  // Pressing the mouse takes focus from the search box before the click lands.
+  await firstResult.click();
+  await expect(page.locator('.sidebar')).toBeHidden();
+  await expect(page.locator('#chat-header')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => new URL(location.href).searchParams.get('conversation'))).toBe(resultID);
 });
 
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
@@ -2109,7 +2366,9 @@ test('compose emoji picker fills available width and height without unnecessary 
   try {
     await page.evaluate(() => {
       window.__realVVOffsetTopDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'offsetTop');
+      window.__realVVHeightDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
       Object.defineProperty(VisualViewport.prototype, 'offsetTop', { get: () => 120, configurable: true });
+      Object.defineProperty(VisualViewport.prototype, 'height', { get: () => 500, configurable: true });
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
     await expect.poll(async () => (await measureMetrics()).panelTop).toBeGreaterThanOrEqual(124);
@@ -2121,8 +2380,12 @@ test('compose emoji picker fills available width and height without unnecessary 
       if (window.__realVVOffsetTopDesc) {
         Object.defineProperty(VisualViewport.prototype, 'offsetTop', window.__realVVOffsetTopDesc);
         delete window.__realVVOffsetTopDesc;
-        window.visualViewport.dispatchEvent(new Event('resize'));
       }
+      if (window.__realVVHeightDesc) {
+        Object.defineProperty(VisualViewport.prototype, 'height', window.__realVVHeightDesc);
+        delete window.__realVVHeightDesc;
+      }
+      window.visualViewport.dispatchEvent(new Event('resize'));
     });
   }
   await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(beforePan.panelHeight - 5);
@@ -2687,6 +2950,60 @@ test('forwards text and media messages', async ({ page }) => {
   await openConversation(page, 'Taylor Price');
   const forwardedMedia = page.locator('#messages-area .msg').filter({ hasText: 'Lisbon photo' }).last();
   await expect(forwardedMedia.locator('img[src*="/api/media/"]')).toBeVisible();
+});
+
+test('does not offer to forward the placeholder of a missing attachment', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]',
+    '[Document]', '[Album]', '[View-once message]', '[Sticker pack]', '[Sticker pack: Cats]', '[Sticker pack: Cats\nDogs]'];
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: bodies.map((Body, i) => ({
+      ConversationID: conversationID, MessageID: `placeholder-${i}`, TimestampMS: now - i * 1000,
+      Body, IsFromMe: false, Status: 'received', MediaID: '', MimeType: '', SourcePlatform: 'signal',
+    })),
+  }));
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(bodies.length);
+  for (const [i, body] of bodies.entries()) {
+    const message = page.locator(`#messages-area .msg[data-msg-id="placeholder-${i}"]`);
+    // A line break shows as <br>, so look for the first line only.
+    await expect(message).toContainText(body.split('\n')[0]);
+    await expect(message.locator('.action-forward')).toBeEnabled({ enabled: i === 0 });
+  }
+  const forward = page.locator('#context-menu [data-action="forward-message"]');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-1"]').click({ button: 'right' });
+  await expect(forward).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-0"]').click({ button: 'right' });
+  await expect(forward).toBeEnabled();
+});
+
+test('forwards a file without its placeholder text', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: [{
+      ConversationID: conversationID, MessageID: 'bare-pdf', TimestampMS: Date.now(), Body: '[Document]',
+      IsFromMe: false, Status: 'received', MediaID: 'bare-pdf', MimeType: 'application/pdf', SourcePlatform: 'whatsapp',
+    }],
+  }));
+  await page.route('**/api/media/bare-pdf', route => route.fulfill({ contentType: 'application/pdf', body: '%PDF-1.4' }));
+  await openConversation(page, 'Marcus Johnson');
+  // Forward offers Signal chats and uses the outbox only once the status has loaded.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  const message = page.locator('#messages-area .msg[data-msg-id="bare-pdf"]');
+  await expect(message).toContainText('PDF document');
+  await expect(message).not.toContainText('[Document]');
+  await message.hover();
+  await message.locator('.action-forward').click();
+  await expect(page.locator('#forward-preview')).toHaveText('Attachment');
+  await page.locator('#forward-search').fill('Taylor');
+  const sent = page.waitForRequest('**/api/v1/outbox/media');
+  await page.locator('#forward-list .forward-target').filter({ hasText: 'Taylor Price' }).click();
+  const form = (await sent).postDataBuffer().toString('latin1');
+  expect(form).toContain('name="caption"');
+  expect(form).not.toContain('[Document]');
+  await expect(page.locator('#thread-feedback')).toContainText('Forwarded to Taylor Price.');
 });
 
 test('sends a message through the compose box', async ({ page }) => {
@@ -3404,6 +3721,241 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
     .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
     .toBe(0);
 });
+
+// Google can refresh its session faster than the page checks its status, so
+// the page may never see it drop. A text that failed with a reconnect error
+// wakes once the page sees Google online on a connection with a new number,
+// as a reconnect the page saw would. Until then it waits, as on main.
+// Google's status as the page sees it, on its connection number `generation`.
+const legacyStatusOnConnection = (generation, state = 'online') => ({
+  v2_primary: false,
+  connected: true,
+  google: {
+    connected: true, paired: true, needs_pairing: false, needs_repair: false,
+    supervisor: { state, generation },
+  },
+  whatsapp: { connected: true, paired: true },
+  signal: { connected: false, paired: true },
+});
+
+const sessionExpired = {
+  status: 502,
+  json: { error: 'Google Messages session expired; refreshing and reconnecting. Try again in a few seconds.' },
+};
+
+test('a send that failed while Google reconnected unseen goes once per reconnect', async ({ page }) => {
+  // Eight sends, with a wait after each to show nothing else goes.
+  test.setTimeout(60_000);
+  const outbound = `Unseen reconnect ${Date.now()}`;
+  const keys = [];
+  // Every status, the page's own fetches included, is the one the test set last.
+  let status = legacyStatusOnConnection(1);
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/send', route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    return route.fulfill(keys.length <= 7
+      ? sessionExpired
+      : { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-unseen-reconnect' } });
+  });
+  const applyStatus = (generation, state = 'online') => {
+    status = legacyStatusOnConnection(generation, state);
+    return page.evaluate(next => window.__openMessageTestHooks.applyAppStatus(next), status);
+  };
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+  const id = (await stored())[0].id;
+  expect(id).toBeTruthy();
+
+  // It waits, queued rather than failed, with a manual Retry button.
+  await page.waitForTimeout(3_000);
+  expect(keys.length).toBe(1);
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+
+  // The page applies Google's status again with every WhatsApp, Signal or
+  // backfill status. Google hasn't reconnected, so nothing goes.
+  await applyStatus(1);
+  await page.waitForTimeout(1_000);
+  expect(keys.length).toBe(1);
+
+  // A new connection is numbered while it is still connecting, and a status
+  // can still say connected from the old one. Nothing goes yet.
+  await applyStatus(2, 'connecting');
+  await page.waitForTimeout(1_000);
+  expect(keys.length).toBe(1);
+
+  // Google reconnects without the page seeing it go down. The text goes once,
+  // fails again, and waits for the next reconnect, however many that takes:
+  // seven failures here, one more than the queue's timed retries allow.
+  for (let generation = 2; generation <= 7; generation++) {
+    await applyStatus(generation);
+    await expect.poll(() => keys.length).toBe(generation);
+    await expect.poll(async () => (await stored())[0]?.wait_for_reconnect).toBe(true);
+    await applyStatus(generation);
+    await page.waitForTimeout(1_000);
+    expect(keys.length).toBe(generation);
+    await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  }
+
+  // The next reconnect sends it, with the queue's own key each time.
+  await applyStatus(8);
+  await expect.poll(() => keys.length).toBe(8);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual(Array(8).fill(id));
+
+  // A later status starts nothing new.
+  await applyStatus(8);
+  await page.waitForTimeout(1_000);
+  expect(keys.length).toBe(8);
+});
+
+test('a send that fails after Google already reconnected goes again at once', async ({ page }) => {
+  const outbound = `Reconnect during send ${Date.now()}`;
+  const keys = [];
+  let generation = 1;
+  let statusesHeld = false;
+  let releaseFirstSend;
+  const firstSendHeld = new Promise(resolve => { releaseFirstSend = resolve; });
+  // Once Google has reconnected, the page gets no further status, so only the
+  // send's own failure can start the retry.
+  await page.route('**/api/status', async route => {
+    if (statusesHeld) return;
+    await route.fulfill({ json: legacyStatusOnConnection(generation) });
+  });
+  await page.route('**/api/send', async route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    if (keys.length === 1) {
+      await firstSendHeld;
+      return route.fulfill(sessionExpired);
+    }
+    return route.fulfill({ status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-reconnect-during-send' } });
+  });
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => keys.length).toBe(1);
+  const id = (await stored())[0].id;
+  expect(id).toBeTruthy();
+
+  // Google reconnects while the send is out, and the send then fails with
+  // the error from the old connection. No status follows.
+  generation = 2;
+  statusesHeld = true;
+  await page.evaluate(
+    status => window.__openMessageTestHooks.applyAppStatus(status),
+    legacyStatusOnConnection(generation),
+  );
+  releaseFirstSend();
+  await expect.poll(() => keys.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(keys).toEqual([id, id]);
+});
+
+// Sends a text that fails with a reconnect error, so it waits for a reconnect.
+// Each later try gets the next of `answers`.
+async function queueWaitingText(page, answers) {
+  const outbound = `Waiting for reconnect ${Date.now()}`;
+  const sends = [];
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(1) }));
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON());
+    return route.fulfill([sessionExpired, ...answers][sends.length - 1]);
+  });
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
+  expect(sends).toHaveLength(1);
+  return { bubble, outbound, sends };
+}
+
+const sentOnRetry = { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-waiting-retried' } };
+const sendOf = ({ message, idempotency_key, send_again }) => ({ message, idempotency_key, send_again });
+
+test('Retry sends a message that waits for a reconnect, from the button, the shortcut and the menu', async ({ page }) => {
+  const { bubble, outbound, sends } = await queueWaitingText(page, [sessionExpired, sessionExpired, sentOnRetry]);
+  const retry = bubble.locator('.msg-retry-send');
+
+  // Still no session, so it waits again.
+  await retry.click();
+  await expect.poll(() => sends.length).toBe(2);
+  await expect(retry).toHaveText('Retry');
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+
+  await bubble.hover();
+  await bubble.locator('.action-retry-send').click();
+  await expect.poll(() => sends.length).toBe(3);
+  await expect(retry).toHaveText('Retry');
+
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await page.locator('#context-menu').getByText('Retry send').click();
+  await expect.poll(() => sends.length).toBe(4);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  await expect(retry).toHaveCount(0);
+  // The same message each time, under the same key.
+  expect(sends[0].message).toBe(outbound);
+  expect(sends[0].idempotency_key).toBeTruthy();
+  expect(sends.map(sendOf)).toEqual(Array(4).fill(sendOf(sends[0])));
+});
+
+test('Retry while offline sends the waiting message once the page is back online', async ({ page }) => {
+  const { bubble, sends } = await queueWaitingText(page, [sentOnRetry]);
+  // Alone, going offline and back on the same Google connection sends nothing.
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(500);
+  expect(sends).toHaveLength(1);
+
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await bubble.locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toContainText('It will send when you are back online.');
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  expect(sends).toHaveLength(1);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => sends.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(sendOf(sends[1])).toEqual(sendOf(sends[0]));
+});
+
+for (const [change, answer, buttonText] of [
+  ['may have gone out', { status: 409, json: { success: false, status: 'FAILED', interrupted_at: 1_700_000_000_000, error: 'The last try failed, but it may have gone out.' } }, 'Send again (may duplicate)'],
+  ['is retried later', { status: 429, json: { error: 'Too many messages. Try again soon.' } }, null],
+]) {
+  test(`a menu opened before a reconnect sends nothing once the message ${change}`, async ({ page }) => {
+    const { bubble, sends } = await queueWaitingText(page, [answer, sentOnRetry]);
+    const retry = bubble.locator('.msg-retry-send');
+    const menu = page.locator('#context-menu');
+    await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+    await expect(menu).toContainText('Retry send');
+    await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), legacyStatusOnConnection(2));
+    await expect.poll(() => sends.length).toBe(2);
+    if (buttonText) await expect(retry).toHaveText(buttonText);
+    else await expect(retry).toHaveCount(0);
+
+    // The menu still says "Retry send", which gives no warning.
+    await menu.getByText('Retry send').dispatchEvent('click');
+    await page.waitForTimeout(500);
+    expect(sends).toHaveLength(2);
+  });
+}
 
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
@@ -4136,11 +4688,13 @@ test('stops retrying and shows Video unavailable on post-metadata decode error w
 test('hydrates a queued pending video preview after page reload', async ({ page }) => {
   const pageErrors = [];
   const blobFailures = [];
+  let leavingPage = false;
   page.on('pageerror', err => pageErrors.push(err.message));
   page.on('requestfailed', req => {
-    if (req.url().startsWith('blob:')) {
-      blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'}`);
-    }
+    const reason = req.failure()?.errorText || 'failed';
+    // A reload cancels any blob that is still loading, such as a video in the thread.
+    if (leavingPage && reason === 'net::ERR_ABORTED') return;
+    if (req.url().startsWith('blob:')) blobFailures.push(`${req.url()}: ${reason}`);
   });
   page.on('console', msg => {
     if (msg.type() === 'error' && /ERR_FILE_NOT_FOUND|blob:|MEDIA_ERR|Failed to flush/i.test(msg.text())) {
@@ -4162,7 +4716,9 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     }),
   }));
 
+  leavingPage = true;
   await page.reload();
+  leavingPage = false;
   await openConversation(page, 'Sarah Chen');
   await page.locator('#file-input').setInputFiles({
     name: 'queued-clip.webm',
@@ -4172,7 +4728,9 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
   await page.locator('#send-btn').click();
   await expect(page.locator('#messages-area .msg').last().locator('video[src^="blob:"]')).toBeVisible();
 
+  leavingPage = true;
   await page.reload();
+  leavingPage = false;
   await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
   await openConversation(page, 'Sarah Chen');
   const latestMessage = page.locator('#messages-area .msg').last();
@@ -4278,7 +4836,8 @@ test('sends a captioned Signal image as one message, not two', async ({ page }) 
 
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await expect(page.locator('#messages-area')).toContainText(caption);
-  expect(sendMediaRequests).toHaveLength(1);
+  // The queued message shows before its upload starts.
+  await expect.poll(() => sendMediaRequests.length).toBe(1);
   expect(sendTextRequests).toHaveLength(0);
   const body = sendMediaRequests[0].postData() || '';
   if (body) {
@@ -4745,6 +5304,53 @@ test('renders a sent PDF attachment as an openable file card', async ({ page }) 
   await expect(card).toHaveAttribute('href', /\/api\/media\//);
 });
 
+test('a PDF preview and its card fit inside the bubble in a 780px window', async ({ page }) => {
+  await page.setViewportSize({ width: 780, height: 800 });
+  const jordanRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  }).first();
+
+  // The send is held, so the card shows the file's own long name. The page
+  // sends media through /api/send-media only when the store isn't v2.
+  await serveLegacySends(page);
+  await page.route('**/api/send-media', () => {});
+  await page.reload();
+  await jordanRow.click();
+  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('WhatsApp');
+  await page.locator('#file-input').setInputFiles({
+    name: 'quarterly-report-for-the-board-with-a-name-too-long-for-its-card.pdf',
+    mimeType: 'application/pdf',
+    buffer: Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+  const preview = page.locator('#messages-area .msg').last().locator('.msg-document-preview');
+  await expect(preview.locator('iframe.msg-pdf-preview')).toBeVisible();
+  await expect(preview.locator('.msg-attachment-card')).toBeVisible();
+  const overflow = await preview.evaluate((el) => {
+    const inner = el.clientWidth;
+    return [...el.querySelectorAll('iframe.msg-pdf-preview, .msg-attachment-card')]
+      .map(node => node.getBoundingClientRect().width - inner);
+  });
+  expect(overflow).toHaveLength(2);
+  for (const over of overflow) expect(over).toBeLessThanOrEqual(0.5);
+
+  // The long name stops at the card's edge with an ellipsis.
+  const name = await preview.locator('.msg-attachment-card').evaluate((card) => {
+    const title = card.querySelector('.msg-attachment-title');
+    return {
+      text: title.textContent,
+      past: title.getBoundingClientRect().right - card.getBoundingClientRect().right,
+      cut: title.scrollWidth > title.clientWidth,
+    };
+  });
+  expect(name.text).toContain('quarterly-report');
+  expect(name.past).toBeLessThanOrEqual(0.5);
+  expect(name.cut).toBe(true);
+});
+
 test('sends a WhatsApp voice note attachment through the compose box', async ({ page }) => {
   const jordanRow = page.locator('#conversation-list > .convo-item').filter({
     has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
@@ -4832,6 +5438,7 @@ test('asks before resending a message whose send was interrupted', async ({ page
   const outbound = `Interrupted send ${Date.now()}`;
   const first = Date.now() - 60_000;
   const second = first + 30_000;
+  const third = second + 10_000;
   const interrupted = at => ({
     status: 409,
     json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'OpenMessage disconnected while this was sending.' },
@@ -4841,7 +5448,8 @@ test('asks before resending a message whose send was interrupted', async ({ page
     interrupted(first),
     { status: 503, json: { error: 'temporarily unavailable' } },
     interrupted(second),
-    { status: 409, json: { success: false, status: 'FAILED', error: 'message send failed for this idempotency key' } },
+    { status: 409, json: { success: false, status: 'SENDING', error: 'message send already in progress' } },
+    { status: 409, json: { success: false, status: 'FAILED', interrupted_at: third, error: 'The last try failed, but it may have gone out.' } },
     { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-sent-again' } },
   ];
   const asked = [];
@@ -4896,10 +5504,13 @@ test('asks before resending a message whose send was interrupted', async ({ page
   await menu.getByText('Send again (may duplicate)').click();
   await expect.poll(() => asked).toEqual([0, 0, first, first, second]);
 
-  // That send failed for good, so there's nothing left to repeat.
+  // Another tab is sending it, so there's nothing to repeat. Then that send
+  // fails, and it may have gone out, so it's a new question too.
   await expect(retry).toHaveText('Retry');
   await retry.click();
-  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0]);
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await retry.click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0, third]);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect([...keys]).toEqual([key]);
 });
@@ -5788,6 +6399,140 @@ test('narrow viewport uses single-pane flow with back button', async ({ page }) 
   await expect(page.locator('.sidebar')).toBeVisible();
 });
 
+test.describe('narrow viewport', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  async function backToList(page) {
+    await page.goBack();
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+  }
+
+  async function expectThread(page, name) {
+    await expect(page.locator('.sidebar')).toBeHidden();
+    await expect(page.locator('#chat-header')).toBeVisible();
+    await expect(page.locator('#chat-header-name')).toHaveText(name);
+  }
+
+  test('browser back returns from conversation to list and forward reopens it', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await expectThread(page, 'Sarah Chen');
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeTruthy();
+    const threadURL = page.url();
+    await backToList(page);
+    await page.goForward();
+    await expectThread(page, 'Sarah Chen');
+    await expect(page).toHaveURL(threadURL);
+  });
+
+  test("the app's back button steps back in history, so browser forward reopens the conversation", async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await page.locator('#chat-back-btn').click();
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+    await page.goForward();
+    await expectThread(page, 'Sarah Chen');
+  });
+
+  test('browser back from a fresh deep link shows the list in the same document', async ({ page }) => {
+    const sarahID = await conversationIDNamed(page, 'Sarah Chen');
+    // The shared beforeEach has already visited / on the fixture page.
+    const fresh = await page.context().newPage();
+    await fresh.goto(`/?conversation=${encodeURIComponent(sarahID)}`);
+    await expectThread(fresh, 'Sarah Chen');
+    await fresh.evaluate(() => { window.__marker = 1; });
+    await backToList(fresh);
+    expect(await fresh.evaluate(() => window.__marker)).toBe(1);
+    await fresh.close();
+  });
+
+  test('one browser back after reloading a conversation shows the list', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    const entries = await page.evaluate(() => window.history.length);
+    await page.reload();
+    await expectThread(page, 'Sarah Chen');
+    expect(await page.evaluate(() => window.history.length)).toBe(entries);
+    await backToList(page);
+  });
+
+  test('browser forward reopens a conversation found only by search', async ({ page }) => {
+    await page.route('**/api/search?*', route => route.fulfill({
+      json: [{ ConversationID: 'search-only', Name: 'Search Only' }],
+    }));
+    await page.route('**/api/conversations/search-only/messages?*', route => route.fulfill({ json: [] }));
+    await page.locator('#search-input').fill('Search Only');
+    await openConversation(page, 'Search Only');
+    await backToList(page);
+    await expect(page.locator('#conversation-list')).toContainText('Search Only');
+    await page.goForward();
+    await expectThread(page, 'Search Only');
+  });
+
+  test('browser back clears an unresolved deep link after opening a conversation', async ({ page }) => {
+    await page.goto('/?conversation=missing');
+    await openConversation(page, 'Sarah Chen');
+    await backToList(page);
+  });
+
+  test('a conversation that was not found does not open by itself after going back to the list', async ({ page, request }) => {
+    const listed = { ConversationID: 'search-only', Name: 'Search Only', LastMessageTS: Date.now() };
+    const refreshList = async body => {
+      await request.post('/_e2e/messages', {
+        data: { body, conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+      });
+      await expect(page.locator('#conversation-list')).toContainText(body);
+    };
+    await page.route('**/api/search?*', route => route.fulfill({ json: [listed] }));
+    await page.route('**/api/conversations/search-only/messages?*', route => route.fulfill({ json: [] }));
+    await page.locator('#search-input').fill('Search Only');
+    await openConversation(page, 'Search Only');
+    await backToList(page);
+    await page.locator('#search-input').fill('');
+    await expect(page.locator('#conversation-list')).toContainText('Sarah Chen');
+
+    // Forward can't find it now. Going back must forget it.
+    await page.goForward();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBe('search-only');
+    await refreshList(`Not found ${Date.now()}`);
+    await backToList(page);
+    await page.route('**/api/conversations?limit=200', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: [...await response.json(), listed] });
+    });
+    await refreshList(`Listed now ${Date.now()}`);
+    await expect(page.locator('#conversation-list')).toContainText('Search Only');
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+  });
+
+  test('browser back closes the header notification menu', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await page.locator('#chat-header-notification-btn').click();
+    await expect(page.locator('#context-menu')).toBeVisible();
+    await backToList(page);
+    await expect(page.locator('#context-menu')).toBeHidden();
+  });
+
+  test('browser back closes the idle Forward dialog', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg.received').filter({ hasText: 'Hey! Are you free for dinner tonight?' }).first();
+    await message.click({ button: 'right' });
+    await page.locator('#context-menu [data-action="forward-message"]').click();
+    await expect(page.locator('#forward-overlay')).toBeVisible();
+    await backToList(page);
+    await expect(page.locator('#forward-overlay')).toBeHidden();
+  });
+});
+
+test('a desktop adds no history entries when conversations open', async ({ page }) => {
+  const entries = await page.evaluate(() => window.history.length);
+  await openConversation(page, 'Sarah Chen');
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  expect(await page.evaluate(() => window.history.length)).toBe(entries);
+});
+
 test('service worker keeps APIs network-only and serves the shell offline', async ({ browser, baseURL }) => {
   const context = await browser.newContext({ baseURL, serviceWorkers: 'allow' });
   const page = await context.newPage();
@@ -5813,13 +6558,13 @@ test('service worker keeps APIs network-only and serves the shell offline', asyn
       .toBe(true);
 
     const cacheKeys = await page.evaluate(async () => caches.keys());
-    expect(cacheKeys).toContain('openmessage-static-v1');
+    expect(cacheKeys).toContain('openmessage-static-v2');
     expect(cacheKeys).not.toContain('openmessage-static-old-test');
 
     const apiCached = await page.evaluate(async () => {
       const response = await fetch('/api/status');
       if (!response.ok) return 'api-failed';
-      const cache = await caches.open('openmessage-static-v1');
+      const cache = await caches.open('openmessage-static-v2');
       return !!(await cache.match('/api/status'));
     });
     expect(apiCached).toBe(false);
@@ -6131,6 +6876,44 @@ test('replays a reaction whose response was lost under the same key', async ({ p
   expect(bodies[2].idempotency_key).not.toBe(bodies[0].idempotency_key);
 });
 
+test('uses secondary text in light mode for media without an ID', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const messages = ['image/png', 'audio/ogg', 'video/mp4'].map((mime, i) => ({
+    ConversationID: conversationID, MessageID: `no-media-id-${i}`, TimestampMS: now - i,
+    Body: '', IsFromMe: false, Status: 'RECEIVED', MediaID: '', MimeType: mime,
+  }));
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
+  await openConversation(page, 'Marcus Johnson');
+
+  const expectSecondaryText = async () => {
+    const secondary = await page.evaluate(() => {
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--text-secondary)';
+      document.body.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
+    for (const kind of ['Image', 'Audio', 'Video']) {
+      const placeholder = page.locator('#messages-area').getByText(`${kind} from phone`);
+      await expect(placeholder).toHaveCSS('color', secondary);
+      // The light panel colour, not the dark one the text would be unreadable on.
+      await expect(placeholder).toHaveCSS('background-color', 'rgb(230, 237, 247)');
+    }
+  };
+  await expectSecondaryText();
+
+  // The same with light mode chosen by hand on a dark system.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+  await page.locator('#theme-toggle-btn').click();
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+  await expectSecondaryText();
+});
+
 test('marks an attachment this app has no copy of as unavailable instead of linking it', async ({ page }) => {
   const marcusConversationID = await page.evaluate(async () => {
     const response = await fetch('/api/conversations?limit=200');
@@ -6168,6 +6951,22 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toContainText('unavailable');
   await expect(card).toContainText('Ask the sender to send it again.');
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
+  // The whole explanation shows: it wraps onto more lines inside the card,
+  // with nothing cut off or running past the card's edge.
+  const explanation = await card.locator('.msg-attachment-meta').evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const lines = [...range.getClientRects()];
+    const cardBox = el.closest('.msg-attachment-card').getBoundingClientRect();
+    return {
+      clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
+      lines: new Set(lines.map(rect => Math.round(rect.top))).size,
+      pastCard: lines.some(rect => rect.right > cardBox.right + 0.5 || rect.left < cardBox.left - 0.5),
+    };
+  });
+  expect(explanation.clipped).toBe(false);
+  expect(explanation.pastCard).toBe(false);
+  expect(explanation.lines).toBeGreaterThan(1);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
 
@@ -7498,6 +8297,118 @@ test('escapes crafted ReplyToID without executing JS when clicking reply preview
 
   const xssTriggered = await page.evaluate(() => Boolean(window.__replyXssTriggered));
   expect(xssTriggered).toBe(false);
+});
+
+test('at 320px a reply quote wraps inside its bubble, keeps its sender to one line, and a reaction count stays whole', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(page.locator('#messages-area')).toBeVisible();
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const stamp = Date.now();
+  const originalID = `msg-long-original-${stamp}`;
+  const replyText = `Short reply ${stamp} example.com/wide-preview`;
+  await page.route('**/api/link-preview?**', route => route.fulfill({
+    json: { url: 'https://example.com/wide-preview', site_name: 'Example', title: 'W'.repeat(40) },
+  }));
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    const rows = [
+      {
+        MessageID: `msg-reacted-${stamp}`,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        Body: 'K',
+        TimestampMS: stamp + 2,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        SourcePlatform: 'sms',
+        // Wider than the bubble, so the reaction row has to shrink to fit.
+        Reactions: JSON.stringify([{ emoji: '👍', count: 123456789 }]),
+      },
+      {
+        MessageID: `msg-short-reply-${stamp}`,
+        ConversationID: conversationID,
+        SenderName: '',
+        Body: replyText,
+        TimestampMS: stamp + 1,
+        Status: 'OUTGOING_COMPLETE',
+        IsFromMe: true,
+        ReplyToID: originalID,
+        SourcePlatform: 'sms',
+      },
+      {
+        MessageID: originalID,
+        ConversationID: conversationID,
+        SenderName: Array.from({ length: 12 }, (_, i) => `Name${i}`).join(' '),
+        Body: 'W'.repeat(60),
+        TimestampMS: stamp,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        SourcePlatform: 'sms',
+      },
+      ...seeded,
+    ];
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  const reply = page.locator('#messages-area .msg.sent').filter({ hasText: replyText });
+  await expect(reply.locator('.msg-reply-preview')).toBeVisible();
+  await expect(reply.locator('.msg-link-preview-title')).toBeVisible();
+  const count = page.locator('#messages-area .reaction-pill .reaction-count', { hasText: '123456789' });
+  await expect(count).toBeVisible();
+
+  const quote = await reply.evaluate((el) => {
+    const lines = (node) => {
+      const style = getComputedStyle(node);
+      const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+      return node.getBoundingClientRect().height / line;
+    };
+    const area = document.getElementById('messages-area').getBoundingClientRect();
+    const bubble = el.getBoundingClientRect();
+    const author = el.querySelector('.msg-reply-preview .reply-author');
+    const body = el.querySelector('.msg-reply-preview .reply-body');
+    const title = el.querySelector('.msg-link-preview-title');
+    return {
+      bubbleLeft: bubble.left - area.left,
+      bubbleRight: area.right - bubble.right,
+      bodyLines: lines(body),
+      bodyOverflow: body.scrollWidth - body.clientWidth,
+      authorLines: lines(author),
+      authorCut: author.scrollWidth > author.clientWidth,
+      authorEllipsis: getComputedStyle(author).textOverflow,
+      titleLines: lines(title),
+      titleOverflow: title.scrollWidth - title.clientWidth,
+      titleRight: area.right - title.getBoundingClientRect().right,
+    };
+  });
+  expect(quote.bubbleLeft).toBeGreaterThanOrEqual(-0.5);
+  expect(quote.bubbleRight).toBeGreaterThanOrEqual(-0.5);
+  expect(quote.bodyLines).toBeGreaterThan(1.5);
+  expect(quote.bodyOverflow).toBeLessThanOrEqual(1);
+  // The sender has spaces, so only the one-line rule keeps it on one line.
+  expect(quote.authorLines).toBeLessThan(1.5);
+  expect(quote.authorCut).toBe(true);
+  expect(quote.authorEllipsis).toBe('ellipsis');
+  // A link preview's unbroken title wraps inside the bubble.
+  expect(quote.titleLines).toBeGreaterThan(1.5);
+  expect(quote.titleOverflow).toBeLessThanOrEqual(1);
+  expect(quote.titleRight).toBeGreaterThanOrEqual(-0.5);
+
+  const countLines = await count.evaluate((el) => {
+    // A fixed narrow bubble, so the room the time label leaves doesn't matter.
+    const bubble = el.closest('.msg');
+    bubble.style.width = '48px';
+    bubble.style.maxWidth = '48px';
+    const style = getComputedStyle(el);
+    const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+    return el.getBoundingClientRect().height / line;
+  });
+  expect(countLines).toBeLessThan(1.5);
 });
 
 test('ignores delayed poll for thread A after switching to thread B without getting stuck loading', async ({ page }) => {
@@ -12207,7 +13118,8 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('New scheduled draft');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await page.locator('#compose-input').fill('');
@@ -12435,7 +13347,8 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('Draft while IDB waits');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await expect(page.locator('#schedule-custom')).toBeVisible();
 

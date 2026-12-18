@@ -303,19 +303,26 @@ function main() {
 
     const effectiveTS =
       "(CASE WHEN typeof(m.sent_at) IN ('integer','real') AND CAST(m.sent_at AS INTEGER) > 0 THEN CAST(m.sent_at AS INTEGER) WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END)";
+    const editTS =
+      "(CASE WHEN json_valid(m.json) AND typeof(json_extract(m.json, '$.editMessageTimestamp')) IN ('integer','real') THEN CAST(json_extract(m.json, '$.editMessageTimestamp') AS INTEGER) ELSE 0 END)";
+
+    // Two rows can be one message to OpenMessage, and the last one written wins.
+    // The latest edit comes last, so a full scan ends with the same text as an
+    // incremental one that exports only the edited row.
+    const importOrder = `${effectiveTS} ASC, ${editTS} ASC, m.id ASC`;
 
     const messages = sinceMS > 0
       ? db.prepare(
           messagesSQL +
             `
-              AND ${effectiveTS} >= ?
-              ORDER BY ${effectiveTS} ASC, m.id ASC
+              AND (${effectiveTS} >= ? OR ${editTS} >= ?)
+              ORDER BY ${importOrder}
             `
-        ).all([sinceMS])
+        ).all([sinceMS, sinceMS])
       : db.prepare(
           messagesSQL +
             `
-              ORDER BY ${effectiveTS} ASC, m.id ASC
+              ORDER BY ${importOrder}
             `
         ).all();
 

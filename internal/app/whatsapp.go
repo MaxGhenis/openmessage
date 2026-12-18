@@ -12,6 +12,13 @@ import (
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
+// The scheduler's WhatsApp calls, replaced in tests.
+var (
+	whatsAppConnected = func(a *App) bool { return a.WhatsAppStatus().Connected }
+	sendWhatsAppText  = (*App).SendWhatsAppText
+	sendWhatsAppMedia = (*App).SendWhatsAppMedia
+)
+
 func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 	a.whatsAppMu.Lock()
 	defer a.whatsAppMu.Unlock()

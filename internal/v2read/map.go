@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -85,7 +86,7 @@ func (s *Source) mapConversation(
 		// threads render blank and unfindable in every conversation list.
 		name = directPeerName(infos)
 	}
-	return &db.Conversation{
+	mapped := &db.Conversation{
 		ConversationID:   conversation.ConversationID,
 		Name:             name,
 		IsGroup:          conversation.Kind == sqlite.ConversationKindGroup,
@@ -95,11 +96,22 @@ func (s *Source) mapConversation(
 		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
-	}, nil
+	}
+	if mapped.SourcePlatform == "sms" {
+		// IdentityKey can strip the domain from a plus-prefixed email.
+		for _, info := range infos {
+			if _, ok := client.InternationalNumber(info.raw); !info.isSelf && !ok {
+				mapped.HasNonPhonePeer = true
+				break
+			}
+		}
+	}
+	return mapped, nil
 }
 
 type participantInfo struct {
 	dto    participantDTO
+	raw    string
 	isSelf bool
 }
 
@@ -129,6 +141,7 @@ func (s *Source) participantInfos(conversationID string) ([]participantInfo, err
 				Number: identity.CanonicalValue,
 				IsMe:   identity.IsSelf,
 			},
+			raw:    identity.RawValue,
 			isSelf: identity.IsSelf,
 		})
 	}

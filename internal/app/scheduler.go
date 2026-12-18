@@ -11,6 +11,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 const (
@@ -18,12 +19,14 @@ const (
 	scheduleMaxAttempts   = 5
 )
 
-// errScheduledSendUnconfirmed marks a scheduled SMS/RCS send whose SendMessage
-// request may have reached Google: the phone never answered it, a disconnect
-// cut it off, or a network or server error ended it after it went out. The
-// phone may still deliver it, so sending it again could deliver it twice,
-// with a new TmpID each time.
-var errScheduledSendUnconfirmed = errors.New("Google Messages did not confirm the send, so it may have gone out; not retried")
+// errScheduledSendUnconfirmed marks a scheduled SMS/RCS or WhatsApp send that
+// may have gone out: the request was never answered, a disconnect cut it off,
+// or a network or server error ended it after it left. The message may still
+// be delivered, so sending it again could deliver it twice, with a new message
+// ID each time.
+var errScheduledSendUnconfirmed = errors.New("the send was not confirmed, so it may have gone out; not retried")
+
+const scheduledSendInterrupted = "OpenMessage stopped while sending this, so it may have gone out; not retried"
 
 // googleSendStepError wraps an error from a scheduled send's SendMessage step.
 // Only an auth rejection, or no client to send with, proves the request was
@@ -35,6 +38,15 @@ func googleSendStepError(err error) error {
 		return fmt.Errorf("send message: %w", err)
 	}
 	return fmt.Errorf("send message: %w: %w", errScheduledSendUnconfirmed, err)
+}
+
+// whatsAppSendStepError marks a failed WhatsApp send errScheduledSendUnconfirmed
+// unless the bridge says it never sent anything.
+func whatsAppSendStepError(err error) error {
+	if err == nil || errors.Is(err, whatsapplive.ErrSendNotDispatched) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errScheduledSendUnconfirmed, err)
 }
 
 // StartScheduler launches the background loop that sends due scheduled messages.
@@ -60,6 +72,9 @@ func (a *App) StartScheduler() {
 			case <-stop:
 				return
 			default:
+			}
+			if err := a.Store.FailInterruptedScheduledMessages(scheduledSendInterrupted); err != nil {
+				a.Logger.Warn().Err(err).Msg("Scheduler: failed to mark interrupted messages")
 			}
 			a.processDueScheduledMessagesWithStop(stop)
 			ticker := time.NewTicker(schedulerTickInterval)
@@ -151,8 +166,7 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 		a.Logger.Warn().Err(err).Str("scheduled_id", sm.ID).Msg("Scheduler: send failed")
 		if errors.Is(err, db.ErrSavedMessageTarget) || errors.Is(err, errScheduledSendUnconfirmed) ||
 			(signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
-			_ = a.Store.MarkScheduledMessageFailed(sm.ID, err.Error())
-			a.emitConversationsChange()
+			a.failScheduledMessage(sm, err.Error())
 			return
 		}
 		a.retryOrFail(sm, err.Error())
@@ -175,11 +189,18 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 // or marks it permanently failed once attempts are exhausted.
 func (a *App) retryOrFail(sm *db.ScheduledMessage, reason string) {
 	if sm.Attempts+1 >= scheduleMaxAttempts {
-		_ = a.Store.MarkScheduledMessageFailed(sm.ID, reason)
-		a.emitConversationsChange()
+		a.failScheduledMessage(sm, reason)
 		return
 	}
 	_ = a.Store.RevertScheduledMessageToPending(sm.ID, reason)
+}
+
+// failScheduledMessage marks a message as failed for good. An open thread
+// reloads its scheduled messages only when that thread changes, so say it did.
+func (a *App) failScheduledMessage(sm *db.ScheduledMessage, reason string) {
+	_ = a.Store.MarkScheduledMessageFailed(sm.ID, reason)
+	a.emitMessagesChange(sm.ConversationID)
+	a.emitConversationsChange()
 }
 
 // sendScheduledText sends a scheduled text message to an existing conversation,
@@ -189,7 +210,8 @@ func (a *App) retryOrFail(sm *db.ScheduledMessage, reason string) {
 func (a *App) sendScheduledText(conversationID, body, replyToID string) (*db.Message, error) {
 	switch a.conversationPlatform(conversationID) {
 	case "whatsapp":
-		return a.recordScheduledSend(a.SendWhatsAppText(conversationID, body, replyToID))
+		msg, err := sendWhatsAppText(a, conversationID, body, replyToID)
+		return a.recordScheduledSend(msg, whatsAppSendStepError(err))
 	case "signal":
 		return a.recordScheduledSend(a.SendSignalText(conversationID, body, replyToID))
 	default:
@@ -218,7 +240,8 @@ func (a *App) sendScheduledMedia(sm *db.ScheduledMessage) (*db.Message, error) {
 func (a *App) SendMediaToConversation(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 	switch a.conversationPlatform(conversationID) {
 	case "whatsapp":
-		return a.recordScheduledSend(a.SendWhatsAppMedia(conversationID, data, filename, mime, caption, replyToID))
+		msg, err := sendWhatsAppMedia(a, conversationID, data, filename, mime, caption, replyToID)
+		return a.recordScheduledSend(msg, whatsAppSendStepError(err))
 	case "signal":
 		return a.recordScheduledSend(a.SendSignalMedia(conversationID, data, filename, mime, caption, replyToID))
 	default:
@@ -314,7 +337,7 @@ func (a *App) conversationPlatform(conversationID string) string {
 func (a *App) routeReady(conversationID string) bool {
 	switch a.conversationPlatform(conversationID) {
 	case "whatsapp":
-		return a.WhatsAppStatus().Connected
+		return whatsAppConnected(a)
 	case "signal":
 		return a.SignalStatus().Connected
 	default:

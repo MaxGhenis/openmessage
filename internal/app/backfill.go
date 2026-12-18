@@ -669,6 +669,7 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 		if conv == nil {
 			continue
 		}
+		a.noteGooglePhoneProtocols(catchUp.token, conv)
 
 		convID := conv.GetConversationID()
 		if _, ok := seen[convID]; ok {

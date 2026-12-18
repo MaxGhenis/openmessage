@@ -2,11 +2,65 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>OpenMessage</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#09111c">
+<script>
+(function initThemeMode() {
+  const key = 'openmessage:theme';
+  const root = document.documentElement;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  const lightScheme = window.matchMedia('(prefers-color-scheme: light)');
+  const systemTheme = () => lightScheme.matches ? 'light' : 'dark';
+  const savedChoice = () => {
+    try {
+      const value = localStorage.getItem(key);
+      return value === 'light' || value === 'dark' ? value : '';
+    } catch { return ''; }
+  };
+  let choice = savedChoice();
+
+  function applyTheme() {
+    if (choice) root.dataset.theme = choice;
+    else root.removeAttribute('data-theme');
+    const dark = (choice || systemTheme()) === 'dark';
+    meta.content = dark ? '#09111c' : '#f7f9fc';
+    const button = document.getElementById('theme-toggle-btn');
+    if (!button) return;
+    const label = dark ? 'Dark mode on (switch to light mode)' : 'Dark mode off (switch to dark mode)';
+    button.setAttribute('aria-pressed', String(dark));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  }
+
+  // Apply the saved choice before the body can paint.
+  applyTheme();
+  lightScheme.addEventListener?.('change', () => {
+    if (!choice) applyTheme();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== key && event.key !== null) return;
+    // Read it again: a late event must not undo a newer choice.
+    choice = savedChoice();
+    applyTheme();
+  });
+  document.addEventListener('DOMContentLoaded', applyTheme);
+  // On the document, so the button works before the page has finished loading.
+  document.addEventListener('click', event => {
+    if (!event.target.closest?.('#theme-toggle-btn')) return;
+    const system = systemTheme();
+    const next = (choice || system) === 'dark' ? 'light' : 'dark';
+    choice = next === system ? '' : next;
+    applyTheme();
+    try {
+      if (choice) localStorage.setItem(key, choice);
+      else localStorage.removeItem(key);
+    } catch {}
+  });
+})();
+</script>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="OpenMessage">
@@ -27,6 +81,8 @@
   --accent-strong: #84a2ff;
   --accent-dim: rgba(92, 124, 255, 0.16);
   --accent-glow: rgba(92, 124, 255, 0.08);
+  --good-text: #8fddb1;
+  --bad-text: #ff9b8c;
   --cream: #edf2fb;
   --cream-soft: rgba(237, 242, 251, 0.06);
   --sent-bg: rgba(92, 124, 255, 0.16);
@@ -208,16 +264,16 @@ html, body {
 .auth-body { padding: 4px 20px 20px; display: flex; flex-direction: column; gap: 12px; font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
 .auth-body code { font-size: 12px; padding: 1px 5px; border-radius: 6px; background: var(--bg-hover); color: var(--text-primary); }
 .auth-form { display: flex; gap: 8px; }
-.auth-form input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
-.auth-error { color: #ff6b6b; margin: 0; }
+.auth-form input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--text-secondary); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
+.auth-error { color: var(--bad-text); margin: 0; }
 
 .wa-panel {
   width: min(680px, calc(100vw - 56px));
   max-height: calc(100vh - 56px);
   display: flex;
   flex-direction: column;
-  background: rgba(9, 17, 28, 0.96);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--panel-strong);
+  border: 1px solid var(--border);
   border-radius: 20px;
   box-shadow: 0 28px 72px rgba(0, 0, 0, 0.38);
   overflow: hidden;
@@ -344,7 +400,7 @@ html, body {
 .new-msg-go:disabled { opacity: 0.4; cursor: default; }
 .new-msg-error {
   font-size: 13px;
-  color: #dc503c;
+  color: var(--bad-text);
   margin-top: 8px;
   display: none;
 }
@@ -404,7 +460,7 @@ html, body {
   font-size: 10px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .platforms-intro p {
@@ -425,10 +481,8 @@ html, body {
   gap: 10px;
   padding: 16px;
   border-radius: 18px;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.02)),
-    rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  background: var(--cream-soft);
 }
 
 .wa-section-head {
@@ -465,19 +519,19 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  background: var(--cream-soft);
   color: var(--text-secondary);
 }
 
 .platform-logo--google {
-  background: rgba(61, 110, 240, 0.14);
-  color: #9db7ff;
+  background: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 .platform-logo--whatsapp {
   background: rgba(54, 151, 101, 0.14);
-  color: #8fddb1;
+  color: var(--good-text);
 }
 
 .platform-logo--signal {
@@ -486,8 +540,8 @@ html, body {
   padding: 0 10px;
   font-size: 10px;
   letter-spacing: 0.06em;
-  background: rgba(86, 147, 255, 0.16);
-  color: #a8cbff;
+  background: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 .platform-card-copy {
@@ -506,7 +560,7 @@ html, body {
 
 .platform-card-meta {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.4;
 }
 
@@ -529,12 +583,12 @@ html, body {
 
 .wa-state-pill.connected {
   background: rgba(54, 151, 101, 0.14);
-  color: #1d7a52;
+  color: var(--good-text);
 }
 
 .wa-state-pill.error {
   background: rgba(220, 80, 60, 0.12);
-  color: #b34d3e;
+  color: var(--bad-text);
 }
 
 .wa-helper {
@@ -554,7 +608,7 @@ html, body {
   padding: 16px;
   border-radius: 16px;
   border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--cream-soft);
 }
 
 .wa-qr-card.active {
@@ -573,7 +627,7 @@ html, body {
 .wa-qr-caption {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   text-align: center;
 }
 
@@ -651,7 +705,7 @@ html, body {
   min-width: 160px;
   padding: 10px 12px;
   border-radius: 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--text-secondary);
   background: rgba(255, 255, 255, 0.02);
   color: var(--text-primary);
   font: inherit;
@@ -711,7 +765,7 @@ html, body {
 .platforms-support {
   margin-top: 2px;
   padding: 14px 16px 0;
-  border-top: 1px solid rgba(148, 163, 184, 0.12);
+  border-top: 1px solid var(--border);
 }
 
 .platforms-support .wa-actions-row {
@@ -734,7 +788,7 @@ html, body {
 .platforms-support-head span {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .search-box {
@@ -1265,7 +1319,8 @@ html, body {
 }
 
 .msg {
-  max-width: 520px;
+  max-width: min(520px, 100%);
+  min-width: 0;
   padding: 10px 16px;
   border-radius: var(--radius-lg);
   font-size: 14.5px;
@@ -1301,7 +1356,7 @@ html, body {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  max-width: 560px;
+  max-width: min(560px, 100%);
   animation: msgIn 0.25s ease-out;
 }
 
@@ -1471,6 +1526,7 @@ html, body {
 .msg-document-preview .msg-pdf-preview {
   display: block;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   border: 0;
   background: var(--bg-surface);
@@ -1481,6 +1537,7 @@ html, body {
   align-items: center;
   justify-content: center;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   padding: 16px;
   color: var(--text-muted);
@@ -1495,6 +1552,7 @@ html, body {
   align-items: center;
   gap: 10px;
   width: min(320px, 68vw);
+  max-width: 100%;
   padding: 10px 12px;
   margin: 4px 0;
   border: 1px solid var(--border);
@@ -1521,6 +1579,12 @@ html, body {
 .msg-attachment-unavailable .msg-attachment-icon {
   background: var(--bg-hover);
   color: var(--text-muted);
+}
+
+/* The explanation is a sentence the reader needs whole, so it wraps inside
+   the card instead of ending in an ellipsis like a file's details. */
+.msg-attachment-unavailable .msg-attachment-meta {
+  white-space: normal;
 }
 
 .msg-attachment-card:hover {
@@ -1550,6 +1614,7 @@ html, body {
 
 .msg-attachment-title,
 .msg-attachment-meta {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2154,8 +2219,12 @@ html, body {
   background: rgba(232, 164, 74, 0.14);
 }
 
+/* A quote keeps its sender to one line; only the quoted text wraps. */
 .msg-reply-preview .reply-author {
   display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--accent);
@@ -2168,9 +2237,9 @@ html, body {
 
 .msg-reply-preview .reply-body {
   display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--text-muted);
   font-size: 12px;
 }
@@ -2748,7 +2817,7 @@ body::after {
 }
 
 .msg {
-  max-width: 580px;
+  max-width: min(580px, 100%);
   padding: 12px 16px;
   border-radius: 24px;
   box-shadow: 0 16px 32px rgba(4, 6, 10, 0.16);
@@ -2765,7 +2834,7 @@ body::after {
 }
 
 .msg-row {
-  max-width: 620px;
+  max-width: min(620px, 100%);
   gap: 10px;
 }
 
@@ -3008,20 +3077,24 @@ body::after {
   }
 }
 
-/* ─── Light Mode ─── */
+/* ─── Light Mode (system preference unless overridden by data-theme, or explicit data-theme="light") ─── */
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:where(:not([data-theme="dark"])) {
     --bg-deep: #edf2f8;
     --bg-surface: #f7f9fc;
     --bg-elevated: #ffffff;
+    --bg-tertiary: #e6edf7;
     --bg-hover: #eef3fb;
     --text-primary: #111827;
     --text-secondary: #556274;
     --text-muted: #8a94a5;
+    --media-placeholder-text: var(--text-secondary);
     --accent: #315cff;
     --accent-strong: #1841c9;
     --accent-dim: rgba(49, 92, 255, 0.1);
     --accent-glow: rgba(49, 92, 255, 0.05);
+    --good-text: #17663f;
+    --bad-text: #a83f30;
     --cream: #111827;
     --cream-soft: rgba(17, 24, 39, 0.04);
     --sent-bg: #e9efff;
@@ -3040,172 +3113,151 @@ body::after {
     --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
   }
 
-  .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
+  :where(html:not([data-theme="dark"])) .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
 
-  .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
-  .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
-  .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
-  .msg-status.status-read { color: var(--accent); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-read { color: var(--accent); }
 
   /* Scrollbar thumbs */
-  .conversation-list::-webkit-scrollbar-thumb {
+  :where(html:not([data-theme="dark"])) .conversation-list::-webkit-scrollbar-thumb {
     background: rgba(26, 24, 22, 0.2);
   }
 
-  .messages-area::-webkit-scrollbar-thumb {
+  :where(html:not([data-theme="dark"])) .messages-area::-webkit-scrollbar-thumb {
     background: rgba(26, 24, 22, 0.15);
   }
 
-  /* Sent message border override (hard-coded in dark mode) */
-  .msg.sent {
-    border-color: rgba(212, 146, 46, 0.2);
-  }
-
-  /* Sent message time color */
-  .msg.sent .msg-time {
-    color: rgba(26, 24, 22, 0.4);
-  }
-
   /* Send button icon color */
-  .send-btn svg {
+  :where(html:not([data-theme="dark"])) .send-btn svg {
     color: #ffffff;
   }
 
   /* Fullscreen overlay slightly lighter backdrop */
-  .msg-image-fullscreen {
+  :where(html:not([data-theme="dark"])) .msg-image-fullscreen {
     background: rgba(0, 0, 0, 0.75);
   }
 
   /* Reaction pill background uses a light surface */
-  .reaction-pill {
+  :where(html:not([data-theme="dark"])) .reaction-pill {
     background: var(--bg-surface);
     box-shadow: 0 1px 3px rgba(0,0,0,0.06);
   }
 
-  .emoji-full-panel .emoji-search input {
+  :where(html:not([data-theme="dark"])) .emoji-full-panel .emoji-search input {
     border-color: rgba(15, 23, 42, 0.46);
   }
 
   /* Disconnection banner: soften red tones for light mode */
-  .connection-banner.disconnected {
+  :where(html:not([data-theme="dark"])) .connection-banner.disconnected {
     background: rgba(220, 80, 60, 0.08);
     border-color: rgba(220, 80, 60, 0.2);
   }
 
   /* Reply preview: use dark-based tints for light mode */
-  .msg-reply-preview {
+  :where(html:not([data-theme="dark"])) .msg-reply-preview {
     background: rgba(0, 0, 0, 0.04);
   }
 
-  .msg-reply-preview:hover {
+  :where(html:not([data-theme="dark"])) .msg-reply-preview:hover {
     background: rgba(0, 0, 0, 0.07);
   }
 
-  .msg.sent .msg-reply-preview {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-reply-preview {
     background: rgba(212, 146, 46, 0.1);
   }
 
-  .msg.sent .msg-reply-preview:hover {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-reply-preview:hover {
     background: rgba(212, 146, 46, 0.16);
   }
+}
 
-  body {
-    background:
-      radial-gradient(circle at top left, rgba(207, 113, 64, 0.12), transparent 26%),
-      linear-gradient(145deg, var(--shell-1) 0%, var(--shell-2) 48%, var(--shell-3) 100%);
-  }
+:root:where([data-theme="light"]) {
+  --bg-deep: #edf2f8;
+  --bg-surface: #f7f9fc;
+  --bg-elevated: #ffffff;
+  --bg-tertiary: #e6edf7;
+  --bg-hover: #eef3fb;
+  --text-primary: #111827;
+  --text-secondary: #556274;
+  --text-muted: #8a94a5;
+  --media-placeholder-text: var(--text-secondary);
+  --accent: #315cff;
+  --accent-strong: #1841c9;
+  --accent-dim: rgba(49, 92, 255, 0.1);
+  --accent-glow: rgba(49, 92, 255, 0.05);
+  --good-text: #17663f;
+  --bad-text: #a83f30;
+  --cream: #111827;
+  --cream-soft: rgba(17, 24, 39, 0.04);
+  --sent-bg: #e9efff;
+  --received-bg: #ffffff;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-accent: rgba(49, 92, 255, 0.18);
+  --panel-glass: rgba(248, 250, 253, 0.96);
+  --panel-strong: rgba(255, 255, 255, 0.98);
+  --shell-1: #e9eef5;
+  --shell-2: #dbe4ef;
+  --shell-3: #f7f9fc;
+  --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
+  --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
+  color-scheme: light;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.50);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
+}
 
-  body::after {
-    background-image: linear-gradient(rgba(26,24,22,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(26,24,22,0.03) 1px, transparent 1px);
-    opacity: 0.3;
-  }
+:where(html[data-theme="light"]) .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
 
-  .app {
-    background: rgba(255, 249, 242, 0.62);
-    border-color: rgba(26, 24, 22, 0.08);
-    box-shadow:
-      0 28px 80px rgba(75, 56, 34, 0.12),
-      inset 0 1px 0 rgba(255, 255, 255, 0.7),
-      0 0 0 1px rgba(255, 255, 255, 0.4);
-  }
+:where(html[data-theme="light"]) .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
+:where(html[data-theme="light"]) .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
+:where(html[data-theme="light"]) .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
+:where(html[data-theme="light"]) .msg-status.status-read { color: var(--accent); }
 
-  .sidebar {
-    background: linear-gradient(180deg, rgba(255,255,255,0.96) 0%, rgba(248,241,232,0.96) 100%);
-    border-right-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .conversation-list::-webkit-scrollbar-thumb {
+  background: rgba(26, 24, 22, 0.2);
+}
 
-  .sidebar::after {
-    background: linear-gradient(180deg, rgba(207, 113, 64, 0.06), transparent 18%, transparent 100%);
-  }
+:where(html[data-theme="light"]) .messages-area::-webkit-scrollbar-thumb {
+  background: rgba(26, 24, 22, 0.15);
+}
 
-  .search-box input,
-  .chat-header,
-  .compose-bar,
-  .reply-indicator,
-  .attach-preview {
-    background: rgba(255,255,255,0.72);
-    border-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .send-btn svg {
+  color: #ffffff;
+}
 
-  .convo-item {
-    background: transparent;
-    border-color: transparent;
-  }
+:where(html[data-theme="light"]) .msg-image-fullscreen {
+  background: rgba(0, 0, 0, 0.75);
+}
 
-  .convo-item:hover {
-    background: rgba(255,255,255,0.72);
-  }
+:where(html[data-theme="light"]) .reaction-pill {
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+}
 
-  .convo-item.active {
-    background: rgba(207, 113, 64, 0.12);
-    border-color: rgba(207, 113, 64, 0.18);
-  }
+:where(html[data-theme="light"]) .emoji-full-panel .emoji-search input {
+  border-color: rgba(15, 23, 42, 0.46);
+}
 
-  .chat-pane {
-    background: linear-gradient(180deg, rgba(250,247,241,0.98) 0%, rgba(243,237,229,0.98) 100%);
-  }
+:where(html[data-theme="light"]) .connection-banner.disconnected {
+  background: rgba(220, 80, 60, 0.08);
+  border-color: rgba(220, 80, 60, 0.2);
+}
 
-  .messages-area {
-    background: linear-gradient(180deg, rgba(255,255,255,0.55), transparent 18%);
-  }
+:where(html[data-theme="light"]) .msg-reply-preview {
+  background: rgba(0, 0, 0, 0.04);
+}
 
-  .msg.sent {
-    background: linear-gradient(145deg, rgba(253, 234, 214, 0.96), rgba(248, 216, 191, 0.98));
-    border-color: rgba(212, 146, 46, 0.24);
-    color: var(--text-primary);
-  }
+:where(html[data-theme="light"]) .msg-reply-preview:hover {
+  background: rgba(0, 0, 0, 0.07);
+}
 
-  .msg.received {
-    background: linear-gradient(180deg, rgba(255,255,255,0.98), rgba(247,242,236,0.98));
-    border-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .msg.sent .msg-reply-preview {
+  background: rgba(212, 146, 46, 0.1);
+}
 
-  .draft-banner {
-    background: rgba(255, 243, 233, 0.96);
-    border-color: rgba(207, 113, 64, 0.18);
-    box-shadow: 0 18px 34px rgba(109, 78, 46, 0.08);
-  }
-
-  .draft-banner textarea,
-  .draft-banner .draft-label {
-    color: var(--text-primary);
-  }
-
-  .draft-banner .draft-label {
-    background: rgba(255,255,255,0.8);
-  }
-
-  .system-msg,
-  .empty-state-notes span {
-    background: rgba(255,255,255,0.72);
-    border-color: rgba(26, 24, 22, 0.08);
-  }
-
-  .new-msg-btn,
-  .attach-btn {
-    background: linear-gradient(180deg, rgba(207, 113, 64, 0.16), rgba(207, 113, 64, 0.08));
-    border-color: rgba(212, 146, 46, 0.2);
-  }
+:where(html[data-theme="light"]) .msg.sent .msg-reply-preview:hover {
+  background: rgba(212, 146, 46, 0.16);
 }
 
 /* ─── UI Refresh V2 ─── */
@@ -3293,7 +3345,7 @@ body.sidebar-resizing {
 .sidebar-header {
   align-items: center;
   gap: 8px;
-  padding: 12px 16px 10px;
+  padding: 12px 8px 10px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3321,7 +3373,7 @@ body.sidebar-resizing {
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -3348,7 +3400,7 @@ body.sidebar-resizing {
 
 .sidebar-header h1 {
   font-family: var(--font-sans);
-  font-size: 24px;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.05em;
   line-height: 1;
@@ -3401,6 +3453,34 @@ body.sidebar-resizing {
 
 .notif-btn.blocked {
   color: #b96f55;
+}
+
+.theme-icon-moon {
+  display: none;
+}
+
+html[data-theme="light"] .theme-icon-sun {
+  display: none;
+}
+
+html[data-theme="light"] .theme-icon-moon {
+  display: block;
+}
+
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .theme-icon-sun {
+    display: none;
+  }
+  html:not([data-theme="dark"]) .theme-icon-moon {
+    display: block;
+  }
+}
+
+@media (hover: none) {
+  .new-msg-btn.notif-btn.theme-toggle-btn:hover {
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
 }
 
 .search-box {
@@ -4334,8 +4414,17 @@ body.sidebar-resizing {
   max-height: 50px;
 }
 
-@media (max-height: 600px), (max-width: 768px) {
+@media (max-height: 600px) {
   .favorites-rail {
+    max-height: 50px;
+  }
+}
+
+/* On a phone the keyboard is usually up while search results show, and a
+   media query can't see it, so the rail keeps to one row then. It follows
+   the results, not focus, so it stays still when focus moves. */
+@media (max-width: 768px) {
+  .favorites-rail.showing-search-results {
     max-height: 50px;
   }
 }
@@ -4950,12 +5039,12 @@ body.sidebar-resizing {
 }
 
 .msg-row {
-  max-width: 760px;
+  max-width: min(760px, 100%);
   gap: 10px;
 }
 
 .msg {
-  max-width: 560px;
+  max-width: min(560px, 100%);
   padding: 12px 14px;
   border-radius: 16px;
   border: 1px solid var(--border);
@@ -4990,7 +5079,7 @@ body.sidebar-resizing {
   font-size: 10px;
   letter-spacing: 0;
   text-transform: none;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .msg-body {
@@ -5030,6 +5119,18 @@ body.sidebar-resizing {
   border-color: rgba(124, 147, 255, 0.2);
 }
 
+@media (prefers-color-scheme: light) {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-link-preview {
+    background: rgba(255, 255, 255, 0.74);
+    border-color: rgba(49, 92, 255, 0.16);
+  }
+}
+
+:where(html[data-theme="light"]) .msg.sent .msg-link-preview {
+  background: rgba(255, 255, 255, 0.74);
+  border-color: rgba(49, 92, 255, 0.16);
+}
+
 .msg-link-preview-media {
   width: 72px;
   min-width: 72px;
@@ -5051,6 +5152,8 @@ body.sidebar-resizing {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  /* A title with no spaces wraps instead of running out of a narrow bubble. */
+  overflow-wrap: anywhere;
 }
 
 .msg-link-preview-site {
@@ -5058,7 +5161,7 @@ body.sidebar-resizing {
   font-size: 10px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .msg-link-preview-title {
@@ -5373,6 +5476,45 @@ body.sidebar-resizing {
   background: var(--bg-elevated);
   box-shadow: none;
   backdrop-filter: none;
+}
+
+/* Sits in the gap between the thread and the typed text, so it covers neither. */
+.scroll-to-latest-btn {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-accent);
+  border-radius: 13px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-50%);
+  transition: opacity 0.15s, visibility 0.15s;
+}
+
+.scroll-to-latest-btn.show {
+  opacity: 1;
+  visibility: visible;
+}
+
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.scroll-to-latest-btn svg {
+  width: 18px;
+  height: 18px;
 }
 
 .compose-row {
@@ -5973,6 +6115,12 @@ body.sidebar-resizing {
 }
 
 @media (max-width: 768px) {
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior-y: none;
+  }
+
   body {
     padding: 0;
   }
@@ -5983,21 +6131,46 @@ body.sidebar-resizing {
   }
 
   .app {
+    position: fixed;
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    width: 100%;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     height: 100vh;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
     border-radius: 0;
   }
 
+  .sidebar {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
+  }
+
+  .chat-pane {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .new-msg-input-area {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
   .sidebar-header {
-    padding: 10px 16px;
+    padding: 10px 8px;
   }
 
   .sidebar-resizer {
     display: none;
-  }
-
-  .sidebar-header-main {
-    gap: 10px;
   }
 
   .sidebar-brand {
@@ -6314,11 +6487,33 @@ body.sidebar-resizing {
     gap: 6px;
   }
 
+  .scroll-to-latest-btn {
+    top: -6px;
+    height: 22px;
+  }
+
   .compose-input {
     min-height: 36px;
     padding-top: 8px;
     padding-bottom: 8px;
     max-height: min(96px, 24vh);
+  }
+}
+
+@media (max-width: 500px), (hover: none) and (pointer: coarse) {
+  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
+  .compose-input,
+  .draft-banner textarea.draft-text,
+  .draft-text,
+  #search-input,
+  #thread-search-input,
+  .new-msg-phone,
+  .emoji-search input,
+  .emoji-full-panel .emoji-search input,
+  .gif-search input,
+  .forward-search,
+  #contacts-search-input {
+    font-size: 16px;
   }
 }
 
@@ -6370,6 +6565,10 @@ body.sidebar-resizing {
           </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
+          </button>
+          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
           </button>
           <button class="new-msg-btn" id="new-msg-btn" title="New message">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
@@ -6641,6 +6840,9 @@ body.sidebar-resizing {
       </div>
     </div>
     <div class="compose-bar" id="compose-bar" style="display:none">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
       <div class="compose-row">
         <input type="file" id="file-input" accept="image/*,video/*,audio/*" style="display:none">
         <button class="attach-btn" id="attach-btn" title="Attach media" aria-label="Attach media">
@@ -6796,6 +6998,7 @@ body.sidebar-resizing {
   let conversationsRefreshTimer = null;
   let conversationsRefreshTimerIsRetry = false;
   let conversationsRefreshPendingAfterSearch = false;
+  let shownSearchResults = null; // the search results on screen, or null when the list shows conversations
   let conversationsRefreshNeedSeq = 0;
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
@@ -6976,6 +7179,7 @@ body.sidebar-resizing {
   const $messagesArea = document.getElementById('messages-area');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
   const $composeGifPanel = document.getElementById('compose-gif-panel');
   const $composeEmojiBtn = document.getElementById('compose-emoji-btn');
@@ -8572,7 +8776,9 @@ body.sidebar-resizing {
     return false;
   }
 
+  // The text the app stores for an attachment that came without words.
   function isGenericMediaBody(body) {
+    const text = String(body || '').trim();
     return [
       '[Photo]',
       '[Video]',
@@ -8580,14 +8786,18 @@ body.sidebar-resizing {
       '[Audio]',
       '[Voice note]',
       '[Sticker]',
+      '[Sticker pack]',
+      '[Document]',
+      '[Album]',
+      '[View-once message]',
       '[Attachment]',
-    ].includes(String(body || '').trim());
+    ].includes(text) || /^\[Sticker pack: .+\]$/s.test(text);
   }
 
   function forwardableBody(message) {
     const body = String(message && message.Body || '').trim();
     if (!body) return '';
-    return message && message.MediaID && isGenericMediaBody(body) ? '' : body;
+    return isGenericMediaBody(body) ? '' : body;
   }
 
   function messageHasForwardableContent(message) {
@@ -9534,7 +9744,7 @@ body.sidebar-resizing {
         showThreadFeedback(err.message || 'Failed to create tab.');
       }
       renderTabs({ force: true });
-      renderConversations(allConversations);
+      redrawConversationList();
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -9606,12 +9816,12 @@ body.sidebar-resizing {
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID && tab !== currentTab) {
       deselectConversation();
     }
-    renderConversations(allConversations);
+    redrawConversationList();
     showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`);
   }
 
   async function moveSelectedToTab(tab) {
-    const ids = Array.from(selectedIds);
+    const ids = listedSelection();
     if (!ids.length) return;
     try {
       await postJSON('/api/conversations/move', { ids, tab });
@@ -9626,12 +9836,18 @@ body.sidebar-resizing {
   }
 
   // ─── Multi-select ───
+  // Only chats you can see count and move. A chat that a search or a filter
+  // hides keeps its mark until it is listed again.
+  function listedSelection() {
+    return conversations.map(c => c.ConversationID).filter(id => selectedIds.has(id));
+  }
+
   function enterSelectionMode() {
     selectionMode = true;
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.add('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function exitSelectionMode() {
@@ -9639,7 +9855,7 @@ body.sidebar-resizing {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.remove('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function toggleSelectionMode() {
@@ -9651,15 +9867,16 @@ body.sidebar-resizing {
     if (!$bulkBar) return;
     if (!selectionMode) { $bulkBar.hidden = true; return; }
     $bulkBar.hidden = false;
-    const n = selectedIds.size;
+    const n = listedSelection().length;
     if ($bulkCount) $bulkCount.textContent = `${n} selected`;
     if ($bulkMoveBtn) $bulkMoveBtn.disabled = n === 0;
   }
 
   function openBulkMoveMenu() {
-    if (!$bulkMoveBtn || selectedIds.size === 0) return;
+    if (!$bulkMoveBtn || !listedSelection().length) return;
     const rect = $bulkMoveBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(currentTab), { type: 'bulk-move' });
+    // Search results come from every tab, so any tab can be a new place for them.
+    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(shownSearchResults ? null : currentTab), { type: 'bulk-move' });
   }
 
   function platformFilterOptions(convos) {
@@ -10382,6 +10599,10 @@ body.sidebar-resizing {
     return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
+  function isNarrowLayout() {
+    return window.matchMedia('(max-width: 768px)').matches;
+  }
+
   function conversationIDFromURL() {
     try {
       return new URLSearchParams(window.location.search).get(URL_CONVERSATION_KEY) || '';
@@ -10390,7 +10611,7 @@ body.sidebar-resizing {
     }
   }
 
-  function syncConversationURL(conversationID) {
+  function syncConversationURL(conversationID, { push = false } = {}) {
     try {
       const url = new URL(window.location.href);
       if (conversationID) {
@@ -10398,7 +10619,14 @@ body.sidebar-resizing {
       } else {
         url.searchParams.delete(URL_CONVERSATION_KEY);
       }
-      window.history.replaceState(null, '', url.toString());
+      const nextState = conversationID && (push || window.history.state?.openmessageThread)
+        ? { openmessageThread: true, conversationId: conversationID }
+        : null;
+      if (push) {
+        window.history.pushState(nextState, '', url.toString());
+      } else {
+        window.history.replaceState(nextState, '', url.toString());
+      }
     } catch {}
   }
 
@@ -10853,7 +11081,7 @@ body.sidebar-resizing {
       NotificationMode: updated.NotificationMode || updated.notification_mode || normalized,
       notification_mode: updated.NotificationMode || updated.notification_mode || normalized,
     });
-    renderConversations(allConversations);
+    redrawConversationList();
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID) {
       refreshConversationChrome();
     }
@@ -11207,16 +11435,16 @@ body.sidebar-resizing {
   function messageContextMenuItems(message, targetURL = '', msgEl = null) {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const primaryURL = targetURL || urls[0] || '';
-    const failedQueuedSend = message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const downloadInfo = messageMediaDownloadInfo(message, msgEl);
     const loadUnavailable = !!(msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]'));
     const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
     return [
-      failedQueuedSend ? {
+      retryableQueuedSend ? {
         label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
-        action: 'retry-queued-send',
+        action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
-      failedQueuedSend ? { type: 'divider' } : null,
+      retryableQueuedSend ? { type: 'divider' } : null,
       {
         label: 'Reply',
         action: 'reply-message',
@@ -11976,6 +12204,10 @@ body.sidebar-resizing {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error('open pending-send storage'));
       req.onblocked = () => reject(new Error('pending-send storage is blocked'));
+    }).catch(err => {
+      // Ask again next time: storage that would not open can recover.
+      pendingSendsDBPromise = null;
+      throw err;
     });
     return pendingSendsDBPromise;
   }
@@ -12394,11 +12626,12 @@ body.sidebar-resizing {
       && platformReadyForQueuedSend(item.platform);
   }
 
-  function resetQueuedSendsWaitingForReconnect(platform) {
+  function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
     const changed = [];
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
+      if (!shouldWake(item)) return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
       changed.push(item.id);
@@ -12411,6 +12644,29 @@ body.sidebar-resizing {
     }
     scheduleQueuedSendFlush(0);
     return true;
+  }
+
+  function googleConnectionGeneration() {
+    return Number((googleStatus.supervisor && googleStatus.supervisor.generation) || 0);
+  }
+
+  // Google can drop and come back faster than the page checks its status,
+  // so the page may never see it go down, and the reconnect that wakes a
+  // waiting message never arrives. Google's status numbers the supervisor's
+  // connections. A text whose send failed records the number the page saw
+  // when it went out, and wakes once the page sees Google online under
+  // another number. The same number applied again wakes nothing, so a send
+  // that keeps failing goes once for each new number. A recovery inside one
+  // connection keeps its number, and the text then waits, as on main. A new
+  // connection is numbered while it is still connecting, before the page is
+  // told the old one is gone, so only an online one counts. This runs at the
+  // end of every flush of the queue, and a status starts a flush while
+  // messages are queued.
+  function wakeQueuedSendsAfterGoogleReconnect() {
+    const generation = googleConnectionGeneration();
+    if (!generation || googleStatus.supervisor.state !== 'online' || !platformReadyForQueuedSend('sms')) return false;
+    return resetQueuedSendsWaitingForReconnect('sms', item =>
+      Number(item.reconnect_generation || 0) > 0 && item.reconnect_generation !== generation);
   }
 
   function updateQueuedSendPlatformReadiness() {
@@ -12560,6 +12816,7 @@ body.sidebar-resizing {
         await withQueuedSendLock(item.id, async () => {
           const liveItem = findQueuedSend(item.id);
           if (!liveItem || !queuedSendCanFlush(liveItem)) return;
+          const googleGenerationAtSend = googleConnectionGeneration();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
           try {
             const acceptedMessageID = await sendQueuedItem(liveItem);
@@ -12587,6 +12844,7 @@ body.sidebar-resizing {
               sending_at: 0,
               attempts,
               wait_for_reconnect: requiresReconnect,
+              reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,
               next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
               last_error: message,
               // Sending this back repeats that one send. A 409 says whether that's still possible.
@@ -12601,6 +12859,9 @@ body.sidebar-resizing {
     } finally {
       pendingSendFlushInProgress = false;
     }
+    // Every status starts a flush, so this sees each new Google connection,
+    // including one that came while a send was out.
+    wakeQueuedSendsAfterGoogleReconnect();
     if (sentAny) {
       try {
         if (activeConvoId && threadSearchMode !== 'centered') {
@@ -12787,17 +13048,26 @@ body.sidebar-resizing {
   }
 
   // ─── Render Conversations ───
+  // Redraws the list on screen, so an action taken during a search keeps the results.
+  function redrawConversationList() {
+    if (shownSearchResults) renderConversations(shownSearchResults, true);
+    else renderConversations(allConversations);
+  }
+
   function renderConversations(convos, isSearch) {
     if (!isSearch) {
       allConversations = convos;
     }
+    shownSearchResults = isSearch ? convos : null;
     renderFavoritesRail();
+    if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
     renderTabs();
     const tabConvos = isSearch ? convos : filterConversationsByTab(convos);
     renderPlatformFilters(tabConvos);
     const visibleConvos = filterConversationsByPlatform(tabConvos);
     conversations = visibleConvos;
+    updateBulkBar();
     if (state.v2Primary === true) renderOutboxTray();
     if (!visibleConvos.length) {
       let emptyMsg = isSearch ? 'No results found' : 'No conversations yet';
@@ -13248,7 +13518,7 @@ body.sidebar-resizing {
   }
 
   // ─── Select Conversation ───
-  async function selectConversation(convo) {
+  async function selectConversation(convo, { fromPopState = false } = {}) {
     // A menu or route button may still hold a conversation from before a list refresh.
     convo = allConversations.find(c => c.ConversationID === convo.ConversationID) || convo;
     const previousConvoId = activeConvoId;
@@ -13271,7 +13541,16 @@ body.sidebar-resizing {
     activeConversation = convo;
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
-    syncConversationURL(convo.ConversationID);
+    if (!fromPopState) {
+      const entry = window.history.state;
+      const sameThread = entry?.openmessageThread && entry.conversationId === convo.ConversationID;
+      const push = !previousConvoId && isNarrowLayout() && !sameThread;
+      if (push && conversationIDFromURL()) {
+        // Leave the list behind the new thread, even if the original link didn't resolve.
+        syncConversationURL('');
+      }
+      syncConversationURL(convo.ConversationID, { push });
+    }
 
     // Mark as read
     if (convo.UnreadCount > 0) {
@@ -13431,6 +13710,7 @@ body.sidebar-resizing {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -13442,6 +13722,21 @@ body.sidebar-resizing {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
   }
+
+  // A search result has its own way back: clearing the search.
+  function syncScrollToLatestButton() {
+    const away = !isThreadNearBottom() || lastRenderedWindowEnd < loadedMessages.length;
+    $scrollToLatestBtn.classList.toggle('show', away && loadedMessages.length > 0 && threadSearchMode !== 'centered');
+  }
+
+  // Does what happens after you send a message.
+  $scrollToLatestBtn.addEventListener('click', event => {
+    if (!activeConvoId || !loadedMessages.length) return;
+    renderLoadedMessages({ stickToBottom: true });
+    loadMessages(activeConvoId, { poll: true, forceBottom: true });
+    // The button hides now. After a key press, the focus goes on to the message box.
+    if (event.detail === 0) $composeInput.focus();
+  });
 
   function syncThreadBottomFollowState() {
     threadShouldFollowBottom = isThreadNearBottom();
@@ -13502,6 +13797,7 @@ body.sidebar-resizing {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -13517,6 +13813,7 @@ body.sidebar-resizing {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -14039,8 +14336,9 @@ body.sidebar-resizing {
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
+      canRetry: canRetryQueuedSend(message),
       // Sending an interrupted message again needs a warning, and an icon can't show one.
-      retryShortcut: isFailedQueuedSend(message) && !message._pendingSendItem.interrupted_at,
+      retryShortcut: canRetryQueuedSend(message) && !message._pendingSendItem.interrupted_at,
     };
 
     return {
@@ -14054,8 +14352,13 @@ body.sidebar-resizing {
     };
   }
 
-  function isFailedQueuedSend(message) {
-    return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
+  // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
+  function queuedSendCanRetry(item) {
+    return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
+  }
+
+  function canRetryQueuedSend(message) {
+    return !!(message && message._pendingSend && queuedSendCanRetry(message._pendingSendItem));
   }
 
   const pendingReactions = new Map();
@@ -14154,9 +14457,9 @@ body.sidebar-resizing {
   }
 
   function messageTimeInnerHTML(message) {
-    const failedQueuedSend = isFailedQueuedSend(message);
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -14341,7 +14644,7 @@ body.sidebar-resizing {
       } else if (!hasMediaID && (isImage || isAudio || isVideo)) {
         const icon = isImage ? '\uD83D\uDDBC\uFE0F' : (isAudio ? '\uD83C\uDFA4' : '\uD83C\uDFA5');
         const label = isImage ? 'Image' : (isAudio ? 'Audio' : 'Video');
-        html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--text-muted, #999);font-size:13px">${icon} ${label} from phone</div>`;
+        html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--media-placeholder-text, var(--text-muted));font-size:13px">${icon} ${label} from phone</div>`;
       } else if (hasMediaID) {
         html += renderAttachmentCardHTML(message, mediaSrc);
       } else {
@@ -14891,6 +15194,7 @@ body.sidebar-resizing {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(60);
   }
 
@@ -15553,6 +15857,7 @@ body.sidebar-resizing {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
@@ -17959,6 +18264,15 @@ body.sidebar-resizing {
     searchRequestID++;
   }
 
+  // Leaving search shows the list already loaded straight away, so the list
+  // and the favorites rail change together, then a fresh copy replaces it.
+  function leaveSidebarSearch() {
+    cancelSidebarSearch();
+    conversationsRefreshPendingAfterSearch = false;
+    renderConversations(allConversations);
+    loadConversations();
+  }
+
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
@@ -17974,6 +18288,8 @@ body.sidebar-resizing {
       DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
+      notification_mode: result.notification_mode || '',
+      tab: result.tab || '',
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',
@@ -17994,9 +18310,7 @@ body.sidebar-resizing {
     clearTimeout(searchTimeout);
     const q = $searchInput.value.trim();
     if (!q) {
-      cancelSidebarSearch();
-      conversationsRefreshPendingAfterSearch = false;
-      loadConversations();
+      leaveSidebarSearch();
       return;
     }
     searchTimeout = setTimeout(async () => {
@@ -18024,6 +18338,7 @@ body.sidebar-resizing {
       last_error: raw.last_error || '',
       supervisor: {
         state: supervisor.state || '',
+        generation: Number(supervisor.generation || 0),
         block_reason: supervisor.block_reason || '',
         error_class: supervisor.error_class || '',
         retry_at_ms: Number(supervisor.retry_at_ms || 0),
@@ -19400,7 +19715,7 @@ body.sidebar-resizing {
       // but not in the narrow single-pane layout, where the right landing
       // surface is the list itself, not a thread with the list hidden
       // behind it.
-      const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
+      const narrowLayout = isNarrowLayout();
       if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
         const first = document.querySelector('.convo-item');
         if (first) first.click();
@@ -19598,8 +19913,12 @@ body.sidebar-resizing {
           const message = context.message;
           const urls = extractMessageURLs(message.Body || '');
           const primaryURL = context.targetURL || urls[0] || '';
-          if (action === 'retry-queued-send') {
-            await retryQueuedSend(message.MessageID);
+          if (action === 'retry-queued-send' || action === 'send-queued-again') {
+            // The queue can send the message while the menu is open. Then the
+            // menu's item may no longer apply, or may need the warning it lacks.
+            const item = findQueuedSend(message.MessageID);
+            const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
+            if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
             return;
           }
           if (action === 'reply-message') {
@@ -20985,7 +21304,7 @@ body.sidebar-resizing {
   }
 
   // Helper: deselect current conversation and return to empty state
-  function deselectConversation() {
+  function deselectConversation({ fromPopState = false } = {}) {
     const activeFullscreen = document.querySelector('.msg-image-fullscreen');
     if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
@@ -21004,7 +21323,13 @@ body.sidebar-resizing {
     if ($scheduledStrip) $scheduledStrip.innerHTML = '';
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
-    syncConversationURL('');
+    if (!fromPopState) {
+      if (window.history.state?.openmessageThread) {
+        window.history.back();
+      } else {
+        syncConversationURL('');
+      }
+    }
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
@@ -21135,9 +21460,7 @@ body.sidebar-resizing {
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
-        cancelSidebarSearch();
-        conversationsRefreshPendingAfterSearch = false;
-        loadConversations();
+        leaveSidebarSearch();
         $searchInput.blur();
         return;
       }
@@ -21533,6 +21856,27 @@ body.sidebar-resizing {
   if ($emptyStateCta) $emptyStateCta.addEventListener('click', () => {
     handleLaunchAction($emptyStateCta.dataset.action).catch(err => showThreadFeedback(err.message || 'Action failed'));
   });
+  window.addEventListener('popstate', () => {
+    const targetId = conversationIDFromURL();
+    if (!targetId) {
+      pendingDeepLinkConversationID = '';
+      closeContextMenu();
+      if ($forwardOverlay && !$forwardOverlay.hidden && !forwarding) closeForwardDialog();
+      if (activeConvoId) {
+        deselectConversation({ fromPopState: true });
+      }
+      return;
+    }
+    if (targetId !== activeConvoId) {
+      const targetConvo = conversationByID(targetId);
+      if (targetConvo) {
+        selectConversation(targetConvo, { fromPopState: true }).catch(err => {
+          console.error('Failed to restore conversation from history:', err);
+        });
+      }
+    }
+  });
+
   document.getElementById('chat-back-btn').addEventListener('click', () => {
     deselectConversation();
   });
@@ -21828,8 +22172,109 @@ body.sidebar-resizing {
     });
   }
 
+  function initMobileViewportSync() {
+    const root = document.documentElement;
+    let rafId = 0;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+    }
+
+    function isEditableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+      if (tag === 'INPUT') {
+        const type = String(el.type || 'text').toLowerCase();
+        const nonText = new Set([
+          'button', 'checkbox', 'color', 'file', 'hidden',
+          'image', 'radio', 'range', 'reset', 'submit',
+        ]);
+        return !nonText.has(type) && !el.disabled && !el.readOnly;
+      }
+      return !!el.isContentEditable;
+    }
+
+    function clearViewportVars() {
+      const hadVars = root.style.getPropertyValue('--vvh') !== ''
+        || root.style.getPropertyValue('--vv-top') !== '';
+      root.style.removeProperty('--vvh');
+      root.style.removeProperty('--vv-top');
+      if (hadVars && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+    }
+
+    function syncViewport() {
+      rafId = 0;
+      if (!isMobileViewport()) {
+        clearViewportVars();
+        return;
+      }
+
+      const layoutW = window.innerWidth || root.clientWidth || 0;
+      const layoutH = window.innerHeight || root.clientHeight || 0;
+      const vv = window.visualViewport;
+      if (vv && ((vv.scale && vv.scale > 1.05) || (layoutW > 0 && vv.width > 0 && vv.width < layoutW * 0.95))) {
+        clearViewportVars();
+        return;
+      }
+
+      const vvH = vv && vv.height > 0 ? Math.round(vv.height) : layoutH;
+      const vvTop = vv && vv.offsetTop > 0 ? Math.round(vv.offsetTop) : 0;
+      if (!vvH) return;
+
+      const nextVvh = `${vvH}px`;
+      const nextVvTop = `${vvTop}px`;
+      const changed = root.style.getPropertyValue('--vvh') !== nextVvh
+        || root.style.getPropertyValue('--vv-top') !== nextVvTop;
+      root.style.setProperty('--vvh', nextVvh);
+      root.style.setProperty('--vv-top', nextVvTop);
+      if (changed && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+
+      if (vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
+        document.scrollingElement.scrollTop = 0;
+      }
+    }
+
+    function scheduleViewportSync() {
+      if (rafId) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(syncViewport);
+      } else {
+        syncViewport();
+      }
+    }
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleViewportSync, { passive: true });
+      window.visualViewport.addEventListener('scroll', scheduleViewportSync, { passive: true });
+    }
+    window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    window.addEventListener('orientationchange', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    }, { passive: true });
+
+    document.addEventListener('focusin', (ev) => {
+      if (!isEditableElement(ev.target)) return;
+      scheduleViewportSync();
+      window.setTimeout(syncViewport, 100);
+      window.setTimeout(syncViewport, 280);
+    });
+    document.addEventListener('focusout', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    });
+
+    syncViewport();
+  }
+
   // ─── Init ───
   initSidebarResizer();
+  initMobileViewportSync();
   registerServiceWorker();
   syncReadReceiptsButton();
   syncNotificationButton();
