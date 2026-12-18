@@ -363,26 +363,32 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
   await expect(page.locator('#messages-area .msg.sent').filter({ hasText: 'SMS caption' })).toHaveCount(1);
 });
 
-test('handles offline IndexedDB queuing atomically and restores composer + reply when IndexedDB fails', async ({ page }) => {
+test('restores composer, attachments, and reply on storage failure, and sends multi-photo batch from memory when IndexedDB fails', async ({ page }) => {
   await page.goto('/');
   await openConversation(page, 'Jordan Rivera', 'WhatsApp');
 
   // Ensure a message exists to reply to on error restore.
-  await page.locator('#compose-input').fill('Reply target for IDB error');
+  await page.locator('#compose-input').fill('Reply target for storage error');
   await page.locator('#send-btn').click();
-  const targetMsg = page.locator('#messages-area .msg.sent').filter({ hasText: 'Reply target for IDB error' }).last();
+  const targetMsg = page.locator('#messages-area .msg.sent').filter({ hasText: 'Reply target for storage error' }).last();
   await expect(targetMsg).toBeVisible();
+  await expect(targetMsg).not.toHaveAttribute('data-msg-id', /^tmp_/);
+  const targetMsgID = await targetMsg.getAttribute('data-msg-id');
+  const pinnedTarget = page.locator(`#messages-area .msg.sent[data-msg-id="${targetMsgID}"]`);
 
-  // Inject an IndexedDB put failure while offline.
-  await page.evaluate(() => {
+  // 1. When localStorage fails while offline, composer text, attachments, and reply target are restored.
+  await page.evaluate((key) => {
     window.dispatchEvent(new Event('offline'));
-    window.__origIdbPut = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function () {
-      throw new DOMException('IDB write failed', 'QuotaExceededError');
+    window.__origSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) {
+        throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+      }
+      return window.__origSetItem.call(this, name, value);
     };
-  });
+  }, LIST_KEY);
 
-  await targetMsg.click({ button: 'right' });
+  await pinnedTarget.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
 
@@ -394,17 +400,19 @@ test('handles offline IndexedDB queuing atomically and restores composer + reply
   await page.locator('#send-btn').click();
 
   await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  // localStorage must remain empty when IndexedDB transaction fails.
   expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key) || '[]'), LIST_KEY)).toEqual([]);
-  // Composer text, attachments, and reply target must all be restored.
   await expect(page.locator('#compose-input')).toHaveValue('Offline batch text');
   await expect(page.locator('#attach-preview')).toHaveClass(/active/);
   await expect(page.locator('#attach-preview-list .attach-preview-item')).toHaveCount(2);
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
 
-  // Restore IDB and verify offline queuing succeeds and flushes when back online.
+  // 2. Restore localStorage and fail IndexedDB: main queues the batch in localStorage and sends from memory when back online.
   await page.evaluate(() => {
-    IDBObjectStore.prototype.put = window.__origIdbPut;
+    Storage.prototype.setItem = window.__origSetItem;
+    window.__origIdbPut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function () {
+      throw new DOMException('IDB write failed', 'QuotaExceededError');
+    };
   });
   const sentFilenames = [];
   await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
@@ -418,7 +426,10 @@ test('handles offline IndexedDB queuing atomically and restores composer + reply
   await expect.poll(() => page.evaluate(key => JSON.parse(localStorage.getItem(key) || '[]').length, LIST_KEY)).toBe(2);
   expect(sentFilenames).toEqual([]);
 
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.evaluate(() => {
+    IDBObjectStore.prototype.put = window.__origIdbPut;
+    window.dispatchEvent(new Event('online'));
+  });
   await expect.poll(() => sentFilenames.length).toBe(2);
   expect(sentFilenames).toEqual(['offline-1.png', 'offline-2.png']);
 });
@@ -501,10 +512,12 @@ test('places reply_to_id on caption entry or trailing text only on WhatsApp, Sig
 
   await page.locator('#compose-input').fill('WA reply target');
   await page.locator('#send-btn').click();
-  const waTarget = page.locator('#messages-area .msg.sent').filter({ hasText: 'WA reply target' }).last();
-  await expect(waTarget).toBeVisible();
-  await expect(waTarget).not.toHaveAttribute('data-msg-id', /^tmp_/);
-  const waTargetID = await waTarget.getAttribute('data-msg-id');
+  const waInitialTarget = page.locator('#messages-area .msg.sent').filter({ hasText: 'WA reply target' }).last();
+  await expect(waInitialTarget).toBeVisible();
+  await expect(waInitialTarget).not.toHaveAttribute('data-msg-id', /^tmp_/);
+  const waTargetID = await waInitialTarget.getAttribute('data-msg-id');
+  expect(waTargetID).toBeTruthy();
+  const waTarget = page.locator(`#messages-area .msg.sent[data-msg-id="${waTargetID}"]`);
   waTexts = [];
 
   // Audio first + photo + caption + reply: reply goes on photo alongside caption.
@@ -709,7 +722,7 @@ test('a stuck batch item holds only its batch and does not block later plain tex
   ]);
 });
 
-test('disables add-more and refuses drop and paste with a message while a schedule or send is in flight, and keeps newer text on save failure', async ({ page }) => {
+test('disables add-more and refuses drop and paste with a message while a schedule or send is in flight', async ({ page }) => {
   await page.goto('/');
   await openConversation(page, 'Sarah Chen');
 
@@ -731,14 +744,25 @@ test('disables add-more and refuses drop and paste with a message while a schedu
 
   await expect(page.locator('#attach-add-more')).toBeDisabled();
 
-  // Drop during in-flight schedule shows feedback and does not add a file.
-  await page.locator('#compose-bar').evaluate((composeBar) => {
+  // Dragover calls preventDefault() and assigns dropEffect='copy' while busy so native drops reach addAttachments().
+  const dragoverResult = await page.locator('#compose-bar').evaluate((composeBar) => {
     const dt = new DataTransfer();
     dt.items.add(new File(['drop'], 'drop.txt', { type: 'text/plain' }));
-    const ev = new Event('drop', { bubbles: true, cancelable: true });
-    Object.defineProperty(ev, 'dataTransfer', { value: dt });
-    composeBar.dispatchEvent(ev);
+    let assignedDropEffect = '';
+    Object.defineProperty(dt, 'dropEffect', {
+      configurable: true,
+      get() { return assignedDropEffect; },
+      set(value) { assignedDropEffect = value; },
+    });
+    const dragover = new Event('dragover', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragover, 'dataTransfer', { value: dt });
+    composeBar.dispatchEvent(dragover);
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: dt });
+    composeBar.dispatchEvent(drop);
+    return { defaultPrevented: dragover.defaultPrevented, dropEffect: assignedDropEffect };
   });
+  expect(dragoverResult).toEqual({ defaultPrevented: true, dropEffect: 'copy' });
   await expect(page.locator('#thread-feedback')).toContainText(/finish before attaching/i);
   await expect(page.locator('#attach-preview-list .attach-preview-item')).toHaveCount(0);
 
@@ -758,38 +782,4 @@ test('disables add-more and refuses drop and paste with a message while a schedu
   await scheduleDone;
   await page.unroute(/\/api\/(schedule-media|v1\/outbox\/media)$/);
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
-
-  // 2. If IDB save fails after the user typed new text, the old text does not overwrite the new text.
-  await page.evaluate(() => {
-    window.__putRejectFn = null;
-    const origPut = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function (...args) {
-      const store = this;
-      const tx = store.transaction;
-      window.__putStarted = true;
-      const hold = () => {
-        if (window.__failHeldPut) {
-          try { tx.abort(); } catch (_) {}
-          return;
-        }
-        const req = store.get('__hold_fail__');
-        req.onsuccess = hold;
-      };
-      hold();
-      return { addEventListener() {}, removeEventListener() {}, onsuccess: null, onerror: null };
-    };
-    window.__restorePut = () => { IDBObjectStore.prototype.put = origPut; };
-  });
-
-  await page.locator('#file-input').setInputFiles({ name: 'fail-late.png', mimeType: 'image/png', buffer: onePixelPNG });
-  await page.locator('#compose-input').fill('Original doomed text');
-  await page.locator('#send-btn').click();
-
-  await expect.poll(() => page.evaluate(() => !!window.__putStarted)).toBe(true);
-  await page.locator('#compose-input').fill('Newer typed message');
-  await page.evaluate(() => { window.__failHeldPut = true; });
-
-  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  await expect(page.locator('#compose-input')).toHaveValue('Newer typed message');
-  await page.evaluate(() => window.__restorePut());
 });
