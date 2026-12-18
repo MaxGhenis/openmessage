@@ -264,6 +264,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return cli
 	}
+	// Reject local-only targets before claiming a send key, scheduling or uploading.
+	validTarget := func(w http.ResponseWriter, id string) bool {
+		if err := db.ValidateGoogleMessageTarget(id); err != nil {
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return false
+		}
+		return true
+	}
 	currentConnected := func() bool {
 		connected := getClient() != nil
 		if opts.IsConnected != nil {
@@ -773,6 +781,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
 	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string, sendAgain int64) {
+		if !validTarget(w, replyToID) {
+			return
+		}
 		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID, sendAgain)
 		if !handled || !proceed {
 			return
@@ -1569,6 +1580,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "conversation_id and body are required", 400)
 				return
 			}
+			if !validTarget(w, req.ReplyToID) {
+				return
+			}
 			if err := db.ValidateScheduleTime(req.SendAt, time.Now().UnixMilli()); err != nil {
 				httpError(w, err.Error(), 400)
 				return
@@ -1651,6 +1665,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		replyToID := strings.TrimSpace(r.FormValue("reply_to_id"))
 		if convID == "" {
 			httpError(w, "conversation_id is required", 400)
+			return
+		}
+		if !validTarget(w, replyToID) {
 			return
 		}
 		sendAt, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("send_at")), 10, 64)
@@ -1888,6 +1905,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		if req.ConversationID == "" || req.Message == "" {
 			httpError(w, "conversation_id and message are required", 400)
+			return
+		}
+		if !validTarget(w, req.ReplyToID) {
 			return
 		}
 		idempotencyKey, err := normalizeSendIdempotencyKey(req.IdempotencyKey)
@@ -2387,6 +2407,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			// below cannot place: it tells platforms apart by ID prefix or a
 			// legacy-store lookup and falls back to Google Messages.
 			v1.react(w, r, req)
+			return
+		}
+		if !validTarget(w, req.MessageID) {
 			return
 		}
 		if isWhatsAppConversation(req.ConversationID) {

@@ -1099,6 +1099,29 @@ func TestRecentReconcilePagesUntilItCrossesLocalBoundary(t *testing.T) {
 	}
 }
 
+func TestBackfillSavedReplayIsSilent(t *testing.T) {
+	old := makeMsg("700", "2916", "Image from phone", 1000)
+	mock := &mockGMClient{
+		messages:   map[string][][]*gmproto.Message{"2916": {{old}}},
+		fetchCalls: map[string]int{},
+	}
+	a := newTestApp(t, mock)
+	a.storeMessage(old)
+	a.storeMessage(makeMsg("700", "4100", "new message", 86400000))
+
+	a.OnMessagesChange = func(string) { t.Error("replay announced message change") }
+	a.refreshPendingMediaMessageWithSchedule("2916", "700", []time.Duration{0, 0})
+	if got := mock.fetchCalls["2916"]; got != 1 {
+		t.Fatalf("media fetches = %d, want 1", got)
+	}
+
+	catchUp := a.beginGoogleCatchUp("test")
+	defer catchUp.finish()
+	if changed, err := a.reconcileRecentConversationMessages(catchUp, makeConv("2916", "Alice")); err != nil || changed {
+		t.Fatalf("reconcile replay: changed = %v, err = %v", changed, err)
+	}
+}
+
 func TestPendingMediaRefreshRetriesUntilMMSHydrates(t *testing.T) {
 	placeholder := &gmproto.Message{
 		MessageID:      "m1",

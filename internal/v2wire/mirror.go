@@ -286,6 +286,9 @@ func MirrorReplyTarget(
 	if legacyMessageID == "" {
 		return "", fmt.Errorf("%w: message id is empty", ErrReplyTargetUnavailable)
 	}
+	if err := db.ValidateGoogleMessageTarget(legacyMessageID); err != nil {
+		return "", err
+	}
 	target, err := legacy.GetMessageByID(legacyMessageID)
 	if err != nil {
 		return "", fmt.Errorf("load legacy reply target %q: %w", legacyMessageID, err)

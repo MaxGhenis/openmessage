@@ -888,10 +888,13 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 		}
 	}
 
+	var changed bool
 	for _, msg := range oldestFirst(fetched) {
-		catchUp.storeMessage(convID, conv, msg)
+		if replay := catchUp.storeMessage(convID, conv, msg); !replay {
+			changed = true
+		}
 	}
-	return len(fetched) > 0, nil
+	return changed, nil
 }
 
 func (a *App) refreshPendingMediaMessageWithSchedule(convID, messageID string, schedule []time.Duration) {
@@ -943,7 +946,9 @@ func (a *App) refreshPendingMediaMessageAttempt(convID, messageID string) (bool,
 			// v2 history is insert-only, so this offers v2 the message only if
 			// it never arrived there; hydrating a stored placeholder stays with
 			// the live channel.
-			catchUp.storeMessage(convID, nil, msg)
+			if replay := catchUp.storeMessage(convID, nil, msg); replay {
+				return false, true
+			}
 			refreshed, resolved := a.pendingMediaRefreshResolved(msg)
 			return refreshed, resolved
 		}
@@ -1045,7 +1050,7 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	return nil
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
+func (a *App) storeMessage(msg *gmproto.Message) (savedReplay bool) {
 	body := client.ExtractMessageBody(msg)
 	senderName, senderNumber := client.ExtractSenderInfo(msg)
 
@@ -1077,11 +1082,12 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.
 	if db.IsEmptyStubMessage(dbMsg) {
-		return
+		return false
 	}
 
-	if err := client.StoreAndReconcileGoogleMessage(a.Store, a.Logger, msg.GetTmpID(), dbMsg, false); err != nil {
+	savedReplay, err := client.StoreAndReconcileGoogleMessage(a.Store, a.Logger, msg.GetTmpID(), dbMsg, false)
+	if err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
-		return
 	}
+	return savedReplay
 }

@@ -129,22 +129,23 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 // storeMessage offers the message to v2, together with the snapshot of the
 // conversation it was fetched from (nil when the catch-up fetched messages
 // without listing their conversation), and writes the legacy row. The order
-// and the closed rule are storeConversation's.
+// and the closed rule are storeConversation's. It reports whether legacy
+// storage skipped a replay of a saved copy.
 func (c *googleCatchUp) storeMessage(
 	conversationID string,
 	conversation *gmproto.Conversation,
 	message *gmproto.Message,
-) {
+) (savedReplay bool) {
 	if c.closed {
-		return
+		return false
 	}
 	if c.history != nil && message != nil {
 		c.record(c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message))
 		if c.closed {
-			return
+			return false
 		}
 	}
-	c.app.storeMessage(message)
+	return c.app.storeMessage(message)
 }
 
 func (c *googleCatchUp) record(err error) {
