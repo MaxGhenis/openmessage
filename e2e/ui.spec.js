@@ -6885,7 +6885,10 @@ test('uses secondary text in light mode for media without an ID', async ({ page 
       return color;
     });
     for (const kind of ['Image', 'Audio', 'Video']) {
-      await expect(page.locator('#messages-area').getByText(`${kind} from phone`)).toHaveCSS('color', secondary);
+      const placeholder = page.locator('#messages-area').getByText(`${kind} from phone`);
+      await expect(placeholder).toHaveCSS('color', secondary);
+      // The light panel colour, not the dark one the text would be unreadable on.
+      await expect(placeholder).toHaveCSS('background-color', 'rgb(230, 237, 247)');
     }
   };
   await expectSecondaryText();
