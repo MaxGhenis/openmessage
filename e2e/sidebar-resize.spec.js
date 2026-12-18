@@ -1,7 +1,7 @@
 const { test, expect } = require('@playwright/test');
 
 const STORAGE_KEY = 'openmessage:sidebar-width';
-const HEADER_BTN_IDS = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'new-msg-btn'];
+const HEADER_BTN_IDS = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'theme-toggle-btn', 'new-msg-btn'];
 
 async function readSidebarLayout(page) {
   return page.evaluate((btnIds) => {
@@ -16,8 +16,11 @@ async function readSidebarLayout(page) {
     const buttons = btnIds.map((id) => {
       const el = document.getElementById(id);
       const r = el.getBoundingClientRect();
+      const icons = Array.from(el.querySelectorAll('svg'), (svg) => svg.getBoundingClientRect());
       return {
         id,
+        visibleIcons: icons.filter((icon) => icon.width > 0),
+        hit: el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
         display: window.getComputedStyle(el).display,
         width: r.width,
         height: r.height,
@@ -64,6 +67,8 @@ function expectHeaderUnclipped(layout, mode = 'any') {
     expect(btn.display).not.toBe('none');
     expect(Math.round(btn.width)).toBe(44);
     expect(Math.round(btn.height)).toBe(44);
+    expect(btn.visibleIcons).toMatchObject([{ width: 20, height: 20 }]);
+    expect(btn.hit).toBe(true);
     expect(btn.left).toBeGreaterThanOrEqual(layout.sidebar.left);
     expect(btn.right).toBeLessThanOrEqual(layout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(layout.header.top);
@@ -157,8 +162,8 @@ test.describe('Desktop sidebar header layout and resize handle', () => {
 
     // Narrower desktop viewport (900px) clamps max width to 50vw (450px).
     await page.setViewportSize({ width: 900, height: 800 });
+    await expect.poll(async () => Math.round((await readSidebarLayout(page)).sidebar.width)).toBe(450);
     const clampedAt900 = await readSidebarLayout(page);
-    expect(Math.round(clampedAt900.sidebar.width)).toBe(450);
     expectHeaderUnclipped(clampedAt900, 'inline');
 
     // Restore 1280px and double-click handle -> resets to 390px and clears storage.
@@ -275,6 +280,7 @@ test.describe('Desktop sidebar header layout and resize handle', () => {
     expect(mobile.resizerDisplay).toBe('none');
     expect(mobile.gridTemplateColumns.trim().split(/\s+/)).toHaveLength(1);
     expect(Math.round(mobile.sidebar.width)).toBe(mobile.appClientWidth);
-    expectHeaderUnclipped(mobile);
+    expect(mobile.header.height).toBeLessThanOrEqual(72);
+    expectHeaderUnclipped(mobile, 'inline');
   });
 });

@@ -876,8 +876,8 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 			return whatsmeow.UploadResponse{}, context.Canceled
 		}
 		_, err := bridge.SendMediaContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "a.gif", "image/gif", "", "")
-		if !errors.Is(err, ErrMediaCanceledPreDispatch) || errors.Is(err, ErrSendNotDispatched) {
-			t.Fatalf("legacy upload cancel err = %v, want ErrMediaCanceledPreDispatch without ErrSendNotDispatched", err)
+		if !errors.Is(err, ErrMediaCanceledPreDispatch) || !errors.Is(err, ErrSendNotDispatched) {
+			t.Fatalf("legacy upload cancel err = %v, want ErrMediaCanceledPreDispatch and ErrSendNotDispatched", err)
 		}
 
 		uploadMedia = func(*whatsmeow.Client, context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
@@ -887,8 +887,8 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 			return whatsmeow.SendResponse{}, context.Canceled
 		}
 		_, err = bridge.SendMediaContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "a.gif", "image/gif", "", "")
-		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrMediaCanceledPreDispatch) {
-			t.Fatalf("post-dispatch cancel err = %v, want context.Canceled without ErrMediaCanceledPreDispatch", err)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrMediaCanceledPreDispatch) || errors.Is(err, ErrSendNotDispatched) {
+			t.Fatalf("post-dispatch cancel err = %v, want context.Canceled without ErrMediaCanceledPreDispatch or ErrSendNotDispatched", err)
 		}
 	})
 

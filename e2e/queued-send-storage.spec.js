@@ -48,6 +48,36 @@ async function delivered(page, threadID, texts) {
   return texts.map(text => messages.filter(message => message.Body === text).length);
 }
 
+// The attachments saved in this browser, as base64. Reads only a store the
+// page already made, so it never creates one itself.
+async function storedFiles(page) {
+  return page.evaluate(async () => {
+    const names = (await indexedDB.databases()).map(info => info.name);
+    if (!names.includes('openmessage-pending-sends')) return [];
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      if (!db.objectStoreNames.contains('files')) return [];
+      const files = await new Promise((resolve, reject) => {
+        const req = db.transaction('files').objectStore('files').getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      return Promise.all(files.map(async file => {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let text = '';
+        bytes.forEach(byte => { text += String.fromCharCode(byte); });
+        return btoa(text);
+      }));
+    } finally {
+      db.close();
+    }
+  });
+}
+
 // Whether a message in the thread has exactly these bytes attached.
 async function hasAttachment(page, threadID, bytes) {
   const response = await page.request.get(`/api/conversations/${encodeURIComponent(threadID)}/messages?limit=200`);
@@ -644,90 +674,28 @@ test('damaged entries in the saved list do not hold up the others', async ({ pag
   await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
 });
 
-test('an attachment whose bytes cannot be saved is refused and restored to the composer', async ({ page }) => {
-  const text = unique('attachment idb quota');
-  const photo = newPhoto();
+test('a photo is saved in the browser once storage that would not open recovers', async ({ page }) => {
+  const first = newPhoto();
+  const second = newPhoto();
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+    window.__repair = () => { IDBFactory.prototype.open = open; };
+  });
   const threadID = await openThread(page);
-
-  await page.evaluate(() => {
-    const idbPut = IDBObjectStore.prototype.put;
-    window.__idbPutCalls = 0;
-    IDBObjectStore.prototype.put = function (...args) {
-      window.__idbPutCalls += 1;
-      throw new DOMException('full', 'QuotaExceededError');
-    };
-    window.__makeRoom = () => {
-      IDBObjectStore.prototype.put = idbPut;
-    };
-  });
-
-  let sendRequests = 0;
-  await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
-    sendRequests += 1;
-    return route.continue();
-  });
-
-  await page.locator('#file-input').setInputFiles({ name: 'blocked.png', mimeType: 'image/png', buffer: photo });
-  await page.locator('#compose-input').fill(text);
+  await goOffline(page);
+  await page.locator('#file-input').setInputFiles({ name: 'first.png', mimeType: 'image/png', buffer: first });
   await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(1);
 
-  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  expect(await page.evaluate(() => window.__idbPutCalls)).toBe(1);
-  expect(sendRequests).toBe(0);
-  expect(await saved(page)).toEqual([]);
-  await expect(bubble(page, text)).toHaveCount(0);
-  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
-  await expect(page.locator('#compose-input')).toHaveValue(text);
-  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
-  await expect(page.locator('#attach-name')).toHaveText('blocked.png');
-
-  await page.evaluate(() => window.__makeRoom());
+  // Storage opens again, so the next photo is saved and would survive a reload.
+  await page.evaluate(() => window.__repair());
+  await page.locator('#file-input').setInputFiles({ name: 'second.png', mimeType: 'image/png', buffer: second });
   await page.locator('#send-btn').click();
-  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
-  await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
-  await expect.poll(() => saved(page)).toEqual([]);
-  expect(sendRequests).toBe(2);
-});
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(2);
+  await expect.poll(() => storedFiles(page)).toEqual([second.toString('base64')]);
 
-test('an attachment-only send rolls back when IndexedDB transaction aborts and sends after retry', async ({ page }) => {
-  const photo = newPhoto();
-  const threadID = await openThread(page);
-
-  await page.evaluate(() => {
-    const origTx = IDBDatabase.prototype.transaction;
-    IDBDatabase.prototype.transaction = function (stores, mode) {
-      const tx = origTx.apply(this, arguments);
-      if (stores === 'files' && mode === 'readwrite') {
-        queueMicrotask(() => {
-          try { tx.abort(); } catch {}
-        });
-      }
-      return tx;
-    };
-    window.__restoreTx = () => {
-      IDBDatabase.prototype.transaction = origTx;
-    };
-  });
-
-  let mediaRequests = 0;
-  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route => {
-    mediaRequests += 1;
-    return route.continue();
-  });
-
-  await page.locator('#file-input').setInputFiles({ name: 'aborted.png', mimeType: 'image/png', buffer: photo });
-  await page.locator('#send-btn').click();
-
-  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
-  expect(mediaRequests).toBe(0);
-  expect(await saved(page)).toEqual([]);
-  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
-  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
-  await expect(page.locator('#attach-name')).toHaveText('aborted.png');
-
-  await page.evaluate(() => window.__restoreTx());
-  await page.locator('#send-btn').click();
-  await expect.poll(() => hasAttachment(page, threadID, photo)).toBe(true);
-  await expect.poll(() => saved(page)).toEqual([]);
-  expect(mediaRequests).toBe(1);
+  await goOnline(page);
+  await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
+  await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
 });

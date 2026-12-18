@@ -742,13 +742,13 @@ test('pausing aborts an in-flight read-receipt request and stays paused in-tab i
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 });
 
-test('keeps all four 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {
-  // 1. Desktop sidebar is 390px wide with all four 44px action buttons visible: none may clip.
+test('keeps all five 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {
+  // 1. Desktop sidebar is 390px wide with all five 44px action buttons visible: none may clip.
   const sidebarLayout = await page.evaluate(() => {
     const sidebar = document.getElementById('sidebar').getBoundingClientRect();
     const header = document.querySelector('.sidebar-header').getBoundingClientRect();
     const title = document.querySelector('.sidebar-header h1').getBoundingClientRect();
-    const ids = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'new-msg-btn'];
+    const ids = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'theme-toggle-btn', 'new-msg-btn'];
     const buttons = ids.map((id) => {
       const el = document.getElementById(id);
       const r = el.getBoundingClientRect();
@@ -768,16 +768,18 @@ test('keeps all four 44px sidebar header buttons unclipped at 390px width and ga
   });
   expect(Math.round(sidebarLayout.sidebar.width)).toBe(390);
   expect(sidebarLayout.header.height).toBeLessThanOrEqual(72);
+  let previousRight = sidebarLayout.title.right;
   for (const btn of sidebarLayout.buttons) {
     expect(btn.display).not.toBe('none');
     expect(Math.round(btn.width)).toBe(44);
     expect(Math.round(btn.height)).toBe(44);
+    expect(btn.left).toBeGreaterThanOrEqual(previousRight);
     expect(btn.left).toBeGreaterThanOrEqual(sidebarLayout.sidebar.left);
     expect(btn.right).toBeLessThanOrEqual(sidebarLayout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(sidebarLayout.header.top);
     expect(btn.bottom).toBeLessThanOrEqual(sidebarLayout.header.bottom);
+    previousRight = btn.right;
   }
-  expect(sidebarLayout.title.right).toBeLessThanOrEqual(sidebarLayout.buttons[0].left);
 
   // 2. Pinch-zoomed visualViewport excluding the received bubble blocks receipts until panned back.
   const captured = await captureReadReceiptRequests(page);
