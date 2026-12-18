@@ -11,10 +11,13 @@ async function readMobileThreadMetrics(page) {
     const msgRect = msgArea.getBoundingClientRect();
     const composeEl = document.getElementById('compose-bar');
     const compose = composeEl.getBoundingClientRect();
-    const composeStyle = window.getComputedStyle(composeEl);
     const input = document.getElementById('compose-input');
     const inputRect = input.getBoundingClientRect();
     const inputStyle = window.getComputedStyle(input);
+    const emojiPanelEl = document.getElementById('compose-emoji-panel');
+    const emojiPanelRect = emojiPanelEl && emojiPanelEl.classList.contains('show')
+      ? emojiPanelEl.getBoundingClientRect()
+      : null;
     const viewportMeta = document.querySelector('meta[name="viewport"]');
     return {
       viewportMeta: viewportMeta ? viewportMeta.getAttribute('content') : '',
@@ -22,7 +25,6 @@ async function readMobileThreadMetrics(page) {
       overscrollY: htmlStyle.overscrollBehaviorY,
       bodyOverscrollX: bodyStyle.overscrollBehaviorX,
       bodyOverscrollY: bodyStyle.overscrollBehaviorY,
-      keyboardOpen: html.classList.contains('keyboard-open'),
       vvh: html.style.getPropertyValue('--vvh'),
       vvTop: html.style.getPropertyValue('--vv-top'),
       app: { top: app.top, bottom: app.bottom, height: app.height },
@@ -39,18 +41,15 @@ async function readMobileThreadMetrics(page) {
         top: compose.top,
         bottom: compose.bottom,
         height: compose.height,
-        marginTop: composeStyle.marginTop,
-        marginBottom: composeStyle.marginBottom,
-        paddingTop: composeStyle.paddingTop,
-        paddingLeft: composeStyle.paddingLeft,
-        rowGap: composeStyle.rowGap,
       },
       input: {
         top: inputRect.top,
         bottom: inputRect.bottom,
         fontSize: inputStyle.fontSize,
-        maxHeight: inputStyle.maxHeight,
       },
+      emojiPanel: emojiPanelRect
+        ? { top: emojiPanelRect.top, bottom: emojiPanelRect.bottom, height: emojiPanelRect.height }
+        : null,
     };
   });
 }
@@ -95,6 +94,19 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
       },
     );
 
+    await page.route('**/api/drafts?*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{
+          DraftID: 'mobile-kb-draft-1',
+          ConversationID: convoId,
+          Body: 'Draft reply text',
+          CreatedAt: Date.now(),
+        }]),
+      });
+    });
+
     await sarahRow.click();
     await expect(page.locator('#compose-input')).toBeVisible();
     await expect(page.locator('#messages-area')).toContainText('Mobile keyboard scroll anchor line 24');
@@ -103,33 +115,25 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     expect(before.viewportMeta).toContain('interactive-widget=resizes-content');
     expect(before.viewportMeta).not.toContain('viewport-fit=cover');
     expect(before.overscrollY).toBe('none');
-    expect(before.overscrollX).not.toBe('none');
+    expect(before.overscrollX).toBe('auto');
     expect(before.bodyOverscrollY).toBe('none');
-    expect(before.bodyOverscrollX).not.toBe('none');
-    expect(before.keyboardOpen).toBe(false);
+    expect(before.bodyOverscrollX).toBe('auto');
     expect(before.input.fontSize).toBe('16px');
-    expect(before.compose.marginBottom).toBe('12px');
     expect(before.compose.bottom).toBeLessThanOrEqual(844);
 
-    // Emoji search box and draft box must be 16px on mobile to prevent iOS focus zoom.
+    // Emoji search box and real draft textarea must be 16px on mobile to prevent iOS focus zoom.
     await page.locator('#compose-emoji-btn').click();
     const emojiSearch = page.locator('#compose-emoji-search');
     await expect(emojiSearch).toBeVisible();
     expect(await emojiSearch.evaluate((el) => window.getComputedStyle(el).fontSize)).toBe('16px');
     await page.locator('#compose-emoji-btn').click();
 
-    const draftFontSize = await page.evaluate(() => {
-      const ta = document.createElement('textarea');
-      ta.className = 'draft-text';
-      document.body.appendChild(ta);
-      const fs = window.getComputedStyle(ta).fontSize;
-      ta.remove();
-      return fs;
-    });
-    expect(draftFontSize).toBe('16px');
+    const draftTextarea = page.locator('#messages-area textarea.draft-text');
+    await expect(draftTextarea).toBeVisible();
+    expect(await draftTextarea.evaluate((el) => window.getComputedStyle(el).fontSize)).toBe('16px');
 
     // Scroll 120px above the bottom so we can verify closing the keyboard does not subtract height delta on top of clamping.
-    await page.waitForTimeout(220);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).messages.scrollTop).toBeGreaterThan(200);
     const nearBottomBefore = await page.evaluate(() => {
       const area = document.getElementById('messages-area');
       area.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }));
@@ -141,17 +145,14 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     });
     expect(nearBottomBefore.maxScroll).toBeGreaterThan(200);
 
-    // Focus and wait past the 100ms/280ms focusin timers so only visualViewport listeners can detect the keyboard below.
     await page.locator('#compose-input').focus();
-    await page.waitForTimeout(350);
-    expect((await readMobileThreadMetrics(page)).keyboardOpen).toBe(false);
+    await expect(page.locator('#compose-input')).toBeFocused();
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('844px');
 
+    // Open overlay keyboard via visualViewport resize (with offsetTop = 0 first).
     await page.evaluate(() => {
-      window.__origVVHeight = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
-      window.__origVVOffsetTop = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'offsetTop');
-      window.__origVVScale = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'scale');
       window.__vvHeightVal = 490;
-      window.__vvOffsetTopVal = 24;
+      window.__vvOffsetTopVal = 0;
       window.__vvScaleVal = 1;
       Object.defineProperty(VisualViewport.prototype, 'height', {
         configurable: true,
@@ -166,42 +167,53 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
         get: () => window.__vvScaleVal,
       });
       window.visualViewport.dispatchEvent(new Event('resize'));
+    });
+
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('490px');
+    const duringKeyboardResize = await readMobileThreadMetrics(page);
+    expect(duringKeyboardResize.vvTop).toBe('0px');
+    expect(Math.round(duringKeyboardResize.app.top)).toBe(0);
+    expect(Math.round(duringKeyboardResize.app.height)).toBe(490);
+    expect(duringKeyboardResize.compose.bottom).toBeLessThanOrEqual(490);
+    expect(duringKeyboardResize.input.bottom).toBeLessThanOrEqual(490);
+    expect(duringKeyboardResize.messages.bottom).toBeLessThanOrEqual(duringKeyboardResize.compose.top + 1);
+
+    // Open emoji picker, then dispatch an offset-only visualViewport scroll and verify app + picker stay inside the visible area.
+    await page.locator('#compose-emoji-btn').click();
+    await expect(page.locator('#compose-emoji-panel')).toBeVisible();
+    await page.evaluate(() => {
+      window.__vvOffsetTopVal = 24;
       window.visualViewport.dispatchEvent(new Event('scroll'));
     });
 
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).keyboardOpen).toBe(true);
-    const duringOverlayKeyboard = await readMobileThreadMetrics(page);
-    expect(duringOverlayKeyboard.vvh).toBe('490px');
-    expect(duringOverlayKeyboard.vvTop).toBe('24px');
-    expect(Math.round(duringOverlayKeyboard.app.top)).toBe(24);
-    expect(Math.round(duringOverlayKeyboard.app.height)).toBe(490);
-    expect(duringOverlayKeyboard.compose.marginTop).toBe('6px');
-    expect(duringOverlayKeyboard.compose.marginBottom).toBe('6px');
-    expect(duringOverlayKeyboard.compose.paddingTop).toBe('8px');
-    expect(duringOverlayKeyboard.compose.paddingLeft).toBe('10px');
-    expect(duringOverlayKeyboard.compose.rowGap).toBe('6px');
-    expect(parseFloat(duringOverlayKeyboard.input.maxHeight)).toBeLessThanOrEqual(96);
-    expect(duringOverlayKeyboard.header.top).toBeGreaterThanOrEqual(23);
-    expect(duringOverlayKeyboard.compose.bottom).toBeLessThanOrEqual(24 + 490);
-    expect(duringOverlayKeyboard.input.bottom).toBeLessThanOrEqual(24 + 490);
-    expect(duringOverlayKeyboard.messages.bottom).toBeLessThanOrEqual(duringOverlayKeyboard.compose.top + 1);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvTop).toBe('24px');
+    const duringOffsetPan = await readMobileThreadMetrics(page);
+    expect(Math.round(duringOffsetPan.app.top)).toBe(24);
+    expect(Math.round(duringOffsetPan.app.height)).toBe(490);
+    expect(duringOffsetPan.header.top).toBeGreaterThanOrEqual(23);
+    expect(duringOffsetPan.compose.bottom).toBeLessThanOrEqual(24 + 490);
+    expect(duringOffsetPan.input.bottom).toBeLessThanOrEqual(24 + 490);
+    expect(duringOffsetPan.emojiPanel).not.toBeNull();
+    expect(duringOffsetPan.emojiPanel.height).toBeGreaterThan(0);
+    expect(duringOffsetPan.emojiPanel.top).toBeGreaterThanOrEqual(24);
+    expect(duringOffsetPan.emojiPanel.bottom).toBeLessThanOrEqual(24 + 490);
+    await page.locator('#compose-emoji-btn').click();
 
-    // Zooming in clears keyboard state instead of leaving stale --vvh / keyboard-open.
+    // Zooming in clears --vvh and --vv-top instead of leaving stale viewport vars.
     await page.evaluate(() => {
       window.__vvScaleVal = 1.5;
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).keyboardOpen).toBe(false);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('');
     const whileZoomed = await readMobileThreadMetrics(page);
-    expect(whileZoomed.vvh).toBe('');
     expect(whileZoomed.vvTop).toBe('');
 
-    // Unzoom with keyboard still open, then close keyboard via visualViewport resize (without blur) to prove listener closes it and scrollTop does not jump away.
+    // Unzoom with keyboard still open, then close keyboard via visualViewport resize and verify scrollTop does not jump away.
     await page.evaluate(() => {
       window.__vvScaleVal = 1;
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).keyboardOpen).toBe(true);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('490px');
 
     await page.evaluate(() => {
       window.__vvHeightVal = 844;
@@ -210,25 +222,23 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
       window.visualViewport.dispatchEvent(new Event('scroll'));
     });
 
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).keyboardOpen).toBe(false);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('844px');
     const restored = await readMobileThreadMetrics(page);
-    expect(restored.vvh).toBe('844px');
     expect(restored.vvTop).toBe('0px');
     expect(Math.round(restored.app.height)).toBe(844);
     expect(Math.abs(restored.messages.scrollTop - nearBottomBefore.scrollTop)).toBeLessThanOrEqual(4);
   });
 
-  test('ignores unfocused window resize, preserves baseline across rotation, handles resizes-content, and cleans up on desktop', async ({ page }) => {
+  test('tracks viewport resizes, handles resizes-content, and cleans up on desktop', async ({ page }) => {
     await page.goto('/');
     await page.locator('#conversation-list .convo-item').first().click();
     await expect(page.locator('#compose-input')).toBeVisible();
 
-    // Shortening an unfocused window updates the baseline instead of falsely triggering keyboard-open on focus.
     await page.setViewportSize({ width: 390, height: 480 });
     await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('480px');
     await page.locator('#compose-input').focus();
-    await page.waitForTimeout(320);
-    expect((await readMobileThreadMetrics(page)).keyboardOpen).toBe(false);
+    await expect(page.locator('#compose-input')).toBeFocused();
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).compose.bottom).toBeLessThanOrEqual(480);
 
     // Reset to full mobile height unfocused, then focus and shrink to simulate interactive-widget=resizes-content.
     await page.evaluate(() => document.getElementById('compose-input').blur());
@@ -238,22 +248,16 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     await page.locator('#compose-input').focus();
     await page.setViewportSize({ width: 390, height: 480 });
 
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).keyboardOpen).toBe(true);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('480px');
     const resized = await readMobileThreadMetrics(page);
     expect(resized.compose.bottom).toBeLessThanOrEqual(480);
     expect(resized.input.bottom).toBeLessThanOrEqual(480);
     expect(resized.header.top).toBeGreaterThanOrEqual(0);
 
-    // Orientationchange does not wipe the portrait baseline.
-    await page.evaluate(() => window.dispatchEvent(new Event('orientationchange')));
-    await page.waitForTimeout(300);
-    expect((await readMobileThreadMetrics(page)).keyboardOpen).toBe(true);
-
-    // Expanding to a desktop viewport clears mobile CSS variables and keyboard-open class.
+    // Expanding to a desktop viewport clears mobile CSS variables.
     await page.setViewportSize({ width: 1280, height: 800 });
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).keyboardOpen).toBe(false);
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('');
     const desktop = await readMobileThreadMetrics(page);
-    expect(desktop.vvh).toBe('');
     expect(desktop.vvTop).toBe('');
   });
 });

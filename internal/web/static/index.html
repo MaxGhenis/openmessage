@@ -6503,6 +6503,7 @@ html[data-theme="light"] .theme-icon-moon {
 @media (max-width: 500px), (hover: none) and (pointer: coarse) {
   /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
   .compose-input,
+  .draft-banner textarea.draft-text,
   .draft-text,
   #search-input,
   #thread-search-input,
@@ -6513,27 +6514,6 @@ html[data-theme="light"] .theme-icon-moon {
   .forward-search,
   #contacts-search-input {
     font-size: 16px;
-  }
-}
-
-@media (max-width: 768px) and (min-height: 501px) {
-  html:not(.keyboard-open) .compose-bar {
-    margin-bottom: max(12px, env(safe-area-inset-bottom));
-  }
-}
-
-@media (max-width: 768px) {
-  html.keyboard-open .compose-bar {
-    margin: 6px 10px;
-    padding: 8px 10px;
-    gap: 6px;
-  }
-
-  html.keyboard-open .compose-input {
-    min-height: 36px;
-    padding-top: 8px;
-    padding-bottom: 8px;
-    max-height: min(96px, calc(var(--vvh, 100dvh) * 0.24));
   }
 }
 
@@ -22185,7 +22165,6 @@ html[data-theme="light"] .theme-icon-moon {
 
   function initMobileViewportSync() {
     const root = document.documentElement;
-    const baselineByOrientation = { portrait: 0, landscape: 0 };
     let rafId = 0;
 
     function isMobileViewport() {
@@ -22207,12 +22186,20 @@ html[data-theme="light"] .theme-icon-moon {
       return !!el.isContentEditable;
     }
 
+    function clearViewportVars() {
+      const hadVars = root.style.getPropertyValue('--vvh') !== ''
+        || root.style.getPropertyValue('--vv-top') !== '';
+      root.style.removeProperty('--vvh');
+      root.style.removeProperty('--vv-top');
+      if (hadVars && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+    }
+
     function syncViewport() {
       rafId = 0;
       if (!isMobileViewport()) {
-        root.style.removeProperty('--vvh');
-        root.style.removeProperty('--vv-top');
-        root.classList.remove('keyboard-open');
+        clearViewportVars();
         return;
       }
 
@@ -22220,9 +22207,7 @@ html[data-theme="light"] .theme-icon-moon {
       const layoutH = window.innerHeight || root.clientHeight || 0;
       const vv = window.visualViewport;
       if (vv && ((vv.scale && vv.scale > 1.05) || (layoutW > 0 && vv.width > 0 && vv.width < layoutW * 0.95))) {
-        root.style.removeProperty('--vvh');
-        root.style.removeProperty('--vv-top');
-        root.classList.remove('keyboard-open');
+        clearViewportVars();
         return;
       }
 
@@ -22230,21 +22215,17 @@ html[data-theme="light"] .theme-icon-moon {
       const vvTop = vv && vv.offsetTop > 0 ? Math.round(vv.offsetTop) : 0;
       if (!vvH) return;
 
-      const orientKey = layoutW > layoutH ? 'landscape' : 'portrait';
-      const editableFocused = isEditableElement(document.activeElement);
-      if (!editableFocused && layoutH - vvH <= 100) {
-        baselineByOrientation[orientKey] = Math.max(layoutH, vvH);
-      } else if (vvH > baselineByOrientation[orientKey]) {
-        baselineByOrientation[orientKey] = Math.max(layoutH, vvH);
+      const nextVvh = `${vvH}px`;
+      const nextVvTop = `${vvTop}px`;
+      const changed = root.style.getPropertyValue('--vvh') !== nextVvh
+        || root.style.getPropertyValue('--vv-top') !== nextVvTop;
+      root.style.setProperty('--vvh', nextVvh);
+      root.style.setProperty('--vv-top', nextVvTop);
+      if (changed && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
       }
-      const baselineH = Math.max(baselineByOrientation[orientKey], layoutH);
-      const keyboardOpen = (layoutH - vvH > 100) || (editableFocused && (baselineH - vvH > 100));
 
-      root.style.setProperty('--vvh', `${vvH}px`);
-      root.style.setProperty('--vv-top', `${vvTop}px`);
-      root.classList.toggle('keyboard-open', keyboardOpen);
-
-      if (keyboardOpen && vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
+      if (vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
         document.scrollingElement.scrollTop = 0;
       }
     }
