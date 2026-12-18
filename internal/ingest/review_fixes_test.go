@@ -230,3 +230,42 @@ func TestSinkRecordIngressErrorCountsPerAccount(t *testing.T) {
 		t.Fatalf("other-account AppendErrors = %d, want 0", got)
 	}
 }
+
+type failureRecorderEchoObserver struct {
+	echoCalls    int
+	failureCalls []messaging.TransportFailure
+}
+
+func (f *failureRecorderEchoObserver) ObserveTransportEcho(context.Context, messaging.TransportEcho) (messaging.EchoOutcome, error) {
+	f.echoCalls++
+	return messaging.EchoReconciled, nil
+}
+
+func (f *failureRecorderEchoObserver) ObserveTransportFailure(_ context.Context, failure messaging.TransportFailure) (messaging.EchoOutcome, error) {
+	f.failureCalls = append(f.failureCalls, failure)
+	return messaging.EchoReconciled, nil
+}
+
+func TestWorkerRoutesGoogleFailedEchoToFailureObserver(t *testing.T) {
+	observer := &failureRecorderEchoObserver{}
+	decoder := i01DecoderFunc(func(_ context.Context, _ bridge.RawIngressRecord) ([]bridge.Event, error) {
+		events := i01OutgoingMessageEvents("remote-failed-1", "failed body", "req-fail-1")
+		events[0].Message.Status = "OUTGOING_FAILED_GENERIC"
+		return events, nil
+	})
+	harness := i01NewHarness(t, decoder, observer)
+	i01StartWorker(t, harness.worker)
+
+	i01MustAppend(t, harness.sink, i01IngressRecord("failed-echo-1", []byte("payload")))
+	i01WaitFor(t, "failed echo projected", func() bool {
+		return harness.counters.Snapshot(i01AccountID).Projected == 1
+	})
+	i01AssertNoPending(t, harness.messages)
+
+	if observer.echoCalls != 0 {
+		t.Fatalf("ObserveTransportEcho calls = %d, want 0 for failed status", observer.echoCalls)
+	}
+	if len(observer.failureCalls) != 1 || observer.failureCalls[0].TransportRequestID != "req-fail-1" || observer.failureCalls[0].Status != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("failureCalls = %+v, want 1 call for req-fail-1 / OUTGOING_FAILED_GENERIC", observer.failureCalls)
+	}
+}

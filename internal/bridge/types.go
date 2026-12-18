@@ -245,3 +245,77 @@ func IsSendingSendStatus(status string) bool {
 func IsNonEditableSendStatus(status string) bool {
 	return IsFailedSendStatus(status) || IsSendingSendStatus(status)
 }
+
+const (
+	SendAttemptSending   = "sending"
+	SendAttemptSent      = "sent"
+	SendAttemptDelivered = "delivered"
+	SendAttemptFailed    = "failed"
+)
+
+// ClassifyMessageSendStatus maps a transport message status string onto the
+// ordered send-attempt lifecycle: sending < sent < delivered, or failed.
+// Returns "" when status carries no actionable send-state signal.
+func ClassifyMessageSendStatus(status string) string {
+	if IsFailedSendStatus(status) {
+		return SendAttemptFailed
+	}
+	s := strings.ToUpper(strings.TrimSpace(status))
+	switch s {
+	case "OUTGOING_COMPLETE", "OUTGOING_DELIVERED", "OUTGOING_DISPLAYED",
+		"DELIVERED", "READ", "OUTGOING_READ":
+		return SendAttemptDelivered
+	case "SENT", "OUTGOING_SENT":
+		return SendAttemptSent
+	case "":
+		return ""
+	default:
+		if IsSendingSendStatus(s) {
+			return SendAttemptSending
+		}
+		return ""
+	}
+}
+
+// ResolveSendAttemptTransition applies the monotonic status ordering rule:
+//   - delivery is final (cannot be overridden by failed or sent)
+//   - delivered overrides sending, sent, failed, or local_store_failed
+//   - failed overrides sending, sent, or local_store_failed (never delivered)
+//   - sent advances sending -> sent, and never overrides failed or delivered
+func ResolveSendAttemptTransition(current, incoming string) (string, bool) {
+	cur := strings.ToLower(strings.TrimSpace(current))
+	inc := strings.ToLower(strings.TrimSpace(incoming))
+	if inc == "" {
+		return current, false
+	}
+	if cur == SendAttemptDelivered {
+		return current, false
+	}
+	switch inc {
+	case SendAttemptDelivered:
+		if cur == SendAttemptDelivered {
+			return current, false
+		}
+		return SendAttemptDelivered, true
+	case SendAttemptFailed:
+		if cur == SendAttemptFailed {
+			return current, false
+		}
+		if cur == "" || cur == SendAttemptSending || cur == SendAttemptSent || cur == "local_store_failed" {
+			return SendAttemptFailed, true
+		}
+		return current, false
+	case SendAttemptSent:
+		if cur == "" || cur == SendAttemptSending {
+			return SendAttemptSent, true
+		}
+		return current, false
+	case SendAttemptSending:
+		if cur == "" {
+			return SendAttemptSending, true
+		}
+		return current, false
+	default:
+		return current, false
+	}
+}

@@ -2036,12 +2036,14 @@ func (w *Worker) messageProjection(
 			return nil
 		}
 		if bridge.IsFailedSendStatus(event.Status) {
+			handled := false
 			if observer, ok := w.echoes.(TransportFailureObserver); ok {
 				outcome, err := observer.ObserveTransportFailure(ctx, messaging.TransportFailure{
-					AccountID:          accountID,
-					TransportRequestID: event.ClientRequestID,
-					RemoteMessageID:    remoteMessageID,
-					Status:             event.Status,
+					AccountID:            accountID,
+					RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
+					TransportRequestID:   event.ClientRequestID,
+					RemoteMessageID:      remoteMessageID,
+					Status:               event.Status,
 				})
 				switch {
 				case err != nil:
@@ -2054,11 +2056,29 @@ func (w *Worker) messageProjection(
 						Msg("ingest: transport failure reconcile failed; projecting anyway")
 				case outcome == messaging.EchoReconciled || outcome == messaging.EchoEnriched:
 					w.counters.account(accountID).echoReconciled.Add(1)
+					handled = true
 				case outcome == messaging.EchoNotFound:
 					w.counters.account(accountID).echoNotFound.Add(1)
 				case outcome == messaging.EchoNoop:
 					w.counters.account(accountID).echoNoop.Add(1)
+					handled = true
 				}
+			}
+			// Only fall through to uncorrelated pairing if this frame had no
+			// ClientRequestID and was not already matched by result_remote_id,
+			// so an untagged failure pairs with its placeholder instead of
+			// projecting a second unmarked copy.
+			if strings.TrimSpace(event.ClientRequestID) != "" || handled {
+				return nil
+			}
+			w.observeUncorrelatedEcho(ctx, accountID, platform, event, remoteMessageID, receivedAt)
+			if observer, ok := w.echoes.(TransportFailureObserver); ok {
+				_, _ = observer.ObserveTransportFailure(ctx, messaging.TransportFailure{
+					AccountID:            accountID,
+					RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
+					RemoteMessageID:      remoteMessageID,
+					Status:               event.Status,
+				})
 			}
 			return nil
 		}
@@ -2073,6 +2093,7 @@ func (w *Worker) messageProjection(
 			AccountID:          accountID,
 			TransportRequestID: event.ClientRequestID,
 			RemoteMessageID:    remoteMessageID,
+			Status:             event.Status,
 		})
 		switch {
 		case err != nil:

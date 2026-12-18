@@ -153,7 +153,7 @@ func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestS
 		if err := upsertMessageTx(tx, m); err != nil {
 			return false, err
 		}
-		if m.IsFromMe && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_") {
+		if !wantState && m.IsFromMe && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_") {
 			if err := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, time.Now().UnixMilli()); err != nil {
 				return false, err
 			}

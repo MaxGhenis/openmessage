@@ -63,7 +63,7 @@ func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *Outgoin
 func (s *Store) ReclaimOutgoingSendKey(key string, changedAtMS int64) (bool, error) {
 	res, err := s.db.Exec(`
 		UPDATE outgoing_send_keys
-		SET status = ?, updated_at = MAX(?, updated_at + 1)
+		SET message_id = '', status = ?, updated_at = MAX(?, updated_at + 1)
 		WHERE idempotency_key = ? AND status IN (?, ?) AND updated_at = ?
 	`, OutgoingSendStatusSending, time.Now().UnixMilli(), key, OutgoingSendStatusSending, OutgoingSendStatusFailed, changedAtMS)
 	if err != nil {
@@ -134,12 +134,8 @@ func (s *Store) CompleteOutgoingSendKey(key, messageID, status string) error {
 		var storedStatus string
 		qerr := tx.QueryRow(`SELECT status FROM messages WHERE message_id = ?`, resolvedID).Scan(&storedStatus)
 		if qerr == nil {
-			if bridge.IsFailedSendStatus(storedStatus) {
-				effectiveStatus = OutgoingSendStatusFailed
-			} else if isDeliveredSendMessageStatus(storedStatus) {
-				effectiveStatus = OutgoingSendStatusDelivered
-			} else if status == OutgoingSendStatusFailed && isAcceptedSendMessageStatus(storedStatus) {
-				effectiveStatus = OutgoingSendStatusSent
+			if next, changed := bridge.ResolveSendAttemptTransition(effectiveStatus, bridge.ClassifyMessageSendStatus(storedStatus)); changed {
+				effectiveStatus = next
 			}
 		} else if !errors.Is(qerr, sql.ErrNoRows) {
 			return qerr
@@ -156,57 +152,53 @@ func (s *Store) CompleteOutgoingSendKey(key, messageID, status string) error {
 	return tx.Commit()
 }
 
-func isAcceptedSendMessageStatus(status string) bool {
-	s := strings.ToUpper(strings.TrimSpace(status))
-	return s == "SENT" || s == "OUTGOING_SENT"
-}
-
-func isDeliveredSendMessageStatus(status string) bool {
-	if bridge.IsFailedSendStatus(status) {
-		return false
-	}
-	s := strings.ToUpper(strings.TrimSpace(status))
-	switch s {
-	case "OUTGOING_COMPLETE", "OUTGOING_DELIVERED", "OUTGOING_DISPLAYED",
-		"DELIVERED", "READ", "OUTGOING_READ":
-		return true
-	default:
-		return false
-	}
-}
-
 func syncOutgoingSendKeyStatusTx(tx *sql.Tx, messageID, msgStatus string, nowMS int64) error {
 	messageID = strings.TrimSpace(messageID)
 	if messageID == "" || strings.HasPrefix(messageID, "tmp_") {
 		return nil
 	}
-	switch {
-	case bridge.IsFailedSendStatus(msgStatus):
-		_, err := tx.Exec(`
-			UPDATE outgoing_send_keys
-			SET status = ?, updated_at = MAX(?, updated_at)
-			WHERE message_id = ? AND status IN (?, ?, ?)
-		`, OutgoingSendStatusFailed, nowMS, messageID,
-			OutgoingSendStatusSending, OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed)
-		return err
-	case isDeliveredSendMessageStatus(msgStatus):
-		_, err := tx.Exec(`
-			UPDATE outgoing_send_keys
-			SET status = ?, updated_at = MAX(?, updated_at)
-			WHERE message_id = ? AND status IN (?, ?, ?, ?)
-		`, OutgoingSendStatusDelivered, nowMS, messageID,
-			OutgoingSendStatusSending, OutgoingSendStatusSent, OutgoingSendStatusFailed, OutgoingSendStatusLocalStoreFailed)
-		return err
-	case isAcceptedSendMessageStatus(msgStatus):
-		_, err := tx.Exec(`
-			UPDATE outgoing_send_keys
-			SET status = ?, updated_at = MAX(?, updated_at)
-			WHERE message_id = ? AND status = ?
-		`, OutgoingSendStatusSent, nowMS, messageID, OutgoingSendStatusFailed)
-		return err
-	default:
+	incoming := bridge.ClassifyMessageSendStatus(msgStatus)
+	if incoming == "" {
 		return nil
 	}
+	rows, err := tx.Query(`
+		SELECT idempotency_key, status
+		FROM outgoing_send_keys
+		WHERE message_id = ?
+	`, messageID)
+	if err != nil {
+		return err
+	}
+	type keyStatus struct {
+		key    string
+		status string
+	}
+	var updates []keyStatus
+	for rows.Next() {
+		var key, curStatus string
+		if err := rows.Scan(&key, &curStatus); err != nil {
+			rows.Close()
+			return err
+		}
+		if next, changed := bridge.ResolveSendAttemptTransition(curStatus, incoming); changed {
+			updates = append(updates, keyStatus{key: key, status: next})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, u := range updates {
+		if _, err := tx.Exec(`
+			UPDATE outgoing_send_keys
+			SET status = ?, updated_at = MAX(?, updated_at)
+			WHERE idempotency_key = ?
+		`, u.status, nowMS, u.key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ReleaseOutgoingSendKey(key string) error {

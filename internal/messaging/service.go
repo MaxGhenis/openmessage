@@ -951,6 +951,7 @@ func (s *MessageService) ObserveTransportEcho(
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
+		Status:             echo.Status,
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
@@ -992,11 +993,17 @@ func (s *MessageService) ObserveTransportFailure(
 		return "", fmt.Errorf("%w: failure status is empty", ErrInvalidCommand)
 	}
 
+	transportRequestID := failure.TransportRequestID
+	if parent, ok := bridge.CaptionParentRequestID(transportRequestID); ok {
+		transportRequestID = parent
+	}
+
 	outcome, err := s.outbox.ReconcileFailure(ctx, sqlite.ReconcileFailureRequest{
-		AccountID:          failure.AccountID,
-		TransportRequestID: failure.TransportRequestID,
-		ResultRemoteID:     failure.RemoteMessageID,
-		Status:             failure.Status,
+		AccountID:            failure.AccountID,
+		RemoteConversationID: failure.RemoteConversationID,
+		TransportRequestID:   transportRequestID,
+		ResultRemoteID:       failure.RemoteMessageID,
+		Status:               failure.Status,
 	})
 	if err != nil {
 		return "", fmt.Errorf("observe transport failure: %w", err)

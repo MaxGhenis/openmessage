@@ -788,4 +788,61 @@ func TestObserveTransportFailureTransitionsConfirmedToRejected(t *testing.T) {
 	if after.State != OutboxRejected || after.ErrorCode != "OUTGOING_FAILED_GENERIC" {
 		t.Fatalf("after ObserveTransportFailure = %+v, want rejected / OUTGOING_FAILED_GENERIC", after)
 	}
+
+	// Stale OUTGOING_SENT must NOT repair rejected; OUTGOING_DELIVERED MUST repair rejected.
+	if _, err := service.ObserveTransportEcho(ctx, TransportEcho{
+		AccountID:          item.AccountID,
+		TransportRequestID: item.TransportRequestID,
+		RemoteMessageID:    "remote-accepted-1",
+		Status:             "OUTGOING_SENT",
+	}); err != nil {
+		t.Fatalf("ObserveTransportEcho(OUTGOING_SENT): %v", err)
+	}
+	if got := mustDelivery(t, service, sub.OutboxID); got.State != OutboxRejected {
+		t.Fatalf("stale OUTGOING_SENT repaired rejected: %+v, want rejected", got)
+	}
+	if _, err := service.ObserveTransportEcho(ctx, TransportEcho{
+		AccountID:          item.AccountID,
+		TransportRequestID: item.TransportRequestID,
+		RemoteMessageID:    "remote-accepted-1",
+		Status:             "OUTGOING_DELIVERED",
+	}); err != nil {
+		t.Fatalf("ObserveTransportEcho(OUTGOING_DELIVERED): %v", err)
+	}
+	if got := mustDelivery(t, service, sub.OutboxID); got.State != OutboxConfirmed {
+		t.Fatalf("OUTGOING_DELIVERED did not repair rejected: %+v, want confirmed", got)
+	}
+	// Delivery is final: a stale OUTGOING_FAILED_GENERIC after delivery must NOT reject.
+	if _, err := service.ObserveTransportFailure(ctx, TransportFailure{
+		AccountID:          item.AccountID,
+		TransportRequestID: item.TransportRequestID,
+		RemoteMessageID:    "remote-accepted-1",
+		Status:             "OUTGOING_FAILED_GENERIC",
+	}); err != nil {
+		t.Fatalf("ObserveTransportFailure after delivery: %v", err)
+	}
+	if got := mustDelivery(t, service, sub.OutboxID); got.State != OutboxConfirmed {
+		t.Fatalf("stale failure overrode delivered: %+v, want confirmed", got)
+	}
+
+	// Caption failure (<reqID>:caption) resolves the parent outbox item.
+	subCap := mustSendText(t, service, SendTextCommand{
+		CommonCommand: testCommonCommand("key-caption-fail"),
+		Body:          "caption parent",
+	})
+	if _, err := service.DispatchDue(ctx, 1); err != nil {
+		t.Fatalf("DispatchDue(caption): %v", err)
+	}
+	itemCap := mustOutboxItem(t, service, subCap.OutboxID)
+	if _, err := service.ObserveTransportFailure(ctx, TransportFailure{
+		AccountID:          itemCap.AccountID,
+		TransportRequestID: itemCap.TransportRequestID + bridge.CaptionRequestIDSuffix,
+		RemoteMessageID:    "remote-cap-fail",
+		Status:             "OUTGOING_FAILED_GENERIC",
+	}); err != nil {
+		t.Fatalf("ObserveTransportFailure(caption): %v", err)
+	}
+	if got := mustDelivery(t, service, subCap.OutboxID); got.State != OutboxRejected {
+		t.Fatalf("caption failure state = %+v, want rejected", got)
+	}
 }

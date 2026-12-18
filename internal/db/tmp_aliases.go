@@ -1074,6 +1074,11 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			if !aliasMatched && len(deletedIDs) == 0 && claimed {
 				res.RecordedEarlyAlias = true
 			}
+			if claimed {
+				if serr := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, nowMS); serr != nil {
+					return nil, serr
+				}
+			}
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -1116,6 +1121,11 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			res.DeletedPlaceholderIDs = deletedIDs
 			res.MatchedAlias = aliasMatched && claimed
 			res.RestoredPlaceholderID = restoredID
+			if claimed {
+				if serr := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, nowMS); serr != nil {
+					return nil, serr
+				}
+			}
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -1148,6 +1158,9 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 				res.MatchedFallback = true
 				res.DeletedPlaceholderIDs = []string{deletedID}
 			}
+		}
+		if serr := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, nowMS); serr != nil {
+			return nil, serr
 		}
 	}
 
