@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -919,13 +921,17 @@ func TestSearchMessages(t *testing.T) {
 	ts := newTestServer(t)
 
 	ts.store.UpsertConversation(&db.Conversation{
-		ConversationID: "c1",
-		Name:           "Nathan",
-		Participants:   `[{"name":"Nathan","number":"+12675550100"}]`,
-		LastMessageTS:  200,
-		SourcePlatform: "sms",
-		IsFavorite:     true,
+		ConversationID:   "c1",
+		Name:             "Nathan",
+		Participants:     `[{"name":"Nathan","number":"+12675550100"}]`,
+		LastMessageTS:    200,
+		SourcePlatform:   "sms",
+		IsFavorite:       true,
+		NotificationMode: db.NotificationModeMuted,
 	})
+	if err := ts.store.SetConversationTab("c1", "archive"); err != nil {
+		t.Fatal(err)
+	}
 	ts.store.UpsertMessage(&db.Message{
 		MessageID: "m1", ConversationID: "c1", Body: "lunch tomorrow?",
 		TimestampMS: 100,
@@ -945,8 +951,12 @@ func TestSearchMessages(t *testing.T) {
 		t.Fatalf("got status %d, want 200", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var results []SearchResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := json.Unmarshal(body, &results); err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 {
@@ -960,6 +970,12 @@ func TestSearchMessages(t *testing.T) {
 	}
 	if !results[0].IsFavorite {
 		t.Fatal("search result should include favorite state")
+	}
+	// The page reads these two by name.
+	for _, field := range []string{`"notification_mode":"muted"`, `"tab":"archive"`} {
+		if !strings.Contains(string(body), field) {
+			t.Fatalf("search result is missing %s: %s", field, body)
+		}
 	}
 }
 
@@ -2748,7 +2764,16 @@ func TestPWAStaticAssets(t *testing.T) {
 	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/manifest+json") {
 		t.Fatalf("manifest content-type = %q", got)
 	}
-
+	var manifest struct {
+		Icons []struct {
+			Src     string `json:"src"`
+			Sizes   string `json:"sizes"`
+			Purpose string `json:"purpose"`
+		} `json:"icons"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
 	resp2, err := http.Get(ts.server.URL + "/sw.js")
 	if err != nil {
 		t.Fatal(err)
@@ -2759,6 +2784,62 @@ func TestPWAStaticAssets(t *testing.T) {
 	}
 	if got := resp2.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/javascript") {
 		t.Fatalf("service worker content-type = %q", got)
+	}
+	worker, err := io.ReadAll(resp2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Icons are cached for a year, so a changed icon needs a new URL, and the
+	// service worker must cache the same URL the manifest names.
+	found := map[string]bool{}
+	for _, icon := range manifest.Icons {
+		maskable := false
+		for _, purpose := range strings.Fields(icon.Purpose) {
+			maskable = maskable || purpose == "maskable"
+		}
+		found[fmt.Sprintf("%s maskable=%t", icon.Sizes, maskable)] = true
+		if !strings.Contains(icon.Src, "?v=") {
+			t.Fatalf("icon %q has no version in its URL", icon.Src)
+		}
+		if !strings.Contains(string(worker), "'"+icon.Src+"'") {
+			t.Fatalf("service worker does not cache icon %q", icon.Src)
+		}
+		iconResp, err := http.Get(ts.server.URL + icon.Src)
+		if err != nil {
+			t.Fatalf("fetch icon %q: %v", icon.Src, err)
+		}
+		img, decodeErr := png.Decode(iconResp.Body)
+		iconResp.Body.Close()
+		if iconResp.StatusCode != http.StatusOK {
+			t.Fatalf("icon %q status = %d, want 200", icon.Src, iconResp.StatusCode)
+		}
+		if got := iconResp.Header.Get("Content-Type"); !strings.HasPrefix(got, "image/png") {
+			t.Fatalf("icon %q content-type = %q", icon.Src, got)
+		}
+		if decodeErr != nil {
+			t.Fatalf("decode icon %q: %v", icon.Src, decodeErr)
+		}
+		b := img.Bounds()
+		if got := fmt.Sprintf("%dx%d", b.Dx(), b.Dy()); got != icon.Sizes {
+			t.Fatalf("icon %q is %s, manifest says %s", icon.Src, got, icon.Sizes)
+		}
+		// A maskable icon is opaque to its edges. A standard icon may have
+		// see-through corners, but is opaque inside the circle that fits it.
+		center := float64(b.Dx()-1) / 2
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				inside := math.Hypot(float64(x-b.Min.X)-center, float64(y-b.Min.Y)-center) <= float64(b.Dx())/2
+				if _, _, _, a := img.At(x, y).RGBA(); a != 0xffff && (maskable || inside) {
+					t.Fatalf("icon %q (purpose %q) is see-through at %d,%d", icon.Src, icon.Purpose, x, y)
+				}
+			}
+		}
+	}
+	for _, want := range []string{"192x192 maskable=false", "512x512 maskable=false", "512x512 maskable=true"} {
+		if !found[want] {
+			t.Fatalf("manifest has no %s icon", want)
+		}
 	}
 }
 

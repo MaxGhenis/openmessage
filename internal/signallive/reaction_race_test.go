@@ -56,7 +56,7 @@ func receiveReaction(t *testing.T, bridge *Bridge, from, emoji string, remove bo
 		TargetAuthor:        "+15551234567",
 		TargetSentTimestamp: 1700000000123,
 		IsRemove:            remove,
-	}, from, reactionRaceAccount)
+	}, from, reactionRaceAccount, 0)
 	if err != nil {
 		t.Errorf("reaction from %s: %v", from, err)
 	}

@@ -3,6 +3,7 @@ package signallive
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -175,11 +176,12 @@ func configureSignalCancel(cmd *exec.Cmd) {
 }
 
 type Callbacks struct {
-	OnConversationsChange func()
-	OnIncomingMessage     func(*db.Message)
-	OnMessagesChange      func(string)
-	OnStatusChange        func()
-	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
+	OnConversationsChange  func()
+	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnMessagesChange       func(string)
+	OnStatusChange         func()
+	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
 }
 
 // PollerFailureKind is the transport-local terminal classification emitted by
@@ -487,16 +489,17 @@ type signalReceiveResult struct {
 }
 
 type signalEnvelope struct {
-	Source          string               `json:"source"`
-	SourceName      string               `json:"sourceName"`
-	SourceNumber    string               `json:"sourceNumber"`
-	SourceUUID      string               `json:"sourceUuid"`
-	SourceServiceID string               `json:"sourceServiceId"`
-	Timestamp       int64                `json:"timestamp"`
-	DataMessage     *signalDataMessage   `json:"dataMessage"`
-	EditMessage     *signalEditMessage   `json:"editMessage"`
-	SyncMessage     *signalSyncMessage   `json:"syncMessage"`
-	TypingMessage   *signalTypingMessage `json:"typingMessage"`
+	Source                  string               `json:"source"`
+	SourceName              string               `json:"sourceName"`
+	SourceNumber            string               `json:"sourceNumber"`
+	SourceUUID              string               `json:"sourceUuid"`
+	SourceServiceID         string               `json:"sourceServiceId"`
+	Timestamp               int64                `json:"timestamp"`
+	ServerReceivedTimestamp int64                `json:"serverReceivedTimestamp"`
+	DataMessage             *signalDataMessage   `json:"dataMessage"`
+	EditMessage             *signalEditMessage   `json:"editMessage"`
+	SyncMessage             *signalSyncMessage   `json:"syncMessage"`
+	TypingMessage           *signalTypingMessage `json:"typingMessage"`
 }
 
 type signalSyncMessage struct {
@@ -1173,7 +1176,10 @@ func (b *Bridge) callDaemon(timeout time.Duration, method string, params map[str
 }
 
 func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
-	daemon := b.activeDaemon()
+	return b.callDaemonContextWithDaemon(parent, b.activeDaemon(), timeout, method, params)
+}
+
+func (b *Bridge) callDaemonContextWithDaemon(parent context.Context, daemon SignalDaemon, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
 	if daemon == nil {
 		return nil, nil, errSignalDaemonNotRunning, false
 	}
@@ -1195,7 +1201,15 @@ func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration
 }
 
 func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
-	_, errData, err, _ := b.callDaemon(sendTimeout, method, params)
+	return b.callDaemonCommandContext(context.Background(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContext(ctx context.Context, op, method string, params map[string]any) error {
+	return b.callDaemonCommandContextWithDaemon(ctx, b.activeDaemon(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContextWithDaemon(ctx context.Context, daemon SignalDaemon, op, method string, params map[string]any) error {
+	_, errData, err, _ := b.callDaemonContextWithDaemon(ctx, daemon, sendTimeout, method, params)
 	if err == nil {
 		return nil
 	}
@@ -1289,7 +1303,8 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		onMessages = b.callbacks.OnMessagesChange
 		onConversations = b.callbacks.OnConversationsChange
 	}
-	return store.EditPlatformMessage(db.PlatformEditParams{
+	var editedMS int64
+	edited, err := store.EditPlatformMessage(db.PlatformEditParams{
 		ConversationID:        conversationID,
 		TargetMessageID:       targetMessageID,
 		NewBody:               newBody,
@@ -1311,12 +1326,22 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			return strconv.FormatInt(targetTS, 10), true
 		},
 		SendEdit: func(target *db.Message, remoteID, body string) error {
-			_, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			ms, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			editedMS = ms
 			return err
 		},
 		OnMessagesChange:      onMessages,
 		OnConversationsChange: onConversations,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// A later edit on the phone names this one by Signal's time for it. If that
+	// can't be stored, the later edit looks for a nearby message, as before.
+	if err := store.AddSignalEditTime(edited.MessageID, editedMS); err != nil {
+		b.logger.Warn().Err(err).Str("message_id", edited.MessageID).Msg("Failed to store the time of a Signal edit")
+	}
+	return edited, nil
 }
 
 func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
@@ -1687,7 +1712,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 
-	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+	changed, err := b.store.UpdateMessageReactionsWithServerTS(target.MessageID, now().UnixMilli(), func(stored string) (string, bool, error) {
 		return updateStoredReactions(stored, account, signalReactionStoreEmoji(emoji, action))
 	})
 	if err != nil {
@@ -2478,6 +2503,16 @@ func (b *Bridge) processReceiveLineWithFailures(
 	allowRecovery bool,
 	failures attachmentDownloadFailures,
 ) (bool, error) {
+	return b.processReceiveLineWithOptions(account, rawLine, allowRecovery, failures, nil)
+}
+
+func (b *Bridge) processReceiveLineWithOptions(
+	account string,
+	rawLine []byte,
+	allowRecovery bool,
+	failures attachmentDownloadFailures,
+	liveDaemon SignalDaemon,
+) (bool, error) {
 	line := bytes.TrimSpace(rawLine)
 	if len(line) == 0 {
 		return true, nil
@@ -2530,7 +2565,7 @@ func (b *Bridge) processReceiveLineWithFailures(
 		}
 	}
 	if env.DataMessage != nil {
-		if err := b.handleDataMessage(payloadAccount, &env); err != nil {
+		if err := b.handleDataMessageWithDaemon(payloadAccount, &env, liveDaemon); err != nil {
 			if allowRecovery {
 				b.recordReceiveRecoveryIssue(payloadAccount, line, "handle_data_message_failed", err)
 			}
@@ -2650,6 +2685,11 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 		var record signalReceiveRecoveryRecord
 		if err := json.Unmarshal(recordLine, &record); err != nil {
 			remaining = append(remaining, append([]byte(nil), recordLine...))
+			continue
+		}
+		if strings.TrimSpace(record.Raw) == "{" {
+			// Versions that ran `signal-cli receive` queued stray braces from
+			// its output. They hold no message, so replay can't resolve them.
 			continue
 		}
 		rejectBefore := b.ingressRejected.Load()
@@ -2824,6 +2864,10 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 }
 
 func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
+	return b.handleDataMessageWithDaemon(account, env, nil)
+}
+
+func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope, liveDaemon SignalDaemon) error {
 	if env == nil || env.DataMessage == nil {
 		return nil
 	}
@@ -2844,7 +2888,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 
 	conversationID := signalConversationID(source, groupID)
 	if env.DataMessage.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account)
+		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account, env.ServerReceivedTimestamp)
 	}
 
 	isFromMe := source != "" && addressesMatch(source, account)
@@ -2920,10 +2964,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
-	if len(env.DataMessage.Attachments) > 0 {
-		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
-		msg.MediaID = encodeSignalAttachmentRef(env.DataMessage.Attachments[0].ID)
-	}
+	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
@@ -2936,6 +2977,17 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
+		timestamp > 0 && source != "" && !bridge.IsReadReceiptPlaceholderBody(msg.Body) {
+		b.callbacks.OnReadReceiptCandidate(bridge.ReadReceiptCandidate{
+			Platform:             "signal",
+			RemoteConversationID: conversationID,
+			RemoteMessageID:      sourceID,
+			SenderID:             source,
+			TimestampMS:          timestamp,
+			Client:               liveDaemon,
+		})
+	}
 	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
@@ -2973,7 +3025,8 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account)
+	editedMS := cmp.Or(env.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editedMS, source, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3016,7 +3069,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 
 	conversationID := signalConversationID(target, groupID)
 	if sent.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveContactAddress(account), account)
+		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveContactAddress(account), account, env.ServerReceivedTimestamp)
 	}
 
 	timestamp := sent.Timestamp
@@ -3096,18 +3149,15 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		SourcePlatform: "signal",
 		SourceID:       strings.TrimPrefix(messageID, "signal:"),
 	}
-	if len(sent.Attachments) > 0 {
-		if existingMsg != nil {
-			b.cleanupLocalSignalAttachment(existingMsg.MediaID)
-		}
-		msg.MimeType = strings.TrimSpace(sent.Attachments[0].ContentType)
-		msg.MediaID = encodeSignalAttachmentRef(sent.Attachments[0].ID)
-	}
+	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
+	}
+	if len(sent.Attachments) > 0 {
+		b.cleanupReplacedSignalAttachment(existingMsg)
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
@@ -3147,7 +3197,11 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	if sent.EditMessage.DataMessage == nil {
+		return nil
+	}
+	editedMS := cmp.Or(sent.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3206,11 +3260,11 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversation(convo)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedMS int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	targetMessage, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor))
+	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), true)
 	if err != nil {
 		return err
 	}
@@ -3228,7 +3282,10 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
 		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
 	}
-	if err := b.store.UpsertMessage(&updated); err != nil {
+	// The next edit names the message by this time. A guess at the nearest
+	// message doesn't keep it: the message the edit names may not be stored yet.
+	err = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)
+	if err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3353,7 +3410,7 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	}
 }
 
-func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string) error {
+func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string, serverReceivedTS int64) error {
 	if reaction == nil || b == nil || b.store == nil {
 		return nil
 	}
@@ -3369,7 +3426,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	changed, err := b.store.UpdateMessageReactions(targetMessage.MessageID, func(stored string) (string, bool, error) {
+	changed, err := b.store.UpdateMessageReactionsWithServerTS(targetMessage.MessageID, serverReceivedTS, func(stored string) (string, bool, error) {
 		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
 	})
 	if err != nil || !changed {
@@ -3381,32 +3438,58 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	return nil
 }
 
+// findReactionTarget doesn't use edit times. A reaction can arrive before the
+// edit it names and go to the author's nearest message; its removal, after the
+// edit, would then go to the edited message and leave the reaction behind.
 func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReaction, account string) (*db.Message, error) {
 	targetTimestamp := signalReactionTargetTimestamp(reaction)
 	if reaction == nil || targetTimestamp == 0 {
 		return nil, nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	return b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor)
+	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)
+	return target, err
 }
 
-func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string) (*db.Message, error) {
+// signalTargetMatch says how findTimestampTarget found a message.
+type signalTargetMatch int
+
+const (
+	signalTargetSent   signalTargetMatch = iota // sent at the named time
+	signalTargetEdited                          // edited at the named time
+	signalTargetNearby                          // the author's nearest message, a guess
+)
+
+// findTimestampTarget returns the message that an edit or a reaction names by
+// targetTimestamp: the author's message sent then, else, with useEditTimes, the
+// author's message edited then, else the author's nearest message. A payload
+// that names no author can't use edit times, which could be anyone's in a group.
+func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
-		return nil, nil
+		return nil, signalTargetNearby, nil
 	}
 	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
 	if err != nil {
-		return nil, err
+		return nil, signalTargetNearby, err
 	}
 	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
-		return target, nil
+		return target, signalTargetSent, nil
+	}
+	if useEditTimes && targetAuthor != "" {
+		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
+		if err != nil {
+			return nil, signalTargetNearby, err
+		}
+		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp); target != nil {
+			return target, signalTargetEdited, nil
+		}
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
 	if err != nil {
-		return nil, err
+		return nil, signalTargetNearby, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), nil
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), signalTargetNearby, nil
 }
 
 func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {
@@ -4091,26 +4174,24 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if b == nil || b.store == nil {
 		return nil
 	}
-	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
-	if err != nil {
-		return nil
-	}
 	// Exact identity first: web-sent media rows persist the transport timestamp
 	// as their MessageID ("signal:<ts>"), and a SentMessage sync transcript
 	// carries that same sender timestamp — a deterministic match, stronger than
 	// the body+drift heuristic below and immune to caption/placeholder drift.
 	// Without this, every web-sent media message duplicates on history sync.
+	// It's looked up directly, so a transcript replayed after newer messages
+	// still finds its message and the photo kept for it.
 	timestampID := "signal:" + strconv.FormatInt(timestamp, 10)
-	for _, msg := range msgs {
-		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
-			continue
-		}
-		if msg.MessageID == timestampID {
-			return msg
-		}
+	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
+		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" {
+		return exact
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
+		return nil
+	}
+	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
+	if err != nil {
 		return nil
 	}
 	var nearestDriftMS int64 = -1
@@ -4471,6 +4552,44 @@ func signalAttachmentPlaceholder(attachments []signalAttachment) string {
 
 const signalAttachmentPrefix = "signalatt:"
 const signalLocalAttachmentPrefix = "signallocal:"
+
+// setSignalAttachment points msg at the first attachment. signal-cli downloads
+// an attachment once, while receiving it. If its file is missing, or shorter
+// than Signal says, a copy that the stored message already names, other than
+// one of signal-cli's own, stays in use while that copy's file is there.
+// Without a size from Signal, a file that isn't empty counts, as before.
+func (b *Bridge) setSignalAttachment(msg, stored *db.Message, attachments []signalAttachment) {
+	if len(attachments) == 0 {
+		return
+	}
+	want := int64(1)
+	if size := attachments[0].Size; size != nil && *size > 0 {
+		want = *size
+	}
+	if stored != nil && !strings.HasPrefix(stored.MediaID, signalAttachmentPrefix) &&
+		!signalAttachmentHas(b.configDir, attachments[0].ID, want) && signalMediaFileThere(stored.MediaID) {
+		msg.MimeType, msg.MediaID = stored.MimeType, stored.MediaID
+		return
+	}
+	msg.MimeType = strings.TrimSpace(attachments[0].ContentType)
+	msg.MediaID = encodeSignalAttachmentRef(attachments[0].ID)
+}
+
+// signalMediaFileThere says whether a stored reference may still have its
+// file. A local file that is missing, empty or not a regular file counts as
+// gone, as does no reference. Other references, and a file that can't be
+// checked, are kept, as before.
+func signalMediaFileThere(mediaID string) bool {
+	if strings.TrimSpace(mediaID) == "" {
+		return false
+	}
+	path, err := decodeSignalLocalAttachmentRef(mediaID)
+	if err != nil {
+		return true
+	}
+	info, err := os.Stat(path)
+	return !os.IsNotExist(err) && (err != nil || (info.Mode().IsRegular() && info.Size() > 0))
+}
 
 func encodeSignalAttachmentRef(id string) string {
 	id = strings.TrimSpace(id)
@@ -4836,6 +4955,18 @@ func removeStagedSignalAttachment(path string) {
 		return
 	}
 	_ = os.Remove(path)
+}
+
+// cleanupReplacedSignalAttachment removes the copy kept from a send once the
+// saved message names another file. It reads the message back, so a save that
+// didn't happen keeps the copy.
+func (b *Bridge) cleanupReplacedSignalAttachment(previous *db.Message) {
+	if b == nil || b.store == nil || previous == nil || previous.MediaID == "" {
+		return
+	}
+	if stored, err := b.store.GetMessageByID(previous.MessageID); err == nil && stored != nil && stored.MediaID != previous.MediaID {
+		b.cleanupLocalSignalAttachment(previous.MediaID)
+	}
 }
 
 // cleanupLocalSignalAttachment removes the retained copy of a legacy web

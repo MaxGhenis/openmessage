@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
@@ -533,24 +534,7 @@ func canonicalGoogleSeedParticipant(raw string, allowShortCode bool) (string, bo
 }
 
 func canonicalE164Phone(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 func firstNonEmpty(values ...string) string {

@@ -2,11 +2,65 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>OpenMessage</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#09111c">
+<script>
+(function initThemeMode() {
+  const key = 'openmessage:theme';
+  const root = document.documentElement;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  const lightScheme = window.matchMedia('(prefers-color-scheme: light)');
+  const systemTheme = () => lightScheme.matches ? 'light' : 'dark';
+  const savedChoice = () => {
+    try {
+      const value = localStorage.getItem(key);
+      return value === 'light' || value === 'dark' ? value : '';
+    } catch { return ''; }
+  };
+  let choice = savedChoice();
+
+  function applyTheme() {
+    if (choice) root.dataset.theme = choice;
+    else root.removeAttribute('data-theme');
+    const dark = (choice || systemTheme()) === 'dark';
+    meta.content = dark ? '#09111c' : '#f7f9fc';
+    const button = document.getElementById('theme-toggle-btn');
+    if (!button) return;
+    const label = dark ? 'Dark mode on (switch to light mode)' : 'Dark mode off (switch to dark mode)';
+    button.setAttribute('aria-pressed', String(dark));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  }
+
+  // Apply the saved choice before the body can paint.
+  applyTheme();
+  lightScheme.addEventListener?.('change', () => {
+    if (!choice) applyTheme();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== key && event.key !== null) return;
+    // Read it again: a late event must not undo a newer choice.
+    choice = savedChoice();
+    applyTheme();
+  });
+  document.addEventListener('DOMContentLoaded', applyTheme);
+  // On the document, so the button works before the page has finished loading.
+  document.addEventListener('click', event => {
+    if (!event.target.closest?.('#theme-toggle-btn')) return;
+    const system = systemTheme();
+    const next = (choice || system) === 'dark' ? 'light' : 'dark';
+    choice = next === system ? '' : next;
+    applyTheme();
+    try {
+      if (choice) localStorage.setItem(key, choice);
+      else localStorage.removeItem(key);
+    } catch {}
+  });
+})();
+</script>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="OpenMessage">
@@ -27,6 +81,8 @@
   --accent-strong: #84a2ff;
   --accent-dim: rgba(92, 124, 255, 0.16);
   --accent-glow: rgba(92, 124, 255, 0.08);
+  --good-text: #8fddb1;
+  --bad-text: #ff9b8c;
   --cream: #edf2fb;
   --cream-soft: rgba(237, 242, 251, 0.06);
   --sent-bg: rgba(92, 124, 255, 0.16);
@@ -208,16 +264,16 @@ html, body {
 .auth-body { padding: 4px 20px 20px; display: flex; flex-direction: column; gap: 12px; font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
 .auth-body code { font-size: 12px; padding: 1px 5px; border-radius: 6px; background: var(--bg-hover); color: var(--text-primary); }
 .auth-form { display: flex; gap: 8px; }
-.auth-form input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
-.auth-error { color: #ff6b6b; margin: 0; }
+.auth-form input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--text-secondary); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
+.auth-error { color: var(--bad-text); margin: 0; }
 
 .wa-panel {
   width: min(680px, calc(100vw - 56px));
   max-height: calc(100vh - 56px);
   display: flex;
   flex-direction: column;
-  background: rgba(9, 17, 28, 0.96);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--panel-strong);
+  border: 1px solid var(--border);
   border-radius: 20px;
   box-shadow: 0 28px 72px rgba(0, 0, 0, 0.38);
   overflow: hidden;
@@ -344,7 +400,7 @@ html, body {
 .new-msg-go:disabled { opacity: 0.4; cursor: default; }
 .new-msg-error {
   font-size: 13px;
-  color: #dc503c;
+  color: var(--bad-text);
   margin-top: 8px;
   display: none;
 }
@@ -404,7 +460,7 @@ html, body {
   font-size: 10px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .platforms-intro p {
@@ -425,10 +481,8 @@ html, body {
   gap: 10px;
   padding: 16px;
   border-radius: 18px;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.02)),
-    rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  background: var(--cream-soft);
 }
 
 .wa-section-head {
@@ -465,19 +519,19 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  background: var(--cream-soft);
   color: var(--text-secondary);
 }
 
 .platform-logo--google {
-  background: rgba(61, 110, 240, 0.14);
-  color: #9db7ff;
+  background: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 .platform-logo--whatsapp {
   background: rgba(54, 151, 101, 0.14);
-  color: #8fddb1;
+  color: var(--good-text);
 }
 
 .platform-logo--signal {
@@ -486,8 +540,8 @@ html, body {
   padding: 0 10px;
   font-size: 10px;
   letter-spacing: 0.06em;
-  background: rgba(86, 147, 255, 0.16);
-  color: #a8cbff;
+  background: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 .platform-card-copy {
@@ -506,7 +560,7 @@ html, body {
 
 .platform-card-meta {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.4;
 }
 
@@ -529,12 +583,12 @@ html, body {
 
 .wa-state-pill.connected {
   background: rgba(54, 151, 101, 0.14);
-  color: #1d7a52;
+  color: var(--good-text);
 }
 
 .wa-state-pill.error {
   background: rgba(220, 80, 60, 0.12);
-  color: #b34d3e;
+  color: var(--bad-text);
 }
 
 .wa-helper {
@@ -554,7 +608,7 @@ html, body {
   padding: 16px;
   border-radius: 16px;
   border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--cream-soft);
 }
 
 .wa-qr-card.active {
@@ -573,7 +627,7 @@ html, body {
 .wa-qr-caption {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   text-align: center;
 }
 
@@ -651,7 +705,7 @@ html, body {
   min-width: 160px;
   padding: 10px 12px;
   border-radius: 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--text-secondary);
   background: rgba(255, 255, 255, 0.02);
   color: var(--text-primary);
   font: inherit;
@@ -711,7 +765,7 @@ html, body {
 .platforms-support {
   margin-top: 2px;
   padding: 14px 16px 0;
-  border-top: 1px solid rgba(148, 163, 184, 0.12);
+  border-top: 1px solid var(--border);
 }
 
 .platforms-support .wa-actions-row {
@@ -734,7 +788,7 @@ html, body {
 .platforms-support-head span {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .search-box {
@@ -1265,7 +1319,8 @@ html, body {
 }
 
 .msg {
-  max-width: 520px;
+  max-width: min(520px, 100%);
+  min-width: 0;
   padding: 10px 16px;
   border-radius: var(--radius-lg);
   font-size: 14.5px;
@@ -1301,7 +1356,7 @@ html, body {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  max-width: 560px;
+  max-width: min(560px, 100%);
   animation: msgIn 0.25s ease-out;
 }
 
@@ -1471,6 +1526,7 @@ html, body {
 .msg-document-preview .msg-pdf-preview {
   display: block;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   border: 0;
   background: var(--bg-surface);
@@ -1481,6 +1537,7 @@ html, body {
   align-items: center;
   justify-content: center;
   width: min(320px, 68vw);
+  max-width: 100%;
   height: 220px;
   padding: 16px;
   color: var(--text-muted);
@@ -1495,6 +1552,7 @@ html, body {
   align-items: center;
   gap: 10px;
   width: min(320px, 68vw);
+  max-width: 100%;
   padding: 10px 12px;
   margin: 4px 0;
   border: 1px solid var(--border);
@@ -1521,6 +1579,12 @@ html, body {
 .msg-attachment-unavailable .msg-attachment-icon {
   background: var(--bg-hover);
   color: var(--text-muted);
+}
+
+/* The explanation is a sentence the reader needs whole, so it wraps inside
+   the card instead of ending in an ellipsis like a file's details. */
+.msg-attachment-unavailable .msg-attachment-meta {
+  white-space: normal;
 }
 
 .msg-attachment-card:hover {
@@ -1550,6 +1614,7 @@ html, body {
 
 .msg-attachment-title,
 .msg-attachment-meta {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1672,6 +1737,10 @@ html, body {
 .msg-media-load-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.msg-media > .msg-media-load-btn {
+  margin-top: 6px;
 }
 
 .msg-media-loading:not(.is-deferred) .msg-media-load-btn,
@@ -1839,6 +1908,39 @@ html, body {
 }
 
 .msg-image-fullscreen .fullscreen-zoom-controls button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.msg-image-fullscreen .fullscreen-prev,
+.msg-image-fullscreen .fullscreen-next {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  margin-top: -22px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 28px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.msg-image-fullscreen .fullscreen-prev { left: 16px; }
+.msg-image-fullscreen .fullscreen-next { right: 16px; }
+
+.msg-image-fullscreen .fullscreen-prev:focus-visible,
+.msg-image-fullscreen .fullscreen-next:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Not disabled, so the button keeps focus at either end. */
+.msg-image-fullscreen .fullscreen-prev[aria-disabled="true"],
+.msg-image-fullscreen .fullscreen-next[aria-disabled="true"] {
   opacity: 0.35;
   cursor: default;
 }
@@ -2117,8 +2219,12 @@ html, body {
   background: rgba(232, 164, 74, 0.14);
 }
 
+/* A quote keeps its sender to one line; only the quoted text wraps. */
 .msg-reply-preview .reply-author {
   display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--accent);
@@ -2131,9 +2237,9 @@ html, body {
 
 .msg-reply-preview .reply-body {
   display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--text-muted);
   font-size: 12px;
 }
@@ -2711,7 +2817,7 @@ body::after {
 }
 
 .msg {
-  max-width: 580px;
+  max-width: min(580px, 100%);
   padding: 12px 16px;
   border-radius: 24px;
   box-shadow: 0 16px 32px rgba(4, 6, 10, 0.16);
@@ -2728,7 +2834,7 @@ body::after {
 }
 
 .msg-row {
-  max-width: 620px;
+  max-width: min(620px, 100%);
   gap: 10px;
 }
 
@@ -2971,20 +3077,24 @@ body::after {
   }
 }
 
-/* ─── Light Mode ─── */
+/* ─── Light Mode (system preference unless overridden by data-theme, or explicit data-theme="light") ─── */
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:where(:not([data-theme="dark"])) {
     --bg-deep: #edf2f8;
     --bg-surface: #f7f9fc;
     --bg-elevated: #ffffff;
+    --bg-tertiary: #e6edf7;
     --bg-hover: #eef3fb;
     --text-primary: #111827;
     --text-secondary: #556274;
     --text-muted: #8a94a5;
+    --media-placeholder-text: var(--text-secondary);
     --accent: #315cff;
     --accent-strong: #1841c9;
     --accent-dim: rgba(49, 92, 255, 0.1);
     --accent-glow: rgba(49, 92, 255, 0.05);
+    --good-text: #17663f;
+    --bad-text: #a83f30;
     --cream: #111827;
     --cream-soft: rgba(17, 24, 39, 0.04);
     --sent-bg: #e9efff;
@@ -3003,172 +3113,151 @@ body::after {
     --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
   }
 
-  .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
+  :where(html:not([data-theme="dark"])) .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
 
-  .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
-  .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
-  .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
-  .msg-status.status-read { color: var(--accent); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
+  :where(html:not([data-theme="dark"])) .msg-status.status-read { color: var(--accent); }
 
   /* Scrollbar thumbs */
-  .conversation-list::-webkit-scrollbar-thumb {
+  :where(html:not([data-theme="dark"])) .conversation-list::-webkit-scrollbar-thumb {
     background: rgba(26, 24, 22, 0.2);
   }
 
-  .messages-area::-webkit-scrollbar-thumb {
+  :where(html:not([data-theme="dark"])) .messages-area::-webkit-scrollbar-thumb {
     background: rgba(26, 24, 22, 0.15);
   }
 
-  /* Sent message border override (hard-coded in dark mode) */
-  .msg.sent {
-    border-color: rgba(212, 146, 46, 0.2);
-  }
-
-  /* Sent message time color */
-  .msg.sent .msg-time {
-    color: rgba(26, 24, 22, 0.4);
-  }
-
   /* Send button icon color */
-  .send-btn svg {
+  :where(html:not([data-theme="dark"])) .send-btn svg {
     color: #ffffff;
   }
 
   /* Fullscreen overlay slightly lighter backdrop */
-  .msg-image-fullscreen {
+  :where(html:not([data-theme="dark"])) .msg-image-fullscreen {
     background: rgba(0, 0, 0, 0.75);
   }
 
   /* Reaction pill background uses a light surface */
-  .reaction-pill {
+  :where(html:not([data-theme="dark"])) .reaction-pill {
     background: var(--bg-surface);
     box-shadow: 0 1px 3px rgba(0,0,0,0.06);
   }
 
-  .emoji-full-panel .emoji-search input {
+  :where(html:not([data-theme="dark"])) .emoji-full-panel .emoji-search input {
     border-color: rgba(15, 23, 42, 0.46);
   }
 
   /* Disconnection banner: soften red tones for light mode */
-  .connection-banner.disconnected {
+  :where(html:not([data-theme="dark"])) .connection-banner.disconnected {
     background: rgba(220, 80, 60, 0.08);
     border-color: rgba(220, 80, 60, 0.2);
   }
 
   /* Reply preview: use dark-based tints for light mode */
-  .msg-reply-preview {
+  :where(html:not([data-theme="dark"])) .msg-reply-preview {
     background: rgba(0, 0, 0, 0.04);
   }
 
-  .msg-reply-preview:hover {
+  :where(html:not([data-theme="dark"])) .msg-reply-preview:hover {
     background: rgba(0, 0, 0, 0.07);
   }
 
-  .msg.sent .msg-reply-preview {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-reply-preview {
     background: rgba(212, 146, 46, 0.1);
   }
 
-  .msg.sent .msg-reply-preview:hover {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-reply-preview:hover {
     background: rgba(212, 146, 46, 0.16);
   }
+}
 
-  body {
-    background:
-      radial-gradient(circle at top left, rgba(207, 113, 64, 0.12), transparent 26%),
-      linear-gradient(145deg, var(--shell-1) 0%, var(--shell-2) 48%, var(--shell-3) 100%);
-  }
+:root:where([data-theme="light"]) {
+  --bg-deep: #edf2f8;
+  --bg-surface: #f7f9fc;
+  --bg-elevated: #ffffff;
+  --bg-tertiary: #e6edf7;
+  --bg-hover: #eef3fb;
+  --text-primary: #111827;
+  --text-secondary: #556274;
+  --text-muted: #8a94a5;
+  --media-placeholder-text: var(--text-secondary);
+  --accent: #315cff;
+  --accent-strong: #1841c9;
+  --accent-dim: rgba(49, 92, 255, 0.1);
+  --accent-glow: rgba(49, 92, 255, 0.05);
+  --good-text: #17663f;
+  --bad-text: #a83f30;
+  --cream: #111827;
+  --cream-soft: rgba(17, 24, 39, 0.04);
+  --sent-bg: #e9efff;
+  --received-bg: #ffffff;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-accent: rgba(49, 92, 255, 0.18);
+  --panel-glass: rgba(248, 250, 253, 0.96);
+  --panel-strong: rgba(255, 255, 255, 0.98);
+  --shell-1: #e9eef5;
+  --shell-2: #dbe4ef;
+  --shell-3: #f7f9fc;
+  --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
+  --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
+  color-scheme: light;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.50);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
+}
 
-  body::after {
-    background-image: linear-gradient(rgba(26,24,22,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(26,24,22,0.03) 1px, transparent 1px);
-    opacity: 0.3;
-  }
+:where(html[data-theme="light"]) .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
 
-  .app {
-    background: rgba(255, 249, 242, 0.62);
-    border-color: rgba(26, 24, 22, 0.08);
-    box-shadow:
-      0 28px 80px rgba(75, 56, 34, 0.12),
-      inset 0 1px 0 rgba(255, 255, 255, 0.7),
-      0 0 0 1px rgba(255, 255, 255, 0.4);
-  }
+:where(html[data-theme="light"]) .msg-status.status-sending { color: rgba(26, 24, 22, 0.35); }
+:where(html[data-theme="light"]) .msg-status.status-sent { color: rgba(26, 24, 22, 0.35); }
+:where(html[data-theme="light"]) .msg-status.status-delivered { color: rgba(26, 24, 22, 0.5); }
+:where(html[data-theme="light"]) .msg-status.status-read { color: var(--accent); }
 
-  .sidebar {
-    background: linear-gradient(180deg, rgba(255,255,255,0.96) 0%, rgba(248,241,232,0.96) 100%);
-    border-right-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .conversation-list::-webkit-scrollbar-thumb {
+  background: rgba(26, 24, 22, 0.2);
+}
 
-  .sidebar::after {
-    background: linear-gradient(180deg, rgba(207, 113, 64, 0.06), transparent 18%, transparent 100%);
-  }
+:where(html[data-theme="light"]) .messages-area::-webkit-scrollbar-thumb {
+  background: rgba(26, 24, 22, 0.15);
+}
 
-  .search-box input,
-  .chat-header,
-  .compose-bar,
-  .reply-indicator,
-  .attach-preview {
-    background: rgba(255,255,255,0.72);
-    border-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .send-btn svg {
+  color: #ffffff;
+}
 
-  .convo-item {
-    background: transparent;
-    border-color: transparent;
-  }
+:where(html[data-theme="light"]) .msg-image-fullscreen {
+  background: rgba(0, 0, 0, 0.75);
+}
 
-  .convo-item:hover {
-    background: rgba(255,255,255,0.72);
-  }
+:where(html[data-theme="light"]) .reaction-pill {
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+}
 
-  .convo-item.active {
-    background: rgba(207, 113, 64, 0.12);
-    border-color: rgba(207, 113, 64, 0.18);
-  }
+:where(html[data-theme="light"]) .emoji-full-panel .emoji-search input {
+  border-color: rgba(15, 23, 42, 0.46);
+}
 
-  .chat-pane {
-    background: linear-gradient(180deg, rgba(250,247,241,0.98) 0%, rgba(243,237,229,0.98) 100%);
-  }
+:where(html[data-theme="light"]) .connection-banner.disconnected {
+  background: rgba(220, 80, 60, 0.08);
+  border-color: rgba(220, 80, 60, 0.2);
+}
 
-  .messages-area {
-    background: linear-gradient(180deg, rgba(255,255,255,0.55), transparent 18%);
-  }
+:where(html[data-theme="light"]) .msg-reply-preview {
+  background: rgba(0, 0, 0, 0.04);
+}
 
-  .msg.sent {
-    background: linear-gradient(145deg, rgba(253, 234, 214, 0.96), rgba(248, 216, 191, 0.98));
-    border-color: rgba(212, 146, 46, 0.24);
-    color: var(--text-primary);
-  }
+:where(html[data-theme="light"]) .msg-reply-preview:hover {
+  background: rgba(0, 0, 0, 0.07);
+}
 
-  .msg.received {
-    background: linear-gradient(180deg, rgba(255,255,255,0.98), rgba(247,242,236,0.98));
-    border-color: rgba(26, 24, 22, 0.08);
-  }
+:where(html[data-theme="light"]) .msg.sent .msg-reply-preview {
+  background: rgba(212, 146, 46, 0.1);
+}
 
-  .draft-banner {
-    background: rgba(255, 243, 233, 0.96);
-    border-color: rgba(207, 113, 64, 0.18);
-    box-shadow: 0 18px 34px rgba(109, 78, 46, 0.08);
-  }
-
-  .draft-banner textarea,
-  .draft-banner .draft-label {
-    color: var(--text-primary);
-  }
-
-  .draft-banner .draft-label {
-    background: rgba(255,255,255,0.8);
-  }
-
-  .system-msg,
-  .empty-state-notes span {
-    background: rgba(255,255,255,0.72);
-    border-color: rgba(26, 24, 22, 0.08);
-  }
-
-  .new-msg-btn,
-  .attach-btn {
-    background: linear-gradient(180deg, rgba(207, 113, 64, 0.16), rgba(207, 113, 64, 0.08));
-    border-color: rgba(212, 146, 46, 0.2);
-  }
+:where(html[data-theme="light"]) .msg.sent .msg-reply-preview:hover {
+  background: rgba(212, 146, 46, 0.16);
 }
 
 /* ─── UI Refresh V2 ─── */
@@ -3196,7 +3285,7 @@ body::after {
 }
 
 .app {
-  grid-template-columns: 336px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, min(390px, 50vw)) minmax(0, 1fr);
   width: 100%;
   max-width: none;
   height: calc(100vh - 24px);
@@ -3217,28 +3306,75 @@ body::after {
   border-right: 1px solid var(--border);
 }
 
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 20;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebar-resizer:hover::after {
+  background: var(--border-accent);
+}
+
+body.sidebar-resizing .sidebar-resizer::after,
+.sidebar-resizer:focus-visible::after {
+  background: var(--accent);
+}
+
+body.sidebar-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
 .sidebar-header {
   align-items: center;
-  gap: 12px;
-  padding: 12px 20px 10px;
+  gap: 8px;
+  padding: 12px 8px 10px;
   border-bottom: 1px solid var(--border);
 }
 
 .sidebar-header-main {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   width: 100%;
+  min-width: 0;
 }
 
 .sidebar-brand {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 0;
-  max-width: none;
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
 .sidebar-brand-copy {
@@ -3264,10 +3400,13 @@ body::after {
 
 .sidebar-header h1 {
   font-family: var(--font-sans);
-  font-size: 24px;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.05em;
   line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-header h1 span {
@@ -3314,6 +3453,34 @@ body::after {
 
 .notif-btn.blocked {
   color: #b96f55;
+}
+
+.theme-icon-moon {
+  display: none;
+}
+
+html[data-theme="light"] .theme-icon-sun {
+  display: none;
+}
+
+html[data-theme="light"] .theme-icon-moon {
+  display: block;
+}
+
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .theme-icon-sun {
+    display: none;
+  }
+  html:not([data-theme="dark"]) .theme-icon-moon {
+    display: block;
+  }
+}
+
+@media (hover: none) {
+  .new-msg-btn.notif-btn.theme-toggle-btn:hover {
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
 }
 
 .search-box {
@@ -4247,8 +4414,17 @@ body::after {
   max-height: 50px;
 }
 
-@media (max-height: 600px), (max-width: 768px) {
+@media (max-height: 600px) {
   .favorites-rail {
+    max-height: 50px;
+  }
+}
+
+/* On a phone the keyboard is usually up while search results show, and a
+   media query can't see it, so the rail keeps to one row then. It follows
+   the results, not focus, so it stays still when focus moves. */
+@media (max-width: 768px) {
+  .favorites-rail.showing-search-results {
     max-height: 50px;
   }
 }
@@ -4863,12 +5039,12 @@ body::after {
 }
 
 .msg-row {
-  max-width: 760px;
+  max-width: min(760px, 100%);
   gap: 10px;
 }
 
 .msg {
-  max-width: 560px;
+  max-width: min(560px, 100%);
   padding: 12px 14px;
   border-radius: 16px;
   border: 1px solid var(--border);
@@ -4903,7 +5079,7 @@ body::after {
   font-size: 10px;
   letter-spacing: 0;
   text-transform: none;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .msg-body {
@@ -4943,6 +5119,18 @@ body::after {
   border-color: rgba(124, 147, 255, 0.2);
 }
 
+@media (prefers-color-scheme: light) {
+  :where(html:not([data-theme="dark"])) .msg.sent .msg-link-preview {
+    background: rgba(255, 255, 255, 0.74);
+    border-color: rgba(49, 92, 255, 0.16);
+  }
+}
+
+:where(html[data-theme="light"]) .msg.sent .msg-link-preview {
+  background: rgba(255, 255, 255, 0.74);
+  border-color: rgba(49, 92, 255, 0.16);
+}
+
 .msg-link-preview-media {
   width: 72px;
   min-width: 72px;
@@ -4964,6 +5152,8 @@ body::after {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  /* A title with no spaces wraps instead of running out of a narrow bubble. */
+  overflow-wrap: anywhere;
 }
 
 .msg-link-preview-site {
@@ -4971,7 +5161,7 @@ body::after {
   font-size: 10px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .msg-link-preview-title {
@@ -5286,6 +5476,45 @@ body::after {
   background: var(--bg-elevated);
   box-shadow: none;
   backdrop-filter: none;
+}
+
+/* Sits in the gap between the thread and the typed text, so it covers neither. */
+.scroll-to-latest-btn {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-accent);
+  border-radius: 13px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-50%);
+  transition: opacity 0.15s, visibility 0.15s;
+}
+
+.scroll-to-latest-btn.show {
+  opacity: 1;
+  visibility: visible;
+}
+
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.scroll-to-latest-btn svg {
+  width: 18px;
+  height: 18px;
 }
 
 .compose-row {
@@ -5886,6 +6115,12 @@ body::after {
 }
 
 @media (max-width: 768px) {
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior-y: none;
+  }
+
   body {
     padding: 0;
   }
@@ -5896,17 +6131,46 @@ body::after {
   }
 
   .app {
+    position: fixed;
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    width: 100%;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     height: 100vh;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
     border-radius: 0;
   }
 
-  .sidebar-header {
-    padding: 10px 16px;
+  .sidebar {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
   }
 
-  .sidebar-header-main {
-    gap: 10px;
+  .chat-pane {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .new-msg-input-area {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .sidebar-header {
+    padding: 10px 8px;
+  }
+
+  .sidebar-resizer {
+    display: none;
   }
 
   .sidebar-brand {
@@ -6223,11 +6487,33 @@ body::after {
     gap: 6px;
   }
 
+  .scroll-to-latest-btn {
+    top: -6px;
+    height: 22px;
+  }
+
   .compose-input {
     min-height: 36px;
     padding-top: 8px;
     padding-bottom: 8px;
     max-height: min(96px, 24vh);
+  }
+}
+
+@media (max-width: 500px), (hover: none) and (pointer: coarse) {
+  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
+  .compose-input,
+  .draft-banner textarea.draft-text,
+  .draft-text,
+  #search-input,
+  #thread-search-input,
+  .new-msg-phone,
+  .emoji-search input,
+  .emoji-full-panel .emoji-search input,
+  .gif-search input,
+  .forward-search,
+  #contacts-search-input {
+    font-size: 16px;
   }
 }
 
@@ -6274,8 +6560,15 @@ body::after {
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
+          <button class="new-msg-btn notif-btn" id="read-receipts-btn" type="button" title="Send read receipts (paused)" aria-label="Send read receipts (paused)" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+          </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
+          </button>
+          <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
           </button>
           <button class="new-msg-btn" id="new-msg-btn" title="New message">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
@@ -6479,6 +6772,7 @@ body::after {
 
   <!-- Right Pane -->
   <div class="chat-pane" id="chat-pane">
+    <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
     <div class="connection-banner" id="connection-banner">
       <span class="connection-banner-copy" id="connection-banner-copy">Not connected to Google Messages</span>
       <button class="connection-banner-action" id="connection-banner-action" type="button">Reconnect</button>
@@ -6546,6 +6840,9 @@ body::after {
       </div>
     </div>
     <div class="compose-bar" id="compose-bar" style="display:none">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
       <div class="compose-row">
         <input type="file" id="file-input" accept="image/*,video/*,audio/*" style="display:none">
         <button class="attach-btn" id="attach-btn" title="Attach media" aria-label="Attach media">
@@ -6701,6 +6998,7 @@ body::after {
   let conversationsRefreshTimer = null;
   let conversationsRefreshTimerIsRetry = false;
   let conversationsRefreshPendingAfterSearch = false;
+  let shownSearchResults = null; // the search results on screen, or null when the list shows conversations
   let conversationsRefreshNeedSeq = 0;
   let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
@@ -6754,7 +7052,6 @@ body::after {
   let scheduledMessagesRetryTimer = null;
   let scheduledMessagesRefreshFailures = 0;
   let scheduledStripConvoId = '';
-  let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
@@ -6765,6 +7062,14 @@ body::after {
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
+  const READ_RECEIPTS_PREF_KEY = 'openmessage:send-read-receipts';
+  const MAX_SENT_READ_RECEIPT_KEYS = 5000;
+  const sentReadReceiptKeys = new Set();
+  let readReceiptTimer = null;
+  let activeReadReceiptController = null;
+  let activeReadReceiptConvoId = '';
+  let pendingReadReceiptRecheck = false;
+  let readReceiptsPausedInTab = false;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -6810,6 +7115,9 @@ body::after {
   // each rebuilds the connection banner + header chrome and visibly flickers.
   // applyAppStatus skips the render pass when this signature is unchanged.
   let lastStatusRenderSig = null;
+  const GOOGLE_DISCONNECT_GRACE_MS = 1200;
+  let googleWasHealthy = false;
+  let googleDisconnectTimer = null;
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
   const knownMessageOrder = [];
@@ -6838,6 +7146,9 @@ body::after {
   const pdfPreviewObjectURLs = new WeakMap();
 
   // ─── DOM refs ───
+  const $app = document.getElementById('app');
+  const $sidebar = document.getElementById('sidebar');
+  const $sidebarResizer = document.getElementById('sidebar-resizer');
   const $convoList = document.getElementById('conversation-list');
   const $sourceFilters = document.getElementById('sidebar-source-filters');
   const $sidebarTabs = document.getElementById('sidebar-tabs');
@@ -6868,6 +7179,7 @@ body::after {
   const $messagesArea = document.getElementById('messages-area');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
   const $composeGifPanel = document.getElementById('compose-gif-panel');
   const $composeEmojiBtn = document.getElementById('compose-emoji-btn');
@@ -6895,6 +7207,7 @@ body::after {
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
   let pendingSendQueue = [];
+  const unsavedQueuedSendIDs = new Set();
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
   let pendingSendsDBPromise = null;
@@ -6918,6 +7231,7 @@ body::after {
   const $replyToName = document.getElementById('reply-to-name');
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
+  const $readReceiptsBtn = document.getElementById('read-receipts-btn');
   const $editIndicator = document.getElementById('edit-indicator');
   const $editPreviewText = document.getElementById('edit-preview-text');
   const $editClose = document.getElementById('edit-close');
@@ -7108,10 +7422,7 @@ body::after {
   function displayPlatformForRoute(route) {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = route && route.ConversationID === activeConvoId
-      ? (activeProtocolDetail || displayProtocolOf(route))
-      : displayProtocolOf(route);
-    return protocol === 'RCS' ? 'rcs' : 'sms';
+    return displayProtocolOf(route) === 'RCS' ? 'rcs' : 'sms';
   }
 
   function platformMeta(platform) {
@@ -7921,6 +8232,7 @@ body::after {
   function handleMediaLoad(el) {
     el.dataset.mediaLoaded = 'true';
     delete el.dataset.mediaLoadUnavailable;
+    if (unavailablePhotos.delete(photoKeyFor(el))) syncFullscreenPhotoNav();
     syncMessageDownloadActionState(el.closest('.msg'));
     if (el.tagName !== 'VIDEO') {
       // Keep video retry/HEAD budget on the node so post-metadata decode errors
@@ -7930,6 +8242,9 @@ body::after {
       delete el.dataset.mediaHeadOk;
     }
     el.style.display = '';
+    // A browser that can't decode the picture can still play the sound, and
+    // reports no error. The player stays, for a file that only has sound.
+    if (el.tagName === 'VIDEO' && !el.videoWidth) offerVideoConversion(el);
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) loader.remove();
@@ -7951,6 +8266,20 @@ body::after {
   const MEDIA_RETRY_MAX_DELAY_MS = 60000;
   const MEDIA_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
   const mediaRetriesInFlight = new WeakSet();
+  // Photos that last failed to load. Browsing skips them, drawn or not.
+  const unavailablePhotos = new Set();
+
+  function photoKey(message) {
+    const conversation = message.ConversationID || activeConvoId;
+    return JSON.stringify([conversation, messageIDString(message), String(message.media_version || '')]);
+  }
+
+  // The key for a thumbnail, or for the photo in the viewer.
+  function photoKeyFor(el) {
+    const thumbnail = el.closest('.msg-image-fullscreen')?._triggerEl || el;
+    const message = thumbnail.closest('.msg')?._renderedMessage;
+    return message && (!message.ConversationID || message.ConversationID === activeConvoId) ? photoKey(message) : '';
+  }
 
   function setMediaLoaderLabel(loader, text) {
     const label = loader && loader.querySelector('.msg-media-loading-text');
@@ -7964,6 +8293,9 @@ body::after {
     delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
     el.dataset.mediaLoadUnavailable = 'true';
+    // A late error check can outlive the node that failed.
+    const key = kind === 'image' && el.isConnected && photoKeyFor(el);
+    if (key) unavailablePhotos.add(key);
     el.style.display = 'none';
     syncMessageDownloadActionState(el.closest('.msg'));
     const loader = ensureMediaLoader(el, kind);
@@ -7972,6 +8304,81 @@ body::after {
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+    syncFullscreenPhotoNav();
+    // A v2 store has said whether the file is there. A legacy store isn't asked.
+    if (kind === 'video' && (state.v2Primary === false || el.dataset.mediaHeadOk === 'true')) {
+      offerVideoConversion(el);
+    }
+  }
+
+  const CONVERT_BUTTON = '.msg-media > .msg-media-load-btn';
+
+  // Some videos play in this browser only after the server converts them, such
+  // as H.265 from a phone. That happens on request, in the fullscreen viewer,
+  // so nothing in the thread has to survive a redraw.
+  function offerVideoConversion(el) {
+    const media = el.closest('.msg-media');
+    const src = el.dataset.mediaSrc || '';
+    if (!media || !src.startsWith('/api/media/') || media.querySelector(CONVERT_BUTTON)) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-media-load-btn';
+    button.textContent = 'Convert to play';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      el.pause();
+      showFullscreen(src, 'video', {
+        convert: true,
+        downloadSrc: el.dataset.downloadSrc || '',
+        filename: el.dataset.downloadFilename || '',
+        loop: el.classList.contains('msg-gif-video'),
+        triggerEl: button,
+        fromKeyboard: event.detail === 0,
+      });
+    });
+    media.appendChild(button);
+  }
+
+  const VIDEO_CONVERSION_ERRORS = {
+    404: 'Video unavailable',
+    410: 'Video unavailable',
+    413: 'This video is too big to convert.',
+    501: 'Converting needs ffmpeg on the computer that runs OpenMessage.',
+    503: "This video can't be converted right now. Try again in a moment.",
+  };
+
+  // Converts src and plays the result in video, a player in the fullscreen
+  // viewer. Returns a function that ends the request and frees the result.
+  function loadConvertedVideo(video, src) {
+    delete video.dataset.mediaSrc; // A failed result must not retry the original.
+    video.style.display = 'none';
+    const loader = ensureMediaLoader(video, 'video');
+    loader.setAttribute('role', 'status');
+    loader.classList.add('show-label');
+    setMediaLoaderLabel(loader, 'Converting video...');
+    const controller = new AbortController();
+    let url = '';
+    (async () => {
+      let status = 0;
+      try {
+        const response = await fetch(`${src}${src.includes('?') ? '&' : '?'}compat=h264`, { signal: controller.signal });
+        status = response.status;
+        if (status !== 200 || response.headers.get('X-Media-Converted') !== 'h264') throw new Error(`HTTP ${status}`);
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        video.src = url;
+      } catch (_) {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        loader.classList.add('is-error');
+        setMediaLoaderLabel(loader, VIDEO_CONVERSION_ERRORS[status] || "Couldn't convert this video.");
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -8012,6 +8419,7 @@ body::after {
     // The error event can reach this twice (a hydrated listener per element
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
+    el.closest('.msg-media')?.querySelector(CONVERT_BUTTON)?.remove();
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
     const attempt = Number(el.dataset.mediaRetries || 0);
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
@@ -8368,7 +8776,9 @@ body::after {
     return false;
   }
 
+  // The text the app stores for an attachment that came without words.
   function isGenericMediaBody(body) {
+    const text = String(body || '').trim();
     return [
       '[Photo]',
       '[Video]',
@@ -8376,14 +8786,18 @@ body::after {
       '[Audio]',
       '[Voice note]',
       '[Sticker]',
+      '[Sticker pack]',
+      '[Document]',
+      '[Album]',
+      '[View-once message]',
       '[Attachment]',
-    ].includes(String(body || '').trim());
+    ].includes(text) || /^\[Sticker pack: .+\]$/s.test(text);
   }
 
   function forwardableBody(message) {
     const body = String(message && message.Body || '').trim();
     if (!body) return '';
-    return message && message.MediaID && isGenericMediaBody(body) ? '' : body;
+    return isGenericMediaBody(body) ? '' : body;
   }
 
   function messageHasForwardableContent(message) {
@@ -8690,7 +9104,9 @@ body::after {
       const candidateIdentity = conversationPersonIdentity(candidate);
       return candidateIdentity && candidateIdentity.key === identity.key;
     });
-    return sortRouteConversations(routes.length ? routes : [convo]);
+    // The list can leave convo out, when only a search finds it.
+    if (!routes.some(route => route.ConversationID === convo.ConversationID)) routes.push(convo);
+    return sortRouteConversations(routes);
   }
 
   function matchingRoutesForPhone(phone) {
@@ -9155,7 +9571,7 @@ body::after {
   function routeUnavailableMessage(action, convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to ${action} from OpenMessage.`;
+      return `Open the ${routeDisplayLabel(sibling)} route to ${action} from OpenMessage.`;
     }
     const platformLabel = convo ? platformMeta(sourcePlatformOf(convo)).label : 'This';
     return `${platformLabel} ${action} is not available from OpenMessage yet.`;
@@ -9164,7 +9580,7 @@ body::after {
   function routeUnavailablePlaceholder(convo = activeConversation) {
     const sibling = firstSendableSibling(convo);
     if (sibling) {
-      return `Open the ${platformMeta(sourcePlatformOf(sibling)).label} route to reply`;
+      return `Open the ${routeDisplayLabel(sibling)} route to reply`;
     }
     return 'Read-only route';
   }
@@ -9186,7 +9602,7 @@ body::after {
     list.className = 'route-switch-list';
     routes.forEach(route => {
       const btn = document.createElement('button');
-      const routePlatform = sourcePlatformOf(route);
+      const routePlatform = displayPlatformForRoute(route);
       const isActive = route.ConversationID === activeID;
       const queueable = conversationCanQueueOutbound(route);
       btn.type = 'button';
@@ -9328,7 +9744,7 @@ body::after {
         showThreadFeedback(err.message || 'Failed to create tab.');
       }
       renderTabs({ force: true });
-      renderConversations(allConversations);
+      redrawConversationList();
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -9400,12 +9816,12 @@ body::after {
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID && tab !== currentTab) {
       deselectConversation();
     }
-    renderConversations(allConversations);
+    redrawConversationList();
     showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`);
   }
 
   async function moveSelectedToTab(tab) {
-    const ids = Array.from(selectedIds);
+    const ids = listedSelection();
     if (!ids.length) return;
     try {
       await postJSON('/api/conversations/move', { ids, tab });
@@ -9420,12 +9836,18 @@ body::after {
   }
 
   // ─── Multi-select ───
+  // Only chats you can see count and move. A chat that a search or a filter
+  // hides keeps its mark until it is listed again.
+  function listedSelection() {
+    return conversations.map(c => c.ConversationID).filter(id => selectedIds.has(id));
+  }
+
   function enterSelectionMode() {
     selectionMode = true;
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.add('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function exitSelectionMode() {
@@ -9433,7 +9855,7 @@ body::after {
     selectedIds.clear();
     if ($selectToggleBtn) $selectToggleBtn.classList.remove('active');
     updateBulkBar();
-    renderConversations(allConversations);
+    redrawConversationList();
   }
 
   function toggleSelectionMode() {
@@ -9445,15 +9867,16 @@ body::after {
     if (!$bulkBar) return;
     if (!selectionMode) { $bulkBar.hidden = true; return; }
     $bulkBar.hidden = false;
-    const n = selectedIds.size;
+    const n = listedSelection().length;
     if ($bulkCount) $bulkCount.textContent = `${n} selected`;
     if ($bulkMoveBtn) $bulkMoveBtn.disabled = n === 0;
   }
 
   function openBulkMoveMenu() {
-    if (!$bulkMoveBtn || selectedIds.size === 0) return;
+    if (!$bulkMoveBtn || !listedSelection().length) return;
     const rect = $bulkMoveBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(currentTab), { type: 'bulk-move' });
+    // Search results come from every tab, so any tab can be a new place for them.
+    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(shownSearchResults ? null : currentTab), { type: 'bulk-move' });
   }
 
   function platformFilterOptions(convos) {
@@ -9943,8 +10366,15 @@ body::after {
     hydrateNativeAvatars($favoritesRail);
   }
 
-  function updateChatHeaderPlatform(protocolDetail = '') {
-    activeProtocolDetail = protocolDetail || displayProtocolOf(activeConversation);
+  function updateChatHeaderAvatar(convo) {
+    const props = conversationAvatarProps(convo);
+    const signature = avatarPropsSignature(props);
+    if ($chatHeaderAvatar.dataset.avatarSignature === signature) return;
+    renderAvatarElement($chatHeaderAvatar, props);
+    $chatHeaderAvatar.dataset.avatarSignature = signature;
+  }
+
+  function updateChatHeaderPlatform() {
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
       if ($chatHeaderActions.dataset.headerActionsSignature !== 'empty') {
@@ -10105,6 +10535,15 @@ body::after {
       }
     }
     $composeInput.placeholder = canCompose ? 'Write a message...' : routeUnavailablePlaceholder(activeConversation);
+    if (!conversationSupportsOutbound(activeConversation)) {
+      const draftButtons = $messagesArea.querySelectorAll('.draft-send-btn:disabled');
+      if (draftButtons.length) {
+        const title = routeUnavailableMessage('send drafts', activeConversation);
+        draftButtons.forEach(button => {
+          if (button.title !== title) button.title = title;
+        });
+      }
+    }
     if (!canQueueMedia && pendingFile) {
       clearAttachment();
     }
@@ -10121,8 +10560,8 @@ body::after {
     autoResize();
   }
 
-  function refreshConversationChrome(protocolDetail = activeProtocolDetail) {
-    updateChatHeaderPlatform(protocolDetail);
+  function refreshConversationChrome() {
+    updateChatHeaderPlatform();
     renderFavoritesRail();
     refreshComposeRouteUI();
   }
@@ -10160,6 +10599,10 @@ body::after {
     return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
+  function isNarrowLayout() {
+    return window.matchMedia('(max-width: 768px)').matches;
+  }
+
   function conversationIDFromURL() {
     try {
       return new URLSearchParams(window.location.search).get(URL_CONVERSATION_KEY) || '';
@@ -10168,7 +10611,7 @@ body::after {
     }
   }
 
-  function syncConversationURL(conversationID) {
+  function syncConversationURL(conversationID, { push = false } = {}) {
     try {
       const url = new URL(window.location.href);
       if (conversationID) {
@@ -10176,7 +10619,14 @@ body::after {
       } else {
         url.searchParams.delete(URL_CONVERSATION_KEY);
       }
-      window.history.replaceState(null, '', url.toString());
+      const nextState = conversationID && (push || window.history.state?.openmessageThread)
+        ? { openmessageThread: true, conversationId: conversationID }
+        : null;
+      if (push) {
+        window.history.pushState(nextState, '', url.toString());
+      } else {
+        window.history.replaceState(nextState, '', url.toString());
+      }
     } catch {}
   }
 
@@ -10303,6 +10753,100 @@ body::after {
       return !!(nativeNotificationState && nativeNotificationState.enabled && nativeNotificationState.permission === 'granted');
     }
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
+  }
+
+  function readReadReceiptsPreference() {
+    if (readReceiptsPausedInTab) return false;
+    try {
+      return window.localStorage.getItem(READ_RECEIPTS_PREF_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  function writeReadReceiptsPreference(enabled) {
+    if (!enabled) {
+      readReceiptsPausedInTab = true;
+    }
+    try {
+      if (enabled) {
+        window.localStorage.setItem(READ_RECEIPTS_PREF_KEY, 'true');
+        readReceiptsPausedInTab = false;
+      } else {
+        window.localStorage.removeItem(READ_RECEIPTS_PREF_KEY);
+      }
+      return true;
+    } catch {
+      readReceiptsPausedInTab = true;
+      return false;
+    }
+  }
+
+  function syncReadReceiptsButton() {
+    if (!$readReceiptsBtn) return;
+    const enabled = readReadReceiptsPreference();
+    $readReceiptsBtn.classList.toggle('active', enabled);
+    $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    const label = enabled
+      ? 'Send read receipts (enabled — click to pause)'
+      : 'Send read receipts (paused — click to enable)';
+    $readReceiptsBtn.title = label;
+    $readReceiptsBtn.setAttribute('aria-label', label);
+  }
+
+  function rememberSentReadReceiptKey(key) {
+    if (!key) return;
+    if (sentReadReceiptKeys.has(key)) {
+      sentReadReceiptKeys.delete(key);
+    } else if (sentReadReceiptKeys.size >= MAX_SENT_READ_RECEIPT_KEYS) {
+      const oldest = sentReadReceiptKeys.values().next().value;
+      if (oldest !== undefined) sentReadReceiptKeys.delete(oldest);
+    }
+    sentReadReceiptKeys.add(key);
+  }
+
+  function pauseReadReceiptsInTab() {
+    clearTimeout(readReceiptTimer);
+    readReceiptTimer = null;
+    pendingReadReceiptRecheck = false;
+    if (activeReadReceiptController) {
+      activeReadReceiptController.abort();
+      activeReadReceiptController = null;
+      activeReadReceiptConvoId = '';
+    }
+  }
+
+  window.addEventListener('storage', (evt) => {
+    if (evt && evt.key !== null && evt.key !== READ_RECEIPTS_PREF_KEY) return;
+    if (evt && (evt.key === null || evt.newValue === 'true')) {
+      readReceiptsPausedInTab = false;
+    }
+    syncReadReceiptsButton();
+    if (readReadReceiptsPreference()) {
+      scheduleVisibleReadReceiptCheck(80);
+    } else {
+      pauseReadReceiptsInTab();
+    }
+  });
+
+  function toggleReadReceipts() {
+    const nextEnabled = !readReadReceiptsPreference();
+    const persisted = writeReadReceiptsPreference(nextEnabled);
+    const active = persisted && readReadReceiptsPreference();
+    syncReadReceiptsButton();
+    if (!active) {
+      pauseReadReceiptsInTab();
+      let msg = 'Read receipts paused.';
+      if (!persisted) {
+        msg = nextEnabled
+          ? 'Unable to save read-receipt preference; read receipts paused.'
+          : 'Unable to save read-receipt pause; read receipts paused in this tab.';
+      }
+      showThreadFeedback(msg);
+      return;
+    }
+    scheduleVisibleReadReceiptCheck(80);
+    showThreadFeedback('Read receipts enabled.');
   }
 
   function syncNotificationButton() {
@@ -10537,7 +11081,7 @@ body::after {
       NotificationMode: updated.NotificationMode || updated.notification_mode || normalized,
       notification_mode: updated.NotificationMode || updated.notification_mode || normalized,
     });
-    renderConversations(allConversations);
+    redrawConversationList();
     if (activeConversation && activeConversation.ConversationID === convo.ConversationID) {
       refreshConversationChrome();
     }
@@ -10891,16 +11435,16 @@ body::after {
   function messageContextMenuItems(message, targetURL = '', msgEl = null) {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const primaryURL = targetURL || urls[0] || '';
-    const failedQueuedSend = message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const downloadInfo = messageMediaDownloadInfo(message, msgEl);
     const loadUnavailable = !!(msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]'));
     const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
     return [
-      failedQueuedSend ? {
-        label: 'Retry send',
-        action: 'retry-queued-send',
+      retryableQueuedSend ? {
+        label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
+        action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
-      failedQueuedSend ? { type: 'divider' } : null,
+      retryableQueuedSend ? { type: 'divider' } : null,
       {
         label: 'Reply',
         action: 'reply-message',
@@ -10962,6 +11506,7 @@ body::after {
       $forwardStatus.textContent = '';
       $forwardStatus.classList.remove('error');
     }
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   function forwardTargetSearchText(convo) {
@@ -11209,7 +11754,8 @@ body::after {
       s.includes('NOT_DELIVERED_YET');
   }
 
-  function formatStatusIndicator(status) {
+  function formatStatusIndicator(message) {
+    const status = message.Status;
     if (!status) return '';
     const s = String(status).toUpperCase();
     // Failed states (checked before sending/delivered so error text cannot misclassify)
@@ -11228,8 +11774,11 @@ body::after {
     if (s.includes('DELIVERED')) {
       return '<span class="msg-status status-delivered" title="Delivered">\u2713\u2713</span>';
     }
-    // Sent/complete (default for outgoing)
-    if ((state.v2Primary === true && s === 'SENT') || s.includes('COMPLETE') || s.includes('OUTGOING')) {
+    // Desktop imports can say "sent" without a confirmed Signal transport ID.
+    const platform = sourcePlatformOf(message);
+    const plainSent = s === 'SENT' && (state.v2Primary === true || platform === 'whatsapp' ||
+      (platform === 'signal' && /^signal:[1-9]\d*$/.test(message.MessageID)));
+    if (plainSent || s.includes('COMPLETE') || s.includes('OUTGOING')) {
       return '<span class="msg-status status-sent" title="Sent">\u2713</span>';
     }
     return '';
@@ -11477,10 +12026,62 @@ body::after {
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
+      interrupted_at: Number(raw.interrupted_at || 0),
     };
   }
 
   const PENDING_SEND_PRUNE_GRACE_MS = 60 * 1000;
+  const PENDING_SEND_LOCK_PREFIX = 'openmessage.pendingSend:';
+
+  function queuedSendLockName(id) {
+    return `${PENDING_SEND_LOCK_PREFIX}${id}`;
+  }
+
+  function withQueuedSendLock(id, fn) {
+    if (typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.request !== 'function') {
+      return Promise.resolve().then(fn);
+    }
+    return navigator.locks.request(queuedSendLockName(id), { mode: 'shared' }, fn);
+  }
+
+  function hasStoredSendingQueuedSends() {
+    return storedQueuedSends().some(item => String(item.status || '').trim() === 'sending');
+  }
+
+  async function queryLiveQueuedSendLockState() {
+    const checkedIDs = new Map();
+    storedQueuedSends().forEach(item => {
+      if (String(item.status || '').trim() === 'sending') {
+        checkedIDs.set(item.id, Number(item.sending_at || 0));
+      }
+    });
+    if (!checkedIDs.size) {
+      return { liveIDs: new Set(), checkedIDs };
+    }
+    if (typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.query !== 'function') {
+      return null;
+    }
+    const state = await navigator.locks.query();
+    const liveIDs = new Set();
+    (state && Array.isArray(state.held) ? state.held : []).forEach(lock => {
+      if (lock && typeof lock.name === 'string' && lock.name.startsWith(PENDING_SEND_LOCK_PREFIX)) {
+        liveIDs.add(lock.name.slice(PENDING_SEND_LOCK_PREFIX.length));
+      }
+    });
+    return { liveIDs, checkedIDs };
+  }
+
+  function storedSendingQueuedSendIsLive(item, lockState) {
+    const sendingAt = Number(item && item.sending_at || 0);
+    const canQueryLocks = typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.query === 'function';
+    if (!canQueryLocks) {
+      return sendingAt > 0 && Date.now() - sendingAt < PENDING_SEND_PRUNE_GRACE_MS;
+    }
+    if (!lockState || !lockState.checkedIDs || !lockState.checkedIDs.has(item.id) || lockState.checkedIDs.get(item.id) !== sendingAt) {
+      return null;
+    }
+    return lockState.liveIDs.has(item.id);
+  }
 
   function queuedSendIDTimestampMS(id) {
     const match = /^tmp_([0-9a-z]+)_/i.exec(String(id || ''));
@@ -11489,18 +12090,18 @@ body::after {
     return Number.isFinite(ts) && ts > 0 ? ts : 0;
   }
 
-  function storedQueuedSendIDs() {
-    const ids = new Set();
+  function storedQueuedSends() {
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
-      if (Array.isArray(parsed)) {
-        parsed.forEach(item => {
-          const id = item && typeof item.id === 'string' ? item.id.trim() : '';
-          if (id) ids.add(id);
-        });
-      }
-    } catch (_) {}
+      return Array.isArray(parsed) ? parsed.filter(item => item && typeof item.id === 'string') : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function storedQueuedSendIDs() {
+    const ids = new Set(storedQueuedSends().map(item => item.id.trim()));
     pendingSendQueue.forEach(item => {
       if (item && item.id) ids.add(item.id);
     });
@@ -11566,11 +12167,26 @@ body::after {
     pruneOrphanedPendingSendFiles().catch(() => {});
   }
 
-  function saveQueuedSends() {
+  // Every tab saves to one list, so a save writes only the messages this tab just
+  // changed. It leaves alone what other tabs queued, retried or sent. Returns
+  // whether the write succeeded; updates/removals that couldn't be saved go
+  // with the next save.
+  function saveQueuedSends(...ids) {
+    ids.forEach(id => unsavedQueuedSendIDs.add(id));
+    const changed = new Map(pendingSendQueue
+      .filter(item => unsavedQueuedSendIDs.has(item.id))
+      .map(item => [item.id, item]));
+    const list = storedQueuedSends()
+      .filter(item => changed.has(item.id) || !unsavedQueuedSendIDs.has(item.id))
+      .map(item => changed.get(item.id) || item);
+    list.forEach(item => changed.delete(item.id));
     try {
-      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(pendingSendQueue));
+      localStorage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(list.concat(...changed.values())));
+      unsavedQueuedSendIDs.clear();
+      return true;
     } catch (err) {
       console.warn('Failed to save pending sends:', err);
+      return false;
     }
   }
 
@@ -11588,6 +12204,10 @@ body::after {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error('open pending-send storage'));
       req.onblocked = () => reject(new Error('pending-send storage is blocked'));
+    }).catch(err => {
+      // Ask again next time: storage that would not open can recover.
+      pendingSendsDBPromise = null;
+      throw err;
     });
     return pendingSendsDBPromise;
   }
@@ -11747,21 +12367,107 @@ body::after {
     return !queuedAt || !sentAt || sentAt >= queuedAt;
   }
 
-  function pruneQueuedSendsConfirmedByMessages(messages, conversationID) {
-    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && message.IsFromMe);
-    if (!confirmedMessages.length) return;
-    const removed = [];
-    pendingSendQueue = pendingSendQueue.filter(item => {
-      if (!item || item.conversation_id !== conversationID) return true;
-      if (!confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
-      removed.push(item.id);
-      return false;
-    });
-    if (!removed.length) return;
-    saveQueuedSends();
-    removed.forEach(id => {
+  const confirmedSendingQueuedSends = new Map(); // id -> sending_at
+
+  function removePrunedQueuedSends(toRemove) {
+    if (!toRemove || !toRemove.length) return;
+    saveQueuedSends(...toRemove);
+    toRemove.forEach(id => {
       deletePendingSendFile(id).catch(err => console.warn('Failed to delete confirmed queued send attachment:', err));
     });
+  }
+
+  function pruneUnverifiedSendingQueuedSends(candidateIDs) {
+    if (!candidateIDs || !candidateIDs.length) return;
+    queryLiveQueuedSendLockState().then(lockState => {
+      if (!lockState) return;
+      const candidateSet = new Set(candidateIDs);
+      const inMemoryIDs = new Set(pendingSendQueue.map(item => item && item.id).filter(Boolean));
+      const toRemove = storedQueuedSends()
+        .filter(item => {
+          if (!candidateSet.has(item.id) || inMemoryIDs.has(item.id)) return false;
+          if (String(item.status || '').trim() !== 'sending') return false;
+          if (confirmedSendingQueuedSends.has(item.id)
+            && confirmedSendingQueuedSends.get(item.id) !== Number(item.sending_at || 0)) {
+            return false;
+          }
+          return storedSendingQueuedSendIsLive(item, lockState) === false;
+        })
+        .map(item => item.id);
+      toRemove.forEach(id => confirmedSendingQueuedSends.delete(id));
+      removePrunedQueuedSends(toRemove);
+    }).catch(() => {});
+  }
+
+  function pruneQueuedSendsConfirmedByMessages(messages, conversationID, lockState = null) {
+    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && message.IsFromMe);
+    const removed = [];
+    if (confirmedMessages.length) {
+      pendingSendQueue = pendingSendQueue.filter(item => {
+        if (!item || item.conversation_id !== conversationID) return true;
+        if (!confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
+        removed.push(item.id);
+        return false;
+      });
+    }
+    if (!removed.length && !confirmedSendingQueuedSends.size) return;
+    // Another tab may have retried one of these, and its newer copy stays while
+    // pending or while a live tab still holds the send lock. Remember confirmed
+    // sending entries with their sending_at so we prune them once the lock is gone.
+    const retried = new Set();
+    const unverifiedSendingIDs = [];
+    const removedSet = new Set(removed);
+    const inMemoryIDs = new Set(pendingSendQueue.map(item => item && item.id).filter(Boolean));
+    const abandonedSendingToRemove = [];
+    const storedIDs = new Set();
+    storedQueuedSends().forEach(item => {
+      storedIDs.add(item.id);
+      const normalized = normalizeQueuedSend(item);
+      if (!normalized) return;
+      if (normalized.status === 'pending') {
+        confirmedSendingQueuedSends.delete(item.id);
+        if (removedSet.has(item.id)) retried.add(item.id);
+        return;
+      }
+      if (String(item.status || '').trim() === 'sending') {
+        const sendingAt = Number(item.sending_at || 0);
+        const matchesConfirmedSending = !inMemoryIDs.has(item.id)
+          && confirmedSendingQueuedSends.has(item.id)
+          && confirmedSendingQueuedSends.get(item.id) === sendingAt;
+        if (!removedSet.has(item.id) && !matchesConfirmedSending) {
+          if (confirmedSendingQueuedSends.has(item.id)) {
+            confirmedSendingQueuedSends.delete(item.id);
+          }
+          return;
+        }
+        const live = storedSendingQueuedSendIsLive(item, lockState);
+        if (live === true) {
+          retried.add(item.id);
+          confirmedSendingQueuedSends.set(item.id, sendingAt);
+        } else if (live === null) {
+          retried.add(item.id);
+          confirmedSendingQueuedSends.set(item.id, sendingAt);
+          unverifiedSendingIDs.push(item.id);
+        } else {
+          confirmedSendingQueuedSends.delete(item.id);
+          if (!removedSet.has(item.id) && matchesConfirmedSending) {
+            abandonedSendingToRemove.push(item.id);
+          }
+        }
+      } else {
+        confirmedSendingQueuedSends.delete(item.id);
+      }
+    });
+    for (const id of [...confirmedSendingQueuedSends.keys()]) {
+      if (!storedIDs.has(id)) {
+        confirmedSendingQueuedSends.delete(id);
+      }
+    }
+    const toRemove = removed.filter(id => !retried.has(id)).concat(abandonedSendingToRemove);
+    removePrunedQueuedSends(toRemove);
+    if (unverifiedSendingIDs.length) {
+      pruneUnverifiedSendingQueuedSends(unverifiedSendingIDs);
+    }
   }
 
   function deleteSettlingQueuedSend(id) {
@@ -11793,8 +12499,8 @@ body::after {
     }
   }
 
-  function mergeQueuedSends(messages, conversationID) {
-    pruneQueuedSendsConfirmedByMessages(messages, conversationID);
+  function mergeQueuedSends(messages, conversationID, lockState = null) {
+    pruneQueuedSendsConfirmedByMessages(messages, conversationID, lockState);
     const base = (messages || []).filter(message => !message._pendingSend);
     const queued = queuedSendsForConversation(conversationID).map(queuedSendMessage);
     const queuedIDs = new Set(queued.map(m => m.MessageID));
@@ -11821,7 +12527,7 @@ body::after {
     const item = findQueuedSend(id);
     if (!item) return null;
     Object.assign(item, patch);
-    saveQueuedSends();
+    saveQueuedSends(id);
     if (activeConvoId === item.conversation_id) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
@@ -11831,7 +12537,7 @@ body::after {
   async function removeQueuedSend(id, { preserveVisible = false, acceptedMessageID = '' } = {}) {
     const item = findQueuedSend(id);
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
-    saveQueuedSends();
+    saveQueuedSends(id);
     const resolvedID = String(acceptedMessageID || '').trim();
     const isActiveItem = !!(item && activeConvoId === item.conversation_id);
     if (resolvedID && resolvedID !== id && isActiveItem) {
@@ -11868,22 +12574,35 @@ body::after {
     }
   }
 
-  async function enqueueQueuedSend(item, file = null) {
-    const normalized = normalizeQueuedSend(item);
-    if (!normalized) throw new Error('Invalid queued message.');
-    if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
+  async function enqueueQueuedSends(entries) {
+    const normalizedEntries = (entries || []).map(entry => {
+      const normalized = normalizeQueuedSend(entry && entry.item);
+      if (!normalized) throw new Error('Invalid queued message.');
+      return { item: normalized, file: (entry && entry.file) || null };
+    });
+    if (!normalizedEntries.length) return [];
+    if (!queuedSendCapacityAvailable(normalizedEntries.length)) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
-    pendingSendQueue.push(normalized);
-    saveQueuedSends();
-    if (file) {
-      await storePendingSendFile(normalized.id, file);
+    const ids = normalizedEntries.map(entry => entry.item.id);
+    const idSet = new Set(ids);
+    normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
+    if (!saveQueuedSends(...ids)) {
+      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+      ids.forEach(id => unsavedQueuedSendIDs.delete(id));
+      throw new Error('Could not save queued message to browser storage.');
     }
-    if (activeConvoId === normalized.conversation_id) {
+    const fileWrites = normalizedEntries
+      .filter(entry => entry.file)
+      .map(entry => storePendingSendFile(entry.item.id, entry.file));
+    if (fileWrites.length) {
+      await Promise.all(fileWrites);
+    }
+    if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
     scheduleQueuedSendFlush(0);
-    return normalized;
+    return normalizedEntries.map(entry => entry.item);
   }
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
@@ -11907,23 +12626,47 @@ body::after {
       && platformReadyForQueuedSend(item.platform);
   }
 
-  function resetQueuedSendsWaitingForReconnect(platform) {
-    let changed = false;
+  function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
+    const changed = [];
     let activeConversationChanged = false;
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
+      if (!shouldWake(item)) return;
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
-      changed = true;
+      changed.push(item.id);
       if (activeConvoId === item.conversation_id) activeConversationChanged = true;
     });
-    if (!changed) return false;
-    saveQueuedSends();
+    if (!changed.length) return false;
+    saveQueuedSends(...changed);
     if (activeConversationChanged) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
     scheduleQueuedSendFlush(0);
     return true;
+  }
+
+  function googleConnectionGeneration() {
+    return Number((googleStatus.supervisor && googleStatus.supervisor.generation) || 0);
+  }
+
+  // Google can drop and come back faster than the page checks its status,
+  // so the page may never see it go down, and the reconnect that wakes a
+  // waiting message never arrives. Google's status numbers the supervisor's
+  // connections. A text whose send failed records the number the page saw
+  // when it went out, and wakes once the page sees Google online under
+  // another number. The same number applied again wakes nothing, so a send
+  // that keeps failing goes once for each new number. A recovery inside one
+  // connection keeps its number, and the text then waits, as on main. A new
+  // connection is numbered while it is still connecting, before the page is
+  // told the old one is gone, so only an online one counts. This runs at the
+  // end of every flush of the queue, and a status starts a flush while
+  // messages are queued.
+  function wakeQueuedSendsAfterGoogleReconnect() {
+    const generation = googleConnectionGeneration();
+    if (!generation || googleStatus.supervisor.state !== 'online' || !platformReadyForQueuedSend('sms')) return false;
+    return resetQueuedSendsWaitingForReconnect('sms', item =>
+      Number(item.reconnect_generation || 0) > 0 && item.reconnect_generation !== generation);
   }
 
   function updateQueuedSendPlatformReadiness() {
@@ -11960,6 +12703,7 @@ body::after {
   }
 
   const QUEUED_TRANSIENT_MAX_ATTEMPTS = 6;
+  const SEND_AGAIN_LABEL = 'Send again (may duplicate)';
 
   function queuedSendErrorRequiresReconnect(err) {
     const message = err instanceof Error ? err.message : String(err || '');
@@ -11974,9 +12718,18 @@ body::after {
   }
 
   function queuedSendErrorIsRetryable(err) {
+    if (err && err.interruptedAt) return false;
     const status = Number(err && err.status || 0);
     if (status === 503 || status === 504 || status === 408 || status === 429) return true;
     return queuedSendErrorRequiresReconnect(err);
+  }
+
+  async function queuedSendError(resp) {
+    const payload = await resp.clone().json().catch(() => null);
+    const err = new Error(await responseError(resp));
+    err.status = resp.status;
+    err.interruptedAt = (payload && payload.interrupted_at) || 0;
+    return err;
   }
 
   async function postQueuedJSON(url, body) {
@@ -11986,11 +12739,7 @@ body::after {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (!resp.ok) {
-        const err = new Error(await responseError(resp));
-        err.status = resp.status;
-        throw err;
-      }
+      if (!resp.ok) throw await queuedSendError(resp);
       const text = await resp.text();
       return text ? JSON.parse(text) : null;
     } catch (err) {
@@ -12016,6 +12765,7 @@ body::after {
         caption: item.body || undefined,
         reply_to_id: item.reply_to_id || undefined,
         idempotency_key: item.id,
+        send_again: item.interrupted_at || undefined,
       });
       return String((resp && (resp.message_id || resp.local_message_id)) || '');
     }
@@ -12024,15 +12774,12 @@ body::after {
       const form = new FormData();
       form.append('conversation_id', item.conversation_id);
       form.append('idempotency_key', item.id);
+      if (item.interrupted_at) form.append('send_again', String(item.interrupted_at));
       form.append('file', file, item.file_name || file.name || 'attachment');
       if (item.reply_to_id) form.append('reply_to_id', item.reply_to_id);
       if (item.body) form.append('caption', item.body);
       const resp = await fetch(API + '/api/send-media', { method: 'POST', body: form });
-      if (!resp.ok) {
-        const err = new Error(await responseError(resp));
-        err.status = resp.status;
-        throw err;
-      }
+      if (!resp.ok) throw await queuedSendError(resp);
       const respPayload = await resp.json().catch(() => null);
       return String((respPayload && (respPayload.message_id || respPayload.local_message_id)) || '');
     }
@@ -12041,6 +12788,7 @@ body::after {
       message: item.body,
       reply_to_id: item.reply_to_id || undefined,
       idempotency_key: item.id,
+      send_again: item.interrupted_at || undefined,
     });
     return String((resp && (resp.message_id || resp.local_message_id)) || '');
   }
@@ -12065,43 +12813,55 @@ body::after {
         const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
         if (!item) break;
         attemptedIDs.add(item.id);
-        updateQueuedSend(item.id, { status: 'sending', last_error: '' });
-        try {
-          const acceptedMessageID = await sendQueuedItem(item);
-          await removeQueuedSend(item.id, { preserveVisible: true, acceptedMessageID });
-          settledIDs.push(item.id);
-          sentAny = true;
-        } catch (err) {
-          const openFs = document.querySelector('.msg-image-fullscreen');
-          if (openFs && openFs._triggerMsgID === item.id) {
-            delete openFs._pendingTmpMedia;
+        await withQueuedSendLock(item.id, async () => {
+          const liveItem = findQueuedSend(item.id);
+          if (!liveItem || !queuedSendCanFlush(liveItem)) return;
+          const googleGenerationAtSend = googleConnectionGeneration();
+          updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
+          try {
+            const acceptedMessageID = await sendQueuedItem(liveItem);
+            await removeQueuedSend(liveItem.id, { preserveVisible: true, acceptedMessageID });
+            settledIDs.push(liveItem.id);
+            sentAny = true;
+          } catch (err) {
+            const openFs = document.querySelector('.msg-image-fullscreen');
+            if (openFs && openFs._triggerMsgID === liveItem.id) {
+              delete openFs._pendingTmpMedia;
+            }
+            const attempts = Number(liveItem.attempts || 0) + 1;
+            const retryable = queuedSendErrorIsRetryable(err);
+            const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(liveItem.platform));
+            const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+            const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
+            const keepPending = requiresReconnect || canTimedRetry;
+            const message = requiresReconnect
+              ? queuedSendWaitingMessage(liveItem)
+              : (canTimedRetry
+                ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
+                : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
+            updateQueuedSend(liveItem.id, {
+              status: keepPending ? 'pending' : 'failed',
+              sending_at: 0,
+              attempts,
+              wait_for_reconnect: requiresReconnect,
+              reconnect_generation: requiresReconnect && liveItem.platform === 'sms' ? googleGenerationAtSend : 0,
+              next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
+              last_error: message,
+              // Sending this back repeats that one send. A 409 says whether that's still possible.
+              interrupted_at: err.status === 409 ? err.interruptedAt : liveItem.interrupted_at,
+            });
+            if (!keepPending && activeConvoId === liveItem.conversation_id) {
+              showThreadFeedback(message, 'send');
+            }
           }
-          const attempts = Number(item.attempts || 0) + 1;
-          const retryable = queuedSendErrorIsRetryable(err);
-          const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(item.platform));
-          const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
-          const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
-          const keepPending = requiresReconnect || canTimedRetry;
-          const message = requiresReconnect
-            ? queuedSendWaitingMessage(item)
-            : (canTimedRetry
-              ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
-              : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
-          updateQueuedSend(item.id, {
-            status: keepPending ? 'pending' : 'failed',
-            attempts,
-            wait_for_reconnect: requiresReconnect,
-            next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
-            last_error: message,
-          });
-          if (!keepPending && activeConvoId === item.conversation_id) {
-            showThreadFeedback(message, 'send');
-          }
-        }
+        });
       }
     } finally {
       pendingSendFlushInProgress = false;
     }
+    // Every status starts a flush, so this sees each new Google connection,
+    // including one that came while a send was out.
+    wakeQueuedSendsAfterGoogleReconnect();
     if (sentAny) {
       try {
         if (activeConvoId && threadSearchMode !== 'centered') {
@@ -12144,6 +12904,7 @@ body::after {
     }
     const updated = updateQueuedSend(id, {
       status: 'pending',
+      sending_at: 0,
       wait_for_reconnect: false,
       next_attempt_at: 0,
       last_error: '',
@@ -12287,17 +13048,26 @@ body::after {
   }
 
   // ─── Render Conversations ───
+  // Redraws the list on screen, so an action taken during a search keeps the results.
+  function redrawConversationList() {
+    if (shownSearchResults) renderConversations(shownSearchResults, true);
+    else renderConversations(allConversations);
+  }
+
   function renderConversations(convos, isSearch) {
     if (!isSearch) {
       allConversations = convos;
     }
+    shownSearchResults = isSearch ? convos : null;
     renderFavoritesRail();
+    if ($favoritesRail) $favoritesRail.classList.toggle('showing-search-results', !!isSearch);
     renderEmptyState();
     renderTabs();
     const tabConvos = isSearch ? convos : filterConversationsByTab(convos);
     renderPlatformFilters(tabConvos);
     const visibleConvos = filterConversationsByPlatform(tabConvos);
     conversations = visibleConvos;
+    updateBulkBar();
     if (state.v2Primary === true) renderOutboxTray();
     if (!visibleConvos.length) {
       let emptyMsg = isSearch ? 'No results found' : 'No conversations yet';
@@ -12537,11 +13307,232 @@ body::after {
 
   function syncActiveClusterState() {}
 
+  const READ_RECEIPT_PLACEHOLDER_BODIES = new Set([
+    '[photo]', '[video]', '[gif]', '[audio]', '[voice note]', '[sticker]',
+    '[sticker pack]', '[attachment]', '[document]', '[media]', '[contact]',
+    '[payment]', '[poll]', '[poll vote]', '[poll closed]', '[deleted message]',
+    '[deleted by admin]', '[pinned message]', '[unpinned message]', '[group updated]',
+    '[story reply]', '[disappearing messages updated]', '[view-once message]',
+    '[link preview]', '[album]', '[location]', '[live location]', '[event]',
+    '[event invite]', '[group invite]', '[video call]', '[voice call]', '[comment]',
+    '[interactive message]', '[interactive response]', '[buttons message]',
+    '[buttons response]', '[list message]', '[list response]', '[template message]',
+    '[template reply]', '[structured message]', '[kept message]', '[product]',
+    '[order]', '[invoice]', '[phone number request]', '[newsletter admin invite]',
+    '[scheduled call]', '[scheduled call update]', '[unsupported message]',
+    '[unsupported signal message]',
+  ]);
+
+  const READ_RECEIPT_PLACEHOLDER_PREFIXES = [
+    '[sticker pack:', '[location:', '[poll:', '[event:', '[event canceled:',
+    '[group invite:', '[newsletter admin invite:', '[scheduled call:',
+  ];
+
+  function isReadReceiptPlaceholderBody(body) {
+    const lower = String(body || '').trim().toLowerCase();
+    if (!lower) return true;
+    if (READ_RECEIPT_PLACEHOLDER_BODIES.has(lower)) return true;
+    return READ_RECEIPT_PLACEHOLDER_PREFIXES.some(prefix => lower.startsWith(prefix) && lower.endsWith(']'));
+  }
+
+  function isElementVisibleInLayout(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function rectIntersectsViewport(r, viewRect) {
+    const overlapW = Math.min(r.right, viewRect.right) - Math.max(r.left, viewRect.left);
+    const overlapH = Math.min(r.bottom, viewRect.bottom) - Math.max(r.top, viewRect.top);
+    return overlapW > 1 && overlapH > 1;
+  }
+
+  function hasVisibleNonWhitespaceTextOnTop(bodyEl, viewRect) {
+    if (!bodyEl || !isElementVisibleInLayout(bodyEl)) return false;
+    if (!rectIntersectsViewport(bodyEl.getBoundingClientRect(), viewRect)) return false;
+    const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let node;
+    while ((node = walker.nextNode())) {
+      const text = node.nodeValue || '';
+      if (!/\S/.test(text)) continue;
+      let lineStart = 0;
+      while (lineStart < text.length) {
+        let nl = text.indexOf('\n', lineStart);
+        if (nl === -1) nl = text.length;
+        const line = text.slice(lineStart, nl);
+        const firstNonWS = line.search(/\S/);
+        if (firstNonWS !== -1) {
+          const trimmedEnd = line.replace(/\s+$/, '').length;
+          range.setStart(node, lineStart + firstNonWS);
+          range.setEnd(node, lineStart + trimmedEnd);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length; i++) {
+            const r = rects[i];
+            if (r.width <= 0 || r.height <= 0) continue;
+            const visLeft = Math.max(r.left, viewRect.left);
+            const visRight = Math.min(r.right, viewRect.right);
+            const midTop = r.top + r.height * 0.25;
+            const midBottom = r.bottom - r.height * 0.25;
+            if (visRight - visLeft > 1 && midTop >= viewRect.top && midBottom <= viewRect.bottom) {
+              const x = (visLeft + visRight) / 2;
+              const y = (midTop + midBottom) / 2;
+              const topEl = document.elementFromPoint(x, y);
+              if (topEl && (topEl === bodyEl || bodyEl.contains(topEl))) {
+                return true;
+              }
+            }
+          }
+        }
+        lineStart = nl + 1;
+      }
+    }
+    return false;
+  }
+
+  function canSendVisibleReadReceipts() {
+    if (!readReadReceiptsPreference()) return false;
+    if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+    const platform = sourcePlatformOf(activeConversation);
+    return platform === 'whatsapp' || platform === 'signal';
+  }
+
+  function scheduleVisibleReadReceiptCheck(delay = 80) {
+    clearTimeout(readReceiptTimer);
+    readReceiptTimer = setTimeout(() => {
+      readReceiptTimer = null;
+      sendVisibleReadReceipts();
+    }, delay);
+  }
+
+  function sendVisibleReadReceipts() {
+    if (!canSendVisibleReadReceipts() || !$messagesArea) return;
+    const convoId = activeConvoId;
+    const platform = sourcePlatformOf(activeConversation);
+    if (platform !== 'whatsapp' && platform !== 'signal') return;
+
+    const areaRect = $messagesArea.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const vvLeft = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0;
+    const vvTop = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+    const layoutRight = window.innerWidth || document.documentElement.clientWidth;
+    const layoutBottom = window.innerHeight || document.documentElement.clientHeight;
+    const visRight = (vv && Number.isFinite(vv.width) && vv.width > 0)
+      ? Math.min(layoutRight, vvLeft + vv.width)
+      : layoutRight;
+    const visBottom = (vv && Number.isFinite(vv.height) && vv.height > 0)
+      ? Math.min(layoutBottom, vvTop + vv.height)
+      : layoutBottom;
+    const viewRect = {
+      top: Math.max(areaRect.top, 0, vvTop),
+      bottom: Math.min(areaRect.bottom, visBottom),
+      left: Math.max(areaRect.left, 0, vvLeft),
+      right: Math.min(areaRect.right, visRight),
+    };
+    if (viewRect.bottom <= viewRect.top || viewRect.right <= viewRect.left) return;
+
+    const claims = [];
+    const nodes = $messagesArea.querySelectorAll('.msg.received[data-msg-id]');
+    for (const msgEl of nodes) {
+      const msg = msgEl._renderedMessage;
+      if (!msg || msg.IsFromMe) continue;
+      const msgID = messageIDString(msg);
+      const sourceID = String(msg.source_id || msg.SourceID || '').trim();
+      const ts = Number(msg.TimestampMS || 0);
+      if (!msgID || !sourceID || ts <= 0) continue;
+      const sessionKey = `${convoId}\x1f${msgID}\x1f${sourceID}\x1f${ts}`;
+      if (sentReadReceiptKeys.has(sessionKey)) continue;
+      if (!isElementVisibleInLayout(msgEl) || !rectIntersectsViewport(msgEl.getBoundingClientRect(), viewRect)) {
+        continue;
+      }
+      const bodyEl = msgEl.querySelector(':scope > .msg-body');
+      if (isReadReceiptPlaceholderBody(msg.Body) || !hasVisibleNonWhitespaceTextOnTop(bodyEl, viewRect)) {
+        continue;
+      }
+
+      claims.push({
+        sessionKey,
+        payload: {
+          message_id: msgID,
+          source_id: sourceID,
+          timestamp_ms: ts,
+        },
+      });
+    }
+
+    if (!claims.length || !readReadReceiptsPreference()) return;
+    if (activeReadReceiptController) {
+      if (activeReadReceiptConvoId === convoId) {
+        pendingReadReceiptRecheck = true;
+        return;
+      }
+      activeReadReceiptController.abort();
+      activeReadReceiptController = null;
+      activeReadReceiptConvoId = '';
+    }
+    const batch = claims.slice(0, 100);
+    const hasMoreBatches = claims.length > 100;
+    const controller = new AbortController();
+    activeReadReceiptController = controller;
+    activeReadReceiptConvoId = convoId;
+    fetch(API + '/api/read-receipts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        conversation_id: convoId,
+        messages: batch.map(c => c.payload),
+      }),
+    })
+      .then(async res => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (data && readReadReceiptsPreference() && Array.isArray(data.done_ids)) {
+          const doneSet = new Set(data.done_ids);
+          batch.forEach(c => {
+            if (doneSet.has(c.payload.message_id)) {
+              rememberSentReadReceiptKey(c.sessionKey);
+            }
+          });
+          if (hasMoreBatches && data.done_ids.length > 0) {
+            pendingReadReceiptRecheck = true;
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (activeReadReceiptController === controller) {
+          activeReadReceiptController = null;
+          activeReadReceiptConvoId = '';
+          if (pendingReadReceiptRecheck) {
+            pendingReadReceiptRecheck = false;
+            scheduleVisibleReadReceiptCheck(20);
+          }
+        }
+      });
+  }
+
   // ─── Select Conversation ───
-  async function selectConversation(convo) {
+  async function selectConversation(convo, { fromPopState = false } = {}) {
+    // A menu or route button may still hold a conversation from before a list refresh.
+    convo = allConversations.find(c => c.ConversationID === convo.ConversationID) || convo;
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
+      clearTimeout(readReceiptTimer);
+      readReceiptTimer = null;
+      pendingReadReceiptRecheck = false;
+      if (activeReadReceiptController) {
+        activeReadReceiptController.abort();
+        activeReadReceiptController = null;
+        activeReadReceiptConvoId = '';
+      }
+      unavailablePhotos.clear();
       const activeFullscreen = document.querySelector('.msg-image-fullscreen');
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
@@ -12550,7 +13541,16 @@ body::after {
     activeConversation = convo;
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
-    syncConversationURL(convo.ConversationID);
+    if (!fromPopState) {
+      const entry = window.history.state;
+      const sameThread = entry?.openmessageThread && entry.conversationId === convo.ConversationID;
+      const push = !previousConvoId && isNarrowLayout() && !sameThread;
+      if (push && conversationIDFromURL()) {
+        // Leave the list behind the new thread, even if the original link didn't resolve.
+        syncConversationURL('');
+      }
+      syncConversationURL(convo.ConversationID, { push });
+    }
 
     // Mark as read
     if (convo.UnreadCount > 0) {
@@ -12573,23 +13573,11 @@ body::after {
     $messagesArea.style.display = 'flex';
     $composeBar.style.display = 'flex';
 
-    const avatarRefs = conversationAvatarRefs(convo);
-    renderAvatarElement($chatHeaderAvatar, {
-      name: convo.Name,
-      numbers: conversationAvatarNumbers(convo),
-      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-      avatarSource: avatarRefs.source,
-      participantIDs: avatarRefs.participantIDs,
-      contactIDs: avatarRefs.contactIDs,
-      platforms: avatarPlatformsForConversation(convo),
-      text: initials(convo.Name),
-      background: avatarColor(convo.Name),
-    });
+    updateChatHeaderAvatar(convo);
     $chatHeaderName.textContent = convo.Name || 'Unknown';
     closeContactPopover();
     clearThreadSearchUI();
     activeConvoIsGroup = !!convo.IsGroup;
-    activeProtocolDetail = '';
     if (isConversationSwitch) {
       clearTransientComposerState();
       restoreComposeText(convo.ConversationID);
@@ -12706,7 +13694,6 @@ body::after {
     threadRenderWindowStart = 0;
     lastRenderedWindowStart = 0;
     lastRenderedWindowEnd = 0;
-    activeProtocolDetail = '';
     if (!preserveThreadSearch) {
       threadSearchMode = 'latest';
       threadSearchAnchorMessageID = '';
@@ -12723,6 +13710,7 @@ body::after {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -12734,6 +13722,21 @@ body::after {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
   }
+
+  // A search result has its own way back: clearing the search.
+  function syncScrollToLatestButton() {
+    const away = !isThreadNearBottom() || lastRenderedWindowEnd < loadedMessages.length;
+    $scrollToLatestBtn.classList.toggle('show', away && loadedMessages.length > 0 && threadSearchMode !== 'centered');
+  }
+
+  // Does what happens after you send a message.
+  $scrollToLatestBtn.addEventListener('click', event => {
+    if (!activeConvoId || !loadedMessages.length) return;
+    renderLoadedMessages({ stickToBottom: true });
+    loadMessages(activeConvoId, { poll: true, forceBottom: true });
+    // The button hides now. After a key press, the focus goes on to the message box.
+    if (event.detail === 0) $composeInput.focus();
+  });
 
   function syncThreadBottomFollowState() {
     threadShouldFollowBottom = isThreadNearBottom();
@@ -12784,6 +13787,7 @@ body::after {
       requestAnimationFrame(() => {
         if (!threadShouldFollowBottom || !$messagesArea) return;
         scrollThreadToBottom();
+        scheduleVisibleReadReceiptCheck(40);
       });
     });
   }
@@ -12793,6 +13797,7 @@ body::after {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -12808,6 +13813,7 @@ body::after {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -13291,6 +14297,8 @@ body::after {
       transcript,
       transcriptModel,
       body: (message && message.Body) || '',
+      // Only while there's nothing to show, so a new status can't redraw a playing video.
+      downloading: !isFromMe && !message?.Body && !message?.MediaID && /DOWNLOADING/.test(message?.Status || ''),
       platform: sourcePlatformOf(message),
       showMixedSourceChips: !!context.showMixedSourceChips,
       isGroup: !!activeConvoIsGroup,
@@ -13324,7 +14332,9 @@ body::after {
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
-      failedQueuedSend: isFailedQueuedSend(message),
+      canRetry: canRetryQueuedSend(message),
+      // Sending an interrupted message again needs a warning, and an icon can't show one.
+      retryShortcut: canRetryQueuedSend(message) && !message._pendingSendItem.interrupted_at,
     };
 
     return {
@@ -13338,8 +14348,13 @@ body::after {
     };
   }
 
-  function isFailedQueuedSend(message) {
-    return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
+  // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
+  function queuedSendCanRetry(item) {
+    return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
+  }
+
+  function canRetryQueuedSend(message) {
+    return !!(message && message._pendingSend && queuedSendCanRetry(message._pendingSendItem));
   }
 
   const pendingReactions = new Map();
@@ -13397,8 +14412,22 @@ body::after {
   }
   window.addEventListener('pageshow', expirePendingReactions);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') expirePendingReactions();
+    if (document.visibilityState === 'visible') {
+      expirePendingReactions();
+      scheduleVisibleReadReceiptCheck(60);
+    }
   });
+  window.addEventListener('focus', () => {
+    scheduleVisibleReadReceiptCheck(60);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+      scheduleVisibleReadReceiptCheck(80);
+    }, { passive: true });
+    window.visualViewport.addEventListener('scroll', () => {
+      scheduleVisibleReadReceiptCheck(80);
+    }, { passive: true });
+  }
 
   function messageReactionsInnerHTML(message) {
     const reactions = storedReactions(message);
@@ -13424,9 +14453,9 @@ body::after {
   }
 
   function messageTimeInnerHTML(message) {
-    const failedQueuedSend = isFailedQueuedSend(message);
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -13439,8 +14468,11 @@ body::after {
     button.addEventListener('click', (e) => {
       e.stopPropagation();
       closeMessageAndComposePopovers();
+      closeContextMenu();
       const currentMsg = (msgEl && msgEl._renderedMessage) || null;
       if (!currentMsg) return;
+      // The second click of a double-click on Retry isn't an answer to the warning.
+      if (e.detail > 1 && currentMsg._pendingSendItem?.interrupted_at) return;
       retryQueuedSend(currentMsg.MessageID).catch(err => {
         console.error('Failed to retry queued send:', err);
         showThreadFeedback(err.message || 'Failed to retry message.', 'send');
@@ -13497,11 +14529,11 @@ body::after {
       bindRetrySendClick(timeEl.querySelector('.msg-retry-send'), msgEl);
     }
 
-    const { failedQueuedSend, pendingSend, editable } = model.patchable;
+    const { retryShortcut, pendingSend, editable } = model.patchable;
     const existingRetryBtn = actionsEl.querySelector('.action-retry-send');
-    if (failedQueuedSend && !existingRetryBtn) {
+    if (retryShortcut && !existingRetryBtn) {
       actionsEl.insertBefore(createRetryActionButton(msgEl), actionsEl.firstElementChild);
-    } else if (!failedQueuedSend && existingRetryBtn) {
+    } else if (!retryShortcut && existingRetryBtn) {
       existingRetryBtn.remove();
     }
     const reactBtn = actionsEl.querySelector('.action-react');
@@ -13608,7 +14640,7 @@ body::after {
       } else if (!hasMediaID && (isImage || isAudio || isVideo)) {
         const icon = isImage ? '\uD83D\uDDBC\uFE0F' : (isAudio ? '\uD83C\uDFA4' : '\uD83C\uDFA5');
         const label = isImage ? 'Image' : (isAudio ? 'Audio' : 'Video');
-        html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--text-muted, #999);font-size:13px">${icon} ${label} from phone</div>`;
+        html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--media-placeholder-text, var(--text-muted));font-size:13px">${icon} ${label} from phone</div>`;
       } else if (hasMediaID) {
         html += renderAttachmentCardHTML(message, mediaSrc);
       } else {
@@ -13624,7 +14656,10 @@ body::after {
       }
     }
     if (!content.body && !structural.mediaID) {
-      html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">Empty message</div>`;
+      const note = content.downloading
+        ? 'This message hasn’t downloaded yet. If it doesn’t arrive, check your phone.'
+        : 'Empty message';
+      html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">${note}</div>`;
     }
 
     const reactionsHTML = messageReactionsInnerHTML(message);
@@ -13636,7 +14671,7 @@ body::after {
     html += `<div class="msg-time">${timeHTML}</div>`;
     const pendingActionDisabled = patchable.pendingSend ? 'disabled' : '';
     html += `<div class="msg-actions">`;
-    if (patchable.failedQueuedSend) {
+    if (patchable.retryShortcut) {
       html += retryActionButtonHTML();
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
@@ -13891,6 +14926,7 @@ body::after {
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
+      syncFullscreenPhotoNav();
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
       }
@@ -14035,6 +15071,7 @@ body::after {
                 allMsgs.forEach((message, index) => {
                   if (!message || (message.Status || '').startsWith('TOMBSTONE_') || !message.IsFromMe) return;
                   if (message._pendingSend || !message.MediaID || message.MediaID !== tmpMediaID) return;
+                  if (!isConfirmedMediaMessage(message)) return;
                   const key = threadMessageRenderKey(message, index);
                   if (!key.startsWith('msg:') || key.startsWith('msg:tmp_') || claimedRealKeys.has(key)) return;
                   exact.push(message);
@@ -14130,23 +15167,14 @@ body::after {
     reconcileKeyedChildren($messagesArea, renderItems);
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
 
-    // Update protocol indicator in header from most recent tombstone.
-    const lastTombstone = allMsgs.findLast(m => (m.Status || '').startsWith('TOMBSTONE_'));
-    let protocolDetail = '';
-    if (lastTombstone) {
-      if (lastTombstone.Status.includes('RCS')) {
-        protocolDetail = 'RCS';
-      } else if (lastTombstone.Status.includes('TEXT') || lastTombstone.Status.includes('SMS')) {
-        protocolDetail = 'Text';
-      }
-    }
-    refreshConversationChrome(protocolDetail);
+    refreshConversationChrome();
     hydrateLinkPreviews();
     hydrateNativeAvatars($messagesArea);
     hydrateMediaElements($messagesArea);
     hydratePDFPreviews($messagesArea);
     hydrateQueuedAttachmentPreviews();
     scheduleMediaLoaderLabels($messagesArea);
+    syncFullscreenPhotoNav();
     observeThreadContentResize();
     observeThreadViewportResize();
 
@@ -14162,6 +15190,8 @@ body::after {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
+    scheduleVisibleReadReceiptCheck(60);
   }
 
   function olderMessagesURL(convoId, beforeTS, beforeID) {
@@ -14419,8 +15449,10 @@ body::after {
         if (threadInvalidationSeq === startInvalidationSeq) {
           threadMessagesInvalidated = false;
         }
+        const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
+        if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
-        loadedMessages = mergeQueuedSends(msgs, convoId);
+        loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
@@ -14556,6 +15588,8 @@ body::after {
           return;
         }
 
+        const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
+        if (!canCommitThreadFetch(fetchGeneration)) return;
         latestMsgs.forEach(m => {
           const id = messageIDString(m);
           if (id) {
@@ -14591,7 +15625,7 @@ body::after {
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
-        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId);
+        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         if (!hadCommitted || pendingInitialThreadLoad) {
@@ -14819,6 +15853,8 @@ body::after {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
+    scheduleVisibleReadReceiptCheck(100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -14837,6 +15873,14 @@ body::after {
       armThreadUserScrollIntent();
     }, {passive: true});
   });
+
+  // These keys scroll the thread too, unless they're typed into a text box.
+  const THREAD_SCROLL_KEYS = ['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ', 'Tab'];
+  document.addEventListener('keydown', (event) => {
+    if (!THREAD_SCROLL_KEYS.includes(event.key)) return;
+    if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+    armThreadUserScrollIntent();
+  }, {passive: true});
 
   $messagesArea.addEventListener('pointerdown', () => {
     threadPointerScrollActive = true;
@@ -15014,7 +16058,6 @@ body::after {
     const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
     const initialScheduleSessionID = scheduleCustomSessionID;
-    const queuedItems = [];
     composeSendInFlight = true;
     clearThreadFeedback();
     $composeInput.value = '';
@@ -15027,35 +16070,40 @@ body::after {
     autoResize();
 
     try {
+      const entries = [];
       if (hasMedia) {
-        const mediaItem = {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'media',
-          body: sendsCaptionedMedia ? text : '',
-          reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
-          file_name: file.name || 'attachment',
-          mime_type: file.type || 'application/octet-stream',
-          file_size: file.size || 0,
-          timestamp_ms: Date.now(),
-          status: 'pending',
-        };
-        queuedItems.push(await enqueueQueuedSend(mediaItem, file));
+        entries.push({
+          item: {
+            id: queuedSendID(),
+            conversation_id: sendConvoId,
+            platform: activePlatform,
+            type: 'media',
+            body: sendsCaptionedMedia ? text : '',
+            reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
+            file_name: file.name || 'attachment',
+            mime_type: file.type || 'application/octet-stream',
+            file_size: file.size || 0,
+            timestamp_ms: Date.now(),
+            status: 'pending',
+          },
+          file,
+        });
       }
       if (text && !sendsCaptionedMedia) {
-        const textItem = {
-          id: queuedSendID(),
-          conversation_id: sendConvoId,
-          platform: activePlatform,
-          type: 'text',
-          body: text,
-          reply_to_id: replyToID,
-          timestamp_ms: Date.now() + (queuedItems.length ? 1 : 0),
-          status: 'pending',
-        };
-        queuedItems.push(await enqueueQueuedSend(textItem));
+        entries.push({
+          item: {
+            id: queuedSendID(),
+            conversation_id: sendConvoId,
+            platform: activePlatform,
+            type: 'text',
+            body: text,
+            reply_to_id: replyToID,
+            timestamp_ms: Date.now() + (entries.length ? 1 : 0),
+            status: 'pending',
+          },
+        });
       }
+      const queuedItems = await enqueueQueuedSends(entries);
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
@@ -15064,9 +16112,6 @@ body::after {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
     } catch (err) {
-      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
-        console.warn('Failed to roll back queued send after enqueue failure:', removeErr);
-      })));
       if (originalText) {
         rememberComposeText(sendConvoId, originalText);
         if (activeConvoId === sendConvoId) {
@@ -16413,15 +17458,23 @@ body::after {
   }
 
   function closeAllEmojiPanels(exceptPanel = null, restoreFocusOrOpts = false) {
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
+    let closedAny = false;
+    document.querySelectorAll('.emoji-picker.show').forEach(p => {
+      p.classList.remove('show');
+      closedAny = true;
+    });
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
       if (p === exceptPanel) return;
+      closedAny = true;
       if (p === $composeEmojiPanel) {
         closeComposeEmojiPanel(restoreFocusOrOpts);
       } else {
         p.classList.remove('show');
       }
     });
+    if (closedAny && !exceptPanel) {
+      scheduleVisibleReadReceiptCheck(80);
+    }
   }
 
   function closeMessageAndComposePopovers(exceptEmojiPanel = null) {
@@ -16973,39 +18026,40 @@ body::after {
 	    forgetComposeText(sendConvoId);
 	    clearReply();
 	    autoResize();
-	    const queuedItems = [];
 
 	    try {
-	      const gifItem = {
-	        id: queuedSendID(),
-	        conversation_id: sendConvoId,
-	        platform: activePlatform,
-	        type: 'gif',
-	        body: supportsMediaCaption ? text : '',
-	        reply_to_id: supportsMediaCaption ? replyToID : '',
-	        gif_url: result.url,
-	        fallback_gif_url: result.gif_url || '',
-	        preview_url: result.preview_url,
-	        file_name: result.title || 'GIF',
-	        mime_type: result.mime_type || 'image/gif',
-	        timestamp_ms: Date.now(),
-	        status: 'pending',
-	      };
-	      queuedItems.push(await enqueueQueuedSend(gifItem));
-
-	      if (text && !supportsMediaCaption) {
-	        const textItem = {
+	      const entries = [{
+	        item: {
 	          id: queuedSendID(),
 	          conversation_id: sendConvoId,
 	          platform: activePlatform,
-	          type: 'text',
-	          body: text,
-	          reply_to_id: replyToID,
-	          timestamp_ms: Date.now() + 1,
+	          type: 'gif',
+	          body: supportsMediaCaption ? text : '',
+	          reply_to_id: supportsMediaCaption ? replyToID : '',
+	          gif_url: result.url,
+	          fallback_gif_url: result.gif_url || '',
+	          preview_url: result.preview_url,
+	          file_name: result.title || 'GIF',
+	          mime_type: result.mime_type || 'image/gif',
+	          timestamp_ms: Date.now(),
 	          status: 'pending',
-	        };
-	        queuedItems.push(await enqueueQueuedSend(textItem));
+	        },
+	      }];
+	      if (text && !supportsMediaCaption) {
+	        entries.push({
+	          item: {
+	            id: queuedSendID(),
+	            conversation_id: sendConvoId,
+	            platform: activePlatform,
+	            type: 'text',
+	            body: text,
+	            reply_to_id: replyToID,
+	            timestamp_ms: Date.now() + 1,
+	            status: 'pending',
+	          },
+	        });
 	      }
+	      const queuedItems = await enqueueQueuedSends(entries);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
@@ -17016,9 +18070,6 @@ body::after {
 
 	      closeComposePopovers({ schedule: false });
 	    } catch (err) {
-	      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
-	        console.warn('Failed to roll back queued GIF after enqueue failure:', removeErr);
-	      })));
 	      if (text) {
 	        if (activeConvoId === sendConvoId) {
 	          $composeInput.value = originalText;
@@ -17209,6 +18260,15 @@ body::after {
     searchRequestID++;
   }
 
+  // Leaving search shows the list already loaded straight away, so the list
+  // and the favorites rail change together, then a fresh copy replaces it.
+  function leaveSidebarSearch() {
+    cancelSidebarSearch();
+    conversationsRefreshPendingAfterSearch = false;
+    renderConversations(allConversations);
+    loadConversations();
+  }
+
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
@@ -17224,6 +18284,8 @@ body::after {
       DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
+      notification_mode: result.notification_mode || '',
+      tab: result.tab || '',
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',
@@ -17244,9 +18306,7 @@ body::after {
     clearTimeout(searchTimeout);
     const q = $searchInput.value.trim();
     if (!q) {
-      cancelSidebarSearch();
-      conversationsRefreshPendingAfterSearch = false;
-      loadConversations();
+      leaveSidebarSearch();
       return;
     }
     searchTimeout = setTimeout(async () => {
@@ -17274,6 +18334,7 @@ body::after {
       last_error: raw.last_error || '',
       supervisor: {
         state: supervisor.state || '',
+        generation: Number(supervisor.generation || 0),
         block_reason: supervisor.block_reason || '',
         error_class: supervisor.error_class || '',
         retry_at_ms: Number(supervisor.retry_at_ms || 0),
@@ -17367,6 +18428,29 @@ body::after {
     };
   }
 
+  function updateGoogleDisconnectGrace() {
+    const online = !browserIsOffline();
+    const healthy = online && googleStatus.connected && googleStatus.paired
+      && googleStatus.phone_responding && !googleStatus.needs_repair && !googleStatus.needs_pairing;
+    const canRecover = online && !googleStatus.connected && googleStatus.paired
+      && !googleStatus.needs_pairing && !googleStatus.needs_repair
+      && !googleStatus.repair_failing;
+
+    // Give automatic reconnects time to finish before changing the inbox.
+    // Check the current status when the grace period ends. Sending and the
+    // Platforms dialog always use the current status.
+    if (canRecover && googleWasHealthy) {
+      googleDisconnectTimer = setTimeout(() => {
+        googleDisconnectTimer = null;
+        setConnectionState();
+      }, GOOGLE_DISCONNECT_GRACE_MS);
+    } else if (!canRecover && googleDisconnectTimer !== null) {
+      clearTimeout(googleDisconnectTimer);
+      googleDisconnectTimer = null;
+    }
+    googleWasHealthy = healthy;
+  }
+
   function updateConnectionBanner() {
     if (!$connectionBanner) return;
     if (browserIsOffline()) {
@@ -17397,7 +18481,7 @@ body::after {
       $connectionBannerAction.style.display = 'none';
       return;
     }
-    if (googleStatus.connected) {
+    if (googleStatus.connected || googleDisconnectTimer !== null) {
       $connectionBanner.style.display = 'none';
       return;
     }
@@ -17431,7 +18515,9 @@ body::after {
   }
 
   function setConnectionState() {
+    updateGoogleDisconnectGrace();
     updateConnectionBanner();
+    renderEmptyState();
     refreshOpenComposePopoverBounds();
   }
 
@@ -17529,7 +18615,6 @@ body::after {
     lastStatusRenderSig = sig;
     setConnectionState();
     renderWhatsAppButton();
-    renderEmptyState();
     if ($waOverlay && $waOverlay.classList.contains('show')) {
       renderWhatsAppOverlay();
     }
@@ -17560,7 +18645,8 @@ body::after {
 
     const noConversations = allConversations.length === 0;
     const noPlatforms = !googleStatus.paired && !whatsAppStatus.paired && !whatsAppStatus.connected && !signalStatus.paired && !signalStatus.connected;
-    const googleDisconnected = !googleStatus.connected && googleStatus.paired && !googleStatus.needs_pairing;
+    const googleDisconnected = googleDisconnectTimer === null && !googleStatus.connected
+      && googleStatus.paired && !googleStatus.needs_pairing;
     let title = 'No conversations yet';
     let copy = 'Start a new conversation or wait for your linked platforms to finish syncing recent history.';
     let notes = [];
@@ -17930,6 +19016,7 @@ body::after {
     stopWhatsAppPolling();
     clearWhatsAppError();
     clearSignalError();
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   // ─── Contacts / CRM view ───
@@ -17943,6 +19030,7 @@ body::after {
   }
   function closeContacts() {
     if ($contactsOverlay) $contactsOverlay.classList.remove('show');
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   function formatLastContacted(ts) {
@@ -18589,32 +19677,26 @@ body::after {
           }
         }
       }
-      if ($searchInput.value.trim()) {
+      const searching = !!$searchInput.value.trim();
+      conversationsRefreshPendingAfterSearch = searching;
+      if (searching) {
         allConversations = convos;
-        conversationsRefreshPendingAfterSearch = true;
         renderTabs();
-        if (activeConversation) {
-          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-          if (refreshedActive) {
-            activeConversation = refreshedActive;
-            if (activeConvoId === refreshedActive.ConversationID) {
-              refreshConversationChrome();
-            }
-          }
-        }
-        return;
+      } else {
+        renderConversations(convos);
       }
-      conversationsRefreshPendingAfterSearch = false;
-      renderConversations(convos);
+      if ($newMsgOverlay.classList.contains('show')) updateNewMessageRoutes();
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
         if (refreshedActive) {
           activeConversation = refreshedActive;
           if (activeConvoId === refreshedActive.ConversationID) {
+            updateChatHeaderAvatar(refreshedActive);
             refreshConversationChrome();
           }
         }
       }
+      if (searching) return;
       const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
@@ -18629,7 +19711,7 @@ body::after {
       // but not in the narrow single-pane layout, where the right landing
       // surface is the list itself, not a thread with the list hidden
       // behind it.
-      const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
+      const narrowLayout = isNarrowLayout();
       if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
         const first = document.querySelector('.convo-item');
         if (first) first.click();
@@ -18827,8 +19909,12 @@ body::after {
           const message = context.message;
           const urls = extractMessageURLs(message.Body || '');
           const primaryURL = context.targetURL || urls[0] || '';
-          if (action === 'retry-queued-send') {
-            await retryQueuedSend(message.MessageID);
+          if (action === 'retry-queued-send' || action === 'send-queued-again') {
+            // The queue can send the message while the menu is open. Then the
+            // menu's item may no longer apply, or may need the warning it lacks.
+            const item = findQueuedSend(message.MessageID);
+            const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
+            if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
             return;
           }
           if (action === 'reply-message') {
@@ -19265,6 +20351,7 @@ body::after {
   function mediaTriggerSelector(mediaEl) {
     if (!mediaEl) return '';
     if (mediaEl.tagName === 'IMG') return '.msg-media img';
+    if (mediaEl.tagName === 'BUTTON') return CONVERT_BUTTON;
     if (mediaEl.tagName === 'VIDEO') {
       return mediaEl.classList.contains('msg-gif-video')
         ? '.msg-media video.msg-gif-video'
@@ -19281,7 +20368,9 @@ body::after {
     const liveMsg = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'))
       .find((node) => node.dataset.msgId === overlay._triggerMsgID);
     if (!liveMsg) return direct;
-    return liveMsg.querySelector(overlay._triggerSelector) || direct;
+    const live = liveMsg.querySelector(overlay._triggerSelector);
+    // The video may play by now, and then there is no button to convert it.
+    return live || (direct && direct.tagName === 'BUTTON' && liveMsg.querySelector('.msg-media video')) || direct;
   }
 
   function openMediaElementFullscreen(mediaEl, extraOptions = {}) {
@@ -19431,7 +20520,9 @@ body::after {
     const vid = overlay.querySelector('video');
     const triggerEl = resolveFullscreenTriggerEl(overlay);
     if (vid) {
-      const syncTime = (vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
+      // A converted video leaves the original's place alone.
+      const isOriginal = !!(overlay._triggerEl && overlay._triggerEl.tagName === 'VIDEO');
+      const syncTime = (isOriginal && vid.readyState >= 1 && Number.isFinite(vid.currentTime)) ? vid.currentTime : null;
       const applyInlineVideoSync = (targetVideo) => {
         if (!targetVideo || !targetVideo.isConnected || syncTime === null) return;
         try {
@@ -19497,7 +20588,9 @@ body::after {
         }
       }
     });
-    if (restoreFocus) {
+    if (restoreFocus && !vid && overlay._triggerMsgID && overlay._restoreFocusOnClose) {
+      restoreFullscreenPhotoFocus(overlay, triggerEl);
+    } else if (restoreFocus) {
       if (overlay._restoreFocusOnClose && triggerEl && triggerEl.isConnected && typeof triggerEl.focus === 'function') {
         triggerEl.focus();
       } else if (
@@ -19509,6 +20602,9 @@ body::after {
       ) {
         overlay._previousFocus.focus({ preventScroll: true });
       }
+    }
+    if (!nextSrc) {
+      scheduleVisibleReadReceiptCheck(80);
     }
   }
 
@@ -19849,6 +20945,109 @@ body::after {
     };
   }
 
+  function isConfirmedMediaMessage(message) {
+    return !isSendingMessageStatus(message.Status)
+      && !(message.IsFromMe && isFailedMessageStatus(message.Status));
+  }
+
+  function fullscreenPhotoIndex(overlay) {
+    let at = loadedMessages.findIndex(message => messageIDString(message) === overlay._triggerMsgID);
+    if (at < 0 && overlay._triggerMediaID) {
+      // Confirmation can replace the message ID. Don't guess between copies.
+      const matches = loadedMessages.filter(message => message.MediaID === overlay._triggerMediaID
+        && isConfirmedMediaMessage(message));
+      if (matches.length !== 1) return -1;
+      overlay._triggerMsgID = messageIDString(matches[0]);
+      at = loadedMessages.indexOf(matches[0]);
+    }
+    if (at >= 0) overlay._lastPhotoIndex = at;
+    return at;
+  }
+
+  // The loaded message with the photo before or after the open one. A photo
+  // that's missing or still being sent is skipped.
+  function neighborPhotoMessage(overlay, offset) {
+    let at = fullscreenPhotoIndex(overlay);
+    // If both IDs changed, use the last position for browsing only.
+    if (at < 0) at = Math.min(overlay._lastPhotoIndex ?? -1, loadedMessages.length - 1);
+    for (let i = at + offset; at >= 0 && loadedMessages[i]; i += offset) {
+      const message = loadedMessages[i];
+      if (messageMediaDownloadInfo(message).kind !== 'image') continue;
+      if (!isConfirmedMediaMessage(message)) continue;
+      if (unavailablePhotos.has(photoKey(message))) continue;
+      if (messageMediaDownloadInfo(message, messageElementByID(message.MessageID)).canDownload) return message;
+    }
+    return null;
+  }
+
+  function syncFullscreenPhotoNav() {
+    const overlay = document.querySelector('.msg-image-fullscreen');
+    const buttons = overlay ? Array.from(overlay.querySelectorAll('.fullscreen-prev, .fullscreen-next')) : [];
+    const photos = buttons.map(button => neighborPhotoMessage(overlay, button._photoOffset));
+    buttons.forEach((button, i) => {
+      button.setAttribute('aria-disabled', String(!photos[i]));
+      // Once shown, the buttons stay, so a redraw can't take focus away.
+      if (photos.some(Boolean)) button.hidden = false;
+    });
+  }
+
+  function revealFullscreenPhoto(message) {
+    if (!messageElementByID(message.MessageID)) {
+      // It's loaded but too far away to be drawn, so draw the part around it.
+      threadRenderWindowStart = loadedMessages.indexOf(message) - THREAD_RENDER_WINDOW_SIZE / 2;
+      renderLoadedMessages();
+    }
+    window.scrollToMessage(message.MessageID);
+    return messageElementByID(message.MessageID)?.querySelector('.msg-media img');
+  }
+
+  function restoreFullscreenPhotoFocus(overlay, triggerEl) {
+    const tryFocus = el => {
+      if (!el?.isConnected || el.disabled) return false;
+      el.focus();
+      return document.activeElement === el;
+    };
+    if (tryFocus(triggerEl)) return;
+    const message = loadedMessages[fullscreenPhotoIndex(overlay)];
+    if (message && !triggerEl?.isConnected && tryFocus(revealFullscreenPhoto(message))) return;
+    if (tryFocus($composeInput)) return;
+    // A thumbnail awaiting a retry is hidden, and the thread may be read-only.
+    const row = messageElementByID(overlay._triggerMsgID) || $messagesArea.querySelector('.msg') || $messagesArea;
+    row.tabIndex = -1;
+    tryFocus(row);
+  }
+
+  // Opens the photo before or after the open one, the same way as clicking it,
+  // and brings the thread to it. Closing returns there.
+  function moveFullscreenPhoto(overlay, offset) {
+    const message = neighborPhotoMessage(overlay, offset);
+    if (!message) return;
+    const button = document.activeElement?.closest('.fullscreen-prev, .fullscreen-next');
+    openMediaElementFullscreen(revealFullscreenPhoto(message), { fromKeyboard: true });
+    const opened = document.querySelector('.msg-image-fullscreen');
+    // Not on Close, where opening from the keyboard puts focus: Space would then
+    // close the viewer.
+    opened.focus({ preventScroll: true });
+    if (button) opened.querySelector(`.${button.className}`).focus({ preventScroll: true });
+  }
+
+  function setupFullscreenPhotoNav(overlay) {
+    [['fullscreen-prev', 'Previous photo', '‹', -1], ['fullscreen-next', 'Next photo', '›', 1]].forEach(([className, label, text, offset]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.hidden = true;
+      button._photoOffset = offset;
+      button.setAttribute('aria-label', label);
+      button.textContent = text;
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        moveFullscreenPhoto(overlay, offset);
+      });
+      overlay.appendChild(button);
+    });
+  }
+
   window.showFullscreen = function(src, type, options = {}) {
     if ($contextMenu && !$contextMenu.hidden) closeContextMenu();
     closeMessageAndComposePopovers();
@@ -19881,6 +21080,7 @@ body::after {
     const triggerMsg = triggerMsgEl && triggerMsgEl._renderedMessage ? triggerMsgEl._renderedMessage : null;
     overlay._triggerEl = triggerEl;
     overlay._triggerMsgID = triggerMsgEl && triggerMsgEl.dataset ? (triggerMsgEl.dataset.msgId || '') : '';
+    overlay._triggerMediaID = triggerMsg?.MediaID;
     overlay._triggerConvoID = String((triggerMsg && triggerMsg.ConversationID) || activeConvoId || '');
     overlay._triggerSelector = mediaTriggerSelector(triggerEl);
     overlay._restoreFocusOnClose = !!(options && options.fromKeyboard);
@@ -19957,7 +21157,8 @@ body::after {
       onReady: syncFullscreenMedia,
       onError: syncFullscreenMedia,
     });
-    mediaEl.src = src;
+    const convert = !!(options && options.convert);
+    if (!convert) mediaEl.src = src;
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -20003,7 +21204,9 @@ body::after {
     overlay.appendChild(mediaEl);
     overlay.appendChild(closeBtn);
     overlay.appendChild(downloadBtn);
+    const stopConversion = convert ? loadConvertedVideo(mediaEl, src) : null;
     imageZoom = !isVideo ? setupFullscreenImageZoom(overlay, mediaEl) : null;
+    if (!isVideo) setupFullscreenPhotoNav(overlay);
     overlay.appendChild(focusEndSentinel);
 
     const shouldSkipVideoToggle = isVideo ? attachVideoToggleClickFilter(mediaEl, overlay) : null;
@@ -20028,7 +21231,17 @@ body::after {
     });
 
     if (imageZoom) {
-      overlay._handleKeydown = (e) => imageZoom.handleKeydown(e);
+      overlay._handleKeydown = (e) => {
+        if (e.target.matches?.('input, textarea, select') || e.target.isContentEditable) return;
+        const browses = (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+          && !e.metaKey && !e.ctrlKey && !e.altKey && !overlay.classList.contains('is-zoomed');
+        if (browses) {
+          e.preventDefault();
+          moveFullscreenPhoto(overlay, e.key === 'ArrowLeft' ? -1 : 1);
+          return;
+        }
+        imageZoom.handleKeydown(e);
+      };
     } else {
       overlay._handleKeydown = (e) => {
         if (document.activeElement !== mediaEl && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -20045,8 +21258,10 @@ body::after {
         shouldSkipVideoToggle.cleanup();
       }
       if (imageZoom) imageZoom.cleanup();
+      if (stopConversion) stopConversion();
     };
     document.body.appendChild(overlay);
+    syncFullscreenPhotoNav();
     syncFullscreenMedia();
     if (isVideo) {
       mediaEl.play().catch(() => {});
@@ -20080,7 +21295,7 @@ body::after {
   }
 
   // Helper: deselect current conversation and return to empty state
-  function deselectConversation() {
+  function deselectConversation({ fromPopState = false } = {}) {
     const activeFullscreen = document.querySelector('.msg-image-fullscreen');
     if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
@@ -20091,6 +21306,7 @@ body::after {
       }
     }
     activeConvoId = null;
+    unavailablePhotos.clear();
     activeConvoIsGroup = false;
     activeConversation = null;
     resetLoadedThreadState();
@@ -20098,8 +21314,13 @@ body::after {
     if ($scheduledStrip) $scheduledStrip.innerHTML = '';
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
-    syncConversationURL('');
-    activeProtocolDetail = '';
+    if (!fromPopState) {
+      if (window.history.state?.openmessageThread) {
+        window.history.back();
+      } else {
+        syncConversationURL('');
+      }
+    }
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     closeContactPopover();
@@ -20230,9 +21451,7 @@ body::after {
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
-        cancelSidebarSearch();
-        conversationsRefreshPendingAfterSearch = false;
-        loadConversations();
+        leaveSidebarSearch();
         $searchInput.blur();
         return;
       }
@@ -20398,6 +21617,7 @@ body::after {
   function closeNewMsg() {
     $newMsgOverlay.classList.remove('show');
     hideSuggestions();
+    scheduleVisibleReadReceiptCheck(80);
   }
 
   // ── Contact autocomplete ──
@@ -20617,6 +21837,7 @@ body::after {
   if ($copyDiagnosticsBtn) $copyDiagnosticsBtn.addEventListener('click', () => { copyDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to copy diagnostics')); });
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
+  if ($readReceiptsBtn) $readReceiptsBtn.addEventListener('click', toggleReadReceipts);
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));
@@ -20626,6 +21847,27 @@ body::after {
   if ($emptyStateCta) $emptyStateCta.addEventListener('click', () => {
     handleLaunchAction($emptyStateCta.dataset.action).catch(err => showThreadFeedback(err.message || 'Action failed'));
   });
+  window.addEventListener('popstate', () => {
+    const targetId = conversationIDFromURL();
+    if (!targetId) {
+      pendingDeepLinkConversationID = '';
+      closeContextMenu();
+      if ($forwardOverlay && !$forwardOverlay.hidden && !forwarding) closeForwardDialog();
+      if (activeConvoId) {
+        deselectConversation({ fromPopState: true });
+      }
+      return;
+    }
+    if (targetId !== activeConvoId) {
+      const targetConvo = conversationByID(targetId);
+      if (targetConvo) {
+        selectConversation(targetConvo, { fromPopState: true }).catch(err => {
+          console.error('Failed to restore conversation from history:', err);
+        });
+      }
+    }
+  });
+
   document.getElementById('chat-back-btn').addEventListener('click', () => {
     deselectConversation();
   });
@@ -20748,8 +21990,284 @@ body::after {
     });
   }
 
+  const SIDEBAR_DEFAULT_WIDTH = 390;
+  const SIDEBAR_MIN_WIDTH = 260;
+  const SIDEBAR_MAX_WIDTH = 560;
+  const SIDEBAR_WIDTH_STORAGE_KEY = 'openmessage:sidebar-width';
+  let activeSidebarResize = null;
+
+  function maxSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, halfViewport));
+  }
+
+  function defaultSidebarWidth() {
+    const halfViewport = Math.floor((window.innerWidth || 1280) * 0.5);
+    return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_DEFAULT_WIDTH, halfViewport));
+  }
+
+  function clampSidebarWidth(width) {
+    const numeric = Number(width);
+    if (!Number.isFinite(numeric)) return defaultSidebarWidth();
+    return Math.round(Math.min(maxSidebarWidth(), Math.max(SIDEBAR_MIN_WIDTH, numeric)));
+  }
+
+  function readStoredSidebarWidth() {
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      if (raw === null || raw.trim() === '') return null;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStoredSidebarWidth(width) {
+    try {
+      if (width === null) {
+        window.localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
+      }
+    } catch {}
+  }
+
+  function applySidebarWidth(width) {
+    if (!$app) return;
+    if (width === null) {
+      $app.style.removeProperty('--sidebar-width');
+      if ($sidebarResizer) {
+        $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+        $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+        $sidebarResizer.setAttribute('aria-valuenow', String(defaultSidebarWidth()));
+      }
+      return;
+    }
+    const clamped = clampSidebarWidth(width);
+    $app.style.setProperty('--sidebar-width', `${clamped}px`);
+    if ($sidebarResizer) {
+      $sidebarResizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_WIDTH));
+      $sidebarResizer.setAttribute('aria-valuemax', String(maxSidebarWidth()));
+      $sidebarResizer.setAttribute('aria-valuenow', String(clamped));
+    }
+  }
+
+  function resetSidebarWidth() {
+    writeStoredSidebarWidth(null);
+    applySidebarWidth(null);
+  }
+
+  function initSidebarResizer() {
+    const stored = readStoredSidebarWidth();
+    applySidebarWidth(stored);
+
+    window.addEventListener('resize', () => {
+      if (activeSidebarResize) return;
+      const currentStored = readStoredSidebarWidth();
+      applySidebarWidth(currentStored);
+    });
+
+    if (!$sidebarResizer || !$sidebar) return;
+
+    const finishResize = (persist) => {
+      if (!activeSidebarResize) return;
+      const { pointerId, currentWidth, moved } = activeSidebarResize;
+      activeSidebarResize = null;
+      document.body.classList.remove('sidebar-resizing');
+      try {
+        if ($sidebarResizer.hasPointerCapture(pointerId)) {
+          $sidebarResizer.releasePointerCapture(pointerId);
+        }
+      } catch {}
+      if (persist) {
+        if (moved && Number.isFinite(currentWidth)) {
+          writeStoredSidebarWidth(currentWidth);
+        }
+      } else {
+        applySidebarWidth(readStoredSidebarWidth());
+      }
+    };
+
+    $sidebarResizer.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      e.preventDefault();
+      const startWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
+      activeSidebarResize = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startWidth,
+        currentWidth: clampSidebarWidth(startWidth),
+        moved: false,
+      };
+      document.body.classList.add('sidebar-resizing');
+      try {
+        $sidebarResizer.setPointerCapture(e.pointerId);
+      } catch {}
+    });
+
+    $sidebarResizer.addEventListener('pointermove', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      const nextWidth = clampSidebarWidth(activeSidebarResize.startWidth + (e.clientX - activeSidebarResize.startX));
+      if (nextWidth !== activeSidebarResize.currentWidth) {
+        activeSidebarResize.moved = true;
+      }
+      activeSidebarResize.currentWidth = nextWidth;
+      applySidebarWidth(nextWidth);
+    });
+
+    $sidebarResizer.addEventListener('pointerup', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(true);
+    });
+
+    $sidebarResizer.addEventListener('pointercancel', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('lostpointercapture', (e) => {
+      if (!activeSidebarResize || e.pointerId !== activeSidebarResize.pointerId) return;
+      finishResize(false);
+    });
+
+    $sidebarResizer.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      finishResize(false);
+      resetSidebarWidth();
+    });
+
+    $sidebarResizer.addEventListener('keydown', (e) => {
+      if (window.matchMedia('(max-width: 768px)').matches) return;
+      const currentWidth = $sidebar.getBoundingClientRect().width || defaultSidebarWidth();
+      let nextWidth = null;
+      if (e.key === 'ArrowLeft') {
+        nextWidth = clampSidebarWidth(currentWidth - 16);
+      } else if (e.key === 'ArrowRight') {
+        nextWidth = clampSidebarWidth(currentWidth + 16);
+      } else if (e.key === 'Home') {
+        nextWidth = SIDEBAR_MIN_WIDTH;
+      } else if (e.key === 'End') {
+        nextWidth = maxSidebarWidth();
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        resetSidebarWidth();
+        return;
+      }
+      if (nextWidth !== null) {
+        e.preventDefault();
+        applySidebarWidth(nextWidth);
+        writeStoredSidebarWidth(nextWidth);
+      }
+    });
+  }
+
+  function initMobileViewportSync() {
+    const root = document.documentElement;
+    let rafId = 0;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+    }
+
+    function isEditableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+      if (tag === 'INPUT') {
+        const type = String(el.type || 'text').toLowerCase();
+        const nonText = new Set([
+          'button', 'checkbox', 'color', 'file', 'hidden',
+          'image', 'radio', 'range', 'reset', 'submit',
+        ]);
+        return !nonText.has(type) && !el.disabled && !el.readOnly;
+      }
+      return !!el.isContentEditable;
+    }
+
+    function clearViewportVars() {
+      const hadVars = root.style.getPropertyValue('--vvh') !== ''
+        || root.style.getPropertyValue('--vv-top') !== '';
+      root.style.removeProperty('--vvh');
+      root.style.removeProperty('--vv-top');
+      if (hadVars && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+    }
+
+    function syncViewport() {
+      rafId = 0;
+      if (!isMobileViewport()) {
+        clearViewportVars();
+        return;
+      }
+
+      const layoutW = window.innerWidth || root.clientWidth || 0;
+      const layoutH = window.innerHeight || root.clientHeight || 0;
+      const vv = window.visualViewport;
+      if (vv && ((vv.scale && vv.scale > 1.05) || (layoutW > 0 && vv.width > 0 && vv.width < layoutW * 0.95))) {
+        clearViewportVars();
+        return;
+      }
+
+      const vvH = vv && vv.height > 0 ? Math.round(vv.height) : layoutH;
+      const vvTop = vv && vv.offsetTop > 0 ? Math.round(vv.offsetTop) : 0;
+      if (!vvH) return;
+
+      const nextVvh = `${vvH}px`;
+      const nextVvTop = `${vvTop}px`;
+      const changed = root.style.getPropertyValue('--vvh') !== nextVvh
+        || root.style.getPropertyValue('--vv-top') !== nextVvTop;
+      root.style.setProperty('--vvh', nextVvh);
+      root.style.setProperty('--vv-top', nextVvTop);
+      if (changed && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+
+      if (vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
+        document.scrollingElement.scrollTop = 0;
+      }
+    }
+
+    function scheduleViewportSync() {
+      if (rafId) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(syncViewport);
+      } else {
+        syncViewport();
+      }
+    }
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleViewportSync, { passive: true });
+      window.visualViewport.addEventListener('scroll', scheduleViewportSync, { passive: true });
+    }
+    window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    window.addEventListener('orientationchange', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    }, { passive: true });
+
+    document.addEventListener('focusin', (ev) => {
+      if (!isEditableElement(ev.target)) return;
+      scheduleViewportSync();
+      window.setTimeout(syncViewport, 100);
+      window.setTimeout(syncViewport, 280);
+    });
+    document.addEventListener('focusout', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    });
+
+    syncViewport();
+  }
+
   // ─── Init ───
+  initSidebarResizer();
+  initMobileViewportSync();
   registerServiceWorker();
+  syncReadReceiptsButton();
   syncNotificationButton();
   refreshNativeNotificationState()
     .then(() => syncNotificationButton())

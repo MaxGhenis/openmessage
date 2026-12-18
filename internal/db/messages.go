@@ -244,29 +244,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
 			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
 	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
-	if err != nil {
-		return err
-	}
-	if protocol := DisplayProtocolFromStatus(m.Status); protocol != "" && strings.TrimSpace(m.ConversationID) != "" {
-		if _, err := tx.Exec(`UPDATE conversations SET display_protocol = ? WHERE conversation_id = ?`, protocol, m.ConversationID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func DisplayProtocolFromStatus(status string) string {
-	upper := strings.ToUpper(strings.TrimSpace(status))
-	if upper == "" {
-		return ""
-	}
-	if strings.Contains(upper, "RCS") {
-		return "RCS"
-	}
-	if strings.Contains(upper, "TEXT") || strings.Contains(upper, "SMS") {
-		return "Text"
-	}
-	return ""
+	return err
 }
 
 // UpdateMessageReactions replaces a message's reactions JSON with what change
@@ -281,6 +259,14 @@ func DisplayProtocolFromStatus(status string) string {
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
 func (s *Store) UpdateMessageReactions(messageID string, change func(stored string) (string, bool, error)) (bool, error) {
+	return s.UpdateMessageReactionsWithServerTS(messageID, 0, change)
+}
+
+// UpdateMessageReactionsWithServerTS updates a message's reactions via change
+// and records the highest Signal serverReceivedTimestamp seen on a live
+// reaction event (including idempotent deliveries where changed is false).
+// Passing serverTS <= 0 preserves the stored timestamp.
+func (s *Store) UpdateMessageReactionsWithServerTS(messageID string, serverTS int64, change func(stored string) (string, bool, error)) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -288,7 +274,8 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 	defer tx.Rollback()
 
 	var stored string
-	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	var storedServerTS int64
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -296,8 +283,57 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 		return false, err
 	}
 	reactions, changed, err := change(stored)
-	if err != nil || !changed {
+	if err != nil {
 		return false, err
+	}
+	nextServerTS := storedServerTS
+	if serverTS > nextServerTS {
+		nextServerTS = serverTS
+	}
+	if !changed {
+		if nextServerTS > storedServerTS {
+			if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, reactions, nextServerTS, messageID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ReplaceSignalDesktopReactions replaces a message's stored reactions with
+// Desktop's list if and only if desktopServerTS is strictly greater than the
+// message's latest live reaction serverReceivedTimestamp. An empty list never
+// replaces anything: Desktop reports the same empty value for a message whose
+// reactions it never saw or couldn't parse, so it isn't evidence of a removal.
+func (s *Store) ReplaceSignalDesktopReactions(messageID, reactions string, desktopServerTS int64) (bool, error) {
+	if strings.TrimSpace(reactions) == "" {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var stored string
+	var storedServerTS int64
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if desktopServerTS <= storedServerTS {
+		return false, nil
+	}
+	if reactions == stored {
+		return false, nil
 	}
 	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
 		return false, err
@@ -473,6 +509,33 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		return "", err
 	}
 	return m.MessageID, nil
+}
+
+// RecordConfirmedSend stores a send that the v2 outbox has confirmed. The
+// projector stores the last day's sends again after every restart, and by then
+// a receipt or an import may have updated the row. So a row stored in the same
+// conversation keeps its time and status if it has both, and the conversation
+// never moves back.
+func (s *Store) RecordConfirmedSend(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	send := *m
+	err = tx.QueryRow(`SELECT timestamp_ms, status FROM messages
+		WHERE message_id = ? AND conversation_id = ? AND timestamp_ms > 0 AND status != ''`,
+		m.MessageID, m.ConversationID).Scan(&send.TimestampMS, &send.Status)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, &send); err != nil {
+		return err
+	}
+	if err := bumpConversationTimestampExec(tx, send.ConversationID, send.TimestampMS); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {

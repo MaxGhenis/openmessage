@@ -940,12 +940,25 @@ func TestSentMessageSyncKeepsAttachmentFilesItDidNotStage(t *testing.T) {
 		t.Fatalf("UpsertMessage(): %v", err)
 	}
 
-	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1"}]}}}}`
+	storeSignalAttachmentForTest(t, bridge.configDir, "remote-attachment-1", "png-bytes")
+	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1","size":9}]}}}}`
 	if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
 		t.Fatalf("handleReceiveOutput(): %v", err)
 	}
 	if _, err := os.Stat(desktopFile); err != nil {
 		t.Fatalf("sync echo deleted an attachment file the bridge never staged: %v", err)
+	}
+}
+
+// storeSignalAttachmentForTest puts a file where signal-cli keeps what it downloaded.
+func storeSignalAttachmentForTest(t *testing.T, configDir, id, data string) {
+	t.Helper()
+	dir := filepath.Join(configDir, "attachments")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("create signal-cli attachment dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id), []byte(data), 0o600); err != nil {
+		t.Fatalf("write signal-cli attachment: %v", err)
 	}
 }
 
@@ -1059,7 +1072,8 @@ func TestSentMessageSyncDoesNotDuplicateWebSentMedia(t *testing.T) {
 
 	// History sync replays the same send as a SentMessage transcript with the
 	// same sender timestamp.
-	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1"}]}}}}`
+	storeSignalAttachmentForTest(t, bridge.configDir, "remote-attachment-1", "png-bytes")
+	payload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":1700000000123,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","timestamp":1700000000123,"message":"","attachments":[{"contentType":"image/png","id":"remote-attachment-1","size":9}]}}}}`
 	if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
 		t.Fatalf("handleReceiveOutput(): %v", err)
 	}
@@ -1896,6 +1910,41 @@ func TestReplayReceiveRecoveryQueueKeepsUnresolvedSignalPayloads(t *testing.T) {
 	}
 	if len(convos) != 0 {
 		t.Fatalf("unexpected stored conversations: %+v", convos)
+	}
+}
+
+// Older versions queued stray "{" lines that replay could never resolve, so
+// they counted as messages waiting for recovery forever.
+func TestReplayReceiveRecoveryQueueDropsStrayBraces(t *testing.T) {
+	bridge := &Bridge{logger: zerolog.Nop(), configDir: t.TempDir()}
+	cutOff := `{"envelope":{"source":"+15551230001"`
+	var queue []byte
+	for _, raw := range []string{"{", cutOff, "{\n"} {
+		encoded, err := json.Marshal(signalReceiveRecoveryRecord{
+			TimestampMS: 1700000000123, Account: "+15551230000", Reason: "unmarshal_failed", Raw: raw,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue = append(append(queue, encoded...), '\n')
+	}
+	if err := os.WriteFile(bridge.receiveRecoveryPath(), queue, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bridge.replayReceiveRecoveryQueue("+15551230000")
+
+	status := bridge.receiveRecoveryStatus()
+	if status == nil || status.PendingCount != 1 {
+		t.Fatalf("status = %+v, want only the cut-off message pending", status)
+	}
+	kept, err := os.ReadFile(bridge.receiveRecoveryPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record signalReceiveRecoveryRecord
+	if err := json.Unmarshal(kept, &record); err != nil || record.Raw != cutOff {
+		t.Fatalf("queue = %q (%v), want the cut-off message", kept, err)
 	}
 }
 
@@ -3389,6 +3438,7 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 		{"body mismatch", "hello signal extra", 500 * time.Millisecond, false, true},
 		{"timestamp drift beyond 15s", "hello signal", 20 * time.Second, false, true},
 		{"no local candidate at all", "", 0, false, false},
+		{"an edited copy at the same time", "hello signal, edited", 0, false, true},
 	}
 
 	for _, tc := range cases {
@@ -3445,6 +3495,34 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 				t.Fatalf("warn logged=%v want=%v (log=%q)", gotWarn, tc.wantWarn, logged)
 			}
 		})
+	}
+}
+
+// A sent message whose imported copy has since been edited is matched as on
+// main: to a nearby message with its text.
+func TestMatchLocalOutgoingMessagePassesAnEditedImport(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	conversationID := "signal:+15551234567"
+	sentAt := int64(1700000000000)
+	for _, row := range []struct {
+		at   int64
+		body string
+	}{{sentAt, "hello signal, edited"}, {sentAt - 5_000, "hello signal"}} {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: localOutgoingMessageID(conversationID, row.at, ""), ConversationID: conversationID,
+			SenderNumber: "+15551230000", Body: row.body, TimestampMS: row.at, Status: "sent",
+			IsFromMe: true, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(): %v", err)
+		}
+	}
+	bridge := &Bridge{store: store, logger: zerolog.Nop()}
+	if hit := bridge.matchLocalOutgoingMessage(conversationID, "hello signal", sentAt); hit == nil || hit.MessageID != localOutgoingMessageID(conversationID, sentAt-5_000, "") {
+		t.Fatalf("matched %+v, want the nearby message with that text", hit)
 	}
 }
 

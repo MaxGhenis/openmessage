@@ -12,9 +12,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
@@ -130,6 +133,7 @@ type APIOptions struct {
 	IdentityName                        string
 	IsConnected                         StatusChecker
 	GoogleStatus                        func() any
+	GooglePhoneProtocol                 func(*db.Conversation) string
 	RecordGoogleSend                    func(success bool) // tracks Google send outcomes for stuck-session detection
 	RecordGoogleSendError               func(error)        // tracks auth/dead-session send errors for needs_repair
 	GooglePhoneResponding               func() bool
@@ -179,6 +183,12 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
+
+	// Outbound read receipts (Stage 1: WhatsApp + Signal) track live incoming
+	// messages in memory pinned to the receiving transport client.
+	ReadReceiptTracker      *ReadReceiptTracker
+	SendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
+	SendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -212,18 +222,20 @@ func (o APIOptions) whatsAppMediaTranscoderReady(data []byte) bool {
 }
 
 type SearchResult struct {
-	ConversationID  string `json:"ConversationID"`
-	Name            string `json:"Name"`
-	IsGroup         bool   `json:"IsGroup"`
-	Participants    string `json:"Participants,omitempty"`
-	LastMessageTS   int64  `json:"LastMessageTS"`
-	UnreadCount     int    `json:"UnreadCount"`
-	SourcePlatform  string `json:"source_platform,omitempty"`
-	DisplayProtocol string `json:"display_protocol,omitempty"`
-	IsFavorite      bool   `json:"is_favorite,omitempty"`
-	UnifiedID       string `json:"unified_id,omitempty"`
-	UnifiedName     string `json:"unified_name,omitempty"`
-	Preview         string `json:"preview,omitempty"`
+	ConversationID   string `json:"ConversationID"`
+	Name             string `json:"Name"`
+	IsGroup          bool   `json:"IsGroup"`
+	Participants     string `json:"Participants,omitempty"`
+	LastMessageTS    int64  `json:"LastMessageTS"`
+	UnreadCount      int    `json:"UnreadCount"`
+	SourcePlatform   string `json:"source_platform,omitempty"`
+	DisplayProtocol  string `json:"display_protocol,omitempty"`
+	IsFavorite       bool   `json:"is_favorite,omitempty"`
+	NotificationMode string `json:"notification_mode,omitempty"`
+	Tab              string `json:"tab,omitempty"`
+	UnifiedID        string `json:"unified_id,omitempty"`
+	UnifiedName      string `json:"unified_name,omitempty"`
+	Preview          string `json:"preview,omitempty"`
 }
 
 // APIHandler creates a handler with minimal options (used by tests).
@@ -247,6 +259,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		reads = store
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
+	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -581,7 +594,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID)
 		return err
 	}
-	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey) {
+	// The send keys this process has claimed. Only this handler claims them, and
+	// serve holds the instance lock. So a send in progress that isn't here belongs
+	// to a process that died, and its message may or may not have gone out.
+	var claimedSendsMu sync.Mutex
+	claimedSends := map[string]bool{}
+	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey, interrupted bool) {
 		w.Header().Set("Content-Type", "application/json")
 		payload := map[string]any{
 			"deduplicated": true,
@@ -597,11 +615,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				payload["success"] = false
 				payload["status"] = "SENDING"
 				payload["error"] = "message send already in progress for this idempotency key"
+				if interrupted {
+					payload["status"] = "INTERRUPTED"
+					payload["interrupted_at"] = item.UpdatedAtMS
+					payload["error"] = "OpenMessage stopped while this was sending, so it may already have been sent. Check the conversation before you send it again."
+				}
 				w.WriteHeader(http.StatusConflict)
 			case db.OutgoingSendStatusFailed:
 				payload["success"] = false
 				payload["status"] = "FAILED"
-				payload["error"] = "message send already failed for this idempotency key"
+				payload["interrupted_at"] = item.UpdatedAtMS
+				payload["error"] = "The last try failed, but the message may already have been sent. Check the conversation before you send it again."
 				w.WriteHeader(http.StatusConflict)
 			case db.OutgoingSendStatusLocalStoreFailed:
 				payload["status"] = "SENT_LOCAL_STORE_FAILED"
@@ -610,17 +634,28 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		writeJSON(w, payload)
 	}
-	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string) (bool, bool) {
+	// sendAgain is the interrupted_at of a send the person chose to repeat, or 0.
+	claimIdempotentSend := func(w http.ResponseWriter, key, conversationID string, sendAgain int64) (bool, bool) {
 		if key == "" {
 			return true, true
 		}
+		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
+		// A send this process is still working on can't be repeated.
+		if err == nil && !claimed && sendAgain > 0 && (existing.Status == db.OutgoingSendStatusFailed || !claimedSends[key]) {
+			claimed, err = store.ReclaimOutgoingSendKey(key, sendAgain)
+		}
+		if err == nil && claimed {
+			claimedSends[key] = true
+		}
+		interrupted := !claimedSends[key]
+		claimedSendsMu.Unlock()
 		if err != nil {
 			httpError(w, "claim idempotency key: "+err.Error(), 500)
 			return false, false
 		}
 		if !claimed {
-			writeIdempotentSendResponse(w, existing)
+			writeIdempotentSendResponse(w, existing, interrupted)
 			return false, true
 		}
 		return true, true
@@ -640,6 +675,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err := store.ReleaseOutgoingSendKey(key); err != nil {
 			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release idempotent send")
 		}
+	}
+	// failIdempotentSend records a WhatsApp or Signal send that failed. If nothing
+	// went out, it gives the key back, so a retry sends the message. If it may have
+	// gone out, the key stays taken until the person asks to send it again.
+	failIdempotentSend := func(key string, nothingSent bool) {
+		if nothingSent {
+			releaseIdempotentSend(key)
+			return
+		}
+		completeIdempotentSend(key, "", db.OutgoingSendStatusFailed)
 	}
 	writeLocalStoreFailedSend := func(w http.ResponseWriter, messageID string, err error) {
 		w.Header().Set("Content-Type", "application/json")
@@ -742,8 +787,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if fetchLinkPreviewImage == nil {
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
-	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
+	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string, sendAgain int64) {
+		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID, sendAgain)
 		if !handled || !proceed {
 			return
 		}
@@ -768,7 +813,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -802,7 +847,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, err.Error(), http.StatusRequestTimeout)
 				return
 			case errors.Is(err, whatsapplive.ErrMediaUnsupported):
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), http.StatusUnprocessableEntity)
 				return
 			case errors.Is(err, errWhatsAppLocalStore):
@@ -814,7 +859,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, nothingWentOut(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1027,6 +1072,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if err := enrichConversationPreviews(reads, convos); err != nil {
 			httpError(w, "conversation previews: "+err.Error(), 500)
 			return
+		}
+		for _, conv := range convos {
+			opts.setPhoneProtocol(conv)
 		}
 		writeJSON(w, convos)
 	})
@@ -1568,7 +1616,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 	})
 
-	// DELETE /api/schedule/{id} — cancel a still-pending scheduled message.
+	// DELETE /api/schedule/{id} — cancel a still-pending scheduled message, or
+	// dismiss one that failed.
 	mux.HandleFunc("/api/schedule/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
 			httpError(w, "method not allowed", 405)
@@ -1690,7 +1739,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			logger.Warn().Err(err).Msg("conversation metadata search failed; serving message hits only")
 			convos = nil
 		}
-		results := mergeSearchResults(reads, identityStore, msgs, convos, limit)
+		results := mergeSearchResults(reads, identityStore, opts.setPhoneProtocol, msgs, convos, limit)
 		writeJSON(w, results)
 	})
 
@@ -1850,6 +1899,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Message        string `json:"message"`
 			ReplyToID      string `json:"reply_to_id,omitempty"`
 			IdempotencyKey string `json:"idempotency_key,omitempty"`
+			SendAgain      int64  `json:"send_again,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -1864,7 +1914,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID)
+		proceed, handled := claimIdempotentSend(w, idempotencyKey, req.ConversationID, req.SendAgain)
 		if !handled || !proceed {
 			return
 		}
@@ -1884,7 +1934,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, nothingWentOut(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1914,7 +1964,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -2126,6 +2176,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Caption        string `json:"caption"`
 			ReplyToID      string `json:"reply_to_id"`
 			IdempotencyKey string `json:"idempotency_key"`
+			SendAgain      int64  `json:"send_again"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -2201,7 +2252,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled", http.StatusRequestTimeout)
 			return
 		}
-		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey, req.SendAgain)
 	})
 
 	mux.HandleFunc("/api/send-media", func(w http.ResponseWriter, r *http.Request) {
@@ -2238,10 +2289,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
 			return
 		}
-		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
+		sendAgain, _ := strconv.ParseInt(r.FormValue("send_again"), 10, 64)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey, sendAgain)
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(logger.WithContext(r.Context()))
 		msgID := strings.TrimPrefix(r.URL.Path, "/api/media/")
 		if msgID == "" {
 			httpError(w, "message_id required", 400)
@@ -2902,6 +2955,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 
+	mux.HandleFunc("/api/read-receipts", receiptDispatcher.handleReadReceipts)
+
 	mux.HandleFunc("/api/drafts", func(w http.ResponseWriter, r *http.Request) {
 		conversationID := r.URL.Query().Get("conversation_id")
 		if conversationID == "" {
@@ -3036,7 +3091,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// detached send is in flight (or after an ambiguous timeout) gets
 		// 409 Conflict instead of sending twice.
 		draftSendKey := "internal/draft/" + req.DraftID
-		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID, 0)
 		if !handled || !proceed {
 			return
 		}
@@ -3643,7 +3698,7 @@ func isProtectedLocalPath(path string) bool {
 }
 
 // setSecurityHeaders adds defense-in-depth headers. script-src allows only
-// same-origin files and the UI's one inline script, by hash (see csp.go): the
+// same-origin files and the UI's inline scripts, by hash (see csp.go): the
 // UI attaches every event handler from script, so injected markup cannot run
 // code even if an escaping bug lets it in. The rest of the policy contains a
 // missed sink's blast radius: fetches, images and media can't reach
@@ -3768,7 +3823,20 @@ func splitHostPortDefault(hostport, defaultPort string) (string, string, bool) {
 	return u.Hostname(), port, true
 }
 
-func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
+// setPhoneProtocol labels a conversation that has no label with what the phone
+// reports. A label from the chat's newest protocol notice stays: Google adds a
+// notice each time a chat switches between RCS and Text, so the notice can be
+// newer than the last report this process saw.
+func (opts APIOptions) setPhoneProtocol(conv *db.Conversation) {
+	if opts.GooglePhoneProtocol == nil || conv.DisplayProtocol != "" {
+		return
+	}
+	if label := opts.GooglePhoneProtocol(conv); label != "" {
+		conv.DisplayProtocol = label
+	}
+}
+
+func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, setPhoneProtocol func(*db.Conversation), msgs []*db.Message, convos []*db.Conversation, limit int) []SearchResult {
 	results := make([]SearchResult, 0, limit)
 	seen := make(map[string]struct{}, limit)
 	var identityIndex map[string]unifiedConversationIdentity
@@ -3789,6 +3857,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err != nil || conv == nil {
 			continue
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, msg.TimestampMS, searchPreviewForMessage(msg), identityIndex))
 	}
 
@@ -3801,6 +3870,7 @@ func mergeSearchResults(reads readsource.ReadSource, identityStore *db.Store, ms
 		if err == nil && len(msgs) > 0 {
 			preview = searchPreviewForMessage(msgs[0])
 		}
+		setPhoneProtocol(conv)
 		appendResult(searchResultForConversation(conv, conv.LastMessageTS, preview, identityIndex))
 	}
 
@@ -3901,16 +3971,18 @@ func loadUnifiedIdentityIndex(store *db.Store) map[string]unifiedConversationIde
 
 func searchResultForConversation(conv *db.Conversation, timestamp int64, preview string, identityIndex map[string]unifiedConversationIdentity) SearchResult {
 	result := SearchResult{
-		ConversationID:  conv.ConversationID,
-		Name:            conv.Name,
-		IsGroup:         conv.IsGroup,
-		Participants:    conv.Participants,
-		LastMessageTS:   timestamp,
-		UnreadCount:     conv.UnreadCount,
-		SourcePlatform:  conv.SourcePlatform,
-		DisplayProtocol: conv.DisplayProtocol,
-		IsFavorite:      conv.IsFavorite,
-		Preview:         preview,
+		ConversationID:   conv.ConversationID,
+		Name:             conv.Name,
+		IsGroup:          conv.IsGroup,
+		Participants:     conv.Participants,
+		LastMessageTS:    timestamp,
+		UnreadCount:      conv.UnreadCount,
+		SourcePlatform:   conv.SourcePlatform,
+		DisplayProtocol:  conv.DisplayProtocol,
+		IsFavorite:       conv.IsFavorite,
+		NotificationMode: conv.NotificationMode,
+		Tab:              conv.Tab,
+		Preview:          preview,
 	}
 	if identity, ok := unifiedIdentityForConversation(conv, identityIndex); ok {
 		result.UnifiedID = identity.ID
@@ -4171,6 +4243,177 @@ func setMediaSecurityHeaders(
 	)
 }
 
+var videoSlot sync.Mutex
+var maxConvertedVideoBytes int64 = 400 << 20
+var videoTimeout = func(size int64) time.Duration {
+	return min(15*time.Minute, max(2*time.Minute, time.Duration(size>>20)*5*time.Second))
+}
+
+// WaitForVideoConversion joins the request after serve cancels its base context.
+func WaitForVideoConversion() {
+	videoSlot.Lock()
+	videoSlot.Unlock()
+}
+
+func convertVideo(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) error {
+	etag := w.Header().Get("ETag")
+	w.Header().Del("ETag")
+	w.Header().Del(importSHA256Header)
+	w.Header().Del("Content-Disposition")
+	w.Header().Set("Cache-Control", "no-store")
+	whole := http.Header{"X-Media-Converted": {"h264"}}
+	if etag != "" {
+		// The browser may keep the whole result, but must ask before reusing it.
+		// Change the ETag's suffix when the conversion changes.
+		etag = strings.TrimSuffix(etag, `"`) + `-h264"`
+		whole.Set("ETag", etag)
+		whole.Set("Cache-Control", "private, no-cache")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			maps.Copy(w.Header(), whole)
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+	}
+	if !videoSlot.TryLock() {
+		httpError(w, "another video is converting", 503)
+		return nil
+	}
+	defer videoSlot.Unlock()
+	size, endErr := src.Seek(0, io.SeekEnd)
+	_, rewindErr := src.Seek(0, io.SeekStart)
+	if err := errors.Join(r.Context().Err(), endErr, rewindErr); err != nil {
+		return err
+	}
+	if size > 200<<20 {
+		httpError(w, "video exceeds 200 MiB", 413)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), videoTimeout(size))
+	defer cancel()
+	dir, err := os.MkdirTemp("", "openmessage-video-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	input, err := os.CreateTemp(dir, "input-*")
+	if err != nil {
+		return err
+	}
+	if err := copyContextN(ctx, input, src, size); err != nil {
+		_ = input.Close()
+		return err
+	}
+	if err := input.Close(); err != nil {
+		return err
+	}
+	output, err := os.CreateTemp(dir, "output-*")
+	if err != nil {
+		return err
+	}
+	defer output.Close()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+		"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav",
+		"-i", input.Name(), "-map", "0:V:0", "-map", "0:a:0?",
+		"-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-movflags", "+faststart", "-fs", strconv.FormatInt(maxConvertedVideoBytes, 10), "-f", "mp4", output.Name())
+	runErr := cmd.Run()
+	info, statErr := output.Stat()
+	if statErr == nil && info.Size() >= maxConvertedVideoBytes {
+		httpError(w, "converted video too large", 413)
+		return nil
+	}
+	if err := errors.Join(runErr, statErr); err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	setMediaSecurityHeaders(w, "no-store", "video/mp4", media.DispositionInline, "video.mp4")
+	http.ServeContent(
+		&status200HeaderWriter{ResponseWriter: w, header: whole},
+		prepareMediaRangeRequest(r, output, info.Size()),
+		"", time.Time{}, output,
+	)
+	return nil
+}
+
+type status200HeaderWriter struct {
+	http.ResponseWriter
+	header http.Header
+	wrote  bool
+}
+
+func (w *status200HeaderWriter) WriteHeader(code int) {
+	if !w.wrote {
+		w.wrote = true
+		if code == http.StatusOK {
+			maps.Copy(w.Header(), w.header)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *status200HeaderWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *status200HeaderWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
+func (w *status200HeaderWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func copyContextN(ctx context.Context, dst io.Writer, src io.Reader, n int64) error {
+	buf := make([]byte, 32*1024)
+	var written int64
+	emptyReads := 0
+	for written < n {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := len(buf)
+		if rem := n - written; rem < int64(chunk) {
+			chunk = int(rem)
+		}
+		nr, readErr := src.Read(buf[:chunk])
+		if nr > 0 {
+			emptyReads = 0
+			nw, writeErr := dst.Write(buf[:nr])
+			written += int64(nw)
+			if writeErr != nil {
+				return writeErr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		} else if readErr == nil {
+			emptyReads++
+			if emptyReads >= 100 {
+				return io.ErrNoProgress
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && written == n {
+				return nil
+			}
+			return readErr
+		}
+	}
+	return nil
+}
+
 func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
 	if r == nil {
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -4178,6 +4421,16 @@ func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeek
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
 		_, _ = io.Copy(w, rs)
+		return
+	}
+	if r.Method == http.MethodGet && r.Pattern == "/api/media/" && r.URL.Query().Get("compat") == "h264" &&
+		strings.HasPrefix(w.Header().Get("Content-Type"), "video/") && !requestForcesDownload(r) {
+		if err := convertVideo(w, r, rs); errors.Is(err, exec.ErrNotFound) {
+			httpError(w, "ffmpeg unavailable", 501)
+		} else if err != nil {
+			zerolog.Ctx(r.Context()).Error().Err(err).Msg("Video conversion failed")
+			httpError(w, "video conversion failed", 500)
+		}
 		return
 	}
 	req := prepareMediaRangeRequest(r, rs, size)
@@ -4437,24 +4690,7 @@ func normalizeInternationalNumber(raw string) (string, error) {
 // canonicalGoogleE164 validates an international E.164 number (7-15 digits
 // after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
 func canonicalGoogleE164(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "+") {
-		return "", false
-	}
-	var digits strings.Builder
-	for _, r := range trimmed[1:] {
-		switch {
-		case r >= '0' && r <= '9':
-			digits.WriteRune(r)
-		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
-		default:
-			return "", false
-		}
-	}
-	if digits.Len() < 7 || digits.Len() > 15 {
-		return "", false
-	}
-	return "+" + digits.String(), true
+	return client.InternationalNumber(raw)
 }
 
 // canonicalGoogleSeedNumber accepts unambiguous canonical Google wire
