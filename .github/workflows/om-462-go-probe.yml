@@ -1,0 +1,151 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-462-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestGoogleReused|TestMessageUpdatesKeepOneRow|TestGoogleOutgoingEchoAfterRekeyKeepsOneRow|SavedReplay|SavedMessage|SavedTargets|TestScheduledReplyToSaved'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "no-save": [
+            "internal/db/messages.go",
+            "if err := s.saveReusedGoogleMessageTx(tx, m); err != nil {",
+            "if err := error(nil); err != nil {"
+           ],
+           "no-replay-skip": [
+            "internal/db/messages.go",
+            "\t\tif err != nil || saved {\n",
+            "\t\tif err != nil {\n"
+           ],
+           "save-same-thread": [
+            "internal/db/messages.go",
+            "old.ConversationID == \"\" || old.ConversationID == m.ConversationID ||",
+            "old.ConversationID == \"\" ||"
+           ],
+           "save-same-time": [
+            "internal/db/messages.go",
+            "old.TimestampMS <= 0 || old.TimestampMS == m.TimestampMS ||",
+            "old.TimestampMS <= 0 ||"
+           ],
+           "save-same-text": [
+            "internal/db/messages.go",
+            "strings.TrimSpace(old.Body) == \"\" || old.Body == m.Body {",
+            "strings.TrimSpace(old.Body) == \"\" {"
+           ],
+           "save-from-me": [
+            "internal/db/messages.go",
+            "if m.IsFromMe || m.Edited ||",
+            "if m.Edited ||"
+           ],
+           "save-incoming-edit": [
+            "internal/db/messages.go",
+            "if m.IsFromMe || m.Edited ||",
+            "if m.IsFromMe ||"
+           ],
+           "save-stored-edit": [
+            "internal/db/messages.go",
+            "old.SourcePlatform != \"sms\" || old.Edited ||",
+            "old.SourcePlatform != \"sms\" ||"
+           ],
+           "hash-no-body": [
+            "internal/db/messages.go",
+            "fmt.Sprintf(\"%s\\x00%d\\x00%s\", m.ConversationID, m.TimestampMS, m.Body)",
+            "fmt.Sprintf(\"%s\\x00%d\", m.ConversationID, m.TimestampMS)"
+           ],
+           "no-legacy-fts": [
+            "internal/db/messages.go",
+            "if (existed || strings.HasPrefix(messageID, savedMessagePrefix)) && scrubLegacyFTSMessageTx",
+            "if existed && scrubLegacyFTSMessageTx"
+           ],
+           "reconcile-replay": [
+            "internal/db/tmp_aliases.go",
+            "\tif state.SavedReplay {\n\t\treturn &GoogleReconcileResult{SavedReplay: true}, nil\n\t}\n",
+            ""
+           ],
+           "events-replay": [
+            "internal/client/events.go",
+            "\tif replay {\n\t\treturn\n\t}\n",
+            ""
+           ],
+           "backfill-changed": [
+            "internal/app/backfill.go",
+            "if replay := catchUp.storeMessage(convID, conv, msg); !replay {",
+            "if replay := catchUp.storeMessage(convID, conv, msg); !replay || len(fetched) > 0 {"
+           ],
+           "tools-react": [
+            "internal/tools/react_to_message.go",
+            "db.ValidateGoogleMessageTarget(messageID)",
+            "db.ValidateGoogleMessageTarget(\"\")"
+           ],
+           "tools-media": [
+            "internal/tools/send_media_to_conversation.go",
+            "db.ValidateGoogleMessageTarget(replyToID)",
+            "db.ValidateGoogleMessageTarget(\"\")"
+           ],
+           "sched-text": [
+            "internal/app/scheduler.go",
+            "\tif err := db.ValidateGoogleMessageTarget(replyToID); err != nil {\n\t\treturn nil, err\n\t}\n\tconv, err := getGoogleConversationForSend",
+            "\tconv, err := getGoogleConversationForSend"
+           ],
+           "sched-media": [
+            "internal/app/scheduler.go",
+            "\tif err := db.ValidateGoogleMessageTarget(replyToID); err != nil {\n\t\treturn nil, err\n\t}\n\tmedia, err := uploadGoogleMedia",
+            "\tmedia, err := uploadGoogleMedia"
+           ],
+           "sched-retries": [
+            "internal/app/scheduler.go",
+            "errors.Is(err, db.ErrSavedMessageTarget) || ",
+            ""
+           ],
+           "mirror": [
+            "internal/v2wire/mirror.go",
+            "db.ValidateGoogleMessageTarget(legacyMessageID)",
+            "db.ValidateGoogleMessageTarget(\"\")"
+           ],
+           "web-guards": [
+            "internal/web/api.go",
+            "if err := db.ValidateGoogleMessageTarget(id); err != nil {",
+            "if err := db.ValidateGoogleMessageTarget(\"\"); err != nil {"
+           ],
+           "web-react": [
+            "internal/web/api.go",
+            "\t\tif !validTarget(w, req.MessageID) {\n\t\t\treturn\n\t\t}\n",
+            ""
+           ],
+           "v1-status": [
+            "internal/web/apiv1.go",
+            "\tcase errors.Is(err, db.ErrSavedMessageTarget):\n\t\treturn http.StatusBadRequest, err.Error()\n",
+            ""
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/db/ ./internal/client/ ./internal/app/ ./internal/web/ ./internal/tools/ ./internal/v2wire/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db/ ./internal/client/ ./internal/app/ ./internal/web/ ./internal/tools/ ./internal/v2wire/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/db/ ./internal/client/ ./internal/app/ ./internal/web/ ./internal/tools/ ./internal/v2wire/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
