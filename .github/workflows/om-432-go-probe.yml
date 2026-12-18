@@ -1,0 +1,81 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-432-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestGoogle|TestMarkReadWithClient|TestListReadMessagesWithClient|TestLateMarkReadAuthFailureCannotRetireReplacement'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "walk-past-unseen": [
+            "internal/web/google_read_receipts.go",
+            "\t\tif !seen {\n\t\t\treturn previous\n\t\t}",
+            "\t\tif !seen {\n\t\t\tcontinue\n\t\t}"
+           ],
+           "no-late-message-check": [
+            "internal/web/google_read_receipts.go",
+            " || (m.TimestampUS < at && !seen && higherGoogleID(m.ID, known))",
+            ""
+           ],
+           "ties-split": [
+            "internal/web/google_read_receipts.go",
+            "\t\tif target.TimestampUS != m.TimestampUS {\n\t\t\tprevious = target\n\t\t}",
+            "\t\tprevious = target"
+           ],
+           "cancel-reaches-phone": [
+            "internal/web/google_read_receipts.go",
+            "\tctx = context.WithoutCancel(ctx)\n",
+            "\t_ = context.WithoutCancel(ctx)\n"
+           ],
+           "ask-phone-every-time": [
+            "internal/web/google_read_receipts.go",
+            "known, check := s.known, len(s.claims) > 0 && !s.checked",
+            "known, check := s.known, len(s.claims) > 0"
+           ],
+           "unread-report-counts": [
+            "internal/web/google_read_receipts.go",
+            "if client == nil || conv.GetUnread() || id == \"\"",
+            "if client == nil || id == \"\""
+           ],
+           "no-claim-cap": [
+            "internal/web/google_read_receipts.go",
+            "\tif len(s.claims) > 500 {\n\t\tclear(s.claims)\n\t}",
+            "\tif len(s.claims) > 5000 {\n\t\tclear(s.claims)\n\t}"
+           ],
+           "known-changed-still-sends": [
+            "internal/web/google_read_receipts.go",
+            "if err == nil && g.convs[id] == s && s.known == known {",
+            "if err == nil && g.convs[id] == s {"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/web/ ./internal/bridgeadapters/google/ ./internal/app/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/web/ ./internal/bridgeadapters/google/ ./internal/app/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/web/ ./internal/bridgeadapters/google/ ./internal/app/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
