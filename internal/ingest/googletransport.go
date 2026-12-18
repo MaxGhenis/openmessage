@@ -328,7 +328,7 @@ func googleMessageIsDeliveryStub(message *gmproto.Message) bool {
 		return false
 	}
 	return googleMessageIsEmptyStub(
-		client.MessageStatusString(message),
+		message,
 		client.ExtractMessageBody(message),
 		client.ExtractMediaInfo(message),
 		client.ExtractReactions(message),

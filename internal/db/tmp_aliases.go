@@ -603,6 +603,9 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 			if _, err := tx.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, ownerWireID); err != nil {
 				return "", false, err
 			}
+			if _, err := tx.Exec(`UPDATE outgoing_send_keys SET message_id = '' WHERE message_id = ? AND idempotency_key != ?`, canonicalID, effectiveLocalID); err != nil {
+				return "", false, err
+			}
 		} else {
 			if err := clearAliasClaimTx(tx, ownerWireID); err != nil {
 				return "", false, err

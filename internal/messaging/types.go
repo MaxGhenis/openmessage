@@ -120,17 +120,6 @@ type TransportEcho struct {
 	AccountID          string
 	TransportRequestID string
 	RemoteMessageID    string
-	Status             string
-}
-
-// TransportFailure reports an outgoing message frame whose transport status is
-// a terminal send failure (for example Google's OUTGOING_FAILED_GENERIC).
-type TransportFailure struct {
-	AccountID            string
-	RemoteConversationID string
-	TransportRequestID   string
-	RemoteMessageID      string
-	Status               string
 }
 
 // UncorrelatedEcho is an outgoing message frame that names no transport

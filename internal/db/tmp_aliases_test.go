@@ -1469,8 +1469,8 @@ func TestTmpAliasRound3Fixes(t *testing.T) {
 	if err := store.CompleteOutgoingSendKey("key-r3-fail", "tmp_r3_key_race", OutgoingSendStatusFailed); err != nil {
 		t.Fatal(err)
 	}
-	if gotFail, err := store.GetOutgoingSendKey("key-r3-fail"); err != nil || gotFail == nil || gotFail.MessageID != "canon-r3-key-race" || gotFail.Status != OutgoingSendStatusDelivered {
-		t.Fatalf("CompleteOutgoingSendKey failed status with delivered exact alias = (%+v, %v), want canon-r3-key-race / delivered", gotFail, err)
+	if gotFail, err := store.GetOutgoingSendKey("key-r3-fail"); err != nil || gotFail == nil || gotFail.MessageID != "canon-r3-key-race" || gotFail.Status != OutgoingSendStatusFailed {
+		t.Fatalf("CompleteOutgoingSendKey failed status with exact alias = (%+v, %v), want canon-r3-key-race / failed", gotFail, err)
 	}
 	if _, _, err := store.ClaimOutgoingSendKey("key-r3-fail-unmatched", "conv-r3-race"); err != nil {
 		t.Fatal(err)

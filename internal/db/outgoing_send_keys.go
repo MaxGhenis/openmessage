@@ -99,57 +99,35 @@ func scanOutgoingSendKey(row *sql.Row) (*OutgoingSendKey, error) {
 //
 // When messageID is a temporary placeholder ("tmp_..."), it resolves to any
 // already-echoed canonical ID via exact-only outgoing_tmp_aliases (even if
-// status is failed, since a timed-out send may still have delivered). If the
-// resolved canonical message is already stored with a delivered or failed
-// status, the send key records that outcome instead of "accepted".
+// status is failed, since a timed-out send may still have delivered), while
+// recording the status returned for this request. Later frames for that
+// message ID update the claim through ResolveSendAttemptTransition.
 func (s *Store) CompleteOutgoingSendKey(key, messageID, status string) error {
 	nowMS := time.Now().UnixMilli()
-	tx, err := s.db.Begin()
-	if err != nil {
+	if strings.HasPrefix(strings.TrimSpace(messageID), "tmp_") {
+		_, err := s.db.Exec(`
+			UPDATE outgoing_send_keys
+			SET message_id = COALESCE((
+				SELECT echoed_message_id
+				FROM outgoing_tmp_aliases
+				WHERE local_message_id = ?
+					AND echoed_message_id != ''
+					AND match_kind = 'exact'
+				ORDER BY matched_at DESC, created_at DESC, rowid DESC
+				LIMIT 1
+			), ?),
+			status = ?,
+			updated_at = MAX(?, updated_at)
+			WHERE idempotency_key = ?
+		`, strings.TrimSpace(messageID), messageID, status, nowMS, key)
 		return err
 	}
-	defer tx.Rollback()
-
-	resolvedID := strings.TrimSpace(messageID)
-	if strings.HasPrefix(resolvedID, "tmp_") {
-		var echoedID string
-		qerr := tx.QueryRow(`
-			SELECT echoed_message_id
-			FROM outgoing_tmp_aliases
-			WHERE local_message_id = ?
-				AND echoed_message_id != ''
-				AND match_kind = 'exact'
-			ORDER BY matched_at DESC, created_at DESC, rowid DESC
-			LIMIT 1
-		`, resolvedID).Scan(&echoedID)
-		if qerr == nil && strings.TrimSpace(echoedID) != "" {
-			resolvedID = strings.TrimSpace(echoedID)
-		} else if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-			return qerr
-		}
-	}
-
-	effectiveStatus := status
-	if resolvedID != "" && !strings.HasPrefix(resolvedID, "tmp_") {
-		var storedStatus string
-		qerr := tx.QueryRow(`SELECT status FROM messages WHERE message_id = ?`, resolvedID).Scan(&storedStatus)
-		if qerr == nil {
-			if next, changed := bridge.ResolveSendAttemptTransition(effectiveStatus, bridge.ClassifyMessageSendStatus(storedStatus)); changed {
-				effectiveStatus = next
-			}
-		} else if !errors.Is(qerr, sql.ErrNoRows) {
-			return qerr
-		}
-	}
-
-	if _, err := tx.Exec(`
+	_, err := s.db.Exec(`
 		UPDATE outgoing_send_keys
 		SET message_id = ?, status = ?, updated_at = MAX(?, updated_at)
 		WHERE idempotency_key = ?
-	`, resolvedID, effectiveStatus, nowMS, key); err != nil {
-		return err
-	}
-	return tx.Commit()
+	`, messageID, status, nowMS, key)
+	return err
 }
 
 func syncOutgoingSendKeyStatusTx(tx *sql.Tx, messageID, msgStatus string, nowMS int64) error {

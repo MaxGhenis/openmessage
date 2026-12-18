@@ -190,8 +190,9 @@ func TestResolveSendAttemptTransitionTable(t *testing.T) {
 		{SendAttemptSent, SendAttemptFailed, SendAttemptFailed, true},
 		{"local_store_failed", SendAttemptFailed, SendAttemptFailed, true},
 		{SendAttemptFailed, SendAttemptFailed, SendAttemptFailed, false},
-		// Sent advances sending -> sent, never overrides failed or delivered.
+		// Sent advances sending -> sent, never overrides failed or delivered, and never moves back to sending.
 		{SendAttemptSending, SendAttemptSent, SendAttemptSent, true},
+		{SendAttemptSent, SendAttemptSending, SendAttemptSent, false},
 		{SendAttemptFailed, SendAttemptSent, SendAttemptFailed, false},
 		// Delivery overrides failed, sent, sending, and local_store_failed.
 		{SendAttemptFailed, SendAttemptDelivered, SendAttemptDelivered, true},

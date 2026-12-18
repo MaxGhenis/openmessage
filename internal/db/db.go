@@ -716,7 +716,7 @@ func (s *Store) migrate() error {
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
-	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_message_id ON outgoing_send_keys(message_id) WHERE message_id != ''`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_message_id ON outgoing_send_keys(message_id)`)
 	if hadAliasesTable {
 		var echoedIdxSQL string
 		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outgoing_tmp_aliases_echoed'`).Scan(&echoedIdxSQL); err == nil {

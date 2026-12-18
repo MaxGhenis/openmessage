@@ -951,7 +951,6 @@ func (s *MessageService) ObserveTransportEcho(
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
-		Status:             echo.Status,
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
@@ -970,52 +969,6 @@ func (s *MessageService) ObserveTransportEcho(
 		return outcome, nil
 	default:
 		return "", fmt.Errorf("observe transport echo: unexpected reconcile outcome %q", outcome)
-	}
-}
-
-// ObserveTransportFailure records a terminal send failure reported
-// asynchronously on an outgoing message frame (for example Google's
-// OUTGOING_FAILED_GENERIC) so the outbox item is not left confirmed/uncertain.
-func (s *MessageService) ObserveTransportFailure(
-	ctx context.Context,
-	failure TransportFailure,
-) (EchoOutcome, error) {
-	if ctx == nil {
-		return "", fmt.Errorf("observe transport failure: context is nil")
-	}
-	if strings.TrimSpace(failure.AccountID) == "" {
-		return "", fmt.Errorf("%w: account ID is empty", ErrInvalidCommand)
-	}
-	if strings.TrimSpace(failure.TransportRequestID) == "" && strings.TrimSpace(failure.RemoteMessageID) == "" {
-		return "", fmt.Errorf("%w: transport request ID and remote message ID are empty", ErrInvalidCommand)
-	}
-	if strings.TrimSpace(failure.Status) == "" {
-		return "", fmt.Errorf("%w: failure status is empty", ErrInvalidCommand)
-	}
-
-	transportRequestID := failure.TransportRequestID
-	if parent, ok := bridge.CaptionParentRequestID(transportRequestID); ok {
-		transportRequestID = parent
-	}
-
-	outcome, err := s.outbox.ReconcileFailure(ctx, sqlite.ReconcileFailureRequest{
-		AccountID:            failure.AccountID,
-		RemoteConversationID: failure.RemoteConversationID,
-		TransportRequestID:   transportRequestID,
-		ResultRemoteID:       failure.RemoteMessageID,
-		Status:               failure.Status,
-	})
-	if err != nil {
-		return "", fmt.Errorf("observe transport failure: %w", err)
-	}
-	switch outcome {
-	case sqlite.ReconcileOutcomeNotFound, sqlite.ReconcileOutcomeNoop:
-		return outcome, nil
-	case sqlite.ReconcileOutcomeReconciled, sqlite.ReconcileOutcomeEnriched:
-		s.signalChange()
-		return outcome, nil
-	default:
-		return "", fmt.Errorf("observe transport failure: unexpected reconcile outcome %q", outcome)
 	}
 }
 
