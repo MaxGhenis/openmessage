@@ -538,6 +538,14 @@ func TestR5MCPV2PrimarySubmitUsesNativeConversationID(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// A Google thread needs a stored peer, or the send tools refuse it.
+	peer := seedV2Identity(t, harness.deps.V2Store, "google-primary", "+15555550188", "Native Tool Peer")
+	if err := harness.deps.V2Store.ReplaceConversationParticipants(conversationID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: conversationID, IdentityID: peer,
+		Role: sqlite.ParticipantRoleMember, IsActive: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
 
 	result, err := sendToConversationHandler(harness.app, &harness.deps)(harness.ctx, toolRequest(map[string]any{
 		"conversation_id": conversationID,

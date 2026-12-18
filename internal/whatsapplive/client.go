@@ -1624,7 +1624,7 @@ func (b *Bridge) SendTextRequest(conversationID, body, replyToID, requestID stri
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
 	// An empty ID preserves the legacy GenerateMessageID call at the pre-send
 	// boundary. The v2 request path supplies its stable derived ID instead.
-	result, err := b.sendTextRequest(conversationID, body, replyToID, "", false)
+	result, err := b.sendTextRequest(conversationID, body, replyToID, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1760,7 +1760,7 @@ func (b *Bridge) SendMediaContext(ctx context.Context, conversationID string, da
 	// Both APIs share the rich core because the legacy wrapper must retain the
 	// upload metadata used to assemble its persisted db.Message. An empty ID
 	// preserves its single GenerateMessageID call at the pre-send boundary.
-	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", false)
+	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", true)
 	if err != nil {
 		return nil, err
 	}
