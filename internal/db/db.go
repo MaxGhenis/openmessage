@@ -84,6 +84,7 @@ type Message struct {
 	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
 	TranscriptModel string `json:"transcript_model,omitempty"`
 	Edited          bool   `json:"edited,omitempty"`
+	ReplacedBy      string `json:"replaced_by,omitempty"`
 
 	// MediaUnavailable is why the attachment cannot be downloaded: a
 	// download attempt found its platform client has no copy. Empty when it
@@ -663,6 +664,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN signal_edit_times TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN replaced_by TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
@@ -684,9 +686,8 @@ func (s *Store) migrate() error {
 			s.db.Exec(col) // ignore "duplicate column" errors
 		}
 	}
-	// Storing a Signal edit needs this, so don't open without it.
-	if _, err := s.db.Exec(`SELECT signal_edit_times FROM messages LIMIT 0`); err != nil {
-		return fmt.Errorf("add the Signal edit times column: %w", err)
+	if _, err := s.db.Exec(`SELECT signal_edit_times, replaced_by FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add message edit columns: %w", err)
 	}
 	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts FROM messages LIMIT 0`); err != nil {
 		return fmt.Errorf("add the Signal reaction server timestamp column: %w", err)

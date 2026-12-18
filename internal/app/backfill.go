@@ -895,6 +895,52 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	return len(fetched) > 0, nil
 }
 
+func (a *App) startGoogleEditCheck(convID, messageID string, candidates []*db.Message) {
+	if catchUp := a.beginGoogleCatchUp("edit_check"); catchUp != nil {
+		go catchUp.checkGoogleEdit(convID, messageID, candidates)
+	}
+}
+
+func (c *googleCatchUp) checkGoogleEdit(convID, messageID string, candidates []*db.Message) {
+	resp, err := c.gm.FetchMessages(convID, recentReconcileMessageLimit, nil)
+	if !c.stillCurrent() {
+		return
+	}
+	if err != nil {
+		c.app.HandleGoogleAuthExpiredError(err)
+		return
+	}
+	seen := make(map[string]bool)
+	for _, msg := range resp.GetMessages() {
+		if msg.GetConversationID() != convID {
+			return
+		}
+		seen[msg.GetMessageID()] = true
+	}
+	if !seen[messageID] {
+		return
+	}
+	var missing *db.Message
+	for _, candidate := range candidates {
+		if !seen[candidate.MessageID] {
+			if missing != nil {
+				return
+			}
+			missing = candidate
+		}
+	}
+	oldest := oldestOnPage(resp.GetMessages())
+	if missing == nil || oldest == nil || oldest.GetTimestamp()/1000 >= missing.TimestampMS {
+		return
+	}
+	changed, err := c.app.Store.MarkGoogleMessageReplaced(missing, messageID)
+	if err != nil {
+		c.app.Logger.Warn().Err(err).Str("msg_id", missing.MessageID).Msg("Failed to label original Google message")
+	} else if changed {
+		c.app.emitMessagesChange(convID)
+	}
+}
+
 func (a *App) refreshPendingMediaMessageWithSchedule(convID, messageID string, schedule []time.Duration) {
 	for idx, delay := range schedule {
 		if idx > 0 && delay > 0 {

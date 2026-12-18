@@ -7120,6 +7120,49 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
   return message;
 }
 
+test('an open thread adds and clears the phone edit label while keeping both messages', async ({ page }) => {
+  await installControlledEventStream(page);
+  await useLegacyPrimaryMode(page);
+  await page.waitForFunction(() => window.__mockSSEOpened);
+  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const timestampMS = Date.now();
+  const original = syntheticOutgoingMessage({
+    id: 'before-edit', conversationID, timestampMS, status: 'OUTGOING_DELIVERED', body: 'Meet at six',
+  });
+  const replacement = syntheticOutgoingMessage({
+    id: 'after-edit', conversationID, timestampMS: timestampMS + 1, status: 'OUTGOING_DELIVERED', body: 'Meet at seven',
+  });
+  let replacedBy;
+  await page.route(conversationMessagesURLPredicate(conversationID), route =>
+    route.fulfill({ json: [replacement, { ...original, replaced_by: replacedBy }] }));
+
+  await openConversation(page, 'Sarah Chen');
+  const rows = page.locator('#messages-area .msg');
+  async function expectBothMessages() {
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toHaveAttribute('data-msg-id', original.MessageID);
+    await expect(rows.last()).toHaveAttribute('data-msg-id', replacement.MessageID);
+    await expect(rows.first()).toBeVisible();
+    await expect(rows.last()).toBeVisible();
+    await expect(rows).toContainText([original.Body, replacement.Body]);
+  }
+  await expectBothMessages();
+  await expect(rows.locator('.msg-edited')).toHaveCount(0);
+
+  replacedBy = replacement.MessageID;
+  await emitStreamEvent(page, 'messages', { conversation_id: conversationID });
+  const label = rows.first().locator('.msg-time .msg-edited');
+  await expect(label).toBeVisible();
+  await expect(label).toHaveText('Before the edit');
+  await expect(rows.last().locator('.msg-edited')).toHaveCount(0);
+  await expectBothMessages();
+
+  replacedBy = undefined;
+  await emitStreamEvent(page, 'messages', { conversation_id: conversationID });
+  await expect(rows.locator('.msg-edited')).toHaveCount(0);
+  await expectBothMessages();
+});
+
 test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even when the confirmed echo is newer', async ({ page, request }) => {
   const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
   const confirmedID = 'e2e-confirmed-17701';
