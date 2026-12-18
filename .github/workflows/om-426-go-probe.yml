@@ -1,0 +1,126 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-426-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestGoogleEdit|TestGoogleHandlersCheckPhoneEdits|TestHandleMessageChecksEditsOnlyOnFirstLiveDelivery|TestMarkGoogleMessageReplaced|TestNewRequiresReplacedBy'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "window-11ms": [
+            "internal/db/tmp_aliases.go",
+            "m.ConversationID, m.TimestampMS-10, m.TimestampMS-1,",
+            "m.ConversationID, m.TimestampMS-11, m.TimestampMS-1,"
+           ],
+           "window-0ms": [
+            "internal/db/tmp_aliases.go",
+            "m.ConversationID, m.TimestampMS-10, m.TimestampMS-1,",
+            "m.ConversationID, m.TimestampMS-10, m.TimestampMS,"
+           ],
+           "no-clear-on-upsert": [
+            "internal/db/messages.go",
+            "\t\t\treplaced_by='',\n",
+            ""
+           ],
+           "two-missing-picks-first": [
+            "internal/app/backfill.go",
+            "\t\t\tif missing != nil {\n\t\t\t\treturn\n\t\t\t}\n",
+            "\t\t\tif missing != nil {\n\t\t\t\tcontinue\n\t\t\t}\n"
+           ],
+           "no-older-message-needed": [
+            "internal/app/backfill.go",
+            "missing == nil || oldest == nil || oldest.GetTimestamp()/1000 >= missing.TimestampMS",
+            "missing == nil || oldest == nil"
+           ],
+           "other-conversation-ignored": [
+            "internal/app/backfill.go",
+            "\t\tif msg.GetConversationID() != convID {\n\t\t\treturn\n\t\t}\n\t\tseen[msg.GetMessageID()] = true",
+            "\t\tif msg.GetConversationID() != convID {\n\t\t\tcontinue\n\t\t}\n\t\tseen[msg.GetMessageID()] = true"
+           ],
+           "new-message-not-needed": [
+            "internal/app/backfill.go",
+            "\tif !seen[messageID] {\n\t\treturn\n\t}",
+            "\tif false && !seen[messageID] {\n\t\treturn\n\t}"
+           ],
+           "no-current-check": [
+            "internal/app/backfill.go",
+            "resp, err := c.gm.FetchMessages(convID, recentReconcileMessageLimit, nil)\n\tif !c.stillCurrent() {",
+            "resp, err := c.gm.FetchMessages(convID, recentReconcileMessageLimit, nil)\n\tif false && !c.stillCurrent() {"
+           ],
+           "stale-body-ok": [
+            "internal/db/tmp_aliases.go",
+            "AND timestamp_ms = ? AND body = ? AND replaced_by = ''",
+            "AND timestamp_ms = ? AND (body = ? OR 1) AND replaced_by = ''"
+           ],
+           "relabel-allowed": [
+            "internal/db/tmp_aliases.go",
+            "AND timestamp_ms = ? AND body = ? AND replaced_by = ''",
+            "AND timestamp_ms = ? AND body = ? AND (replaced_by = '' OR 1)"
+           ],
+           "history-checks": [
+            "internal/client/events.go",
+            "if !evt.IsOld && len(candidates) > 0",
+            "if len(candidates) > 0"
+           ],
+           "repeat-delivery-checks": [
+            "internal/db/tmp_aliases.go",
+            "if !state.Existed && wireTmpID == \"\" && isSettledGoogleText(m) {",
+            "if wireTmpID == \"\" && isSettledGoogleText(m) {"
+           ],
+           "tagged-delivery-checks": [
+            "internal/db/tmp_aliases.go",
+            "if !state.Existed && wireTmpID == \"\" && isSettledGoogleText(m) {",
+            "if !state.Existed && isSettledGoogleText(m) {"
+           ],
+           "media-candidates": [
+            "internal/db/tmp_aliases.go",
+            "strings.TrimSpace(m.Body) == \"\" || m.MediaID != \"\" || m.MimeType != \"\"",
+            "strings.TrimSpace(m.Body) == \"\""
+           ],
+           "no-callback": [
+            "internal/app/app.go",
+            "\t\tOnGoogleEditCandidates: a.startGoogleEditCheck,\n",
+            ""
+           ],
+           "open-without-column": [
+            "internal/db/db.go",
+            "SELECT signal_edit_times, replaced_by FROM messages LIMIT 0",
+            "SELECT signal_edit_times FROM messages LIMIT 0"
+           ],
+           "no-refresh": [
+            "internal/app/backfill.go",
+            "\t} else if changed {\n\t\tc.app.emitMessagesChange(convID)\n\t}",
+            "\t} else if changed {\n\t}"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/app/ ./internal/client/ ./internal/db/ > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/app/ ./internal/client/ ./internal/db/ > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/app/ ./internal/client/ ./internal/db/ > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
