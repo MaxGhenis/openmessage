@@ -3698,7 +3698,7 @@ func isProtectedLocalPath(path string) bool {
 }
 
 // setSecurityHeaders adds defense-in-depth headers. script-src allows only
-// same-origin files and the UI's one inline script, by hash (see csp.go): the
+// same-origin files and the UI's inline scripts, by hash (see csp.go): the
 // UI attaches every event handler from script, so injected markup cannot run
 // code even if an escaping bug lets it in. The rest of the policy contains a
 // missed sink's blast radius: fetches, images and media can't reach
