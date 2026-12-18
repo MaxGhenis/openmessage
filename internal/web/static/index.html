@@ -5474,6 +5474,45 @@ html[data-theme="light"] .theme-icon-moon {
   backdrop-filter: none;
 }
 
+/* Sits in the gap between the thread and the typed text, so it covers neither. */
+.scroll-to-latest-btn {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-accent);
+  border-radius: 13px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-50%);
+  transition: opacity 0.15s, visibility 0.15s;
+}
+
+.scroll-to-latest-btn.show {
+  opacity: 1;
+  visibility: visible;
+}
+
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.scroll-to-latest-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
 .compose-row {
   display: flex;
   width: 100%;
@@ -6409,6 +6448,11 @@ html[data-theme="light"] .theme-icon-moon {
     gap: 6px;
   }
 
+  .scroll-to-latest-btn {
+    top: -6px;
+    height: 22px;
+  }
+
   .compose-input {
     min-height: 36px;
     padding-top: 8px;
@@ -6740,6 +6784,9 @@ html[data-theme="light"] .theme-icon-moon {
       </div>
     </div>
     <div class="compose-bar" id="compose-bar" style="display:none">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
       <div class="compose-row">
         <input type="file" id="file-input" accept="image/*,video/*,audio/*" style="display:none">
         <button class="attach-btn" id="attach-btn" title="Attach media" aria-label="Attach media">
@@ -6952,8 +6999,6 @@ html[data-theme="light"] .theme-icon-moon {
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
-  // Going back in history takes a moment. Until it is done, the URL still names the thread.
-  let leavingThread = false;
   let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
   const state = {
     v2Primary: null,
@@ -7078,6 +7123,7 @@ html[data-theme="light"] .theme-icon-moon {
   const $messagesArea = document.getElementById('messages-area');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
   const $composeGifPanel = document.getElementById('compose-gif-panel');
   const $composeEmojiBtn = document.getElementById('compose-emoji-btn');
@@ -8674,7 +8720,9 @@ html[data-theme="light"] .theme-icon-moon {
     return false;
   }
 
+  // The text the app stores for an attachment that came without words.
   function isGenericMediaBody(body) {
+    const text = String(body || '').trim();
     return [
       '[Photo]',
       '[Video]',
@@ -8682,8 +8730,12 @@ html[data-theme="light"] .theme-icon-moon {
       '[Audio]',
       '[Voice note]',
       '[Sticker]',
+      '[Sticker pack]',
+      '[Document]',
+      '[Album]',
+      '[View-once message]',
       '[Attachment]',
-    ].includes(String(body || '').trim());
+    ].includes(text) || /^\[Sticker pack: .+\]$/s.test(text);
   }
 
   function forwardableBody(message) {
@@ -9713,7 +9765,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function moveSelectedToTab(tab) {
-    const ids = Array.from(selectedIds);
+    const ids = listedSelection();
     if (!ids.length) return;
     try {
       await postJSON('/api/conversations/move', { ids, tab });
@@ -9728,6 +9780,12 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   // ─── Multi-select ───
+  // Only chats you can see count and move. A chat that a search or a filter
+  // hides keeps its mark until it is listed again.
+  function listedSelection() {
+    return conversations.map(c => c.ConversationID).filter(id => selectedIds.has(id));
+  }
+
   function enterSelectionMode() {
     selectionMode = true;
     selectedIds.clear();
@@ -9753,15 +9811,16 @@ html[data-theme="light"] .theme-icon-moon {
     if (!$bulkBar) return;
     if (!selectionMode) { $bulkBar.hidden = true; return; }
     $bulkBar.hidden = false;
-    const n = selectedIds.size;
+    const n = listedSelection().length;
     if ($bulkCount) $bulkCount.textContent = `${n} selected`;
     if ($bulkMoveBtn) $bulkMoveBtn.disabled = n === 0;
   }
 
   function openBulkMoveMenu() {
-    if (!$bulkMoveBtn || selectedIds.size === 0) return;
+    if (!$bulkMoveBtn || !listedSelection().length) return;
     const rect = $bulkMoveBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(currentTab), { type: 'bulk-move' });
+    // Search results come from every tab, so any tab can be a new place for them.
+    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(shownSearchResults ? null : currentTab), { type: 'bulk-move' });
   }
 
   function platformFilterOptions(convos) {
@@ -10505,7 +10564,7 @@ html[data-theme="light"] .theme-icon-moon {
         url.searchParams.delete(URL_CONVERSATION_KEY);
       }
       const nextState = conversationID && (push || window.history.state?.openmessageThread)
-        ? { openmessageThread: true }
+        ? { openmessageThread: true, conversationId: conversationID }
         : null;
       if (push) {
         window.history.pushState(nextState, '', url.toString());
@@ -11320,16 +11379,16 @@ html[data-theme="light"] .theme-icon-moon {
   function messageContextMenuItems(message, targetURL = '', msgEl = null) {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const primaryURL = targetURL || urls[0] || '';
-    const failedQueuedSend = message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const downloadInfo = messageMediaDownloadInfo(message, msgEl);
     const loadUnavailable = !!(msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]'));
     const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
     return [
-      failedQueuedSend ? {
+      retryableQueuedSend ? {
         label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
-        action: 'retry-queued-send',
+        action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
-      failedQueuedSend ? { type: 'divider' } : null,
+      retryableQueuedSend ? { type: 'divider' } : null,
       {
         label: 'Reply',
         action: 'reply-message',
@@ -12948,6 +13007,7 @@ html[data-theme="light"] .theme-icon-moon {
     renderPlatformFilters(tabConvos);
     const visibleConvos = filterConversationsByPlatform(tabConvos);
     conversations = visibleConvos;
+    updateBulkBar();
     if (state.v2Primary === true) renderOutboxTray();
     if (!visibleConvos.length) {
       let emptyMsg = isSearch ? 'No results found' : 'No conversations yet';
@@ -13422,8 +13482,9 @@ html[data-theme="light"] .theme-icon-moon {
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
     if (!fromPopState) {
-      // A thread's own entry already has the list behind it, so reuse that one.
-      const push = !previousConvoId && isNarrowLayout() && !window.history.state?.openmessageThread;
+      const entry = window.history.state;
+      const sameThread = entry?.openmessageThread && entry.conversationId === convo.ConversationID;
+      const push = !previousConvoId && isNarrowLayout() && !sameThread;
       if (push && conversationIDFromURL()) {
         // Leave the list behind the new thread, even if the original link didn't resolve.
         syncConversationURL('');
@@ -13589,6 +13650,7 @@ html[data-theme="light"] .theme-icon-moon {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -13600,6 +13662,21 @@ html[data-theme="light"] .theme-icon-moon {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
   }
+
+  // A search result has its own way back: clearing the search.
+  function syncScrollToLatestButton() {
+    const away = !isThreadNearBottom() || lastRenderedWindowEnd < loadedMessages.length;
+    $scrollToLatestBtn.classList.toggle('show', away && loadedMessages.length > 0 && threadSearchMode !== 'centered');
+  }
+
+  // Does what happens after you send a message.
+  $scrollToLatestBtn.addEventListener('click', event => {
+    if (!activeConvoId || !loadedMessages.length) return;
+    renderLoadedMessages({ stickToBottom: true });
+    loadMessages(activeConvoId, { poll: true, forceBottom: true });
+    // The button hides now. After a key press, the focus goes on to the message box.
+    if (event.detail === 0) $composeInput.focus();
+  });
 
   function syncThreadBottomFollowState() {
     threadShouldFollowBottom = isThreadNearBottom();
@@ -13660,6 +13737,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -13675,6 +13753,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        if (!threadShouldFollowBottom) syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -14193,8 +14272,9 @@ html[data-theme="light"] .theme-icon-moon {
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
+      canRetry: canRetryQueuedSend(message),
       // Sending an interrupted message again needs a warning, and an icon can't show one.
-      retryShortcut: isFailedQueuedSend(message) && !message._pendingSendItem.interrupted_at,
+      retryShortcut: canRetryQueuedSend(message) && !message._pendingSendItem.interrupted_at,
     };
 
     return {
@@ -14208,8 +14288,13 @@ html[data-theme="light"] .theme-icon-moon {
     };
   }
 
-  function isFailedQueuedSend(message) {
-    return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
+  // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
+  function queuedSendCanRetry(item) {
+    return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
+  }
+
+  function canRetryQueuedSend(message) {
+    return !!(message && message._pendingSend && queuedSendCanRetry(message._pendingSendItem));
   }
 
   const pendingReactions = new Map();
@@ -14308,9 +14393,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function messageTimeInnerHTML(message) {
-    const failedQueuedSend = isFailedQueuedSend(message);
+    const retryableQueuedSend = canRetryQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${failedQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -15045,6 +15130,7 @@ html[data-theme="light"] .theme-icon-moon {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(60);
   }
 
@@ -15707,6 +15793,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
@@ -18137,6 +18224,8 @@ html[data-theme="light"] .theme-icon-moon {
       DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
+      notification_mode: result.notification_mode || '',
+      tab: result.tab || '',
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',
@@ -19548,7 +19637,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
       if (searching) return;
-      const requestedConversationID = leavingThread ? '' : conversationIDFromURL() || pendingDeepLinkConversationID;
+      const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
         if (requestedConvo) {
@@ -19760,8 +19849,12 @@ html[data-theme="light"] .theme-icon-moon {
           const message = context.message;
           const urls = extractMessageURLs(message.Body || '');
           const primaryURL = context.targetURL || urls[0] || '';
-          if (action === 'retry-queued-send') {
-            await retryQueuedSend(message.MessageID);
+          if (action === 'retry-queued-send' || action === 'send-queued-again') {
+            // The queue can send the message while the menu is open. Then the
+            // menu's item may no longer apply, or may need the warning it lacks.
+            const item = findQueuedSend(message.MessageID);
+            const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
+            if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
             return;
           }
           if (action === 'reply-message') {
@@ -21163,7 +21256,6 @@ html[data-theme="light"] .theme-icon-moon {
     document.body.classList.remove('thread-open');
     if (!fromPopState) {
       if (window.history.state?.openmessageThread) {
-        leavingThread = true;
         window.history.back();
       } else {
         syncConversationURL('');
@@ -21696,11 +21788,10 @@ html[data-theme="light"] .theme-icon-moon {
     handleLaunchAction($emptyStateCta.dataset.action).catch(err => showThreadFeedback(err.message || 'Action failed'));
   });
   window.addEventListener('popstate', () => {
-    leavingThread = false;
-    closeContextMenu();
     const targetId = conversationIDFromURL();
     if (!targetId) {
       pendingDeepLinkConversationID = '';
+      closeContextMenu();
       if ($forwardOverlay && !$forwardOverlay.hidden && !forwarding) closeForwardDialog();
       if (activeConvoId) {
         deselectConversation({ fromPopState: true });
@@ -21709,14 +21800,11 @@ html[data-theme="light"] .theme-icon-moon {
     }
     if (targetId !== activeConvoId) {
       const targetConvo = conversationByID(targetId);
-      if (!targetConvo) {
-        // Forward led to a conversation that isn't loaded any more.
-        window.history.back();
-        return;
+      if (targetConvo) {
+        selectConversation(targetConvo, { fromPopState: true }).catch(err => {
+          console.error('Failed to restore conversation from history:', err);
+        });
       }
-      selectConversation(targetConvo, { fromPopState: true }).catch(err => {
-        console.error('Failed to restore conversation from history:', err);
-      });
     }
   });
 
