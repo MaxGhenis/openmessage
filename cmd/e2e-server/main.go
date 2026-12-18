@@ -1211,7 +1211,7 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		if bridge.IsFailedSendStatus(msg.Status) {
 			outboxState = sqlite.OutboxRejected
 		} else if bridge.IsSendingSendStatus(msg.Status) {
-			outboxState = sqlite.OutboxDispatching
+			outboxState = sqlite.OutboxQueued
 		}
 		if err := outboxRepo.SeedOutboxOutcome(context.Background(), sqlite.NewOutboxItem{
 			OutboxID:           "e2e-outbox-" + messageID,
