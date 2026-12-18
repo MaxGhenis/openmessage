@@ -617,6 +617,39 @@ func TestHandleMessage_NotifiesOnlyFreshIncomingMessages(t *testing.T) {
 	}
 }
 
+func TestHandleMessageChecksEditsOnlyOnFirstLiveDelivery(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var checks []string
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	h.OnGoogleEditCandidates = func(convID, id string, candidates []*db.Message) {
+		if convID != "c" || len(candidates) != 1 || candidates[0].MessageID != "a" {
+			t.Fatalf("check %s/%s with candidates %v", convID, id, candidates)
+		}
+		checks = append(checks, id)
+	}
+	deliver := func(id string, ms int64, old bool) {
+		h.handleMessage(&libgm.WrappedMessage{IsOld: old, Message: &gmproto.Message{
+			MessageID: id, ConversationID: "c", Timestamp: ms * 1000,
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: id}},
+			}},
+		}})
+	}
+	deliver("a", 1000, false)
+	deliver("history", 1001, true)
+	deliver("history", 1001, false)
+	deliver("b", 1001, false)
+	deliver("b", 1001, false)
+	if !slices.Equal(checks, []string{"b"}) {
+		t.Fatalf("edit checks = %v, want only b once", checks)
+	}
+}
+
 func TestHandleMessage_SchedulesPendingMediaRefreshForUndownloadedMMS(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {

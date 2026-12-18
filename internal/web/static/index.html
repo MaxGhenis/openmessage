@@ -13889,6 +13889,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (String(a.Body || '') !== String(b.Body || '')) return true;
       if (Boolean(a.IsFromMe) !== Boolean(b.IsFromMe)) return true;
       if (Boolean(a.Edited) !== Boolean(b.Edited)) return true;
+      if (a.replaced_by !== b.replaced_by) return true;
       if (String(a.MediaID || '') !== String(b.MediaID || '')) return true;
       if (String(a.ReplyToID || '') !== String(b.ReplyToID || '')) return true;
       const aReacts = Array.isArray(a.Reactions) ? a.Reactions.length : 0;
@@ -14277,6 +14278,7 @@ html[data-theme="light"] .theme-icon-moon {
       senderNumber: (message && message.SenderNumber) || '',
       reactions: (message && message.Reactions) || '',
       edited: !!(message && message.edited),
+      replacedBy: (message && message.replaced_by) || '',
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
@@ -14403,7 +14405,8 @@ html[data-theme="light"] .theme-icon-moon {
   function messageTimeInnerHTML(message) {
     const retryableQueuedSend = canRetryQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    const beforeEditHTML = message.replaced_by ? '<span class="msg-edited">Before the edit</span>' : '';
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
