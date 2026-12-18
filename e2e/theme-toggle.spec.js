@@ -25,7 +25,8 @@ async function expectTheme(page, theme, { automatic = false } = {}) {
   await expect(button.locator('.theme-icon-moon')).toBeVisible({ visible: !dark });
 }
 
-// Runs in the page. Lists the panels' text whose contrast with its background is under 4.2:1.
+// Runs in the page. Lists the panels' text whose contrast with its background is under 4.2:1,
+// and fields whose edge is under 3:1 against what is behind it.
 function faintText(panels) {
   const parse = color => {
     const [r, g, b, alpha = 1] = color.match(/[\d.]+/g).map(Number);
@@ -52,6 +53,14 @@ function faintText(panels) {
       const [dark, light] = [luminance(below), luminance(over(parse(getComputedStyle(el).color), below))].sort((x, y) => x - y);
       const contrast = (light + 0.05) / (dark + 0.05);
       if (contrast < 4.2) faint.push(`${contrast.toFixed(2)} ${el.textContent.trim().slice(0, 40)}`);
+    }
+    const fields = [...document.querySelectorAll(`${panel} input`)].filter(el => el.getClientRects().length);
+    for (const el of fields) {
+      const behind = background(el.parentElement);
+      const edge = over(parse(getComputedStyle(el).borderTopColor), behind);
+      const [dark, light] = [luminance(behind), luminance(edge)].sort((x, y) => x - y);
+      const contrast = (light + 0.05) / (dark + 0.05);
+      if (contrast < 3) faint.push(`${contrast.toFixed(2)} edge of ${el.getAttribute('aria-label') || el.id}`);
     }
   }
   return faint;
