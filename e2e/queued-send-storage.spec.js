@@ -311,11 +311,26 @@ test('a message that went out shows again once its failed copy is dropped', asyn
     messages.push({ ...mine, MessageID: item.id, ConversationID: threadID, Body: text, TimestampMS: item.timestamp_ms, IsFromMe: true, Status: 'OUTGOING_DELIVERED', MediaID: '', MimeType: '', ReplyToID: '' });
     await route.fulfill({ response, json: messages });
   });
-  await page.route(/\/api\/sent-keys\?/, route => route.fulfill({ json: { sent: [item.id] } }));
+  // The answer comes late, once the thread has settled, so a load right
+  // after it is the page asking again rather than one it was making anyway.
+  await page.route(/\/api\/sent-keys\?/, async route => {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    await route.fulfill({ json: { sent: [item.id] } });
+  });
+  let answeredAt = 0;
+  const askedAfter = [];
+  page.on('response', response => {
+    if (/\/api\/sent-keys\?/.test(response.url())) answeredAt = Date.now();
+  });
+  page.on('request', request => {
+    if (answeredAt && /\/api\/conversations\/[^/]+\/messages\?/.test(request.url())) askedAfter.push(Date.now() - answeredAt);
+  });
   const checked = page.waitForResponse(/\/api\/sent-keys\?/);
   await openThread(page);
   await checked;
   await expect.poll(() => saved(page)).toEqual([]);
+  // It asks at once, rather than waiting for whatever load comes next.
+  await expect.poll(() => askedAfter.some(ms => ms < 1000)).toBe(true);
   await expect(bubble(page, text)).toHaveCount(1);
   await expect(bubble(page, text).locator('.msg-retry-send')).toHaveCount(0);
 });
