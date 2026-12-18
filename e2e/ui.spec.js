@@ -4682,11 +4682,13 @@ test('stops retrying and shows Video unavailable on post-metadata decode error w
 test('hydrates a queued pending video preview after page reload', async ({ page }) => {
   const pageErrors = [];
   const blobFailures = [];
+  let leavingPage = false;
   page.on('pageerror', err => pageErrors.push(err.message));
   page.on('requestfailed', req => {
-    if (req.url().startsWith('blob:')) {
-      blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'}`);
-    }
+    const reason = req.failure()?.errorText || 'failed';
+    // A reload cancels any blob that is still loading, such as a video in the thread.
+    if (leavingPage && reason === 'net::ERR_ABORTED') return;
+    if (req.url().startsWith('blob:')) blobFailures.push(`${req.url()}: ${reason}`);
   });
   page.on('console', msg => {
     if (msg.type() === 'error' && /ERR_FILE_NOT_FOUND|blob:|MEDIA_ERR|Failed to flush/i.test(msg.text())) {
@@ -4708,7 +4710,9 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     }),
   }));
 
+  leavingPage = true;
   await page.reload();
+  leavingPage = false;
   await openConversation(page, 'Sarah Chen');
   await page.locator('#file-input').setInputFiles({
     name: 'queued-clip.webm',
@@ -4718,7 +4722,9 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
   await page.locator('#send-btn').click();
   await expect(page.locator('#messages-area .msg').last().locator('video[src^="blob:"]')).toBeVisible();
 
+  leavingPage = true;
   await page.reload();
+  leavingPage = false;
   await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
   await openConversation(page, 'Sarah Chen');
   const latestMessage = page.locator('#messages-area .msg').last();
