@@ -208,11 +208,20 @@ func (s *Store) RequeueScheduledMessage(id, errMsg string) error {
 	return err
 }
 
-// CancelScheduledMessage cancels a still-pending message. Returns false if it
-// wasn't pending (already sending/sent/canceled).
+// FailInterruptedScheduledMessages marks every message still being sent as
+// failed. Call it before the scheduler's first run: nothing is being sent then,
+// so the app stopped before it learned what became of these.
+func (s *Store) FailInterruptedScheduledMessages(errMsg string) error {
+	_, err := s.db.Exec(`UPDATE scheduled_messages SET status = ?, last_error = ?, attempts = attempts + 1 WHERE status = ?`,
+		ScheduleStatusFailed, errMsg, ScheduleStatusSending)
+	return err
+}
+
+// CancelScheduledMessage cancels a message that is still pending, or dismisses
+// one that failed. Returns false for any other (sending/sent/canceled).
 func (s *Store) CancelScheduledMessage(id string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE scheduled_messages SET status = ? WHERE id = ? AND status = ?`,
-		ScheduleStatusCanceled, id, ScheduleStatusPending)
+	res, err := s.db.Exec(`UPDATE scheduled_messages SET status = ? WHERE id = ? AND status IN (?, ?)`,
+		ScheduleStatusCanceled, id, ScheduleStatusPending, ScheduleStatusFailed)
 	if err != nil {
 		return false, err
 	}

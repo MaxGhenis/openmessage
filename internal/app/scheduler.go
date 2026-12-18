@@ -26,6 +26,8 @@ const (
 // ID each time.
 var errScheduledSendUnconfirmed = errors.New("the send was not confirmed, so it may have gone out; not retried")
 
+const scheduledSendInterrupted = "OpenMessage stopped while sending this, so it may have gone out; not retried"
+
 // googleSendStepError wraps an error from a scheduled send's SendMessage step.
 // Only an auth rejection, or no client to send with, proves the request was
 // not accepted; any other error is marked errScheduledSendUnconfirmed, as the
@@ -70,6 +72,9 @@ func (a *App) StartScheduler() {
 			case <-stop:
 				return
 			default:
+			}
+			if err := a.Store.FailInterruptedScheduledMessages(scheduledSendInterrupted); err != nil {
+				a.Logger.Warn().Err(err).Msg("Scheduler: failed to mark interrupted messages")
 			}
 			a.processDueScheduledMessagesWithStop(stop)
 			ticker := time.NewTicker(schedulerTickInterval)
