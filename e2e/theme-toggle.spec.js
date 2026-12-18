@@ -38,6 +38,8 @@ test.describe('Dark mode toggle button', () => {
     await page.locator('#theme-toggle-btn').click();
     await expectTheme(page, 'dark');
     expect(await storedTheme(page)).toBe('dark');
+    await page.reload();
+    await expectTheme(page, 'dark');
 
     await page.emulateMedia({ colorScheme: 'dark' });
     await expectTheme(page, 'dark');
@@ -95,6 +97,34 @@ test.describe('Dark mode toggle button', () => {
     await expectTheme(other, 'light');
     await page.evaluate(() => localStorage.clear());
     await expectTheme(other, 'dark', { automatic: true });
+  });
+
+  test('a late event from another tab does not undo a newer choice', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#theme-toggle-btn').click();
+    await expectTheme(page, 'light');
+    // The other tab cleared the theme before this click, but its event arrives only now.
+    await page.evaluate(key => window.dispatchEvent(
+      new StorageEvent('storage', { key, oldValue: 'light', newValue: null }),
+    ), THEME_STORAGE_KEY);
+    await expectTheme(page, 'light');
+  });
+
+  test('the button works before the page has finished loading', async ({ page }) => {
+    await page.addInitScript(() => {
+      new MutationObserver((_, observer) => {
+        const button = document.getElementById('theme-toggle-btn');
+        if (!button) return;
+        observer.disconnect();
+        const pressed = button.getAttribute('aria-pressed');
+        button.click();
+        window.__earlyClick = { page: document.readyState, pressed, theme: document.documentElement.dataset.theme };
+      }).observe(document, { childList: true, subtree: true });
+    });
+    await page.goto('/');
+    // Until its state is known, the button doesn't claim one.
+    expect(await page.evaluate(() => window.__earlyClick)).toEqual({ page: 'loading', pressed: null, theme: 'light' });
+    await expectTheme(page, 'light');
   });
 
   test('applies the saved light theme before the body loads', async ({ page }) => {

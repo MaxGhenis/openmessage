@@ -6875,17 +6875,30 @@ test('uses secondary text in light mode for media without an ID', async ({ page 
   await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
   await openConversation(page, 'Marcus Johnson');
 
-  const secondary = await page.evaluate(() => {
-    const probe = document.createElement('span');
-    probe.style.color = 'var(--text-secondary)';
-    document.body.append(probe);
-    const color = getComputedStyle(probe).color;
-    probe.remove();
-    return color;
-  });
-  for (const kind of ['Image', 'Audio', 'Video']) {
-    await expect(page.locator('#messages-area').getByText(`${kind} from phone`)).toHaveCSS('color', secondary);
-  }
+  const expectSecondaryText = async () => {
+    const secondary = await page.evaluate(() => {
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--text-secondary)';
+      document.body.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
+    for (const kind of ['Image', 'Audio', 'Video']) {
+      const placeholder = page.locator('#messages-area').getByText(`${kind} from phone`);
+      await expect(placeholder).toHaveCSS('color', secondary);
+      // The light panel colour, not the dark one the text would be unreadable on.
+      await expect(placeholder).toHaveCSS('background-color', 'rgb(230, 237, 247)');
+    }
+  };
+  await expectSecondaryText();
+
+  // The same with light mode chosen by hand on a dark system.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+  await page.locator('#theme-toggle-btn').click();
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+  await expectSecondaryText();
 });
 
 test('marks an attachment this app has no copy of as unavailable instead of linking it', async ({ page }) => {
