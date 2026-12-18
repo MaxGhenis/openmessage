@@ -699,3 +699,51 @@ test('a photo is saved in the browser once storage that would not open recovers'
   await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
   await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
 });
+
+test('does not hold an attachment whose bytes were not saved behind an earlier queued message', async ({ page }) => {
+  const blocker = unique('waiting blocker');
+  const unsaved = newPhoto();
+  const savedPhoto = newPhoto();
+  let failBlocker = true;
+
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+    window.__repair = () => { IDBFactory.prototype.open = open; };
+  });
+
+  await page.route(SEND_TEXT, route => {
+    const payload = route.request().postDataJSON();
+    if (failBlocker && payload && payload.body === blocker) {
+      return route.fulfill({
+        status: 502,
+        json: { error: 'Google Messages is offline. Check your internet connection, then try again.' },
+      });
+    }
+    return route.continue();
+  });
+
+  const threadID = await openThread(page);
+  await page.locator('#compose-input').fill(blocker);
+  await page.locator('#send-btn').click();
+  await expect(bubble(page, blocker).locator('.msg-retry-send')).toBeVisible();
+
+  // Unsaved attachment goes right away, even while the earlier text is waiting.
+  await page.locator('#file-input').setInputFiles({ name: 'unsaved.png', mimeType: 'image/png', buffer: unsaved });
+  await page.locator('#send-btn').click();
+  await expect.poll(() => hasAttachment(page, threadID, unsaved)).toBe(true);
+
+  // Once storage works again, a saved attachment is held behind the earlier waiting text.
+  await page.evaluate(() => window.__repair());
+  await page.locator('#file-input').setInputFiles({ name: 'saved.png', mimeType: 'image/png', buffer: savedPhoto });
+  await page.locator('#send-btn').click();
+  await expect.poll(() => storedFiles(page)).toEqual([savedPhoto.toString('base64')]);
+  await page.waitForTimeout(300);
+  expect(await hasAttachment(page, threadID, savedPhoto)).toBe(false);
+
+  failBlocker = false;
+  await bubble(page, blocker).locator('.msg-retry-send').click();
+  await expect.poll(() => delivered(page, threadID, [blocker])).toEqual([1]);
+  await expect.poll(() => hasAttachment(page, threadID, savedPhoto)).toBe(true);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+});
