@@ -16319,11 +16319,11 @@ test('keeps older confirmed messages and preserves scroll position when a confir
   await expect(olderTarget).toBeVisible();
   await expect(anchorMsg).toBeVisible();
 
-  // Queue a failed copy positioned above the reader's scrolled-up viewport (near Paged message 020).
-  const olderAboveViewport = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 020' });
-  await expect(olderAboveViewport).toBeVisible();
-  const aboveTS = await olderAboveViewport.evaluate(el => Number(el._renderedMessage?.TimestampMS || 0));
-  expect(aboveTS).toBeGreaterThan(0);
+  // Queue a failed copy positioned well above Paged message 045 (15 messages earlier,
+  // above the reader's scrolled-up viewport when Paged message 045 is centered).
+  const anchorTS = await anchorMsg.evaluate(el => Number(el._renderedMessage?.TimestampMS || 0));
+  expect(anchorTS).toBeGreaterThan(0);
+  const aboveTS = anchorTS - 15 * 60_000;
   const droppedID = `tmp_scroll_drop_${Date.now()}`;
   const droppedText = `Scroll anchor drop ${Date.now()}`;
   const pagedConvoID = await page.evaluate(async () => {
