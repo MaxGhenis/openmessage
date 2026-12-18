@@ -178,25 +178,34 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
     expect(duringKeyboardResize.input.bottom).toBeLessThanOrEqual(490);
     expect(duringKeyboardResize.messages.bottom).toBeLessThanOrEqual(duringKeyboardResize.compose.top + 1);
 
-    // Open emoji picker, then dispatch an offset-only visualViewport scroll and verify app + picker stay inside the visible area.
+    // Open emoji picker at 350px visible height, let focus/focusout sync timers settle,
+    // then dispatch an offset-only visualViewport scroll to 250px and verify app + picker stay sized and inside the visible area.
+    await page.evaluate(() => {
+      window.__vvHeightVal = 350;
+      window.visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('350px');
     await page.locator('#compose-emoji-btn').click();
     await expect(page.locator('#compose-emoji-panel')).toBeVisible();
+    await page.waitForTimeout(400);
+
     await page.evaluate(() => {
-      window.__vvOffsetTopVal = 24;
+      window.__vvOffsetTopVal = 250;
       window.visualViewport.dispatchEvent(new Event('scroll'));
     });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvTop).toBe('24px');
     const duringOffsetPan = await readMobileThreadMetrics(page);
-    expect(Math.round(duringOffsetPan.app.top)).toBe(24);
-    expect(Math.round(duringOffsetPan.app.height)).toBe(490);
-    expect(duringOffsetPan.header.top).toBeGreaterThanOrEqual(23);
-    expect(duringOffsetPan.compose.bottom).toBeLessThanOrEqual(24 + 490);
-    expect(duringOffsetPan.input.bottom).toBeLessThanOrEqual(24 + 490);
+    expect(duringOffsetPan.vvTop).toBe('250px');
+    expect(Math.round(duringOffsetPan.app.top)).toBe(250);
+    expect(Math.round(duringOffsetPan.app.height)).toBe(350);
+    expect(duringOffsetPan.header.top).toBeGreaterThanOrEqual(249);
+    expect(duringOffsetPan.compose.bottom).toBeLessThanOrEqual(250 + 350);
+    expect(duringOffsetPan.input.bottom).toBeLessThanOrEqual(250 + 350);
     expect(duringOffsetPan.emojiPanel).not.toBeNull();
-    expect(duringOffsetPan.emojiPanel.height).toBeGreaterThan(0);
-    expect(duringOffsetPan.emojiPanel.top).toBeGreaterThanOrEqual(24);
-    expect(duringOffsetPan.emojiPanel.bottom).toBeLessThanOrEqual(24 + 490);
+    expect(duringOffsetPan.emojiPanel.height).toBeGreaterThan(100);
+    expect(duringOffsetPan.emojiPanel.top).toBeGreaterThanOrEqual(250);
+    expect(duringOffsetPan.emojiPanel.bottom).toBeLessThanOrEqual(250 + 350);
     await page.locator('#compose-emoji-btn').click();
 
     // Zooming in clears --vvh and --vv-top instead of leaving stale viewport vars.
@@ -213,7 +222,7 @@ test.describe('Mobile software keyboard and visualViewport fit', () => {
       window.__vvScaleVal = 1;
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
-    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('490px');
+    await expect.poll(async () => (await readMobileThreadMetrics(page)).vvh).toBe('350px');
 
     await page.evaluate(() => {
       window.__vvHeightVal = 844;
