@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>OpenMessage</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
@@ -6118,7 +6118,7 @@ html[data-theme="light"] .theme-icon-moon {
   html, body {
     height: 100%;
     overflow: hidden;
-    overscroll-behavior: none;
+    overscroll-behavior-y: none;
   }
 
   body {
@@ -6503,9 +6503,12 @@ html[data-theme="light"] .theme-icon-moon {
 @media (max-width: 500px), (hover: none) and (pointer: coarse) {
   /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
   .compose-input,
+  .draft-text,
   #search-input,
   #thread-search-input,
   .new-msg-phone,
+  .emoji-search input,
+  .emoji-full-panel .emoji-search input,
   .gif-search input,
   .forward-search,
   #contacts-search-input {
@@ -22217,6 +22220,9 @@ html[data-theme="light"] .theme-icon-moon {
       const layoutH = window.innerHeight || root.clientHeight || 0;
       const vv = window.visualViewport;
       if (vv && ((vv.scale && vv.scale > 1.05) || (layoutW > 0 && vv.width > 0 && vv.width < layoutW * 0.95))) {
+        root.style.removeProperty('--vvh');
+        root.style.removeProperty('--vv-top');
+        root.classList.remove('keyboard-open');
         return;
       }
 
@@ -22226,20 +22232,13 @@ html[data-theme="light"] .theme-icon-moon {
 
       const orientKey = layoutW > layoutH ? 'landscape' : 'portrait';
       const editableFocused = isEditableElement(document.activeElement);
-      if (!editableFocused || vvH > baselineByOrientation[orientKey]) {
-        baselineByOrientation[orientKey] = Math.max(baselineByOrientation[orientKey], layoutH, vvH);
+      if (!editableFocused && layoutH - vvH <= 100) {
+        baselineByOrientation[orientKey] = Math.max(layoutH, vvH);
+      } else if (vvH > baselineByOrientation[orientKey]) {
+        baselineByOrientation[orientKey] = Math.max(layoutH, vvH);
       }
       const baselineH = Math.max(baselineByOrientation[orientKey], layoutH);
       const keyboardOpen = (layoutH - vvH > 100) || (editableFocused && (baselineH - vvH > 100));
-
-      const msgArea = document.getElementById('messages-area');
-      const threadVisible = !!(
-        msgArea &&
-        document.body &&
-        document.body.classList.contains('thread-open') &&
-        msgArea.style.display !== 'none'
-      );
-      const prevMsgH = threadVisible ? msgArea.clientHeight : 0;
 
       root.style.setProperty('--vvh', `${vvH}px`);
       root.style.setProperty('--vv-top', `${vvTop}px`);
@@ -22247,18 +22246,6 @@ html[data-theme="light"] .theme-icon-moon {
 
       if (keyboardOpen && vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
         document.scrollingElement.scrollTop = 0;
-      }
-
-      if (threadVisible && prevMsgH > 0) {
-        const nextMsgH = msgArea.clientHeight;
-        if (nextMsgH > 0 && Math.abs(prevMsgH - nextMsgH) > 4) {
-          const delta = prevMsgH - nextMsgH;
-          if (delta > 0) {
-            msgArea.scrollTop += delta;
-          } else if (msgArea.scrollTop > 0) {
-            msgArea.scrollTop = Math.max(0, msgArea.scrollTop + delta);
-          }
-        }
       }
     }
 
@@ -22277,8 +22264,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
     window.addEventListener('resize', scheduleViewportSync, { passive: true });
     window.addEventListener('orientationchange', () => {
-      baselineByOrientation.portrait = 0;
-      baselineByOrientation.landscape = 0;
       window.setTimeout(syncViewport, 80);
       window.setTimeout(syncViewport, 260);
     }, { passive: true });
