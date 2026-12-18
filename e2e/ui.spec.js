@@ -4830,7 +4830,8 @@ test('sends a captioned Signal image as one message, not two', async ({ page }) 
 
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await expect(page.locator('#messages-area')).toContainText(caption);
-  expect(sendMediaRequests).toHaveLength(1);
+  // The queued message shows before its upload starts.
+  await expect.poll(() => sendMediaRequests.length).toBe(1);
   expect(sendTextRequests).toHaveLength(0);
   const body = sendMediaRequests[0].postData() || '';
   if (body) {
