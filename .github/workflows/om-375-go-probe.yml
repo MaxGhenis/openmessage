@@ -1,0 +1,171 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-375-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestThreadPagesLeaveOutRepeatedSwitchNotices|TestGetMessagesFillsThePagePastRepeatedSwitchNotices|TestResolveThread_LeavesOutRepeatedSwitchNotices'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "first-page-unfiltered": [
+            "internal/web/api.go",
+            "reads.GetMessagesByConversationBefore(convID, math.MaxInt64, \"\", limit)",
+            "reads.GetMessagesByConversation(convID, limit+0*int(math.MaxInt8))"
+           ],
+           "cli-unfiltered": [
+            "cmd/thread.go",
+            "store.GetMessagesByConversationBefore(conversationID, before, \"\", opts.Limit)",
+            "store.GetMessagesByConversation(conversationID, opts.Limit+0*int(before%2))"
+           ],
+           "before-time-unfiltered": [
+            "internal/db/messages.go",
+            "\t\tWHERE conversation_id = ? AND timestamp_ms < ?` + notARepeatedNotice + `\n\t\tORDER BY",
+            "\t\tWHERE conversation_id = ? AND timestamp_ms < ?\n\t\tORDER BY"
+           ],
+           "before-cursor-unfiltered": [
+            "internal/db/messages.go",
+            "\t\tWHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))` + notARepeatedNotice + `\n\t\tORDER BY",
+            "\t\tWHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))\n\t\tORDER BY"
+           ],
+           "after-time-unfiltered": [
+            "internal/db/messages.go",
+            "\t\tWHERE conversation_id = ? AND timestamp_ms > ?` + notARepeatedNotice + `\n\t\tORDER BY",
+            "\t\tWHERE conversation_id = ? AND timestamp_ms > ?\n\t\tORDER BY"
+           ],
+           "after-cursor-unfiltered": [
+            "internal/db/messages.go",
+            "\t\tWHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))` + notARepeatedNotice + `\n\t\tORDER BY",
+            "\t\tWHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))\n\t\tORDER BY"
+           ],
+           "around-before-unfiltered": [
+            "internal/db/messages.go",
+            "\t\t\tAND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))`+notARepeatedNotice+`\n\t\tORDER BY",
+            "\t\t\tAND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))\n\t\tORDER BY"
+           ],
+           "around-after-unfiltered": [
+            "internal/db/messages.go",
+            "\t\t\tAND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))`+notARepeatedNotice+`\n\t\tORDER BY",
+            "\t\t\tAND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))\n\t\tORDER BY"
+           ],
+           "groups-too": [
+            "internal/db/messages.go",
+            "\t\t\t\tAND (SELECT is_group FROM conversations WHERE conversation_id = messages.conversation_id) = 0\n",
+            ""
+           ],
+           "any-system-notice": [
+            "internal/db/messages.go",
+            "messages.status GLOB 'TOMBSTONE_PROTOCOL_SWITCH*'",
+            "messages.status GLOB 'TOMBSTONE_*'"
+           ],
+           "ignores-other-notices": [
+            "internal/db/messages.go",
+            "earlier.status GLOB 'TOMBSTONE_*'",
+            "earlier.status GLOB 'TOMBSTONE_PROTOCOL_SWITCH*'"
+           ],
+           "only-the-row-before": [
+            "internal/db/messages.go",
+            "\t\t\t\t\t\tAND earlier.status GLOB 'TOMBSTONE_*'\n",
+            ""
+           ],
+           "body-only": [
+            "internal/db/messages.go",
+            "(messages.status, messages.body) = (\n\t\t\t\t\tSELECT earlier.status, earlier.body\n",
+            "(messages.body) = (\n\t\t\t\t\tSELECT earlier.body\n"
+           ],
+           "status-only": [
+            "internal/db/messages.go",
+            "(messages.status, messages.body) = (\n\t\t\t\t\tSELECT earlier.status, earlier.body\n",
+            "(messages.status) = (\n\t\t\t\t\tSELECT earlier.status\n"
+           ],
+           "ties-ignored": [
+            "internal/db/messages.go",
+            "(earlier.timestamp_ms, earlier.message_id) < (messages.timestamp_ms, messages.message_id)",
+            "earlier.timestamp_ms < messages.timestamp_ms"
+           ],
+           "oldest-notice": [
+            "internal/db/messages.go",
+            "ORDER BY earlier.timestamp_ms DESC, earlier.message_id DESC",
+            "ORDER BY earlier.timestamp_ms, earlier.message_id"
+           ],
+           "first-notice-lost": [
+            "internal/db/messages.go",
+            "\t\t\t\t) END, 0)\n",
+            "\t\t\t\t) END, 1)\n"
+           ],
+           "id-ties-reversed": [
+            "internal/db/messages.go",
+            "earlier.timestamp_ms DESC, earlier.message_id DESC",
+            "earlier.timestamp_ms DESC, earlier.message_id ASC"
+           ],
+           "a-chat-not-stored-yet-is-direct": [
+            "internal/db/messages.go",
+            "(SELECT is_group FROM conversations WHERE conversation_id = messages.conversation_id) = 0",
+            "IFNULL((SELECT is_group FROM conversations WHERE conversation_id = messages.conversation_id), 0) = 0"
+           ],
+           "empty-notices-kept": [
+            "internal/db/messages.go",
+            "messages.status GLOB 'TOMBSTONE_PROTOCOL_SWITCH*'",
+            "messages.status GLOB 'TOMBSTONE_PROTOCOL_SWITCH*' AND messages.body <> ''"
+           ],
+           "notification-compares-times": [
+            "internal/web/api.go",
+            "newest[0].MessageID != msgs[0].MessageID",
+            "newest[0].TimestampMS != msgs[0].TimestampMS"
+           ],
+           "notification-gets-an-old-text": [
+            "internal/web/api.go",
+            "newest[0].MessageID != msgs[0].MessageID",
+            "newest[0].MessageID == \"\""
+           ],
+           "notification-never-shows": [
+            "internal/web/api.go",
+            "len(newest) == 1 && newest[0].MessageID != msgs[0].MessageID",
+            "len(newest) == 1"
+           ],
+           "notification-gets-the-hidden-notice": [
+            "internal/web/api.go",
+            "\t\t\t\t\tmsgs = nil\n\t\t\t\t}\n",
+            "\t\t\t\t\tmsgs = newest\n\t\t\t\t}\n"
+           ],
+           "any-chat": [
+            "internal/db/messages.go",
+            "\t\t\t\t\tWHERE earlier.conversation_id = messages.conversation_id\n\t\t\t\t\t\tAND earlier",
+            "\t\t\t\t\tWHERE earlier"
+           ],
+           "stored-rows-filtered": [
+            "internal/db/messages.go",
+            "\t\tFROM messages\n\t\tWHERE conversation_id = ?\n\t\tORDER BY timestamp_ms DESC, message_id DESC\n\t\tLIMIT ?\n\t`, conversationID, limit)",
+            "\t\tFROM messages\n\t\tWHERE conversation_id = ?`+notARepeatedNotice+`\n\t\tORDER BY timestamp_ms DESC, message_id DESC\n\t\tLIMIT ?\n\t`, conversationID, limit)"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/db ./internal/web ./cmd > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/db ./internal/web ./cmd > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/db ./internal/web ./cmd > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
