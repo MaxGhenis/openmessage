@@ -7215,6 +7215,7 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingSendsDBPromise = null;
   let queuedSendPlatformReady = { sms: false, whatsapp: false, signal: false };
   const pendingSendFiles = new Map();
+  const unsavedPendingSendFiles = new Set();
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
   const settlingQueuedSends = new Map();
@@ -12254,7 +12255,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function storePendingSendFile(id, file) {
-    if (!id || !file) return;
+    if (!id || !file) return false;
     pendingSendFiles.set(id, file);
     rememberPendingSendObjectURL(id, file);
     try {
@@ -12262,13 +12263,18 @@ html[data-theme="light"] .theme-icon-moon {
       const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
+      unsavedPendingSendFiles.delete(id);
+      return true;
     } catch (err) {
+      unsavedPendingSendFiles.add(id);
       console.warn('Pending attachment will retry only while this page stays open:', err);
+      return false;
     }
   }
 
   function forgetPendingSendFileInMemory(id) {
     pendingSendFiles.delete(id);
+    unsavedPendingSendFiles.delete(id);
     forgetPendingSendObjectURL(id);
   }
 
@@ -12629,6 +12635,29 @@ html[data-theme="light"] .theme-icon-moon {
       && platformReadyForQueuedSend(item.platform);
   }
 
+  // Sending starts with the oldest entry of a conversation that hasn't been
+  // sent or failed, so a retry never lets a newer message go first.
+  // Exceptions (sent right away, as on main):
+  // - a text message matching an earlier queued one in the same conversation
+  // - an attachment whose bytes were not saved to browser storage
+  function queuedSendIsNextInConversation(item) {
+    if (item.type === 'media' && unsavedPendingSendFiles.has(item.id)) {
+      return true;
+    }
+    const text = item.type === 'text' ? String(item.body || '').trim() : '';
+    let hasEarlierSameText = false;
+    let firstBlocker = null;
+    for (const candidate of pendingSendQueue) {
+      if (candidate.conversation_id !== item.conversation_id || candidate.status === 'failed') continue;
+      if (!firstBlocker) firstBlocker = candidate;
+      if (candidate === item) break;
+      if (text && String(candidate.body || '').trim() === text) {
+        hasEarlierSameText = true;
+      }
+    }
+    return item === firstBlocker || hasEarlierSameText;
+  }
+
   function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
     const changed = [];
     let activeConversationChanged = false;
@@ -12813,12 +12842,12 @@ html[data-theme="light"] .theme-icon-moon {
     const attemptedIDs = new Set();
     try {
       while (true) {
-        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
+        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendIsNextInConversation(candidate) && queuedSendCanFlush(candidate));
         if (!item) break;
         attemptedIDs.add(item.id);
         await withQueuedSendLock(item.id, async () => {
           const liveItem = findQueuedSend(item.id);
-          if (!liveItem || !queuedSendCanFlush(liveItem)) return;
+          if (!liveItem || !queuedSendIsNextInConversation(liveItem) || !queuedSendCanFlush(liveItem)) return;
           const googleGenerationAtSend = googleConnectionGeneration();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
           try {
@@ -12889,7 +12918,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     }
-    if (pendingSendQueue.some(queuedSendCanFlush)) {
+    if (pendingSendQueue.some(item => queuedSendIsNextInConversation(item) && queuedSendCanFlush(item))) {
       scheduleQueuedSendFlush(0);
     } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
       const nextAttempt = Math.min(...pendingSendQueue
@@ -12914,6 +12943,10 @@ html[data-theme="light"] .theme-icon-moon {
     }) || item;
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
+      return;
+    }
+    if (!queuedSendIsNextInConversation(updated)) {
+      showThreadFeedback('Message queued behind an earlier message in this conversation.', 'send');
       return;
     }
     showThreadFeedback('Retrying message...', 'send');
