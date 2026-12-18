@@ -2765,6 +2765,20 @@ func TestPWAStaticAssets(t *testing.T) {
 		t.Fatalf("manifest content-type = %q", got)
 	}
 	var manifest struct {
+		ShareTarget struct {
+			Action  string `json:"action"`
+			Method  string `json:"method"`
+			Enctype string `json:"enctype"`
+			Params  struct {
+				Title string `json:"title"`
+				Text  string `json:"text"`
+				URL   string `json:"url"`
+				Files []struct {
+					Name   string   `json:"name"`
+					Accept []string `json:"accept"`
+				} `json:"files"`
+			} `json:"params"`
+		} `json:"share_target"`
 		Icons []struct {
 			Src     string `json:"src"`
 			Sizes   string `json:"sizes"`
@@ -2773,6 +2787,12 @@ func TestPWAStaticAssets(t *testing.T) {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
 		t.Fatalf("decode manifest: %v", err)
+	}
+	if manifest.ShareTarget.Action != "/share-target" || manifest.ShareTarget.Method != "POST" || manifest.ShareTarget.Enctype != "multipart/form-data" {
+		t.Fatalf("unexpected share_target config: %+v", manifest.ShareTarget)
+	}
+	if len(manifest.ShareTarget.Params.Files) != 1 || manifest.ShareTarget.Params.Files[0].Name != "media" {
+		t.Fatalf("unexpected share_target files config: %+v", manifest.ShareTarget.Params.Files)
 	}
 	resp2, err := http.Get(ts.server.URL + "/sw.js")
 	if err != nil {
@@ -2840,6 +2860,31 @@ func TestPWAStaticAssets(t *testing.T) {
 		if !found[want] {
 			t.Fatalf("manifest has no %s icon", want)
 		}
+	}
+	if !strings.Contains(string(worker), "/share-target") {
+		t.Fatalf("service worker missing /share-target handler")
+	}
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	getShare, err := noRedirect.Get(ts.server.URL + "/share-target")
+	if err != nil {
+		t.Fatalf("GET /share-target: %v", err)
+	}
+	getShare.Body.Close()
+	if getShare.StatusCode != http.StatusSeeOther || getShare.Header.Get("Location") != "/" {
+		t.Fatalf("GET /share-target = %d location=%q, want 303 -> /", getShare.StatusCode, getShare.Header.Get("Location"))
+	}
+	postShare, err := noRedirect.Post(ts.server.URL+"/share-target", "multipart/form-data", nil)
+	if err != nil {
+		t.Fatalf("POST /share-target: %v", err)
+	}
+	postShare.Body.Close()
+	if postShare.StatusCode != http.StatusSeeOther || postShare.Header.Get("Location") != "/?share_error=1" {
+		t.Fatalf("POST /share-target = %d location=%q, want 303 -> /?share_error=1", postShare.StatusCode, postShare.Header.Get("Location"))
 	}
 }
 
