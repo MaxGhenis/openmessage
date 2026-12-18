@@ -6313,7 +6313,22 @@ test.describe('narrow viewport', () => {
     await openConversation(page, 'Sarah Chen');
     await expectThread(page, 'Sarah Chen');
     expect(await page.evaluate(() => window.history.length)).toBe(entries);
+    const sarahID = await conversationIDNamed(page, 'Sarah Chen');
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBe(sarahID);
     await backToList(page);
+  });
+
+  test('going back to a conversation that is gone stays in OpenMessage', async ({ page }) => {
+    // A page from before OpenMessage, then an entry naming a conversation the
+    // page can't find, as one found only by searching can.
+    await page.goto('about:blank');
+    await page.goto('/');
+    await expect(page.locator('#conversation-list')).toContainText('Sarah Chen');
+    await page.evaluate(() => window.history.replaceState(null, '', '/?conversation=gone-now'));
+    await openConversation(page, 'Sarah Chen');
+    await expectThread(page, 'Sarah Chen');
+    await backToList(page);
+    expect(new URL(page.url()).protocol).toMatch(/^https?:$/);
   });
 
   test('a conversation that was not found does not open by itself after going back to the list', async ({ page, request }) => {
@@ -6757,7 +6772,10 @@ test('uses secondary text in light mode for media without an ID', async ({ page 
       return color;
     });
     for (const kind of ['Image', 'Audio', 'Video']) {
-      await expect(page.locator('#messages-area').getByText(`${kind} from phone`)).toHaveCSS('color', secondary);
+      const placeholder = page.locator('#messages-area').getByText(`${kind} from phone`);
+      await expect(placeholder).toHaveCSS('color', secondary);
+      // The light panel colour, not the dark one the text would be unreadable on.
+      await expect(placeholder).toHaveCSS('background-color', 'rgb(230, 237, 247)');
     }
   };
   await expectSecondaryText();

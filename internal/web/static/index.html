@@ -19547,8 +19547,9 @@ html[data-theme="light"] .theme-icon-moon {
           }
         }
       }
-      if (searching) return;
-      const requestedConversationID = leavingThread ? '' : conversationIDFromURL() || pendingDeepLinkConversationID;
+      // While going back to the list, open nothing: the list is where it lands.
+      if (searching || leavingThread) return;
+      const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
         if (requestedConvo) {
@@ -21710,8 +21711,12 @@ html[data-theme="light"] .theme-icon-moon {
     if (targetId !== activeConvoId) {
       const targetConvo = conversationByID(targetId);
       if (!targetConvo) {
-        // Forward led to a conversation that isn't loaded any more.
-        window.history.back();
+        // History led to a conversation that isn't loaded any more. Show the
+        // list on this entry instead of moving through history again, which
+        // could leave OpenMessage.
+        pendingDeepLinkConversationID = '';
+        syncConversationURL('');
+        if (activeConvoId) deselectConversation({ fromPopState: true });
         return;
       }
       selectConversation(targetConvo, { fromPopState: true }).catch(err => {
