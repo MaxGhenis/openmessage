@@ -42,6 +42,7 @@ type EventHandler struct {
 	OnMessagesChange         func(string)
 	OnRealtimeGapRecovered   func(string)
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleConversation     func(any, *gmproto.Conversation)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
 	PhoneProtocols           *PhoneProtocols
@@ -253,6 +254,9 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
+	if h.OnGoogleConversation != nil && h.Client != nil && h.Client.GM != nil {
+		h.OnGoogleConversation(h.Client.GM, conv)
+	}
 	if !h.storeConversation(conv) {
 		return
 	}

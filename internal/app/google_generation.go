@@ -47,6 +47,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 			a.emitMessagesChange(conversationID)
 		},
 		OnTypingChange:           a.OnTypingChange,
+		OnGoogleConversation:     a.OnGoogleConversation,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
