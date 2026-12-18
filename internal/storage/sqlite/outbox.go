@@ -3728,7 +3728,11 @@ func (r *OutboxRepository) SeedOutboxOutcome(
 		errClass = "permanent"
 		errCode = "e2e_failed"
 		errDetail = "synthetic failure"
-	} else if state == OutboxQueued || state == OutboxDispatching || state == OutboxNotDispatched || state == OutboxUncertain {
+	} else if state == OutboxDispatching {
+		// Dispatching requires non-null lease columns; seed as queued so v2read
+		// still surfaces OutgoingSendStatusSending without violating CHECK.
+		state = OutboxQueued
+	} else if state == OutboxQueued || state == OutboxNotDispatched || state == OutboxUncertain {
 		// Keep in-flight state without confirmed_at or error metadata.
 	} else {
 		state = OutboxConfirmed
@@ -3743,6 +3747,15 @@ func (r *OutboxRepository) SeedOutboxOutcome(
 			attempt_count, scheduled_for_ms, confirmed_at_ms,
 			created_at_ms, updated_at_ms
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+		ON CONFLICT(account_id, idempotency_key) DO UPDATE SET
+			state = excluded.state,
+			local_message_id = excluded.local_message_id,
+			result_remote_id = excluded.result_remote_id,
+			error_class = excluded.error_class,
+			error_code = excluded.error_code,
+			error_detail = excluded.error_detail,
+			confirmed_at_ms = excluded.confirmed_at_ms,
+			updated_at_ms = excluded.updated_at_ms
 	`,
 		item.OutboxID, item.AccountID, item.ConversationID, item.Kind, item.IdempotencyKey,
 		item.PayloadHash, item.Operation, state, item.LocalMessageID, item.TransportRequestID,

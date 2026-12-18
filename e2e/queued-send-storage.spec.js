@@ -776,7 +776,7 @@ test('a Google failure report on a keyed media send preserves the failed retry a
   // Inject a server row with the SAME idempotency_key whose status is OUTGOING_SENDING
   // (e.g. phone accepted photo, not yet delivered). Even when v2read includes
   // idempotency_key on the sending row, the page must keep the failed retry and attachment.
-  await request.post('/_e2e/messages', {
+  const sendingResp = await request.post('/_e2e/messages', {
     data: {
       body: '[Photo]',
       conversation_id: 'conv1',
@@ -790,6 +790,7 @@ test('a Google failure report on a keyed media send preserves the failed retry a
       media_base64: photo.toString('base64'),
     },
   });
+  expect(sendingResp.ok()).toBe(true);
   await openThread(page);
   await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([failedItem.id]);
   await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
@@ -797,7 +798,7 @@ test('a Google failure report on a keyed media send preserves the failed retry a
 
   // Inject a server row with the SAME idempotency_key whose status is OUTGOING_FAILED:FAILURE_2.
   // Neither the backend nor the frontend may count it as delivered.
-  await request.post('/_e2e/messages', {
+  const failedResp = await request.post('/_e2e/messages', {
     data: {
       body: '[Photo]',
       conversation_id: 'conv1',
@@ -811,6 +812,7 @@ test('a Google failure report on a keyed media send preserves the failed retry a
       media_base64: photo.toString('base64'),
     },
   });
+  expect(failedResp.ok()).toBe(true);
 
   await openThread(page);
   await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([failedItem.id]);

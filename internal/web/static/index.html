@@ -16028,7 +16028,7 @@ html[data-theme="light"] .theme-icon-moon {
         previousScrollTop,
         previousScrollHeight,
         stickToBottom: shouldStickToBottom,
-        preserveAnchor: previousAnchor,
+        preserveAnchor: shouldStickToBottom ? null : previousAnchor,
       });
       scheduleThreadDateDividerRefresh();
     } catch (err) {
