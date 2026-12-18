@@ -265,3 +265,27 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestCompleteOutgoingSendKeyIgnoresProvisionalAlias(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_prov", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, created_at, matched_at)
+		VALUES ('wire-g-prov', 'tmp_g_prov', 'g-canon-prov', 'c1', 'provisional', 1000, 1001)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_g_prov", "tmp_g_prov", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_prov"); err != nil || got.MessageID != "tmp_g_prov" || got.Status != OutgoingSendStatusFailed {
+		t.Fatalf("provisional alias leaked into send key: %+v, %v; want tmp_g_prov / failed", got, err)
+	}
+}

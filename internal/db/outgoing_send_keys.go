@@ -93,9 +93,13 @@ func scanOutgoingSendKey(row *sql.Row) (*OutgoingSendKey, error) {
 
 // CompleteOutgoingSendKey records how the send holding key ended. Its time never
 // moves back, so an earlier decision to send again can't match it.
+//
+// When messageID is a temporary placeholder ("tmp_..."), it resolves to any
+// already-echoed canonical ID via exact-only outgoing_tmp_aliases (even if
+// status is failed, since a timed-out send may still have delivered).
 func (s *Store) CompleteOutgoingSendKey(key, messageID, status string) error {
 	nowMS := time.Now().UnixMilli()
-	if status != OutgoingSendStatusFailed && strings.HasPrefix(strings.TrimSpace(messageID), "tmp_") {
+	if strings.HasPrefix(strings.TrimSpace(messageID), "tmp_") {
 		_, err := s.db.Exec(`
 			UPDATE outgoing_send_keys
 			SET message_id = COALESCE((
