@@ -424,7 +424,7 @@ test('a message that could not be stored is rolled back and keeps the composer t
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
 });
 
-test('a photo with text writes both items together before waiting on attachment storage', async ({ page }) => {
+test('a photo with text rolls back attachment storage when saving the list fails', async ({ page }) => {
   const text = unique('photo with text quota');
   const photo = newPhoto();
   const threadID = await openThread(page);
@@ -470,7 +470,8 @@ test('a photo with text writes both items together before waiting on attachment 
     writes: window.__rejectedWrites.map(raw => JSON.parse(raw)),
   }));
   expect(attempted.setItemCalls).toBe(1);
-  expect(attempted.idbPutCalls).toBe(0);
+  expect(attempted.idbPutCalls).toBe(1);
+  expect(await storedFiles(page)).toEqual([]);
   expect(attempted.writes).toHaveLength(1);
   expect(attempted.writes[0].map(item => ({
     type: item.type,
@@ -686,14 +687,18 @@ test('a photo is saved in the browser once storage that would not open recovers'
   await goOffline(page);
   await page.locator('#file-input').setInputFiles({ name: 'first.png', mimeType: 'image/png', buffer: first });
   await page.locator('#send-btn').click();
-  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(1);
+  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(0);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
 
-  // Storage opens again, so the next photo is saved and would survive a reload.
+  // Storage opens again, so retrying the attachment and sending another photo both save to IndexedDB.
   await page.evaluate(() => window.__repair());
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(1);
   await page.locator('#file-input').setInputFiles({ name: 'second.png', mimeType: 'image/png', buffer: second });
   await page.locator('#send-btn').click();
   await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(2);
-  await expect.poll(() => storedFiles(page)).toEqual([second.toString('base64')]);
+  await expect.poll(() => storedFiles(page)).toEqual([first.toString('base64'), second.toString('base64')]);
 
   await goOnline(page);
   await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
