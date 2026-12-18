@@ -132,9 +132,11 @@ func (s *Store) ReleaseOutgoingSendKey(key string) error {
 	return err
 }
 
-// AttachMessageIdempotencyKeys populates IdempotencyKey on outgoing messages
-// from outgoing_send_keys (both direct message_id matches and provisional
-// outgoing_tmp_aliases echoes), skipping internal draft claims.
+// AttachMessageIdempotencyKeys populates IdempotencyKey on delivered outgoing
+// messages from outgoing_send_keys (both direct message_id matches and exact
+// outgoing_tmp_aliases echoes), skipping internal draft claims as well as
+// failed or still-sending messages. Failed claims in outgoing_send_keys are
+// included because a timed-out/errored send may still have been delivered.
 func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 	if s == nil || s.db == nil || len(msgs) == 0 {
 		return nil
@@ -142,7 +144,8 @@ func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 	byID := make(map[string][]*Message)
 	ids := make([]string, 0, len(msgs))
 	for _, m := range msgs {
-		if m == nil || !m.IsFromMe || m.MessageID == "" || bridge.IsFailedSendStatus(m.Status) {
+		if m == nil || !m.IsFromMe || m.MessageID == "" ||
+			bridge.IsFailedSendStatus(m.Status) || bridge.IsSendingSendStatus(m.Status) {
 			continue
 		}
 		if _, seen := byID[m.MessageID]; !seen {
@@ -158,11 +161,11 @@ func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 		rows, err := s.db.Query(`
 			SELECT message_id, idempotency_key
 			FROM outgoing_send_keys
-			WHERE message_id IN (`+placeholders+`)
-				AND status != ?
+			WHERE message_id != ''
+				AND message_id IN (`+placeholders+`)
 				AND idempotency_key NOT LIKE 'internal/%'
 			ORDER BY updated_at ASC, rowid ASC
-		`, append(args, OutgoingSendStatusFailed)...)
+		`, args...)
 		if err != nil {
 			return err
 		}
@@ -189,19 +192,33 @@ func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 	}
 	if len(unresolved) > 0 {
 		if err := forEachStringBatch(unresolved, tmpSQLBatchSize, func(placeholders string, args []any) error {
+			doubleArgs := make([]any, 0, len(args)*2)
+			doubleArgs = append(doubleArgs, args...)
+			doubleArgs = append(doubleArgs, args...)
 			rows, err := s.db.Query(`
-				SELECT a.echoed_message_id, k.idempotency_key
-				FROM outgoing_tmp_aliases a
-				JOIN outgoing_send_keys k
-					ON (
-						k.message_id = a.local_message_id
-						OR (k.message_id = '' AND k.idempotency_key = a.local_message_id)
-					)
-				WHERE a.echoed_message_id IN (`+placeholders+`)
-					AND k.status != ?
-					AND k.idempotency_key NOT LIKE 'internal/%'
-				ORDER BY a.matched_at ASC, a.rowid ASC, k.updated_at ASC, k.rowid ASC
-			`, append(args, OutgoingSendStatusFailed)...)
+				SELECT echoed_message_id, idempotency_key FROM (
+					SELECT a.echoed_message_id, k.idempotency_key,
+						a.matched_at, a.rowid AS a_rowid, k.updated_at, k.rowid AS k_rowid
+					FROM outgoing_tmp_aliases a
+					JOIN outgoing_send_keys k
+						ON k.message_id != '' AND k.message_id = a.local_message_id
+					WHERE a.echoed_message_id != ''
+						AND a.echoed_message_id IN (`+placeholders+`)
+						AND a.match_kind = 'exact'
+						AND k.idempotency_key NOT LIKE 'internal/%'
+					UNION ALL
+					SELECT a.echoed_message_id, k.idempotency_key,
+						a.matched_at, a.rowid AS a_rowid, k.updated_at, k.rowid AS k_rowid
+					FROM outgoing_tmp_aliases a
+					JOIN outgoing_send_keys k
+						ON k.message_id = '' AND k.idempotency_key = a.local_message_id
+					WHERE a.echoed_message_id != ''
+						AND a.echoed_message_id IN (`+placeholders+`)
+						AND a.match_kind = 'exact'
+						AND k.idempotency_key NOT LIKE 'internal/%'
+				)
+				ORDER BY matched_at ASC, a_rowid ASC, updated_at ASC, k_rowid ASC
+			`, doubleArgs...)
 			if err != nil {
 				return err
 			}
