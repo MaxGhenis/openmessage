@@ -3728,6 +3728,8 @@ func (r *OutboxRepository) SeedOutboxOutcome(
 		errClass = "permanent"
 		errCode = "e2e_failed"
 		errDetail = "synthetic failure"
+	} else if state == OutboxQueued || state == OutboxDispatching || state == OutboxNotDispatched || state == OutboxUncertain {
+		// Keep in-flight state without confirmed_at or error metadata.
 	} else {
 		state = OutboxConfirmed
 		confirmedAt = settledAtMS

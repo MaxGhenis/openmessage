@@ -12633,7 +12633,7 @@ html[data-theme="light"] .theme-icon-moon {
 
   function queuedSendConfirmedByMessage(item, message) {
     if (!item || item.status !== 'failed' || !message || message._pendingSend) return false;
-    if (!message.IsFromMe || isFailedMessageStatus(message.Status)) return false;
+    if (!message.IsFromMe || isFailedMessageStatus(message.Status) || isSendingMessageStatus(message.Status)) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     const messageKey = String(message.idempotency_key || '').trim();
     return !!messageKey && messageKey === item.id;
@@ -12676,6 +12676,7 @@ html[data-theme="light"] .theme-icon-moon {
       && !message._pendingSend
       && message.IsFromMe
       && !isFailedMessageStatus(message.Status)
+      && !isSendingMessageStatus(message.Status)
       && String(message.idempotency_key || '').trim());
     const removed = [];
     if (confirmedMessages.length) {
