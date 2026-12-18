@@ -12145,6 +12145,10 @@ html[data-theme="light"] .theme-icon-moon {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error('open pending-send storage'));
       req.onblocked = () => reject(new Error('pending-send storage is blocked'));
+    }).catch(err => {
+      // Ask again next time: storage that would not open can recover.
+      pendingSendsDBPromise = null;
+      throw err;
     });
     return pendingSendsDBPromise;
   }
