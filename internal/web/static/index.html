@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>OpenMessage</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
@@ -6115,6 +6115,12 @@ html[data-theme="light"] .theme-icon-moon {
 }
 
 @media (max-width: 768px) {
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior-y: none;
+  }
+
   body {
     padding: 0;
   }
@@ -6125,9 +6131,38 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   .app {
+    position: fixed;
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    width: 100%;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     height: 100vh;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
     border-radius: 0;
+  }
+
+  .sidebar {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
+  }
+
+  .chat-pane {
+    min-height: 0;
+    height: 100%;
+    max-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .new-msg-input-area {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .sidebar-header {
@@ -6462,6 +6497,23 @@ html[data-theme="light"] .theme-icon-moon {
     padding-top: 8px;
     padding-bottom: 8px;
     max-height: min(96px, 24vh);
+  }
+}
+
+@media (max-width: 500px), (hover: none) and (pointer: coarse) {
+  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
+  .compose-input,
+  .draft-banner textarea.draft-text,
+  .draft-text,
+  #search-input,
+  #thread-search-input,
+  .new-msg-phone,
+  .emoji-search input,
+  .emoji-full-panel .emoji-search input,
+  .gif-search input,
+  .forward-search,
+  #contacts-search-input {
+    font-size: 16px;
   }
 }
 
@@ -22111,8 +22163,109 @@ html[data-theme="light"] .theme-icon-moon {
     });
   }
 
+  function initMobileViewportSync() {
+    const root = document.documentElement;
+    let rafId = 0;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+    }
+
+    function isEditableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+      if (tag === 'INPUT') {
+        const type = String(el.type || 'text').toLowerCase();
+        const nonText = new Set([
+          'button', 'checkbox', 'color', 'file', 'hidden',
+          'image', 'radio', 'range', 'reset', 'submit',
+        ]);
+        return !nonText.has(type) && !el.disabled && !el.readOnly;
+      }
+      return !!el.isContentEditable;
+    }
+
+    function clearViewportVars() {
+      const hadVars = root.style.getPropertyValue('--vvh') !== ''
+        || root.style.getPropertyValue('--vv-top') !== '';
+      root.style.removeProperty('--vvh');
+      root.style.removeProperty('--vv-top');
+      if (hadVars && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+    }
+
+    function syncViewport() {
+      rafId = 0;
+      if (!isMobileViewport()) {
+        clearViewportVars();
+        return;
+      }
+
+      const layoutW = window.innerWidth || root.clientWidth || 0;
+      const layoutH = window.innerHeight || root.clientHeight || 0;
+      const vv = window.visualViewport;
+      if (vv && ((vv.scale && vv.scale > 1.05) || (layoutW > 0 && vv.width > 0 && vv.width < layoutW * 0.95))) {
+        clearViewportVars();
+        return;
+      }
+
+      const vvH = vv && vv.height > 0 ? Math.round(vv.height) : layoutH;
+      const vvTop = vv && vv.offsetTop > 0 ? Math.round(vv.offsetTop) : 0;
+      if (!vvH) return;
+
+      const nextVvh = `${vvH}px`;
+      const nextVvTop = `${vvTop}px`;
+      const changed = root.style.getPropertyValue('--vvh') !== nextVvh
+        || root.style.getPropertyValue('--vv-top') !== nextVvTop;
+      root.style.setProperty('--vvh', nextVvh);
+      root.style.setProperty('--vv-top', nextVvTop);
+      if (changed && typeof refreshOpenComposePopoverBounds === 'function') {
+        refreshOpenComposePopoverBounds();
+      }
+
+      if (vvTop === 0 && document.scrollingElement && document.scrollingElement.scrollTop !== 0) {
+        document.scrollingElement.scrollTop = 0;
+      }
+    }
+
+    function scheduleViewportSync() {
+      if (rafId) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(syncViewport);
+      } else {
+        syncViewport();
+      }
+    }
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleViewportSync, { passive: true });
+      window.visualViewport.addEventListener('scroll', scheduleViewportSync, { passive: true });
+    }
+    window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    window.addEventListener('orientationchange', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    }, { passive: true });
+
+    document.addEventListener('focusin', (ev) => {
+      if (!isEditableElement(ev.target)) return;
+      scheduleViewportSync();
+      window.setTimeout(syncViewport, 100);
+      window.setTimeout(syncViewport, 280);
+    });
+    document.addEventListener('focusout', () => {
+      window.setTimeout(syncViewport, 80);
+      window.setTimeout(syncViewport, 260);
+    });
+
+    syncViewport();
+  }
+
   // ─── Init ───
   initSidebarResizer();
+  initMobileViewportSync();
   registerServiceWorker();
   syncReadReceiptsButton();
   syncNotificationButton();
