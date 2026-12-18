@@ -58,22 +58,44 @@ async function readMobileThreadMetrics(page) {
 test.describe('Mobile software keyboard and visualViewport fit', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test('keeps compose box visible above overlay keyboards via visualViewport listeners, avoids viewport-fit=cover and horizontal overscroll lock, keeps 16px inputs, clears state on zoom, and does not jump scroll on close', async ({ page, request }) => {
-    const baseTs = Date.now() - 60_000;
-    for (let i = 0; i < 24; i++) {
-      await request.post('/_e2e/messages', {
-        data: {
-          conversation_id: 'conv1',
-          body: `Mobile keyboard scroll anchor line ${i + 1}`,
-          sender_name: 'Sarah Chen',
-          sender_number: '+14155550101',
-          timestamp_ms: baseTs + i * 1000,
-        },
-      });
-    }
-
+  test('keeps compose box visible above overlay keyboards via visualViewport listeners, avoids viewport-fit=cover and horizontal overscroll lock, keeps 16px inputs, clears state on zoom, and does not jump scroll on close', async ({ page }) => {
     await page.goto('/');
-    await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
+    const sarahRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first();
+    await expect(sarahRow).toBeVisible();
+    const convoId = await sarahRow.evaluate((el) => el.dataset.id);
+
+    const baseTs = Date.now() - 60_000;
+    await page.route(
+      (url) => /^\/api\/conversations\/[^/]+\/messages$/.test(url.pathname) && decodeURIComponent(url.pathname.split('/')[3]) === convoId,
+      async (route) => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        const list = Array.isArray(payload) ? payload : (payload.messages || []);
+        const synthetic = [];
+        for (let i = 0; i < 24; i++) {
+          synthetic.push({
+            MessageID: `mobile-kb-anchor-${i + 1}`,
+            ConversationID: convoId,
+            SenderName: 'Sarah Chen',
+            SenderNumber: '+14155550101',
+            Body: `Mobile keyboard scroll anchor line ${i + 1}`,
+            TimestampMS: baseTs + i * 1000,
+            Status: 'RECEIVED',
+            IsFromMe: false,
+            SourcePlatform: 'sms',
+          });
+        }
+        const next = [...synthetic.reverse(), ...list];
+        if (Array.isArray(payload)) {
+          await route.fulfill({ response, json: next });
+        } else {
+          payload.messages = next;
+          await route.fulfill({ response, json: payload });
+        }
+      },
+    );
+
+    await sarahRow.click();
     await expect(page.locator('#compose-input')).toBeVisible();
     await expect(page.locator('#messages-area')).toContainText('Mobile keyboard scroll anchor line 24');
 
