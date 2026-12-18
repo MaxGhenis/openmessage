@@ -9762,7 +9762,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function moveSelectedToTab(tab) {
-    const ids = Array.from(selectedIds);
+    const ids = listedSelection();
     if (!ids.length) return;
     try {
       await postJSON('/api/conversations/move', { ids, tab });
@@ -9777,6 +9777,12 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   // ─── Multi-select ───
+  // Only chats you can see count and move. A chat that a search or a filter
+  // hides keeps its mark until it is listed again.
+  function listedSelection() {
+    return conversations.map(c => c.ConversationID).filter(id => selectedIds.has(id));
+  }
+
   function enterSelectionMode() {
     selectionMode = true;
     selectedIds.clear();
@@ -9802,15 +9808,16 @@ html[data-theme="light"] .theme-icon-moon {
     if (!$bulkBar) return;
     if (!selectionMode) { $bulkBar.hidden = true; return; }
     $bulkBar.hidden = false;
-    const n = selectedIds.size;
+    const n = listedSelection().length;
     if ($bulkCount) $bulkCount.textContent = `${n} selected`;
     if ($bulkMoveBtn) $bulkMoveBtn.disabled = n === 0;
   }
 
   function openBulkMoveMenu() {
-    if (!$bulkMoveBtn || selectedIds.size === 0) return;
+    if (!$bulkMoveBtn || !listedSelection().length) return;
     const rect = $bulkMoveBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(currentTab), { type: 'bulk-move' });
+    // Search results come from every tab, so any tab can be a new place for them.
+    openContextMenuAt(rect.left, rect.bottom + 8, tabMoveMenuItems(shownSearchResults ? null : currentTab), { type: 'bulk-move' });
   }
 
   function platformFilterOptions(convos) {
@@ -12997,6 +13004,7 @@ html[data-theme="light"] .theme-icon-moon {
     renderPlatformFilters(tabConvos);
     const visibleConvos = filterConversationsByPlatform(tabConvos);
     conversations = visibleConvos;
+    updateBulkBar();
     if (state.v2Primary === true) renderOutboxTray();
     if (!visibleConvos.length) {
       let emptyMsg = isSearch ? 'No results found' : 'No conversations yet';
@@ -18213,6 +18221,8 @@ html[data-theme="light"] .theme-icon-moon {
       DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
+      notification_mode: result.notification_mode || '',
+      tab: result.tab || '',
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',

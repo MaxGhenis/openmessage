@@ -921,13 +921,17 @@ func TestSearchMessages(t *testing.T) {
 	ts := newTestServer(t)
 
 	ts.store.UpsertConversation(&db.Conversation{
-		ConversationID: "c1",
-		Name:           "Nathan",
-		Participants:   `[{"name":"Nathan","number":"+12675550100"}]`,
-		LastMessageTS:  200,
-		SourcePlatform: "sms",
-		IsFavorite:     true,
+		ConversationID:   "c1",
+		Name:             "Nathan",
+		Participants:     `[{"name":"Nathan","number":"+12675550100"}]`,
+		LastMessageTS:    200,
+		SourcePlatform:   "sms",
+		IsFavorite:       true,
+		NotificationMode: db.NotificationModeMuted,
 	})
+	if err := ts.store.SetConversationTab("c1", "archive"); err != nil {
+		t.Fatal(err)
+	}
 	ts.store.UpsertMessage(&db.Message{
 		MessageID: "m1", ConversationID: "c1", Body: "lunch tomorrow?",
 		TimestampMS: 100,
@@ -947,8 +951,12 @@ func TestSearchMessages(t *testing.T) {
 		t.Fatalf("got status %d, want 200", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var results []SearchResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := json.Unmarshal(body, &results); err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 {
@@ -962,6 +970,12 @@ func TestSearchMessages(t *testing.T) {
 	}
 	if !results[0].IsFavorite {
 		t.Fatal("search result should include favorite state")
+	}
+	// The page reads these two by name.
+	for _, field := range []string{`"notification_mode":"muted"`, `"tab":"archive"`} {
+		if !strings.Contains(string(body), field) {
+			t.Fatalf("search result is missing %s: %s", field, body)
+		}
 	}
 }
 

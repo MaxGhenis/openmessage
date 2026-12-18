@@ -222,18 +222,20 @@ func (o APIOptions) whatsAppMediaTranscoderReady(data []byte) bool {
 }
 
 type SearchResult struct {
-	ConversationID  string `json:"ConversationID"`
-	Name            string `json:"Name"`
-	IsGroup         bool   `json:"IsGroup"`
-	Participants    string `json:"Participants,omitempty"`
-	LastMessageTS   int64  `json:"LastMessageTS"`
-	UnreadCount     int    `json:"UnreadCount"`
-	SourcePlatform  string `json:"source_platform,omitempty"`
-	DisplayProtocol string `json:"display_protocol,omitempty"`
-	IsFavorite      bool   `json:"is_favorite,omitempty"`
-	UnifiedID       string `json:"unified_id,omitempty"`
-	UnifiedName     string `json:"unified_name,omitempty"`
-	Preview         string `json:"preview,omitempty"`
+	ConversationID   string `json:"ConversationID"`
+	Name             string `json:"Name"`
+	IsGroup          bool   `json:"IsGroup"`
+	Participants     string `json:"Participants,omitempty"`
+	LastMessageTS    int64  `json:"LastMessageTS"`
+	UnreadCount      int    `json:"UnreadCount"`
+	SourcePlatform   string `json:"source_platform,omitempty"`
+	DisplayProtocol  string `json:"display_protocol,omitempty"`
+	IsFavorite       bool   `json:"is_favorite,omitempty"`
+	NotificationMode string `json:"notification_mode,omitempty"`
+	Tab              string `json:"tab,omitempty"`
+	UnifiedID        string `json:"unified_id,omitempty"`
+	UnifiedName      string `json:"unified_name,omitempty"`
+	Preview          string `json:"preview,omitempty"`
 }
 
 // APIHandler creates a handler with minimal options (used by tests).
@@ -3968,16 +3970,18 @@ func loadUnifiedIdentityIndex(store *db.Store) map[string]unifiedConversationIde
 
 func searchResultForConversation(conv *db.Conversation, timestamp int64, preview string, identityIndex map[string]unifiedConversationIdentity) SearchResult {
 	result := SearchResult{
-		ConversationID:  conv.ConversationID,
-		Name:            conv.Name,
-		IsGroup:         conv.IsGroup,
-		Participants:    conv.Participants,
-		LastMessageTS:   timestamp,
-		UnreadCount:     conv.UnreadCount,
-		SourcePlatform:  conv.SourcePlatform,
-		DisplayProtocol: conv.DisplayProtocol,
-		IsFavorite:      conv.IsFavorite,
-		Preview:         preview,
+		ConversationID:   conv.ConversationID,
+		Name:             conv.Name,
+		IsGroup:          conv.IsGroup,
+		Participants:     conv.Participants,
+		LastMessageTS:    timestamp,
+		UnreadCount:      conv.UnreadCount,
+		SourcePlatform:   conv.SourcePlatform,
+		DisplayProtocol:  conv.DisplayProtocol,
+		IsFavorite:       conv.IsFavorite,
+		NotificationMode: conv.NotificationMode,
+		Tab:              conv.Tab,
+		Preview:          preview,
 	}
 	if identity, ok := unifiedIdentityForConversation(conv, identityIndex); ok {
 		result.UnifiedID = identity.ID
