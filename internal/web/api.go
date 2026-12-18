@@ -3639,13 +3639,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	staticHandler := http.FileServer(http.FS(staticContent))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/share-target":
-			target := "/"
-			if r.Method == http.MethodPost {
-				target = "/?share_error=1"
-			}
-			http.Redirect(w, r, target, http.StatusSeeOther)
-			return
 		case "/manifest.webmanifest":
 			w.Header().Set("Content-Type", "application/manifest+json")
 			w.Header().Set("Cache-Control", "no-cache")

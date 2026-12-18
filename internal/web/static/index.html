@@ -5253,140 +5253,10 @@ html[data-theme="light"] .theme-icon-moon {
   margin: 0 24px;
   padding: 10px 0 0;
   background: transparent;
-  min-width: 0;
-  max-width: 100%;
-  box-sizing: border-box;
-  overflow: hidden;
 }
 
 .attach-preview.active {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-}
-
-.attach-preview-list {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  min-width: 0;
-  max-width: 100%;
-  padding: 8px 8px 2px 2px;
-  scrollbar-width: thin;
-}
-
-.attach-preview-list:empty {
-  display: none;
-}
-
-.attach-preview-item {
-  position: relative;
-  flex: 0 0 auto;
-  width: 64px;
-  height: 64px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-}
-
-.attach-item-media {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  border-radius: 9px;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.attach-preview .attach-item-thumb {
-  width: 100%;
-  height: 100%;
-  max-width: none;
-  max-height: none;
-  border: 0;
-  border-radius: 0;
-  object-fit: cover;
-  display: block;
-}
-
-.attach-item-kind {
-  position: absolute;
-  left: 4px;
-  bottom: 4px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(15, 23, 42, 0.78);
-  color: #f8fafc;
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  line-height: 1.3;
-  pointer-events: none;
-}
-
-.attach-item-doc {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  padding: 6px 4px;
-  width: 100%;
-  height: 100%;
-  text-align: center;
-}
-
-.attach-item-ext {
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--accent);
-  letter-spacing: 0.04em;
-}
-
-.attach-item-doc-name {
-  font-size: 9px;
-  color: var(--text-secondary);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.attach-item-remove {
-  position: absolute;
-  top: -6px;
-  right: -6px;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border-radius: 50%;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
-}
-
-.attach-item-remove:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
-}
-
-.attach-preview-meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
+  gap: 12px;
 }
 
 .attach-preview img {
@@ -5399,55 +5269,8 @@ html[data-theme="light"] .theme-icon-moon {
   color: var(--text-secondary);
 }
 
-.attach-add-more {
-  flex-shrink: 0;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 16px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.attach-add-more:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
 .attach-preview .attach-remove {
   color: var(--text-muted);
-}
-
-.share-target-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: 0 20px 12px;
-  padding: 10px 14px;
-  border: 1px solid var(--border-accent);
-  border-radius: 14px;
-  background: var(--accent-dim);
-}
-
-.share-target-banner[hidden] {
-  display: none;
-}
-
-.share-target-copy {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .date-divider {
@@ -6646,11 +6469,6 @@ html[data-theme="light"] .theme-icon-moon {
     max-width: 64px;
   }
 
-  .attach-preview-item {
-    width: 48px;
-    height: 48px;
-  }
-
   .scheduled-strip {
     max-height: 84px;
     padding-bottom: 4px;
@@ -6785,10 +6603,6 @@ html[data-theme="light"] .theme-icon-moon {
         <button class="bulk-btn primary" id="bulk-move-btn" type="button">Move to…</button>
         <button class="bulk-btn" id="bulk-cancel-btn" type="button">Cancel</button>
       </div>
-    </div>
-    <div class="share-target-banner" id="share-target-banner" role="status" aria-live="polite" hidden>
-      <span class="share-target-copy" id="share-target-copy"></span>
-      <button class="bulk-btn" id="share-target-cancel" type="button">Cancel</button>
     </div>
     <div class="sidebar-source-filters" id="sidebar-source-filters"></div>
     <div class="conversation-list" id="conversation-list"></div>
@@ -7013,13 +6827,9 @@ html[data-theme="light"] .theme-icon-moon {
         <button class="reply-close" id="edit-close" type="button" aria-label="Cancel edit">&times;</button>
       </div>
       <div class="attach-preview" id="attach-preview">
-        <div class="attach-preview-list" id="attach-preview-list" role="list" aria-label="Selected attachments"></div>
-        <div class="attach-preview-meta" id="attach-preview-meta">
-          <img id="attach-thumb" alt="Preview" style="display:none">
-          <span class="attach-name" id="attach-name"></span>
-          <button type="button" class="attach-add-more" id="attach-add-more" title="Add more photos or videos" aria-label="Add more photos or videos">+</button>
-          <button type="button" class="attach-remove" id="attach-remove" aria-label="Remove attachment">&times;</button>
-        </div>
+        <img id="attach-thumb" alt="Preview">
+        <span class="attach-name" id="attach-name"></span>
+        <button class="attach-remove" id="attach-remove" aria-label="Remove attachment">&times;</button>
       </div>
       <div class="scheduled-strip" id="scheduled-strip"></div>
       <div class="schedule-custom" id="schedule-custom" hidden>
@@ -7034,8 +6844,8 @@ html[data-theme="light"] .theme-icon-moon {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
       <div class="compose-row">
-        <input type="file" id="file-input" accept="image/*,video/*" multiple style="display:none">
-        <input type="file" id="file-any-input" multiple style="display:none">
+        <input type="file" id="file-input" accept="image/*,video/*" style="display:none">
+        <input type="file" id="file-any-input" style="display:none">
         <button class="attach-btn" id="attach-btn" title="Attach photos, videos, or files" aria-label="Attach photos, videos, or files" aria-haspopup="menu">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
         </button>
@@ -7387,18 +7197,10 @@ html[data-theme="light"] .theme-icon-moon {
   const $fileAnyInput = document.getElementById('file-any-input');
   const $attachBtn = document.getElementById('attach-btn');
   const $attachPreview = document.getElementById('attach-preview');
-  const $attachPreviewList = document.getElementById('attach-preview-list');
   const $attachThumb = document.getElementById('attach-thumb');
   const $attachName = document.getElementById('attach-name');
-  const $attachAddMore = document.getElementById('attach-add-more');
   const $attachRemove = document.getElementById('attach-remove');
-  const $shareTargetBanner = document.getElementById('share-target-banner');
-  const $shareTargetCopy = document.getElementById('share-target-copy');
-  const $shareTargetCancel = document.getElementById('share-target-cancel');
-  let pendingFiles = []; // [{ id: number, file: File, previewUrl: string, isImage: boolean, isVideo: boolean }]
-  let pendingFileSeq = 0;
-  let pendingSharePayload = null; // { files: File[], text: string }
-  let pendingShareTargetLoading = false;
+  let pendingFile = null; // { file: File, dataUrl: string }
   let composeSendInFlight = false;
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
@@ -7509,7 +7311,7 @@ html[data-theme="light"] .theme-icon-moon {
   let editingMsg = null; // {MessageID, ConversationID, Body, TimestampMS, ...}
   let editingComposeRestoreText = '';
   let editingComposeRestoreReply = null;
-  let editingComposeRestoreFiles = [];
+  let editingComposeRestoreFile = null;
   let forwardMessage = null;
   let forwarding = false;
   const forwardSendKeys = new Map();
@@ -10744,8 +10546,8 @@ html[data-theme="light"] .theme-icon-moon {
         });
       }
     }
-    if (!canQueueMedia && pendingFiles.length) {
-      clearAttachments();
+    if (!canQueueMedia && pendingFile) {
+      clearAttachment();
     }
     if (!canCompose && replyToMsg) {
       clearReply();
@@ -13784,7 +13586,6 @@ html[data-theme="light"] .theme-icon-moon {
       restoreComposeText(convo.ConversationID);
     }
     refreshConversationChrome();
-    applyPendingShareTargetToActiveConversation();
     resetLoadedThreadState();
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading messages...');
@@ -16236,25 +16037,28 @@ html[data-theme="light"] .theme-icon-moon {
       showThreadFeedback(routeUnavailableMessage('reply', sendConversation));
       return;
     }
-    if (pendingFiles.length && !canQueueMedia) {
+    if (pendingFile && !canQueueMedia) {
       showThreadFeedback('Attachments are unavailable on this route right now.');
       return;
     }
     const text = $composeInput.value.trim();
-    const files = pendingFiles.map(entry => entry.file);
-    const hasMedia = files.length > 0;
+    const hasMedia = !!pendingFile;
+    const file = pendingFile ? pendingFile.file : null;
     const replyToID = replyToMsg ? String(replyToMsg.MessageID || '') : '';
-    const captionMediaIndex = hasMedia && text ? captionMediaIndexForFiles(files, activePlatform) : -1;
-    const sendsCaptionedMedia = captionMediaIndex >= 0;
+    const sendsCaptionedWhatsAppMedia = hasMedia
+      && activePlatform === 'whatsapp'
+      && !(pendingFile.file?.type || '').startsWith('audio/');
+    const sendsCaptionedMedia = sendsCaptionedWhatsAppMedia
+      || (hasMedia && activePlatform === 'signal');
     if ((!text && !hasMedia) || !sendConvoId) return;
-    const queuedSendCount = files.length + (text && !sendsCaptionedMedia ? 1 : 0);
+    const queuedSendCount = (hasMedia ? 1 : 0) + (text && !sendsCaptionedMedia ? 1 : 0);
     if (!queuedSendCapacityAvailable(queuedSendCount)) {
       showThreadFeedback(PENDING_SEND_CAPACITY_MESSAGE, 'send');
       return;
     }
 
     const originalText = $composeInput.value;
-    const originalPendingFiles = files.slice();
+    const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
     const initialScheduleSessionID = scheduleCustomSessionID;
     composeSendInFlight = true;
@@ -16262,7 +16066,7 @@ html[data-theme="light"] .theme-icon-moon {
     $composeInput.value = '';
     forgetComposeText(sendConvoId);
     if (hasMedia) {
-      clearAttachments();
+      clearAttachment();
     }
     clearReply();
     closeComposeEmojiPanel();
@@ -16270,26 +16074,24 @@ html[data-theme="light"] .theme-icon-moon {
 
     try {
       const entries = [];
-      const baseTimestampMS = Date.now();
-      files.forEach((file, index) => {
-        const isFirstItem = index === 0;
+      if (hasMedia) {
         entries.push({
           item: {
             id: queuedSendID(),
             conversation_id: sendConvoId,
             platform: activePlatform,
             type: 'media',
-            body: index === captionMediaIndex ? text : '',
-            reply_to_id: ((activePlatform === 'whatsapp' || activePlatform === 'signal') && isFirstItem) ? replyToID : '',
+            body: sendsCaptionedMedia ? text : '',
+            reply_to_id: (activePlatform === 'whatsapp' || activePlatform === 'signal') ? replyToID : '',
             file_name: file.name || 'attachment',
             mime_type: file.type || 'application/octet-stream',
             file_size: file.size || 0,
-            timestamp_ms: baseTimestampMS + index,
+            timestamp_ms: Date.now(),
             status: 'pending',
           },
           file,
         });
-      });
+      }
       if (text && !sendsCaptionedMedia) {
         entries.push({
           item: {
@@ -16299,7 +16101,7 @@ html[data-theme="light"] .theme-icon-moon {
             type: 'text',
             body: text,
             reply_to_id: replyToID,
-            timestamp_ms: baseTimestampMS + entries.length,
+            timestamp_ms: Date.now() + (entries.length ? 1 : 0),
             status: 'pending',
           },
         });
@@ -16320,8 +16122,8 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
       if (activeConvoId === sendConvoId) {
-        if (hasMedia && originalPendingFiles.length) {
-          restoreAttachments(originalPendingFiles);
+        if (hasMedia && originalPendingFile && originalPendingFile.file) {
+          restoreAttachment(originalPendingFile.file);
         }
         if (originalReplyToMsg) {
           setReply(originalReplyToMsg);
@@ -16500,14 +16302,11 @@ html[data-theme="light"] .theme-icon-moon {
   // empty the composer only if it still holds exactly what was scheduled:
   // the user may have switched conversations or kept typing meanwhile.
   // Returns whether the scheduled conversation is still open.
-  function settleScheduledCompose(sendConvoId, rawText, scheduledFiles, scheduledReply, sendAt) {
-    const expectedFiles = Array.isArray(scheduledFiles) ? scheduledFiles : (scheduledFiles ? [scheduledFiles] : []);
+  function settleScheduledCompose(sendConvoId, rawText, scheduledFile, scheduledReply, sendAt) {
     const sameConversation = activeConvoId === sendConvoId;
-    const sameFiles = pendingFiles.length === expectedFiles.length
-      && pendingFiles.every((entry, index) => entry.file === expectedFiles[index]);
     const sameCompose = sameConversation
       && $composeInput.value === rawText
-      && sameFiles
+      && (pendingFile && pendingFile.file ? pendingFile.file : null) === scheduledFile
       && replyToMsg === scheduledReply;
     if (currentComposeDraft(sendConvoId) === rawText) {
       forgetComposeText(sendConvoId);
@@ -16515,7 +16314,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (sameCompose) {
       $composeInput.value = '';
       rememberComposeText(sendConvoId, '');
-      if (expectedFiles.length) clearAttachments();
+      if (scheduledFile) clearAttachment();
       if (scheduledReply) clearReply();
       hideScheduleCustom();
       autoResize();
@@ -16597,7 +16396,7 @@ html[data-theme="light"] .theme-icon-moon {
       return;
     }
     $sendBtn.setAttribute('aria-label', 'Send message');
-    const hasMedia = pendingFiles.length > 0;
+    const hasMedia = !!pendingFile;
     $sendBtn.disabled = !activeConversation
       || composeSendInFlight
       || (!hasText && !hasMedia)
@@ -16863,7 +16662,7 @@ html[data-theme="light"] .theme-icon-moon {
         activeConvoId !== convoId ||
         editingMsg ||
         replyToMsg ||
-        pendingFiles.length ||
+        pendingFile ||
         $composeInput.disabled ||
         composeSendInFlight ||
         $composeInput.value !== '' ||
@@ -16884,7 +16683,7 @@ html[data-theme="light"] .theme-icon-moon {
         activeConvoId !== convoId ||
         editingMsg ||
         replyToMsg ||
-        pendingFiles.length ||
+        pendingFile ||
         $composeInput.disabled ||
         composeSendInFlight ||
         $composeInput.value !== ''
@@ -16908,7 +16707,7 @@ html[data-theme="light"] .theme-icon-moon {
       !e.isComposing &&
       !editingMsg &&
       !replyToMsg &&
-      !pendingFiles.length &&
+      !pendingFile &&
       !$composeInput.disabled &&
       !composeSendInFlight &&
       $composeInput.value === ''
@@ -16964,22 +16763,10 @@ html[data-theme="light"] .theme-icon-moon {
     return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString([], opts);
   }
 
-  function captionMediaIndexForFiles(files, platform) {
-    if (!files || !files.length) return -1;
-    if (platform === 'whatsapp') {
-      return files.findIndex(file => !(file?.type || '').startsWith('audio/'));
-    }
-    if (platform === 'signal') {
-      return 0;
-    }
-    return -1;
-  }
-
   async function scheduleSend(sendAt) {
     if (!activeConvoId || editingMsg || composeSendInFlight) return;
     const text = $composeInput.value.trim();
-    const scheduledFiles = pendingFiles.map(entry => entry.file);
-    const hasMedia = scheduledFiles.length > 0;
+    const hasMedia = !!pendingFile;
     if (!text && !hasMedia) { showThreadFeedback('Type a message or attach a file to schedule.'); return; }
     if (!Number.isFinite(sendAt) || sendAt < Date.now() + 10000) {
       showThreadFeedback('Pick a time at least a moment in the future.');
@@ -16995,60 +16782,44 @@ html[data-theme="light"] .theme-icon-moon {
     clearThreadFeedback();
     refreshComposeRouteUI();
     autoResize();
-    const sendConvoId = activeConvoId;
-    const rawText = $composeInput.value;
-    const scheduledReply = replyToMsg;
-    const replyId = scheduledReply ? scheduledReply.MessageID : '';
-    const activePlatform = sourcePlatformOf(activeConversation);
-    let captionIdx = -1;
-    if (hasMedia && text) {
-      const preferred = captionMediaIndexForFiles(scheduledFiles, activePlatform);
-      captionIdx = preferred >= 0 ? preferred : 0;
-    }
-    let scheduledCount = 0;
     try {
       if (state.v2Primary === true) {
+        const sendConvoId = activeConvoId;
+        const rawText = $composeInput.value;
+        const scheduledFile = pendingFile ? pendingFile.file : null;
+        const scheduledReply = replyToMsg;
+        const replyId = scheduledReply ? scheduledReply.MessageID : '';
+        const intent = scheduledV2Intent(sendConvoId, sendAt, text, scheduledFile, replyId);
         if (hasMedia) {
-          for (let i = 0; i < scheduledFiles.length; i++) {
-            const itemFile = scheduledFiles[i];
-            const itemCaption = i === captionIdx ? text : '';
-            const itemReplyId = i === 0 ? replyId : '';
-            const itemSendAt = sendAt + i;
-            const intent = scheduledV2Intent(sendConvoId, itemSendAt, itemCaption, itemFile, itemReplyId);
-            await submitV2Media(sendConvoId, itemFile, itemCaption, itemReplyId, intent.key, itemSendAt);
-            if (scheduledV2IntentKeys.get(intent.fingerprint) === intent.key) {
-              scheduledV2IntentKeys.delete(intent.fingerprint);
-            }
-            scheduledCount += 1;
-          }
+          await submitV2Media(sendConvoId, scheduledFile, text, replyId, intent.key, sendAt);
         } else {
-          const intent = scheduledV2Intent(sendConvoId, sendAt, text, null, replyId);
           await submitV2Text(sendConvoId, text, replyId, intent.key, sendAt);
-          if (scheduledV2IntentKeys.get(intent.fingerprint) === intent.key) {
-            scheduledV2IntentKeys.delete(intent.fingerprint);
-          }
+        }
+        if (scheduledV2IntentKeys.get(intent.fingerprint) === intent.key) {
+          scheduledV2IntentKeys.delete(intent.fingerprint);
         }
 
-        settleScheduledCompose(sendConvoId, rawText, scheduledFiles, scheduledReply, sendAt);
+        settleScheduledCompose(sendConvoId, rawText, scheduledFile, scheduledReply, sendAt);
         loadOutboxRows();
         return;
       }
 
+      const sendConvoId = activeConvoId;
+      const rawText = $composeInput.value;
+      const scheduledFile = hasMedia ? pendingFile.file : null;
+      const scheduledReply = replyToMsg;
+      const replyId = scheduledReply ? scheduledReply.MessageID : '';
       if (hasMedia) {
-        for (let i = 0; i < scheduledFiles.length; i++) {
-          const itemFile = scheduledFiles[i];
-          const form = new FormData();
-          form.append('conversation_id', sendConvoId);
-          form.append('file', itemFile);
-          form.append('caption', i === captionIdx ? text : '');
-          form.append('reply_to_id', i === 0 ? replyId : '');
-          form.append('send_at', String(sendAt + i));
-          const resp = await fetch(API + '/api/schedule-media', { method: 'POST', body: form });
-          if (!resp.ok) {
-            const msg = await resp.text();
-            throw new Error(msg || 'Failed to schedule attachment.');
-          }
-          scheduledCount += 1;
+        const form = new FormData();
+        form.append('conversation_id', sendConvoId);
+        form.append('file', scheduledFile);
+        form.append('caption', text);
+        form.append('reply_to_id', replyId);
+        form.append('send_at', String(sendAt));
+        const resp = await fetch(API + '/api/schedule-media', { method: 'POST', body: form });
+        if (!resp.ok) {
+          const msg = await resp.text();
+          throw new Error(msg || 'Failed to schedule attachment.');
         }
       } else {
         await postJSON('/api/schedule', {
@@ -17058,36 +16829,10 @@ html[data-theme="light"] .theme-icon-moon {
           send_at: sendAt,
         });
       }
-      if (settleScheduledCompose(sendConvoId, rawText, scheduledFiles, scheduledReply, sendAt)) {
+      if (settleScheduledCompose(sendConvoId, rawText, scheduledFile, scheduledReply, sendAt)) {
         loadScheduledMessages(sendConvoId);
       }
     } catch (err) {
-      if (scheduledCount > 0) {
-        const sameConvo = activeConvoId === sendConvoId;
-        if (sameConvo) {
-          const prefixMatches = pendingFiles.length >= scheduledCount
-            && scheduledFiles.slice(0, scheduledCount).every((file, idx) => pendingFiles[idx].file === file);
-          if (prefixMatches) {
-            const removed = pendingFiles.splice(0, scheduledCount);
-            removed.forEach(revokePendingFileEntry);
-            renderAttachmentPreview();
-          }
-          if (captionIdx >= 0 && captionIdx < scheduledCount && $composeInput.value === rawText) {
-            $composeInput.value = '';
-            forgetComposeText(sendConvoId);
-          }
-          if (scheduledReply && replyToMsg === scheduledReply) {
-            clearReply();
-          }
-        } else if (captionIdx >= 0 && captionIdx < scheduledCount && currentComposeDraft(sendConvoId) === rawText) {
-          forgetComposeText(sendConvoId);
-        }
-        if (state.v2Primary === true) {
-          loadOutboxRows();
-        } else if (sameConvo) {
-          loadScheduledMessages(sendConvoId);
-        }
-      }
       showThreadFeedback(err.message || 'Failed to schedule message.');
     } finally {
       composeSendInFlight = false;
@@ -18259,10 +18004,8 @@ html[data-theme="light"] .theme-icon-moon {
 	      showThreadFeedback('GIFs are unavailable on this route right now.');
 	      return;
 	    }
-	    if (pendingFiles.length) {
-	      showThreadFeedback(pendingFiles.length === 1
-	        ? 'Send or remove the current attachment before choosing a GIF.'
-	        : 'Send or remove the current attachments before choosing a GIF.');
+	    if (pendingFile) {
+	      showThreadFeedback('Send or remove the current attachment before choosing a GIF.');
 	      return;
 	    }
 
@@ -18395,150 +18138,17 @@ html[data-theme="light"] .theme-icon-moon {
     });
   }
 
-  // ─── Attachments (paste + drag-drop + file pickers + PWA share target) ───
-  function createPendingFileEntry(file) {
-    const type = String(file?.type || '').toLowerCase();
-    const isImage = type.startsWith('image/');
-    const isVideo = type.startsWith('video/');
-    let previewUrl = '';
-    if ((isImage || isVideo) && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      try {
-        previewUrl = URL.createObjectURL(file);
-      } catch (_) {}
-    }
-    return {
-      id: ++pendingFileSeq,
-      file,
-      previewUrl,
-      isImage,
-      isVideo,
-    };
-  }
-
-  function revokePendingFileEntry(entry) {
-    if (entry && entry.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      try {
-        URL.revokeObjectURL(entry.previewUrl);
-      } catch (_) {}
-    }
-  }
-
-  function attachmentExtensionLabel(file) {
-    const name = String(file?.name || '');
-    const dot = name.lastIndexOf('.');
-    if (dot > 0 && dot < name.length - 1) {
-      return name.slice(dot + 1, dot + 6).toUpperCase();
-    }
-    const type = String(file?.type || '');
-    if (type.startsWith('audio/')) return 'AUDIO';
-    if (type.startsWith('video/')) return 'VIDEO';
-    if (type === 'application/pdf') return 'PDF';
-    return 'FILE';
-  }
-
-  function multiAttachmentSummary(entries) {
-    if (entries.every(entry => entry.isImage)) {
-      return `${entries.length} photos`;
-    }
-    if (entries.every(entry => entry.isVideo)) {
-      return `${entries.length} videos`;
-    }
-    return `${entries.length} attachments`;
-  }
-
-  function buildAttachmentPreviewTile(entry) {
-    const tile = document.createElement('div');
-    tile.className = 'attach-preview-item';
-    tile.setAttribute('role', 'listitem');
-    tile.dataset.attachId = String(entry.id);
-
-    const media = document.createElement('div');
-    media.className = 'attach-item-media';
-    const fileName = entry.file.name || 'Attachment';
-
-    if (entry.isImage && entry.previewUrl) {
-      const img = document.createElement('img');
-      img.className = 'attach-item-thumb';
-      img.src = entry.previewUrl;
-      img.alt = fileName;
-      media.appendChild(img);
-    } else if (entry.isVideo && entry.previewUrl) {
-      const video = document.createElement('video');
-      video.className = 'attach-item-thumb';
-      video.src = entry.previewUrl;
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = 'metadata';
-      media.appendChild(video);
-
-      const badge = document.createElement('span');
-      badge.className = 'attach-item-kind';
-      badge.textContent = 'VIDEO';
-      media.appendChild(badge);
-    } else {
-      const doc = document.createElement('div');
-      doc.className = 'attach-item-doc';
-      const ext = document.createElement('span');
-      ext.className = 'attach-item-ext';
-      ext.textContent = attachmentExtensionLabel(entry.file);
-      const label = document.createElement('span');
-      label.className = 'attach-item-doc-name';
-      label.textContent = fileName;
-      doc.appendChild(ext);
-      doc.appendChild(label);
-      media.appendChild(doc);
-    }
-
-    const removeBtn = document.createElement('button');
-    removeBtn.type = 'button';
-    removeBtn.className = 'attach-item-remove';
-    removeBtn.dataset.attachId = String(entry.id);
-    removeBtn.title = `Remove ${fileName}`;
-    removeBtn.setAttribute('aria-label', `Remove ${fileName}`);
-    removeBtn.innerHTML = '&times;';
-
-    tile.appendChild(media);
-    tile.appendChild(removeBtn);
-    return tile;
-  }
-
-  function renderAttachmentPreview() {
-    if (!pendingFiles.length) {
-      if ($attachPreviewList) $attachPreviewList.replaceChildren();
-      $attachPreview.classList.remove('active');
-      $attachThumb.style.display = 'none';
-      $attachThumb.src = '';
-      $attachName.textContent = '';
-      $attachRemove.setAttribute('aria-label', 'Remove attachment');
-      $attachRemove.title = 'Remove attachment';
-      return;
-    }
-
+  // ─── Attachments (paste + file picker) ───
+  function renderAttachmentPreview(file) {
+    $attachName.textContent = file.name || 'Attachment';
     $attachPreview.classList.add('active');
-    if (pendingFiles.length === 1) {
-      const entry = pendingFiles[0];
-      if ($attachPreviewList) $attachPreviewList.replaceChildren();
-      $attachName.textContent = entry.file.name || 'Attachment';
-      $attachRemove.setAttribute('aria-label', 'Remove attachment');
-      $attachRemove.title = 'Remove attachment';
-      if (entry.isImage && entry.previewUrl) {
-        $attachThumb.src = entry.previewUrl;
-        $attachThumb.style.display = 'block';
-      } else {
-        $attachThumb.style.display = 'none';
-        $attachThumb.src = '';
-      }
-      return;
+    if (file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onload = e => { $attachThumb.src = e.target.result; $attachThumb.style.display = 'block'; };
+      reader.readAsDataURL(file);
+    } else {
+      $attachThumb.style.display = 'none';
     }
-
-    $attachThumb.style.display = 'none';
-    $attachThumb.src = '';
-    if ($attachPreviewList) {
-      $attachPreviewList.replaceChildren(...pendingFiles.map(buildAttachmentPreviewTile));
-    }
-    $attachName.textContent = multiAttachmentSummary(pendingFiles);
-    $attachRemove.setAttribute('aria-label', 'Remove all attachments');
-    $attachRemove.title = 'Remove all attachments';
   }
 
   function resetAttachFileInputs() {
@@ -18546,9 +18156,7 @@ html[data-theme="light"] .theme-icon-moon {
     if ($fileAnyInput) $fileAnyInput.value = '';
   }
 
-  function addAttachments(fileList) {
-    const files = Array.from(fileList || []).filter(Boolean);
-    if (!files.length) return;
+  function setAttachment(file) {
     if (composeSendInFlight) {
       resetAttachFileInputs();
       return;
@@ -18564,181 +18172,40 @@ html[data-theme="light"] .theme-icon-moon {
       return;
     }
     closeMessageAndComposePopovers();
-    files.forEach(file => pendingFiles.push(createPendingFileEntry(file)));
+    pendingFile = { file };
     resetAttachFileInputs();
-    renderAttachmentPreview();
+    renderAttachmentPreview(file);
     autoResize();
   }
 
-  function restoreAttachments(fileList) {
-    const files = Array.from(fileList || []).filter(Boolean);
-    if (!files.length) return;
-    files.forEach(file => pendingFiles.push(createPendingFileEntry(file)));
-    renderAttachmentPreview();
+  function restoreAttachment(file) {
+    if (!file) return;
+    pendingFile = { file };
+    renderAttachmentPreview(file);
     autoResize();
   }
 
-  function removeAttachmentById(id) {
-    const index = pendingFiles.findIndex(entry => entry.id === id);
-    if (index < 0) return;
-    const [removed] = pendingFiles.splice(index, 1);
-    revokePendingFileEntry(removed);
-    renderAttachmentPreview();
-    autoResize();
-  }
-
-  function clearAttachments() {
-    pendingFiles.forEach(revokePendingFileEntry);
-    pendingFiles = [];
+  function clearAttachment() {
+    pendingFile = null;
+    $attachPreview.classList.remove('active');
+    $attachThumb.src = '';
+    $attachName.textContent = '';
     resetAttachFileInputs();
-    renderAttachmentPreview();
     autoResize();
   }
 
-  const SHARE_TARGET_DB_NAME = 'openmessage-share-target';
-  const SHARE_TARGET_DB_STORE = 'shares';
-
-  function renderShareTargetBanner() {
-    if (!$shareTargetBanner || !$shareTargetCopy) return;
-    if (!pendingSharePayload) {
-      $shareTargetBanner.hidden = true;
-      $shareTargetCopy.textContent = '';
-      return;
-    }
-    const files = pendingSharePayload.files || [];
-    const hasText = !!pendingSharePayload.text;
-    let label = 'Shared message';
-    if (files.length) {
-      const allImages = files.every(file => String(file?.type || '').toLowerCase().startsWith('image/'));
-      const unit = allImages ? (files.length === 1 ? 'photo' : 'photos') : (files.length === 1 ? 'file' : 'files');
-      label = `${files.length} ${unit}${hasText ? ' + text' : ''}`;
-    } else if (hasText) {
-      label = 'Shared text';
-    }
-    $shareTargetCopy.textContent = `${label} ready — pick a conversation`;
-    $shareTargetBanner.hidden = false;
-  }
-
-  function clearPendingShareTarget() {
-    pendingSharePayload = null;
-    renderShareTargetBanner();
-  }
-
-  function applyPendingShareTargetToActiveConversation() {
-    if (!pendingSharePayload || !activeConversation) return false;
-    const files = pendingSharePayload.files || [];
-    const text = String(pendingSharePayload.text || '').trim();
-    if (files.length && !conversationCanQueueMediaOutbound(activeConversation)) {
-      showThreadFeedback('Attachments are unavailable on this route right now. Pick another conversation or reconnect.');
-      return false;
-    }
-    if (!files.length && text && !conversationCanQueueOutbound(activeConversation)) {
-      showThreadFeedback(routeUnavailableMessage('reply', activeConversation));
-      return false;
-    }
-    if (files.length) {
-      addAttachments(files);
-    }
-    if (text) {
-      $composeInput.value = $composeInput.value.trim()
-        ? `${$composeInput.value}\n${text}`
-        : text;
-      rememberActiveComposeText();
-      autoResize();
-    }
-    clearPendingShareTarget();
-    return true;
-  }
-
-  async function readAndConsumeSharedPayload(shareID) {
-    if (!shareID || typeof indexedDB === 'undefined') return null;
-    const db = await new Promise((resolve, reject) => {
-      const req = indexedDB.open(SHARE_TARGET_DB_NAME, 1);
-      req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains(SHARE_TARGET_DB_STORE)) {
-          req.result.createObjectStore(SHARE_TARGET_DB_STORE, { keyPath: 'id' });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error('open share target storage'));
-    });
-    try {
-      return await new Promise((resolve, reject) => {
-        const tx = db.transaction(SHARE_TARGET_DB_STORE, 'readwrite');
-        const store = tx.objectStore(SHARE_TARGET_DB_STORE);
-        const getReq = store.get(shareID);
-        let payload = null;
-        getReq.onsuccess = () => {
-          payload = getReq.result || null;
-          if (payload) store.delete(shareID);
-        };
-        tx.oncomplete = () => resolve(payload);
-        tx.onabort = () => reject(tx.error || new Error('read share target storage aborted'));
-        tx.onerror = () => reject(tx.error || new Error('read share target storage failed'));
-      });
-    } finally {
-      db.close();
-    }
-  }
-
-  async function consumeShareTargetFromURL() {
-    const params = new URLSearchParams(window.location.search);
-    const shareID = params.get('share');
-    const shareError = params.get('share_error');
-    if (!shareID && !shareError) return;
-    params.delete('share');
-    params.delete('share_error');
-    const query = params.toString();
-    window.history.replaceState(null, '', window.location.pathname + (query ? '?' + query : '') + window.location.hash);
-    if (shareError) {
-      showThreadFeedback('Could not load shared attachment. Try sharing again.');
-      return;
-    }
-    pendingShareTargetLoading = true;
-    try {
-      const record = await readAndConsumeSharedPayload(shareID);
-      if (!record) return;
-      const files = (record.files || []).map((entry, idx) => {
-        const blob = entry && entry.blob ? entry.blob : entry;
-        if (!blob) return null;
-        if (typeof File === 'function' && blob instanceof File && entry.name && blob.name === entry.name) {
-          return blob;
-        }
-        return new File([blob], (entry && entry.name) || `shared-${idx + 1}`, {
-          type: (entry && entry.type) || blob.type || 'application/octet-stream',
-          lastModified: Number((entry && entry.lastModified) || Date.now()),
-        });
-      }).filter(Boolean);
-      const text = String(record.text || '').trim();
-      if (!files.length && !text) return;
-      pendingSharePayload = { files, text };
-      renderShareTargetBanner();
-      if (activeConversation) {
-        applyPendingShareTargetToActiveConversation();
-      }
-    } catch (err) {
-      console.error('Failed to read shared payload:', err);
-      showThreadFeedback('Could not load shared attachment.');
-    } finally {
-      pendingShareTargetLoading = false;
-    }
-  }
-
-	  // Paste handler: Ctrl+V / Cmd+V with image or file data
+	  // Paste handler: Ctrl+V / Cmd+V with image data
 	  $composeInput.addEventListener('paste', e => {
 	    const items = e.clipboardData?.items;
 	    if (!items) return;
-    const pastedFiles = [];
     for (const item of items) {
       if (item.kind === 'file' && item.type.startsWith('image/')) {
+        e.preventDefault();
         const file = item.getAsFile();
-        if (file) pastedFiles.push(file);
-      }
-    }
-    if (pastedFiles.length) {
-      e.preventDefault();
-      addAttachments(pastedFiles);
-    }
+        if (file) setAttachment(file);
+        return;
+	      }
+	    }
 	  });
 
 	  let composeDragDepth = 0;
@@ -18775,8 +18242,8 @@ html[data-theme="light"] .theme-icon-moon {
 	      event.preventDefault();
 	      composeDragDepth = 0;
 	      setComposeDragOver(false);
-	      const files = Array.from(event.dataTransfer?.files || []);
-	      if (files.length) addAttachments(files);
+	      const file = event.dataTransfer?.files?.[0];
+	      if (file) setAttachment(file);
 	    });
 	  }
 
@@ -18798,35 +18265,17 @@ html[data-theme="light"] .theme-icon-moon {
 	    ], { type: 'attach', anchorAbove: rect, anchorAlign: 'left' });
 	  }
 
-	  // File picker button & multi-file inputs
+	  // File picker button & inputs
 	  $attachBtn.addEventListener('click', openAttachMenu);
   $fileInput.addEventListener('change', () => {
-    if ($fileInput.files && $fileInput.files.length) addAttachments($fileInput.files);
+    if ($fileInput.files[0]) setAttachment($fileInput.files[0]);
   });
   if ($fileAnyInput) {
     $fileAnyInput.addEventListener('change', () => {
-      if ($fileAnyInput.files && $fileAnyInput.files.length) addAttachments($fileAnyInput.files);
+      if ($fileAnyInput.files[0]) setAttachment($fileAnyInput.files[0]);
     });
   }
-  if ($attachAddMore) {
-    $attachAddMore.addEventListener('click', () => {
-      closeMessageAndComposePopovers();
-      if (!conversationCanQueueMediaOutbound(activeConversation)) {
-        showThreadFeedback('Attachments are unavailable on this route right now.');
-        return;
-      }
-      $fileInput.click();
-    });
-  }
-  if ($attachPreviewList) {
-    $attachPreviewList.addEventListener('click', (event) => {
-      const btn = event.target.closest('.attach-item-remove');
-      if (!btn) return;
-      const attachID = Number(btn.dataset.attachId || 0);
-      if (attachID) removeAttachmentById(attachID);
-    });
-  }
-  $attachRemove.addEventListener('click', clearAttachments);
+  $attachRemove.addEventListener('click', clearAttachment);
 
   // ─── Search ───
   let searchTimeout;
@@ -20289,7 +19738,7 @@ html[data-theme="light"] .theme-icon-moon {
       // surface is the list itself, not a thread with the list hidden
       // behind it.
       const narrowLayout = isNarrowLayout();
-      if (!requestedConversationID && !activeConvoId && !pendingSharePayload && !pendingShareTargetLoading && conversations.length > 0 && !narrowLayout) {
+      if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
         const first = document.querySelector('.convo-item');
         if (first) first.click();
       }
@@ -20631,13 +20080,13 @@ html[data-theme="light"] .theme-icon-moon {
     if (!editingMsg) {
       editingComposeRestoreText = $composeInput.value;
       editingComposeRestoreReply = replyToMsg;
-      editingComposeRestoreFiles = pendingFiles.map(entry => entry.file);
+      editingComposeRestoreFile = pendingFile ? pendingFile.file : null;
     }
     if (replyToMsg) {
       clearReply();
     }
-    if (pendingFiles.length) {
-      clearAttachments();
+    if (pendingFile) {
+      clearAttachment();
     }
     closeComposePopovers();
     editingMsg = msg;
@@ -20658,11 +20107,11 @@ html[data-theme="light"] .theme-icon-moon {
     if (!editingMsg && !$editIndicator.classList.contains('show')) return;
     const restoreText = editingComposeRestoreText;
     const restoreReply = editingComposeRestoreReply;
-    const restoreFiles = editingComposeRestoreFiles;
+    const restoreFile = editingComposeRestoreFile;
     editingMsg = null;
     editingComposeRestoreText = '';
     editingComposeRestoreReply = null;
-    editingComposeRestoreFiles = [];
+    editingComposeRestoreFile = null;
     $editIndicator.classList.remove('show');
     $editPreviewText.textContent = '';
     let restoredReply = false;
@@ -20675,8 +20124,8 @@ html[data-theme="light"] .theme-icon-moon {
         $replyIndicator.classList.add('show');
         restoredReply = true;
       }
-      if (restoreFiles.length && !pendingFiles.length && conversationCanQueueMediaOutbound(activeConversation)) {
-        restoreAttachments(restoreFiles);
+      if (restoreFile && !pendingFile && conversationCanQueueMediaOutbound(activeConversation)) {
+        restoreAttachment(restoreFile);
       }
     } else {
       $composeInput.value = '';
@@ -20691,11 +20140,11 @@ html[data-theme="light"] .theme-icon-moon {
 	  function clearTransientComposerState() {
 	    editingComposeRestoreText = '';
 	    editingComposeRestoreReply = null;
-	    editingComposeRestoreFiles = [];
+	    editingComposeRestoreFile = null;
 	    clearReply();
 	    clearEdit({ restoreCompose: false });
-	    if (pendingFiles.length) {
-	      clearAttachments();
+	    if (pendingFile) {
+	      clearAttachment();
 	    }
 	    closeComposePopovers();
 	    if ($composeGifPanel) {
@@ -22874,8 +22323,6 @@ html[data-theme="light"] .theme-icon-moon {
   document.querySelectorAll('#contacts-sort .contacts-sort-btn').forEach(btn => {
     btn.addEventListener('click', () => setContactsSort(btn.dataset.sort));
   });
-  if ($shareTargetCancel) $shareTargetCancel.addEventListener('click', clearPendingShareTarget);
-  consumeShareTargetFromURL().catch(err => console.error('Failed to process share target:', err));
   startEventStream();
   loadTabs();
   loadQueuedSends();
