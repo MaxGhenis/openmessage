@@ -2366,7 +2366,9 @@ test('compose emoji picker fills available width and height without unnecessary 
   try {
     await page.evaluate(() => {
       window.__realVVOffsetTopDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'offsetTop');
+      window.__realVVHeightDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
       Object.defineProperty(VisualViewport.prototype, 'offsetTop', { get: () => 120, configurable: true });
+      Object.defineProperty(VisualViewport.prototype, 'height', { get: () => 500, configurable: true });
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
     await expect.poll(async () => (await measureMetrics()).panelTop).toBeGreaterThanOrEqual(124);
@@ -2378,8 +2380,12 @@ test('compose emoji picker fills available width and height without unnecessary 
       if (window.__realVVOffsetTopDesc) {
         Object.defineProperty(VisualViewport.prototype, 'offsetTop', window.__realVVOffsetTopDesc);
         delete window.__realVVOffsetTopDesc;
-        window.visualViewport.dispatchEvent(new Event('resize'));
       }
+      if (window.__realVVHeightDesc) {
+        Object.defineProperty(VisualViewport.prototype, 'height', window.__realVVHeightDesc);
+        delete window.__realVVHeightDesc;
+      }
+      window.visualViewport.dispatchEvent(new Event('resize'));
     });
   }
   await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(beforePan.panelHeight - 5);
