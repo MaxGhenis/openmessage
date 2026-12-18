@@ -3140,7 +3140,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, '')
+	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3154,13 +3154,76 @@ type LocalMessageDelivery struct {
 	ConfirmedAtMS  int64
 	UpdatedAtMS    int64
 	ResultRemoteID string
+	IdempotencyKey string
+}
+
+// SeedOutboxOutcome records an already-settled outbox entry (confirmed or
+// rejected) for an existing outgoing message in test/E2E harnesses.
+func (r *OutboxRepository) SeedOutboxOutcome(
+	ctx context.Context,
+	item NewOutboxItem,
+	state OutboxState,
+	resultRemoteID string,
+	settledAtMS int64,
+) error {
+	if settledAtMS <= 0 {
+		settledAtMS = 1
+	}
+	if item.ScheduledForMS <= 0 {
+		item.ScheduledForMS = settledAtMS
+	}
+	var confirmedAt any
+	var remoteID any
+	var errClass, errCode, errDetail any
+	if state == OutboxRejected || state == OutboxCanceled {
+		errClass = "permanent"
+		errCode = "e2e_failed"
+		errDetail = "synthetic failure"
+	} else if state == OutboxDispatching {
+		// Dispatching requires non-null lease columns; seed as queued so v2read
+		// still surfaces OutgoingSendStatusSending without violating CHECK.
+		state = OutboxQueued
+	} else if state == OutboxQueued || state == OutboxNotDispatched || state == OutboxUncertain {
+		// Keep in-flight state without confirmed_at or error metadata.
+	} else {
+		state = OutboxConfirmed
+		confirmedAt = settledAtMS
+		remoteID = resultRemoteID
+	}
+	if _, err := r.store.db.ExecContext(ctx, `
+		INSERT INTO outbox (
+			outbox_id, account_id, conversation_id, kind, idempotency_key,
+			payload_hash, operation, state, local_message_id, transport_request_id,
+			result_remote_id, error_class, error_code, error_detail,
+			attempt_count, scheduled_for_ms, confirmed_at_ms,
+			created_at_ms, updated_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+		ON CONFLICT(account_id, idempotency_key) DO UPDATE SET
+			state = excluded.state,
+			local_message_id = excluded.local_message_id,
+			result_remote_id = excluded.result_remote_id,
+			error_class = excluded.error_class,
+			error_code = excluded.error_code,
+			error_detail = excluded.error_detail,
+			confirmed_at_ms = excluded.confirmed_at_ms,
+			updated_at_ms = excluded.updated_at_ms
+	`,
+		item.OutboxID, item.AccountID, item.ConversationID, item.Kind, item.IdempotencyKey,
+		item.PayloadHash, item.Operation, state, item.LocalMessageID, item.TransportRequestID,
+		remoteID, errClass, errCode, errDetail,
+		item.ScheduledForMS, confirmedAt,
+		settledAtMS, settledAtMS,
+	); err != nil {
+		return fmt.Errorf("seed outbox outcome %q (%s): %w", item.OutboxID, state, err)
+	}
+	return nil
 }
 
 // LatestDeliveryForLocalMessage returns the delivery state, first transport
 // confirmation timestamp (falling back to updated_at_ms on legacy rows), last
-// update timestamp, and transport result remote ID (populated on confirmed and
-// store-failed sends) of the most recent outbox row for an optimistic outgoing
-// message.
+// update timestamp, transport result remote ID (populated on confirmed and
+// store-failed sends), and idempotency key of the most recent outbox row for
+// an optimistic outgoing message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
@@ -3168,7 +3231,7 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
+	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}

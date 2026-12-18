@@ -289,3 +289,178 @@ func TestCompleteOutgoingSendKeyIgnoresProvisionalAlias(t *testing.T) {
 		t.Fatalf("provisional alias leaked into send key: %+v, %v; want tmp_g_prov / failed", got, err)
 	}
 }
+
+func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&Conversation{ConversationID: "conv-keys", Name: "Sarah", SourcePlatform: "sms"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct exact Google send promoted to canonical ID.
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_exact", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim exact: %v %v", claimed, err)
+	}
+	if _, err := store.ReserveGoogleTmpAlias("wire-exact", "tmp_key_exact", "conv-keys"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_key_exact", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+	}, "wire-exact", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_key_exact", "tmp_key_exact", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-exact-1", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 1001, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
+	}, "wire-exact", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Provisional (untagged) Google echo must NOT attach an IdempotencyKey
+	// because provisional matches can pair one photo's echo with another's placeholder.
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_prov", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim prov: %v %v", claimed, err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_key_prov", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 2000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_key_prov", "tmp_key_prov", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-prov-2", ConversationID: "conv-keys", Body: "ok", IsFromMe: true, TimestampMS: 2005, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Internal draft claim must not be exposed.
+	if claimed, _, err := store.ClaimOutgoingSendKey("internal/draft/d1", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim internal draft: %v %v", claimed, err)
+	}
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID: "tmp_draft_3", ConversationID: "conv-keys", Body: "draft", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("internal/draft/d1", "tmp_draft_3", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Still-sending (OUTGOING_SENDING) media send must not carry a confirming
+	// IdempotencyKey before delivery completes.
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_sending", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim sending: %v %v", claimed, err)
+	}
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID: "canon-sending-5", ConversationID: "conv-keys", Body: "", MediaID: "m-sending", MimeType: "image/png",
+		IsFromMe: true, TimestampMS: 3500, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_key_sending", "canon-sending-5", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Failed claims in outgoing_send_keys (timed-out Google send with exact alias
+	// or errored WhatsApp send that kept its dispatched message ID) DO attach
+	// IdempotencyKey once the message itself is delivered.
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_wa_fail_delivered", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim wa fail delivered: %v %v", claimed, err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_key_wa_fail_delivered", "whatsapp:wa-dispatched-6", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "whatsapp:wa-dispatched-6", ConversationID: "conv-keys", Body: "delivered after error",
+		IsFromMe: true, TimestampMS: 3600, Status: "OUTGOING_DELIVERED", SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_g_fail_exact", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim google fail exact: %v %v", claimed, err)
+	}
+	if _, err := store.ReserveGoogleTmpAlias("wire-g-fail-exact", "tmp_key_g_fail_exact", "conv-keys"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_key_g_fail_exact", ConversationID: "conv-keys", Body: "timed out then delivered",
+		IsFromMe: true, TimestampMS: 3700, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+	}, "wire-g-fail-exact", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_key_g_fail_exact", "tmp_key_g_fail_exact", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-g-fail-exact-7", ConversationID: "conv-keys", Body: "timed out then delivered",
+		IsFromMe: true, TimestampMS: 3705, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
+	}, "wire-g-fail-exact", true); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err := store.GetMessagesByConversation("conv-keys", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, m := range msgs {
+		got[m.MessageID] = m.IdempotencyKey
+	}
+	if got["canon-exact-1"] != "tmp_key_exact" {
+		t.Fatalf("canon-exact-1 IdempotencyKey = %q, want tmp_key_exact", got["canon-exact-1"])
+	}
+	if got["canon-prov-2"] != "" {
+		t.Fatalf("canon-prov-2 IdempotencyKey = %q, want empty for provisional alias", got["canon-prov-2"])
+	}
+	if got["tmp_draft_3"] != "" {
+		t.Fatalf("tmp_draft_3 IdempotencyKey = %q, want empty for internal draft claim", got["tmp_draft_3"])
+	}
+	if got["canon-sending-5"] != "" {
+		t.Fatalf("canon-sending-5 IdempotencyKey = %q, want empty for OUTGOING_SENDING status", got["canon-sending-5"])
+	}
+	if got["whatsapp:wa-dispatched-6"] != "tmp_key_wa_fail_delivered" {
+		t.Fatalf("whatsapp:wa-dispatched-6 IdempotencyKey = %q, want tmp_key_wa_fail_delivered", got["whatsapp:wa-dispatched-6"])
+	}
+	if got["canon-g-fail-exact-7"] != "tmp_key_g_fail_exact" {
+		t.Fatalf("canon-g-fail-exact-7 IdempotencyKey = %q, want tmp_key_g_fail_exact", got["canon-g-fail-exact-7"])
+	}
+
+	// 6. A send that Google later reports as OUTGOING_FAILED* must never carry a
+	// confirming IdempotencyKey (even if outgoing_send_keys initially recorded sent).
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_google_fail", "conv-keys"); err != nil || !claimed {
+		t.Fatalf("claim google fail: %v %v", claimed, err)
+	}
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID: "canon-google-fail-4", ConversationID: "conv-keys", Body: "", MediaID: "m-fail", MimeType: "image/png",
+		IsFromMe: true, TimestampMS: 4000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_key_google_fail", "canon-google-fail-4", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "canon-google-fail-4", ConversationID: "conv-keys", Body: "", MediaID: "m-fail", MimeType: "image/png",
+		IsFromMe: true, TimestampMS: 4000, Status: "OUTGOING_FAILED:FAILURE_2", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err = store.GetMessagesByConversation("conv-keys", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.MessageID == "canon-google-fail-4" && m.IdempotencyKey != "" {
+			t.Fatalf("canon-google-fail-4 IdempotencyKey = %q, want empty for OUTGOING_FAILED* status", m.IdempotencyKey)
+		}
+	}
+}

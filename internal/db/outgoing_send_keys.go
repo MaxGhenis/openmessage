@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 const (
@@ -128,4 +130,121 @@ func (s *Store) CompleteOutgoingSendKey(key, messageID, status string) error {
 func (s *Store) ReleaseOutgoingSendKey(key string) error {
 	_, err := s.db.Exec(`DELETE FROM outgoing_send_keys WHERE idempotency_key = ?`, key)
 	return err
+}
+
+// AttachMessageIdempotencyKeys populates IdempotencyKey on delivered outgoing
+// messages from outgoing_send_keys (both direct message_id matches and exact
+// outgoing_tmp_aliases echoes), skipping internal draft claims as well as
+// failed or still-sending messages. Failed claims in outgoing_send_keys are
+// included because a timed-out/errored send may still have been delivered.
+func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
+	if s == nil || s.db == nil || len(msgs) == 0 {
+		return nil
+	}
+	byID := make(map[string][]*Message)
+	ids := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		if m == nil || !m.IsFromMe || m.MessageID == "" ||
+			bridge.IsFailedSendStatus(m.Status) || bridge.IsSendingSendStatus(m.Status) {
+			continue
+		}
+		if _, seen := byID[m.MessageID]; !seen {
+			ids = append(ids, m.MessageID)
+		}
+		byID[m.MessageID] = append(byID[m.MessageID], m)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	matched := make(map[string]string, len(ids))
+	if err := forEachStringBatch(ids, tmpSQLBatchSize, func(placeholders string, args []any) error {
+		rows, err := s.db.Query(`
+			SELECT message_id, idempotency_key
+			FROM outgoing_send_keys
+			WHERE message_id != ''
+				AND message_id IN (`+placeholders+`)
+				AND idempotency_key NOT LIKE 'internal/%'
+			ORDER BY updated_at ASC, rowid ASC
+		`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var msgID, key string
+			if err := rows.Scan(&msgID, &key); err != nil {
+				return err
+			}
+			if key != "" {
+				matched[msgID] = key
+			}
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+
+	var unresolved []string
+	for _, id := range ids {
+		if matched[id] == "" {
+			unresolved = append(unresolved, id)
+		}
+	}
+	if len(unresolved) > 0 {
+		if err := forEachStringBatch(unresolved, tmpSQLBatchSize, func(placeholders string, args []any) error {
+			doubleArgs := make([]any, 0, len(args)*2)
+			doubleArgs = append(doubleArgs, args...)
+			doubleArgs = append(doubleArgs, args...)
+			rows, err := s.db.Query(`
+				SELECT echoed_message_id, idempotency_key FROM (
+					SELECT a.echoed_message_id, k.idempotency_key,
+						a.matched_at, a.rowid AS a_rowid, k.updated_at, k.rowid AS k_rowid
+					FROM outgoing_tmp_aliases a
+					JOIN outgoing_send_keys k
+						ON k.message_id != '' AND k.message_id = a.local_message_id
+					WHERE a.echoed_message_id != ''
+						AND a.echoed_message_id IN (`+placeholders+`)
+						AND a.match_kind = 'exact'
+						AND k.idempotency_key NOT LIKE 'internal/%'
+					UNION ALL
+					SELECT a.echoed_message_id, k.idempotency_key,
+						a.matched_at, a.rowid AS a_rowid, k.updated_at, k.rowid AS k_rowid
+					FROM outgoing_tmp_aliases a
+					JOIN outgoing_send_keys k
+						ON k.message_id = '' AND k.idempotency_key = a.local_message_id
+					WHERE a.echoed_message_id != ''
+						AND a.echoed_message_id IN (`+placeholders+`)
+						AND a.match_kind = 'exact'
+						AND k.idempotency_key NOT LIKE 'internal/%'
+				)
+				ORDER BY matched_at ASC, a_rowid ASC, updated_at ASC, k_rowid ASC
+			`, doubleArgs...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var echoedID, key string
+				if err := rows.Scan(&echoedID, &key); err != nil {
+					return err
+				}
+				if key != "" {
+					matched[echoedID] = key
+				}
+			}
+			return rows.Err()
+		}); err != nil {
+			return err
+		}
+	}
+
+	for id, key := range matched {
+		if key == "" {
+			continue
+		}
+		for _, m := range byID[id] {
+			m.IdempotencyKey = key
+		}
+	}
+	return nil
 }
