@@ -424,7 +424,7 @@ test('a message that could not be stored is rolled back and keeps the composer t
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
 });
 
-test('a photo with text rolls back attachment storage when saving the list fails', async ({ page }) => {
+test('a photo with text writes saving entries first and rolls back when saving the list fails', async ({ page }) => {
   const text = unique('photo with text quota');
   const photo = newPhoto();
   const threadID = await openThread(page);
@@ -470,7 +470,7 @@ test('a photo with text rolls back attachment storage when saving the list fails
     writes: window.__rejectedWrites.map(raw => JSON.parse(raw)),
   }));
   expect(attempted.setItemCalls).toBe(1);
-  expect(attempted.idbPutCalls).toBe(1);
+  expect(attempted.idbPutCalls).toBe(0);
   expect(await storedFiles(page)).toEqual([]);
   expect(attempted.writes).toHaveLength(1);
   expect(attempted.writes[0].map(item => ({
@@ -478,9 +478,10 @@ test('a photo with text rolls back attachment storage when saving the list fails
     body: item.body,
     file_name: item.file_name || '',
     conversation_id: item.conversation_id,
+    status: item.status,
   }))).toEqual([
-    { type: 'media', body: '', file_name: 'photo.png', conversation_id: threadID },
-    { type: 'text', body: text, file_name: '', conversation_id: threadID },
+    { type: 'media', body: '', file_name: 'photo.png', conversation_id: threadID, status: 'saving' },
+    { type: 'text', body: text, file_name: '', conversation_id: threadID, status: 'saving' },
   ]);
   expect(sendRequests).toBe(0);
   expect(await saved(page)).toEqual([]);
@@ -703,4 +704,164 @@ test('a photo is saved in the browser once storage that would not open recovers'
   await goOnline(page);
   await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
   await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+});
+
+test('reload during a slow two-photo save keeps the send and text, and offline reload resolves each saved ID to its own bytes', async ({ page }) => {
+  const first = newPhoto();
+  const second = newPhoto();
+  const caption = unique('slow two photo save');
+
+  await page.goto('/');
+  const waRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  }).filter({ hasText: 'WhatsApp' }).first();
+  await waRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Jordan Rivera');
+
+  // 1. Reload before IndexedDB commits: entries are already in localStorage as 'saving',
+  // so after reload the send and its text survive as failed with a prompt to attach again.
+  await page.evaluate(() => {
+    const idbPut = IDBObjectStore.prototype.put;
+    window.__putCount = 0;
+    IDBObjectStore.prototype.put = function (...args) {
+      window.__putCount += 1;
+      const store = this;
+      const hold = () => {
+        const req = store.get('__stall_save__');
+        req.onsuccess = hold;
+      };
+      hold();
+      return { addEventListener() {}, removeEventListener() {}, onsuccess: null, onerror: null };
+    };
+    window.__restoreIdbPut = () => { IDBObjectStore.prototype.put = idbPut; };
+  });
+
+  let sendsDuringStall = 0;
+  await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
+    sendsDuringStall += 1;
+    return route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'slow-1.png', mimeType: 'image/png', buffer: first },
+    { name: 'slow-2.png', mimeType: 'image/png', buffer: second },
+  ]);
+  await page.locator('#compose-input').fill(caption);
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => page.evaluate(() => window.__putCount)).toBe(2);
+  expect(await savedStatuses(page)).toEqual(['saving', 'saving']);
+
+  await page.reload();
+  await waRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Jordan Rivera');
+  const failedBubble = bubble(page, caption);
+  await expect(failedBubble).toHaveCount(1);
+  await expect(failedBubble.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(failedBubble).toContainText(/attach the photo again/i);
+  await expect(failedBubble.locator('.msg-retry-send')).toHaveCount(0);
+  expect(sendsDuringStall).toBe(0);
+
+  // Clean up failed items before part 2.
+  await page.evaluate(key => localStorage.removeItem(key), LIST);
+  await page.unroute(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/);
+
+  // 2. Reload after IndexedDB commits but before localStorage flips 'saving' -> 'pending':
+  // after an offline reload, both entries flip to 'pending' and each saved ID resolves to its own bytes.
+  await page.addInitScript(() => {
+    window.__offlineMode = true;
+    const origOnlineDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'onLine');
+    Object.defineProperty(Navigator.prototype, 'onLine', {
+      configurable: true,
+      get() {
+        return window.__offlineMode ? false : (origOnlineDesc ? origOnlineDesc.get.call(this) : true);
+      },
+    });
+  });
+  await page.reload();
+  await waRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Jordan Rivera');
+
+  // Intercept the second write (saving -> pending) after IDB commits, simulating reload right before that write.
+  const caption2 = unique('offline saving commit');
+  await page.evaluate(key => {
+    const setItem = Storage.prototype.setItem;
+    let writes = 0;
+    window.__pendingWriteSkipped = false;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) {
+        writes += 1;
+        if (writes === 2) {
+          window.__pendingWriteSkipped = true;
+          return;
+        }
+      }
+      return setItem.call(this, name, value);
+    };
+  }, LIST);
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'idb-1.png', mimeType: 'image/png', buffer: first },
+    { name: 'idb-2.png', mimeType: 'image/png', buffer: second },
+  ]);
+  await page.locator('#compose-input').fill(caption2);
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => page.evaluate(() => window.__pendingWriteSkipped)).toBe(true);
+  expect(await savedStatuses(page)).toEqual(['saving', 'saving']);
+
+  // Offline reload: resolveSavingQueuedSends verifies both files in IDB and keeps them queued offline.
+  let offlineSendAttempts = 0;
+  await page.route(/\/api\/(send|send-media|v1\/outbox\/(messages|media))$/, route => {
+    offlineSendAttempts += 1;
+    return route.continue();
+  });
+
+  await page.reload();
+  await waRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Jordan Rivera');
+  await expect.poll(() => savedStatuses(page)).toEqual(['pending', 'pending']);
+  await expect(bubble(page, caption2)).toHaveCount(1);
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(2);
+  expect(offlineSendAttempts).toBe(0);
+
+  // Verify each saved ID in localStorage resolves in IndexedDB to its own exact bytes.
+  const savedItems = await saved(page);
+  expect(savedItems).toHaveLength(2);
+  const threadID = savedItems[0].conversation_id;
+  const resolvedByID = await page.evaluate(async (ids) => {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      const tx = db.transaction('files', 'readonly');
+      const store = tx.objectStore('files');
+      const blobs = await Promise.all(ids.map(id => new Promise((resolve, reject) => {
+        const req = store.get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      })));
+      return Promise.all(blobs.map(async blob => {
+        if (!blob) return '';
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let str = '';
+        bytes.forEach(b => { str += String.fromCharCode(b); });
+        return btoa(str);
+      }));
+    } finally {
+      db.close();
+    }
+  }, savedItems.map(item => item.id));
+  expect(resolvedByID).toEqual([first.toString('base64'), second.toString('base64')]);
+
+  // Go back online and verify both photos deliver cleanly.
+  await page.evaluate(() => {
+    window.__offlineMode = false;
+    window.dispatchEvent(new Event('online'));
+  });
+  await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
+  await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
 });

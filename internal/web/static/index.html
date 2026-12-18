@@ -5416,9 +5416,14 @@ html[data-theme="light"] .theme-icon-moon {
   cursor: pointer;
 }
 
-.attach-add-more:hover {
+.attach-add-more:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.attach-add-more:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .attach-preview .attach-remove {
@@ -9197,11 +9202,15 @@ html[data-theme="light"] .theme-icon-moon {
   // can only fail.
   function renderUnavailableAttachmentHTML(message, reason) {
     const mime = String(message && message.MimeType || '').trim();
+    const isMissingQueuedFile = !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.missing_file);
+    const metaText = isMissingQueuedFile
+      ? (reason || 'Attachment was not saved before reload. Attach the file again to send.')
+      : (message && message.IsFromMe ? 'This app has no copy of the file.' : 'This app has no copy of the file. Ask the sender to send it again.');
     return `<div class="msg-attachment-card msg-attachment-unavailable" aria-disabled="true" title="${escapeHtml(reason)}">
         <span class="msg-attachment-icon">${escapeHtml(attachmentTypeLabel(mime))}</span>
         <span class="msg-attachment-copy">
           <span class="msg-attachment-title">${escapeHtml(attachmentTitle(message))} unavailable</span>
-          <span class="msg-attachment-meta">${message && message.IsFromMe ? 'This app has no copy of the file.' : 'This app has no copy of the file. Ask the sender to send it again.'}</span>
+          <span class="msg-attachment-meta">${escapeHtml(metaText)}</span>
         </span>
       </div>`;
   }
@@ -10668,6 +10677,7 @@ html[data-theme="light"] .theme-icon-moon {
       if ($composeGifBtn) $composeGifBtn.disabled = composeSendInFlight;
       if ($scheduleBtn) $scheduleBtn.disabled = composeSendInFlight;
       $attachBtn.disabled = composeSendInFlight;
+      if ($attachAddMore) $attachAddMore.disabled = composeSendInFlight;
       $attachBtn.title = 'Attach photos, videos, or files';
       if ($composeGifBtn) $composeGifBtn.title = 'Search GIFs';
       return;
@@ -10687,6 +10697,7 @@ html[data-theme="light"] .theme-icon-moon {
         : 'Schedule send';
     }
     $attachBtn.disabled = composeSendInFlight || !canQueueMedia || isEditing;
+    if ($attachAddMore) $attachAddMore.disabled = composeSendInFlight || !canQueueMedia || isEditing;
     $attachBtn.title = canQueueMedia
       ? 'Attach photos, videos, or files'
       : (sourcePlatformOf(activeConversation) === 'whatsapp'
@@ -12171,7 +12182,11 @@ html[data-theme="light"] .theme-icon-moon {
     if (type === 'gif' && !String(raw.gif_url || '').trim()) return null;
     const timestampMS = Number(raw.timestamp_ms || Date.now());
     const rawStatus = String(raw.status || '').trim();
-    let status = rawStatus === 'failed' ? 'failed' : (rawStatus === 'sending' ? 'failed' : 'pending');
+    let status = rawStatus === 'failed'
+      ? 'failed'
+      : (rawStatus === 'sending'
+        ? 'failed'
+        : (rawStatus === 'saving' ? 'saving' : 'pending'));
     let lastError = String(raw.last_error || '');
     if (rawStatus === 'sending' && !lastError) {
       lastError = 'Send was interrupted. Check the recipient before sending again.';
@@ -12195,6 +12210,9 @@ html[data-theme="light"] .theme-icon-moon {
       preview_url: String(raw.preview_url || ''),
       timestamp_ms: timestampMS,
       status,
+      batch_id: String(raw.batch_id || '').trim(),
+      batch_index: Number.isFinite(Number(raw.batch_index)) ? Number(raw.batch_index) : 0,
+      missing_file: !!raw.missing_file,
       wait_for_reconnect: !!raw.wait_for_reconnect,
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
@@ -12205,6 +12223,7 @@ html[data-theme="light"] .theme-icon-moon {
 
   const PENDING_SEND_PRUNE_GRACE_MS = 60 * 1000;
   const PENDING_SEND_LOCK_PREFIX = 'openmessage.pendingSend:';
+  const PENDING_SEND_SAVE_LOCK_PREFIX = 'openmessage.pendingSendSave:';
 
   function queuedSendLockName(id) {
     return `${PENDING_SEND_LOCK_PREFIX}${id}`;
@@ -12215,6 +12234,13 @@ html[data-theme="light"] .theme-icon-moon {
       return Promise.resolve().then(fn);
     }
     return navigator.locks.request(queuedSendLockName(id), { mode: 'shared' }, fn);
+  }
+
+  function withQueuedSendSaveLock(key, fn) {
+    if (!key || typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.request !== 'function') {
+      return Promise.resolve().then(fn);
+    }
+    return navigator.locks.request(`${PENDING_SEND_SAVE_LOCK_PREFIX}${key}`, { mode: 'shared' }, fn);
   }
 
   function hasStoredSendingQueuedSends() {
@@ -12326,6 +12352,134 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+  function missingAttachmentPrompt(item) {
+    const mime = String((item && item.mime_type) || '').toLowerCase();
+    const kind = mime.startsWith('image/') ? 'photo' : (mime.startsWith('video/') ? 'video' : 'file');
+    return `Attachment was not saved before reload. Attach the ${kind} again to send.`;
+  }
+
+  async function resolveSavingQueuedSends() {
+    const savingItems = pendingSendQueue.filter(item => item && item.status === 'saving');
+    if (!savingItems.length) return;
+
+    const activeSaveLocks = new Set();
+    if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.query === 'function') {
+      try {
+        const state = await navigator.locks.query();
+        (state && Array.isArray(state.held) ? state.held : []).forEach(lock => {
+          if (lock && typeof lock.name === 'string' && lock.name.startsWith(PENDING_SEND_SAVE_LOCK_PREFIX)) {
+            activeSaveLocks.add(lock.name.slice(PENDING_SEND_SAVE_LOCK_PREFIX.length));
+          }
+        });
+      } catch (_) {}
+    }
+
+    const batches = new Map();
+    savingItems.forEach(item => {
+      const key = item.batch_id || item.id;
+      if (activeSaveLocks.has(key)) return;
+      if (!batches.has(key)) batches.set(key, []);
+      batches.get(key).push(item);
+    });
+    if (!batches.size) return;
+
+    const mediaItems = [];
+    for (const group of batches.values()) {
+      group.forEach(item => {
+        if (item.type === 'media') mediaItems.push(item);
+      });
+    }
+
+    const filesByID = new Map();
+    let dbReadFailed = false;
+    if (mediaItems.length) {
+      try {
+        const db = await pendingSendsDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readonly');
+          const store = tx.objectStore(PENDING_SENDS_DB_STORE);
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('read pending-send storage aborted'));
+          tx.onerror = () => reject(tx.error || new Error('read pending-send storage failed'));
+          mediaItems.forEach(item => {
+            const req = store.get(item.id);
+            req.onsuccess = () => {
+              filesByID.set(item.id, req.result || null);
+            };
+          });
+        });
+      } catch (err) {
+        console.warn('Failed to verify saving queued attachments in IndexedDB:', err);
+        dbReadFailed = true;
+      }
+    }
+
+    const changedIDs = [];
+    let anyReady = false;
+    let anyActiveChanged = false;
+    let activeFailedPrompt = '';
+
+    for (const group of batches.values()) {
+      const groupMedia = group.filter(item => item.type === 'media');
+      const allFilesPresent = !dbReadFailed && groupMedia.every(item => !!filesByID.get(item.id));
+      if (allFilesPresent) {
+        group.forEach(item => {
+          item.status = 'pending';
+          item.missing_file = false;
+          const blob = filesByID.get(item.id);
+          if (blob) {
+            const file = (typeof File === 'function' && !(blob instanceof File))
+              ? new File([blob], item.file_name || 'attachment', { type: item.mime_type || blob.type || 'application/octet-stream' })
+              : blob;
+            pendingSendFiles.set(item.id, file);
+            rememberPendingSendObjectURL(item.id, file);
+          }
+          changedIDs.push(item.id);
+          if (item.conversation_id === activeConvoId) anyActiveChanged = true;
+        });
+        anyReady = true;
+      } else {
+        group.forEach(item => {
+          item.status = 'failed';
+          item.sending_at = 0;
+          const blob = filesByID.get(item.id);
+          if (item.type === 'media' && !blob) {
+            item.missing_file = true;
+            item.last_error = missingAttachmentPrompt(item);
+          } else {
+            item.missing_file = false;
+            item.last_error = 'Attachment was not saved before reload. Attach the missing file again.';
+            if (blob) {
+              const file = (typeof File === 'function' && !(blob instanceof File))
+                ? new File([blob], item.file_name || 'attachment', { type: item.mime_type || blob.type || 'application/octet-stream' })
+                : blob;
+              pendingSendFiles.set(item.id, file);
+              rememberPendingSendObjectURL(item.id, file);
+            }
+          }
+          changedIDs.push(item.id);
+          if (item.conversation_id === activeConvoId) {
+            anyActiveChanged = true;
+            if (!activeFailedPrompt && item.missing_file) activeFailedPrompt = item.last_error;
+          }
+        });
+      }
+    }
+
+    if (changedIDs.length) {
+      saveQueuedSends(...changedIDs);
+    }
+    if (anyActiveChanged) {
+      syncQueuedSendsForActiveConversation({stickToBottom: true});
+      if (activeFailedPrompt) {
+        showThreadFeedback(activeFailedPrompt, 'send');
+      }
+    }
+    if (anyReady) {
+      scheduleQueuedSendFlush(0);
+    }
+  }
+
   function loadQueuedSends() {
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
@@ -12337,7 +12491,9 @@ html[data-theme="light"] .theme-icon-moon {
       console.warn('Failed to load pending sends:', err);
       pendingSendQueue = [];
     }
-    pruneOrphanedPendingSendFiles().catch(() => {});
+    resolveSavingQueuedSends()
+      .catch(err => console.warn('Failed to resolve saving queued sends:', err))
+      .finally(() => pruneOrphanedPendingSendFiles().catch(() => {}));
   }
 
   // Every tab saves to one list, so a save writes only the messages this tab just
@@ -12495,7 +12651,7 @@ html[data-theme="light"] .theme-icon-moon {
   function hydrateQueuedAttachmentPreviews() {
     if (!activeConvoId) return;
     queuedSendsForConversation(activeConvoId).forEach(item => {
-      if (item.type !== 'media' || pendingSendObjectURLs.has(item.id) || pendingSendPreviewHydrations.has(item.id)) return;
+      if (item.type !== 'media' || item.status === 'saving' || item.missing_file || pendingSendObjectURLs.has(item.id) || pendingSendPreviewHydrations.has(item.id)) return;
       pendingSendPreviewHydrations.add(item.id);
       pendingSendFile(item)
         .then(file => {
@@ -12511,6 +12667,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   function queuedSendID() {
     return `tmp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function queuedBatchID() {
+    return `batch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   }
 
   function queuedSendsForConversation(conversationID) {
@@ -12533,6 +12693,7 @@ html[data-theme="light"] .theme-icon-moon {
       MimeType: item.type === 'gif' ? (item.mime_type || 'image/gif') : (item.type === 'media' ? item.mime_type : ''),
       ReplyToID: item.reply_to_id,
       SourcePlatform: item.platform,
+      media_unavailable: item.missing_file ? (item.last_error || missingAttachmentPrompt(item)) : '',
       _pendingSend: true,
       _pendingSendItem: item,
       _pendingFileName: item.file_name,
@@ -12769,30 +12930,82 @@ html[data-theme="light"] .theme-icon-moon {
     if (!queuedSendCapacityAvailable(normalizedEntries.length)) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
+    const batchID = normalizedEntries.length > 1 ? queuedBatchID() : '';
+    normalizedEntries.forEach((entry, index) => {
+      if (batchID && !entry.item.batch_id) {
+        entry.item.batch_id = batchID;
+        entry.item.batch_index = index;
+      }
+    });
     const ids = normalizedEntries.map(entry => entry.item.id);
     const idSet = new Set(ids);
     const fileEntries = normalizedEntries
       .filter(entry => entry.file)
       .map(entry => ({ id: entry.item.id, file: entry.file }));
-    if (fileEntries.length) {
+
+    if (!fileEntries.length) {
+      normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
+      if (!saveQueuedSends(...ids)) {
+        pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+        ids.forEach(id => unsavedQueuedSendIDs.delete(id));
+        throw new Error('Could not save queued message to browser storage.');
+      }
+      if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
+        syncQueuedSendsForActiveConversation({stickToBottom: true});
+      }
+      scheduleQueuedSendFlush(0);
+      return normalizedEntries.map(entry => entry.item);
+    }
+
+    // Publish entries in 'saving' state before writing attachments to IndexedDB
+    // so a reload during the save preserves the batch and another tab's orphan
+    // sweep will not prune its attachment records.
+    normalizedEntries.forEach(entry => {
+      entry.item.status = 'saving';
+      pendingSendQueue.push(entry.item);
+    });
+    if (!saveQueuedSends(...ids)) {
+      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+      ids.forEach(id => unsavedQueuedSendIDs.delete(id));
+      throw new Error('Could not save queued message to browser storage.');
+    }
+    fileEntries.forEach(entry => {
+      rememberPendingSendObjectURL(entry.id, entry.file);
+    });
+    if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
+      syncQueuedSendsForActiveConversation({stickToBottom: true});
+    }
+
+    const rollbackSavingEntries = () => {
+      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
+      saveQueuedSends(...ids);
+      fileEntries.forEach(entry => forgetPendingSendFileInMemory(entry.id));
+      if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
+        syncQueuedSendsForActiveConversation({stickToBottom: true});
+      }
+    };
+
+    const saveLockKey = batchID || ids[0];
+    await withQueuedSendSaveLock(saveLockKey, async () => {
       try {
         await storePendingSendFiles(fileEntries);
       } catch (err) {
         console.warn('Failed to store pending attachments in IndexedDB:', err);
+        rollbackSavingEntries();
+        await Promise.all(fileEntries.map(entry => deletePendingSendFileRecord(entry.id)));
         throw new Error('Could not save queued attachment to browser storage.');
       }
-    }
-    if (!queuedSendCapacityAvailable(normalizedEntries.length)) {
-      await Promise.all(fileEntries.map(entry => deletePendingSendFile(entry.id)));
-      throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
-    }
-    normalizedEntries.forEach(entry => pendingSendQueue.push(entry.item));
-    if (!saveQueuedSends(...ids)) {
-      pendingSendQueue = pendingSendQueue.filter(candidate => !idSet.has(candidate.id));
-      ids.forEach(id => unsavedQueuedSendIDs.delete(id));
-      await Promise.all(fileEntries.map(entry => deletePendingSendFile(entry.id)));
-      throw new Error('Could not save queued message to browser storage.');
-    }
+
+      normalizedEntries.forEach(entry => {
+        entry.item.status = 'pending';
+      });
+      if (!saveQueuedSends(...ids)) {
+        rollbackSavingEntries();
+        await Promise.all(fileEntries.map(entry => deletePendingSendFileRecord(entry.id)));
+        throw new Error('Could not save queued message to browser storage.');
+      }
+    });
+
     if (normalizedEntries.some(entry => entry.item.conversation_id === activeConvoId)) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
@@ -12814,15 +13027,16 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function queuedSendBlockedByEarlierItem(item) {
-    if (!item || !item.conversation_id) return false;
-    for (const candidate of pendingSendQueue) {
-      if (candidate.id === item.id) break;
-      if (candidate.conversation_id !== item.conversation_id) continue;
-      if (candidate.status === 'pending' || candidate.status === 'sending') {
-        return true;
-      }
-    }
-    return false;
+    if (!item || !item.batch_id) return false;
+    const itemPos = Number(item.batch_index || 0);
+    return pendingSendQueue.some(candidate => {
+      if (!candidate || candidate.id === item.id) return false;
+      if (candidate.batch_id !== item.batch_id) return false;
+      if (Number(candidate.batch_index || 0) >= itemPos) return false;
+      return candidate.status === 'saving'
+        || candidate.status === 'pending'
+        || candidate.status === 'sending';
+    });
   }
 
   function queuedSendIsReady(item) {
@@ -13125,7 +13339,7 @@ html[data-theme="light"] .theme-icon-moon {
       return;
     }
     if (queuedSendBlockedByEarlierItem(updated)) {
-      showThreadFeedback('Waiting for an earlier message in this conversation to send.', 'send');
+      showThreadFeedback('Waiting for an earlier item in this send to finish.', 'send');
       return;
     }
     showThreadFeedback('Retrying message...', 'send');
@@ -14530,6 +14744,7 @@ html[data-theme="light"] .theme-icon-moon {
       mimeType: (message && message.MimeType) || '',
       mediaVersion,
       mediaUnavailable: String(message && message.media_unavailable || '').trim(),
+      missingFile: !!(pendingSend && message._pendingSendItem && message._pendingSendItem.missing_file),
       mediaSrc: hasAttachment ? mediaSrc : '',
       pendingAttachment: hasAttachment && pendingSend,
       pendingFileName: hasAttachment ? String(message && message._pendingFileName || '').trim() : '',
@@ -14565,7 +14780,8 @@ html[data-theme="light"] .theme-icon-moon {
 
   // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
   function queuedSendCanRetry(item) {
-    return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
+    if (!item || item.missing_file) return false;
+    return item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect);
   }
 
   function canRetryQueuedSend(message) {
@@ -14816,7 +15032,7 @@ html[data-theme="light"] .theme-icon-moon {
       const mediaSrc = structural.mediaSrc;
       const audioLabel = (content.body === '[Voice note]' || content.body === '[Audio]' || !content.body) ? (content.body === '[Voice note]' ? 'Voice note' : 'Audio message') : '';
 
-      if (structural.mediaUnavailable && !patchable.pendingSend) {
+      if (structural.mediaUnavailable && (!patchable.pendingSend || structural.missingFile)) {
         html += renderUnavailableAttachmentHTML(message, structural.mediaUnavailable);
       } else if (hasMediaID && isImage && mediaSrc) {
         const fsDownloadSrcAttr = downloadInfo.canDownload ? escapeHtml(mediaSrc) : '';
@@ -16257,8 +16473,12 @@ html[data-theme="light"] .theme-icon-moon {
     const files = pendingFiles.map(entry => entry.file);
     const hasMedia = files.length > 0;
     const replyToID = replyToMsg ? String(replyToMsg.MessageID || '') : '';
-    const captionMediaIndex = hasMedia && text ? captionMediaIndexForFiles(files, activePlatform) : -1;
+    const preferredCaptionIndex = hasMedia ? captionMediaIndexForFiles(files, activePlatform) : -1;
+    const captionMediaIndex = text ? preferredCaptionIndex : -1;
     const sendsCaptionedMedia = captionMediaIndex >= 0;
+    const replyMediaIndex = preferredCaptionIndex >= 0
+      ? preferredCaptionIndex
+      : (!text && activePlatform === 'whatsapp' && hasMedia ? 0 : -1);
     if ((!text && !hasMedia) || !sendConvoId) return;
     const queuedSendCount = files.length + (text && !sendsCaptionedMedia ? 1 : 0);
     if (!queuedSendCapacityAvailable(queuedSendCount)) {
@@ -16279,13 +16499,13 @@ html[data-theme="light"] .theme-icon-moon {
     }
     clearReply();
     closeComposeEmojiPanel();
+    refreshComposeRouteUI();
     autoResize();
 
     try {
       const entries = [];
       const baseTimestampMS = Date.now();
       files.forEach((file, index) => {
-        const isFirstItem = index === 0;
         entries.push({
           item: {
             id: queuedSendID(),
@@ -16293,7 +16513,7 @@ html[data-theme="light"] .theme-icon-moon {
             platform: activePlatform,
             type: 'media',
             body: index === captionMediaIndex ? text : '',
-            reply_to_id: ((activePlatform === 'whatsapp' || activePlatform === 'signal') && isFirstItem) ? replyToID : '',
+            reply_to_id: index === replyMediaIndex ? replyToID : '',
             file_name: file.name || 'attachment',
             mime_type: file.type || 'application/octet-stream',
             file_size: file.size || 0,
@@ -16326,18 +16546,23 @@ html[data-theme="light"] .theme-icon-moon {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
     } catch (err) {
-      if (originalText) {
-        rememberComposeText(sendConvoId, originalText);
-        if (activeConvoId === sendConvoId) {
-          $composeInput.value = originalText;
+      const hasTypedInSendConvo = activeConvoId === sendConvoId
+        ? ($composeInput.value !== '' || !!currentComposeDraft(sendConvoId))
+        : !!currentComposeDraft(sendConvoId);
+      if (!hasTypedInSendConvo) {
+        if (originalText) {
+          rememberComposeText(sendConvoId, originalText);
+          if (activeConvoId === sendConvoId && !editingMsg) {
+            $composeInput.value = originalText;
+          }
         }
-      }
-      if (activeConvoId === sendConvoId) {
-        if (hasMedia && originalPendingFiles.length) {
-          restoreAttachments(originalPendingFiles);
-        }
-        if (originalReplyToMsg) {
-          setReplyTo(originalReplyToMsg);
+        if (activeConvoId === sendConvoId && !editingMsg) {
+          if (hasMedia && originalPendingFiles.length && !pendingFiles.length) {
+            restoreAttachments(originalPendingFiles);
+          }
+          if (originalReplyToMsg && !replyToMsg) {
+            setReplyTo(originalReplyToMsg);
+          }
         }
       }
       showThreadFeedback(err.message || 'Failed to send message', 'send');
@@ -18526,6 +18751,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!files.length) return;
     if (composeSendInFlight) {
       resetAttachFileInputs();
+      showThreadFeedback('Wait for the current send to finish before attaching files.');
       return;
     }
     if (editingMsg) {
@@ -18536,11 +18762,6 @@ html[data-theme="light"] .theme-icon-moon {
     if (!conversationCanQueueMediaOutbound(activeConversation)) {
       resetAttachFileInputs();
       showThreadFeedback('Attachments are unavailable on this route right now.');
-      return;
-    }
-    if (!queuedSendCapacityAvailable(pendingFiles.length + files.length)) {
-      resetAttachFileInputs();
-      showThreadFeedback(PENDING_SEND_CAPACITY_MESSAGE, 'send');
       return;
     }
     closeMessageAndComposePopovers();
@@ -18618,7 +18839,7 @@ html[data-theme="light"] .theme-icon-moon {
 	    $composeBar.addEventListener('dragover', event => {
 	      if (!dragEventHasFiles(event)) return;
 	      event.preventDefault();
-	      event.dataTransfer.dropEffect = !editingMsg && conversationCanQueueMediaOutbound(activeConversation) ? 'copy' : 'none';
+	      event.dataTransfer.dropEffect = !composeSendInFlight && !editingMsg && conversationCanQueueMediaOutbound(activeConversation) ? 'copy' : 'none';
 	    });
 	    $composeBar.addEventListener('dragleave', event => {
 	      if (!dragEventHasFiles(event)) return;
@@ -18665,6 +18886,12 @@ html[data-theme="light"] .theme-icon-moon {
   }
   if ($attachAddMore) {
     $attachAddMore.addEventListener('click', () => {
+      if ($attachAddMore.disabled || composeSendInFlight) {
+        if (composeSendInFlight) {
+          showThreadFeedback('Wait for the current send to finish before attaching files.');
+        }
+        return;
+      }
       closeMessageAndComposePopovers();
       if (!conversationCanQueueMediaOutbound(activeConversation)) {
         showThreadFeedback('Attachments are unavailable on this route right now.');

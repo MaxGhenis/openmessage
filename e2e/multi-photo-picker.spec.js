@@ -178,7 +178,7 @@ test('supports multi-photo selection, per-item removal, add-more, drag-and-drop,
   await page.locator('#attach-remove').click();
 });
 
-test('enforces send queue capacity when picking attachments', async ({ page }) => {
+test('allows picking attachments when queue is full for scheduling, and enforces exact batch capacity on send', async ({ page }) => {
   await page.addInitScript((storageKey) => {
     const existing = Array.from({ length: 49 }, (_, idx) => ({
       id: `prefill-${idx}`,
@@ -196,13 +196,26 @@ test('enforces send queue capacity when picking attachments', async ({ page }) =
   await page.goto('/');
   await openConversation(page, 'Sarah Chen');
 
+  // Picking 1 photo when 49 items are queued succeeds (so Schedule remains available).
   await page.locator('#file-input').setInputFiles([
     { name: 'one.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#schedule-btn')).toBeEnabled();
+
+  // Picking another photo also succeeds at pick time, and sending with SMS text (49 + 2 + 1 = 52 > 50)
+  // is refused by sendMessage with exact count enforcement.
+  await page.locator('#file-input').setInputFiles([
     { name: 'two.png', mimeType: 'image/png', buffer: onePixelPNG },
   ]);
+  await expect(page.locator('#attach-preview-list .attach-preview-item')).toHaveCount(2);
+  await page.locator('#compose-input').fill('Trailing text pushes past 50');
+  await page.locator('#send-btn').click();
 
   await expect(page.locator('#thread-feedback')).toContainText('Too many queued messages');
-  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#attach-preview-list .attach-preview-item')).toHaveCount(2);
+  await expect(page.locator('#compose-input')).toHaveValue('Trailing text pushes past 50');
 });
 
 test('preserves multi-photo attachments across edit cancel and sends sequential batches on WhatsApp, Signal, and SMS without doubling captions', async ({ page }) => {
@@ -455,4 +468,328 @@ test('does not flush later queued items in the same conversation ahead of an ear
     'ok:order-2.png',
     'ok:text:Trailing SMS caption',
   ]);
+});
+
+test('places reply_to_id on caption entry or trailing text only on WhatsApp, Signal, and SMS', async ({ page }) => {
+  await page.goto('/');
+
+  // 1. WhatsApp: audio first + photo -> reply and caption both on photo;
+  //    all audio + text -> reply on trailing text only (never quoted twice).
+  await openConversation(page, 'Jordan Rivera', 'WhatsApp');
+  let waMedia = [];
+  let waTexts = [];
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
+    const raw = route.request().postDataBuffer() ? route.request().postDataBuffer().toString('latin1') : '';
+    const nameMatch = /filename="([^"]+)"/.exec(raw);
+    const captionMatch = /name="caption"\r\n\r\n([^\r]*)/.exec(raw);
+    const replyMatch = /name="reply_to_id"\r\n\r\n([^\r]*)/.exec(raw);
+    waMedia.push({
+      filename: nameMatch ? nameMatch[1] : '',
+      caption: captionMatch ? captionMatch[1] : '',
+      replyToId: replyMatch ? replyMatch[1] : '',
+    });
+    await route.continue();
+  });
+  await page.route(/\/api\/(send|v1\/outbox\/messages)$/, async (route) => {
+    const payload = route.request().postDataJSON();
+    waTexts.push({
+      body: (payload && (payload.body || payload.message)) || '',
+      replyToId: (payload && payload.reply_to_id) || '',
+    });
+    await route.continue();
+  });
+
+  await page.locator('#compose-input').fill('WA reply target');
+  await page.locator('#send-btn').click();
+  const waTarget = page.locator('#messages-area .msg.sent').filter({ hasText: 'WA reply target' }).last();
+  await expect(waTarget).toBeVisible();
+  await expect(waTarget).not.toHaveAttribute('data-msg-id', /^tmp_/);
+  const waTargetID = await waTarget.getAttribute('data-msg-id');
+  waTexts = [];
+
+  // Audio first + photo + caption + reply: reply goes on photo alongside caption.
+  await waTarget.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await page.locator('#file-any-input').setInputFiles([
+    { name: 'voice-first.mp3', mimeType: 'audio/mpeg', buffer: Buffer.from('mp3-1') },
+    { name: 'photo-second.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await page.locator('#compose-input').fill('Photo carries caption and reply');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => waMedia.length).toBe(2);
+  expect(waMedia).toEqual([
+    { filename: 'voice-first.mp3', caption: '', replyToId: '' },
+    { filename: 'photo-second.png', caption: 'Photo carries caption and reply', replyToId: waTargetID || '' },
+  ]);
+  expect(waTexts).toEqual([]);
+
+  // All audio + text + reply: reply goes on trailing text only (not duplicated on audio).
+  waMedia = [];
+  waTexts = [];
+  await waTarget.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await page.locator('#file-any-input').setInputFiles([
+    { name: 'audio-1.mp3', mimeType: 'audio/mpeg', buffer: Buffer.from('mp3-a') },
+    { name: 'audio-2.mp3', mimeType: 'audio/mpeg', buffer: Buffer.from('mp3-b') },
+  ]);
+  await page.locator('#compose-input').fill('All audio trailing reply');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => waMedia.length + waTexts.length).toBe(3);
+  expect(waMedia).toEqual([
+    { filename: 'audio-1.mp3', caption: '', replyToId: '' },
+    { filename: 'audio-2.mp3', caption: '', replyToId: '' },
+  ]);
+  expect(waTexts).toEqual([
+    { body: 'All audio trailing reply', replyToId: waTargetID || '' },
+  ]);
+
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  await page.unroute(/\/api\/(send|v1\/outbox\/messages)$/);
+
+  // 2. Signal: reply + caption both go on the first attachment.
+  await openConversation(page, 'Taylor Price');
+  let sigMedia = [];
+  let sigTexts = [];
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
+    const raw = route.request().postDataBuffer() ? route.request().postDataBuffer().toString('latin1') : '';
+    const nameMatch = /filename="([^"]+)"/.exec(raw);
+    const captionMatch = /name="caption"\r\n\r\n([^\r]*)/.exec(raw);
+    const replyMatch = /name="reply_to_id"\r\n\r\n([^\r]*)/.exec(raw);
+    sigMedia.push({
+      filename: nameMatch ? nameMatch[1] : '',
+      caption: captionMatch ? captionMatch[1] : '',
+      replyToId: replyMatch ? replyMatch[1] : '',
+    });
+    await route.continue();
+  });
+  await page.route(/\/api\/(send|v1\/outbox\/messages)$/, async (route) => {
+    sigTexts.push(route.request().postDataJSON());
+    await route.continue();
+  });
+
+  await page.locator('#compose-input').fill('Signal reply target');
+  await page.locator('#send-btn').click();
+  const sigTarget = page.locator('#messages-area .msg.sent').filter({ hasText: 'Signal reply target' }).last();
+  await expect(sigTarget).toBeVisible();
+  await expect(sigTarget).not.toHaveAttribute('data-msg-id', /^tmp_/);
+  const sigTargetID = await sigTarget.getAttribute('data-msg-id');
+  sigTexts = [];
+
+  await sigTarget.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await page.locator('#file-input').setInputFiles([
+    { name: 'sig-r1.png', mimeType: 'image/png', buffer: onePixelPNG },
+    { name: 'sig-r2.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await page.locator('#compose-input').fill('Signal reply caption');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => sigMedia.length).toBe(2);
+  expect(sigMedia).toEqual([
+    { filename: 'sig-r1.png', caption: 'Signal reply caption', replyToId: sigTargetID || '' },
+    { filename: 'sig-r2.png', caption: '', replyToId: '' },
+  ]);
+  expect(sigTexts).toEqual([]);
+
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  await page.unroute(/\/api\/(send|v1\/outbox\/messages)$/);
+
+  // 3. SMS: reply goes on the trailing text only, never on attachments.
+  await openConversation(page, 'Sarah Chen');
+  let smsMedia = [];
+  let smsTexts = [];
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
+    const raw = route.request().postDataBuffer() ? route.request().postDataBuffer().toString('latin1') : '';
+    const nameMatch = /filename="([^"]+)"/.exec(raw);
+    const captionMatch = /name="caption"\r\n\r\n([^\r]*)/.exec(raw);
+    const replyMatch = /name="reply_to_id"\r\n\r\n([^\r]*)/.exec(raw);
+    smsMedia.push({
+      filename: nameMatch ? nameMatch[1] : '',
+      caption: captionMatch ? captionMatch[1] : '',
+      replyToId: replyMatch ? replyMatch[1] : '',
+    });
+    await route.continue();
+  });
+  await page.route(/\/api\/(send|v1\/outbox\/messages)$/, async (route) => {
+    const payload = route.request().postDataJSON();
+    smsTexts.push({
+      body: (payload && (payload.body || payload.message)) || '',
+      replyToId: (payload && payload.reply_to_id) || '',
+    });
+    await route.continue();
+  });
+
+  await page.locator('#compose-input').fill('SMS reply target');
+  await page.locator('#send-btn').click();
+  const smsTarget = page.locator('#messages-area .msg.sent').filter({ hasText: 'SMS reply target' }).last();
+  await expect(smsTarget).toBeVisible();
+  await expect(smsTarget).not.toHaveAttribute('data-msg-id', /^tmp_/);
+  const smsTargetID = await smsTarget.getAttribute('data-msg-id');
+  smsTexts = [];
+
+  await smsTarget.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await page.locator('#file-input').setInputFiles([
+    { name: 'sms-r1.png', mimeType: 'image/png', buffer: onePixelPNG },
+    { name: 'sms-r2.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await page.locator('#compose-input').fill('SMS trailing reply');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => smsMedia.length + smsTexts.length).toBe(3);
+  expect(smsMedia).toEqual([
+    { filename: 'sms-r1.png', caption: '', replyToId: '' },
+    { filename: 'sms-r2.png', caption: '', replyToId: '' },
+  ]);
+  expect(smsTexts).toEqual([
+    { body: 'SMS trailing reply', replyToId: smsTargetID || '' },
+  ]);
+});
+
+test('a stuck batch item holds only its batch and does not block later plain text, and failure releases later batch items', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+
+  let stuckMode = 'reconnect';
+  const events = [];
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async (route) => {
+    const raw = route.request().postDataBuffer() ? route.request().postDataBuffer().toString('latin1') : '';
+    const nameMatch = /filename="([^"]+)"/.exec(raw);
+    const filename = nameMatch ? nameMatch[1] : '';
+    if (filename === 'stuck-1.png') {
+      if (stuckMode === 'reconnect') {
+        events.push('reconnect:stuck-1.png');
+        await route.fulfill({ status: 500, json: { error: 'connection reset by peer' } });
+        return;
+      }
+      events.push('fail413:stuck-1.png');
+      await route.fulfill({ status: 413, json: { error: 'attachment too large' } });
+      return;
+    }
+    events.push(`ok:${filename}`);
+    await route.continue();
+  });
+  await page.route(/\/api\/(send|v1\/outbox\/messages)$/, async (route) => {
+    const payload = route.request().postDataJSON();
+    events.push(`ok:text:${(payload && (payload.body || payload.message)) || ''}`);
+    await route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'stuck-1.png', mimeType: 'image/png', buffer: onePixelPNG },
+    { name: 'stuck-2.png', mimeType: 'image/png', buffer: onePixelPNG },
+  ]);
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => events).toEqual(['reconnect:stuck-1.png']);
+  // stuck-2.png is in the same batch, so it waits behind stuck-1.png.
+  await page.waitForTimeout(250);
+  expect(events).toEqual(['reconnect:stuck-1.png']);
+
+  // A later plain text in the same conversation is NOT held by the stuck batch item.
+  await page.locator('#compose-input').fill('Later plain text');
+  await page.locator('#send-btn').click();
+  await expect.poll(() => events).toEqual([
+    'reconnect:stuck-1.png',
+    'ok:text:Later plain text',
+  ]);
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: 'Later plain text' })).toHaveCount(1);
+
+  // Once stuck-1.png permanently fails (413), stuck-2.png is released and sends.
+  stuckMode = 'fail413';
+  const stuckBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') }).first();
+  await stuckBubble.locator('.msg-retry-send').click();
+  await expect.poll(() => events).toEqual([
+    'reconnect:stuck-1.png',
+    'ok:text:Later plain text',
+    'fail413:stuck-1.png',
+    'ok:stuck-2.png',
+  ]);
+});
+
+test('disables add-more and refuses drop and paste with a message while a schedule or send is in flight, and keeps newer text on save failure', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+
+  // 1. In-flight schedule disables #attach-add-more and refuses drop & paste with feedback.
+  let releaseSchedule;
+  const scheduleHeld = new Promise(resolve => { releaseSchedule = resolve; });
+  let scheduleStartedResolve;
+  const scheduleStarted = new Promise(resolve => { scheduleStartedResolve = resolve; });
+  await page.route(/\/api\/(schedule-media|v1\/outbox\/media)$/, async (route) => {
+    scheduleStartedResolve();
+    await scheduleHeld;
+    await route.continue();
+  });
+
+  await page.locator('#file-input').setInputFiles({ name: 'sched-1.png', mimeType: 'image/png', buffer: onePixelPNG });
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').first().click();
+  await scheduleStarted;
+
+  await expect(page.locator('#attach-add-more')).toBeDisabled();
+
+  // Drop during in-flight schedule shows feedback and does not add a file.
+  await page.locator('#compose-bar').evaluate((composeBar) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['drop'], 'drop.txt', { type: 'text/plain' }));
+    const ev = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, 'dataTransfer', { value: dt });
+    composeBar.dispatchEvent(ev);
+  });
+  await expect(page.locator('#thread-feedback')).toContainText(/finish before attaching/i);
+  await expect(page.locator('#attach-preview-list .attach-preview-item')).toHaveCount(0);
+
+  // Paste during in-flight schedule shows feedback and does not add a file.
+  await page.locator('#compose-input').evaluate((input, pngBase64) => {
+    const bytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], 'paste-inflight.png', { type: 'image/png' }));
+    const ev = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, 'clipboardData', { value: dt });
+    input.dispatchEvent(ev);
+  }, onePixelPNG.toString('base64'));
+  await expect(page.locator('#thread-feedback')).toContainText(/finish before attaching/i);
+
+  const scheduleDone = page.waitForResponse(/\/api\/(schedule-media|v1\/outbox\/media)$/);
+  releaseSchedule();
+  await scheduleDone;
+  await page.unroute(/\/api\/(schedule-media|v1\/outbox\/media)$/);
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+  // 2. If IDB save fails after the user typed new text, the old text does not overwrite the new text.
+  await page.evaluate(() => {
+    window.__putRejectFn = null;
+    const origPut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const store = this;
+      const tx = store.transaction;
+      window.__putStarted = true;
+      const hold = () => {
+        if (window.__failHeldPut) {
+          try { tx.abort(); } catch (_) {}
+          return;
+        }
+        const req = store.get('__hold_fail__');
+        req.onsuccess = hold;
+      };
+      hold();
+      return { addEventListener() {}, removeEventListener() {}, onsuccess: null, onerror: null };
+    };
+    window.__restorePut = () => { IDBObjectStore.prototype.put = origPut; };
+  });
+
+  await page.locator('#file-input').setInputFiles({ name: 'fail-late.png', mimeType: 'image/png', buffer: onePixelPNG });
+  await page.locator('#compose-input').fill('Original doomed text');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => page.evaluate(() => !!window.__putStarted)).toBe(true);
+  await page.locator('#compose-input').fill('Newer typed message');
+  await page.evaluate(() => { window.__failHeldPut = true; });
+
+  await expect(page.locator('#thread-feedback')).toContainText('browser storage');
+  await expect(page.locator('#compose-input')).toHaveValue('Newer typed message');
+  await page.evaluate(() => window.__restorePut());
 });
