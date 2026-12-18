@@ -48,6 +48,36 @@ async function delivered(page, threadID, texts) {
   return texts.map(text => messages.filter(message => message.Body === text).length);
 }
 
+// The attachments saved in this browser, as base64. Reads only a store the
+// page already made, so it never creates one itself.
+async function storedFiles(page) {
+  return page.evaluate(async () => {
+    const names = (await indexedDB.databases()).map(info => info.name);
+    if (!names.includes('openmessage-pending-sends')) return [];
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      if (!db.objectStoreNames.contains('files')) return [];
+      const files = await new Promise((resolve, reject) => {
+        const req = db.transaction('files').objectStore('files').getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      return Promise.all(files.map(async file => {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let text = '';
+        bytes.forEach(byte => { text += String.fromCharCode(byte); });
+        return btoa(text);
+      }));
+    } finally {
+      db.close();
+    }
+  });
+}
+
 // Whether a message in the thread has exactly these bytes attached.
 async function hasAttachment(page, threadID, bytes) {
   const response = await page.request.get(`/api/conversations/${encodeURIComponent(threadID)}/messages?limit=200`);
@@ -642,4 +672,30 @@ test('damaged entries in the saved list do not hold up the others', async ({ pag
   expect(await savedTexts(page)).toEqual([texts[2]]);
   await goOnline(page);
   await expect.poll(() => delivered(page, threadID, texts)).toEqual([1, 1, 1]);
+});
+
+test('a photo is saved in the browser once storage that would not open recovers', async ({ page }) => {
+  const first = newPhoto();
+  const second = newPhoto();
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+    window.__repair = () => { IDBFactory.prototype.open = open; };
+  });
+  const threadID = await openThread(page);
+  await goOffline(page);
+  await page.locator('#file-input').setInputFiles({ name: 'first.png', mimeType: 'image/png', buffer: first });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(1);
+
+  // Storage opens again, so the next photo is saved and would survive a reload.
+  await page.evaluate(() => window.__repair());
+  await page.locator('#file-input').setInputFiles({ name: 'second.png', mimeType: 'image/png', buffer: second });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg img[src^="blob:"]')).toHaveCount(2);
+  await expect.poll(() => storedFiles(page)).toEqual([second.toString('base64')]);
+
+  await goOnline(page);
+  await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
+  await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
 });

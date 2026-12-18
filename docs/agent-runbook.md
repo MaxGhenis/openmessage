@@ -393,6 +393,17 @@ fix (this PR) makes v2 reads accept **either** key: unknown ids fall back to a
 carries the canonical v2 id. Prefer storing the **v2 id** for anything durable;
 the alias exists so old references keep working.
 
+`resolve_contact_routes` takes no Google thread number, alias or not. A phone
+change re-numbers Google threads (issue #177), so a stored thread number can
+name another person's thread. The tool refuses such a query and asks for a
+name or phone number. It also calls a Google route unsendable when its thread
+has no stored peer that the send check could compare with the phone, or when
+another conversation took its thread number (a `displaced:` remote ID, which
+the outbox refuses). The route then carries `not_sendable_because`.
+`send_to_conversation` and `send_media_to_conversation` refuse those
+conversations too. The web UI still sends to them through the dispatcher,
+which lets a Google conversation with no stored peer through (issue #464).
+
 Three more cutover artifacts worth knowing:
 
 - **Only the Google decoder emits `ConversationEvent` frames.** Signal and
@@ -444,9 +455,10 @@ sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite
 
 Cutover moved the message-read tools to v2. It did not stop writes to
 `messages.db`, and some readers still use it: the web UI's People view
-(`/api/people`) loads its messages there with no v2-primary gate, and
-`list_contacts` and `resolve_contact_routes` look contacts and conversations
-up there. On a v2-primary daemon:
+(`/api/people`) loads its messages there with no v2-primary gate,
+`list_contacts` looks contacts up there, and `resolve_contact_routes` turns
+names into numbers there before it finds their v2 conversations. On a
+v2-primary daemon:
 
 - **Live transports write both stores.** The Google adapter hands each event
   to v2 ingest (`teeIngress`) and then to the legacy `client.EventHandler`,
@@ -947,10 +959,11 @@ request waited forever and held the backfill guard until the process restarted.
   scheduler (legacy-primary daemons) treats a scheduled SMS the same way: any
   SendMessage error other than an auth rejection or no client (an unanswered
   request, a disconnect, a network or server error) marks it `failed`, noting
-  it may have gone out, instead of re-sending it with a new TmpID. While the
-  phone stays silent, outbox intents are held, so the dispatch loop waits on
-  the phone at most once per window (see "Every send stuck behind one that
-  never returned").
+  it may have gone out, instead of re-sending it with a new TmpID. It does the
+  same for a scheduled WhatsApp send, unless the bridge marks the error
+  `ErrSendNotDispatched`. While the phone stays silent, outbox intents are
+  held, so the dispatch loop waits on the phone at most once per window (see
+  "Every send stuck behind one that never returned").
 - **What you see.**
   - A timed-out INBOX listing shows in `google.pull_health` as
     `last_outcome: error` with `last_error` containing
@@ -1157,6 +1170,16 @@ running app:
   #140, with the same do-not-resend idempotency contract. With the app closed,
   send tools return an actionable "start the OpenMessage app" error — they
   never fall back to opening their own connections.
+- **A conversation send refuses an app that serves another store.** A
+  client pinned by `OPENMESSAGES_DATA_DIR` reads its own store while the app
+  serves another. Migrated stores derive a Google conversation's ID from its
+  thread number, so an ID read here can name another person's thread in the
+  app's store. The client also picks its read store when it starts, so an app
+  that starts or switches stores later reads the other one.
+  `send_to_conversation` and `send_media_to_conversation` compare the app's
+  `auth.data_dir` and `v2_primary` with the client's and refuse a mismatch.
+  `resolve_contact_routes` then calls no route sendable and gives the reason
+  in `send_blocked_reason`. Fix the data directory or restart the MCP server.
 - **Transcripts save through the daemon too** (`/api/transcript`), so
   `set_message_transcript` never writes the live `messages.db` from the
   client. `draft_message` and `import_messages` still write it from the

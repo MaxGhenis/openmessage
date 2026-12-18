@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTestStore creates an in-memory Store for testing.
@@ -1196,6 +1197,54 @@ func TestGetMessagesByConversationPagingWithDuplicateTimestamps(t *testing.T) {
 	}
 	if after[0].MessageID != "m3" || after[1].MessageID != "m4" {
 		t.Fatalf("after boundary = [%s %s], want [m3 m4]", after[0].MessageID, after[1].MessageID)
+	}
+}
+
+func TestRecordConfirmedSendKeepsTheStoredTimeAndStatus(t *testing.T) {
+	for _, test := range []struct {
+		name, conversationID, status string
+		timestampMS                  int64
+		keep                         bool
+	}{
+		{"a read message", "c1", "read", 900, true},
+		{"no time", "c1", "read", 0, false},
+		{"Go's zero time", "c1", "read", time.Time{}.UnixMilli(), false},
+		{"no status", "c1", "", 900, false},
+		// Signal IDs are times, so sends to two chats can have the same one.
+		{"a send to another chat", "c2", "read", 900, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newTestStore(t)
+			for _, id := range []string{"c1", "c2"} {
+				if err := store.UpsertConversation(&Conversation{ConversationID: id, Name: id, LastMessageTS: 100}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID: "signal:1", ConversationID: test.conversationID, Body: "stored", TimestampMS: test.timestampMS, Status: test.status,
+				IsFromMe: true, SourcePlatform: "signal", SourceID: "1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordConfirmedSend(&Message{
+				MessageID: "signal:1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent",
+				IsFromMe: true, SourcePlatform: "signal", SourceID: "1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wantTime, wantStatus := int64(1000), "sent"
+			if test.keep {
+				wantTime, wantStatus = test.timestampMS, test.status
+			}
+			got, err := store.GetMessageByID("signal:1")
+			if err != nil || got == nil || got.TimestampMS != wantTime || got.Status != wantStatus || got.ConversationID != "c1" || got.Body != "sent" {
+				t.Fatalf("message = %+v, %v, want %q at %d", got, err, wantStatus, wantTime)
+			}
+			conversation, err := store.GetConversation("c1")
+			if err != nil || conversation.LastMessageTS != wantTime {
+				t.Fatalf("conversation = %+v, %v, want it at %d", conversation, err, wantTime)
+			}
+		})
 	}
 }
 

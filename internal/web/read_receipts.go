@@ -498,6 +498,13 @@ func isClientChangedOrUnsupportedErr(err error) bool {
 	return errors.As(err, &opErr) && opErr.Class == bridge.FailureUnsupported
 }
 
+// signalSendNeverLeft reports whether a failed Signal send is known not to have
+// gone out. Signal's bridge wraps every failure from its daemon in a
+// CommandError, so any other error came before the daemon was asked.
+func signalSendNeverLeft(err error) bool {
+	return !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)
+}
+
 func nothingWentOut(err error) bool {
 	if err == nil {
 		return false

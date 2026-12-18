@@ -446,6 +446,7 @@ type StatusSnapshot struct {
 	Connecting  bool   `json:"connecting"`
 	Paired      bool   `json:"paired"`
 	Pairing     bool   `json:"pairing"`
+	LoggedOut   bool   `json:"logged_out,omitempty"` // ended from outside, not by Unpair
 	AccountJID  string `json:"account_jid,omitempty"`
 	PushName    string `json:"push_name,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
@@ -546,6 +547,7 @@ type Bridge struct {
 	connecting                bool
 	pairing                   bool
 	lastError                 string
+	loggedOut                 bool
 	qr                        QRSnapshot
 	avatars                   map[string]avatarCacheEntry
 	unavailableRepairRequests map[string]time.Time
@@ -1456,6 +1458,7 @@ func (b *Bridge) Unpair() error {
 	b.connected = false
 	b.connecting = false
 	b.pairing = false
+	b.loggedOut = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
 	err := b.resetClientLocked()
@@ -1477,6 +1480,7 @@ func (b *Bridge) Status() StatusSnapshot {
 		Connected:  b.connected && clientIsConnected(b.client),
 		Connecting: b.connecting,
 		Pairing:    b.pairing,
+		LoggedOut:  b.loggedOut,
 		LastError:  b.lastError,
 	}
 	if deviceStore := b.pairedDeviceStoreLocked(); deviceStore != nil {
@@ -1620,7 +1624,7 @@ func (b *Bridge) SendTextRequest(conversationID, body, replyToID, requestID stri
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
 	// An empty ID preserves the legacy GenerateMessageID call at the pre-send
 	// boundary. The v2 request path supplies its stable derived ID instead.
-	result, err := b.sendTextRequest(conversationID, body, replyToID, "", false)
+	result, err := b.sendTextRequest(conversationID, body, replyToID, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1756,7 +1760,7 @@ func (b *Bridge) SendMediaContext(ctx context.Context, conversationID string, da
 	// Both APIs share the rich core because the legacy wrapper must retain the
 	// upload metadata used to assemble its persisted db.Message. An empty ID
 	// preserves its single GenerateMessageID call at the pre-send boundary.
-	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", false)
+	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -2925,6 +2929,13 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 	case *waevents.Disconnected:
 		b.handleDisconnected("")
 	case *waevents.LoggedOut:
+		b.mu.Lock()
+		// Only the current client's logout counts. Unlinking here replaces the
+		// client, and a logout from the old one can still be on its way.
+		if source == nil || b.client == source {
+			b.loggedOut = true
+		}
+		b.mu.Unlock()
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
 	case *waevents.StreamReplaced:
 		b.handleDisconnected("stream replaced")
@@ -3022,6 +3033,7 @@ func (b *Bridge) handleDisconnected(reason string) {
 func (b *Bridge) handlePairSuccess(_ *waevents.PairSuccess) {
 	b.mu.Lock()
 	b.pairing = false
+	b.loggedOut = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
 	b.mu.Unlock()
