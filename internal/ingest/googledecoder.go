@@ -355,8 +355,9 @@ func (d *GoogleDecoder) decodeMessage(
 	replyToRemoteID := client.ExtractReplyToID(message)
 	senderName, senderNumber := client.ExtractSenderInfo(message)
 	fromMe := client.MessageIsFromMe(message)
+	status := client.MessageStatusString(message)
 
-	if googleMessageIsEmptyStub(message, body, media, reactions) {
+	if googleMessageIsEmptyStub(status, body, media, reactions) {
 		if d != nil && d.counters != nil {
 			d.counters.account(accountID).emptyStubsSkipped.Add(1)
 		}
@@ -392,6 +393,7 @@ func (d *GoogleDecoder) decodeMessage(
 			ClientRequestID:      clientRequestID,
 			Sender:               sender,
 			Direction:            direction,
+			Status:               status,
 			Body:                 body,
 			Attachments:          attachments,
 			ReplyToRemoteID:      replyToRemoteID,
@@ -532,7 +534,7 @@ func googleMessageConversationID(message *gmproto.Message) string {
 }
 
 func googleMessageIsEmptyStub(
-	message *gmproto.Message,
+	status string,
 	body string,
 	media *client.MediaInfo,
 	reactions []client.Reaction,
@@ -549,7 +551,7 @@ func googleMessageIsEmptyStub(
 		Body:      body,
 		MediaID:   mediaID,
 		Reactions: reactionMarker,
-		Status:    client.MessageStatusString(message),
+		Status:    status,
 	})
 }
 

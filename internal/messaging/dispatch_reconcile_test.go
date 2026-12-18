@@ -755,3 +755,37 @@ func drainReconcileWake(service *MessageService) {
 		}
 	}
 }
+
+func TestObserveTransportFailureTransitionsConfirmedToRejected(t *testing.T) {
+	clock := newManualClock(messagingTestTime)
+	store := openMessagingTestStore(t, clock.Now())
+	sender := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "remote-accepted-1"}}}}
+	registry := newScriptedRegistry("reconcile-failure", sender)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, clock)
+	ctx := context.Background()
+
+	sub := mustSendText(t, service, SendTextCommand{
+		CommonCommand: testCommonCommand("key-fail-after-confirm"),
+		Body:          "accepted then failed",
+	})
+	if _, err := service.DispatchDue(ctx, 1); err != nil {
+		t.Fatalf("DispatchDue: %v", err)
+	}
+	item := mustOutboxItem(t, service, sub.OutboxID)
+	if item.State != OutboxConfirmed {
+		t.Fatalf("initial state = %s, want confirmed", item.State)
+	}
+	if _, err := service.ObserveTransportFailure(ctx, TransportFailure{
+		AccountID:          item.AccountID,
+		TransportRequestID: item.TransportRequestID,
+		RemoteMessageID:    "remote-accepted-1",
+		Status:             "OUTGOING_FAILED_GENERIC",
+	}); err != nil {
+		t.Fatalf("ObserveTransportFailure: %v", err)
+	}
+	after := mustDelivery(t, service, sub.OutboxID)
+	if after.State != OutboxRejected || after.ErrorCode != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("after ObserveTransportFailure = %+v, want rejected / OUTGOING_FAILED_GENERIC", after)
+	}
+}

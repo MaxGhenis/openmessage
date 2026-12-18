@@ -972,6 +972,46 @@ func (s *MessageService) ObserveTransportEcho(
 	}
 }
 
+// ObserveTransportFailure records a terminal send failure reported
+// asynchronously on an outgoing message frame (for example Google's
+// OUTGOING_FAILED_GENERIC) so the outbox item is not left confirmed/uncertain.
+func (s *MessageService) ObserveTransportFailure(
+	ctx context.Context,
+	failure TransportFailure,
+) (EchoOutcome, error) {
+	if ctx == nil {
+		return "", fmt.Errorf("observe transport failure: context is nil")
+	}
+	if strings.TrimSpace(failure.AccountID) == "" {
+		return "", fmt.Errorf("%w: account ID is empty", ErrInvalidCommand)
+	}
+	if strings.TrimSpace(failure.TransportRequestID) == "" && strings.TrimSpace(failure.RemoteMessageID) == "" {
+		return "", fmt.Errorf("%w: transport request ID and remote message ID are empty", ErrInvalidCommand)
+	}
+	if strings.TrimSpace(failure.Status) == "" {
+		return "", fmt.Errorf("%w: failure status is empty", ErrInvalidCommand)
+	}
+
+	outcome, err := s.outbox.ReconcileFailure(ctx, sqlite.ReconcileFailureRequest{
+		AccountID:          failure.AccountID,
+		TransportRequestID: failure.TransportRequestID,
+		ResultRemoteID:     failure.RemoteMessageID,
+		Status:             failure.Status,
+	})
+	if err != nil {
+		return "", fmt.Errorf("observe transport failure: %w", err)
+	}
+	switch outcome {
+	case sqlite.ReconcileOutcomeNotFound, sqlite.ReconcileOutcomeNoop:
+		return outcome, nil
+	case sqlite.ReconcileOutcomeReconciled, sqlite.ReconcileOutcomeEnriched:
+		s.signalChange()
+		return outcome, nil
+	default:
+		return "", fmt.Errorf("observe transport failure: unexpected reconcile outcome %q", outcome)
+	}
+}
+
 // ObserveUncorrelatedEcho pairs an echo that names no transport request with
 // the send it echoes (same conversation, received right after the send went
 // out, and the same body, or for an image an attachment of the same kind and

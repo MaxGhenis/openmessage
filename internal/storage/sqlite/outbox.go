@@ -277,6 +277,15 @@ type ReconcileRequest struct {
 	ConfirmedAtMS int64
 }
 
+// ReconcileFailureRequest identifies a terminal failure reported asynchronously
+// by the transport for an outgoing message.
+type ReconcileFailureRequest struct {
+	AccountID          string
+	TransportRequestID string
+	ResultRemoteID     string
+	Status             string
+}
+
 // ReconcileOutcome describes whether a transport result changed durable
 // state. A missing correlation row and an inapplicable result are distinct so
 // callers can observe the storage decision without treating either as an
@@ -2442,6 +2451,140 @@ func (r *OutboxRepository) ReconcileConfirm(
 		return "", err
 	}
 	return outcome, nil
+}
+
+// ReconcileFailure transitions a matching outbox row to rejected when the
+// transport asynchronously reports a terminal failure status.
+func (r *OutboxRepository) ReconcileFailure(
+	ctx context.Context,
+	req ReconcileFailureRequest,
+) (ReconcileOutcome, error) {
+	if strings.TrimSpace(req.AccountID) == "" {
+		return "", fmt.Errorf("reconcile transport failure: account ID is empty")
+	}
+	if strings.TrimSpace(req.TransportRequestID) == "" && strings.TrimSpace(req.ResultRemoteID) == "" {
+		return "", fmt.Errorf("reconcile transport failure: transport request ID and remote ID are empty")
+	}
+	if strings.TrimSpace(req.Status) == "" {
+		return "", fmt.Errorf("reconcile transport failure: status is empty")
+	}
+
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("reconcile transport failure: begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		outboxID                string
+		state                   OutboxState
+		localMessageID          sql.NullString
+		persistedResultRemoteID sql.NullString
+		localRemoteMessageID    sql.NullString
+	)
+	if strings.TrimSpace(req.TransportRequestID) != "" {
+		err = tx.QueryRowContext(ctx, `
+			SELECT
+				o.outbox_id,
+				o.state,
+				o.local_message_id,
+				o.result_remote_id,
+				m.remote_message_id
+			FROM outbox AS o
+			LEFT JOIN messages AS m ON m.message_id = o.local_message_id
+			WHERE o.account_id = ? AND o.transport_request_id = ?
+		`, req.AccountID, req.TransportRequestID).Scan(
+			&outboxID,
+			&state,
+			&localMessageID,
+			&persistedResultRemoteID,
+			&localRemoteMessageID,
+		)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT
+				o.outbox_id,
+				o.state,
+				o.local_message_id,
+				o.result_remote_id,
+				m.remote_message_id
+			FROM outbox AS o
+			LEFT JOIN messages AS m ON m.message_id = o.local_message_id
+			WHERE o.account_id = ? AND o.result_remote_id = ?
+			ORDER BY o.updated_at_ms DESC, o.outbox_id DESC
+			LIMIT 1
+		`, req.AccountID, req.ResultRemoteID).Scan(
+			&outboxID,
+			&state,
+			&localMessageID,
+			&persistedResultRemoteID,
+			&localRemoteMessageID,
+		)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReconcileOutcomeNotFound, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reconcile transport failure: query outbox: %w", err)
+	}
+
+	switch state {
+	case OutboxDispatching:
+		// Active lease owner owns the dispatching row; do not steal its lease.
+		return ReconcileOutcomeNoop, nil
+	case OutboxUncertain, OutboxConfirmed, OutboxStoreFailed:
+		nowMS, err := r.nowMS("reconcile transport failure")
+		if err != nil {
+			return "", err
+		}
+		resultRemoteID := persistedResultRemoteID
+		if strings.TrimSpace(req.ResultRemoteID) != "" &&
+			(!resultRemoteID.Valid || resultRemoteID.String == "" || resultRemoteID.String == req.TransportRequestID) {
+			resultRemoteID = sql.NullString{String: req.ResultRemoteID, Valid: true}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET state = ?,
+				result_remote_id = ?,
+				error_class = ?,
+				error_code = ?,
+				error_detail = ?,
+				next_attempt_at_ms = NULL,
+				lease_owner = NULL,
+				lease_token = NULL,
+				lease_expires_at_ms = NULL,
+				transport_called_at_ms = NULL,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+		`, OutboxRejected, resultRemoteID, "transport_failure", req.Status, req.Status, nowMS, outboxID); err != nil {
+			return "", fmt.Errorf("reconcile transport failure: update outbox %q: %w", outboxID, err)
+		}
+		if strings.TrimSpace(req.ResultRemoteID) != "" &&
+			strings.TrimSpace(req.TransportRequestID) != "" &&
+			localMessageID.Valid &&
+			localRemoteMessageID.Valid &&
+			localRemoteMessageID.String == req.TransportRequestID &&
+			req.ResultRemoteID != req.TransportRequestID {
+			if err := r.repointLocalMessage(
+				ctx,
+				tx,
+				req.AccountID,
+				localMessageID.String,
+				req.TransportRequestID,
+				req.ResultRemoteID,
+			); err != nil {
+				return "", fmt.Errorf("reconcile transport failure repoint %q: %w", outboxID, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("reconcile transport failure: commit: %w", err)
+		}
+		return ReconcileOutcomeReconciled, nil
+	case OutboxRejected, OutboxCanceled:
+		return ReconcileOutcomeNoop, nil
+	default:
+		return ReconcileOutcomeNoop, nil
+	}
 }
 
 // commitReconcile commits a reconcile that changed durable state. NotFound and

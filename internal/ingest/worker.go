@@ -32,6 +32,12 @@ type UncorrelatedEchoObserver interface {
 	ObserveUncorrelatedEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
 }
 
+// TransportFailureObserver is an optional EchoObserver capability: it records
+// a terminal failure reported asynchronously on an outgoing message frame.
+type TransportFailureObserver interface {
+	ObserveTransportFailure(context.Context, messaging.TransportFailure) (messaging.EchoOutcome, error)
+}
+
 // DecoderRegistration binds a durable codec to both its pure decoder and the
 // platform needed for shared key derivation.
 //
@@ -2027,6 +2033,33 @@ func (w *Worker) messageProjection(
 
 	observeEcho := func() error {
 		if !routeEcho || direction != sqlite.MessageDirectionOutgoing {
+			return nil
+		}
+		if bridge.IsFailedSendStatus(event.Status) {
+			if observer, ok := w.echoes.(TransportFailureObserver); ok {
+				outcome, err := observer.ObserveTransportFailure(ctx, messaging.TransportFailure{
+					AccountID:          accountID,
+					TransportRequestID: event.ClientRequestID,
+					RemoteMessageID:    remoteMessageID,
+					Status:             event.Status,
+				})
+				switch {
+				case err != nil:
+					w.counters.account(accountID).echoErrors.Add(1)
+					w.logger.Warn().
+						Str("account_id", accountID).
+						Str("transport_request_id", event.ClientRequestID).
+						Str("remote_message_id", remoteMessageID).
+						Err(err).
+						Msg("ingest: transport failure reconcile failed; projecting anyway")
+				case outcome == messaging.EchoReconciled || outcome == messaging.EchoEnriched:
+					w.counters.account(accountID).echoReconciled.Add(1)
+				case outcome == messaging.EchoNotFound:
+					w.counters.account(accountID).echoNotFound.Add(1)
+				case outcome == messaging.EchoNoop:
+					w.counters.account(accountID).echoNoop.Add(1)
+				}
+			}
 			return nil
 		}
 		if strings.TrimSpace(event.ClientRequestID) == "" {

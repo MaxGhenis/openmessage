@@ -508,6 +508,24 @@ func TestGoogleAttachmentRemoteRefRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGoogleDecoderPopulatesMessageStatus(t *testing.T) {
+	message := &gmproto.Message{
+		MessageID:      "failed-msg-1",
+		ConversationID: "conversation-1",
+		TmpID:          "wire-tmp-1",
+		Timestamp:      1_700_000_000_000_000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC},
+		MessageInfo:    textInfo("did not send"),
+	}
+	events := decodeGoogleMessage(t, ingest.NewGoogleDecoder(nil), "account-1", message, false)
+	if len(events) != 1 || events[0].Message == nil {
+		t.Fatalf("events = %+v, want 1 message event", events)
+	}
+	if got := events[0].Message.Status; got != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("MessageEvent.Status = %q, want OUTGOING_FAILED_GENERIC", got)
+	}
+}
+
 func decodeGoogleMessage(
 	t *testing.T,
 	decoder *ingest.GoogleDecoder,

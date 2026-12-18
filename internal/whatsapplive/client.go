@@ -1683,7 +1683,7 @@ func (b *Bridge) sendTextRequest(conversationID, body, replyToID string, request
 	})
 	if err != nil {
 		b.reportConnectionError(err)
-		return sendTextResult{}, fmt.Errorf("send WhatsApp message: %w", err)
+		return sendTextResult{}, wrapSendDispatchedError(requestID, fmt.Errorf("send WhatsApp message: %w", err))
 	}
 
 	acceptedAt := time.Now()
@@ -1890,7 +1890,7 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 	})
 	if err != nil {
 		b.reportConnectionError(err)
-		return sendMediaResult{}, fmt.Errorf("send WhatsApp media: %w", err)
+		return sendMediaResult{}, wrapSendDispatchedError(requestID, fmt.Errorf("send WhatsApp media: %w", err))
 	}
 
 	acceptedAt := time.Now()
@@ -1936,6 +1936,35 @@ func (e sendNotDispatchedError) Unwrap() error { return e.cause }
 
 func (e sendNotDispatchedError) Is(target error) bool {
 	return target == ErrSendNotDispatched
+}
+
+type sendDispatchedError struct {
+	messageID string
+	cause     error
+}
+
+func wrapSendDispatchedError(requestID watypes.MessageID, cause error) error {
+	if cause == nil || requestID == "" {
+		return cause
+	}
+	return sendDispatchedError{
+		messageID: "whatsapp:" + string(requestID),
+		cause:     cause,
+	}
+}
+
+func (e sendDispatchedError) Error() string { return e.cause.Error() }
+
+func (e sendDispatchedError) Unwrap() error { return e.cause }
+
+// DispatchedMessageID returns the local message ID ("whatsapp:<requestID>")
+// when err came from a WhatsApp send that was already dispatched on the wire.
+func DispatchedMessageID(err error) string {
+	var dispatched sendDispatchedError
+	if errors.As(err, &dispatched) {
+		return dispatched.messageID
+	}
+	return ""
 }
 
 type preDispatchCancelError struct {

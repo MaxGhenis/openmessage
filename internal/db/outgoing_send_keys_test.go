@@ -228,6 +228,7 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 		OutgoingSendStatusSending:          true,
 		OutgoingSendStatusFailed:           true,
 		OutgoingSendStatusSent:             false,
+		OutgoingSendStatusDelivered:        false,
 		OutgoingSendStatusLocalStoreFailed: false,
 	} {
 		key := "tmp_" + status
@@ -263,5 +264,133 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 		if ok, err := store.ReclaimOutgoingSendKey(key, ahead); err != nil || ok {
 			t.Fatalf("%s: one decision repeated two sends (%v, %v)", status, ok, err)
 		}
+	}
+}
+
+func TestOutgoingSendKeysDeliveryAndFailureLifecycle(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Google send accepted as OUTGOING_SENDING stays "sent" (not delivered),
+	//    then transitions to "delivered" on OUTGOING_DELIVERED or "failed" on OUTGOING_FAILED_GENERIC.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_ok", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias("wire-g-ok", "tmp_g_ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_g_ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1000,
+	}, "wire-g-ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_g_ok", "tmp_g_ok", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.Status != OutgoingSendStatusSent {
+		t.Fatalf("after OUTGOING_SENDING: %+v, %v; want sent", got, err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "g-canon-ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_SENT", TimestampMS: 1050,
+	}, "wire-g-ok", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.MessageID != "g-canon-ok" || got.Status != OutgoingSendStatusSent {
+		t.Fatalf("after OUTGOING_SENT: %+v, %v; want g-canon-ok / sent", got, err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "g-canon-ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1100,
+	}, "wire-g-ok", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.MessageID != "g-canon-ok" || got.Status != OutgoingSendStatusDelivered {
+		t.Fatalf("after OUTGOING_DELIVERED: %+v, %v; want g-canon-ok / delivered", got, err)
+	}
+
+	// 2. Google accepted photo that later reports OUTGOING_FAILED_GENERIC transitions to failed.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_photo", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias("wire-g-photo", "tmp_g_photo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_g_photo", ConversationID: "c1", MediaID: "m1", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2000,
+	}, "wire-g-photo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_g_photo", "tmp_g_photo", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "g-canon-photo", ConversationID: "c1", MediaID: "m1", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 2100,
+	}, "wire-g-photo", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_photo"); err != nil || got.MessageID != "g-canon-photo" || got.Status != OutgoingSendStatusFailed {
+		t.Fatalf("after OUTGOING_FAILED_GENERIC: %+v, %v; want g-canon-photo / failed", got, err)
+	}
+
+	// 3. Timed-out Google send stored as failed resolves when exact echo delivers later.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_timeout", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias("wire-g-timeout", "tmp_g_timeout"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_g_timeout", "tmp_g_timeout", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "g-canon-timeout", ConversationID: "c1", Body: "timed out but delivered", IsFromMe: true, Status: "OUTGOING_COMPLETE", TimestampMS: 3100,
+	}, "wire-g-timeout", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_timeout"); err != nil || got.MessageID != "g-canon-timeout" || got.Status != OutgoingSendStatusDelivered {
+		t.Fatalf("after late OUTGOING_COMPLETE: %+v, %v; want g-canon-timeout / delivered", got, err)
+	}
+
+	// 4. Provisional alias must NOT be resolved by CompleteOutgoingSendKey (exact only).
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_prov", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, created_at, matched_at)
+		VALUES ('wire-g-prov', 'tmp_g_prov', 'g-canon-prov', 'c1', 'provisional', 1000, 1001)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_g_prov", "tmp_g_prov", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_g_prov"); err != nil || got.MessageID != "tmp_g_prov" || got.Status != OutgoingSendStatusFailed {
+		t.Fatalf("provisional alias leaked into send key: %+v, %v; want tmp_g_prov / failed", got, err)
+	}
+
+	// 5. WhatsApp failed claim with preserved transport ID promotes on echo/receipt.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_wa_err", "whatsapp:123@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_wa_err", "whatsapp:WA_ID_1", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "whatsapp:WA_ID_1", ConversationID: "whatsapp:123@s.whatsapp.net", Body: "hi", IsFromMe: true, Status: "sent", TimestampMS: 4000, SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_wa_err"); err != nil || got.Status != OutgoingSendStatusSent {
+		t.Fatalf("after WhatsApp sent echo: %+v, %v; want sent", got, err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "whatsapp:WA_ID_1", ConversationID: "whatsapp:123@s.whatsapp.net", Body: "hi", IsFromMe: true, Status: "delivered", TimestampMS: 4000, SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetOutgoingSendKey("tmp_wa_err"); err != nil || got.Status != OutgoingSendStatusDelivered {
+		t.Fatalf("after WhatsApp delivered receipt: %+v, %v; want delivered", got, err)
 	}
 }

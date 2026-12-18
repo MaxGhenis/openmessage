@@ -122,6 +122,15 @@ type TransportEcho struct {
 	RemoteMessageID    string
 }
 
+// TransportFailure reports an outgoing message frame whose transport status is
+// a terminal send failure (for example Google's OUTGOING_FAILED_GENERIC).
+type TransportFailure struct {
+	AccountID          string
+	TransportRequestID string
+	RemoteMessageID    string
+	Status             string
+}
+
 // UncorrelatedEcho is an outgoing message frame that names no transport
 // request, such as a Google echo whose TmpID is empty. SeenAt is when this
 // machine received the frame.

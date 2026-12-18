@@ -678,13 +678,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	}
 	// failIdempotentSend records a WhatsApp or Signal send that failed. If nothing
 	// went out, it gives the key back, so a retry sends the message. If it may have
-	// gone out, the key stays taken until the person asks to send it again.
-	failIdempotentSend := func(key string, nothingSent bool) {
+	// gone out, the key stays taken until the person asks to send it again, and
+	// preserves any dispatched transport message ID so a later echo/receipt can
+	// still confirm delivery.
+	failIdempotentSend := func(key string, nothingSent bool, messageID string) {
 		if nothingSent {
 			releaseIdempotentSend(key)
 			return
 		}
-		completeIdempotentSend(key, "", db.OutgoingSendStatusFailed)
+		completeIdempotentSend(key, messageID, db.OutgoingSendStatusFailed)
 	}
 	writeLocalStoreFailedSend := func(w http.ResponseWriter, messageID string, err error) {
 		w.Header().Set("Content-Type", "application/json")
@@ -813,7 +815,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err), "")
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -859,7 +861,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				failIdempotentSend(idempotencyKey, nothingWentOut(err))
+				failIdempotentSend(idempotencyKey, nothingWentOut(err), whatsapplive.DispatchedMessageID(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1934,7 +1936,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				failIdempotentSend(idempotencyKey, nothingWentOut(err))
+				failIdempotentSend(idempotencyKey, nothingWentOut(err), whatsapplive.DispatchedMessageID(err))
 				httpError(w, err.Error(), 502)
 				return
 			}
@@ -1964,7 +1966,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeLocalStoreFailedSend(w, messageID, err)
 				return
 			case err != nil:
-				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err))
+				failIdempotentSend(idempotencyKey, signalSendNeverLeft(err), "")
 				httpError(w, err.Error(), 502)
 				return
 			}

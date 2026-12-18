@@ -31,6 +31,38 @@ func TestDeriveWebMessageIDPreservesMediaDerivationBytes(t *testing.T) {
 	assertWhatsAppWebMessageID(t, want)
 }
 
+func TestSendErrorPreservesDispatchedMessageID(t *testing.T) {
+	bridge := connectedMediaTestBridge()
+
+	originalSend := sendTextMessage
+	originalIsConnected := clientIsConnected
+	defer func() {
+		sendTextMessage = originalSend
+		clientIsConnected = originalIsConnected
+	}()
+	clientIsConnected = func(*whatsmeow.Client) bool { return true }
+
+	var seenID watypes.MessageID
+	sendTextMessage = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		seenID = extra[0].ID
+		return whatsmeow.SendResponse{}, errors.New("timed out waiting for ack")
+	}
+
+	_, err := bridge.SendText("whatsapp:15550001111@s.whatsapp.net", "hello", "")
+	if err == nil {
+		t.Fatal("expected error from SendText")
+	}
+	if errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("dispatched send error should not be ErrSendNotDispatched: %v", err)
+	}
+	if got := DispatchedMessageID(err); got == "" || got != "whatsapp:"+string(seenID) {
+		t.Fatalf("DispatchedMessageID(err) = %q, want %q", got, "whatsapp:"+string(seenID))
+	}
+	if got := DispatchedMessageID(markSendNotDispatched(errors.New("pre-dispatch"), true)); got != "" {
+		t.Fatalf("DispatchedMessageID(pre-dispatch) = %q, want empty", got)
+	}
+}
+
 func TestErrMediaNotDispatchedAliasesErrSendNotDispatched(t *testing.T) {
 	if ErrMediaNotDispatched != ErrSendNotDispatched {
 		t.Fatal("ErrMediaNotDispatched must preserve identity with ErrSendNotDispatched")

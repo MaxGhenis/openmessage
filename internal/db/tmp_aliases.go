@@ -772,6 +772,14 @@ func migrateMessageReferencesTx(tx *sql.Tx, oldID, newID string) error {
 	if _, err := tx.Exec(`UPDATE messages SET reply_to_id = ? WHERE reply_to_id = ?`, newID, oldID); err != nil {
 		return err
 	}
+	var storedStatus string
+	if qerr := tx.QueryRow(`SELECT status FROM messages WHERE message_id = ?`, newID).Scan(&storedStatus); qerr == nil {
+		if err := syncOutgoingSendKeyStatusTx(tx, newID, storedStatus, time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	} else if !errors.Is(qerr, sql.ErrNoRows) {
+		return qerr
+	}
 	return nil
 }
 
@@ -2467,11 +2475,11 @@ func isCanonicalLinkedToHistoricalTmpTx(tx *sql.Tx, cand tmpCandidate, canon tmp
 			SELECT 1
 			FROM outgoing_send_keys
 			WHERE conversation_id = ?
-				AND status = ?
+				AND status IN (?, ?)
 				AND idempotency_key = ?
 				AND message_id = ?
 		)
-	`, cand.ConversationID, OutgoingSendStatusSent, cand.MessageID, canon.MessageID).Scan(&linked)
+	`, cand.ConversationID, OutgoingSendStatusSent, OutgoingSendStatusDelivered, cand.MessageID, canon.MessageID).Scan(&linked)
 	return linked, err
 }
 
@@ -2492,11 +2500,11 @@ func isHistoricalPlaceholderCorroboratedTx(tx *sql.Tx, cand tmpCandidate, canon 
 			SELECT 1
 			FROM outgoing_send_keys
 			WHERE conversation_id = ?
-				AND status = ?
+				AND status IN (?, ?)
 				AND (idempotency_key = ? OR message_id = ?)
 				AND ? BETWEEN (created_at - ?) AND (MAX(created_at, updated_at) + ?)
 		)
-	`, cand.ConversationID, OutgoingSendStatusSent, cand.MessageID, cand.MessageID,
+	`, cand.ConversationID, OutgoingSendStatusSent, OutgoingSendStatusDelivered, cand.MessageID, cand.MessageID,
 		canon.TimestampMS, tmpEchoLookbackMS, tmpEchoLookaheadMS).Scan(&keyMatched); err != nil {
 		return "", false, err
 	}

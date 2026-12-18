@@ -1469,8 +1469,17 @@ func TestTmpAliasRound3Fixes(t *testing.T) {
 	if err := store.CompleteOutgoingSendKey("key-r3-fail", "tmp_r3_key_race", OutgoingSendStatusFailed); err != nil {
 		t.Fatal(err)
 	}
-	if gotFail, err := store.GetOutgoingSendKey("key-r3-fail"); err != nil || gotFail == nil || gotFail.MessageID != "tmp_r3_key_race" {
-		t.Fatalf("CompleteOutgoingSendKey failed status = (%+v, %v), want tmp_r3_key_race", gotFail, err)
+	if gotFail, err := store.GetOutgoingSendKey("key-r3-fail"); err != nil || gotFail == nil || gotFail.MessageID != "canon-r3-key-race" || gotFail.Status != OutgoingSendStatusDelivered {
+		t.Fatalf("CompleteOutgoingSendKey failed status with delivered exact alias = (%+v, %v), want canon-r3-key-race / delivered", gotFail, err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("key-r3-fail-unmatched", "conv-r3-race"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("key-r3-fail-unmatched", "tmp_r3_unmatched", OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if gotUnmatched, err := store.GetOutgoingSendKey("key-r3-fail-unmatched"); err != nil || gotUnmatched == nil || gotUnmatched.MessageID != "tmp_r3_unmatched" || gotUnmatched.Status != OutgoingSendStatusFailed {
+		t.Fatalf("CompleteOutgoingSendKey failed status without echo = (%+v, %v), want tmp_r3_unmatched / failed", gotUnmatched, err)
 	}
 	if err := store.CreateScheduledMessage(&ScheduledMessage{
 		ID: "sched-r3-race", ConversationID: "conv-r3-race", Body: "race", SendAt: 99_000, Status: ScheduleStatusSending, CreatedAt: 1000,
