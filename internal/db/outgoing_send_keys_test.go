@@ -228,7 +228,6 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 		OutgoingSendStatusSending:          true,
 		OutgoingSendStatusFailed:           true,
 		OutgoingSendStatusSent:             false,
-		OutgoingSendStatusDelivered:        false,
 		OutgoingSendStatusLocalStoreFailed: false,
 	} {
 		key := "tmp_" + status
@@ -267,111 +266,13 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 	}
 }
 
-func TestOutgoingSendKeysDeliveryAndFailureLifecycle(t *testing.T) {
+func TestCompleteOutgoingSendKeyIgnoresProvisionalAlias(t *testing.T) {
 	store, err := New(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
-	// 1. Google send accepted as OUTGOING_SENDING stays "sent" (not delivered),
-	//    then transitions to "delivered" on OUTGOING_DELIVERED or "failed" on OUTGOING_FAILED_GENERIC.
-	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_ok", "c1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RegisterOutgoingTmpAlias("wire-g-ok", "tmp_g_ok"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
-		MessageID: "tmp_g_ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1000,
-	}, "wire-g-ok", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_g_ok", "tmp_g_ok", OutgoingSendStatusSent); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.Status != OutgoingSendStatusSent {
-		t.Fatalf("after OUTGOING_SENDING: %+v, %v; want sent", got, err)
-	}
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "g-canon-ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_SENT", TimestampMS: 1050,
-	}, "wire-g-ok", false); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.MessageID != "g-canon-ok" || got.Status != OutgoingSendStatusSent {
-		t.Fatalf("after OUTGOING_SENT: %+v, %v; want g-canon-ok / sent", got, err)
-	}
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "g-canon-ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1100,
-	}, "wire-g-ok", false); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.MessageID != "g-canon-ok" || got.Status != OutgoingSendStatusDelivered {
-		t.Fatalf("after OUTGOING_DELIVERED: %+v, %v; want g-canon-ok / delivered", got, err)
-	}
-	// Delivery is final: a stale OUTGOING_FAILED_GENERIC must NOT override delivered.
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "g-canon-ok", ConversationID: "c1", Body: "hello", IsFromMe: true, Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 1150,
-	}, "", false); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_ok"); err != nil || got.Status != OutgoingSendStatusDelivered {
-		t.Fatalf("stale OUTGOING_FAILED_GENERIC overrode delivered: %+v, %v; want delivered", got, err)
-	}
-
-	// 2. Google accepted photo that later reports OUTGOING_FAILED_GENERIC transitions to failed.
-	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_photo", "c1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RegisterOutgoingTmpAlias("wire-g-photo", "tmp_g_photo"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
-		MessageID: "tmp_g_photo", ConversationID: "c1", MediaID: "m1", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2000,
-	}, "wire-g-photo", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_g_photo", "tmp_g_photo", OutgoingSendStatusSent); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "g-canon-photo", ConversationID: "c1", MediaID: "m1", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 2100,
-	}, "wire-g-photo", false); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_photo"); err != nil || got.MessageID != "g-canon-photo" || got.Status != OutgoingSendStatusFailed {
-		t.Fatalf("after OUTGOING_FAILED_GENERIC: %+v, %v; want g-canon-photo / failed", got, err)
-	}
-	// Stale OUTGOING_SENT must NOT clear a real failure.
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "g-canon-photo", ConversationID: "c1", MediaID: "m1", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_SENT", TimestampMS: 2150,
-	}, "", false); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_photo"); err != nil || got.Status != OutgoingSendStatusFailed {
-		t.Fatalf("stale OUTGOING_SENT cleared failure: %+v, %v; want failed", got, err)
-	}
-
-	// 3. Timed-out Google send stored as failed resolves when exact echo delivers later.
-	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_timeout", "c1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RegisterOutgoingTmpAlias("wire-g-timeout", "tmp_g_timeout"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_g_timeout", "tmp_g_timeout", OutgoingSendStatusFailed); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
-		MessageID: "g-canon-timeout", ConversationID: "c1", Body: "timed out but delivered", IsFromMe: true, Status: "OUTGOING_COMPLETE", TimestampMS: 3100,
-	}, "wire-g-timeout", false); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_g_timeout"); err != nil || got.MessageID != "g-canon-timeout" || got.Status != OutgoingSendStatusDelivered {
-		t.Fatalf("after late OUTGOING_COMPLETE: %+v, %v; want g-canon-timeout / delivered", got, err)
-	}
-
-	// 4. Provisional alias must NOT be resolved by CompleteOutgoingSendKey (exact only).
 	if _, _, err := store.ClaimOutgoingSendKey("tmp_g_prov", "c1"); err != nil {
 		t.Fatal(err)
 	}
@@ -386,57 +287,5 @@ func TestOutgoingSendKeysDeliveryAndFailureLifecycle(t *testing.T) {
 	}
 	if got, err := store.GetOutgoingSendKey("tmp_g_prov"); err != nil || got.MessageID != "tmp_g_prov" || got.Status != OutgoingSendStatusFailed {
 		t.Fatalf("provisional alias leaked into send key: %+v, %v; want tmp_g_prov / failed", got, err)
-	}
-
-	// 5. WhatsApp failed claim with preserved transport ID promotes on echo/receipt.
-	if _, _, err := store.ClaimOutgoingSendKey("tmp_wa_err", "whatsapp:123@s.whatsapp.net"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_wa_err", "whatsapp:WA_ID_1", OutgoingSendStatusFailed); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertMessage(&Message{
-		MessageID: "whatsapp:WA_ID_1", ConversationID: "whatsapp:123@s.whatsapp.net", Body: "hi", IsFromMe: true, Status: "sent", TimestampMS: 4000, SourcePlatform: "whatsapp",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_wa_err"); err != nil || got.Status != OutgoingSendStatusFailed {
-		t.Fatalf("after WhatsApp sent echo: %+v, %v; want failed (sent never overrides failure)", got, err)
-	}
-	if err := store.UpsertMessage(&Message{
-		MessageID: "whatsapp:WA_ID_1", ConversationID: "whatsapp:123@s.whatsapp.net", Body: "hi", IsFromMe: true, Status: "delivered", TimestampMS: 4000, SourcePlatform: "whatsapp",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_wa_err"); err != nil || got.Status != OutgoingSendStatusDelivered {
-		t.Fatalf("after WhatsApp delivered receipt: %+v, %v; want delivered", got, err)
-	}
-
-	// 6. Reclaim clears message_id so a replayed failure for the old attempt cannot fail the new live send.
-	if _, _, err := store.ClaimOutgoingSendKey("tmp_reclaim_clear", "c1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompleteOutgoingSendKey("tmp_reclaim_clear", "old-msg-id", OutgoingSendStatusFailed); err != nil {
-		t.Fatal(err)
-	}
-	prev, err := store.GetOutgoingSendKey("tmp_reclaim_clear")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ok, err := store.ReclaimOutgoingSendKey("tmp_reclaim_clear", prev.UpdatedAtMS)
-	if err != nil || !ok {
-		t.Fatalf("ReclaimOutgoingSendKey = %v, %v; want true", ok, err)
-	}
-	reclaimed, err := store.GetOutgoingSendKey("tmp_reclaim_clear")
-	if err != nil || reclaimed.MessageID != "" || reclaimed.Status != OutgoingSendStatusSending {
-		t.Fatalf("after reclaim = %+v, %v; want empty message_id / sending", reclaimed, err)
-	}
-	if err := store.UpsertMessage(&Message{
-		MessageID: "old-msg-id", ConversationID: "c1", Body: "old", IsFromMe: true, Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 5000,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.GetOutgoingSendKey("tmp_reclaim_clear"); err != nil || got.Status != OutgoingSendStatusSending {
-		t.Fatalf("replayed failure for old-msg-id failed live send: %+v, %v; want sending", got, err)
 	}
 }

@@ -173,38 +173,3 @@ func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 		t.Fatalf("round trip = %+v, want %+v", got, want)
 	}
 }
-
-func TestResolveSendAttemptTransitionTable(t *testing.T) {
-	cases := []struct {
-		cur, inc string
-		want     string
-		changed  bool
-	}{
-		// Delivery is final: neither failed nor sent can override delivered.
-		{SendAttemptDelivered, SendAttemptFailed, SendAttemptDelivered, false},
-		{SendAttemptDelivered, SendAttemptSent, SendAttemptDelivered, false},
-		{SendAttemptDelivered, SendAttemptSending, SendAttemptDelivered, false},
-		{SendAttemptDelivered, SendAttemptDelivered, SendAttemptDelivered, false},
-		// Failure overrides sending, sent, and local_store_failed; never delivered.
-		{SendAttemptSending, SendAttemptFailed, SendAttemptFailed, true},
-		{SendAttemptSent, SendAttemptFailed, SendAttemptFailed, true},
-		{"local_store_failed", SendAttemptFailed, SendAttemptFailed, true},
-		{SendAttemptFailed, SendAttemptFailed, SendAttemptFailed, false},
-		// Sent advances sending -> sent, never overrides failed or delivered, and never moves back to sending.
-		{SendAttemptSending, SendAttemptSent, SendAttemptSent, true},
-		{SendAttemptSent, SendAttemptSending, SendAttemptSent, false},
-		{SendAttemptFailed, SendAttemptSent, SendAttemptFailed, false},
-		// Delivery overrides failed, sent, sending, and local_store_failed.
-		{SendAttemptFailed, SendAttemptDelivered, SendAttemptDelivered, true},
-		{SendAttemptSent, SendAttemptDelivered, SendAttemptDelivered, true},
-		{SendAttemptSending, SendAttemptDelivered, SendAttemptDelivered, true},
-		{"local_store_failed", SendAttemptDelivered, SendAttemptDelivered, true},
-	}
-	for _, tc := range cases {
-		got, changed := ResolveSendAttemptTransition(tc.cur, tc.inc)
-		if got != tc.want || changed != tc.changed {
-			t.Errorf("ResolveSendAttemptTransition(%q, %q) = (%q, %v), want (%q, %v)",
-				tc.cur, tc.inc, got, changed, tc.want, tc.changed)
-		}
-	}
-}

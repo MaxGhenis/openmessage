@@ -679,8 +679,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	// failIdempotentSend records a WhatsApp or Signal send that failed. If nothing
 	// went out, it gives the key back, so a retry sends the message. If it may have
 	// gone out, the key stays taken until the person asks to send it again, and
-	// preserves any dispatched transport message ID so a later echo/receipt can
-	// still confirm delivery.
+	// keeps any dispatched transport message ID on the claim.
 	failIdempotentSend := func(key string, nothingSent bool, messageID string) {
 		if nothingSent {
 			releaseIdempotentSend(key)

@@ -603,9 +603,6 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 			if _, err := tx.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, ownerWireID); err != nil {
 				return "", false, err
 			}
-			if _, err := tx.Exec(`UPDATE outgoing_send_keys SET message_id = '' WHERE message_id = ? AND idempotency_key != ?`, canonicalID, effectiveLocalID); err != nil {
-				return "", false, err
-			}
 		} else {
 			if err := clearAliasClaimTx(tx, ownerWireID); err != nil {
 				return "", false, err
@@ -774,14 +771,6 @@ func migrateMessageReferencesTx(tx *sql.Tx, oldID, newID string) error {
 	}
 	if _, err := tx.Exec(`UPDATE messages SET reply_to_id = ? WHERE reply_to_id = ?`, newID, oldID); err != nil {
 		return err
-	}
-	var storedStatus string
-	if qerr := tx.QueryRow(`SELECT status FROM messages WHERE message_id = ?`, newID).Scan(&storedStatus); qerr == nil {
-		if err := syncOutgoingSendKeyStatusTx(tx, newID, storedStatus, time.Now().UnixMilli()); err != nil {
-			return err
-		}
-	} else if !errors.Is(qerr, sql.ErrNoRows) {
-		return qerr
 	}
 	return nil
 }
@@ -1077,11 +1066,6 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			if !aliasMatched && len(deletedIDs) == 0 && claimed {
 				res.RecordedEarlyAlias = true
 			}
-			if claimed {
-				if serr := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, nowMS); serr != nil {
-					return nil, serr
-				}
-			}
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -1124,11 +1108,6 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			res.DeletedPlaceholderIDs = deletedIDs
 			res.MatchedAlias = aliasMatched && claimed
 			res.RestoredPlaceholderID = restoredID
-			if claimed {
-				if serr := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, nowMS); serr != nil {
-					return nil, serr
-				}
-			}
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -1161,9 +1140,6 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 				res.MatchedFallback = true
 				res.DeletedPlaceholderIDs = []string{deletedID}
 			}
-		}
-		if serr := syncOutgoingSendKeyStatusTx(tx, m.MessageID, m.Status, nowMS); serr != nil {
-			return nil, serr
 		}
 	}
 
@@ -2491,11 +2467,11 @@ func isCanonicalLinkedToHistoricalTmpTx(tx *sql.Tx, cand tmpCandidate, canon tmp
 			SELECT 1
 			FROM outgoing_send_keys
 			WHERE conversation_id = ?
-				AND status IN (?, ?)
+				AND status = ?
 				AND idempotency_key = ?
 				AND message_id = ?
 		)
-	`, cand.ConversationID, OutgoingSendStatusSent, OutgoingSendStatusDelivered, cand.MessageID, canon.MessageID).Scan(&linked)
+	`, cand.ConversationID, OutgoingSendStatusSent, cand.MessageID, canon.MessageID).Scan(&linked)
 	return linked, err
 }
 
@@ -2516,11 +2492,11 @@ func isHistoricalPlaceholderCorroboratedTx(tx *sql.Tx, cand tmpCandidate, canon 
 			SELECT 1
 			FROM outgoing_send_keys
 			WHERE conversation_id = ?
-				AND status IN (?, ?)
+				AND status = ?
 				AND (idempotency_key = ? OR message_id = ?)
 				AND ? BETWEEN (created_at - ?) AND (MAX(created_at, updated_at) + ?)
 		)
-	`, cand.ConversationID, OutgoingSendStatusSent, OutgoingSendStatusDelivered, cand.MessageID, cand.MessageID,
+	`, cand.ConversationID, OutgoingSendStatusSent, cand.MessageID, cand.MessageID,
 		canon.TimestampMS, tmpEchoLookbackMS, tmpEchoLookaheadMS).Scan(&keyMatched); err != nil {
 		return "", false, err
 	}
