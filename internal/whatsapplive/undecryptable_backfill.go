@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	watypes "go.mau.fi/whatsmeow/types"
 	waevents "go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 )
@@ -658,7 +659,13 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 			if !evt.Info.IsFromMe && !evt.Info.Sender.IsEmpty() {
 				anchorInfo.Sender = evt.Info.Sender.ToNonAD()
 			}
-			if _, err := sendPeerMessage(cli, ctx, cli.BuildHistorySyncRequest(anchorInfo, count)); err != nil {
+			req := cli.BuildHistorySyncRequest(anchorInfo, count)
+			if hsReq := req.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest(); hsReq != nil {
+				// Current WhatsApp primary devices treat OldestMsgTimestampMS as Unix
+				// milliseconds; whatsmeow's BuildHistorySyncRequest sets seconds.
+				hsReq.OldestMsgTimestampMS = proto.Int64(evt.Info.Timestamp.UnixMilli())
+			}
+			if _, err := sendPeerMessage(cli, ctx, req); err != nil {
 				lastErr = err
 				b.logger.Warn().
 					Err(err).
