@@ -138,9 +138,10 @@ func (p *Projector) Run(ctx context.Context) error {
 }
 
 var (
-	errProjectionTargetUnverifiable = errors.New("projection target roster temporarily unavailable")
-	onStartupRepairAttempt          func(err error)
-	beforeProjectLegacyWrite        func(outboxID, legacyConvID string)
+	errProjectionTargetUnverifiable  = errors.New("projection target roster temporarily unavailable")
+	onStartupRepairAttempt           func(err error)
+	afterResolveLegacyConversationID func(v2ConvID, legacyConvID string)
+	beforeProjectLegacyWrite         func(outboxID, legacyConvID string)
 )
 
 func (p *Projector) legacyConversationGuardForRow(
@@ -174,18 +175,29 @@ func (p *Projector) legacyConversationGuardForRow(
 	if err != nil || !ok {
 		return "", nil, ok, err
 	}
+	if afterResolveLegacyConversationID != nil {
+		afterResolveLegacyConversationID(row.ConversationID, convID)
+	}
 	if p.Legacy != nil && (row.AccountID == googleAccountID || row.AccountID == whatsappAccountID || row.AccountID == signalAccountID) {
+		accountID := row.AccountID
+		platformGuard := func(_ string, _ bool, sourcePlatform string) (bool, bool) {
+			routedAcct, rok := accountForLegacyConversationMeta(convID, sourcePlatform)
+			return rok && routedAcct == accountID, false
+		}
 		if legacyConv, lerr := p.Legacy.GetConversation(convID); lerr == nil {
 			if routedAcct, rok := accountForLegacyConversationMeta(convID, legacyConv.SourcePlatform); !rok || routedAcct != row.AccountID {
 				return "", nil, false, nil
 			}
-			accountID := row.AccountID
-			platformGuard := func(_ string, _ bool, sourcePlatform string) (bool, bool) {
-				routedAcct, rok := accountForLegacyConversationMeta(convID, sourcePlatform)
-				return rok && routedAcct == accountID, false
-			}
 			return convID, platformGuard, true, nil
-		} else if !errors.Is(lerr, sql.ErrNoRows) {
+		} else if errors.Is(lerr, sql.ErrNoRows) {
+			if convID != row.ConversationID {
+				// Projection selected a different legacy conversation ID that
+				// disappeared before the guard lookup (e.g. concurrent alias
+				// consolidation): treat as retryable instead of dropping the
+				// transactional existence and platform guard.
+				return "", nil, false, fmt.Errorf("conversation %q: %w", row.ConversationID, errProjectionTargetUnverifiable)
+			}
+		} else {
 			return "", nil, false, lerr
 		}
 	}

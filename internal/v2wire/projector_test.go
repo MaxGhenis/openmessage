@@ -1772,6 +1772,76 @@ func TestProjectorDoesNotProjectReverseSpacedSignalIntoNormalizedLegacyThread(t 
 	}
 }
 
+func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterResolution(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const waLegacyID = "whatsapp:15550002222@s.whatsapp.net"
+	waV2ID := v2keys.DeriveID("conversation", whatsappAccountID, waLegacyID)
+
+	adapter := scripted.New(whatsappAccountID, bridge.PlatformWhatsApp)
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "whatsapp:wa-concurrent-delete-1",
+		AcceptedAt:      time.Now(),
+	})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: waLegacyID,
+		Body:           "must retry when legacy whatsapp row disappears",
+		IdempotencyKey: "wa-concurrent-delete-proj-key",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil || delivery.State != messaging.OutboxConfirmed {
+		t.Fatalf("delivery after DispatchDue = (%+v, %v), want confirmed", delivery, err)
+	}
+
+	deleted := false
+	afterResolveLegacyConversationID = func(v2ConvID, legacyConvID string) {
+		if v2ConvID != waV2ID || legacyConvID != waLegacyID || deleted {
+			return
+		}
+		deleted = true
+		if err := legacy.DeleteConversation(waLegacyID); err != nil {
+			t.Errorf("legacy.DeleteConversation(%q): %v", waLegacyID, err)
+		}
+	}
+	t.Cleanup(func() { afterResolveLegacyConversationID = nil })
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: time.Now,
+	}
+	cursor := newProjectorCursor(0)
+	err = projector.projectConfirmedSince(context.Background(), &cursor)
+	if !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("projectConfirmedSince(deleted whatsapp) error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if !deleted {
+		t.Fatal("afterResolveLegacyConversationID hook did not fire")
+	}
+	if msgs, err := legacy.GetMessagesByConversation(waLegacyID, 50); err != nil || len(msgs) != 0 {
+		t.Fatalf("messages under deleted %q = (%d, %v), want 0", waLegacyID, len(msgs), err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none when legacy conversation disappeared", events.conversationIDs)
+	}
+	if cursor.updatedAtMS != 0 || len(cursor.processedRows) != 0 {
+		t.Fatalf("cursor advanced to (%d, %d rows) on retryable disappearance, want (0, 0)", cursor.updatedAtMS, len(cursor.processedRows))
+	}
+}
+
 func TestProjectorSkipsHistoricalSnapshotFreeDerivedGoogleConfirmation(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)
 	const legacyID = "google-migrated"

@@ -3,6 +3,7 @@ package v2wire
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -288,17 +289,35 @@ func resolveCommittedLegacyReplayTarget(
 		return "", "", false, err
 	}
 	legacyID := strings.TrimSpace(legacyConversationID)
-	// Require immutable evidence of the original legacy conversation identity:
-	// either ExpectedTarget.RemoteConversationID (captured at submit time) or
-	// the immutable v2 primary key (exact legacyID or exact DeriveID of legacyID).
-	// Never match via normalized remote IDs or mutable conv.RemoteConversationID,
-	// so spaced Signal IDs and rebound snapshot-free Google rows conflict with 409.
+	// Require unambiguous immutable evidence of the original legacy conversation
+	// identity: either ExpectedTarget.RemoteConversationID (captured at submit
+	// time) or the v2 primary key with ownership consistency checks so neither
+	// spaced Signal IDs, rebound snapshot-free Google rows, nor a shadowing
+	// legacy conversation literally keyed by another thread's v2 hash can
+	// falsely deduplicate.
 	matchesConversation := false
 	if expected, perr := existing.ExpectedTarget(); perr == nil && expected != nil && expected.RemoteConversationID != "" {
 		matchesConversation = expected.RemoteConversationID == legacyID
 	} else {
-		matchesConversation = existing.ConversationID == legacyID ||
-			existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID)
+		conv, cerr := deps.V2.GetConversation(existing.ConversationID)
+		if cerr != nil && !errors.Is(cerr, sqlite.ErrNotFound) {
+			return "", "", true, fmt.Errorf("load conversation for replay %q: %w", existing.ConversationID, cerr)
+		}
+		if cerr == nil {
+			if existing.ConversationID == legacyID {
+				normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyID)
+				matchesConversation = conv.RemoteConversationID == legacyID ||
+					conv.RemoteConversationID == normalized ||
+					conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+legacyID+":"+legacyID ||
+					conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+normalized+":"+legacyID
+			} else if existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID) {
+				if _, serr := deps.Legacy.GetConversation(existing.ConversationID); errors.Is(serr, sql.ErrNoRows) {
+					matchesConversation = true
+				} else if serr != nil {
+					return "", "", true, fmt.Errorf("check shadowing legacy conversation %q: %w", existing.ConversationID, serr)
+				}
+			}
+		}
 	}
 	if !matchesConversation {
 		return "", "", true, fmt.Errorf(
