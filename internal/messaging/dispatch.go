@@ -342,9 +342,20 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
+	if mismatchErr := expectedTargetMismatch(item, conversation, peerIDs); mismatchErr != nil {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_roster_changed",
+			mismatchErr,
+		)
+	}
 	var googlePeerIDs []string
+	var googleKind sqlite.ConversationKind
 	if dispatchLease.Platform == bridge.PlatformGoogle {
 		googlePeerIDs = peerIDs
+		googleKind = conversation.Kind
 	}
 
 	if handled, err := s.markTransportCalledForConversation(
@@ -373,7 +384,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, textOperation, googlePeerIDs)
+		return s.recordSendError(mutationCtx, item, sendErr, textOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -529,9 +540,20 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
+	if mismatchErr := expectedTargetMismatch(item, conversation, peerIDs); mismatchErr != nil {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_roster_changed",
+			mismatchErr,
+		)
+	}
 	var googlePeerIDs []string
+	var googleKind sqlite.ConversationKind
 	if dispatchLease.Platform == bridge.PlatformGoogle {
 		googlePeerIDs = peerIDs
+		googleKind = conversation.Kind
 	}
 
 	attachment, err := s.outbox.GetOutboxAttachment(ctx, item.OutboxID)
@@ -616,7 +638,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	// Runs once the outcome below is recorded, whichever it is.
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googlePeerIDs)
+		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -812,9 +834,20 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
+	if mismatchErr := expectedTargetMismatch(item, conversation, peerIDs); mismatchErr != nil {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_roster_changed",
+			mismatchErr,
+		)
+	}
 	var googlePeerIDs []string
+	var googleKind sqlite.ConversationKind
 	if dispatchLease.Platform == bridge.PlatformGoogle {
 		googlePeerIDs = peerIDs
+		googleKind = conversation.Kind
 	}
 
 	if handled, err := s.markTransportCalledForConversation(
@@ -844,7 +877,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, reactionOperation, googlePeerIDs)
+		return s.recordSendError(mutationCtx, item, sendErr, reactionOperation, googleKind, googlePeerIDs)
 	}
 	// The transport accepted the reaction. Confirming also records it in the
 	// read model as this account's own, in one transaction. The adapters store
@@ -998,7 +1031,7 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, readOperation, nil)
+		return s.recordSendError(mutationCtx, item, sendErr, readOperation, "", nil)
 	}
 	if err := s.outbox.ConfirmWithoutResult(
 		mutationCtx,
@@ -1339,6 +1372,7 @@ func (s *MessageService) recordSendError(
 	item sqlite.OutboxItem,
 	sendErr error,
 	defaultCode string,
+	expectedKind sqlite.ConversationKind,
 	expectedPeerIDs []string,
 ) error {
 	opErr, classified := asOpError(sendErr)
@@ -1379,7 +1413,7 @@ func (s *MessageService) recordSendError(
 
 		if retryableFailure(opErr.Class) && opErr.Dispatch == bridge.DispatchNotCalled {
 			var err error
-			if len(expectedPeerIDs) > 0 {
+			if item.ExpectedTargetJSON != nil || len(expectedPeerIDs) > 0 {
 				err = s.outbox.MarkCalledNotDispatchedForPeers(
 					ctx,
 					item.OutboxID,
@@ -1388,6 +1422,7 @@ func (s *MessageService) recordSendError(
 					code,
 					sendErr.Error(),
 					retryAt,
+					expectedKind,
 					expectedPeerIDs,
 				)
 			} else {
@@ -1474,6 +1509,57 @@ func missingDerivedGooglePeerRoster(
 	return platform == bridge.PlatformGoogle &&
 		conversation.ConversationID == v2keys.DeriveID("conversation", conversation.AccountID, conversation.RemoteConversationID) &&
 		len(ref.Peers) == 0
+}
+
+// expectedTargetMismatch checks an intent's persisted immutable target snapshot
+// (kind, remote ID, and exact peer identity IDs) against the current
+// conversation at dispatch time.
+func expectedTargetMismatch(
+	item sqlite.OutboxItem,
+	conversation sqlite.Conversation,
+	currentPeerIDs []string,
+) error {
+	expected, err := item.ExpectedTarget()
+	if err != nil {
+		return fmt.Errorf("refuse send: invalid expected target: %w", err)
+	}
+	if expected == nil {
+		return nil
+	}
+	if expected.Kind != "" && conversation.Kind != expected.Kind {
+		return fmt.Errorf(
+			"refuse send: conversation %q kind changed from %q to %q",
+			conversation.ConversationID,
+			expected.Kind,
+			conversation.Kind,
+		)
+	}
+	if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
+		return fmt.Errorf(
+			"refuse send: conversation %q remote binding changed from %q to %q",
+			conversation.ConversationID,
+			expected.RemoteConversationID,
+			conversation.RemoteConversationID,
+		)
+	}
+	if len(expected.PeerIdentityIDs) > 0 {
+		if len(currentPeerIDs) != len(expected.PeerIdentityIDs) {
+			return fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+		}
+		want := make(map[string]struct{}, len(expected.PeerIdentityIDs))
+		for _, id := range expected.PeerIdentityIDs {
+			want[id] = struct{}{}
+		}
+		if len(want) != len(currentPeerIDs) {
+			return fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+		}
+		for _, id := range currentPeerIDs {
+			if _, ok := want[id]; !ok {
+				return fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+			}
+		}
+	}
+	return nil
 }
 
 // identityKeyRefs carries identities' natural keys only: an adapter compares

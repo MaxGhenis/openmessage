@@ -65,7 +65,7 @@ type CommonCommand struct {
 	AccountID                    string
 	ConversationID               string
 	ExpectedRemoteConversationID string
-	ExpectedPeerIdentityIDs      []string
+	ExpectedTarget               *sqlite.ExpectedTarget
 	IdempotencyKey               string
 	NotBefore                    time.Time // zero means now
 }

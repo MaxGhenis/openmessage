@@ -92,12 +92,16 @@ func (p *Projector) Run(ctx context.Context) error {
 		now = time.Now
 	}
 	pendingStartupRepair := false
-	if err := p.RepairLegacyBareProjections(ctx); err != nil {
+	startupRepairErr := p.RepairLegacyBareProjections(ctx)
+	if onStartupRepairAttempt != nil {
+		onStartupRepairAttempt(startupRepairErr)
+	}
+	if startupRepairErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		pendingStartupRepair = true
-		p.Logger.Warn().Err(err).Msg("V2 legacy bare projection startup repair had errors")
+		p.Logger.Warn().Err(startupRepairErr).Msg("V2 legacy bare projection startup repair had errors")
 	}
 	cursor := newProjectorCursor(now().Add(-projectorReplayWindow).UnixMilli())
 	ticker := time.NewTicker(projectorFallbackInterval)
@@ -133,7 +137,34 @@ func (p *Projector) Run(ctx context.Context) error {
 	}
 }
 
-var errProjectionTargetUnverifiable = errors.New("projection target roster temporarily unavailable")
+var (
+	errProjectionTargetUnverifiable = errors.New("projection target roster temporarily unavailable")
+	onStartupRepairAttempt          func(err error)
+)
+
+func (p *Projector) legacyConversationIDForRow(row sqlite.PendingRow) (string, bool, error) {
+	if row.ExpectedTargetJSON != nil {
+		expected, err := sqlite.ParseExpectedTarget(row.ExpectedTargetJSON)
+		if err != nil {
+			return "", false, err
+		}
+		if expected != nil && row.AccountID == googleAccountID {
+			status, cerr := checkLegacyAgainstExpectedTarget(p.Legacy, p.V2Store, expected)
+			if cerr != nil {
+				return "", false, cerr
+			}
+			switch status {
+			case googleRosterMatch:
+				return expected.RemoteConversationID, true, nil
+			case googleRosterMismatch:
+				return "", false, nil
+			default:
+				return "", false, fmt.Errorf("conversation %q: %w", row.ConversationID, errProjectionTargetUnverifiable)
+			}
+		}
+	}
+	return p.legacyConversationID(row.ConversationID)
+}
 
 func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool, error) {
 	if p == nil || p.V2Store == nil || p.Legacy == nil {
@@ -157,7 +188,7 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 		// Confirmed mismatches skip permanently; temporarily empty rosters return
 		// an error so projectConfirmedSince retries once the roster returns.
 		if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
-			status, merr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, resolved)
+			status, _, merr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, resolved)
 			if merr != nil {
 				return "", false, merr
 			}
@@ -221,7 +252,7 @@ func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
 		if row.State != sqlite.OutboxConfirmed {
 			continue
 		}
-		targetConvID, ok, err := p.legacyConversationID(row.ConversationID)
+		targetConvID, ok, err := p.legacyConversationIDForRow(row)
 		if err != nil {
 			repairErr = errors.Join(repairErr, err)
 			continue
@@ -350,7 +381,7 @@ func (p *Projector) projectMessageRow(
 		)
 	}
 
-	legacyConvID, ok, err := p.legacyConversationID(row.ConversationID)
+	legacyConvID, ok, err := p.legacyConversationIDForRow(row)
 	if err != nil {
 		return fmt.Errorf("project confirmed outbox item %q: resolve legacy conversation: %w", row.OutboxID, err)
 	}

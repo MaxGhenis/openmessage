@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -51,6 +53,53 @@ const (
 	EnqueueDispositionExisting = EnqueueExisting
 )
 
+// ExpectedTarget records the immutable recipient identity verified when an
+// adopted Google outbound intent was created.
+type ExpectedTarget struct {
+	Kind                 ConversationKind `json:"kind"`
+	RemoteConversationID string           `json:"remote_conversation_id"`
+	PeerIdentityIDs      []string         `json:"peer_identity_ids"`
+	PeerKeys             []string         `json:"peer_keys,omitempty"`
+}
+
+func marshalExpectedTarget(target *ExpectedTarget) (*string, error) {
+	if target == nil {
+		return nil, nil
+	}
+	normalized := *target
+	if len(target.PeerIdentityIDs) > 0 {
+		normalized.PeerIdentityIDs = append([]string(nil), target.PeerIdentityIDs...)
+		sort.Strings(normalized.PeerIdentityIDs)
+	}
+	if len(target.PeerKeys) > 0 {
+		normalized.PeerKeys = append([]string(nil), target.PeerKeys...)
+		sort.Strings(normalized.PeerKeys)
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, fmt.Errorf("marshal expected target: %w", err)
+	}
+	text := string(raw)
+	return &text, nil
+}
+
+// ParseExpectedTarget decodes a persisted expected_target_json payload.
+func ParseExpectedTarget(raw *string) (*ExpectedTarget, error) {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil, nil
+	}
+	var target ExpectedTarget
+	if err := json.Unmarshal([]byte(*raw), &target); err != nil {
+		return nil, fmt.Errorf("parse expected target: %w", err)
+	}
+	return &target, nil
+}
+
+// ExpectedTarget decodes the item's persisted expected_target_json, if any.
+func (o OutboxItem) ExpectedTarget() (*ExpectedTarget, error) {
+	return ParseExpectedTarget(o.ExpectedTargetJSON)
+}
+
 // NewOutboxItem contains the caller-owned identity and intent fields for a new
 // durable outbound operation. A zero ScheduledFor means immediately eligible.
 type NewOutboxItem struct {
@@ -65,7 +114,7 @@ type NewOutboxItem struct {
 	TransportRequestID           string
 	SendAgainOfOutboxID          string
 	ExpectedRemoteConversationID string
-	ExpectedPeerIdentityIDs      []string
+	ExpectedTarget               *ExpectedTarget
 	ScheduledFor                 time.Time
 	ScheduledForMS               int64
 }
@@ -94,6 +143,7 @@ type OutboxItem struct {
 	TransportCalledAtMS *int64
 	ScheduledForMS      int64
 	NextAttemptAtMS     *int64
+	ExpectedTargetJSON  *string
 	CreatedAtMS         int64
 	UpdatedAtMS         int64
 }
@@ -525,6 +575,11 @@ func (r *OutboxRepository) enqueue(
 		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, err)
 	}
 
+	expectedTargetJSON, err := marshalExpectedTarget(item.ExpectedTarget)
+	if err != nil {
+		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, err)
+	}
+
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: begin transaction: %w", item.OutboxID, err)
@@ -544,11 +599,12 @@ func (r *OutboxRepository) enqueue(
 			local_message_id,
 			transport_request_id,
 			send_again_of_outbox_id,
+			expected_target_json,
 			attempt_count,
 			scheduled_for_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?)
 		ON CONFLICT(account_id, idempotency_key) DO NOTHING
 	`,
 		item.OutboxID,
@@ -561,6 +617,7 @@ func (r *OutboxRepository) enqueue(
 		nullableOutboxText(item.LocalMessageID),
 		item.TransportRequestID,
 		nullableOutboxText(item.SendAgainOfOutboxID),
+		expectedTargetJSON,
 		scheduledForMS,
 		nowMS,
 		nowMS,
@@ -581,19 +638,28 @@ func (r *OutboxRepository) enqueue(
 	var row OutboxItem
 	switch affected {
 	case 1:
-		if item.ExpectedRemoteConversationID != "" {
+		expectedRemoteID := item.ExpectedRemoteConversationID
+		if expectedRemoteID == "" && item.ExpectedTarget != nil {
+			expectedRemoteID = item.ExpectedTarget.RemoteConversationID
+		}
+		if expectedRemoteID != "" || item.ExpectedTarget != nil {
 			var actualRemoteID string
+			var actualKind ConversationKind
 			bindErr := tx.QueryRowContext(ctx, `
-				SELECT remote_conversation_id FROM conversations
+				SELECT remote_conversation_id, kind FROM conversations
 				WHERE account_id = ? AND conversation_id = ?
-			`, item.AccountID, item.ConversationID).Scan(&actualRemoteID)
-			if errors.Is(bindErr, sql.ErrNoRows) || (bindErr == nil && actualRemoteID != item.ExpectedRemoteConversationID) {
+			`, item.AccountID, item.ConversationID).Scan(&actualRemoteID, &actualKind)
+			if errors.Is(bindErr, sql.ErrNoRows) ||
+				(bindErr == nil && expectedRemoteID != "" && actualRemoteID != expectedRemoteID) ||
+				(bindErr == nil && item.ExpectedTarget != nil && item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind) {
 				return OutboxItem{}, "", fmt.Errorf(
-					"enqueue outbox item %q: conversation %q binding changed from %q to %q: %w",
+					"enqueue outbox item %q: conversation %q binding/kind changed from (%q,%q) to (%q,%q): %w",
 					item.OutboxID,
 					item.ConversationID,
-					item.ExpectedRemoteConversationID,
+					expectedRemoteID,
+					expectedTargetKind(item.ExpectedTarget),
 					actualRemoteID,
+					actualKind,
 					ErrConversationIdentityConflict,
 				)
 			}
@@ -601,25 +667,12 @@ func (r *OutboxRepository) enqueue(
 				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
 			}
 		}
-		if len(item.ExpectedPeerIdentityIDs) > 0 {
+		if item.ExpectedTarget != nil && len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
 			currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
 			if peerErr != nil {
 				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
 			}
-			expectedPeers := make(map[string]struct{}, len(item.ExpectedPeerIdentityIDs))
-			for _, id := range item.ExpectedPeerIdentityIDs {
-				expectedPeers[id] = struct{}{}
-			}
-			mismatch := len(currentPeers) != len(expectedPeers)
-			if !mismatch {
-				for id := range expectedPeers {
-					if _, ok := currentPeers[id]; !ok {
-						mismatch = true
-						break
-					}
-				}
-			}
-			if mismatch {
+			if !peerIDSetExactMatch(item.ExpectedTarget.PeerIdentityIDs, currentPeers) {
 				return OutboxItem{}, "", fmt.Errorf(
 					"enqueue outbox item %q: conversation %q peer roster changed before enqueue: %w",
 					item.OutboxID,
@@ -1905,19 +1958,18 @@ func (r *OutboxRepository) MarkCalledNotDispatched(
 }
 
 // MarkCalledNotDispatchedForPeers atomically verifies that the conversation's
-// active peer roster still matches expectedPeerIDs before releasing a
-// called-but-undispatched Google intent for retry. If the roster was cleared
-// or replaced incompatibly while the transport lookup was in flight, it
-// terminally rejects the intent instead of retrying against a new recipient.
+// kind, remote binding, and active peer roster still match the intent's
+// persisted expected_target_json (or the attempt's pre-call kind + peers)
+// before releasing a called-but-undispatched Google intent for retry. If any
+// changed incompatibly while the lookup was in flight, it terminally rejects
+// the intent instead of retrying against a new recipient or group.
 func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 	ctx context.Context,
 	outboxID, leaseToken, class, code, detail string,
 	retryAt time.Time,
+	expectedKind ConversationKind,
 	expectedPeerIDs []string,
 ) error {
-	if len(expectedPeerIDs) == 0 {
-		return r.MarkCalledNotDispatched(ctx, outboxID, leaseToken, class, code, detail, retryAt)
-	}
 	retryAtMS := retryAt.UnixMilli()
 	if retryAtMS <= 0 {
 		return fmt.Errorf("mark outbox item %q not dispatched: retry time is not positive", outboxID)
@@ -1933,9 +1985,11 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 	defer tx.Rollback()
 
 	var accountID, conversationID string
-	var kind ConversationKind
+	var currentKind ConversationKind
+	var currentRemoteID sql.NullString
+	var expectedTargetRaw *string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT o.account_id, o.conversation_id, COALESCE(c.kind, 'direct')
+		SELECT o.account_id, o.conversation_id, COALESCE(c.kind, 'direct'), c.remote_conversation_id, o.expected_target_json
 		FROM outbox o
 		LEFT JOIN conversations c
 		  ON c.account_id = o.account_id AND c.conversation_id = o.conversation_id
@@ -1943,7 +1997,7 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 		  AND o.state = 'dispatching'
 		  AND o.lease_token = ?
 		  AND o.transport_called_at_ms IS NOT NULL
-	`, outboxID, leaseToken).Scan(&accountID, &conversationID, &kind); errors.Is(err, sql.ErrNoRows) {
+	`, outboxID, leaseToken).Scan(&accountID, &conversationID, &currentKind, &currentRemoteID, &expectedTargetRaw); errors.Is(err, sql.ErrNoRows) {
 		var exists bool
 		if qerr := tx.QueryRowContext(ctx, `
 			SELECT EXISTS (SELECT 1 FROM outbox WHERE outbox_id = ?)
@@ -1958,21 +2012,42 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 		return fmt.Errorf("mark outbox item %q not dispatched: read conversation: %w", outboxID, err)
 	}
 
-	currentPeers, err := activePeerIdentityIDsTx(ctx, tx, accountID, conversationID)
+	expectedTarget, err := ParseExpectedTarget(expectedTargetRaw)
 	if err != nil {
-		return fmt.Errorf("mark outbox item %q not dispatched: read peers: %w", outboxID, err)
+		return fmt.Errorf("mark outbox item %q not dispatched: %w", outboxID, err)
 	}
-	expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
-	for _, id := range expectedPeerIDs {
-		expectedPeers[id] = struct{}{}
+
+	invalidated := false
+	if expectedTarget != nil || len(expectedPeerIDs) > 0 {
+		currentPeers, err := activePeerIdentityIDsTx(ctx, tx, accountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("mark outbox item %q not dispatched: read peers: %w", outboxID, err)
+		}
+		if expectedTarget != nil {
+			if !currentRemoteID.Valid ||
+				(expectedTarget.RemoteConversationID != "" && currentRemoteID.String != expectedTarget.RemoteConversationID) ||
+				(expectedTarget.Kind != "" && currentKind != expectedTarget.Kind) ||
+				!peerIDSetExactMatch(expectedTarget.PeerIdentityIDs, currentPeers) {
+				invalidated = true
+			}
+		} else {
+			expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
+			for _, id := range expectedPeerIDs {
+				expectedPeers[id] = struct{}{}
+			}
+			if (expectedKind != "" && currentKind != expectedKind) ||
+				googleRosterInvalidatesPendingSends(expectedKind, expectedPeers, currentPeers) {
+				invalidated = true
+			}
+		}
 	}
-	if googleRosterInvalidatesPendingSends(kind, expectedPeers, currentPeers) {
+	if invalidated {
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET state = 'rejected',
 				error_class = 'recipient_mismatch',
 				error_code = 'google_roster_changed',
-				error_detail = 'google conversation peer roster cleared or replaced during retryable transport attempt',
+				error_detail = 'google conversation kind or peer roster changed during retryable transport attempt',
 				next_attempt_at_ms = NULL,
 				lease_owner = NULL,
 				lease_token = NULL,
@@ -3458,6 +3533,7 @@ const outboxColumns = `
 	transport_called_at_ms,
 	scheduled_for_ms,
 	next_attempt_at_ms,
+	expected_target_json,
 	created_at_ms,
 	updated_at_ms`
 
@@ -3491,6 +3567,7 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.TransportCalledAtMS,
 		&pending.ScheduledForMS,
 		&pending.NextAttemptAtMS,
+		&pending.ExpectedTargetJSON,
 		&pending.CreatedAtMS,
 		&pending.UpdatedAtMS,
 		&pending.Body,
@@ -3537,6 +3614,7 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&intent.TransportCalledAtMS,
 		&intent.ScheduledForMS,
 		&intent.NextAttemptAtMS,
+		&intent.ExpectedTargetJSON,
 		&intent.CreatedAtMS,
 		&intent.UpdatedAtMS,
 		&remoteConversationID,
@@ -3591,10 +3669,37 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		&item.TransportCalledAtMS,
 		&item.ScheduledForMS,
 		&item.NextAttemptAtMS,
+		&item.ExpectedTargetJSON,
 		&item.CreatedAtMS,
 		&item.UpdatedAtMS,
 	)
 	return item, err
+}
+
+func expectedTargetKind(target *ExpectedTarget) ConversationKind {
+	if target == nil {
+		return ""
+	}
+	return target.Kind
+}
+
+func peerIDSetExactMatch(expected []string, current map[string]struct{}) bool {
+	if len(expected) == 0 || len(current) == 0 {
+		return false
+	}
+	want := make(map[string]struct{}, len(expected))
+	for _, id := range expected {
+		want[id] = struct{}{}
+	}
+	if len(want) != len(current) {
+		return false
+	}
+	for id := range want {
+		if _, ok := current[id]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func validateNewOutboxItem(item NewOutboxItem) error {

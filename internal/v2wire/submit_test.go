@@ -767,3 +767,216 @@ func TestRetryableNotDispatchedRejectsWhenRosterSwapsDuringInFlightLookup(t *tes
 		t.Fatalf("transport calls = %d, want 1 (no retry to Bob)", sender.calls)
 	}
 }
+
+func TestSubmitTextRejectsRosterSwapAfterVerification(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true},
+	}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	swapped := false
+	afterGoogleRosterVerified = func(lID, v2ID string) {
+		if lID != legacyID || swapped {
+			return
+		}
+		swapped = true
+		if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+			t.Errorf("clear participants after verify: %v", err)
+			return
+		}
+		const bobID = "identity-bob-after-verify"
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+			MetadataJSON: "{}", CreatedAtMS: 1_900_000_060_000, UpdatedAtMS: 1_900_000_060_000,
+		}); err != nil {
+			t.Errorf("upsert bob after verify: %v", err)
+			return
+		}
+		if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+			AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+			Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+		}}); err != nil {
+			t.Errorf("install bob after verify: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterGoogleRosterVerified = nil })
+
+	_, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID,
+		Body:           "must not enqueue for Bob",
+		IdempotencyKey: "after-verify-swap-1",
+	})
+	if !swapped {
+		t.Fatal("afterGoogleRosterVerified hook did not fire")
+	}
+	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SubmitText(swap after verify) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending outbox items after swap = %+v, %v; want 0", pending, err)
+	}
+}
+
+func TestAdoptedGoogleDirectToGroupRefusesQueuedAndInFlightSend(t *testing.T) {
+	upgradeDirectToGroup := func(t *testing.T, v2 *sqlite.Store, v2ConvID, legacyID string) {
+		t.Helper()
+		alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+		if err != nil {
+			t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+		}
+		const bobID = "identity-bob-group-upgrade"
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+			MetadataJSON: "{}", CreatedAtMS: 1_900_000_070_000, UpdatedAtMS: 1_900_000_070_000,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(Bob): %v", err)
+		}
+		conv, err := v2.GetConversation(v2ConvID)
+		if err != nil {
+			t.Fatalf("GetConversation(): %v", err)
+		}
+		conv.Kind = sqlite.ConversationKindGroup
+		conv.UpdatedAtMS = 1_900_000_070_000
+		if err := v2.UpsertConversation(conv); err != nil {
+			t.Fatalf("UpsertConversation(group): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(Alice+Bob): %v", err)
+		}
+	}
+
+	t.Run("queued direct send rejects when upgraded to group sharing Alice", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const legacyID = "google-migrated"
+		v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+		registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+		service := newSubmitTestService(t, v2, registry, nil)
+		deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+		sub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: legacyID, Body: "private note for Alice only", IdempotencyKey: "direct-to-group-queued",
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(): %v", err)
+		}
+		upgradeDirectToGroup(t, v2, v2ConvID, legacyID)
+
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(): %v", err)
+		}
+		if got := adapter.TextRequests(); len(got) != 0 {
+			t.Fatalf("group received private direct send: %+v", got)
+		}
+		delivery, err := service.Get(context.Background(), sub.OutboxID)
+		if err != nil || delivery.State != messaging.OutboxRejected || delivery.ErrorCode != "google_roster_changed" {
+			t.Fatalf("delivery = (%+v, %v), want rejected/google_roster_changed", delivery, err)
+		}
+	})
+
+	t.Run("in-flight retryable lookup rejects when upgraded to group sharing Alice", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const legacyID = "google-migrated"
+		v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		sender := &hookTextSender{
+			send: func(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+				upgradeDirectToGroup(t, v2, v2ConvID, legacyID)
+				return bridge.SendResult{}, bridge.OpError{
+					Class:     bridge.FailureTransient,
+					Operation: "send_text",
+					Dispatch:  bridge.DispatchNotCalled,
+					RetryAt:   time.Now().Add(-time.Second),
+					Cause:     errors.New("temporary lookup timeout"),
+				}
+			},
+		}
+		registry := hookDispatchRegistry{
+			accountID: googleAccountID, platform: bridge.PlatformGoogle,
+			text: sender, caps: bridge.CapabilitySet{TextSend: true},
+		}
+		service := newSubmitTestService(t, v2, registry, nil)
+		deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+		sub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: legacyID, Body: "private note in flight", IdempotencyKey: "direct-to-group-inflight",
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(): %v", err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(1): %v", err)
+		}
+		delivery, err := service.Get(context.Background(), sub.OutboxID)
+		if err != nil || delivery.State != messaging.OutboxRejected || delivery.ErrorCode != "google_roster_changed" {
+			t.Fatalf("delivery = (%+v, %v), want rejected/google_roster_changed", delivery, err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(2): %v", err)
+		}
+		if sender.calls != 1 {
+			t.Fatalf("transport calls = %d, want 1 (no retry into group)", sender.calls)
+		}
+	})
+}
+
+func TestSendAgainRefusesAfterGoogleRosterChangedToReplacement(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true},
+	}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "private note to Alice", IdempotencyKey: "send-again-orig-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	// Trigger Alice -> empty -> Bob replacement, rejecting sub with google_roster_changed.
+	if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+		t.Fatalf("clear participants: %v", err)
+	}
+	const bobID = "identity-bob-send-again"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: 1_900_000_080_000, UpdatedAtMS: 1_900_000_080_000,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Bob): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(Bob): %v", err)
+	}
+
+	if _, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-to-bob"); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SendAgain(after replacement) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
+	if err != nil || len(pending) != 1 || pending[0].OutboxID != sub.OutboxID || pending[0].State != sqlite.OutboxRejected {
+		t.Fatalf("outbox rows after refused SendAgain = %+v, %v; want only rejected original", pending, err)
+	}
+}

@@ -778,8 +778,13 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		v2 := openV2TestStore(t)
 		const legacyID = "google-thread-collision"
 		v2HashID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
-		seedLegacyConversation(t, legacy, legacyID, "sms", false)
-		seedLegacyConversation(t, legacy, v2HashID, "sms", false)
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID, Name: "Alice Collision",
+			Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+			LastMessageTS: 1_900_000_000_000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy UpsertConversation(%q): %v", legacyID, err)
+		}
 		bridgeKey, displayName := accountBootstrap(googleAccountID)
 		if _, err := v2.EnsureAccount(sqlite.Account{
 			AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
@@ -795,6 +800,27 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("UpsertConversation(): %v", err)
 		}
+		const aliceID = "identity-collision-alice"
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: aliceID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+			MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(v2HashID, []sqlite.ConversationParticipant{{
+			AccountID: googleAccountID, ConversationID: v2HashID, IdentityID: aliceID,
+			Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+		}}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(): %v", err)
+		}
+		// Baseline: with matching nonempty rosters and no shadowing legacy row, adoption succeeds.
+		if _, gotID, err := MirrorConversation(legacy, v2, legacyID); err != nil || gotID != v2HashID {
+			t.Fatalf("MirrorConversation(baseline before collision) = (%q, %v), want (%q, nil)", gotID, err, v2HashID)
+		}
+		// Introducing a legacy conversation keyed by the v2 hash makes resolveLegacyConversationID
+		// return v2HashID instead of legacyID, so adoption must now refuse.
+		seedLegacyConversation(t, legacy, v2HashID, "sms", false)
 		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 			t.Fatalf("MirrorConversation(resolver collision) error = %v, want ErrConversationIdentityConflict", err)
 		}

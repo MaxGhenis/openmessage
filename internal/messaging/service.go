@@ -234,7 +234,7 @@ func (s *MessageService) SendText(
 		AccountID:                    cmd.AccountID,
 		ConversationID:               cmd.ConversationID,
 		ExpectedRemoteConversationID: cmd.ExpectedRemoteConversationID,
-		ExpectedPeerIdentityIDs:      cmd.ExpectedPeerIdentityIDs,
+		ExpectedTarget:               cmd.ExpectedTarget,
 		Kind:                         sqlite.OutboxKindText,
 		IdempotencyKey:               cmd.IdempotencyKey,
 		PayloadHash:                  payloadHash,
@@ -366,7 +366,7 @@ func (s *MessageService) SendMedia(
 		AccountID:                    cmd.AccountID,
 		ConversationID:               cmd.ConversationID,
 		ExpectedRemoteConversationID: cmd.ExpectedRemoteConversationID,
-		ExpectedPeerIdentityIDs:      cmd.ExpectedPeerIdentityIDs,
+		ExpectedTarget:               cmd.ExpectedTarget,
 		Kind:                         sqlite.OutboxKindMedia,
 		IdempotencyKey:               cmd.IdempotencyKey,
 		PayloadHash:                  payloadHash,
@@ -849,6 +849,22 @@ func (s *MessageService) SendAgain(
 		)
 	}
 
+	expectedTarget, err := item.ExpectedTarget()
+	if err != nil {
+		return Submission{}, fmt.Errorf("send again: parse prior expected target: %w", err)
+	}
+	if item.State == sqlite.OutboxRejected &&
+		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
+		expectedTarget == nil &&
+		(stringValue(item.ErrorCode) == "google_roster_changed" || stringValue(item.ErrorCode) == "google_missing_peer_roster") {
+		return Submission{}, fmt.Errorf(
+			"%w: cannot send again outbox item %q rejected for %s without fresh recipient verification",
+			ErrInvalidState,
+			outboxID,
+			stringValue(item.ErrorCode),
+		)
+	}
+
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
 	if err != nil {
 		return Submission{}, err
@@ -864,6 +880,7 @@ func (s *MessageService) SendAgain(
 		TransportRequestID:  newRequestID,
 		ScheduledFor:        now,
 		SendAgainOfOutboxID: item.OutboxID,
+		ExpectedTarget:      expectedTarget,
 	}
 	newMessage := sqlite.Message{
 		MessageID:       newLocalMessageID,

@@ -1507,13 +1507,15 @@ func TestRecordConfirmedSendPreservingConversationKeepsStoredConversation(t *tes
 	}
 	if err := store.UpsertMessage(&Message{
 		MessageID: "whatsapp:existing-1", ConversationID: "c2", Body: "stored", TimestampMS: 900, Status: "read",
-		IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "existing-1",
+		IsFromMe: false, MediaID: "orig-media", MimeType: "image/png", ReplyToID: "orig-reply",
+		SourcePlatform: "whatsapp", SourceID: "existing-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	storedConvID, err := store.RecordConfirmedSendPreservingConversation(&Message{
 		MessageID: "whatsapp:existing-1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent",
-		IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "existing-1",
+		IsFromMe: true, MediaID: "new-media", MimeType: "image/jpeg", ReplyToID: "new-reply",
+		SourcePlatform: "whatsapp", SourceID: "existing-1",
 	})
 	if err != nil {
 		t.Fatalf("RecordConfirmedSendPreservingConversation(): %v", err)
@@ -1522,8 +1524,9 @@ func TestRecordConfirmedSendPreservingConversationKeepsStoredConversation(t *tes
 		t.Fatalf("storedConvID = %q, want c2", storedConvID)
 	}
 	got, err := store.GetMessageByID("whatsapp:existing-1")
-	if err != nil || got == nil || got.ConversationID != "c2" || got.TimestampMS != 900 || got.Status != "read" || got.Body != "stored" {
-		t.Fatalf("message = %+v, %v; want untouched in c2 at 900/read with body 'stored'", got, err)
+	if err != nil || got == nil || got.ConversationID != "c2" || got.TimestampMS != 900 || got.Status != "read" ||
+		got.Body != "stored" || got.IsFromMe || got.MediaID != "orig-media" || got.MimeType != "image/png" || got.ReplyToID != "orig-reply" {
+		t.Fatalf("message = %+v, %v; want original c2 row completely untouched", got, err)
 	}
 	c1, err := store.GetConversation("c1")
 	if err != nil || c1.LastMessageTS != 100 {

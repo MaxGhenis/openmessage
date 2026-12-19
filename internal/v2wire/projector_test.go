@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -1273,13 +1274,33 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 		V2Store: v2, Outbox: outbox, Legacy: legacy, Service: service,
 		Logger: zerolog.Nop(), Now: clock.Now,
 	}
+	startupAttempted := make(chan error, 1)
+	onStartupRepairAttempt = func(err error) {
+		select {
+		case startupAttempted <- err:
+		default:
+		}
+	}
+	t.Cleanup(func() { onStartupRepairAttempt = nil })
+
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- runProj.Run(runCtx) }()
 
-	// Wait briefly for startup repair to run while roster is empty, then restore
-	// Alice's roster and trigger a service change via a no-op send to wake Run.
-	time.Sleep(50 * time.Millisecond)
+	// Deterministically synchronize on the failed initial startup repair before
+	// restoring Alice's roster so a one-shot startup implementation cannot pass.
+	select {
+	case err := <-startupAttempted:
+		if !errors.Is(err, errProjectionTargetUnverifiable) {
+			cancelRun()
+			<-runDone
+			t.Fatalf("initial startup repair error = %v, want errProjectionTargetUnverifiable", err)
+		}
+	case <-time.After(3 * time.Second):
+		cancelRun()
+		<-runDone
+		t.Fatal("timed out waiting for initial startup repair attempt")
+	}
 	if stillBare, _ := legacy.GetMessageByID(oldReqID); stillBare == nil {
 		cancelRun()
 		<-runDone
@@ -1317,5 +1338,98 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 	<-runDone
 	if !repaired {
 		t.Fatal("48h bare placeholder was not repaired by Projector.Run after roster returned")
+	}
+}
+
+func TestProjectorSkipsConfirmedAdoptedSendWhenBothV2AndLegacyMoveToBob(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	beforeRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(before): %v", err)
+	}
+
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "gm-alice-both-moved-canon",
+		AcceptedAt:      time.Now(),
+		EchoExpected:    true,
+	})
+	registry := scriptedDispatchRegistry{
+		adapter: adapter,
+		caps:    bridge.CapabilitySet{TextSend: true},
+	}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	// Submit and confirm Alice's send (persisting expected_target_json for Alice).
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID,
+		Body:           "private note to Alice before both stores moved",
+		IdempotencyKey: "both-stores-moved-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil || delivery.State != messaging.OutboxConfirmed {
+		t.Fatalf("delivery = (%+v, %v), want confirmed", delivery, err)
+	}
+
+	// Before projection runs, BOTH v2 (Alice -> empty -> Bob) AND legacy move to Bob.
+	if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+		t.Fatalf("v2 clear participants: %v", err)
+	}
+	const bobID = "identity-bob-both-moved"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: time.Now().UnixMilli(), UpdatedAtMS: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("v2 UpsertIdentity(Bob): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2 ReplaceConversationParticipants(Bob): %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Bob Replacement",
+		Participants:   `[{"name":"Bob","number":"+15559998888"}]`,
+		LastMessageTS:  time.Now().UnixMilli(),
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(Bob): %v", err)
+	}
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: time.Now,
+	}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(both moved to Bob): %v", err)
+	}
+
+	afterRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil || len(afterRows) != len(beforeRows) {
+		t.Fatalf("Bob's legacy thread received Alice's send: before=%d after=%d err=%v", len(beforeRows), len(afterRows), err)
+	}
+	if hashRows, err := legacy.GetMessagesByConversation(v2ConvID, 10); err != nil || len(hashRows) != 0 {
+		t.Fatalf("stray rows under v2 hash %q: %+v, err=%v", v2ConvID, hashRows, err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none when both stores moved to Bob", events.conversationIDs)
 	}
 }
