@@ -5426,6 +5426,40 @@ html[data-theme="light"] .theme-icon-moon {
   cursor: default;
 }
 
+.share-target-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 20px 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-accent);
+  border-radius: 14px;
+  background: var(--accent-dim);
+}
+
+.share-target-banner.is-error {
+  border-color: rgba(220, 80, 60, 0.35);
+  background: rgba(220, 80, 60, 0.1);
+}
+
+.share-target-banner.is-error .share-target-copy {
+  color: #d44432;
+}
+
+.share-target-banner[hidden] {
+  display: none;
+}
+
+.share-target-copy {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .attach-preview .attach-remove {
   color: var(--text-muted);
 }
@@ -6766,6 +6800,10 @@ html[data-theme="light"] .theme-icon-moon {
         <button class="bulk-btn" id="bulk-cancel-btn" type="button">Cancel</button>
       </div>
     </div>
+    <div class="share-target-banner" id="share-target-banner" role="status" aria-live="polite" hidden>
+      <span class="share-target-copy" id="share-target-copy"></span>
+      <button class="bulk-btn" id="share-target-cancel" type="button">Cancel</button>
+    </div>
     <div class="sidebar-source-filters" id="sidebar-source-filters"></div>
     <div class="conversation-list" id="conversation-list"></div>
 
@@ -7368,8 +7406,15 @@ html[data-theme="light"] .theme-icon-moon {
   const $attachName = document.getElementById('attach-name');
   const $attachAddMore = document.getElementById('attach-add-more');
   const $attachRemove = document.getElementById('attach-remove');
+  const $shareTargetBanner = document.getElementById('share-target-banner');
+  const $shareTargetCopy = document.getElementById('share-target-copy');
+  const $shareTargetCancel = document.getElementById('share-target-cancel');
   let pendingFiles = []; // [{ id: number, file: File, previewUrl: string, isImage: boolean, isVideo: boolean }]
   let pendingFileSeq = 0;
+  let pendingSharePayload = null; // { files: File[], text: string }
+  let pendingShareTargetLoading = false;
+  let pendingShareError = '';
+  let initialStatusLoaded = false;
   let composeSendInFlight = false;
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
@@ -13795,6 +13840,7 @@ html[data-theme="light"] .theme-icon-moon {
       restoreComposeText(convo.ConversationID);
     }
     refreshConversationChrome();
+    applyPendingShareTargetToActiveConversation();
     resetLoadedThreadState();
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading messages...');
@@ -18576,6 +18622,178 @@ html[data-theme="light"] .theme-icon-moon {
     autoResize();
   }
 
+  const SHARE_TARGET_DB_NAME = 'openmessage-share-target';
+  const SHARE_TARGET_DB_STORE = 'shares';
+  const SHARE_TARGET_MAX_AGE_MS = 60 * 60 * 1000;
+
+  function renderShareTargetBanner() {
+    if (!$shareTargetBanner || !$shareTargetCopy) return;
+    if (pendingShareError) {
+      $shareTargetBanner.classList.add('is-error');
+      $shareTargetBanner.setAttribute('role', 'alert');
+      $shareTargetCopy.textContent = pendingShareError;
+      if ($shareTargetCancel) $shareTargetCancel.textContent = 'Dismiss';
+      $shareTargetBanner.hidden = false;
+      return;
+    }
+    $shareTargetBanner.classList.remove('is-error');
+    $shareTargetBanner.setAttribute('role', 'status');
+    if ($shareTargetCancel) $shareTargetCancel.textContent = 'Cancel';
+    if (!pendingSharePayload) {
+      $shareTargetBanner.hidden = true;
+      $shareTargetCopy.textContent = '';
+      return;
+    }
+    const files = pendingSharePayload.files || [];
+    const hasText = !!pendingSharePayload.text;
+    let label = 'Shared message';
+    if (files.length) {
+      const allImages = files.every(file => String(file?.type || '').toLowerCase().startsWith('image/'));
+      const unit = allImages ? (files.length === 1 ? 'photo' : 'photos') : (files.length === 1 ? 'file' : 'files');
+      label = `${files.length} ${unit}${hasText ? ' + text' : ''}`;
+    } else if (hasText) {
+      label = 'Shared text';
+    }
+    $shareTargetCopy.textContent = `${label} ready — pick a conversation`;
+    $shareTargetBanner.hidden = false;
+  }
+
+  function showShareTargetError(message) {
+    const clean = String(message || '').trim();
+    if (!clean) return;
+    pendingShareError = clean;
+    renderShareTargetBanner();
+    if (activeConversation) {
+      showThreadFeedback(clean);
+    }
+  }
+
+  function clearPendingShareTarget() {
+    pendingSharePayload = null;
+    pendingShareError = '';
+    renderShareTargetBanner();
+  }
+
+  function applyPendingShareTargetToActiveConversation() {
+    if (!pendingSharePayload || !activeConversation) return false;
+    if (editingMsg) {
+      showThreadFeedback('Finish or cancel editing before attaching shared content.');
+      return false;
+    }
+    if (!initialStatusLoaded) {
+      return false;
+    }
+    const files = pendingSharePayload.files || [];
+    const text = String(pendingSharePayload.text || '').trim();
+    if (files.length && !conversationCanQueueMediaOutbound(activeConversation)) {
+      showThreadFeedback('Attachments are unavailable on this route right now. Pick another conversation or reconnect.');
+      return false;
+    }
+    if (!files.length && text && !conversationCanQueueOutbound(activeConversation)) {
+      showThreadFeedback(routeUnavailableMessage('reply', activeConversation));
+      return false;
+    }
+    if (files.length) {
+      addAttachments(files);
+    }
+    if (text) {
+      $composeInput.value = $composeInput.value.trim()
+        ? `${$composeInput.value}\n${text}`
+        : text;
+      rememberActiveComposeText();
+      autoResize();
+    }
+    clearPendingShareTarget();
+    return true;
+  }
+
+  async function readAndConsumeSharedPayload(shareID) {
+    if (!shareID || typeof indexedDB === 'undefined') return null;
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(SHARE_TARGET_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(SHARE_TARGET_DB_STORE)) {
+          req.result.createObjectStore(SHARE_TARGET_DB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('open share target storage'));
+    });
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(SHARE_TARGET_DB_STORE, 'readwrite');
+        const store = tx.objectStore(SHARE_TARGET_DB_STORE);
+        const now = Date.now();
+        let payload = null;
+        const cursorReq = store.openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor) return;
+          const val = cursor.value;
+          const isExpired = !val || now - Number(val.createdAt || 0) > SHARE_TARGET_MAX_AGE_MS;
+          if (cursor.primaryKey === shareID) {
+            if (!isExpired) {
+              payload = val;
+            }
+            cursor.delete();
+          } else if (isExpired) {
+            cursor.delete();
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve(payload);
+        tx.onabort = () => reject(tx.error || new Error('read share target storage aborted'));
+        tx.onerror = () => reject(tx.error || new Error('read share target storage failed'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  async function consumeShareTargetFromURL() {
+    const params = new URLSearchParams(window.location.search);
+    const shareID = params.get('share');
+    const shareError = params.get('share_error');
+    if (!shareID && !shareError) return;
+    params.delete('share');
+    params.delete('share_error');
+    const query = params.toString();
+    window.history.replaceState(null, '', window.location.pathname + (query ? '?' + query : '') + window.location.hash);
+    if (shareError) {
+      showShareTargetError('Could not load shared attachment. Try sharing again.');
+      return;
+    }
+    pendingShareTargetLoading = true;
+    try {
+      const record = await readAndConsumeSharedPayload(shareID);
+      if (!record) return;
+      const files = (record.files || []).map((entry, idx) => {
+        const blob = entry && entry.blob ? entry.blob : entry;
+        if (!blob) return null;
+        if (typeof File === 'function' && blob instanceof File && entry.name && blob.name === entry.name) {
+          return blob;
+        }
+        return new File([blob], (entry && entry.name) || `shared-${idx + 1}`, {
+          type: (entry && entry.type) || blob.type || 'application/octet-stream',
+          lastModified: Number((entry && entry.lastModified) || Date.now()),
+        });
+      }).filter(Boolean);
+      const text = String(record.text || '').trim();
+      if (!files.length && !text) return;
+      pendingShareError = '';
+      pendingSharePayload = { files, text };
+      renderShareTargetBanner();
+      if (activeConversation) {
+        applyPendingShareTargetToActiveConversation();
+      }
+    } catch (err) {
+      console.error('Failed to read shared payload:', err);
+      showShareTargetError('Could not load shared attachment.');
+    } finally {
+      pendingShareTargetLoading = false;
+    }
+  }
+
 	  // Paste handler: Ctrl+V / Cmd+V with image data
 	  $composeInput.addEventListener('paste', e => {
 	    const items = e.clipboardData?.items;
@@ -19026,6 +19244,7 @@ html[data-theme="light"] .theme-icon-moon {
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
     backfillStatus = normalizeBackfillStatus(appStatus.backfill || {});
+    initialStatusLoaded = true;
     updateQueuedSendPlatformReadiness();
     // Only re-render when something the always-on UI actually shows changed.
     // The banner and empty state key off whether secondary platforms are
@@ -19044,6 +19263,9 @@ html[data-theme="light"] .theme-icon-moon {
       overlayOpen ? [whatsAppStatus, signalStatus] : null,
     ]);
     if (sig === lastStatusRenderSig) {
+      if (pendingSharePayload && activeConversation) {
+        applyPendingShareTargetToActiveConversation();
+      }
       scheduleQueuedSendFlush();
       return;
     }
@@ -19055,6 +19277,9 @@ html[data-theme="light"] .theme-icon-moon {
     }
     if (activeConversation) {
       refreshConversationChrome();
+      if (pendingSharePayload) {
+        applyPendingShareTargetToActiveConversation();
+      }
     }
     scheduleQueuedSendFlush();
   }
@@ -20147,7 +20372,7 @@ html[data-theme="light"] .theme-icon-moon {
       // surface is the list itself, not a thread with the list hidden
       // behind it.
       const narrowLayout = isNarrowLayout();
-      if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
+      if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout && !pendingShareTargetLoading && !pendingSharePayload) {
         const first = document.querySelector('.convo-item');
         if (first) first.click();
       }
@@ -20543,6 +20768,9 @@ html[data-theme="light"] .theme-icon-moon {
     autoResize();
     if (restoredReply && $composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
       $composeAccessories.scrollTop = 0;
+    }
+    if (pendingSharePayload && activeConversation) {
+      applyPendingShareTargetToActiveConversation();
     }
   }
 
@@ -22737,6 +22965,8 @@ html[data-theme="light"] .theme-icon-moon {
   loadQueuedSends();
   loadConversations();
   checkStatus();
+  if ($shareTargetCancel) $shareTargetCancel.addEventListener('click', clearPendingShareTarget);
+  consumeShareTargetFromURL();
   scheduleQueuedSendFlush(1000);
 
 })();

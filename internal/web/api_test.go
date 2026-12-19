@@ -2765,6 +2765,20 @@ func TestPWAStaticAssets(t *testing.T) {
 		t.Fatalf("manifest content-type = %q", got)
 	}
 	var manifest struct {
+		ShareTarget struct {
+			Action  string `json:"action"`
+			Method  string `json:"method"`
+			Enctype string `json:"enctype"`
+			Params  struct {
+				Title string `json:"title"`
+				Text  string `json:"text"`
+				URL   string `json:"url"`
+				Files []struct {
+					Name   string   `json:"name"`
+					Accept []string `json:"accept"`
+				} `json:"files"`
+			} `json:"params"`
+		} `json:"share_target"`
 		Icons []struct {
 			Src     string `json:"src"`
 			Sizes   string `json:"sizes"`
@@ -2840,6 +2854,51 @@ func TestPWAStaticAssets(t *testing.T) {
 		if !found[want] {
 			t.Fatalf("manifest has no %s icon", want)
 		}
+	}
+	if manifest.ShareTarget.Action != "/share-target" || manifest.ShareTarget.Method != "POST" || manifest.ShareTarget.Enctype != "multipart/form-data" {
+		t.Fatalf("unexpected share_target config: %+v", manifest.ShareTarget)
+	}
+	if manifest.ShareTarget.Params.Title != "title" || manifest.ShareTarget.Params.Text != "text" || manifest.ShareTarget.Params.URL != "url" {
+		t.Fatalf("unexpected share_target text params: %+v", manifest.ShareTarget.Params)
+	}
+	if len(manifest.ShareTarget.Params.Files) != 1 || manifest.ShareTarget.Params.Files[0].Name != "media" {
+		t.Fatalf("unexpected share_target files config: %+v", manifest.ShareTarget.Params.Files)
+	}
+	if got := manifest.ShareTarget.Params.Files[0].Accept; len(got) != 2 || got[0] != "image/*" || got[1] != "video/*" {
+		t.Fatalf("unexpected share_target accept types = %v, want [image/* video/*]", got)
+	}
+}
+
+func TestPWAShareTargetFallbackRedirect(t *testing.T) {
+	ts := newTestServer(t)
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	postResp, err := noFollow.Post(ts.server.URL+"/share-target", "multipart/form-data; boundary=test", strings.NewReader("--test--\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /share-target status = %d, want 303", postResp.StatusCode)
+	}
+	if loc := postResp.Header.Get("Location"); loc != "/?share_error=1" {
+		t.Fatalf("POST /share-target Location = %q, want /?share_error=1", loc)
+	}
+
+	getResp, err := noFollow.Get(ts.server.URL + "/share-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /share-target status = %d, want 303", getResp.StatusCode)
+	}
+	if loc := getResp.Header.Get("Location"); loc != "/" {
+		t.Fatalf("GET /share-target Location = %q, want /", loc)
 	}
 }
 
