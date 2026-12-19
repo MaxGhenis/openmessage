@@ -4,6 +4,7 @@ const SHARE_TARGET_DB_STORE = 'shares';
 const SHARE_TARGET_MAX_AGE_MS = 60 * 60 * 1000;
 const SHARE_TARGET_MAX_POST_BYTES = 100 * 1024 * 1024;
 const SHARE_TARGET_MAX_FILES = 20;
+const SHARE_TARGET_MAX_TEXT_CHARS = 65536;
 const SHARE_TARGET_MAX_STORED_SHARES = 10;
 const SHARE_TARGET_MAX_STORED_BYTES = 100 * 1024 * 1024;
 const STATIC_ASSETS = [
@@ -42,6 +43,59 @@ function isAcceptedShareMediaType(mimeType) {
   return normalized.startsWith('image/') || normalized.startsWith('video/');
 }
 
+class ShareTargetError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'ShareTargetError';
+    this.code = code;
+  }
+}
+
+function isShareRecordExpired(record, now = Date.now()) {
+  const createdAt = Number(record && record.createdAt);
+  return !Number.isFinite(createdAt) || createdAt <= 0 || (now - createdAt > SHARE_TARGET_MAX_AGE_MS);
+}
+
+function normalizeShareLines(value) {
+  return String(value || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function extractShareTokens(value) {
+  return String(value || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function combineShareTargetText(rawTitle, rawText, rawURL) {
+  const title = String(rawTitle || '').trim();
+  const text = String(rawText || '').trim();
+  const sharedURL = String(rawURL || '').trim();
+  const parts = [];
+  if (title) {
+    const textLines = new Set(normalizeShareLines(text));
+    const titleLines = normalizeShareLines(title);
+    if (!text || titleLines.some((line) => !textLines.has(line))) {
+      parts.push(title);
+    }
+  }
+  if (text) {
+    parts.push(text);
+  }
+  if (sharedURL) {
+    const combinedSoFar = parts.join('\n');
+    const existingLines = new Set(normalizeShareLines(combinedSoFar));
+    const existingTokens = new Set(extractShareTokens(combinedSoFar));
+    if (!existingLines.has(sharedURL) && !existingTokens.has(sharedURL)) {
+      parts.push(sharedURL);
+    }
+  }
+  return parts.join('\n').trim();
+}
+
 function shareRecordBytes(record) {
   if (!record) return 0;
   let bytes = typeof record.text === 'string' ? record.text.length * 2 : 0;
@@ -67,7 +121,7 @@ async function pruneExpiredSharePayloads() {
         const cursor = cursorReq.result;
         if (!cursor) return;
         const val = cursor.value;
-        if (!val || now - Number(val.createdAt || 0) > SHARE_TARGET_MAX_AGE_MS) {
+        if (!val || isShareRecordExpired(val, now)) {
           cursor.delete();
         }
         cursor.continue();
@@ -119,7 +173,7 @@ async function readCappedRequestFormData(request, maxBytes) {
 async function storeSharedPayload(record) {
   const incomingBytes = shareRecordBytes(record);
   if (incomingBytes > SHARE_TARGET_MAX_STORED_BYTES) {
-    throw new Error('Share target payload exceeds storage limit');
+    throw new ShareTargetError('1', 'Share target payload exceeds storage limit');
   }
   const db = await openShareTargetDB();
   try {
@@ -128,38 +182,37 @@ async function storeSharedPayload(record) {
       const store = tx.objectStore(SHARE_TARGET_DB_STORE);
       const now = Date.now();
       const existing = [];
+      let pendingError = null;
       const cursorReq = store.openCursor();
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (!cursor) {
-          existing.sort((a, b) => a.createdAt - b.createdAt);
-          let totalBytes = existing.reduce((sum, item) => sum + item.bytes, 0);
-          while (
-            existing.length > 0 &&
-            (existing.length >= SHARE_TARGET_MAX_STORED_SHARES || totalBytes + incomingBytes > SHARE_TARGET_MAX_STORED_BYTES)
+          const totalBytes = existing.reduce((sum, item) => sum + item.bytes, 0);
+          if (
+            existing.length >= SHARE_TARGET_MAX_STORED_SHARES ||
+            totalBytes + incomingBytes > SHARE_TARGET_MAX_STORED_BYTES
           ) {
-            const oldest = existing.shift();
-            store.delete(oldest.id);
-            totalBytes -= oldest.bytes;
+            pendingError = new ShareTargetError('storage_full', 'Share target storage is full');
+            tx.abort();
+            return;
           }
           store.put(record);
           return;
         }
         const val = cursor.value;
-        if (!val || now - Number(val.createdAt || 0) > SHARE_TARGET_MAX_AGE_MS) {
+        if (!val || isShareRecordExpired(val, now)) {
           cursor.delete();
         } else {
           existing.push({
             id: cursor.primaryKey,
-            createdAt: Number(val.createdAt || 0),
             bytes: shareRecordBytes(val),
           });
         }
         cursor.continue();
       };
       tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error || new Error('share target storage aborted'));
-      tx.onerror = () => reject(tx.error || new Error('share target storage failed'));
+      tx.onabort = () => reject(pendingError || tx.error || new Error('share target storage aborted'));
+      tx.onerror = () => reject(pendingError || tx.error || new Error('share target storage failed'));
     });
   } finally {
     db.close();
@@ -172,11 +225,17 @@ async function handleShareTarget(request) {
     const title = String(formData.get('title') || '').trim();
     const text = String(formData.get('text') || '').trim();
     const sharedURL = String(formData.get('url') || '').trim();
-    const textParts = [];
-    if (title && (!text || !text.includes(title))) textParts.push(title);
-    if (text) textParts.push(text);
-    if (sharedURL && (!text || !text.includes(sharedURL))) textParts.push(sharedURL);
-    const combinedText = textParts.join('\n').trim();
+    if (
+      title.length > SHARE_TARGET_MAX_TEXT_CHARS ||
+      text.length > SHARE_TARGET_MAX_TEXT_CHARS ||
+      sharedURL.length > SHARE_TARGET_MAX_TEXT_CHARS
+    ) {
+      return Response.redirect('/?share_error=1', 303);
+    }
+    const combinedText = combineShareTargetText(title, text, sharedURL);
+    if (combinedText.length > SHARE_TARGET_MAX_TEXT_CHARS) {
+      return Response.redirect('/?share_error=1', 303);
+    }
 
     const rawFiles = formData
       .getAll('media')
@@ -211,7 +270,8 @@ async function handleShareTarget(request) {
     return Response.redirect(`/?share=${encodeURIComponent(id)}`, 303);
   } catch (err) {
     console.error('Failed to process share target payload:', err);
-    return Response.redirect('/?share_error=1', 303);
+    const errorCode = err instanceof ShareTargetError && err.code === 'storage_full' ? 'storage_full' : '1';
+    return Response.redirect(`/?share_error=${errorCode}`, 303);
   }
 }
 
