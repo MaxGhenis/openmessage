@@ -390,7 +390,7 @@ func expectedTargetsEqual(a, b *sqlite.ExpectedTarget) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Kind != b.Kind || a.RemoteConversationID != b.RemoteConversationID {
+	if a.Kind != b.Kind || a.RemoteConversationID != b.RemoteConversationID || a.ExactPeers != b.ExactPeers {
 		return false
 	}
 	aIDs := append([]string(nil), a.PeerIdentityIDs...)
@@ -506,5 +506,6 @@ func verifyCarryExpectedTarget(
 		RemoteConversationID: conversation.RemoteConversationID,
 		PeerIdentityIDs:      freshPeerIDs,
 		PeerKeys:             append([]string(nil), expected.PeerKeys...),
+		ExactPeers:           expected.ExactPeers,
 	}, "", nil
 }

@@ -1688,3 +1688,127 @@ func TestSubmitTextV2GooglePersistsExpectedTargetAndBlocksRollbackProjectionWhen
 		t.Fatalf("published conversationIDs = %v, want none", events.conversationIDs)
 	}
 }
+
+func TestProjectorDefersWhenLegacyRosterHasMixedValidAndUnverifiableParticipants(t *testing.T) {
+	cases := []struct {
+		name         string
+		participants string
+	}{
+		{
+			name:         "mixed valid and blank non-self participant",
+			participants: `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"},{"name":"Unknown"}]`,
+		},
+		{
+			name:         "mixed valid and unkeyable non-self participant",
+			participants: `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"},{"name":"Broken","number":"+"}]`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			const legacyID = "google-group-proj-mixed"
+			v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+			alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+			if err != nil {
+				t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+			}
+			const carolID = "proj-mixed-carol"
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: carolID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol",
+				MetadataJSON: "{}", CreatedAtMS: time.Now().UnixMilli(), UpdatedAtMS: time.Now().UnixMilli(),
+			}); err != nil {
+				t.Fatalf("UpsertIdentity(Carol): %v", err)
+			}
+			if err := v2.UpsertConversation(sqlite.Conversation{
+				ConversationID: v2ConvID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+				Kind: sqlite.ConversationKindGroup, Title: "Alice + Carol",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: time.Now().UnixMilli(), UpdatedAtMS: time.Now().UnixMilli(),
+			}); err != nil {
+				t.Fatalf("UpsertConversation(): %v", err)
+			}
+			if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{
+				{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+			}); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(): %v", err)
+			}
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID, Name: "Alice + Carol", IsGroup: true,
+				Participants:  `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"}]`,
+				LastMessageTS: time.Now().UnixMilli(), SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(clean): %v", err)
+			}
+
+			adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+			adapter.EnqueueTextResult(bridge.SendResult{
+				RemoteMessageID: "gm-mixed-proj-canon",
+				AcceptedAt:      time.Now(),
+				EchoExpected:    true,
+			})
+			registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+			service := newSubmitTestService(t, v2, registry, nil)
+			deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+			sub, err := SubmitText(context.Background(), deps, TextInput{
+				ConversationID: legacyID, Body: "must not project into unverifiable mixed roster",
+				IdempotencyKey: "proj-mixed-" + tc.name,
+			})
+			if err != nil {
+				t.Fatalf("SubmitText(): %v", err)
+			}
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+
+			outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			events := &projectorTestEvents{}
+			projector := Projector{
+				V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+				Logger: zerolog.Nop(), Now: time.Now,
+			}
+
+			// 1. Concurrent swap right before the transactional write must be blocked by the in-tx guard.
+			swapped := false
+			beforeProjectLegacyWrite = func(outboxID, targetLegacyID string) {
+				if outboxID != sub.OutboxID || swapped {
+					return
+				}
+				swapped = true
+				if err := legacy.UpsertConversation(&db.Conversation{
+					ConversationID: legacyID, Name: "Alice + Carol + Extra", IsGroup: true,
+					Participants: tc.participants, LastMessageTS: time.Now().UnixMilli(), SourcePlatform: "sms",
+				}); err != nil {
+					t.Errorf("legacy.UpsertConversation(concurrent mixed): %v", err)
+				}
+			}
+			t.Cleanup(func() { beforeProjectLegacyWrite = nil })
+
+			cursor := newProjectorCursor(0)
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+				t.Fatalf("projectConfirmedSince(concurrent mixed) error = %v, want errProjectionTargetUnverifiable", err)
+			}
+			if !swapped {
+				t.Fatal("beforeProjectLegacyWrite did not fire")
+			}
+			if rows, err := legacy.GetMessagesByConversation(legacyID, 10); err != nil || len(rows) != 0 {
+				t.Fatalf("legacy rows after concurrent mixed swap = (%+v, %v), want 0", rows, err)
+			}
+
+			// 2. Preliminary check on the already-mixed legacy roster also defers without writing.
+			beforeProjectLegacyWrite = nil
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+				t.Fatalf("projectConfirmedSince(preliminary mixed) error = %v, want errProjectionTargetUnverifiable", err)
+			}
+			if rows, err := legacy.GetMessagesByConversation(legacyID, 10); err != nil || len(rows) != 0 {
+				t.Fatalf("legacy rows after preliminary mixed check = (%+v, %v), want 0", rows, err)
+			}
+		})
+	}
+}

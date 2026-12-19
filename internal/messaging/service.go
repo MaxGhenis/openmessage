@@ -853,6 +853,65 @@ func (s *MessageService) SendAgain(
 	if err != nil {
 		return Submission{}, fmt.Errorf("send again: parse prior expected target: %w", err)
 	}
+	if expectedTarget != nil {
+		if s.store == nil {
+			return Submission{}, fmt.Errorf(
+				"%w: cannot verify recipient binding for send again of outbox item %q without store",
+				ErrInvalidState,
+				outboxID,
+			)
+		}
+		conv, convErr := s.store.GetConversation(item.ConversationID)
+		if convErr != nil {
+			return Submission{}, fmt.Errorf("send again: load conversation %q: %w", item.ConversationID, convErr)
+		}
+		if conv.AccountID != item.AccountID {
+			return Submission{}, fmt.Errorf(
+				"send again: conversation %q belongs to account %q, want %q: %w",
+				item.ConversationID,
+				conv.AccountID,
+				item.AccountID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+		if isDisplacedRemoteConversationID(conv.RemoteConversationID) {
+			return Submission{}, fmt.Errorf(
+				"%w: send again: conversation %q is displaced: %w",
+				ErrInvalidState,
+				item.ConversationID,
+				sqlite.ErrDisplacedConversation,
+			)
+		}
+		if expectedTarget.Kind != "" && conv.Kind != expectedTarget.Kind {
+			return Submission{}, fmt.Errorf(
+				"send again: conversation %q kind changed from %q to %q: %w",
+				item.ConversationID,
+				expectedTarget.Kind,
+				conv.Kind,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+		if len(expectedTarget.PeerIdentityIDs) > 0 {
+			_, currentPeerIDs, peerErr := s.conversationRefWithPeerIDs(conv)
+			if peerErr != nil {
+				return Submission{}, fmt.Errorf("send again: load conversation roster: %w", peerErr)
+			}
+			if !exactPeerIDsMatch(expectedTarget.PeerIdentityIDs, currentPeerIDs) {
+				return Submission{}, fmt.Errorf(
+					"send again: conversation %q peer roster no longer matches original recipients: %w",
+					item.ConversationID,
+					sqlite.ErrConversationIdentityConflict,
+				)
+			}
+		}
+		// Kind and exact original recipients still match on a live binding:
+		// refresh RemoteConversationID to the live binding so a verified
+		// same-recipient rebind succeeds while enqueue still enforces exact
+		// binding, kind, and peer identity set atomically.
+		refreshed := *expectedTarget
+		refreshed.RemoteConversationID = conv.RemoteConversationID
+		expectedTarget = &refreshed
+	}
 	if item.State == sqlite.OutboxRejected &&
 		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
 		expectedTarget == nil &&

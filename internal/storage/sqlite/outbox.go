@@ -60,6 +60,38 @@ type ExpectedTarget struct {
 	RemoteConversationID string           `json:"remote_conversation_id"`
 	PeerIdentityIDs      []string         `json:"peer_identity_ids"`
 	PeerKeys             []string         `json:"peer_keys,omitempty"`
+	ExactPeers           bool             `json:"exact_peers,omitempty"`
+}
+
+func expectedTargetMatchesCurrent(
+	target *ExpectedTarget,
+	currentKind ConversationKind,
+	currentRemoteID string,
+	currentPeers map[string]struct{},
+) bool {
+	if target == nil {
+		return true
+	}
+	if target.Kind != "" && currentKind != target.Kind {
+		return false
+	}
+	if target.ExactPeers {
+		if target.RemoteConversationID != "" && currentRemoteID != target.RemoteConversationID {
+			return false
+		}
+		if len(target.PeerIdentityIDs) > 0 && !peerIDSetExactMatch(target.PeerIdentityIDs, currentPeers) {
+			return false
+		}
+		return true
+	}
+	if len(target.PeerIdentityIDs) == 0 {
+		return true
+	}
+	expectedPeers := make(map[string]struct{}, len(target.PeerIdentityIDs))
+	for _, id := range target.PeerIdentityIDs {
+		expectedPeers[id] = struct{}{}
+	}
+	return !googleRosterInvalidatesPendingSends(currentKind, expectedPeers, currentPeers)
 }
 
 func marshalExpectedTarget(target *ExpectedTarget) (*string, error) {
@@ -1897,9 +1929,7 @@ func (r *OutboxRepository) MarkTransportCalled(
 				return fmt.Errorf("mark transport called for outbox item %q: read active peers: %w", attempt.OutboxID, peerErr)
 			}
 			if !currentRemoteID.Valid ||
-				(expectedTarget.RemoteConversationID != "" && currentRemoteID.String != expectedTarget.RemoteConversationID) ||
-				(expectedTarget.Kind != "" && currentKind != expectedTarget.Kind) ||
-				!peerIDSetExactMatch(expectedTarget.PeerIdentityIDs, currentPeers) {
+				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers) {
 				return fmt.Errorf(
 					"mark transport called for outbox item %q: conversation %q kind/peers changed from expected target: %w",
 					attempt.OutboxID,
@@ -2061,9 +2091,7 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 		}
 		if expectedTarget != nil {
 			if !currentRemoteID.Valid ||
-				(expectedTarget.RemoteConversationID != "" && currentRemoteID.String != expectedTarget.RemoteConversationID) ||
-				(expectedTarget.Kind != "" && currentKind != expectedTarget.Kind) ||
-				!peerIDSetExactMatch(expectedTarget.PeerIdentityIDs, currentPeers) {
+				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers) {
 				invalidated = true
 			}
 		} else {

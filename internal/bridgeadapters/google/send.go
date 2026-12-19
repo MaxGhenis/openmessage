@@ -755,7 +755,13 @@ func (a *Adapter) SendMedia(
 		)
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
-	a.phoneAnswered(req.RequestID)
+	if req.Conversation.ExactPeers {
+		// Another required lookup runs after UploadMedia; reopen the silence gate
+		// without clearing this intent's failure count until both lookups succeed.
+		a.phoneAnswered("")
+	} else {
+		a.phoneAnswered(req.RequestID)
+	}
 	if conversation == nil {
 		failure := a.classifyMediaTransportError(
 			errors.New("get Google conversation: transport returned no conversation"),
@@ -887,6 +893,49 @@ func (a *Adapter) SendMedia(
 	}
 
 	if caption := strings.TrimSpace(req.Caption); caption != "" {
+		if req.Conversation.ExactPeers {
+			// The image SendMessage can take up to WholeCallTimeout; revalidate
+			// exact-peer recipients before sending the separate caption payload.
+			// Because the image was already delivered, always surface DispatchUncertain
+			// on failure so the dispatcher never treats the operation as undispatched
+			// or automatically re-sends the image.
+			captionRecheckCtx, cancelCaptionRecheck := context.WithTimeout(ctx, a.lookupTimeout())
+			refreshed, err := a.getConversationBounded(captionRecheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+			cancelCaptionRecheck()
+			if err != nil {
+				failure := a.classifyMediaTransportError(
+					fmt.Errorf("recheck Google conversation before media caption: %w", err),
+					"google_caption_conversation_get_failed",
+					bridge.DispatchUncertain,
+				)
+				failure.Dispatch = bridge.DispatchUncertain
+				return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
+			}
+			a.phoneAnswered("")
+			if refreshed == nil {
+				failure := a.classifyMediaTransportError(
+					errors.New("recheck Google conversation before media caption: transport returned no conversation"),
+					"google_caption_conversation_get_failed",
+					bridge.DispatchUncertain,
+				)
+				failure.Dispatch = bridge.DispatchUncertain
+				return bridge.SendResult{}, failure
+			}
+			if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed); refused != nil {
+				refused.Dispatch = bridge.DispatchUncertain
+				return bridge.SendResult{}, *refused
+			}
+			if err := ctx.Err(); err != nil {
+				return bridge.SendResult{}, bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_media",
+					Fingerprint: "google_caption_context_done",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       err,
+				}
+			}
+			participantID, sim = app.ExtractSIMAndParticipant(refreshed)
+		}
 		replyToID := ""
 		if req.ReplyTo != nil {
 			replyToID = req.ReplyTo.RemoteID

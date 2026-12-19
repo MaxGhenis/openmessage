@@ -383,6 +383,7 @@ func checkGoogleLegacyRoster(
 			return googleRosterMismatch, nil, nil
 		}
 	}
+	expected.ExactPeers = true
 	return googleRosterMatch, expected, nil
 }
 
@@ -401,6 +402,9 @@ func parseLegacyGooglePeerKeys(
 	}
 	legacyPeerKeys := make(map[string]struct{}, len(rawParticipants))
 	for _, p := range rawParticipants {
+		if p.IsMe || p.IsMeCamel {
+			continue
+		}
 		val := strings.TrimSpace(p.Number)
 		if val == "" {
 			val = strings.TrimSpace(p.Phone)
@@ -414,12 +418,15 @@ func parseLegacyGooglePeerKeys(
 		if val == "" {
 			val = strings.TrimSpace(p.ContactID)
 		}
-		if val == "" || p.IsMe || p.IsMeCamel || strings.EqualFold(val, "me") {
+		if strings.EqualFold(val, "me") {
 			continue
+		}
+		if val == "" {
+			return nil, false
 		}
 		key, kerr := v2keys.IdentityKey(accountID, "sms", val)
 		if kerr != nil {
-			continue
+			return nil, false
 		}
 		canon := key.Kind + "\x1f" + key.Canonical
 		if _, isSelf := selfKeys[canon]; isSelf {

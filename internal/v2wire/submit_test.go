@@ -1192,3 +1192,103 @@ func TestConcurrentRosterRejectionDoesNotAbortUnrelatedDispatchBatch(t *testing.
 		})
 	}
 }
+
+func TestSendAgainAfterVerifiedSameRecipientRebindAndDisplacement(t *testing.T) {
+	for _, mode := range []string{"adopted", "native"} {
+		t.Run(mode, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			const legacyID = "google-migrated"
+			v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+			adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+			registry := scriptedDispatchRegistry{
+				adapter: adapter,
+				caps:    bridge.CapabilitySet{TextSend: true},
+			}
+			service := newSubmitTestService(t, v2, registry, nil)
+
+			var sub messaging.Submission
+			var err error
+			if mode == "adopted" {
+				sub, err = SubmitText(context.Background(), Deps{
+					Legacy: legacy, V2: v2, Service: service, Registry: registry,
+				}, TextInput{
+					ConversationID: legacyID, Body: "resend after same-recipient rebind",
+					IdempotencyKey: "send-again-rebind-orig-" + mode,
+				})
+			} else {
+				sub, err = SubmitTextV2(context.Background(), NativeDeps{
+					V2: v2, Service: service, Registry: registry,
+				}, TextInput{
+					ConversationID: v2ConvID, Body: "resend after same-recipient rebind",
+					IdempotencyKey: "send-again-rebind-orig-" + mode,
+				})
+			}
+			if err != nil {
+				t.Fatalf("initial submit (%s): %v", mode, err)
+			}
+
+			// Displace the conversation so the queued intent rejects cleanly.
+			nowMS := time.Now().UnixMilli()
+			if _, err := v2.DisplaceConversationRemoteID(googleAccountID, legacyID, nowMS+1000); err != nil {
+				t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+			}
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(displaced): %v", err)
+			}
+			rejected, err := service.Get(context.Background(), sub.OutboxID)
+			if err != nil || rejected.State != messaging.OutboxRejected {
+				t.Fatalf("rejected delivery = (%+v, %v), want rejected", rejected, err)
+			}
+
+			// 1. While still displaced, SendAgain must fail with ErrInvalidState.
+			if _, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-displaced-"+mode); !errors.Is(err, messaging.ErrInvalidState) {
+				t.Fatalf("SendAgain(while displaced) error = %v, want ErrInvalidState", err)
+			}
+
+			// 2. Rebind to a new live remote ID with the SAME verified Alice roster: SendAgain succeeds!
+			const newRemoteID = "2655"
+			if err := v2.ReassignConversationRemoteID(googleAccountID, newRemoteID, v2ConvID, nowMS+2000); err != nil {
+				t.Fatalf("ReassignConversationRemoteID(): %v", err)
+			}
+			adapter.EnqueueTextResult(bridge.SendResult{
+				RemoteMessageID: "gm-resent-rebound-" + mode,
+				AcceptedAt:      time.Now(),
+				EchoExpected:    true,
+			})
+			resent, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-rebound-"+mode)
+			if err != nil {
+				t.Fatalf("SendAgain(after same-recipient rebind/%s): %v", mode, err)
+			}
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(resent): %v", err)
+			}
+			confirmed, err := service.Get(context.Background(), resent.OutboxID)
+			if err != nil || confirmed.State != messaging.OutboxConfirmed {
+				t.Fatalf("resent delivery = (%+v, %v), want confirmed", confirmed, err)
+			}
+			reqs := adapter.TextRequests()
+			if len(reqs) != 1 || reqs[0].Conversation.RemoteID != newRemoteID {
+				t.Fatalf("dispatched requests = %+v, want 1 to rebound RemoteID %q", reqs, newRemoteID)
+			}
+
+			// 3. If the rebound thread's roster then changes to Bob, SendAgain refuses with ErrConversationIdentityConflict.
+			const bobID = "identity-bob-rebind-reject-" + mode
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+				MetadataJSON: "{}", CreatedAtMS: nowMS + 3000, UpdatedAtMS: nowMS + 3000,
+			}); err != nil {
+				t.Fatalf("UpsertIdentity(Bob): %v", err)
+			}
+			if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+				AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+				Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+			}}); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(Bob): %v", err)
+			}
+			if _, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-replacement-"+mode); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+				t.Fatalf("SendAgain(after replacement/%s) error = %v, want ErrConversationIdentityConflict", mode, err)
+			}
+		})
+	}
+}

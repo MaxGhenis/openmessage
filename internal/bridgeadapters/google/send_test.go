@@ -1448,8 +1448,10 @@ type fakeMediaSendClient struct {
 	onUpload           func()
 	conversationResult *gmproto.Conversation
 	conversationErr    error
+	onGetConversation  func(call int) (*gmproto.Conversation, error)
 	sendResults        []*gmproto.SendMessageResponse
 	sendErrors         []error
+	onSendMessage      func(call int)
 
 	uploadCalls          int
 	getConversationCalls int
@@ -1474,12 +1476,18 @@ func (f *fakeMediaSendClient) UploadMedia(_ context.Context, data []byte, filena
 func (f *fakeMediaSendClient) GetConversation(_ context.Context, conversationID string) (*gmproto.Conversation, error) {
 	f.getConversationCalls++
 	f.conversationID = conversationID
+	if f.onGetConversation != nil {
+		return f.onGetConversation(f.getConversationCalls)
+	}
 	return f.conversationResult, f.conversationErr
 }
 
 func (f *fakeMediaSendClient) SendMessage(_ context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 	f.sent = append(f.sent, payload)
 	index := len(f.sent) - 1
+	if f.onSendMessage != nil {
+		f.onSendMessage(len(f.sent))
+	}
 	var result *gmproto.SendMessageResponse
 	if index < len(f.sendResults) {
 		result = f.sendResults[index]

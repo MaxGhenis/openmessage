@@ -342,7 +342,8 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	if mismatchErr := expectedTargetMismatch(item, conversation, peerIDs); mismatchErr != nil {
+	exactPeers, mismatchErr := expectedTargetMismatch(item, conversation, peerIDs)
+	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
 			item,
@@ -351,7 +352,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			mismatchErr,
 		)
 	}
-	if item.ExpectedTargetJSON != nil {
+	if exactPeers {
 		conversationRef.ExactPeers = true
 	}
 	var googlePeerIDs []string
@@ -543,7 +544,8 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	if mismatchErr := expectedTargetMismatch(item, conversation, peerIDs); mismatchErr != nil {
+	exactPeers, mismatchErr := expectedTargetMismatch(item, conversation, peerIDs)
+	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
 			item,
@@ -552,7 +554,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			mismatchErr,
 		)
 	}
-	if item.ExpectedTargetJSON != nil {
+	if exactPeers {
 		conversationRef.ExactPeers = true
 	}
 	var googlePeerIDs []string
@@ -840,7 +842,8 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	if mismatchErr := expectedTargetMismatch(item, conversation, peerIDs); mismatchErr != nil {
+	exactPeers, mismatchErr := expectedTargetMismatch(item, conversation, peerIDs)
+	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
 			item,
@@ -849,7 +852,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			mismatchErr,
 		)
 	}
-	if item.ExpectedTargetJSON != nil {
+	if exactPeers {
 		conversationRef.ExactPeers = true
 	}
 	var googlePeerIDs []string
@@ -1537,54 +1540,89 @@ func missingDerivedGooglePeerRoster(
 }
 
 // expectedTargetMismatch checks an intent's persisted immutable target snapshot
-// (kind, remote ID, and exact peer identity IDs) against the current
-// conversation at dispatch time.
+// expectedTargetMismatch verifies a persisted expected_target_json snapshot
+// against the current conversation at dispatch time and reports whether the
+// transport should enforce ExactPeers (true for adopted legacy Google sends,
+// false for ordinary native v2 Google sends whose snapshot preserves rollback
+// projection evidence without tightening group/self-only dispatch rules).
 func expectedTargetMismatch(
 	item sqlite.OutboxItem,
 	conversation sqlite.Conversation,
 	currentPeerIDs []string,
-) error {
+) (bool, error) {
 	expected, err := item.ExpectedTarget()
 	if err != nil {
-		return fmt.Errorf("refuse send: invalid expected target: %w", err)
+		return false, fmt.Errorf("refuse send: invalid expected target: %w", err)
 	}
 	if expected == nil {
-		return nil
+		return false, nil
 	}
 	if expected.Kind != "" && conversation.Kind != expected.Kind {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"refuse send: conversation %q kind changed from %q to %q",
 			conversation.ConversationID,
 			expected.Kind,
 			conversation.Kind,
 		)
 	}
-	if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
-		return fmt.Errorf(
-			"refuse send: conversation %q remote binding changed from %q to %q",
-			conversation.ConversationID,
-			expected.RemoteConversationID,
-			conversation.RemoteConversationID,
-		)
+	if expected.ExactPeers {
+		if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
+			return false, fmt.Errorf(
+				"refuse send: conversation %q remote binding changed from %q to %q",
+				conversation.ConversationID,
+				expected.RemoteConversationID,
+				conversation.RemoteConversationID,
+			)
+		}
+		if len(expected.PeerIdentityIDs) > 0 && !exactPeerIDsMatch(expected.PeerIdentityIDs, currentPeerIDs) {
+			return false, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+		}
+		return true, nil
 	}
 	if len(expected.PeerIdentityIDs) > 0 {
-		if len(currentPeerIDs) != len(expected.PeerIdentityIDs) {
-			return fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
-		}
-		want := make(map[string]struct{}, len(expected.PeerIdentityIDs))
-		for _, id := range expected.PeerIdentityIDs {
-			want[id] = struct{}{}
-		}
-		if len(want) != len(currentPeerIDs) {
-			return fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
-		}
-		for _, id := range currentPeerIDs {
-			if _, ok := want[id]; !ok {
-				return fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+		if conversation.Kind == sqlite.ConversationKindGroup {
+			if len(currentPeerIDs) == 0 || !peerIDsOverlap(expected.PeerIdentityIDs, currentPeerIDs) {
+				return false, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 			}
+		} else if !exactPeerIDsMatch(expected.PeerIdentityIDs, currentPeerIDs) {
+			return false, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 		}
 	}
-	return nil
+	return false, nil
+}
+
+func exactPeerIDsMatch(wantIDs, currentIDs []string) bool {
+	if len(currentIDs) != len(wantIDs) {
+		return false
+	}
+	want := make(map[string]struct{}, len(wantIDs))
+	for _, id := range wantIDs {
+		want[id] = struct{}{}
+	}
+	if len(want) != len(currentIDs) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(currentIDs))
+	for _, id := range currentIDs {
+		if _, ok := want[id]; !ok {
+			return false
+		}
+		seen[id] = struct{}{}
+	}
+	return len(seen) == len(want)
+}
+
+func peerIDsOverlap(wantIDs, currentIDs []string) bool {
+	want := make(map[string]struct{}, len(wantIDs))
+	for _, id := range wantIDs {
+		want[id] = struct{}{}
+	}
+	for _, id := range currentIDs {
+		if _, ok := want[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // identityKeyRefs carries identities' natural keys only: an adapter compares

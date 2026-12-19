@@ -1199,3 +1199,61 @@ func withoutDevice(devices []sqlite.Device, deviceID string) []sqlite.Device {
 	}
 	return kept
 }
+
+func TestMirrorRefusesGoogleAdoptionWithMixedValidAndUnverifiableLegacyParticipants(t *testing.T) {
+	cases := []struct {
+		name         string
+		participants string
+	}{
+		{
+			name:         "mixed valid and blank non-self participant",
+			participants: `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"},{"name":"Unknown"}]`,
+		},
+		{
+			name:         "mixed valid and unkeyable non-self participant",
+			participants: `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"},{"name":"Broken","number":"+"}]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			const legacyID = "google-group-mixed-legacy"
+			v2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+			alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+			if err != nil {
+				t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+			}
+			const carolID = "identity-carol-mixed-legacy"
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: carolID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol",
+				MetadataJSON: "{}", CreatedAtMS: 1_900_000_000_000, UpdatedAtMS: 1_900_000_000_000,
+			}); err != nil {
+				t.Fatalf("UpsertIdentity(Carol): %v", err)
+			}
+			if err := v2.UpsertConversation(sqlite.Conversation{
+				ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+				Kind: sqlite.ConversationKindGroup, Title: "Alice + Carol",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: 1_900_000_000_000, UpdatedAtMS: 1_900_000_000_000,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(): %v", err)
+			}
+			if err := v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{
+				{AccountID: googleAccountID, ConversationID: v2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: googleAccountID, ConversationID: v2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+			}); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(): %v", err)
+			}
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID, Name: "Alice + Carol + Extra", IsGroup: true,
+				Participants: tc.participants, LastMessageTS: 1_900_000_000_000, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(): %v", err)
+			}
+			if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+				t.Fatalf("MirrorConversation(%s) error = %v, want ErrConversationIdentityConflict", tc.name, err)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package google
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 // Fictional numbers in the 555-01xx range reserved for examples. The stored
@@ -334,5 +337,350 @@ func TestDispatchRefusesAStaleGoogleBindingEndToEnd(t *testing.T) {
 	}
 	if f.text.sendCalls != 1 {
 		t.Fatalf("SendMessage called %d times, want 1", f.text.sendCalls)
+	}
+}
+
+func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *testing.T) {
+	const targetCarol = "+15550100003"
+
+	t.Run("adapter surfaces DispatchUncertain and suppresses caption", func(t *testing.T) {
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+			conversationResult: phoneThread(true, targetVic, targetCarol),
+			sendResults: []*gmproto.SendMessageResponse{
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+			},
+		}
+		fake.onSendMessage = func(call int) {
+			if call == 1 {
+				// Membership swaps while image SendMessage is in flight.
+				fake.conversationResult = phoneThread(true, targetLee, targetCarol)
+			}
+		}
+		a := newMediaSendTestAdapter(t, fake)
+		ref := storedThreadRef("group", targetVic, targetCarol)
+		ref.ExactPeers = true
+		mediaSentCalled := false
+
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: ref,
+			Reader:       bytes.NewBufferString("data"),
+			Size:         4,
+			Filename:     "photo.png",
+			MIME:         "image/png",
+			Caption:      "caption must not reach swapped group",
+			RequestID:    "request-caption-swap",
+			MediaSent:    func() { mediaSentCalled = true },
+		})
+		failure := requireMediaOpError(t, err)
+		if failure.Class != bridge.FailureRecipientMismatch ||
+			failure.Operation != "send_media" ||
+			failure.Dispatch != bridge.DispatchUncertain {
+			t.Fatalf("failure = %+v, want recipient_mismatch send_media with DispatchUncertain", failure)
+		}
+		if !mediaSentCalled {
+			t.Fatal("MediaSent callback did not run after image succeeded")
+		}
+		if fake.getConversationCalls != 3 {
+			t.Fatalf("GetConversation calls = %d, want 3 (pre-upload, post-upload, pre-caption)", fake.getConversationCalls)
+		}
+		if len(fake.sent) != 1 {
+			t.Fatalf("SendMessage calls = %d, want 1 (image only, caption suppressed)", len(fake.sent))
+		}
+	})
+
+	t.Run("dispatcher marks uncertain and never resends delivered image", func(t *testing.T) {
+		ctx := context.Background()
+		clock := &reactionDispatchClock{now: time.UnixMilli(1_900_000_000_000)}
+		store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+		if err != nil {
+			t.Fatalf("sqlite.Open(): %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+		if err != nil {
+			t.Fatalf("blob.New(): %v", err)
+		}
+		nowMS := clock.Now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID: reactionDispatchAccountID, BridgeKey: "google", DisplayName: "Google Messages",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		convID := v2keys.DeriveID("conversation", reactionDispatchAccountID, "remote-conversation")
+		if err := store.UpsertConversation(sqlite.Conversation{
+			ConversationID: convID, AccountID: reactionDispatchAccountID,
+			RemoteConversationID: "remote-conversation", Kind: sqlite.ConversationKindGroup, Title: "Vic + Carol",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		addIdentity := func(number string, isSelf bool) string {
+			id := v2keys.DeriveID("identity", reactionDispatchAccountID, "e164\x1f"+number)
+			if err := store.UpsertIdentity(sqlite.Identity{
+				IdentityID: id, AccountID: reactionDispatchAccountID, Kind: "e164", CanonicalValue: number,
+				RawValue: number, IsSelf: isSelf, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertIdentity(%s): %v", number, err)
+			}
+			return id
+		}
+		selfID := addIdentity(targetSelf, true)
+		vicID := addIdentity(targetVic, false)
+		carolID := addIdentity(targetCarol, false)
+		if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: vicID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(): %v", err)
+		}
+
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+			conversationResult: phoneThread(true, targetVic, targetCarol),
+			sendResults: []*gmproto.SendMessageResponse{
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+			},
+		}
+		fake.onSendMessage = func(call int) {
+			if call == 1 {
+				fake.conversationResult = phoneThread(true, targetLee, targetCarol)
+			}
+		}
+		adapter := newMediaSendTestAdapter(t, fake)
+		registry := reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: adapter}
+		service, err := messaging.NewMessageService(store, registry, blobs, clock, messaging.CryptoIDSource{})
+		if err != nil {
+			t.Fatalf("NewMessageService(): %v", err)
+		}
+		sub, err := service.SendMedia(ctx, messaging.SendMediaCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:                    reactionDispatchAccountID,
+				ConversationID:               convID,
+				ExpectedRemoteConversationID: "remote-conversation",
+				ExpectedTarget: &sqlite.ExpectedTarget{
+					Kind:                 sqlite.ConversationKindGroup,
+					RemoteConversationID: "remote-conversation",
+					PeerIdentityIDs:      []string{vicID, carolID},
+					PeerKeys:             []string{"e164\x1f" + targetVic, "e164\x1f" + targetCarol},
+					ExactPeers:           true,
+				},
+				IdempotencyKey: "caption-swap-dispatch-1",
+			},
+			Content:  bytes.NewBufferString("imgdata"),
+			Filename: "photo.png",
+			MIME:     "image/png",
+			Caption:  "caption blocked after swap",
+		})
+		if err != nil {
+			t.Fatalf("SendMedia(): %v", err)
+		}
+		if _, err := service.DispatchDue(ctx, 10); err != nil {
+			t.Fatalf("DispatchDue(1): %v", err)
+		}
+		delivery, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || delivery.State != messaging.OutboxUncertain {
+			t.Fatalf("delivery = (%+v, %v), want uncertain (delivered image preserved)", delivery, err)
+		}
+		// Advancing the clock must never resend the delivered image.
+		clock.Advance(time.Hour)
+		if _, err := service.DispatchDue(ctx, 10); err != nil {
+			t.Fatalf("DispatchDue(2): %v", err)
+		}
+		if len(fake.sent) != 1 {
+			t.Fatalf("SendMessage calls after retry window = %d, want 1", len(fake.sent))
+		}
+	})
+}
+
+func TestSendMediaPostUploadLookupTimeoutsReachStuckThreshold(t *testing.T) {
+	const targetCarol = "+15550100003"
+	fake := &fakeMediaSendClient{
+		uploadResult: &gmproto.MediaContent{MediaID: "uploaded"},
+	}
+	fake.onGetConversation = func(call int) (*gmproto.Conversation, error) {
+		// Pre-upload lookup (odd call) succeeds; post-upload lookup (even call) times out.
+		if call%2 == 1 {
+			return phoneThread(true, targetVic, targetCarol), nil
+		}
+		return nil, unanswered(gmproto.ActionType_GET_CONVERSATION)
+	}
+	a := newMediaSendTestAdapter(t, fake)
+	clock := newSilenceClock()
+	a.silence.now = clock.Now
+
+	ref := storedThreadRef("group", targetVic, targetCarol)
+	ref.ExactPeers = true
+
+	for attempt := 1; attempt <= phoneSilenceMaxStuck; attempt++ {
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: ref,
+			Reader:       bytes.NewBufferString("data"),
+			Size:         4,
+			Filename:     "photo.png",
+			MIME:         "image/png",
+			RequestID:    "media-stuck-recheck-req",
+		})
+		failure := requireMediaOpError(t, err)
+		if failure.Dispatch != bridge.DispatchNotCalled {
+			t.Fatalf("attempt %d: Dispatch = %q, want DispatchNotCalled", attempt, failure.Dispatch)
+		}
+		if attempt < phoneSilenceMaxStuck {
+			if failure.Class != bridge.FailureTransient || failure.Fingerprint != "google_conversation_get_unanswered" {
+				t.Fatalf("attempt %d: failure = %+v, want transient google_conversation_get_unanswered", attempt, failure)
+			}
+			clock.Advance(failure.RetryAt.Sub(clock.Now()) + time.Hour)
+			continue
+		}
+		if failure.Class != bridge.FailureUnsupported || failure.Fingerprint != "google_conversation_get_never_answered" {
+			t.Fatalf("attempt %d: failure = %+v, want unsupported google_conversation_get_never_answered", attempt, failure)
+		}
+	}
+	if len(fake.sent) != 0 {
+		t.Fatalf("SendMessage calls = %d, want 0", len(fake.sent))
+	}
+}
+
+func TestNativeSubmitV2GooglePreservesOrdinaryGroupOverlapAndSelfOnlyPolicy(t *testing.T) {
+	const targetCarol = "+15550100003"
+	ctx := context.Background()
+	clock := &reactionDispatchClock{now: time.UnixMilli(1_900_000_000_000)}
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	nowMS := clock.Now().UnixMilli()
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: reactionDispatchAccountID, BridgeKey: "google", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	convID := v2keys.DeriveID("conversation", reactionDispatchAccountID, "remote-conversation")
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID: convID, AccountID: reactionDispatchAccountID,
+		RemoteConversationID: "remote-conversation", Kind: sqlite.ConversationKindGroup, Title: "Vic + Carol",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	addIdentity := func(number string, isSelf bool) string {
+		id := v2keys.DeriveID("identity", reactionDispatchAccountID, "e164\x1f"+number)
+		if err := store.UpsertIdentity(sqlite.Identity{
+			IdentityID: id, AccountID: reactionDispatchAccountID, Kind: "e164", CanonicalValue: number,
+			RawValue: number, IsSelf: isSelf, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", number, err)
+		}
+		return id
+	}
+	selfID := addIdentity(targetSelf, true)
+	vicID := addIdentity(targetVic, false)
+	carolID := addIdentity(targetCarol, false)
+	leeID := addIdentity(targetLee, false)
+	if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: vicID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(initial): %v", err)
+	}
+
+	fakeText := &fakeTextSendClient{
+		conversationResult: phoneThread(true, targetCarol, targetLee),
+		sendResult:         &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
+	}
+	fakeMedia := &fakeMediaSendClient{
+		uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+		conversationResult: phoneThread(true, targetCarol, targetLee),
+		sendResults: []*gmproto.SendMessageResponse{
+			{Status: gmproto.SendMessageResponse_SUCCESS},
+			{Status: gmproto.SendMessageResponse_SUCCESS},
+		},
+	}
+	adapter := newTextSendTestAdapter(t, fakeText)
+	installMediaSendClient(t, adapter.host.GetClient(), fakeMedia)
+	registry := reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: adapter}
+	service, err := messaging.NewMessageService(store, registry, blobs, clock, messaging.CryptoIDSource{})
+	if err != nil {
+		t.Fatalf("NewMessageService(): %v", err)
+	}
+	deps := v2wire.NativeDeps{V2: store, Service: service, Registry: registry}
+
+	// 1. Overlapping group: submit native text + media for {Vic, Carol}, then Lee joins
+	// in v2 ({Vic, Carol, Lee}) while the phone reports overlapping {Carol, Lee}.
+	textOverlap, err := v2wire.SubmitTextV2(ctx, deps, v2wire.TextInput{
+		ConversationID: convID, Body: "native overlap text", IdempotencyKey: "native-overlap-text",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(overlap): %v", err)
+	}
+	mediaOverlap, err := v2wire.SubmitMediaV2(ctx, deps, v2wire.MediaInput{
+		ConversationID: convID, Content: bytes.NewBufferString("img1"),
+		Filename: "a.png", MIME: "image/png", IdempotencyKey: "native-overlap-media",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMediaV2(overlap): %v", err)
+	}
+	if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: vicID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: leeID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(Lee joined): %v", err)
+	}
+	if _, err := service.DispatchDue(ctx, 10); err != nil {
+		t.Fatalf("DispatchDue(overlap): %v", err)
+	}
+	for _, id := range []string{textOverlap.OutboxID, mediaOverlap.OutboxID} {
+		d, err := service.Get(ctx, id)
+		if err != nil || d.State != messaging.OutboxConfirmed {
+			t.Fatalf("native overlap send %q = (%+v, %v), want confirmed", id, d, err)
+		}
+	}
+	if fakeMedia.getConversationCalls != 1 {
+		t.Fatalf("native media GetConversation calls = %d, want 1 (ExactPeers=false)", fakeMedia.getConversationCalls)
+	}
+
+	// 2. Self-only phone response: native text + media still succeed under ordinary policy.
+	fakeText.conversationResult = phoneThread(true)
+	fakeMedia.conversationResult = phoneThread(true)
+	textSelfOnly, err := v2wire.SubmitTextV2(ctx, deps, v2wire.TextInput{
+		ConversationID: convID, Body: "native self-only text", IdempotencyKey: "native-selfonly-text",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(self-only): %v", err)
+	}
+	mediaSelfOnly, err := v2wire.SubmitMediaV2(ctx, deps, v2wire.MediaInput{
+		ConversationID: convID, Content: bytes.NewBufferString("img2"),
+		Filename: "b.png", MIME: "image/png", IdempotencyKey: "native-selfonly-media",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMediaV2(self-only): %v", err)
+	}
+	if _, err := service.DispatchDue(ctx, 10); err != nil {
+		t.Fatalf("DispatchDue(self-only): %v", err)
+	}
+	for _, id := range []string{textSelfOnly.OutboxID, mediaSelfOnly.OutboxID} {
+		d, err := service.Get(ctx, id)
+		if err != nil || d.State != messaging.OutboxConfirmed {
+			t.Fatalf("native self-only send %q = (%+v, %v), want confirmed", id, d, err)
+		}
 	}
 }

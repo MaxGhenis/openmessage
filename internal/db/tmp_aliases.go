@@ -2241,7 +2241,6 @@ func (st messageSlotState) ownedByGoogleConversation(conversationID string) bool
 	return st.conversationID == conversationID && st.isFromMe && (plat == "" || plat == "sms")
 }
 
-// ProjectGoogleV2OutgoingMessage atomically projects a confirmed Google V2
 // ErrLegacyConversationUnavailable signals that a legacy conversation or its
 // participant roster was temporarily missing inside a guarded projection write
 // transaction so the caller can retry later.
