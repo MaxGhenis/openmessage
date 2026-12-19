@@ -166,6 +166,9 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			}
 			return textResult(fmt.Sprintf("Media sent to %s (%s): %s", conversationName(conv), conversationID, filename)), nil
 		case "", "sms":
+			if err := db.ValidateGoogleMessageTarget(replyToID); err != nil {
+				return errorResult(err.Error()), nil
+			}
 			media, err := uploadGoogleMedia(a, data, filename, mimeType)
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {

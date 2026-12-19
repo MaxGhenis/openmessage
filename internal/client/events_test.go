@@ -617,6 +617,35 @@ func TestHandleMessage_NotifiesOnlyFreshIncomingMessages(t *testing.T) {
 	}
 }
 
+func TestHandleMessage_SavedReplayIsSilent(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	old := &libgm.WrappedMessage{Message: &gmproto.Message{
+		MessageID: "700", ConversationID: "2916", Timestamp: 1000 * 1000, Type: 3,
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Image from phone"}},
+		}},
+	}}
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	h.handleMessage(old)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "700", ConversationID: "4100", TimestampMS: 86400000, Body: "new message",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.OnIncomingMessage = func(*db.Message) { t.Error("replay notified as incoming") }
+	h.OnPhoneRespondingChange = func(bool) { t.Error("replay changed phone state") }
+	h.OnPendingMedia = func(string, string) { t.Error("replay scheduled media refresh") }
+	h.OnMessagesChange = func(string) { t.Error("replay announced message change") }
+	h.OnConversationsChange = func() { t.Error("replay announced conversation change") }
+	h.handleMessage(old)
+}
+
 func TestHandleMessageChecksEditsOnlyOnFirstLiveDelivery(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {

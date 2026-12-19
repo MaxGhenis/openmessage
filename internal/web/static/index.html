@@ -14233,10 +14233,27 @@ html[data-theme="light"] .theme-icon-moon {
     });
   }
 
-  function mergeMessages(existing, incoming) {
+  function mergeMessages(existing, incoming, incomingIsFresher = true) {
     const byId = new Map();
     existing.forEach(m => byId.set(messageIDString(m), m));
-    incoming.forEach(m => byId.set(messageIDString(m), m));
+    // A phone change can leave the old text cached under the reused number.
+    // Evict only that cached row before adding the server's current page.
+    for (const m of incoming) {
+      const id = messageIDString(m);
+      if (!id.startsWith('saved:')) continue;
+      const number = id.split(':')[1];
+      const old = byId.get(number);
+      if (old && old.ConversationID === m.ConversationID && old.TimestampMS === m.TimestampMS && old.Body === m.Body) {
+        byId.delete(number);
+      }
+    }
+    incoming.forEach(m => {
+      const id = messageIDString(m);
+      const cached = byId.get(id);
+      if (!cached || incomingIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
+        byId.set(id, m);
+      }
+    });
     return sortMessagesChronologically(Array.from(byId.values()));
   }
 
@@ -14278,19 +14295,6 @@ html[data-theme="light"] .theme-icon-moon {
       if (aReacts !== bReacts) return true;
     }
     return false;
-  }
-
-  function mergeOlderMessages(olderMsgs, existingMsgs, olderIsFresher) {
-    const byId = new Map();
-    existingMsgs.forEach(m => byId.set(messageIDString(m), m));
-    olderMsgs.forEach(m => {
-      const id = messageIDString(m);
-      const cached = byId.get(id);
-      if (!cached || olderIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
-        byId.set(id, m);
-      }
-    });
-    return sortMessagesChronologically(Array.from(byId.values()));
   }
 
   async function messageExistsOnServer(convoId, messageID) {
@@ -15864,7 +15868,7 @@ html[data-theme="light"] .theme-icon-moon {
           return true;
         });
         const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
-        let mergedOlder = mergeOlderMessages(survivingOlderMsgs, survivingLoadedMsgs, olderIsFresher);
+        let mergedOlder = mergeMessages(survivingLoadedMsgs, survivingOlderMsgs, olderIsFresher);
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
@@ -20986,6 +20990,11 @@ html[data-theme="light"] .theme-icon-moon {
   // ─── Reply ───
   function setReplyTo(msg) {
     if (composeSendInFlight && editingMsg) {
+      return;
+    }
+    // SMS attachments are queued separately without a reply ID.
+    if (messageIDString(msg).startsWith('saved:')) {
+      showThreadFeedback("This message was kept from before a phone change and can't be replied to.", 'send');
       return;
     }
     if (!conversationSupportsOutbound(activeConversation)) {

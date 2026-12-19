@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,11 +17,13 @@ import (
 const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited, replaced_by`
 
 var ErrMessageNotFound = errors.New("message not found")
+var ErrSavedMessageTarget = errors.New("This message was kept from before a phone change and can't be replied to or reacted to.")
 
 const (
 	MaxTranscriptBytes      = 64 << 10
 	MaxTranscriptModelBytes = 128
 	sequenceMessageIngest   = "message_ingest"
+	savedMessagePrefix      = "saved:"
 )
 
 func currentSequenceTx(tx *sql.Tx, name string) (int64, error) {
@@ -86,6 +90,7 @@ func (s *Store) UpsertArchivedMessage(m *Message) error {
 
 type messageUpsertState struct {
 	Existed           bool
+	SavedReplay       bool
 	NewlyReconcilable bool
 	IngestSeq         int64
 }
@@ -115,7 +120,65 @@ func (s *Store) upsertMessageAndIndexStateTx(tx *sql.Tx, m *Message, fixedIngest
 	return s.upsertMessageAndIndexCoreTx(tx, m, fixedIngestSeq, fixedIngestSeq > 0 || shouldTrackIngestSeq(m))
 }
 
+// ValidateGoogleMessageTarget rejects local copies before any Google request.
+func ValidateGoogleMessageTarget(id string) error {
+	if strings.HasPrefix(strings.TrimSpace(id), savedMessagePrefix) {
+		return ErrSavedMessageTarget
+	}
+	return nil
+}
+
+func savedMessageID(m *Message) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", m.ConversationID, m.TimestampMS, m.Body)))
+	return fmt.Sprintf("%s%s:%x", savedMessagePrefix, m.MessageID, sum[:8])
+}
+
+func googleTextForSavedID(m *Message) bool {
+	platform := strings.TrimSpace(m.SourcePlatform)
+	if m.Edited || (platform != "" && platform != "sms") ||
+		m.ConversationID == "" || m.TimestampMS <= 0 || strings.TrimSpace(m.Body) == "" {
+		return false
+	}
+	_, err := strconv.ParseUint(m.MessageID, 10, 64)
+	return err == nil
+}
+
+// A new phone can reuse a number. Keep a local copy of the old text while
+// leaving the numbered row and all references to it for the usual upsert.
+func (s *Store) saveReusedGoogleMessageTx(tx *sql.Tx, m *Message) error {
+	old, err := loadMessageByIDTx(tx, m.MessageID)
+	if err != nil || old == nil || old.SourcePlatform != "sms" || old.Edited ||
+		old.ConversationID == "" || old.ConversationID == m.ConversationID ||
+		old.TimestampMS <= 0 || old.TimestampMS == m.TimestampMS ||
+		strings.TrimSpace(old.Body) == "" || old.Body == m.Body {
+		return err
+	}
+	id := savedMessageID(old)
+	return s.withSearchIndexSyncTx(tx, id, func(existed bool) (bool, error) {
+		if existed {
+			return false, nil
+		}
+		_, err := tx.Exec(`
+			INSERT INTO messages (`+messageColumns+`, thumbnail_media_id, signal_edit_times, signal_reaction_server_ts)
+			SELECT ?, conversation_id, sender_name, sender_number, body, timestamp_ms, status,
+				is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id,
+				source_platform, ?, transcript, transcribed_at, transcript_model, edited, replaced_by,
+				thumbnail_media_id, signal_edit_times, signal_reaction_server_ts
+			FROM messages WHERE message_id = ?`, id, id, m.MessageID)
+		return true, err
+	})
+}
+
 func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestSeq int64, wantState bool) (messageUpsertState, error) {
+	googleText := googleTextForSavedID(m)
+	if googleText {
+		// The current holder of the number might already have been deleted, and
+		// a saved copy can belong to an outgoing message as well as an incoming one.
+		_, _, saved, err := storedMessageBodyAndRowIDTx(tx, savedMessageID(m))
+		if err != nil || saved {
+			return messageUpsertState{Existed: saved, SavedReplay: saved}, err
+		}
+	}
 	var (
 		beforeBody, beforeMime, beforeStatus string
 		beforeExisted                        bool
@@ -130,6 +193,11 @@ func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestS
 		}
 	}
 	if err := s.withSearchIndexSyncTx(tx, m.MessageID, func(existed bool) (bool, error) {
+		if existed && googleText && !m.IsFromMe {
+			if err := s.saveReusedGoogleMessageTx(tx, m); err != nil {
+				return false, err
+			}
+		}
 		beforeExisted = existed
 		// Record ingest_seq only at first storage for tracked Google-outgoing
 		// (or explicitly restored) rows; a pre-existing row stored without
@@ -1464,12 +1532,9 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, 
 	if !s.ftsEnabled || (existed && beforeRowID == afterRowID && before == after) {
 		return nil
 	}
-	legacyOK := false
-	if existed {
-		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
-		if legacyOK {
-			_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
-		}
+	// Keep the old text searchable under its saved ID in v0.2.9 as well.
+	if (existed || strings.HasPrefix(messageID, savedMessagePrefix)) && scrubLegacyFTSMessageTx(tx, messageID) {
+		_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
 	}
 	if !wasClean {
 		return nil

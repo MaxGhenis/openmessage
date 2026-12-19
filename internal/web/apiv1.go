@@ -876,6 +876,8 @@ func (a *v1API) writeError(w http.ResponseWriter, err error) {
 
 func v1ErrorResponse(err error) (int, string) {
 	switch {
+	case errors.Is(err, db.ErrSavedMessageTarget):
+		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, v2wire.ErrReplyTargetUnavailable):
 		return http.StatusUnprocessableEntity, "reply_target_unavailable"
 	case errors.Is(err, v2wire.ErrReactionTargetUnavailable):

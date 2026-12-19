@@ -218,9 +218,12 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	replay, candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
 	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
+		return
+	}
+	if replay {
 		return
 	}
 	if !evt.IsOld && len(candidates) > 0 && h.OnGoogleEditCandidates != nil {
@@ -252,19 +255,20 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 // StoreAndReconcileGoogleMessage atomically upserts dbMsg, optionally advances
 // conversation recency, and reconciles any matching Google tmp_ placeholder in
-// the same SQLite transaction.
-func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) error {
-	_, err := storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
-	return err
+// the same SQLite transaction. It reports replays of saved copies so callers
+// can skip notifications for them.
+func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (savedReplay bool, err error) {
+	savedReplay, _, err = storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
+	return savedReplay, err
 }
 
-func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) ([]*db.Message, error) {
+func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (bool, []*db.Message, error) {
 	if store == nil || dbMsg == nil {
-		return nil, nil
+		return false, nil, nil
 	}
 	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	switch {
@@ -276,7 +280,7 @@ func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID strin
 	if res.RestoredPlaceholderID != "" {
 		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
 	}
-	return res.EditCandidates, nil
+	return res.SavedReplay, res.EditCandidates, nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
