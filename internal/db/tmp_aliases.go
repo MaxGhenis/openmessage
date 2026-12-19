@@ -1974,8 +1974,11 @@ func googleMessageMetadataMatches(before, incoming *Message) bool {
 }
 
 func reconcileGoogleStatusWithSendKeyTx(tx *sql.Tx, wireID string, m *Message) (*Message, string, error) {
+	if m == nil {
+		return nil, "", nil
+	}
 	wireID = strings.TrimSpace(wireID)
-	if wireID == "" || m == nil {
+	if wireID == "" {
 		return m, m.Status, nil
 	}
 	var deliveryStatus string
