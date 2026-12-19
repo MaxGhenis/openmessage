@@ -89,15 +89,15 @@ func CheckSendTarget(
 		check.Contradicts = true
 		return check
 	}
+	if ref.ExactPeers {
+		check.Contradicts = len(remotePeers) == 0 || len(remotePeers) != len(storedPeers) || check.Shared != len(storedPeers)
+		return check
+	}
 	if len(remotePeers) == 0 {
 		return check
 	}
 	direct := ref.Kind == string(sqlite.ConversationKindDirect)
-	if ref.ExactPeers {
-		check.Contradicts = len(remotePeers) != len(storedPeers) || check.Shared != len(storedPeers)
-	} else {
-		check.Contradicts = !rostersConsistent(direct, remotePeers, storedPeers)
-	}
+	check.Contradicts = !rostersConsistent(direct, remotePeers, storedPeers)
 	return check
 }
 

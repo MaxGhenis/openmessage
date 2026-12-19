@@ -2540,7 +2540,7 @@ func TestOutboxMigrationIsChecksummedAndStrict(t *testing.T) {
 		return time.UnixMilli(outboxTestTimeMS)
 	})
 	if len(embeddedMigrations) != 14 {
-		t.Fatalf("embedded migrations = %d, want 13", len(embeddedMigrations))
+		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", 14)
 	ledger := readLedgerRow(t, store.db, 5)
@@ -2650,7 +2650,7 @@ func TestOutboxSendAgainMigrationAppliesToBlankAndExistingV8DatabaseWithRows(t *
 		})
 		after := readLedgerRows(t, store.db)
 		if len(after) != 14 {
-			t.Fatalf("migrated ledger rows = %d, want 13", len(after))
+			t.Fatalf("migrated ledger rows = %d, want 14", len(after))
 		}
 		if !slices.Equal(after[:8], before) {
 			t.Fatalf("migrations 0001-0008 changed:\nbefore: %+v\nafter:  %+v", before, after[:8])
@@ -2782,7 +2782,7 @@ func TestOutboxAttachmentsMigrationAppliesToBlankAndExistingV5Database(t *testin
 		})
 		after := readLedgerRows(t, store.db)
 		if len(after) != 14 {
-			t.Fatalf("migrated ledger rows = %d, want 13", len(after))
+			t.Fatalf("migrated ledger rows = %d, want 14", len(after))
 		}
 		if !slices.Equal(after[:5], before) {
 			t.Fatalf("migrations 0001-0005 changed:\nbefore: %+v\nafter:  %+v", before, after[:5])

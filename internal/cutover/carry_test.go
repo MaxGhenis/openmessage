@@ -651,4 +651,63 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 			t.Fatalf("fresh pending rows = %+v, %v; want 0", pending, err)
 		}
 	})
+
+	t.Run("rebound remote conversation ID reports uncarryable even when peers match", func(t *testing.T) {
+		old := seedGoogleEndpoint(t, "old-conv-alice", "old-id-alice", "+15550001111", "Alice")
+		enqueueAliceIntent(t, old, "old-conv-alice", "old-id-alice")
+		// Ingest rebinds old conversation from 2873 -> 3001 while expected_target_json stays pinned to 2873.
+		if err := old.Store.ReassignConversationRemoteID("google-primary", "3001", "old-conv-alice", carryTestNowMS+10); err != nil {
+			t.Fatalf("ReassignConversationRemoteID(): %v", err)
+		}
+		fresh := seedGoogleEndpoint(t, "fresh-conv-alice", "fresh-id-alice", "+15550001111", "Alice")
+		if err := fresh.Store.ReassignConversationRemoteID("google-primary", "3001", "fresh-conv-alice", carryTestNowMS+10); err != nil {
+			t.Fatalf("fresh ReassignConversationRemoteID(): %v", err)
+		}
+
+		report, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(rebound): %v", err)
+		}
+		if len(report.Carried) != 0 || len(report.Uncarryable) != 1 || !strings.Contains(report.Uncarryable[0].Reason, "remote conversation ID") {
+			t.Fatalf("report = %+v, want 0 carried and 1 uncarryable naming remote conversation ID", report)
+		}
+	})
+
+	t.Run("existing fresh row with weaker nil expected target reports uncarryable", func(t *testing.T) {
+		old := seedGoogleEndpoint(t, "old-conv-alice", "old-id-alice", "+15550001111", "Alice")
+		enqueueAliceIntent(t, old, "old-conv-alice", "old-id-alice")
+		fresh := seedGoogleEndpoint(t, "fresh-conv-alice", "fresh-id-alice", "+15550001111", "Alice")
+		// Pre-seed a fresh row with the same idempotency key and payload but nil ExpectedTarget.
+		if _, _, err := fresh.OutboxRepository.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+			OutboxID:           "fresh-weaker-alice",
+			AccountID:          "google-primary",
+			ConversationID:     "fresh-conv-alice",
+			Kind:               sqlite.OutboxKindText,
+			IdempotencyKey:     "key-alice-carry",
+			PayloadHash:        "hash-alice-carry",
+			Operation:          "text.send",
+			LocalMessageID:     "fresh-weaker-msg",
+			TransportRequestID: "fresh-weaker-req",
+			ScheduledForMS:     carryTestNowMS,
+		}, sqlite.Message{
+			MessageID:       "fresh-weaker-msg",
+			ConversationID:  "fresh-conv-alice",
+			AccountID:       "google-primary",
+			RemoteMessageID: "fresh-weaker-req",
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "private note to Alice",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("seed weaker fresh intent: %v", err)
+		}
+
+		report, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(weaker existing): %v", err)
+		}
+		if len(report.Carried) != 0 || len(report.Uncarryable) != 1 || !strings.Contains(report.Uncarryable[0].Reason, "recipient snapshot") {
+			t.Fatalf("report = %+v, want 0 carried and 1 uncarryable naming recipient snapshot", report)
+		}
+	})
 }

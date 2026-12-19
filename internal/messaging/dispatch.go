@@ -1329,6 +1329,10 @@ func (s *MessageService) rejectPreCall(
 		code,
 		cause.Error(),
 	); err != nil {
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, item.OutboxID) {
+			s.signalChange()
+			return nil
+		}
 		return fmt.Errorf("reject outbox item %q: %w", item.OutboxID, err)
 	}
 	s.signalChange()
@@ -1668,10 +1672,24 @@ func (s *MessageService) markTransportCalledForConversation(
 			s.signalWake()
 			return true, nil
 		}
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(ctx, item.OutboxID) {
+			s.signalChange()
+			return true, nil
+		}
 		if ctx.Err() != nil {
 			return true, errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
 		}
 		return true, fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
 	}
 	return false, nil
+}
+
+func (s *MessageService) alreadyRejectedByRosterGuard(ctx context.Context, outboxID string) bool {
+	row, err := s.outbox.FindByID(ctx, outboxID)
+	if err != nil {
+		return false
+	}
+	return row.State == sqlite.OutboxRejected &&
+		stringValue(row.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
+		stringValue(row.ErrorCode) == "google_roster_changed"
 }

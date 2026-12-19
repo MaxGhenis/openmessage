@@ -170,25 +170,16 @@ func (p *Projector) legacyConversationGuardForRow(
 			}
 		}
 	}
-	convID, ok, err := p.legacyConversationID(row.ConversationID)
+	convID, verified, ok, err := p.legacyConversationID(row.ConversationID)
 	if err != nil || !ok {
 		return "", nil, ok, err
 	}
-	if row.AccountID == googleAccountID && convID != row.ConversationID && p.V2Store != nil {
-		conv, gerr := p.V2Store.GetConversation(row.ConversationID)
-		if gerr == nil && conv.ConversationID != conv.RemoteConversationID {
-			status, expected, cerr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, convID)
-			if cerr != nil {
-				return "", nil, false, cerr
-			}
-			if status == googleRosterMatch && expected != nil {
-				guard, berr := p.buildLegacyExpectedTargetGuard(expected)
-				if berr != nil {
-					return "", nil, false, berr
-				}
-				return convID, guard, true, nil
-			}
+	if verified != nil {
+		guard, berr := p.buildLegacyExpectedTargetGuard(verified)
+		if berr != nil {
+			return "", nil, false, berr
 		}
+		return convID, guard, true, nil
 	}
 	return convID, nil, true, nil
 }
@@ -235,42 +226,40 @@ func (p *Projector) legacyConversationIDForRow(row sqlite.PendingRow) (string, b
 	return convID, ok, err
 }
 
-func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool, error) {
+func (p *Projector) legacyConversationID(v2ConversationID string) (string, *sqlite.ExpectedTarget, bool, error) {
 	if p == nil || p.V2Store == nil || p.Legacy == nil {
-		return v2ConversationID, true, nil
+		return v2ConversationID, nil, true, nil
 	}
 	conv, err := p.V2Store.GetConversation(v2ConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return v2ConversationID, true, nil
+		return v2ConversationID, nil, true, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	resolved, err := resolveLegacyConversationID(p.Legacy, conv)
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	if resolved != "" {
 		// For adopted Google conversations (v2 ID != legacy ID), verify the
 		// legacy thread still names the exact same peer roster before projecting
-		// so a legacy-side phone-swap update cannot receive another person's send.
-		// Confirmed mismatches skip permanently; temporarily empty rosters return
-		// an error so projectConfirmedSince retries once the roster returns.
+		// and retain the verified ExpectedTarget for the in-transaction guard.
 		if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
-			status, _, merr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, resolved)
+			status, verified, merr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, resolved)
 			if merr != nil {
-				return "", false, merr
+				return "", nil, false, merr
 			}
 			switch status {
 			case googleRosterMatch:
-				return resolved, true, nil
+				return resolved, verified, true, nil
 			case googleRosterMismatch:
-				return "", false, nil
+				return "", nil, false, nil
 			default:
-				return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
+				return "", nil, false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
 			}
 		}
-		return resolved, true, nil
+		return resolved, nil, true, nil
 	}
 	// For derived Google conversations whose legacy conversation is currently
 	// absent, defer projection instead of writing under the v2 hash. For
@@ -279,11 +268,11 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 	// person's thread.
 	if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
 		if conv.ConversationID == v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
-			return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
+			return "", nil, false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
 		}
-		return "", false, nil
+		return "", nil, false, nil
 	}
-	return v2ConversationID, true, nil
+	return v2ConversationID, nil, true, nil
 }
 
 // RepairLegacyBareProjections scans legacy pending un-prefixed Google SMS/RCS

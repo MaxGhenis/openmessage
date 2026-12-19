@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -330,7 +331,7 @@ func CarryPendingOutbox(
 				err,
 			)
 		}
-		if err := validateExistingCarry(carried, intent, conversation.ConversationID); err != nil {
+		if err := validateExistingCarry(carried, intent, conversation.ConversationID, carriedExpectedTarget); err != nil {
 			// DO NOTHING matched an existing row that differs from this intent:
 			// the same foreign-collision anomaly by another route. Report and
 			// continue rather than abort.
@@ -350,6 +351,7 @@ func validateExistingCarry(
 	carried sqlite.OutboxItem,
 	intent sqlite.CarryableIntent,
 	freshConversationID string,
+	wantExpectedTarget *sqlite.ExpectedTarget,
 ) error {
 	if carried.AccountID != intent.AccountID ||
 		carried.ConversationID != freshConversationID ||
@@ -364,7 +366,45 @@ func validateExistingCarry(
 			intent.IdempotencyKey,
 		)
 	}
+	gotExpectedTarget, err := carried.ExpectedTarget()
+	if err != nil {
+		return fmt.Errorf(
+			"carry pending outbox item %q: existing fresh intent has malformed expected target: %w",
+			intent.OutboxID,
+			err,
+		)
+	}
+	if !expectedTargetsEqual(gotExpectedTarget, wantExpectedTarget) {
+		return fmt.Errorf(
+			"carry pending outbox item %q: existing fresh intent has incompatible recipient snapshot",
+			intent.OutboxID,
+		)
+	}
 	return nil
+}
+
+func expectedTargetsEqual(a, b *sqlite.ExpectedTarget) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Kind != b.Kind || a.RemoteConversationID != b.RemoteConversationID {
+		return false
+	}
+	aIDs := append([]string(nil), a.PeerIdentityIDs...)
+	bIDs := append([]string(nil), b.PeerIdentityIDs...)
+	slices.Sort(aIDs)
+	slices.Sort(bIDs)
+	if !slices.Equal(aIDs, bIDs) {
+		return false
+	}
+	aKeys := append([]string(nil), a.PeerKeys...)
+	bKeys := append([]string(nil), b.PeerKeys...)
+	slices.Sort(aKeys)
+	slices.Sort(bKeys)
+	return slices.Equal(aKeys, bKeys)
 }
 
 func carryEntryFromIntent(intent sqlite.CarryableIntent) CarryEntry {
@@ -412,6 +452,9 @@ func verifyCarryExpectedTarget(
 	conversation sqlite.Conversation,
 	expected *sqlite.ExpectedTarget,
 ) (*sqlite.ExpectedTarget, string, error) {
+	if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
+		return nil, fmt.Sprintf("fresh remote conversation ID %q does not match expected %q", conversation.RemoteConversationID, expected.RemoteConversationID), nil
+	}
 	if expected.Kind != "" && conversation.Kind != expected.Kind {
 		return nil, fmt.Sprintf("fresh conversation kind %q does not match expected %q", conversation.Kind, expected.Kind), nil
 	}

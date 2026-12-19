@@ -631,13 +631,14 @@ threads would go to the other person. The adapter already looks the thread up
 before every text, media and reaction send, and now compares the phone's
 participants with the stored thread's roster using the rule history applies to
 stale bindings (`ingest.CheckSendTarget`). The kinds must agree, a direct
-thread's peers must match exactly, and a group must keep at least one member.
-A non-derived thread with no stored roster, or a phone answer naming only this
-account, proves nothing and sends; a derived Google thread with no stored
-roster is rejected pre-call at dispatch (`google_missing_peer_roster`), and
-clearing or replacing a Google thread's peer roster while a send is queued
-rejects the queued intent (`google_roster_changed`). On a contradiction nothing
-goes out:
+thread's peers must match exactly, and an ordinary group must keep at least one
+member; legacy-adopted Google sends carry `ExactPeers: true`, which requires an
+exact, nonempty peer-set match on the phone even for groups. A non-derived
+thread with no stored roster, or a phone answer naming only this account,
+proves nothing and sends; a derived Google thread with no stored roster is
+rejected pre-call at dispatch (`google_missing_peer_roster`), and clearing or
+replacing a Google thread's peer roster while a send is queued rejects the
+queued intent (`google_roster_changed`). On a contradiction nothing goes out:
 
 - the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
   `error_code` `send_text`, `send_media` or `send_reaction`. The dispatcher

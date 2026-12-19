@@ -1049,9 +1049,11 @@ func TestMarkTransportCalledRejectsOverlappingGroupSwapBeforeTransport(t *testin
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
-	leases, err := outbox.ClaimDue(context.Background(), "worker-test", time.Minute, 10)
+	leases, err := outbox.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner: "worker-test", Now: time.Now(), Duration: time.Minute, Limit: 10,
+	})
 	if err != nil || len(leases) != 1 || leases[0].OutboxID != sub.OutboxID {
-		t.Fatalf("ClaimDue() = (%+v, %v), want 1 lease for %q", leases, err, sub.OutboxID)
+		t.Fatalf("LeaseDue() = (%+v, %v), want 1 lease for %q", leases, err, sub.OutboxID)
 	}
 	if err := v2.ReplaceConversationParticipants(grpV2ID, []sqlite.ConversationParticipant{
 		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
@@ -1089,5 +1091,77 @@ func TestMarkTransportCalledRejectsOverlappingGroupSwapBeforeTransport(t *testin
 	reqs := adapter.TextRequests()
 	if len(reqs) != 1 || !reqs[0].Conversation.ExactPeers {
 		t.Fatalf("dispatched adopted group text requests = %+v, want 1 with ExactPeers=true", reqs)
+	}
+}
+
+func TestConcurrentRosterRejectionDoesNotAbortUnrelatedDispatchBatch(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const aliceLegacyID = "google-migrated"
+	aliceV2ID := v2keys.DeriveID("conversation", googleAccountID, aliceLegacyID)
+	const healthyLegacyID = "google-after-cutover"
+
+	// Lease 1 hits an adopted thread; during a concurrent dispatch pass, we clear
+	// Alice's roster while her lease is already dispatching (triggered from a
+	// second healthy send or before MarkTransportCalled) and confirm the healthy
+	// send still completes in the same batch with no batch error.
+	swapped := false
+	sender := &hookTextSender{
+		send: func(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+			if req.Conversation.RemoteID == healthyLegacyID && !swapped {
+				swapped = true
+				// Reject Alice's leased row concurrently while batch is mid-flight.
+				if err := v2.ReplaceConversationParticipants(aliceV2ID, nil); err != nil {
+					t.Errorf("clear Alice roster mid-batch: %v", err)
+				}
+			}
+			return bridge.SendResult{RemoteMessageID: "gm-batch-ok-" + req.Conversation.RemoteID, AcceptedAt: time.Now(), EchoExpected: true}, nil
+		},
+	}
+	registry := hookDispatchRegistry{
+		accountID: googleAccountID, platform: bridge.PlatformGoogle,
+		text: sender, caps: bridge.CapabilitySet{TextSend: true},
+	}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	// Queue healthy send first (so it dispatches first and clears Alice's roster while Alice's lease is already held in the same batch!),
+	// then queue Alice's send, then queue a third healthy send AFTER Alice's so we prove Alice's concurrent rejection does not abort lease 3!
+	firstHealthy, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: healthyLegacyID, Body: "healthy-1", IdempotencyKey: "batch-healthy-1",
+		NotBefore: time.Now().Add(-3 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(healthy-1): %v", err)
+	}
+	aliceSub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: aliceLegacyID, Body: "alice-cleared-mid-batch", IdempotencyKey: "batch-alice-2",
+		NotBefore: time.Now().Add(-2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(alice): %v", err)
+	}
+	thirdHealthy, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: healthyLegacyID, Body: "healthy-3", IdempotencyKey: "batch-healthy-3",
+		NotBefore: time.Now().Add(-1 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(healthy-3): %v", err)
+	}
+
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(batch) returned error %v, want nil (concurrent rejection must not abort unrelated leases)", err)
+	}
+	if !swapped {
+		t.Fatal("mid-batch roster clear did not fire")
+	}
+	for _, id := range []string{firstHealthy.OutboxID, thirdHealthy.OutboxID} {
+		d, err := service.Get(context.Background(), id)
+		if err != nil || d.State != messaging.OutboxConfirmed {
+			t.Fatalf("healthy send %q = (%+v, %v), want confirmed in same batch", id, d, err)
+		}
+	}
+	aliceDelivery, err := service.Get(context.Background(), aliceSub.OutboxID)
+	if err != nil || aliceDelivery.State != messaging.OutboxRejected || aliceDelivery.ErrorCode != "google_roster_changed" {
+		t.Fatalf("Alice send = (%+v, %v), want rejected/google_roster_changed", aliceDelivery, err)
 	}
 }
