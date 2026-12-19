@@ -603,7 +603,16 @@ moves the id to the sender's thread (minting one if needed); a
 ConversationEvent whose roster contradicts the bound row re-binds by roster;
 re-delivered content (same direction, sender, millisecond, body) is skipped.
 Displaced rows keep their history under `displaced:<id>:<conversation_id>` and
-are re-linked by peer when their thread shows up under its new id. Watch
+are re-linked by peer when their thread shows up under its new id. A group's
+ConversationEvent never turns a stored direct thread with a known person into
+the group (#380): texts queued there would go to everyone in it. The event is
+treated as naming a different thread. A stored group with exactly those people
+and no conflicting title takes the number; otherwise the group gets a new row.
+The direct thread is displaced, so OpenMessage refuses sends there, queued texts
+included, until that person's thread shows up again; refused texts have to be
+sent again. Messages stored in the direct thread before the update stay there;
+a later live frame of one (its finished photo) is stored in the group, while a
+history fetch skips it because OpenMessage already holds the private copy. Watch
 `v2_ingest.per_account.<account>.remote_rebinds` and `content_dupes_skipped`
 in `/api/status` — a burst right after a re-pair is the fix working, not a
 fault.

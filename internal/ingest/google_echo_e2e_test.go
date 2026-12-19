@@ -876,6 +876,8 @@ type googleEchoTextSender struct {
 	// uncertain makes sends end with an unknown outcome, as a timed-out
 	// transport call does.
 	uncertain bool
+	// remoteIDs lists the phone's thread for each text and image sent.
+	remoteIDs []string
 	// captions lists the caption of each image sent.
 	captions []string
 	// mediaErr, when set, is what an image send returns once its image is
@@ -892,6 +894,7 @@ func (s *googleEchoTextSender) SendText(
 	_ context.Context,
 	request bridge.TextRequest,
 ) (bridge.SendResult, error) {
+	s.remoteIDs = append(s.remoteIDs, request.Conversation.RemoteID)
 	if s.uncertain {
 		return bridge.SendResult{}, bridge.OpError{
 			Class:     bridge.FailureTransient,
@@ -918,6 +921,7 @@ func (s *googleEchoTextSender) SendMedia(
 	if _, err := io.Copy(io.Discard, request.Reader); err != nil {
 		return bridge.SendResult{}, err
 	}
+	s.remoteIDs = append(s.remoteIDs, request.Conversation.RemoteID)
 	s.captions = append(s.captions, request.Caption)
 	if request.MediaSent != nil {
 		request.MediaSent()
@@ -986,8 +990,9 @@ func (r *googleEchoRegistry) Acquire(
 func (r *googleEchoRegistry) Capabilities(accountID string) bridge.CapabilitySet {
 	_, sendsMedia := r.sender.(bridge.MediaSender)
 	return bridge.CapabilitySet{
-		TextSend:  accountID == googleEchoAccountID && r.sender != nil,
-		MediaSend: accountID == googleEchoAccountID && sendsMedia,
+		TextSend:     accountID == googleEchoAccountID && r.sender != nil,
+		MediaSend:    accountID == googleEchoAccountID && sendsMedia,
+		ReadReceipts: accountID == googleEchoAccountID,
 	}
 }
 

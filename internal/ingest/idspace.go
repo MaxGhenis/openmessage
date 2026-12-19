@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -175,25 +176,41 @@ func (w *Worker) googleConversationEventTarget(
 		return target, nil
 	}
 
-	if len(eventPeers) == 0 {
+	// A one-to-one thread with a known person never turns into a group
+	// (#380): texts queued in it, and pages that still show it, go by its
+	// conversation ID, so everyone in the group would get them. A group's
+	// update on its number is treated as naming a different thread, even an
+	// update that names no one, since the private thread may have taken the
+	// group's number from a message.
+	becomesGroup := !direct && stored.Kind == sqlite.ConversationKindDirect
+	if len(eventPeers) == 0 && !becomesGroup {
 		return stored, nil
 	}
 	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, stored.ConversationID)
 	if err != nil {
 		return sqlite.Conversation{}, err
 	}
-	if len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers) {
+	if len(storedPeers) == 0 || (!becomesGroup && rostersConsistent(direct, eventPeers, storedPeers)) {
 		return stored, nil
 	}
 
 	// The event's roster names a different thread than the stored binding:
 	// the device-local ID space has been re-keyed under this remote ID.
-	target, findErr := w.findThreadByRoster(accountID, direct, eventPeers)
-	if findErr == nil {
-		if bindErr := w.bindRemoteConversationID(accountID, remoteID, &target); bindErr != nil {
-			return sqlite.Conversation{}, bindErr
+	findErr := sqlite.ErrNotFound
+	if len(eventPeers) > 0 {
+		var target sqlite.Conversation
+		target, findErr = w.findThreadByRoster(accountID, direct, eventPeers)
+		// Two groups can have the same people. Moving the other one here would
+		// send its texts to this group, which may gain members later.
+		if findErr == nil && becomesGroup && titlesConflict(target.Title, event.Title) {
+			findErr = sqlite.ErrNotFound
 		}
-		return target, nil
+		if findErr == nil {
+			if bindErr := w.bindRemoteConversationID(accountID, remoteID, &target); bindErr != nil {
+				return sqlite.Conversation{}, bindErr
+			}
+			return target, nil
+		}
 	}
 	if !errors.Is(findErr, sqlite.ErrNotFound) {
 		return sqlite.Conversation{}, findErr
@@ -238,6 +255,13 @@ func (w *Worker) googleConversationEventTarget(
 		Str("title", event.Title).
 		Msg("ingest: displaced stale Google thread binding; minted fresh thread for roster")
 	return conversation, nil
+}
+
+// titlesConflict reports whether two thread titles both say something and
+// disagree.
+func titlesConflict(a, b string) bool {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	return a != "" && b != "" && !strings.EqualFold(a, b)
 }
 
 // resolveEventPeers resolves a conversation event's non-self participants to
