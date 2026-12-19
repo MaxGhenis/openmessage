@@ -173,3 +173,39 @@ func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 		t.Fatalf("round trip = %+v, want %+v", got, want)
 	}
 }
+
+func TestClassifySendEvidenceAndAwaitingRetry(t *testing.T) {
+	cases := []struct {
+		status       string
+		wantEvidence string
+		wantSending  bool
+		wantNonEdit  bool
+	}{
+		{"OUTGOING_COMPLETE", SendEvidenceDelivered, false, false},
+		{"OUTGOING_DELIVERED", SendEvidenceDelivered, false, false},
+		{"OUTGOING_DISPLAYED", SendEvidenceDelivered, false, false},
+		{"delivered", SendEvidenceDelivered, false, false},
+		{"read", SendEvidenceDelivered, false, false},
+		{"OUTGOING_SENT", SendEvidenceNone, false, false},
+		{"sent", SendEvidenceNone, false, false},
+		{"", SendEvidenceNone, false, false},
+		{"OUTGOING_SENDING", SendEvidenceSending, true, true},
+		{"OUTGOING_RESENDING", SendEvidenceSending, true, true},
+		{"OUTGOING_AWAITING_RETRY", SendEvidenceSending, true, true},
+		{"OUTGOING_NOT_DELIVERED_YET", SendEvidenceSending, true, true},
+		{"OUTGOING_FAILED_GENERIC", SendEvidenceFailed, false, true},
+		{"OUTGOING_CANCELED", SendEvidenceFailed, false, true},
+		{"failed", SendEvidenceFailed, false, true},
+	}
+	for _, tc := range cases {
+		if got := ClassifySendEvidence(tc.status); got != tc.wantEvidence {
+			t.Fatalf("ClassifySendEvidence(%q) = %q, want %q", tc.status, got, tc.wantEvidence)
+		}
+		if got := IsSendingSendStatus(tc.status); got != tc.wantSending {
+			t.Fatalf("IsSendingSendStatus(%q) = %v, want %v", tc.status, got, tc.wantSending)
+		}
+		if got := IsNonEditableSendStatus(tc.status); got != tc.wantNonEdit {
+			t.Fatalf("IsNonEditableSendStatus(%q) = %v, want %v", tc.status, got, tc.wantNonEdit)
+		}
+	}
+}

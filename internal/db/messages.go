@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
@@ -495,7 +497,22 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 	}
 
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+	toStore := *m
+	if bridge.ClassifySendEvidence(toStore.Status) != bridge.SendEvidenceDelivered {
+		var existingStatus string
+		if err := tx.QueryRow(`
+			SELECT status FROM messages
+			WHERE message_id = ? AND conversation_id = ? AND is_from_me = 1
+		`, toStore.MessageID, toStore.ConversationID).Scan(&existingStatus); err == nil {
+			if bridge.ClassifySendEvidence(existingStatus) == bridge.SendEvidenceDelivered {
+				toStore.Status = existingStatus
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+
+	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {

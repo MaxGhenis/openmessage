@@ -261,6 +261,9 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	if _, err := tx.Exec(`UPDATE drafts SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE outgoing_send_keys SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
+		return err
+	}
 
 	merged := mergeConversationRecords(source, target, targetID)
 	if err := upsertConversationTx(tx, merged); err != nil {

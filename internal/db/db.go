@@ -100,6 +100,11 @@ type Message struct {
 	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
 	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
 	SentAtMS int64 `json:"sent_at_ms,omitempty"`
+
+	// IdempotencyKey attaches the caller's confirmed outgoing_send_keys key on
+	// legacy message reads so clients can reconcile in-flight or timed-out
+	// sends. Populated at read time; not a messages table column.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type Contact struct {
@@ -627,6 +632,8 @@ func (s *Store) migrate() error {
 		conversation_id TEXT NOT NULL DEFAULT '',
 		message_id TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT '',
+		wire_id TEXT NOT NULL DEFAULT '',
+		delivery_status TEXT NOT NULL DEFAULT '',
 		created_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
@@ -671,6 +678,8 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE outgoing_send_keys ADD COLUMN wire_id TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE outgoing_send_keys ADD COLUMN delivery_status TEXT NOT NULL DEFAULT ''",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
@@ -691,6 +700,9 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts FROM messages LIMIT 0`); err != nil {
 		return fmt.Errorf("add the Signal reaction server timestamp column: %w", err)
+	}
+	if _, err := s.db.Exec(`SELECT wire_id, delivery_status FROM outgoing_send_keys LIMIT 0`); err != nil {
+		return fmt.Errorf("add outgoing_send_keys delivery evidence columns: %w", err)
 	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
@@ -717,6 +729,12 @@ func (s *Store) migrate() error {
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
+	if _, err := s.db.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_outgoing_send_keys_wire_id ON outgoing_send_keys(wire_id) WHERE wire_id != '';
+		CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_message_id ON outgoing_send_keys(message_id);
+	`); err != nil {
+		return err
+	}
 	if hadAliasesTable {
 		var echoedIdxSQL string
 		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outgoing_tmp_aliases_echoed'`).Scan(&echoedIdxSQL); err == nil {
