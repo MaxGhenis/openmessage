@@ -13630,9 +13630,27 @@ html[data-theme="light"] .theme-icon-moon {
     '[group invite:', '[newsletter admin invite:', '[scheduled call:',
   ];
 
-  function isReadReceiptPlaceholderBody(body) {
+  function isMediaStillOnPhone(message, platform) {
+    if (!message) return false;
+    const mimeType = String(message.MimeType || '').trim().toLowerCase();
+    const isPreviewableMedia = mimeType.startsWith('image/') || mimeType.startsWith('audio/') || mimeType.startsWith('video/');
+    if (!isPreviewableMedia) return false;
+    const mediaID = String(message.MediaID || '').trim();
+    if (!mediaID) return true;
+    if (platform === 'sms') {
+      const rawUnavailable = message.media_unavailable;
+      const unavailable = rawUnavailable === true
+        || (typeof rawUnavailable === 'string' && rawUnavailable.trim() !== '' && rawUnavailable.trim().toLowerCase() !== 'false');
+      if (unavailable && !message._pendingSend) return true;
+      if (mediaID.startsWith('v2msg:') && !String(message.media_version || '').trim()) return true;
+    }
+    return false;
+  }
+
+  function isReadReceiptPlaceholderBody(body, platform) {
     const lower = String(body || '').trim().toLowerCase();
     if (!lower) return true;
+    if (platform === 'sms' && lower.endsWith('from phone')) return true;
     if (READ_RECEIPT_PLACEHOLDER_BODIES.has(lower)) return true;
     return READ_RECEIPT_PLACEHOLDER_PREFIXES.some(prefix => lower.startsWith(prefix) && lower.endsWith(']'));
   }
@@ -13696,12 +13714,15 @@ html[data-theme="light"] .theme-icon-moon {
     return false;
   }
 
+  function isReadReceiptPlatform(platform) {
+    return platform === 'whatsapp' || platform === 'signal' || platform === 'sms';
+  }
+
   function canSendVisibleReadReceipts() {
     if (!readReadReceiptsPreference()) return false;
     if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
-    const platform = sourcePlatformOf(activeConversation);
-    return platform === 'whatsapp' || platform === 'signal';
+    return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
   }
 
   function scheduleVisibleReadReceiptCheck(delay = 80) {
@@ -13716,7 +13737,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!canSendVisibleReadReceipts() || !$messagesArea) return;
     const convoId = activeConvoId;
     const platform = sourcePlatformOf(activeConversation);
-    if (platform !== 'whatsapp' && platform !== 'signal') return;
+    if (!isReadReceiptPlatform(platform)) return;
 
     const areaRect = $messagesArea.getBoundingClientRect();
     const vv = window.visualViewport;
@@ -13739,23 +13760,29 @@ html[data-theme="light"] .theme-icon-moon {
     if (viewRect.bottom <= viewRect.top || viewRect.right <= viewRect.left) return;
 
     const claims = [];
-    const nodes = $messagesArea.querySelectorAll('.msg.received[data-msg-id]');
-    for (const msgEl of nodes) {
+    const nodes = [...$messagesArea.querySelectorAll('.msg.received[data-msg-id]')];
+    const onShow = msgEl => {
       const msg = msgEl._renderedMessage;
-      if (!msg || msg.IsFromMe) continue;
+      return isElementVisibleInLayout(msgEl) && rectIntersectsViewport(msgEl.getBoundingClientRect(), viewRect)
+        && !isReadReceiptPlaceholderBody(msg && msg.Body, platform)
+        && !isMediaStillOnPhone(msg, platform)
+        && hasVisibleNonWhitespaceTextOnTop(msgEl.querySelector(':scope > .msg-body'), viewRect);
+    };
+    // Google's receipt marks everything up to one message, so a message above the lowest one on show counts as seen.
+    const seenThrough = platform === 'sms' ? nodes.findLastIndex(onShow) : -1;
+    nodes.forEach((msgEl, index) => {
+      const msg = msgEl._renderedMessage;
+      if (!msg || msg.IsFromMe) return;
       const msgID = messageIDString(msg);
-      const sourceID = String(msg.source_id || msg.SourceID || '').trim();
+      const sourceID = String(msg.source_id || msg.SourceID || (platform === 'sms' ? msgID : '')).trim();
       const ts = Number(msg.TimestampMS || 0);
-      if (!msgID || !sourceID || ts <= 0) continue;
+      if (!msgID || !sourceID || ts <= 0) return;
       const sessionKey = `${convoId}\x1f${msgID}\x1f${sourceID}\x1f${ts}`;
-      if (sentReadReceiptKeys.has(sessionKey)) continue;
-      if (!isElementVisibleInLayout(msgEl) || !rectIntersectsViewport(msgEl.getBoundingClientRect(), viewRect)) {
-        continue;
-      }
-      const bodyEl = msgEl.querySelector(':scope > .msg-body');
-      if (isReadReceiptPlaceholderBody(msg.Body) || !hasVisibleNonWhitespaceTextOnTop(bodyEl, viewRect)) {
-        continue;
-      }
+      if (sentReadReceiptKeys.has(sessionKey)) return;
+      const seen = index <= seenThrough
+        ? isElementVisibleInLayout(msgEl) && !isReadReceiptPlaceholderBody(msg.Body, platform) && !isMediaStillOnPhone(msg, platform)
+        : onShow(msgEl);
+      if (!seen) return;
 
       claims.push({
         sessionKey,
@@ -13765,7 +13792,7 @@ html[data-theme="light"] .theme-icon-moon {
           timestamp_ms: ts,
         },
       });
-    }
+    });
 
     if (!claims.length || !readReadReceiptsPreference()) return;
     if (activeReadReceiptController) {
@@ -13777,8 +13804,9 @@ html[data-theme="light"] .theme-icon-moon {
       activeReadReceiptController = null;
       activeReadReceiptConvoId = '';
     }
-    const batch = claims.slice(0, 100);
-    const hasMoreBatches = claims.length > 100;
+    // The newest claims are the ones a Google receipt can still use.
+    const batch = platform === 'sms' ? claims.slice(-100) : claims.slice(0, 100);
+    const hasMoreBatches = platform !== 'sms' && claims.length > 100;
     const controller = new AbortController();
     activeReadReceiptController = controller;
     activeReadReceiptConvoId = convoId;
@@ -14941,7 +14969,10 @@ html[data-theme="light"] .theme-icon-moon {
         html += `<div class="msg-pdf-preview-error" hidden>PDF preview unavailable. Open the attachment below.</div>`;
         html += renderAttachmentCardHTML(message, mediaSrc);
         html += `</div>`;
-      } else if (!hasMediaID && (isImage || isAudio || isVideo)) {
+      // mediaUnavailable is already rendered above via renderUnavailableAttachmentHTML,
+      // and pending v2msg: media still renders an <img>/<video>/<audio> tag above to
+      // trigger on-demand download while isMediaStillOnPhone keeps receipts blocked.
+      } else if (isMediaStillOnPhone(message, content.platform)) {
         const icon = isImage ? '\uD83D\uDDBC\uFE0F' : (isAudio ? '\uD83C\uDFA4' : '\uD83C\uDFA5');
         const label = isImage ? 'Image' : (isAudio ? 'Audio' : 'Video');
         html += `<div style="padding:12px;background:var(--bg-tertiary, #f0f0f0);border-radius:8px;text-align:center;color:var(--media-placeholder-text, var(--text-muted));font-size:13px">${icon} ${label} from phone</div>`;

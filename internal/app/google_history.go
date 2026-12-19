@@ -123,6 +123,9 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 			return ErrGoogleHistoryClosed
 		}
 	}
+	if c.app.OnGoogleConversation != nil && c.stillCurrent() {
+		c.app.OnGoogleConversation(c.token, conversation)
+	}
 	return c.app.storeConversation(conversation)
 }
 

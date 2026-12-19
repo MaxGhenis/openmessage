@@ -278,11 +278,15 @@ func (a *Adapter) Start(
 // operation path (notably a send/read HTTP 401). The supervisor remains the
 // sole owner of repair and reconnect.
 func (a *Adapter) ReportError(err error) bool {
+	return a.reportErrorForClient(nil, err)
+}
+
+func (a *Adapter) reportErrorForClient(cli *client.Client, err error) bool {
 	if err == nil {
 		return false
 	}
 	r := a.currentRun()
-	if r == nil || !r.admitCallback() {
+	if r == nil || (cli != nil && r.generation.Client != cli) || !r.admitCallback() {
 		return false
 	}
 	defer r.callbacks.Done()
