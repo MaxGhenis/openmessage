@@ -178,6 +178,13 @@ CREATE TABLE IF NOT EXISTS openmessage_whatsapp_runtime_state (
 );
 INSERT OR IGNORE INTO openmessage_whatsapp_runtime_state (singleton, blocked_until_ns)
 VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS openmessage_whatsapp_undecryptable_backfill (
+    chat_key TEXT PRIMARY KEY,
+    earliest_ts_ms INTEGER NOT NULL DEFAULT 0,
+    missed_count INTEGER NOT NULL DEFAULT 0,
+    last_attempt_ms INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
 `
 
 var sendTextMessage = func(cli *whatsmeow.Client, ctx context.Context, to watypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
@@ -549,9 +556,12 @@ type Bridge struct {
 	lastError                 string
 	loggedOut                 bool
 	qr                        QRSnapshot
-	avatars                   map[string]avatarCacheEntry
-	unavailableRepairRequests map[string]time.Time
-	recentlyLeftGroups        map[string]time.Time
+	avatars                      map[string]avatarCacheEntry
+	unavailableRepairRequests    map[string]time.Time
+	pendingUndecryptableBackfill map[string]*undecryptableBackfillState
+	undecryptableBackfillSeen    map[string]struct{}
+	undecryptableBackfillDBMu    sync.Mutex
+	recentlyLeftGroups           map[string]time.Time
 	convWriteMu               sync.Mutex
 	groupReconcileMu          sync.Mutex
 	groupSyncTasksMu          sync.Mutex
@@ -689,6 +699,9 @@ func (b *Bridge) initRuntimeState() error {
 		b.blockedUntil = time.Unix(0, blockedUntilNS)
 	}
 	b.runtimeMu.Unlock()
+	if err := b.loadUndecryptableBackfillState(); err != nil {
+		b.logger.Warn().Err(err).Msg("Failed to load WhatsApp undecryptable backfill markers")
+	}
 	return nil
 }
 
@@ -2997,6 +3010,8 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 		b.handlePairError(fmt.Errorf("scan the QR code again after enabling multi-device support in WhatsApp"))
 	case *waevents.Message:
 		return b.handleMessageWithSource(source, evt)
+	case *waevents.UndecryptableMessage:
+		b.handleUndecryptableMessage(evt)
 	case *waevents.Receipt:
 		b.handleReceipt(evt)
 	case *waevents.ChatPresence:
@@ -3173,6 +3188,9 @@ func (b *Bridge) handleMessageWithSource(source *whatsmeow.Client, evt *waevents
 		if err := b.handleLegacyMessageRecovering(evt, chatJID); err == nil && !committed {
 			b.legacyTook(dedupeKey, now)
 		}
+	}
+	if committed {
+		b.maybeTriggerUndecryptableBackfill(source, chatJID, evt)
 	}
 	return committed
 }
