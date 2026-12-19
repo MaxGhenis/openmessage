@@ -6,8 +6,8 @@ import (
 )
 
 // The cleanup at startup keeps one of several copies of a Signal message. The
-// photo can be on a copy that it removes.
-func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
+// photo can be on a copy that it removes, and replies can link to one.
+func TestStartupKeepsThePhotoAndRepliesOfADuplicateSignalMessage(t *testing.T) {
 	row := func(id, body string, edited bool, media string) Message {
 		m := Message{MessageID: "signal:" + id, Body: body, Edited: edited}
 		if media != "" {
@@ -45,9 +45,10 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, m := range tc.stored {
+			for i, m := range tc.stored {
 				m.ConversationID, m.SenderNumber, m.TimestampMS = "signal:chat", "+1555", 1700000000123
 				save(m)
+				save(Message{MessageID: "reply to " + m.MessageID, ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000001000 + int64(i), ReplyToID: m.MessageID})
 			}
 			// Each of these differs from the duplicates in one way, and has no photo.
 			others := []Message{
@@ -63,6 +64,7 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 			// A message of its own in the same chat, with its own photo.
 			alone := row("alone", "text", false, "alone")
 			alone.ConversationID, alone.SenderNumber, alone.TimestampMS = "signal:chat", "+1555", 1700000000999
+			alone.ReplyToID = "other time"
 			save(alone)
 
 			if err := store.Close(); err != nil {
@@ -72,6 +74,9 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, m := range tc.stored {
+				if reply, err := store.GetMessageByID("reply to " + m.MessageID); err != nil || reply == nil || reply.ReplyToID != tc.wantID {
+					t.Fatalf("the reply to %s = %+v, %v, want a link to %s", m.MessageID, reply, err, tc.wantID)
+				}
 				got, err := store.GetMessageByID(m.MessageID)
 				if err != nil {
 					t.Fatal(err)
@@ -93,8 +98,8 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 					t.Fatalf("%s = %+v, %v; want it unchanged", m.MessageID, got, err)
 				}
 			}
-			if got, err := store.GetMessageByID(alone.MessageID); err != nil || got == nil || got.MediaID != "alone" || got.MimeType != alone.MimeType {
-				t.Fatalf("the message on its own = %+v, %v; want its own photo", got, err)
+			if got, err := store.GetMessageByID(alone.MessageID); err != nil || got == nil || got.MediaID != "alone" || got.MimeType != alone.MimeType || got.ReplyToID != alone.ReplyToID {
+				t.Fatalf("the message on its own = %+v, %v; want its own photo and link", got, err)
 			}
 		})
 	}
