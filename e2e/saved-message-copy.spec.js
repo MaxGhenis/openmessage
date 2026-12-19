@@ -108,7 +108,7 @@ test('an older page carrying saved:700 evicts the cached 700 with matching text 
   const savedID = 'saved:700:0123456789abcdef';
   const latestMsgs = [
     makeSMSMessage('700', oldBody, baseTS + 20 * 60_000),
-    ...Array.from({ length: 59 }, (_, i) => (
+    ...Array.from({ length: 99 }, (_, i) => (
       makeSMSMessage(`latest-${i + 1}`, `Latest filler message ${i + 1} with enough words to overflow the pane.`, baseTS + (21 + i) * 60_000)
     )),
   ];
@@ -126,6 +126,7 @@ test('an older page carrying saved:700 evicts the cached 700 with matching text 
   };
 
   await openSarahThread(page, thread);
+  await page.waitForTimeout(400);
   await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
 
   await expect.poll(async () => {
@@ -145,12 +146,13 @@ test('replying to a saved copy shows feedback, keeps reply preview closed, and s
   const ts = 1_700_000_000_000;
   const savedID = 'saved:700:0123456789abcdef';
   const sentPayloads = [];
-  await page.route('**/api/send', async route => {
-    sentPayloads.push(route.request().postDataJSON());
-    await route.fulfill({
-      status: 200,
-      json: { ok: true, status: 'sent', message_id: 'sent-after-saved' },
+  await page.route(/\/api\/(send|v1\/outbox\/messages)$/, async route => {
+    const payload = route.request().postDataJSON();
+    sentPayloads.push({
+      body: (payload && (payload.body || payload.message)) || '',
+      replyToId: (payload && payload.reply_to_id) || '',
     });
+    await route.continue();
   });
 
   await openSarahThread(page, {
@@ -176,5 +178,5 @@ test('replying to a saved copy shows feedback, keeps reply preview closed, and s
 
   await expect.poll(() => sentPayloads.length).toBe(1);
   expect(sentPayloads[0].body).toBe('Follow-up without reply target');
-  expect(sentPayloads[0].reply_to_id || '').toBe('');
+  expect(sentPayloads[0].replyToId).toBe('');
 });
