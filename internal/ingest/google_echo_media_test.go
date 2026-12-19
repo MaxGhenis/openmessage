@@ -1306,10 +1306,18 @@ func TestGoogleTaggedImageEchoAndUnrelatedTextDoNotConfirmWithheldCaption(t *tes
 				t.Fatalf("caption_remote_id = %q, want empty for unattempted caption", got)
 			}
 
-			// 3. Startup repair must also leave the unattempted caption untouched.
+			// 3. Direct ReconcileCaptionEcho (:caption tag) and startup repair must also
+			// leave the unattempted caption untouched.
 			outboxRepo, err := sqlite.NewOutboxRepository(h.store, h.clock.Now)
 			if err != nil {
 				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			if outcome, err := outboxRepo.ReconcileCaptionEcho(context.Background(), sqlite.ReconcileRequest{
+				AccountID:          googleEchoAccount,
+				TransportRequestID: requestID,
+				ResultRemoteID:     "97003",
+			}); err != nil || outcome != sqlite.ReconcileOutcomeNoop {
+				t.Fatalf("ReconcileCaptionEcho(send_media_caption_not_sent) = (%q, %v), want (noop, nil)", outcome, err)
 			}
 			if _, err := outboxRepo.RepairUncorrelatedEchoDuplicates(context.Background()); err != nil {
 				t.Fatalf("RepairUncorrelatedEchoDuplicates(): %v", err)

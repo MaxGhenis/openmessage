@@ -191,6 +191,13 @@ type MediaRequest struct {
 	// stopped waiting for SendMedia. A sender that sends the caption inside
 	// the media message need not call it.
 	MediaSent func()
+	// StartPreCaptionCheck, when set, is called after the media part is
+	// accepted and before any pre-caption recipient verification runs. It
+	// returns a gate function that the sender must call immediately before
+	// transmitting the separate caption message; if the dispatcher already
+	// abandoned the call while pre-caption verification was running, the gate
+	// returns false and the sender must withhold the caption.
+	StartPreCaptionCheck func() func() bool
 }
 
 type MediaSender interface {

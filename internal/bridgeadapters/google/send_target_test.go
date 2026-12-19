@@ -5,6 +5,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -841,4 +842,395 @@ func TestNativeSubmitV2GooglePreservesOrdinaryGroupOverlapAndSelfOnlyPolicy(t *t
 			t.Fatalf("native self-only send %q = (%+v, %v), want confirmed", id, d, err)
 		}
 	}
+}
+
+type controlledMediaTimer struct {
+	ch chan time.Time
+}
+
+func (t *controlledMediaTimer) C() <-chan time.Time { return t.ch }
+func (t *controlledMediaTimer) Stop() bool          { return true }
+
+type controlledMediaClock struct {
+	mu         sync.Mutex
+	now        time.Time
+	deadlineCh chan time.Time
+	armed      chan struct{}
+}
+
+func newControlledMediaClock(now time.Time) *controlledMediaClock {
+	return &controlledMediaClock{
+		now:        now,
+		deadlineCh: make(chan time.Time, 1),
+		armed:      make(chan struct{}, 1),
+	}
+}
+
+func (c *controlledMediaClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *controlledMediaClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func (c *controlledMediaClock) NewTimer(time.Duration) messaging.Timer {
+	select {
+	case c.armed <- struct{}{}:
+	default:
+	}
+	return &controlledMediaTimer{ch: c.deadlineCh}
+}
+
+func (c *controlledMediaClock) FireDeadline() {
+	c.mu.Lock()
+	now := c.now
+	c.mu.Unlock()
+	c.deadlineCh <- now
+}
+
+func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testing.T) {
+	const targetCarol = "+15550100003"
+
+	setup := func(t *testing.T, fake *fakeMediaSendClient) (*sqlite.Store, *messaging.MessageService, *controlledMediaClock, string, messaging.Submission) {
+		t.Helper()
+		ctx := context.Background()
+		store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+		if err != nil {
+			t.Fatalf("sqlite.Open(): %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+		if err != nil {
+			t.Fatalf("blob.New(): %v", err)
+		}
+		clock := newControlledMediaClock(time.Date(2026, time.May, 2, 12, 0, 0, 0, time.UTC))
+		nowMS := clock.Now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID: reactionDispatchAccountID, BridgeKey: "google_messages", DisplayName: "Google Messages",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		convID := v2keys.DeriveID("conversation", reactionDispatchAccountID, "remote-conversation")
+		if err := store.UpsertConversation(sqlite.Conversation{
+			ConversationID: convID, AccountID: reactionDispatchAccountID,
+			RemoteConversationID: "remote-conversation", Kind: sqlite.ConversationKindGroup, Title: "Vic + Carol",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		addIdentity := func(number string, isSelf bool) string {
+			id := v2keys.DeriveID("identity", reactionDispatchAccountID, "e164\x1f"+number)
+			if err := store.UpsertIdentity(sqlite.Identity{
+				IdentityID: id, AccountID: reactionDispatchAccountID, Kind: "e164", CanonicalValue: number,
+				RawValue: number, IsSelf: isSelf, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertIdentity(%s): %v", number, err)
+			}
+			return id
+		}
+		selfID := addIdentity(targetSelf, true)
+		vicID := addIdentity(targetVic, false)
+		carolID := addIdentity(targetCarol, false)
+		if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: vicID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(): %v", err)
+		}
+
+		adapter := newTextSendTestAdapter(t, &fakeTextSendClient{})
+		installMediaSendClient(t, adapter.host.GetClient(), fake)
+		registry := reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: adapter}
+		service, err := messaging.NewMessageService(store, registry, blobs, clock, messaging.CryptoIDSource{})
+		if err != nil {
+			t.Fatalf("NewMessageService(): %v", err)
+		}
+		sub, err := service.SendMedia(ctx, messaging.SendMediaCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      reactionDispatchAccountID,
+				ConversationID: convID,
+				IdempotencyKey: "abandon-precaption-" + t.Name(),
+				ExpectedTarget: &sqlite.ExpectedTarget{
+					RemoteConversationID: "remote-conversation",
+					Kind:                 sqlite.ConversationKindGroup,
+					PeerIdentityIDs:      []string{vicID, carolID},
+					ExactPeers:           true,
+				},
+			},
+			Content:  bytes.NewBufferString("fake-png-bytes"),
+			Filename: "photo.png",
+			MIME:     "image/png",
+			Caption:  "caption under deadline",
+		})
+		if err != nil {
+			t.Fatalf("SendMedia(): %v", err)
+		}
+		return store, service, clock, convID, sub
+	}
+
+	waitAbandonedSettled := func(t *testing.T, service *messaging.MessageService) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for service.DispatchHealth().AbandonedStillRunning > 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("abandoned transport goroutine did not exit: %+v", service.DispatchHealth())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	t.Run("abandoned during 3rd GetConversation records send_media_caption_not_sent and blocks reconciliation", func(t *testing.T) {
+		ctx := context.Background()
+		enteredThirdLookup := make(chan struct{})
+		releaseThirdLookup := make(chan struct{})
+		fake := &fakeMediaSendClient{
+			uploadResult: &gmproto.MediaContent{MediaID: "uploaded"},
+			sendResults: []*gmproto.SendMessageResponse{
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+			},
+			onGetConversation: func(call int) (*gmproto.Conversation, error) {
+				if call == 3 {
+					close(enteredThirdLookup)
+					<-releaseThirdLookup
+				}
+				return phoneThread(true, targetVic, targetCarol), nil
+			},
+		}
+		store, service, clock, convID, sub := setup(t, fake)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := service.DispatchDue(ctx, 1)
+			done <- err
+		}()
+
+		select {
+		case <-enteredThirdLookup:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 3rd GetConversation")
+		}
+		select {
+		case <-clock.armed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for media deadline timer")
+		}
+		clock.Advance(5 * time.Minute)
+		clock.FireDeadline()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for DispatchDue to abandon")
+		}
+
+		// Even after the hung 3rd lookup returns matching peers, the gate must
+		// withhold the caption so SendMessage is never called a second time.
+		close(releaseThirdLookup)
+		waitAbandonedSettled(t, service)
+
+		if len(fake.sent) != 1 {
+			t.Fatalf("SendMessage calls = %d, want 1 (image only; caption withheld after abandon)", len(fake.sent))
+		}
+		if health := service.DispatchHealth(); health.AbandonedCalls != 1 {
+			t.Fatalf("DispatchHealth().AbandonedCalls = %d, want 1", health.AbandonedCalls)
+		}
+
+		delivery, err := service.Get(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("service.Get(): %v", err)
+		}
+		if delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "send_media_caption_not_sent" {
+			t.Fatalf("delivery = %+v, want uncertain with send_media_caption_not_sent", delivery)
+		}
+
+		outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		row, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(): %v", err)
+		}
+
+		// 1. Tagged image echo binds ResultRemoteID while keeping uncertainty and error_code.
+		if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: row.TransportRequestID,
+			RemoteMessageID:    "gm-img-abandoned-echo",
+		}); err != nil {
+			t.Fatalf("ObserveTransportEcho(): %v", err)
+		}
+		afterImg, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || afterImg.State != messaging.OutboxUncertain ||
+			afterImg.RemoteMessageID != "gm-img-abandoned-echo" ||
+			afterImg.ErrorCode != "send_media_caption_not_sent" {
+			t.Fatalf("delivery after tagged image echo = (%+v, %v), want uncertain bound to gm-img-abandoned-echo with send_media_caption_not_sent", afterImg, err)
+		}
+
+		// 2. Unrelated outgoing text matching the withheld caption must NOT settle via live reconciliation.
+		clock.Advance(time.Second)
+		msgRepo, err := sqlite.NewMessageRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		if _, err := msgRepo.AppendInbox(ctx, sqlite.InboxRecord{
+			InboxID: "inbox-abandoned-text", AccountID: reactionDispatchAccountID, Generation: 1,
+			DedupeKey: "abandoned-text", Codec: "test", CodecVersion: 1, Payload: []byte("{}"),
+		}); err != nil {
+			t.Fatalf("AppendInbox(): %v", err)
+		}
+		if err := msgRepo.ProjectMessage(ctx, sqlite.MessageProjection{
+			InboxID: "inbox-abandoned-text",
+			Message: sqlite.Message{
+				MessageID: "msg-abandoned-unrelated-text", ConversationID: convID,
+				AccountID: reactionDispatchAccountID, RemoteMessageID: "gm-abandoned-unrelated-text",
+				Direction: sqlite.MessageDirectionOutgoing, Body: "caption under deadline",
+				State: sqlite.MessageStateActive, OccurredAtMS: clock.Now().UnixMilli(),
+			},
+		}); err != nil {
+			t.Fatalf("ProjectMessage(): %v", err)
+		}
+		if _, err := service.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
+			AccountID:            reactionDispatchAccountID,
+			RemoteConversationID: "remote-conversation",
+			RemoteMessageID:      "gm-abandoned-unrelated-text",
+			Body:                 "caption under deadline",
+			OccurredAt:           clock.Now(),
+			SeenAt:               clock.Now(),
+		}); err != nil {
+			t.Fatalf("ObserveUncorrelatedEcho(): %v", err)
+		}
+
+		// 3. Direct ReconcileCaptionEcho must also return Noop.
+		captionOutcome, err := outboxRepo.ReconcileCaptionEcho(ctx, sqlite.ReconcileRequest{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: row.TransportRequestID,
+			ResultRemoteID:     "gm-abandoned-tagged-caption",
+		})
+		if err != nil || captionOutcome != sqlite.ReconcileOutcomeNoop {
+			t.Fatalf("ReconcileCaptionEcho() = (%q, %v), want (noop, nil)", captionOutcome, err)
+		}
+
+		// 4. Startup repair must also leave the unattempted caption untouched.
+		if _, err := outboxRepo.RepairUncorrelatedEchoDuplicates(ctx); err != nil {
+			t.Fatalf("RepairUncorrelatedEchoDuplicates(): %v", err)
+		}
+		afterRepair, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || afterRepair.State != messaging.OutboxUncertain ||
+			afterRepair.RemoteMessageID != "gm-img-abandoned-echo" ||
+			afterRepair.ErrorCode != "send_media_caption_not_sent" {
+			t.Fatalf("delivery after repair = (%+v, %v), want still uncertain bound to gm-img-abandoned-echo with send_media_caption_not_sent", afterRepair, err)
+		}
+		rowAfterRepair, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(after repair): %v", err)
+		}
+		if rowAfterRepair.CaptionRemoteID != nil {
+			t.Fatalf("CaptionRemoteID = %q, want nil", *rowAfterRepair.CaptionRemoteID)
+		}
+		if msg, err := msgRepo.GetMessage(ctx, "msg-abandoned-unrelated-text"); err != nil || msg.Body != "caption under deadline" {
+			t.Fatalf("unrelated phone text = (%+v, %v), want intact", msg, err)
+		}
+	})
+
+	t.Run("abandoned during caption SendMessage preserves transport_timeout uncertainty", func(t *testing.T) {
+		ctx := context.Background()
+		enteredCaptionSend := make(chan struct{})
+		releaseCaptionSend := make(chan struct{})
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+			conversationResult: phoneThread(true, targetVic, targetCarol),
+			sendResults: []*gmproto.SendMessageResponse{
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+			},
+			onSendMessage: func(call int) {
+				if call == 2 {
+					close(enteredCaptionSend)
+					<-releaseCaptionSend
+				}
+			},
+		}
+		store, service, clock, _, sub := setup(t, fake)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := service.DispatchDue(ctx, 1)
+			done <- err
+		}()
+
+		select {
+		case <-enteredCaptionSend:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for caption SendMessage")
+		}
+		select {
+		case <-clock.armed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for media deadline timer")
+		}
+		clock.Advance(5 * time.Minute)
+		clock.FireDeadline()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for DispatchDue to abandon")
+		}
+
+		close(releaseCaptionSend)
+		waitAbandonedSettled(t, service)
+
+		delivery, err := service.Get(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("service.Get(): %v", err)
+		}
+		if delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "transport_timeout" {
+			t.Fatalf("delivery = %+v, want uncertain with transport_timeout (genuine caption-call uncertainty)", delivery)
+		}
+
+		// Tagged image echo + tagged caption echo can still settle a genuinely attempted caption.
+		outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		row, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(): %v", err)
+		}
+		if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: row.TransportRequestID,
+			RemoteMessageID:    "gm-img-genuine-echo",
+		}); err != nil {
+			t.Fatalf("ObserveTransportEcho(image): %v", err)
+		}
+		if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: row.TransportRequestID + bridge.CaptionRequestIDSuffix,
+			RemoteMessageID:    "gm-caption-genuine-echo",
+		}); err != nil {
+			t.Fatalf("ObserveTransportEcho(caption): %v", err)
+		}
+		settled, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || settled.State != messaging.OutboxConfirmed {
+			t.Fatalf("delivery after genuine image+caption echoes = (%+v, %v), want confirmed", settled, err)
+		}
+	})
 }

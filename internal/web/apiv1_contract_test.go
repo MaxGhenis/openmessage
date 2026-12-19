@@ -965,9 +965,273 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 
 		first := h.postTextToConversation(t, canonicalLegacyID, "signal-spaced-key", "hello signal")
 		assertA3Status(t, first, http.StatusOK)
+		firstSub := decodeA3JSON[v1SubmissionResponse](t, first.body)
+		if firstSub.Deduplicated {
+			t.Fatalf("firstSub = %+v, want Deduplicated=false", firstSub)
+		}
+
+		// Identical canonical replay succeeds as deduplicated.
+		replay := h.postTextToConversation(t, canonicalLegacyID, "signal-spaced-key", "hello signal")
+		assertA3Status(t, replay, http.StatusOK)
+		replaySub := decodeA3JSON[v1SubmissionResponse](t, replay.body)
+		if !replaySub.Deduplicated || replaySub.OutboxID != firstSub.OutboxID {
+			t.Fatalf("canonical replay = %+v, want deduplicated %q", replaySub, firstSub.OutboxID)
+		}
 
 		// Replaying with the spaced Signal ID must fail with 409, not falsely deduplicate.
 		spaced := h.postTextToConversation(t, spacedLegacyID, "signal-spaced-key", "hello signal")
 		assertA3Status(t, spaced, http.StatusConflict)
 	})
+
+	// 3. Reverse spaced Signal migration ordering: spaced Signal migrated first
+	// (primary key = DeriveID(signal-primary, "signal:  +16505550100"), remote ID =
+	// "signal:+16505550100"), canonical legacy row created later while spaced legacy
+	// row remains. Ambiguous adoption is refused (409) for both IDs, and a native
+	// committed intent on the spaced v2 row never deduplicates canonical submissions.
+	t.Run("reverse spaced signal migration rejects ambiguous adoption and cross-conversation replay", func(t *testing.T) {
+		h := newA3Harness(t, true)
+		h.registry.accountID = "signal-primary"
+		h.registry.platform = bridge.PlatformSignal
+		nowMS := time.Now().UnixMilli()
+		const canonicalLegacyID = "signal:+16505550100"
+		const spacedLegacyID = "signal:  +16505550100"
+		spacedV2ID := v2keys.DeriveID("conversation", "signal-primary", spacedLegacyID)
+
+		for _, id := range []string{spacedLegacyID, canonicalLegacyID} {
+			if err := h.legacy.UpsertConversation(&db.Conversation{
+				ConversationID: id, Name: "Signal Friend",
+				Participants:  `[{"name":"Signal Friend","number":"+16505550100"}]`,
+				LastMessageTS: nowMS, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(%q): %v", id, err)
+			}
+		}
+		if err := h.v2.UpsertAccount(sqlite.Account{
+			AccountID: "signal-primary", BridgeKey: "signal", DisplayName: "Signal",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := h.v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: spacedV2ID, AccountID: "signal-primary", RemoteConversationID: canonicalLegacyID,
+			Kind: sqlite.ConversationKindDirect, Title: "Signal Friend",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+
+		// Neither canonical nor spaced legacy submission may adopt the mismatched migrated owner.
+		assertA3Status(t, h.postTextToConversation(t, canonicalLegacyID, "signal-reverse-key", "hello reverse"), http.StatusConflict)
+		assertA3Status(t, h.postTextToConversation(t, spacedLegacyID, "signal-reverse-key", "hello reverse"), http.StatusConflict)
+
+		outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), "signal-primary", "signal-reverse-key"); !errors.Is(err, sqlite.ErrNotFound) {
+			t.Fatalf("FindByIdempotencyKey(signal-reverse-key) error = %v, want ErrNotFound", err)
+		}
+
+		// Even if a native intent is already committed on spacedV2ID, canonical must get 409.
+		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      "signal-primary",
+				ConversationID: spacedV2ID,
+				IdempotencyKey: "signal-reverse-native-key",
+			},
+			Body: "hello reverse native",
+		}); err != nil {
+			t.Fatalf("SendText(spacedV2ID): %v", err)
+		}
+		assertA3Status(t, h.postTextToConversation(t, canonicalLegacyID, "signal-reverse-native-key", "hello reverse native"), http.StatusConflict)
+	})
+}
+
+func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {
+	h := newA3Harness(t, true)
+	nowMS := time.Now().UnixMilli()
+	const legacyID = "google-tmp-v2-replay-thread"
+	v2ConvID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS:  nowMS,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ConvID, AccountID: "google-primary", RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	const aliceID = "http-tmp-v2-alice"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(Alice): %v", err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: v2ConvID, IdentityID: aliceID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(Alice): %v", err)
+	}
+
+	postTextWithReply := func(t *testing.T, key, body, replyToID string) a3HTTPResponse {
+		t.Helper()
+		fields := map[string]string{
+			"conversation_id": legacyID,
+			"body":            body,
+			"idempotency_key": key,
+		}
+		if replyToID != "" {
+			fields["reply_to_id"] = replyToID
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", raw)
+	}
+	postMediaWithReply := func(t *testing.T, key, caption, replyToID string, payload []byte) a3HTTPResponse {
+		t.Helper()
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		if err := w.WriteField("conversation_id", legacyID); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteField("idempotency_key", key); err != nil {
+			t.Fatal(err)
+		}
+		if caption != "" {
+			if err := w.WriteField("caption", caption); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if replyToID != "" {
+			if err := w.WriteField("reply_to_id", replyToID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := w.CreateFormFile("file", "reply.jpg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
+	}
+
+	// 1. Submit parent Google message in v2, then project its tmp_v2_<requestID>
+	// placeholder into legacy before any echo arrives.
+	parentResp := postTextWithReply(t, "tmp-v2-parent-key", "parent message", "")
+	assertA3Status(t, parentResp, http.StatusOK)
+	parentSub := decodeA3JSON[v1SubmissionResponse](t, parentResp.body)
+
+	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	parentRow, err := outboxRepo.FindByID(context.Background(), parentSub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(parent): %v", err)
+	}
+	tmpV2ID := db.GoogleV2PlaceholderID(parentRow.TransportRequestID)
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: tmpV2ID, ConversationID: legacyID, Body: "parent message",
+		TimestampMS: nowMS, Status: "OUTGOING_SENDING", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed legacy tmp_v2_ placeholder: %v", err)
+	}
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: "gm-other-reply-target", ConversationID: legacyID, Body: "other target",
+		TimestampMS: nowMS - 1000, Status: "delivered", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed other reply target: %v", err)
+	}
+
+	// 2. Commit text and media replies targeting tmp_v2_<requestID> BEFORE echo arrives.
+	mediaPayload := []byte("tmp-v2-reply-jpeg-bytes")
+	firstTextResp := postTextWithReply(t, "tmp-v2-reply-text-key", "replying to tmp_v2", tmpV2ID)
+	assertA3Status(t, firstTextResp, http.StatusOK)
+	firstText := decodeA3JSON[v1SubmissionResponse](t, firstTextResp.body)
+
+	firstMediaResp := postMediaWithReply(t, "tmp-v2-reply-media-key", "media reply to tmp_v2", tmpV2ID, mediaPayload)
+	assertA3Status(t, firstMediaResp, http.StatusOK)
+	firstMedia := decodeA3JSON[v1SubmissionResponse](t, firstMediaResp.body)
+
+	verifyTmpV2Replays := func(t *testing.T, phase string) {
+		t.Helper()
+		rt := postTextWithReply(t, "tmp-v2-reply-text-key", "replying to tmp_v2", tmpV2ID)
+		assertA3Status(t, rt, http.StatusOK)
+		rtSub := decodeA3JSON[v1SubmissionResponse](t, rt.body)
+		if !rtSub.Deduplicated || rtSub.OutboxID != firstText.OutboxID {
+			t.Fatalf("%s text replay = %+v, want deduplicated %q", phase, rtSub, firstText.OutboxID)
+		}
+
+		rm := postMediaWithReply(t, "tmp-v2-reply-media-key", "media reply to tmp_v2", tmpV2ID, mediaPayload)
+		assertA3Status(t, rm, http.StatusOK)
+		rmSub := decodeA3JSON[v1SubmissionResponse](t, rm.body)
+		if !rmSub.Deduplicated || rmSub.OutboxID != firstMedia.OutboxID {
+			t.Fatalf("%s media replay = %+v, want deduplicated %q", phase, rmSub, firstMedia.OutboxID)
+		}
+
+		// Mutated payload or different reply target must still conflict (409).
+		assertA3Status(t, postTextWithReply(t, "tmp-v2-reply-text-key", "mutated reply", tmpV2ID), http.StatusConflict)
+		assertA3Status(t, postTextWithReply(t, "tmp-v2-reply-text-key", "replying to tmp_v2", "gm-other-reply-target"), http.StatusConflict)
+		assertA3Status(t, postMediaWithReply(t, "tmp-v2-reply-media-key", "mutated caption", tmpV2ID, mediaPayload), http.StatusConflict)
+		assertA3Status(t, postMediaWithReply(t, "tmp-v2-reply-media-key", "media reply to tmp_v2", "gm-other-reply-target", mediaPayload), http.StatusConflict)
+	}
+
+	// Phase 1: Before legacy echo arrives.
+	verifyTmpV2Replays(t, "before-legacy-echo")
+
+	// Phase 2: Exact canonical echo arrives in legacy (retaining tmp_v2_ row + alias),
+	// while v2 ingest has NOT processed the canonical echo yet.
+	const canonicalEchoID = "gm-canon-parent-echo"
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: canonicalEchoID, ConversationID: legacyID, Body: "parent message",
+		TimestampMS: nowMS + 500, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed canonical echo in legacy: %v", err)
+	}
+	if err := h.legacy.EnsureOutgoingTmpAliasEchoed(tmpV2ID, canonicalEchoID); err != nil {
+		t.Fatalf("EnsureOutgoingTmpAliasEchoed(): %v", err)
+	}
+	verifyTmpV2Replays(t, "after-legacy-echo-retained-tmp-v2-before-v2-ingest")
+
+	// Phase 3: Legacy echo reconciliation deletes the tmp_v2_ row, leaving only the
+	// alias -> canonicalEchoID while v2 ingest STILL has not processed the echo.
+	if err := h.legacy.DeleteMessageByID(tmpV2ID); err != nil {
+		t.Fatalf("DeleteMessageByID(tmp_v2_): %v", err)
+	}
+	verifyTmpV2Replays(t, "after-legacy-echo-deleted-tmp-v2-before-v2-ingest")
+
+	// Phase 4: Even after displacing the adopted conversation while v2 ingest still
+	// lags, read-only replay continues to resolve tmp_v2_ to its stable local ID.
+	if _, err := h.v2.DisplaceConversationRemoteID("google-primary", legacyID, nowMS+2000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+	verifyTmpV2Replays(t, "after-legacy-echo-deleted-tmp-v2-and-displaced")
 }

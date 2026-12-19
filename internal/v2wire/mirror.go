@@ -567,16 +567,7 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 		if len(otherOwners) == 1 && !hasExisting && !displaced &&
 			owner.AccountID == accountID &&
 			owner.RemoteConversationID == legacyConversationID &&
-			(accountID != googleAccountID || owner.ConversationID == derivedID) {
-			if derivedRow, derr := v2.GetConversation(derivedID); derr == nil && derivedRow.ConversationID != owner.ConversationID {
-				return "", "", naturalKeyOwnedElsewhere(
-					legacyConversationID,
-					derivedRow.ConversationID,
-					sqlite.ErrConversationIdentityConflict,
-				)
-			} else if derr != nil && !errors.Is(derr, sqlite.ErrNotFound) {
-				return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
-			}
+			owner.ConversationID == derivedID {
 			resolved, rerr := resolveLegacyConversationID(legacy, owner)
 			if rerr != nil {
 				return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, rerr)
@@ -684,6 +675,42 @@ func loadLegacyReplyTargetMessage(legacy *db.Store, legacyMessageID string) (*db
 	return target, nil
 }
 
+func resolveGoogleV2PlaceholderTarget(
+	ctx context.Context,
+	v2 *sqlite.Store,
+	repository *sqlite.MessageRepository,
+	legacyMessageID string,
+	requestID string,
+	accountID string,
+	conversationID string,
+) (existingMessageID string, remoteMessageID string, found bool, err error) {
+	outboxRepo, oerr := sqlite.NewOutboxRepository(v2, time.Now)
+	if oerr != nil {
+		return "", "", false, fmt.Errorf("mirror reply target %q: %w", legacyMessageID, oerr)
+	}
+	row, ferr := outboxRepo.FindByTransportRequestID(ctx, accountID, requestID)
+	if errors.Is(ferr, sqlite.ErrNotFound) {
+		return "", "", false, nil
+	}
+	if ferr != nil {
+		return "", "", false, fmt.Errorf("resolve v2 reply target %q: %w", legacyMessageID, ferr)
+	}
+	if row.ConversationID != conversationID {
+		return "", "", true, fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, row.ConversationID)
+	}
+	if row.LocalMessageID != nil && strings.TrimSpace(*row.LocalMessageID) != "" {
+		if existing, gerr := repository.GetMessage(ctx, strings.TrimSpace(*row.LocalMessageID)); gerr == nil && existing.AccountID == accountID && existing.ConversationID == conversationID {
+			return existing.MessageID, "", true, nil
+		} else if gerr != nil && !errors.Is(gerr, sqlite.ErrNotFound) {
+			return "", "", true, fmt.Errorf("load v2 reply target %q: %w", legacyMessageID, gerr)
+		}
+	}
+	if row.ResultRemoteID != nil && strings.TrimSpace(*row.ResultRemoteID) != "" {
+		return "", strings.TrimSpace(*row.ResultRemoteID), true, nil
+	}
+	return "", requestID, true, nil
+}
+
 // resolveExistingReplyTargetInV2 resolves a legacy reply target against v2
 // without mutating either store, honoring exact tmp_ echo aliases and Google
 // V2 placeholder outbox rows. When existingMessageID is empty, the caller may
@@ -699,6 +726,25 @@ func resolveExistingReplyTargetInV2(
 	conversationID string,
 ) (existingMessageID string, resolvedTarget *db.Message, remoteMessageID string, err error) {
 	resolvedTarget = target
+	var (
+		placeholderFound    bool
+		placeholderRemoteID string
+	)
+	trimmedLegacyID := strings.TrimSpace(legacyMessageID)
+	if accountID == googleAccountID && strings.HasPrefix(trimmedLegacyID, db.GoogleV2PlaceholderPrefix) {
+		requestID := strings.TrimPrefix(trimmedLegacyID, db.GoogleV2PlaceholderPrefix)
+		existingID, outboxRemoteID, found, perr := resolveGoogleV2PlaceholderTarget(
+			ctx, v2, repository, legacyMessageID, requestID, accountID, conversationID,
+		)
+		if perr != nil {
+			return "", nil, "", perr
+		}
+		if existingID != "" {
+			return existingID, resolvedTarget, "", nil
+		}
+		placeholderFound = found
+		placeholderRemoteID = outboxRemoteID
+	}
 	if accountID == googleAccountID && strings.HasPrefix(strings.TrimSpace(target.MessageID), "tmp_") {
 		targetID := strings.TrimSpace(target.MessageID)
 		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(targetID)
@@ -710,34 +756,8 @@ func resolveExistingReplyTargetInV2(
 				resolvedTarget = canon
 			}
 			remoteMessageID = echoedID
-		} else if strings.HasPrefix(targetID, db.GoogleV2PlaceholderPrefix) {
-			requestID := strings.TrimPrefix(targetID, db.GoogleV2PlaceholderPrefix)
-			outboxRepo, oerr := sqlite.NewOutboxRepository(v2, time.Now)
-			if oerr != nil {
-				return "", nil, "", fmt.Errorf("mirror reply target %q: %w", legacyMessageID, oerr)
-			}
-			row, ferr := outboxRepo.FindByTransportRequestID(ctx, accountID, requestID)
-			if errors.Is(ferr, sqlite.ErrNotFound) {
-				return "", nil, "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
-			}
-			if ferr != nil {
-				return "", nil, "", fmt.Errorf("resolve v2 reply target %q: %w", legacyMessageID, ferr)
-			}
-			if row.ConversationID != conversationID {
-				return "", nil, "", fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, row.ConversationID)
-			}
-			if row.LocalMessageID != nil && strings.TrimSpace(*row.LocalMessageID) != "" {
-				if existing, gerr := repository.GetMessage(ctx, strings.TrimSpace(*row.LocalMessageID)); gerr == nil && existing.AccountID == accountID && existing.ConversationID == conversationID {
-					return existing.MessageID, resolvedTarget, "", nil
-				} else if gerr != nil && !errors.Is(gerr, sqlite.ErrNotFound) {
-					return "", nil, "", fmt.Errorf("load v2 reply target %q: %w", legacyMessageID, gerr)
-				}
-			}
-			if row.ResultRemoteID != nil && strings.TrimSpace(*row.ResultRemoteID) != "" {
-				remoteMessageID = strings.TrimSpace(*row.ResultRemoteID)
-			} else {
-				remoteMessageID = requestID
-			}
+		} else if placeholderFound && placeholderRemoteID != "" {
+			remoteMessageID = placeholderRemoteID
 		} else {
 			return "", nil, "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
 		}

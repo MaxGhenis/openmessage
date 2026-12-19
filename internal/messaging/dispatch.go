@@ -633,6 +633,19 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	request.MediaSent = func() {
 		imageSentAtMS.CompareAndSwap(0, s.clock.Now().UnixMilli())
 	}
+	const (
+		captionGateNone             int32 = 0
+		captionGateRechecking       int32 = 1
+		captionGateAttempted        int32 = 2
+		captionGateAbandonedNotSent int32 = 3
+	)
+	var captionGate atomic.Int32
+	request.StartPreCaptionCheck = func() func() bool {
+		captionGate.CompareAndSwap(captionGateNone, captionGateRechecking)
+		return func() bool {
+			return captionGate.CompareAndSwap(captionGateRechecking, captionGateAttempted)
+		}
+	}
 	closeReader = false
 	closeLease = false
 	result, sendErr := callTransport(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
@@ -646,6 +659,16 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	// Runs once the outcome below is recorded, whichever it is.
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
+		if opErr, ok := asOpError(sendErr); ok && opErr.Operation == transportTimeoutOperation &&
+			captionGate.CompareAndSwap(captionGateRechecking, captionGateAbandonedNotSent) {
+			opErr.Operation = "send_media_caption_not_sent"
+			opErr.Dispatch = bridge.DispatchUncertain
+			opErr.Cause = fmt.Errorf(
+				"the image was sent, but pre-caption recipient verification was abandoned before sending the caption: %w",
+				opErr.Cause,
+			)
+			sendErr = opErr
+		}
 		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {

@@ -925,13 +925,20 @@ func (a *Adapter) SendMedia(
 			),
 		}
 	}
-	// The image is out. Its echo can come while the caption's own call below
-	// still runs, so the caller is told now rather than when SendMedia returns.
+	// The image is out. Register the pre-caption gate before reporting
+	// MediaSent so a concurrent dispatcher timeout cannot miss the boundary.
+	caption := strings.TrimSpace(req.Caption)
+	var allowCaption func() bool
+	if caption != "" && req.Conversation.ExactPeers && req.StartPreCaptionCheck != nil {
+		allowCaption = req.StartPreCaptionCheck()
+	}
+	// Its echo can come while the caption's own call below still runs, so the
+	// caller is told now rather than when SendMedia returns.
 	if req.MediaSent != nil {
 		req.MediaSent()
 	}
 
-	if caption := strings.TrimSpace(req.Caption); caption != "" {
+	if caption != "" {
 		if req.Conversation.ExactPeers {
 			// The image SendMessage can take up to WholeCallTimeout; revalidate
 			// exact-peer recipients before sending the separate caption payload.
@@ -975,6 +982,15 @@ func (a *Adapter) SendMedia(
 				}
 			}
 			participantID, sim = app.ExtractSIMAndParticipant(refreshed)
+		}
+		if allowCaption != nil && !allowCaption() {
+			return bridge.SendResult{}, bridge.OpError{
+				Class:       bridge.FailureTransient,
+				Operation:   "send_media_caption_not_sent",
+				Fingerprint: "google_caption_context_done",
+				Dispatch:    bridge.DispatchUncertain,
+				Cause:       context.DeadlineExceeded,
+			}
 		}
 		replyToID := ""
 		if req.ReplyTo != nil {
