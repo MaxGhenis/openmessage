@@ -166,7 +166,7 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 		platform:  bridge.PlatformGoogle,
 		online:    true,
 		text:      &a3TextSender{},
-		media:     a3MediaSender{},
+		media:     &a3MediaSender{},
 	}
 	service, err := messaging.NewMessageService(v2Store, registry, blobs, messaging.SystemClock{}, &a3IDs{})
 	if err != nil {

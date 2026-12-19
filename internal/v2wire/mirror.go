@@ -812,6 +812,15 @@ func resolveExistingReplyTargetInV2(
 	return "", resolvedTarget, remoteMessageID, nil
 }
 
+func legacyReplyMirrorKey(accountID, conversationID, legacyMessageID string) string {
+	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
+	return fmt.Sprintf("%x", digest[:])
+}
+
+func legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID string) string {
+	return "legacy-reply:" + legacyReplyMirrorKey(accountID, conversationID, legacyMessageID)
+}
+
 // MirrorReplyTarget ensures the legacy message being replied to has a matching
 // v2 message row so the durable service can validate ownership and derive the
 // platform quote reference.
@@ -864,8 +873,7 @@ func MirrorReplyTarget(
 	}
 	target = resolvedTarget
 
-	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
-	key := fmt.Sprintf("%x", digest[:])
+	key := legacyReplyMirrorKey(accountID, conversationID, legacyMessageID)
 	messageID := "legacy-reply:" + key
 	inboxID := "legacy-reply-inbox:" + key
 	effectiveInboxID, err := repository.AppendInbox(ctx, sqlite.InboxRecord{

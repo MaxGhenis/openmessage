@@ -112,19 +112,19 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, input); handled {
+	if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
 		return sub, replayErr
 	}
 	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
 	if err != nil {
-		if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, input); handled {
+		if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
 	}
 	expectedTarget, err := verifyAdoptedSendTarget(deps.Legacy, deps.V2, mirrored, input.ConversationID)
 	if err != nil {
-		if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, input); handled {
+		if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
@@ -148,7 +148,7 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 			conversationID,
 		)
 		if err != nil {
-			if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, input); handled {
+			if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
 				return sub, replayErr
 			}
 			return messaging.Submission{}, err
@@ -342,9 +342,18 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 		return nil, err
 	}
 	var candidates []string
-	if existingID != "" {
-		candidates = append(candidates, existingID)
+	appendCandidate := func(id string) {
+		if id == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == id {
+				return
+			}
+		}
+		candidates = append(candidates, id)
 	}
+	appendCandidate(existingID)
 	// When a Google tmp_v2_<requestID> placeholder already reconciled in legacy
 	// before v2 ingest caught up (or while a canonical legacy-reply copy coexists
 	// with the original parent local message), preserve read-only replay identity
@@ -358,9 +367,14 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 		if perr != nil {
 			return nil, perr
 		}
-		if placeholderID != "" && placeholderID != existingID {
-			candidates = append(candidates, placeholderID)
-		}
+		appendCandidate(placeholderID)
+	}
+	// If v2 echo reconciliation later merged and deleted a legacy-reply copy into
+	// the surviving canonical/parent message (repointLocalMessage), retain the
+	// deterministic legacy-reply ID as a read-only replay candidate once v2
+	// ownership of the target in (accountID, conversationID) has been verified.
+	if existingID != "" {
+		appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID))
 	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("replay reply target %q does not match committed intent: %w", legacyMessageID, sqlite.ErrIdempotencyConflict)
@@ -414,7 +428,7 @@ func replayCommittedLegacyText(ctx context.Context, deps Deps, input TextInput) 
 	return messaging.Submission{}, true, lastErr
 }
 
-func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Submission, bool, error) {
+func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input *MediaInput) (messaging.Submission, bool, error) {
 	accountID, conversationID, found, err := resolveCommittedLegacyReplayTarget(ctx, deps, input.ConversationID, input.IdempotencyKey)
 	if !found {
 		return messaging.Submission{}, false, nil
@@ -434,17 +448,19 @@ func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input MediaInput
 		return messaging.Submission{}, true, err
 	}
 	var buffered []byte
-	if len(replyCandidates) > 1 && input.Content != nil {
+	hasBuffered := false
+	if input.Content != nil {
 		var rerr error
 		buffered, rerr = io.ReadAll(io.LimitReader(input.Content, messaging.DefaultMaxMediaBytes+1))
 		if rerr != nil {
 			return messaging.Submission{}, true, fmt.Errorf("read replay media content: %w", rerr)
 		}
+		hasBuffered = true
 	}
 	var lastErr error
 	for _, replyToMessageID := range replyCandidates {
 		content := input.Content
-		if len(replyCandidates) > 1 && input.Content != nil {
+		if hasBuffered {
 			content = bytes.NewReader(buffered)
 		}
 		sub, err := deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
@@ -462,6 +478,9 @@ func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input MediaInput
 			ReplyToMessageID: replyToMessageID,
 		})
 		if errors.Is(err, sqlite.ErrNotFound) {
+			if hasBuffered {
+				input.Content = bytes.NewReader(buffered)
+			}
 			return messaging.Submission{}, false, nil
 		}
 		if err == nil {

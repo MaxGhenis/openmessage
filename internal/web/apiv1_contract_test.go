@@ -517,9 +517,10 @@ type a3SendStep struct {
 }
 
 type a3TextSender struct {
-	mu       sync.Mutex
-	steps    []a3SendStep
-	requests []bridge.TextRequest
+	mu              sync.Mutex
+	steps           []a3SendStep
+	requests        []bridge.TextRequest
+	returnRequestID bool
 }
 
 func (s *a3TextSender) SendText(
@@ -530,6 +531,9 @@ func (s *a3TextSender) SendText(
 	defer s.mu.Unlock()
 	s.requests = append(s.requests, request)
 	if len(s.steps) == 0 {
+		if s.returnRequestID {
+			return bridge.SendResult{RemoteMessageID: request.RequestID}, nil
+		}
 		return bridge.SendResult{RemoteMessageID: "remote-" + request.RequestID}, nil
 	}
 	step := s.steps[0]
@@ -1156,8 +1160,12 @@ func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {
 		return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
 	}
 
-	// 1. Submit parent Google message in v2, then project its tmp_v2_<requestID>
-	// placeholder into legacy before any echo arrives.
+	// 1. Submit parent Google message in v2 (returning Google's provisional
+	// request ID on dispatch, matching the real Google adapter), then project its
+	// tmp_v2_<requestID> placeholder into legacy before any echo arrives.
+	h.sender.mu.Lock()
+	h.sender.returnRequestID = true
+	h.sender.mu.Unlock()
 	parentResp := postTextWithReply(t, "tmp-v2-parent-key", "parent message", "")
 	assertA3Status(t, parentResp, http.StatusOK)
 	parentSub := decodeA3JSON[v1SubmissionResponse](t, parentResp.body)
@@ -1317,11 +1325,35 @@ func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {
 	verifyTmpV2Replays(t, "coexisting-parent-and-canonical-copy")
 	verifyCanonicalCopyReplays(t, "coexisting-parent-and-canonical-copy")
 
-	// Phase 4: Even after displacing the adopted conversation while v2 ingest still
-	// lags and both target rows coexist, read-only replay succeeds for both kinds.
+	// Phase 3c: V2 ingest finally processes the parent echo, enriching the parent
+	// outbox row from its provisional request ID to canonicalEchoID and merging +
+	// deleting the mirrored legacy-reply copy via repointLocalMessage.
+	echoOutcome, err := h.service.ObserveTransportEcho(context.Background(), messaging.TransportEcho{
+		AccountID:          "google-primary",
+		TransportRequestID: parentRow.TransportRequestID,
+		RemoteMessageID:    canonicalEchoID,
+	})
+	if err != nil || echoOutcome != messaging.EchoEnriched {
+		t.Fatalf("ObserveTransportEcho(parent) = (%q, %v), want (enriched, nil)", echoOutcome, err)
+	}
+	msgRepo, err := sqlite.NewMessageRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	canonicalMsg, err := msgRepo.GetMessageByRemote(context.Background(), "google-primary", v2ConvID, canonicalEchoID)
+	if err != nil || canonicalMsg.MessageID != parentSub.LocalMessageID {
+		t.Fatalf("GetMessageByRemote(%q) after parent echo = (%+v, %v), want surviving parent %q", canonicalEchoID, canonicalMsg, err, parentSub.LocalMessageID)
+	}
+	// Both pre-echo replies AND previously committed canonical-copy replies must
+	// continue replaying cleanly after repointLocalMessage deleted the copy.
+	verifyTmpV2Replays(t, "after-v2-parent-echo-repoint")
+	verifyCanonicalCopyReplays(t, "after-v2-parent-echo-repoint")
+
+	// Phase 4: Even after displacing the adopted conversation after parent echo
+	// enrichment, read-only replay succeeds for both pre-echo and canonical-copy replies.
 	if _, err := h.v2.DisplaceConversationRemoteID("google-primary", legacyID, nowMS+2000); err != nil {
 		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
 	}
-	verifyTmpV2Replays(t, "after-legacy-echo-deleted-tmp-v2-and-displaced")
-	verifyCanonicalCopyReplays(t, "after-legacy-echo-deleted-tmp-v2-and-displaced")
+	verifyTmpV2Replays(t, "after-v2-parent-echo-repoint-and-displaced")
+	verifyCanonicalCopyReplays(t, "after-v2-parent-echo-repoint-and-displaced")
 }

@@ -199,7 +199,7 @@ func (s *MessageService) SendText(
 	}
 
 	var replyToRemoteID *string
-	if cmd.ReplyToMessageID != "" {
+	if cmd.ReplyToMessageID != "" && !cmd.ReplayOnly {
 		reply, err := s.messages.GetMessage(ctx, cmd.ReplyToMessageID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send text: read reply target: %w", err)
@@ -300,7 +300,7 @@ func (s *MessageService) SendMedia(
 	}
 
 	var replyToRemoteID *string
-	if cmd.ReplyToMessageID != "" {
+	if cmd.ReplyToMessageID != "" && !cmd.ReplayOnly {
 		reply, err := s.messages.GetMessage(ctx, cmd.ReplyToMessageID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send media: read reply target: %w", err)

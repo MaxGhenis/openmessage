@@ -1267,4 +1267,97 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 			t.Fatalf("delivery after genuine image+caption echoes = (%+v, %v), want confirmed", settled, err)
 		}
 	})
+
+	t.Run("abandoned during image SendMessage denies late caption gate before cancel", func(t *testing.T) {
+		ctx := context.Background()
+		enteredImageSend := make(chan struct{})
+		releaseImageSend := make(chan struct{})
+		gateEvaluatedBeforeCancel := make(chan bool, 1)
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+			conversationResult: phoneThread(true, targetVic, targetCarol),
+			sendResults: []*gmproto.SendMessageResponse{
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+			},
+			onSendMessage: func(call int) {
+				if call == 1 {
+					close(enteredImageSend)
+					<-releaseImageSend
+				}
+			},
+		}
+		_, service, clock, _, sub := setup(t, fake)
+
+		// Release the first SendMessage (image) inside defer deadline.Stop(), which
+		// runs AFTER s.transport.abandon records abandonment (transitioning None ->
+		// AbandonedEarly) and BEFORE defer cancel() cancels callCtx. The adapter sees
+		// image SUCCESS + live ctx + matching 3rd lookup, and MUST still be blocked
+		// from sending the caption by the terminal gate.
+		clock.mu.Lock()
+		clock.onStop = func() {
+			close(releaseImageSend)
+			deadline := time.Now().Add(5 * time.Second)
+			for service.DispatchHealth().AbandonedStillRunning > 0 {
+				if time.Now().After(deadline) {
+					gateEvaluatedBeforeCancel <- false
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			gateEvaluatedBeforeCancel <- true
+		}
+		clock.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := service.DispatchDue(ctx, 1)
+			done <- err
+		}()
+
+		select {
+		case <-enteredImageSend:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for image SendMessage")
+		}
+		select {
+		case <-clock.armed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for media deadline timer")
+		}
+		clock.Advance(5 * time.Minute)
+		clock.FireDeadline()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for DispatchDue to abandon")
+		}
+
+		select {
+		case ok := <-gateEvaluatedBeforeCancel:
+			if !ok {
+				t.Fatal("abandoned image SendMessage goroutine did not exit before defer cancel()")
+			}
+		default:
+			t.Fatal("controlled timer Stop() hook did not run during abandonment")
+		}
+		waitAbandonedSettled(t, service)
+
+		if len(fake.sent) != 1 {
+			t.Fatalf("SendMessage calls = %d, want 1 (late caption gate must withhold caption)", len(fake.sent))
+		}
+		// Because abandonment fired while the image call itself was unresolved,
+		// the stored error_code retains transport_timeout uncertainty.
+		delivery, err := service.Get(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("service.Get(): %v", err)
+		}
+		if delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "transport_timeout" {
+			t.Fatalf("delivery = %+v, want uncertain with transport_timeout", delivery)
+		}
+	})
 }

@@ -638,10 +638,15 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		captionGateRechecking       int32 = 1
 		captionGateAttempted        int32 = 2
 		captionGateAbandonedNotSent int32 = 3
+		captionGateAbandonedEarly   int32 = 4
 	)
 	var captionGate atomic.Int32
 	request.StartPreCaptionCheck = func() func() bool {
-		captionGate.CompareAndSwap(captionGateNone, captionGateRechecking)
+		if !captionGate.CompareAndSwap(captionGateNone, captionGateRechecking) {
+			// Abandonment already closed the call before pre-caption verification
+			// began: withhold the caption unconditionally.
+			return func() bool { return false }
+		}
 		return func() bool {
 			return captionGate.CompareAndSwap(captionGateRechecking, captionGateAttempted)
 		}
@@ -655,7 +660,9 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			return dispatchLease.Media.SendMedia(callCtx, request)
 		},
 		func() {
-			captionGate.CompareAndSwap(captionGateRechecking, captionGateAbandonedNotSent)
+			if !captionGate.CompareAndSwap(captionGateRechecking, captionGateAbandonedNotSent) {
+				captionGate.CompareAndSwap(captionGateNone, captionGateAbandonedEarly)
+			}
 		})
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
