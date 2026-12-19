@@ -38,6 +38,7 @@ type EventHandler struct {
 	OnSessionInvalid         OnSessionInvalid
 	OnConnectionLost         OnConnectionLost
 	OnIncomingMessage        func(*db.Message)
+	OnGoogleEditCandidates   func(conversationID, messageID string, candidates []*db.Message)
 	OnPendingMedia           func(conversationID, messageID string)
 	OnMessagesChange         func(string)
 	OnRealtimeGapRecovered   func(string)
@@ -201,9 +202,13 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
+	candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
+	}
+	if !evt.IsOld && len(candidates) > 0 && h.OnGoogleEditCandidates != nil {
+		h.OnGoogleEditCandidates(dbMsg.ConversationID, dbMsg.MessageID, candidates)
 	}
 
 	h.Logger.Debug().
@@ -233,12 +238,17 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 // conversation recency, and reconciles any matching Google tmp_ placeholder in
 // the same SQLite transaction.
 func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) error {
+	_, err := storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
+	return err
+}
+
+func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) ([]*db.Message, error) {
 	if store == nil || dbMsg == nil {
-		return nil
+		return nil, nil
 	}
 	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	switch {
@@ -250,7 +260,7 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 	if res.RestoredPlaceholderID != "" {
 		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
 	}
-	return nil
+	return res.EditCandidates, nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {

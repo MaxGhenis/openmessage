@@ -895,6 +895,87 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	return len(fetched) > 0, nil
 }
 
+func (a *App) startGoogleEditCheck(convID, messageID string, candidates []*db.Message) {
+	if !a.Connected.Load() {
+		return
+	}
+	catchUp := a.beginGoogleCatchUp("edit_check")
+	if catchUp == nil {
+		return
+	}
+	a.googleEditMu.Lock()
+	if a.googleEditInFlight == nil {
+		a.googleEditInFlight = make(map[string]struct{})
+	}
+	if _, running := a.googleEditInFlight[convID]; running {
+		a.googleEditMu.Unlock()
+		return
+	}
+	a.googleEditInFlight[convID] = struct{}{}
+	a.googleEditMu.Unlock()
+	go func() {
+		defer func() {
+			a.googleEditMu.Lock()
+			delete(a.googleEditInFlight, convID)
+			a.googleEditMu.Unlock()
+		}()
+		catchUp.checkGoogleEdit(convID, messageID, candidates)
+	}()
+}
+
+func (c *googleCatchUp) checkGoogleEdit(convID, messageID string, candidates []*db.Message) {
+	resp, err := c.gm.FetchMessages(convID, recentReconcileMessageLimit, nil)
+	if !c.stillCurrent() || err != nil {
+		return
+	}
+	seen := make(map[string]bool)
+	var trigger *gmproto.Message
+	var others []*gmproto.Message
+	for _, msg := range resp.GetMessages() {
+		if msg.GetConversationID() != convID {
+			return
+		}
+		id := msg.GetMessageID()
+		seen[id] = true
+		if id == messageID {
+			if trigger == nil {
+				trigger = msg
+			}
+		} else {
+			others = append(others, msg)
+		}
+	}
+	if trigger == nil {
+		return
+	}
+	var missing *db.Message
+	for _, candidate := range candidates {
+		if !seen[candidate.MessageID] {
+			if missing != nil {
+				return
+			}
+			missing = candidate
+		}
+	}
+	if missing == nil {
+		return
+	}
+	triggerTS := trigger.GetTimestamp() / 1000
+	if triggerTS < missing.TimestampMS+1 || triggerTS > missing.TimestampMS+10 {
+		return
+	}
+	oldest := oldestOnPage(others)
+	if oldest == nil || oldest.GetTimestamp()/1000 >= missing.TimestampMS {
+		return
+	}
+	changed, err := c.app.Store.MarkGoogleMessageReplaced(missing, messageID)
+	if err != nil {
+		c.app.Logger.Warn().Err(err).Str("msg_id", missing.MessageID).Msg("Failed to label original Google message")
+	} else if changed {
+		c.app.emitMessagesChange(convID)
+	}
+}
+
 func (a *App) refreshPendingMediaMessageWithSchedule(convID, messageID string, schedule []time.Duration) {
 	for idx, delay := range schedule {
 		if idx > 0 && delay > 0 {

@@ -31,32 +31,10 @@ func (a *App) BeginGoogleGeneration(cli *client.Client) *GoogleGeneration {
 // with this client hand what they fetch to history.
 func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history GoogleHistoryIngress) *GoogleGeneration {
 	generation := &GoogleGeneration{app: a, Client: cli, history: history}
-	generation.Handler = &client.EventHandler{
-		Store:       a.Store,
-		Logger:      a.Logger,
-		SessionPath: a.SessionPath,
-		Client:      cli,
-		OnConversationsChange: func() {
-			a.emitConversationsChange()
-		},
-		OnIncomingMessage: a.OnIncomingMessage,
-		OnPendingMedia: func(conversationID, messageID string) {
-			a.StartPendingMediaRefresh(conversationID, messageID)
-		},
-		OnMessagesChange: func(conversationID string) {
-			a.emitMessagesChange(conversationID)
-		},
-		OnTypingChange:           a.OnTypingChange,
-		OnGoogleConversation:     a.OnGoogleConversation,
-		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
-		PhoneProtocols:           &a.PhoneProtocols,
-		OnRealtimeGapRecovered: func(reason string) {
-			a.StartRecentReconcile(reason)
-		},
-		OnPhoneRespondingChange: generation.PhoneResponding,
-		OnConnectionLost:        generation.ConnectionLost,
-		OnSessionInvalid:        generation.SessionInvalid,
-	}
+	generation.Handler = a.newGoogleEventHandler(cli)
+	generation.Handler.OnPhoneRespondingChange = generation.PhoneResponding
+	generation.Handler.OnConnectionLost = generation.ConnectionLost
+	generation.Handler.OnSessionInvalid = generation.SessionInvalid
 
 	a.clientMu.Lock()
 	a.Client = cli
