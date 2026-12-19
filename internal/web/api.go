@@ -691,51 +691,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return true, true
 	}
-	claimIdempotentDraftSend := func(w http.ResponseWriter, key, conversationID, draftID, body string) (bool, bool) {
-		bodyHash := db.HashSendPayload(body)
-		claimedSendsMu.Lock()
-		claimed, existing, err := store.ClaimOutgoingSendKeyWithBodyHash(key, conversationID, bodyHash)
-		if err == nil && claimed {
-			claimedSends[key] = true
-		}
-		interrupted := !claimedSends[key]
-		claimedSendsMu.Unlock()
-		if err != nil {
-			httpError(w, "claim idempotency key: "+err.Error(), 500)
-			return false, false
-		}
-		if claimed {
-			return true, true
-		}
-		if existing != nil {
-			wouldReturnSuccess := (existing.DeliveryStatus == db.OutgoingSendDeliveryDelivered && existing.Status != db.OutgoingSendStatusLocalStoreFailed) ||
-				(existing.Status == db.OutgoingSendStatusSent && existing.DeliveryStatus != db.OutgoingSendDeliveryFailed && existing.DeliveryStatus != db.OutgoingSendDeliveryRetrying) ||
-				existing.Status == db.OutgoingSendStatusLocalStoreFailed
-			if wouldReturnSuccess {
-				verifiedMatch := existing.ConversationID == conversationID &&
-					existing.BodyHash != "" &&
-					existing.BodyHash == bodyHash
-				if !verifiedMatch {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusConflict)
-					writeJSON(w, map[string]any{
-						"deduplicated": true,
-						"success":      false,
-						"status":       "CONFLICT",
-						"error":        "This draft was edited after a prior send attempt that already sent; discard it or send as a new message.",
-					})
-					return false, true
-				}
-				if derr := store.DeleteDraft(draftID); derr != nil {
-					logger.Warn().Err(derr).Str("draft_id", draftID).Msg("Failed to delete matched deduplicated draft")
-				} else {
-					publishDrafts(conversationID)
-				}
-			}
-		}
-		writeIdempotentSendResponse(w, existing, interrupted)
-		return false, true
-	}
 	completeIdempotentSendForWire := func(key, wireID, messageID, status string) {
 		if key == "" {
 			return
@@ -1391,8 +1346,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var msgs []*db.Message
 		var err error
-		if opts.Reads == nil && !opts.V2Primary {
-			msgs, err = store.GetConversationMessagesWithIdempotencyKeys(convID, afterMS, afterID, beforeMS, beforeID, limit, true)
+		if legacyReads, ok := reads.(*db.Store); ok && legacyReads != nil && !opts.V2Primary {
+			msgs, err = legacyReads.GetConversationMessagesWithIdempotencyKeys(r.Context(), convID, afterMS, afterID, beforeMS, beforeID, limit, true)
 			if err != nil {
 				httpError(w, "get messages: "+err.Error(), 500)
 				return
@@ -3172,8 +3127,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "draft not found", 404)
 			return
 		}
-		// WhatsApp and Signal draft sends remain unkeyed as on main; only
-		// Google draft sends participate in outgoing_send_keys idempotency.
 		if isWhatsAppConversation(draft.ConversationID) {
 			msg, _, err := sendWhatsAppText(draft.ConversationID, req.Body, "", req.DraftID, "")
 			switch {
@@ -3257,17 +3210,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		// Claim the draft immediately before dispatch so a retry while a
 		// detached send is in flight (or after an ambiguous timeout) gets
-		// 409 Conflict instead of sending twice, and deduplicated 200 SUCCESS
-		// only fires when conversation and body match the original attempt.
+		// 409 Conflict instead of sending twice.
 		draftSendKey := "internal/draft/" + req.DraftID
-		proceed, handled := claimIdempotentDraftSend(w, draftSendKey, draft.ConversationID, req.DraftID, req.Body)
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID, 0)
 		if !handled || !proceed {
 			return
 		}
 		// Finish a committed draft send under a bounded detached context so a
 		// browser disconnect after relay acceptance still deletes the draft and
 		// records the outgoing message instead of leaving the draft retryable.
-		dispatch, resp, err := app.DispatchGoogleForSendKey(store, logger, draft.ConversationID, "", draftSendKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, draft.ConversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, wireTmpID)
 			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
 			defer cancelSend()
@@ -3275,7 +3227,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		})
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
-				releaseUnboundIdempotentSend(draftSendKey)
+				releaseIdempotentSend(draftSendKey)
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
@@ -3286,7 +3238,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if authExpired {
 				releaseIdempotentSend(draftSendKey)
 			} else {
-				completeIdempotentSendForWire(draftSendKey, dispatch.WireTmpID, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -3324,11 +3276,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Status:         "OUTGOING_SENDING",
 		}, dispatch.WireTmpID, req.DraftID)
 		if err != nil {
-			completeIdempotentSendForWire(draftSendKey, dispatch.WireTmpID, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
 			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
 			return
 		}
-		completeIdempotentSendForWire(draftSendKey, dispatch.WireTmpID, resolvedMsgID, db.OutgoingSendStatusSent)
+		completeIdempotentSend(draftSendKey, resolvedMsgID, db.OutgoingSendStatusSent)
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		publishConversations()

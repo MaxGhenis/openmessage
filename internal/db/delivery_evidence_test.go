@@ -1,9 +1,11 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Case 1 (+ Required Fix 2): Delivery evidence arriving before HTTP completion
@@ -49,9 +51,10 @@ func TestDeliveryEvidenceCase1DeliveryBeforeCompletionAndUntaggedFirst(t *testin
 		t.Fatalf("reclaim of delivered key = (%v, %v), want false", ok, err)
 	}
 
-	// 1a-case: Remove/supersede the Google alias before completion so the SQL
-	// CASE preservation (WHEN delivery_status='delivered' AND message_id != '' AND NOT tmp_*)
-	// is tested independently of alias resolution.
+	// 1a-case: Replace the Google alias with a conflicting exact alias for
+	// localNoAlias before completion so SQL CASE preservation
+	// (WHEN delivery_status='delivered' AND message_id != '' AND NOT tmp_*)
+	// is tested independently of alias resolution and wins over conflicting aliases.
 	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_c1_noalias", "c1"); err != nil || !claimed {
 		t.Fatalf("claim tmp_c1_noalias: %v %v", claimed, err)
 	}
@@ -68,12 +71,18 @@ func TestDeliveryEvidenceCase1DeliveryBeforeCompletionAndUntaggedFirst(t *testin
 	if _, err := store.db.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'wire-c1-noalias'`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, after_seq, created_at, matched_at)
+		VALUES ('wire-c1-conflict', ?, 'canon-c1-conflicting-alias', 'c1', 'exact', 0, 9999, 9999)
+	`, localNoAlias); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.CompleteOutgoingSendKeyForWire("tmp_c1_noalias", "wire-c1-noalias", localNoAlias, OutgoingSendStatusFailed); err != nil {
 		t.Fatal(err)
 	}
 	gotNoAlias, err := store.GetOutgoingSendKey("tmp_c1_noalias")
-	if err != nil || gotNoAlias == nil || gotNoAlias.DeliveryStatus != OutgoingSendDeliveryDelivered || gotNoAlias.MessageID != "canon-c1-noalias" {
-		t.Fatalf("no-alias early delivery key = (%+v, %v), want delivered / canon-c1-noalias", gotNoAlias, err)
+	if err != nil || gotNoAlias == nil || gotNoAlias.Status != OutgoingSendStatusFailed || gotNoAlias.WireID != "wire-c1-noalias" || gotNoAlias.DeliveryStatus != OutgoingSendDeliveryDelivered || gotNoAlias.MessageID != "canon-c1-noalias" {
+		t.Fatalf("no-alias early delivery key = (%+v, %v), want status=failed wire=wire-c1-noalias delivered / canon-c1-noalias", gotNoAlias, err)
 	}
 
 	// 1b. Untagged OUTGOING_DELIVERED arrives first, then delayed tagged OUTGOING_SENDING,
@@ -136,8 +145,8 @@ func TestDeliveryEvidenceCase1DeliveryBeforeCompletionAndUntaggedFirst(t *testin
 		t.Fatal(err)
 	}
 	gotWA, err := store.GetOutgoingSendKey("tmp_c1_wa")
-	if err != nil || gotWA == nil || gotWA.DeliveryStatus != OutgoingSendDeliveryDelivered || gotWA.MessageID != waWire {
-		t.Fatalf("early WhatsApp delivery key = (%+v, %v), want delivered / %s", gotWA, err, waWire)
+	if err != nil || gotWA == nil || gotWA.Status != OutgoingSendStatusFailed || gotWA.WireID != waWire || gotWA.DeliveryStatus != OutgoingSendDeliveryDelivered || gotWA.MessageID != waWire {
+		t.Fatalf("early WhatsApp delivery key = (%+v, %v), want status=failed wire=%s delivered / %s", gotWA, err, waWire, waWire)
 	}
 	if err := store.UpsertMessage(&Message{
 		MessageID: waWire, ConversationID: "wa1", Body: "wa text", IsFromMe: true,
@@ -532,7 +541,7 @@ func TestDeliveryEvidenceCase3SupersededSendAndOwnedRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate 24h un-echoed alias expiry before late echo arrives on a recycled unaliased message row.
-	if err := store.DeleteOutgoingTmpAlias("wire-late"); err != nil {
+	if _, err := store.db.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'wire-late'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpsertMessage(&Message{
@@ -931,7 +940,8 @@ func TestDeliveryEvidenceCase6PreUpgradeFailClosedAndQueryPlan(t *testing.T) {
 		}
 	}
 
-	// 6d. EXPLAIN QUERY PLAN must use idx_outgoing_send_keys_wire_id and idx_outgoing_send_keys_message_id.
+	// 6d. EXPLAIN QUERY PLAN must use idx_outgoing_send_keys_wire_id and idx_outgoing_send_keys_message_id
+	// on the real production queries.
 	assertUsesIndex := func(query string, wantIdx string, args ...any) {
 		t.Helper()
 		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
@@ -954,16 +964,18 @@ func TestDeliveryEvidenceCase6PreUpgradeFailClosedAndQueryPlan(t *testing.T) {
 		}
 	}
 	assertUsesIndex(
-		`SELECT idempotency_key FROM outgoing_send_keys WHERE wire_id = ? AND wire_id != ''`,
-		"idx_outgoing_send_keys_wire_id",
-		"wire-batch-001",
+		attachGoogleIdempotencyKeysQuery("?"),
+		"idx_outgoing_tmp_aliases_echoed",
+		"canon-batch-001", tmpMatchExact,
+		OutgoingSendDeliveryDelivered, OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying,
 	)
 	assertUsesIndex(
-		`SELECT idempotency_key FROM outgoing_send_keys WHERE message_id = ? AND message_id != ''`,
+		attachOtherIdempotencyKeysQuery("?"),
 		"idx_outgoing_send_keys_message_id",
 		"whatsapp:1",
+		OutgoingSendDeliveryDelivered, OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying,
 	)
-	// P2 #9: EXPLAIN QUERY PLAN on production queries in tmp_aliases.go.
+	// P2 #9: EXPLAIN QUERY PLAN on shared production SQL constants in tmp_aliases.go.
 	assertAliasUsesIndex := func(query string, wantIdx string, args ...any) {
 		t.Helper()
 		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
@@ -986,22 +998,22 @@ func TestDeliveryEvidenceCase6PreUpgradeFailClosedAndQueryPlan(t *testing.T) {
 		}
 	}
 	assertAliasUsesIndex(
-		`SELECT wire_tmp_id, match_kind, after_seq FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND echoed_message_id != ''`,
+		selectTmpAliasByEchoedIDSQL,
 		"idx_outgoing_tmp_aliases_echoed",
 		"canon-batch-001",
 	)
 	assertAliasUsesIndex(
-		`DELETE FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND echoed_message_id != '' AND match_kind = ?`,
+		deleteExactTmpAliasByEchoedIDSQL,
 		"idx_outgoing_tmp_aliases_echoed",
 		"canon-batch-001", tmpMatchExact,
 	)
 	assertAliasUsesIndex(
-		`SELECT a.wire_tmp_id, a.conversation_id FROM outgoing_tmp_aliases a WHERE a.expected_remote_id = ? AND a.expected_remote_id != '' AND a.echoed_message_id = ''`,
+		selectExpectedTmpAliasByRemoteIDSQL,
 		"idx_outgoing_tmp_aliases_expected",
 		"canon-batch-001",
 	)
 	assertUsesIndex(
-		`SELECT EXISTS(SELECT 1 FROM outgoing_send_keys WHERE wire_id = ? AND wire_id != '' AND delivery_status != '')`,
+		existsResolvedSendKeyForWireSQL,
 		"idx_outgoing_send_keys_wire_id",
 		"wire-batch-001",
 	)
@@ -1224,5 +1236,386 @@ func TestDeliveryEvidenceReviewEdgeCases(t *testing.T) {
 	}
 	if staleSnap[0].IdempotencyKey != "" {
 		t.Fatalf("stale snapshot attached newer key %q, want empty", staleSnap[0].IdempotencyKey)
+	}
+}
+
+func TestDeliveryEvidenceRound3ReviewFixes(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, cid := range []string{"c-r3", "c-r3-other", "wa-r3"} {
+		plat := "sms"
+		if cid == "wa-r3" {
+			plat = "whatsapp"
+		}
+		if err := store.UpsertConversation(&Conversation{ConversationID: cid, Name: cid, SourcePlatform: plat}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. P0: Whitespace-only & empty-conv status stub must NOT wipe body or move conversation,
+	// and cross-conversation / status-only takeover must be rejected.
+	if _, _, err := store.ClaimOutgoingSendKey("k_stub_keep", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	localKeep, err := store.ReserveGoogleTmpAliasForSendKey("wire-stub-keep", "k_stub_keep", "k_stub_keep", "c-r3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-stub-keep", ConversationID: "c-r3", Body: "important text", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 1000, SourcePlatform: "sms",
+	}, "wire-stub-keep", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_stub_keep", "wire-stub-keep", localKeep, OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	handled, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-stub-keep", ConversationID: "", Body: "   \n\t ", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 1100, SourcePlatform: "sms",
+	}, "wire-stub-keep", true)
+	if err != nil || !handled {
+		t.Fatalf("whitespace empty stub reconcile = (%v, %v), want (true, nil)", handled, err)
+	}
+	keptMsg, err := store.GetMessageByID("canon-stub-keep")
+	if err != nil || keptMsg == nil || keptMsg.Body != "important text" || keptMsg.ConversationID != "c-r3" || keptMsg.Status != "OUTGOING_DELIVERED" || keptMsg.TimestampMS != 1100 {
+		t.Fatalf("canon-stub-keep corrupted by whitespace stub: (%+v, %v)", keptMsg, err)
+	}
+	// Cross-conversation tagged stub must be rejected; status-only takeover by another key must NOT attach A's body to B.
+	if _, _, err := store.ClaimOutgoingSendKey("k_stub_hijack", "c-r3-other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-stub-hijack", "k_stub_hijack", "k_stub_hijack", "c-r3-other"); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-stub-keep", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 1200, SourcePlatform: "sms",
+	}, "wire-stub-hijack", true); err != nil || h {
+		t.Fatalf("cross-conv tagged stub = (%v, %v), want (false, nil)", h, err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("k_stub_b_same", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-stub-b-same", "k_stub_b_same", "k_stub_b_same", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-stub-keep", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 1200, SourcePlatform: "sms",
+	}, "wire-stub-b-same", true)
+	if m, _ := store.GetMessageByID("canon-stub-keep"); m == nil || m.Status != "OUTGOING_DELIVERED" {
+		t.Fatalf("status-only takeover mutated canon-stub-keep: %+v", m)
+	}
+	var ownerKeep string
+	_ = store.db.QueryRow(`SELECT wire_tmp_id FROM outgoing_tmp_aliases WHERE echoed_message_id = 'canon-stub-keep'`).Scan(&ownerKeep)
+	if ownerKeep != "wire-stub-keep" {
+		t.Fatalf("canon-stub-keep owner = %q, want wire-stub-keep", ownerKeep)
+	}
+
+	// 2. P1 #3: Early tagged FAILED stub before body binds canonical ownership on alias so
+	// subsequent untagged AWAITING_RETRY / DELIVERED updates delivery_status and blocks reclaim.
+	if _, _, err := store.ClaimOutgoingSendKey("k_early_stub", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	localEarly, err := store.ReserveGoogleTmpAliasForSendKey("wire-early-stub", "k_early_stub", "k_early_stub", "c-r3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_early_stub", "wire-early-stub", localEarly, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-early-stub", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 4000, SourcePlatform: "sms",
+	}, "wire-early-stub", true); err != nil || !h {
+		t.Fatalf("early tagged failed stub = (%v, %v), want (true, nil)", h, err)
+	}
+	if m, _ := store.GetMessageByID("canon-early-stub"); m != nil {
+		t.Fatalf("early tagged stub inserted empty message row: %+v", m)
+	}
+	// Untagged AWAITING_RETRY arrives before body: must match bound alias and move key to 'retrying'.
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-early-stub", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_AWAITING_RETRY", TimestampMS: 4100, SourcePlatform: "sms",
+	}, "", true); err != nil || !h {
+		t.Fatalf("untagged AWAITING_RETRY after early tagged stub = (%v, %v), want (true, nil)", h, err)
+	}
+	kEarly, _ := store.GetOutgoingSendKey("k_early_stub")
+	if kEarly.DeliveryStatus != OutgoingSendDeliveryRetrying {
+		t.Fatalf("k_early_stub delivery_status = %q, want retrying", kEarly.DeliveryStatus)
+	}
+	if ok, err := store.ReclaimOutgoingSendKey("k_early_stub", kEarly.UpdatedAtMS); err != nil || ok {
+		t.Fatalf("reclaim during retrying = (%v, %v), want false", ok, err)
+	}
+	// Replayed older FAILED (ts 4000) must NOT restore 'failed' or reopen reclaim!
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-early-stub", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 4000, SourcePlatform: "sms",
+	}, "", true); err != nil || !h {
+		t.Fatalf("replayed older FAILED stub = (%v, %v), want (true, nil)", h, err)
+	}
+	kEarly, _ = store.GetOutgoingSendKey("k_early_stub")
+	if kEarly.DeliveryStatus != OutgoingSendDeliveryRetrying {
+		t.Fatalf("replayed older FAILED overwrote retrying: %+v", kEarly)
+	}
+	// Genuinely newer terminal FAILED (ts 4200) CAN overwrite 'retrying' -> 'failed' and allow reclaim.
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-early-stub", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 4200, SourcePlatform: "sms",
+	}, "", true); err != nil || !h {
+		t.Fatalf("newer FAILED stub = (%v, %v), want (true, nil)", h, err)
+	}
+	kEarly, _ = store.GetOutgoingSendKey("k_early_stub")
+	if kEarly.DeliveryStatus != OutgoingSendDeliveryFailed {
+		t.Fatalf("newer FAILED did not overwrite retrying: %+v", kEarly)
+	}
+
+	// 3. P1 #4: Rejected SENDING (ts 5000) after FAILED (ts 5100) must NOT rewind timestamp,
+	// so stale AWAITING_RETRY (ts 5050) cannot clear FAILED.
+	if _, _, err := store.ClaimOutgoingSendKey("k_ts_rewind", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	localTS, err := store.ReserveGoogleTmpAliasForSendKey("wire-ts-rewind", "k_ts_rewind", "k_ts_rewind", "c-r3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_ts_rewind", "wire-ts-rewind", localTS, OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	for _, frame := range []struct {
+		status string
+		ts     int64
+	}{
+		{"OUTGOING_FAILED_GENERIC", 5100},
+		{"OUTGOING_SENDING", 5000},
+		{"OUTGOING_AWAITING_RETRY", 5050},
+	} {
+		if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+			MessageID: "canon-ts-rewind", ConversationID: "c-r3", Body: "ts test", IsFromMe: true,
+			Status: frame.status, TimestampMS: frame.ts, SourcePlatform: "sms",
+		}, "wire-ts-rewind", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mTS, _ := store.GetMessageByID("canon-ts-rewind")
+	if mTS == nil || mTS.Status != "OUTGOING_FAILED_GENERIC" || mTS.TimestampMS != 5100 {
+		t.Fatalf("canon-ts-rewind = %+v, want FAILED at ts 5100", mTS)
+	}
+	kTS, _ := store.GetOutgoingSendKey("k_ts_rewind")
+	if kTS.DeliveryStatus != OutgoingSendDeliveryFailed || kTS.EvidenceTSMS != 5100 {
+		t.Fatalf("k_ts_rewind = %+v, want failed at evidence_ts_ms=5100", kTS)
+	}
+
+	// 4. P2 #6: Early WhatsApp ServerError ('failed') before message insert sets status='failed' on insert.
+	if _, _, err := store.ClaimOutgoingSendKey("k_wa_early_fail", "wa-r3"); err != nil {
+		t.Fatal(err)
+	}
+	const waFailID = "whatsapp:EARLY_FAIL_R3"
+	if err := store.BindOutgoingSendKeyWireID("k_wa_early_fail", waFailID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordOutgoingDeliveryEvidence(waFailID, waFailID, "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: waFailID, ConversationID: "wa-r3", Body: "wa fail", IsFromMe: true,
+		Status: "sent", TimestampMS: 6000, SourcePlatform: "whatsapp", SourceID: "EARLY_FAIL_R3",
+	}, waFailID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if mWAF, _ := store.GetMessageByID(waFailID); mWAF == nil || mWAF.Status != "failed" {
+		t.Fatalf("early WA failure rendered as %+v, want status=failed", mWAF)
+	}
+	// WhatsApp reclaim must NOT insert into outgoing_wire_watermarks.
+	if err := store.CompleteOutgoingSendKeyForWire("k_wa_early_fail", waFailID, waFailID, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	kWAF, _ := store.GetOutgoingSendKey("k_wa_early_fail")
+	if ok, err := store.ReclaimOutgoingSendKey("k_wa_early_fail", kWAF.UpdatedAtMS); err != nil || !ok {
+		t.Fatalf("reclaim WA failed key = (%v, %v), want true", ok, err)
+	}
+	var waWMCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM outgoing_wire_watermarks WHERE wire_tmp_id = ?`, waFailID).Scan(&waWMCount); err != nil || waWMCount != 0 {
+		t.Fatalf("WhatsApp wire entered outgoing_wire_watermarks: count=%d err=%v", waWMCount, err)
+	}
+
+	// 5. P2 #7: Retained retirement blocks conflicting tagged frame even with no active exact owner,
+	// older !IsFromMe backfill frame does not clobber active exact owner,
+	// late (>5 min) untagged contentless DELIVERED resolves active AWAITING_RETRY,
+	// explicit thumbnail mismatch is rejected, and V2 expected_remote_id Frame 2 is blocked.
+	if _, _, err := store.ClaimOutgoingSendKey("k_ret_noowner", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-ret-old", "k_ret_noowner", "k_ret_noowner", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-ret-noowner", ConversationID: "c-r3", Body: "old attempt", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 7000, SourcePlatform: "sms",
+	}, "wire-ret-old", true); err != nil {
+		t.Fatal(err)
+	}
+	// Untagged phone reuse retires wire-ret-old and leaves canon-ret-noowner with no active exact owner.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-ret-noowner", ConversationID: "c-r3", Body: "phone reuse msg", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 500_000, SourcePlatform: "sms",
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+	// Delayed tagged replay for wire-ret-old must NOT overwrite "phone reuse msg".
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-ret-noowner", ConversationID: "c-r3", Body: "old attempt", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 600_000, SourcePlatform: "sms",
+	}, "wire-ret-old", true); err != nil {
+		t.Fatal(err)
+	}
+	if mRet, _ := store.GetMessageByID("canon-ret-noowner"); mRet == nil || mRet.Body != "phone reuse msg" || mRet.Status != "OUTGOING_DELIVERED" {
+		t.Fatalf("retired wire overwrote unowned canon-ret-noowner: %+v", mRet)
+	}
+
+	// Older incoming (!IsFromMe) backfill frame reusing active exact-owned canon_X must be ignored.
+	if _, _, err := store.ClaimOutgoingSendKey("k_in_backfill", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-in-bf", "k_in_backfill", "k_in_backfill", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-in-bf", ConversationID: "c-r3", Body: "my newer outgoing", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 800_000, SourcePlatform: "sms",
+	}, "wire-in-bf", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-in-bf", ConversationID: "c-r3", Body: "ancient incoming backfill", IsFromMe: false,
+		Status: "INCOMING_COMPLETE", TimestampMS: 1000, SourcePlatform: "sms",
+	}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if mBF, _ := store.GetMessageByID("canon-in-bf"); mBF == nil || !mBF.IsFromMe || mBF.Body != "my newer outgoing" {
+		t.Fatalf("older incoming backfill clobbered canon-in-bf: %+v", mBF)
+	}
+	var bfOwner string
+	if err := store.db.QueryRow(selectTmpAliasByEchoedIDSQL, "canon-in-bf").Scan(&bfOwner, new(string), new(int64)); err != nil || bfOwner != "wire-in-bf" {
+		t.Fatalf("older incoming backfill deleted exact alias: (%q, %v)", bfOwner, err)
+	}
+
+	// Late (>5 min) untagged contentless DELIVERED for active exact-owned AWAITING_RETRY.
+	if _, _, err := store.ClaimOutgoingSendKey("k_late_retry", "c-r3"); err != nil {
+		t.Fatal(err)
+	}
+	localLateRetry, err := store.ReserveGoogleTmpAliasForSendKey("wire-late-retry", "k_late_retry", "k_late_retry", "c-r3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-late-retry", ConversationID: "c-r3", Body: "slow rcs", IsFromMe: true,
+		Status: "OUTGOING_AWAITING_RETRY", TimestampMS: 10_000, SourcePlatform: "sms",
+	}, "wire-late-retry", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_late_retry", "wire-late-retry", localLateRetry, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-late-retry", ConversationID: "c-r3", Body: "", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 10_000 + 600_000, SourcePlatform: "sms",
+	}, "", true); err != nil || !h {
+		t.Fatalf("late (>5 min) untagged DELIVERED stub = (%v, %v), want (true, nil)", h, err)
+	}
+	kLateRetry, _ := store.GetOutgoingSendKey("k_late_retry")
+	if kLateRetry.DeliveryStatus != OutgoingSendDeliveryDelivered {
+		t.Fatalf("late (>5 min) untagged DELIVERED did not mark delivered: %+v", kLateRetry)
+	}
+
+	// Explicit thumbnail mismatch must NOT match thumbnail-to-full-media upgrade.
+	if isSameGoogleMessageForStatusUpdate(
+		&Message{ConversationID: "c-r3", IsFromMe: true, SourcePlatform: "sms", MediaID: "thumb-1", ThumbnailMediaID: "thumb-1", MimeType: "image/jpeg", TimestampMS: 1000},
+		&Message{ConversationID: "c-r3", IsFromMe: true, SourcePlatform: "sms", MediaID: "full-2", ThumbnailMediaID: "thumb-2", MimeType: "image/jpeg", TimestampMS: 1050},
+	) {
+		t.Fatal("explicit thumbnail mismatch matched as same Google message")
+	}
+
+	// V2 expected_remote_id Frame 2 replay of unrelated phone message must NOT bypass corroboration.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-v2-f2", ConversationID: "c-r3", Body: "owned v2 old", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 20_000, SourcePlatform: "sms",
+	}, "wire-v2-old2", true); err != nil {
+		t.Fatal(err)
+	}
+	v2PH2 := GoogleV2PlaceholderID("v2-req-f2")
+	if _, err := store.ProjectGoogleV2OutgoingMessage(&Message{
+		MessageID: v2PH2, ConversationID: "c-r3", Body: "intended v2 msg", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 20_500, SourcePlatform: "sms",
+	}, "v2-req-f2", "canon-v2-f2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ts := range []int64{21_000, 21_100} {
+		if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+			MessageID: "canon-v2-f2", ConversationID: "c-r3", Body: "unrelated phone msg", IsFromMe: true,
+			Status: "OUTGOING_DELIVERED", TimestampMS: ts, SourcePlatform: "sms",
+		}, "", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ph, _ := store.GetMessageByID(v2PH2); ph == nil {
+		t.Fatalf("v2 placeholder %s was wrongly deleted on Frame 2 replay", v2PH2)
+	}
+
+	// Read-only snapshot GetConversationMessagesWithIdempotencyKeys returns keys cleanly.
+	msgs, err := store.GetConversationMessagesWithIdempotencyKeys(context.Background(), "c-r3", 0, "", 0, "", 50, true)
+	if err != nil {
+		t.Fatalf("GetConversationMessagesWithIdempotencyKeys: %v", err)
+	}
+	foundLateRetry := false
+	for _, m := range msgs {
+		if m.MessageID == "canon-late-retry" && m.IdempotencyKey == "k_late_retry" {
+			foundLateRetry = true
+		}
+	}
+	if !foundLateRetry {
+		t.Fatalf("GetConversationMessagesWithIdempotencyKeys missing k_late_retry on canon-late-retry")
+	}
+
+	// Expired watermark pruning when alias is already gone and created_at < echoCutoff.
+	oldCreated := time.Now().Add(-31 * 24 * time.Hour).UnixMilli()
+	if _, err := store.db.Exec(`INSERT INTO outgoing_wire_watermarks (wire_tmp_id, after_seq, retired, created_at) VALUES ('wire-expired-wm', 1, 1, ?)`, oldCreated); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RepairOrphanTmpMessages(); err != nil {
+		t.Fatal(err)
+	}
+	var wmRem int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM outgoing_wire_watermarks WHERE wire_tmp_id = 'wire-expired-wm'`).Scan(&wmRem); err != nil || wmRem != 0 {
+		t.Fatalf("expired watermark was not pruned: count=%d err=%v", wmRem, err)
+	}
+
+	// Migration seeding: creating outgoing_wire_watermarks on an existing DB with outgoing_tmp_aliases
+	// seeds non-synthetic wires and skips synthetic unpaired:/repair: rows.
+	if _, err := store.db.Exec(`DROP TABLE outgoing_wire_watermarks`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT OR IGNORE INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, after_seq, created_at)
+		VALUES ('wire-mig-seed', 'tmp_mig', '', 'c-r3', '', 42, 12345),
+		       ('unpaired:tmp_syn', 'tmp_syn', 'canon-syn', 'c-r3', 'provisional', -1, 12345)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.migrate(); err != nil {
+		t.Fatalf("re-migrate to seed watermarks: %v", err)
+	}
+	var seededSeq int64
+	if err := store.db.QueryRow(`SELECT after_seq FROM outgoing_wire_watermarks WHERE wire_tmp_id = 'wire-mig-seed'`).Scan(&seededSeq); err != nil || seededSeq != 42 {
+		t.Fatalf("seeded watermark after_seq = (%d, %v), want 42", seededSeq, err)
+	}
+	var synCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM outgoing_wire_watermarks WHERE wire_tmp_id = 'unpaired:tmp_syn'`).Scan(&synCount); err != nil || synCount != 0 {
+		t.Fatalf("synthetic wire seeded into watermarks: count=%d err=%v", synCount, err)
 	}
 }

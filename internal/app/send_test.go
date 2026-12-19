@@ -254,6 +254,31 @@ func TestStoreBackfillMessage_ReconcilesContentlessOutgoingStatusAndDropsEmptySt
 		t.Fatalf("canon-bf-1 after backfill update = (%+v, %v)", m, err)
 	}
 
+	// Contentless OUTGOING_FAILED_GENERIC through backfill reconciles delivery_status='failed',
+	// preserves message body, and makes the key eligible for reclaim.
+	if _, _, err := a.Store.ClaimOutgoingSendKey("k_bf_fail", "c-bf"); err != nil {
+		t.Fatal(err)
+	}
+	localBFFail, err := a.Store.ReserveGoogleTmpAliasForSendKey("wire-bf-fail", "k_bf_fail", "k_bf_fail", "c-bf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.CompleteOutgoingSendKeyForWire("k_bf_fail", "wire-bf-fail", localBFFail, db.OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	a.storeMessage(mkProto("canon-bf-fail", "wire-bf-fail", "backfill fail text", gmproto.MessageStatusType_OUTGOING_SENDING, 1200))
+	a.storeMessage(mkProto("canon-bf-fail", "", "", gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC, 1300))
+	kBFFail, err := a.Store.GetOutgoingSendKey("k_bf_fail")
+	if err != nil || kBFFail.DeliveryStatus != db.OutgoingSendDeliveryFailed {
+		t.Fatalf("after backfill contentless OUTGOING_FAILED_GENERIC: (%+v, %v), want failed", kBFFail, err)
+	}
+	if m, err := a.Store.GetMessageByID("canon-bf-fail"); err != nil || m == nil || m.Body != "backfill fail text" || m.Status != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("canon-bf-fail after backfill update = (%+v, %v)", m, err)
+	}
+	if ok, err := a.Store.ReclaimOutgoingSendKey("k_bf_fail", kBFFail.UpdatedAtMS); err != nil || !ok {
+		t.Fatalf("reclaim after backfill contentless FAILED = (%v, %v), want true", ok, err)
+	}
+
 	a.storeMessage(mkProto("canon-bf-unrelated-stub", "", "", gmproto.MessageStatusType_OUTGOING_DELIVERED, 2000))
 	if m, err := a.Store.GetMessageByID("canon-bf-unrelated-stub"); err != nil || m != nil {
 		t.Fatalf("unrelated backfill empty stub should be skipped, got (%+v, %v)", m, err)

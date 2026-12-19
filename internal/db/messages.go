@@ -505,27 +505,32 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 			SELECT status FROM messages
 			WHERE message_id = ? AND conversation_id = ? AND is_from_me = 1
 		`, toStore.MessageID, toStore.ConversationID).Scan(&existingStatus); err == nil {
-			if bridge.ClassifySendEvidence(existingStatus) == bridge.SendEvidenceDelivered {
+			switch bridge.ClassifySendEvidence(existingStatus) {
+			case bridge.SendEvidenceDelivered:
+				toStore.Status = existingStatus
+			case bridge.SendEvidenceFailed:
 				toStore.Status = existingStatus
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
 		if bridge.ClassifySendEvidence(toStore.Status) != bridge.SendEvidenceDelivered && !isGooglePlatform(toStore.SourcePlatform) {
-			var hasDeliveredEvidence bool
+			var recordedEvidence string
 			if err := tx.QueryRow(`
-				SELECT EXISTS(
-					SELECT 1 FROM outgoing_send_keys
-					WHERE wire_id = ?
-						AND wire_id != ''
-						AND delivery_status = ?
-						AND (conversation_id = '' OR conversation_id = ?)
-				)
-			`, toStore.MessageID, OutgoingSendDeliveryDelivered, toStore.ConversationID).Scan(&hasDeliveredEvidence); err != nil {
+				SELECT delivery_status FROM outgoing_send_keys
+				WHERE wire_id = ?
+					AND wire_id != ''
+					AND delivery_status IN (?, ?)
+					AND (conversation_id = '' OR conversation_id = ?)
+				LIMIT 1
+			`, toStore.MessageID, OutgoingSendDeliveryDelivered, OutgoingSendDeliveryFailed, toStore.ConversationID).Scan(&recordedEvidence); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return "", err
 			}
-			if hasDeliveredEvidence {
+			switch recordedEvidence {
+			case OutgoingSendDeliveryDelivered:
 				toStore.Status = "delivered"
+			case OutgoingSendDeliveryFailed:
+				toStore.Status = "failed"
 			}
 		}
 	}
@@ -581,7 +586,7 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 		return err
 	}
 	if toStore.IsFromMe {
-		if err := recordSendKeyDeliveryTx(tx, toStore.MessageID, toStore.MessageID, toStore.Status); err != nil {
+		if err := recordSendKeyDeliveryTx(tx, toStore.MessageID, toStore.MessageID, toStore.Status, 0); err != nil {
 			return err
 		}
 	}
@@ -740,11 +745,14 @@ func getMessagesByConversationAfterExec(exec sqlExecer, conversationID string, a
 }
 
 // GetConversationMessagesWithIdempotencyKeys reads conversation messages and
-// attaches confirmed outgoing idempotency keys within a single SQLite read
+// attaches confirmed outgoing idempotency keys within a single SQLite read-only
 // snapshot so concurrent canonical ID reuse cannot pair a newer key with an
-// older message snapshot.
-func (s *Store) GetConversationMessagesWithIdempotencyKeys(conversationID string, afterMS int64, afterID string, beforeMS int64, beforeID string, limit int, attachKeys bool) ([]*Message, error) {
-	tx, err := s.db.Begin()
+// older message snapshot without acquiring a SQLite write lock.
+func (s *Store) GetConversationMessagesWithIdempotencyKeys(ctx context.Context, conversationID string, afterMS int64, afterID string, beforeMS int64, beforeID string, limit int, attachKeys bool) ([]*Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}

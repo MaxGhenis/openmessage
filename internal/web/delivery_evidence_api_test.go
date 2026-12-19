@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/client"
@@ -313,81 +313,6 @@ func TestHTTPDeliveryEvidenceLifecycleAndV2Boundary(t *testing.T) {
 		}
 	})
 
-	t.Run("P0 Google draft: edited retry after async delivery returns 409 and preserves draft; matching retry returns 200 and deletes draft", func(t *testing.T) {
-		store, err := db.New(":memory:")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer store.Close()
-
-		const convID = "conv-draft-p0"
-		if err := store.UpsertConversation(&db.Conversation{ConversationID: convID, Name: "Draft P0", SourcePlatform: "sms"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.UpsertDraft(&db.Draft{
-			DraftID:        "draft-p0-1",
-			ConversationID: convID,
-			Body:           "Draft A",
-			CreatedAt:      time.Now().UnixMilli(),
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		gmCli, _ := newMockGoogleWebClient(t, convID)
-		cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
-		handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
-
-		// Simulate Draft A claimed, dispatched on wire-draft-p0, timed out (status='failed'),
-		// and later asynchronously delivered (delivery_status='delivered').
-		const draftKey = "internal/draft/draft-p0-1"
-		if claimed, _, err := store.ClaimOutgoingSendKeyWithBodyHash(draftKey, convID, db.HashSendPayload("Draft A")); err != nil || !claimed {
-			t.Fatalf("ClaimOutgoingSendKeyWithBodyHash: %v %v", claimed, err)
-		}
-		localID, err := store.ReserveGoogleTmpAliasForSendKey("wire-draft-p0", "", draftKey, convID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.CompleteOutgoingSendKeyForWire(draftKey, "wire-draft-p0", localID, db.OutgoingSendStatusFailed); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.StoreGoogleMessageAndReconcile(&db.Message{
-			MessageID: "canon-draft-p0", ConversationID: convID, Body: "Draft A", IsFromMe: true,
-			Status: "OUTGOING_DELIVERED", TimestampMS: 1000, SourcePlatform: "sms",
-		}, "wire-draft-p0", true); err != nil {
-			t.Fatal(err)
-		}
-
-		postDraft := func(body string) (int, map[string]any) {
-			t.Helper()
-			payload, _ := json.Marshal(map[string]string{"draft_id": "draft-p0-1", "body": body})
-			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", bytes.NewReader(payload))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			var out map[string]any
-			_ = json.NewDecoder(rec.Body).Decode(&out)
-			return rec.Code, out
-		}
-
-		// User edited draft to "Draft B": MUST return 409 and NOT delete draft-p0-1!
-		code, out := postDraft("Draft B")
-		if code != http.StatusConflict || out["success"] != false {
-			t.Fatalf("edited draft retry = (%d, %+v), want 409 Conflict", code, out)
-		}
-		if d, err := store.GetDraft("draft-p0-1"); err != nil || d == nil {
-			t.Fatalf("draft-p0-1 was deleted on edit conflict: (%+v, %v)", d, err)
-		}
-
-		// Retry with matching original body "Draft A": returns 200 SUCCESS and cleans up draft-p0-1!
-		code, out = postDraft("Draft A")
-		if code != http.StatusOK || out["status"] != "SUCCESS" || out["message_id"] != "canon-draft-p0" {
-			t.Fatalf("matching draft retry = (%d, %+v), want 200 SUCCESS canon-draft-p0", code, out)
-		}
-		if d, err := store.GetDraft("draft-p0-1"); err != nil || d != nil {
-			t.Fatalf("draft-p0-1 should be deleted after verified match: (%+v, %v)", d, err)
-		}
-	})
-
 	t.Run("P1 #2 & #4 Google HTTP: auto-retry returns 409 SENDING and blocks reclaim; delayed SENDING never clears FAILED", func(t *testing.T) {
 		store, err := db.New(":memory:")
 		if err != nil {
@@ -479,6 +404,99 @@ func TestHTTPDeliveryEvidenceLifecycleAndV2Boundary(t *testing.T) {
 		code, out = postSend("tmp_p1_stale", "stale sending", 0)
 		if code != http.StatusConflict || out["status"] != "FAILED" {
 			t.Fatalf("retry after delayed OUTGOING_SENDING = (%d, %+v), want 409 FAILED", code, out)
+		}
+	})
+
+	t.Run("P2 #5 & #8c: live/backfill contentless FAILED -> 409 FAILED -> reclaim + legacy Reads:store snapshot", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "conv-live-stub-http"
+		if err := store.UpsertConversation(&db.Conversation{ConversationID: convID, Name: "Live Stub HTTP", SourcePlatform: "sms"}); err != nil {
+			t.Fatal(err)
+		}
+
+		gmCli, snapshotReqs := newMockGoogleWebClient(t, convID)
+		cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+		// Pass Reads: store (matching cmd/serve.go) to exercise the legacy snapshot path.
+		handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{Reads: store})
+
+		postSend := func(key, body string, sendAgain int64) (int, map[string]any) {
+			t.Helper()
+			payload := map[string]any{"conversation_id": convID, "message": body, "idempotency_key": key}
+			if sendAgain != 0 {
+				payload["send_again"] = sendAgain
+			}
+			raw, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			var out map[string]any
+			_ = json.NewDecoder(rec.Body).Decode(&out)
+			return rec.Code, out
+		}
+
+		// Dispatch initial send (200 SUCCESS), then ingest live EventHandler body + contentless FAILED.
+		code, out := postSend("tmp_live_fail", "hello stub fail", 0)
+		if code != http.StatusOK || out["status"] != gmproto.SendMessageResponse_SUCCESS.String() {
+			t.Fatalf("initial send = (%d, %+v), want 200 SUCCESS", code, out)
+		}
+		reqs := snapshotReqs()
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 Google send, got %d", len(reqs))
+		}
+		wireID := reqs[0].GetTmpID()
+
+		ev := &client.EventHandler{Store: store, Logger: zerolog.Nop()}
+		ev.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID: "canon-live-fail-1", ConversationID: convID, Timestamp: 1000 * 1000, TmpID: wireID,
+				SenderParticipant: &gmproto.Participant{IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"}},
+				MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_SENDING},
+				MessageInfo:       []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "hello stub fail"}}}},
+			},
+		})
+		// Live contentless FAILED stub (whitespace-only body).
+		ev.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID: "canon-live-fail-1", ConversationID: convID, Timestamp: 1100 * 1000,
+				SenderParticipant: &gmproto.Participant{IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"}},
+				MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC},
+				MessageInfo:       []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "  "}}}},
+			},
+		})
+
+		// GET messages via Reads: store must still work cleanly and NOT attach failed idempotency_key.
+		getReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7007/api/conversations/"+convID+"/messages", nil)
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET messages = %d %s", getRec.Code, getRec.Body.String())
+		}
+		var gotMsgs []db.Message
+		if err := json.NewDecoder(getRec.Body).Decode(&gotMsgs); err != nil {
+			t.Fatal(err)
+		}
+		if len(gotMsgs) != 1 || gotMsgs[0].Body != "hello stub fail" || gotMsgs[0].Status != "OUTGOING_FAILED_GENERIC" || gotMsgs[0].IdempotencyKey != "" {
+			t.Fatalf("GET messages after contentless FAILED = %+v", gotMsgs)
+		}
+
+		// POST /api/send without send_again must return 409 FAILED; with send_again it reclaims & dispatches.
+		code, out = postSend("tmp_live_fail", "hello stub fail", 0)
+		if code != http.StatusConflict || out["status"] != "FAILED" {
+			t.Fatalf("retry without send_again = (%d, %+v), want 409 FAILED", code, out)
+		}
+		again := int64(out["interrupted_at"].(float64))
+		code, out = postSend("tmp_live_fail", "hello stub fail", again)
+		if code != http.StatusOK || out["status"] != gmproto.SendMessageResponse_SUCCESS.String() {
+			t.Fatalf("retry with send_again = (%d, %+v), want 200 SUCCESS", code, out)
+		}
+		if len(snapshotReqs()) != 2 {
+			t.Fatalf("expected 2 Google sends after reclaim, got %d", len(snapshotReqs()))
 		}
 	})
 }
