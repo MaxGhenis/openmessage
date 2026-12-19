@@ -641,7 +641,7 @@ thread with no stored roster, or a phone answer naming only this account, proves
 nothing and sends; a derived Google thread with no stored roster is rejected
 pre-call at dispatch (`google_missing_peer_roster`), and clearing or replacing a
 Google thread's peer roster while a send is queued rejects the queued intent
-(`google_roster_changed`). On a contradiction nothing goes out:
+(`google_roster_changed`). On a contradiction:
 
 - for pre-send contradictions (before text, reaction, or media payload dispatch),
   the outbox row ends `rejected`, with `error_class: recipient_mismatch` and

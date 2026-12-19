@@ -716,7 +716,7 @@ func TestV1LegacySubmitReplayAfterDisplacementAndRosterReplacement(t *testing.T)
 		t.Fatalf("v2.ReplaceConversationParticipants(Alice): %v", err)
 	}
 
-	postMedia := func(t *testing.T, key, caption string, payload []byte) a3HTTPResponse {
+	postMedia := func(t *testing.T, key, caption, replyToID string, payload []byte) a3HTTPResponse {
 		t.Helper()
 		var buf bytes.Buffer
 		w := multipart.NewWriter(&buf)
@@ -728,6 +728,11 @@ func TestV1LegacySubmitReplayAfterDisplacementAndRosterReplacement(t *testing.T)
 		}
 		if caption != "" {
 			if err := w.WriteField("caption", caption); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if replyToID != "" {
+			if err := w.WriteField("reply_to_id", replyToID); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -743,17 +748,66 @@ func TestV1LegacySubmitReplayAfterDisplacementAndRosterReplacement(t *testing.T)
 		}
 		return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
 	}
+	postTextWithReply := func(t *testing.T, convID, key, body, replyToID string) a3HTTPResponse {
+		t.Helper()
+		fields := map[string]string{
+			"conversation_id": convID,
+			"body":            body,
+			"idempotency_key": key,
+		}
+		if replyToID != "" {
+			fields["reply_to_id"] = replyToID
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", raw)
+	}
 
-	// Commit initial legacy-primary text and media submissions on the adopted Google thread.
+	// Seed a retained tmp_ alias and a deleted tmp_ alias (both backed by exact
+	// canonical echoes) plus an alternate message to verify changed reply_to_id.
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: "gm-canon-retained", ConversationID: legacyID, Body: "canon retained",
+		TimestampMS: nowMS - 3000, Status: "delivered", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed canon retained: %v", err)
+	}
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_mx_retained", ConversationID: legacyID, Body: "canon retained",
+		TimestampMS: nowMS - 3000, Status: "OUTGOING_SENDING", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed tmp retained: %v", err)
+	}
+	if err := h.legacy.EnsureOutgoingTmpAliasEchoed("tmp_mx_retained", "gm-canon-retained"); err != nil {
+		t.Fatalf("EnsureOutgoingTmpAliasEchoed(retained): %v", err)
+	}
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: "gm-canon-deleted", ConversationID: legacyID, Body: "canon deleted tmp",
+		TimestampMS: nowMS - 2000, Status: "delivered", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed canon deleted: %v", err)
+	}
+	if err := h.legacy.EnsureOutgoingTmpAliasEchoed("tmp_mx_deleted", "gm-canon-deleted"); err != nil {
+		t.Fatalf("EnsureOutgoingTmpAliasEchoed(deleted): %v", err)
+	}
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: "gm-canon-other", ConversationID: legacyID, Body: "other reply target",
+		TimestampMS: nowMS - 1000, Status: "delivered", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed canon other: %v", err)
+	}
+
+	// Commit initial legacy-primary text, media, and tmp-alias reply submissions on the adopted Google thread.
 	mediaPayload := []byte("committed-jpeg-bytes")
-	firstTextResp := h.postTextToConversation(t, legacyID, "http-replay-text-key", "hello adopted")
+	firstTextResp := postTextWithReply(t, legacyID, "http-replay-text-key", "hello adopted", "tmp_mx_deleted")
 	assertA3Status(t, firstTextResp, http.StatusOK)
 	firstText := decodeA3JSON[v1SubmissionResponse](t, firstTextResp.body)
 	if firstText.Deduplicated {
 		t.Fatalf("firstText = %+v, want Deduplicated=false", firstText)
 	}
 
-	firstMediaResp := postMedia(t, "http-replay-media-key", "pic caption", mediaPayload)
+	firstMediaResp := postMedia(t, "http-replay-media-key", "pic caption", "tmp_mx_retained", mediaPayload)
 	assertA3Status(t, firstMediaResp, http.StatusOK)
 	firstMedia := decodeA3JSON[v1SubmissionResponse](t, firstMediaResp.body)
 	if firstMedia.Deduplicated {
@@ -762,26 +816,30 @@ func TestV1LegacySubmitReplayAfterDisplacementAndRosterReplacement(t *testing.T)
 
 	verifyReplayAndConflicts := func(t *testing.T, label string) {
 		t.Helper()
-		// Identical text replay succeeds as deduplicated.
-		rt := h.postTextToConversation(t, legacyID, "http-replay-text-key", "hello adopted")
+		// Identical text reply replay (deleted tmp_ alias) succeeds as deduplicated.
+		rt := postTextWithReply(t, legacyID, "http-replay-text-key", "hello adopted", "tmp_mx_deleted")
 		assertA3Status(t, rt, http.StatusOK)
 		rtSub := decodeA3JSON[v1SubmissionResponse](t, rt.body)
 		if !rtSub.Deduplicated || rtSub.OutboxID != firstText.OutboxID {
 			t.Fatalf("%s text replay = %+v, want deduplicated %q", label, rtSub, firstText.OutboxID)
 		}
-		// Identical media replay succeeds as deduplicated.
-		rm := postMedia(t, "http-replay-media-key", "pic caption", mediaPayload)
+		// Identical media reply replay (retained tmp_ alias) succeeds as deduplicated.
+		rm := postMedia(t, "http-replay-media-key", "pic caption", "tmp_mx_retained", mediaPayload)
 		assertA3Status(t, rm, http.StatusOK)
 		rmSub := decodeA3JSON[v1SubmissionResponse](t, rm.body)
 		if !rmSub.Deduplicated || rmSub.OutboxID != firstMedia.OutboxID {
 			t.Fatalf("%s media replay = %+v, want deduplicated %q", label, rmSub, firstMedia.OutboxID)
 		}
-		// Changed payloads with committed keys conflict (409).
-		assertA3Status(t, h.postTextToConversation(t, legacyID, "http-replay-text-key", "mutated body"), http.StatusConflict)
-		assertA3Status(t, postMedia(t, "http-replay-media-key", "mutated caption", mediaPayload), http.StatusConflict)
+		// Changed payloads or changed reply targets with committed keys fail (409/422).
+		assertA3Status(t, postTextWithReply(t, legacyID, "http-replay-text-key", "mutated body", "tmp_mx_deleted"), http.StatusConflict)
+		assertA3Status(t, postTextWithReply(t, legacyID, "http-replay-text-key", "hello adopted", "gm-canon-retained"), http.StatusConflict)
+		assertA3Status(t, postTextWithReply(t, legacyID, "http-replay-text-key", "hello adopted", "gm-canon-other"), http.StatusConflict)
+		assertA3Status(t, postMedia(t, "http-replay-media-key", "mutated caption", "tmp_mx_retained", mediaPayload), http.StatusConflict)
+		assertA3Status(t, postMedia(t, "http-replay-media-key", "pic caption", "gm-canon-deleted", mediaPayload), http.StatusConflict)
+		assertA3Status(t, postMedia(t, "http-replay-media-key", "pic caption", "gm-canon-other", mediaPayload), http.StatusConflict)
 		// Fresh keys on displaced/replaced conversation conflict (409).
-		assertA3Status(t, h.postTextToConversation(t, legacyID, "fresh-text-"+label, "new blocked"), http.StatusConflict)
-		assertA3Status(t, postMedia(t, "fresh-media-"+label, "new blocked", mediaPayload), http.StatusConflict)
+		assertA3Status(t, postTextWithReply(t, legacyID, "fresh-text-"+label, "new blocked", ""), http.StatusConflict)
+		assertA3Status(t, postMedia(t, "fresh-media-"+label, "new blocked", "", mediaPayload), http.StatusConflict)
 	}
 
 	// 1. Displace the adopted conversation and verify replay vs conflict behavior.
@@ -809,4 +867,107 @@ func TestV1LegacySubmitReplayAfterDisplacementAndRosterReplacement(t *testing.T)
 		t.Fatalf("v2.ReplaceConversationParticipants(Bob): %v", err)
 	}
 	verifyReplayAndConflicts(t, "replaced")
+}
+
+func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnapshotFreeGoogle(t *testing.T) {
+	// 1. Rebound snapshot-free Google row: a committed intent for google-alice
+	// (no ExpectedTarget) must NOT deduplicate a same-key, same-body request for
+	// google-bob after google-alice's v2 row is rebound onto google-bob.
+	t.Run("rebound snapshot-free google returns 409", func(t *testing.T) {
+		h := newA3Harness(t, true)
+		nowMS := time.Now().UnixMilli()
+		const aliceLegacyID = "google-alice-snapfree"
+		const bobLegacyID = "google-bob-snapfree"
+		aliceV2ID := v2keys.DeriveID("conversation", "google-primary", aliceLegacyID)
+
+		for _, c := range []struct{ id, name, num string }{
+			{aliceLegacyID, "Alice", "+15550001111"},
+			{bobLegacyID, "Bob", "+15559998888"},
+		} {
+			if err := h.legacy.UpsertConversation(&db.Conversation{
+				ConversationID: c.id, Name: c.name,
+				Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, c.name, c.num),
+				LastMessageTS: nowMS, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(%s): %v", c.id, err)
+			}
+		}
+		if err := h.v2.UpsertAccount(sqlite.Account{
+			AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := h.v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: aliceV2ID, AccountID: "google-primary", RemoteConversationID: aliceLegacyID,
+			Kind: sqlite.ConversationKindDirect, Title: "Alice",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		// Seed a snapshot-free (ExpectedTarget == nil) committed intent on aliceV2ID.
+		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      "google-primary",
+				ConversationID: aliceV2ID,
+				IdempotencyKey: "snapfree-rebound-key",
+			},
+			Body: "same body",
+		}); err != nil {
+			t.Fatalf("SendText(snapshot-free seed): %v", err)
+		}
+		// Rebind aliceV2ID onto bobLegacyID.
+		if err := h.v2.ReassignConversationRemoteID("google-primary", bobLegacyID, aliceV2ID, nowMS+1000); err != nil {
+			t.Fatalf("ReassignConversationRemoteID(): %v", err)
+		}
+		// Same key + same body sent to bobLegacyID must fail with 409 (not replay aliceV2ID!).
+		resp := h.postTextToConversation(t, bobLegacyID, "snapfree-rebound-key", "same body")
+		assertA3Status(t, resp, http.StatusConflict)
+	})
+
+	// 2. Spaced Signal ID: a committed intent for "signal:+16505550100" must NOT
+	// deduplicate a same-key, same-body request for "signal:  +16505550100".
+	t.Run("spaced signal ID returns 409", func(t *testing.T) {
+		h := newA3Harness(t, true)
+		h.registry.accountID = "signal-primary"
+		h.registry.platform = bridge.PlatformSignal
+		nowMS := time.Now().UnixMilli()
+		const canonicalLegacyID = "signal:+16505550100"
+		const spacedLegacyID = "signal:  +16505550100"
+		canonicalV2ID := v2keys.DeriveID("conversation", "signal-primary", canonicalLegacyID)
+
+		for _, id := range []string{canonicalLegacyID, spacedLegacyID} {
+			if err := h.legacy.UpsertConversation(&db.Conversation{
+				ConversationID: id, Name: "Signal Friend",
+				Participants:  `[{"name":"Signal Friend","number":"+16505550100"}]`,
+				LastMessageTS: nowMS, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(%q): %v", id, err)
+			}
+		}
+		if err := h.v2.UpsertAccount(sqlite.Account{
+			AccountID: "signal-primary", BridgeKey: "signal", DisplayName: "Signal",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := h.v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: canonicalV2ID, AccountID: "signal-primary", RemoteConversationID: canonicalLegacyID,
+			Kind: sqlite.ConversationKindDirect, Title: "Signal Friend",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+
+		first := h.postTextToConversation(t, canonicalLegacyID, "signal-spaced-key", "hello signal")
+		assertA3Status(t, first, http.StatusOK)
+
+		// Replaying with the spaced Signal ID must fail with 409, not falsely deduplicate.
+		spaced := h.postTextToConversation(t, spacedLegacyID, "signal-spaced-key", "hello signal")
+		assertA3Status(t, spaced, http.StatusConflict)
+	})
 }

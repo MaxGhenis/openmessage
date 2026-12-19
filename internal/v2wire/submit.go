@@ -50,6 +50,9 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
+	if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
+		return sub, replayErr
+	}
 	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
 	if err != nil {
 		if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
@@ -83,6 +86,9 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 			conversationID,
 		)
 		if err != nil {
+			if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
+				return sub, replayErr
+			}
 			return messaging.Submission{}, err
 		}
 	}
@@ -104,6 +110,9 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Submission, error) {
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
+	}
+	if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, input); handled {
+		return sub, replayErr
 	}
 	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
 	if err != nil {
@@ -138,6 +147,9 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 			conversationID,
 		)
 		if err != nil {
+			if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, input); handled {
+				return sub, replayErr
+			}
 			return messaging.Submission{}, err
 		}
 	}
@@ -275,18 +287,17 @@ func resolveCommittedLegacyReplayTarget(
 		return "", "", false, err
 	}
 	legacyID := strings.TrimSpace(legacyConversationID)
-	normalizedRemote := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyID)
+	// Require immutable evidence of the original legacy conversation identity:
+	// either ExpectedTarget.RemoteConversationID (captured at submit time) or
+	// the immutable v2 primary key (exact legacyID or exact DeriveID of legacyID).
+	// Never match via normalized remote IDs or mutable conv.RemoteConversationID,
+	// so spaced Signal IDs and rebound snapshot-free Google rows conflict with 409.
 	matchesConversation := false
 	if expected, perr := existing.ExpectedTarget(); perr == nil && expected != nil && expected.RemoteConversationID != "" {
-		matchesConversation = expected.RemoteConversationID == normalizedRemote || expected.RemoteConversationID == legacyID
+		matchesConversation = expected.RemoteConversationID == legacyID
 	} else {
-		if conv, cerr := deps.V2.GetConversation(existing.ConversationID); cerr == nil && conv.AccountID == accountID {
-			matchesConversation = conv.ConversationID == legacyID ||
-				conv.RemoteConversationID == normalizedRemote ||
-				conv.RemoteConversationID == legacyID ||
-				conv.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID) ||
-				conv.ConversationID == v2keys.DeriveID("conversation", accountID, normalizedRemote)
-		}
+		matchesConversation = existing.ConversationID == legacyID ||
+			existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID)
 	}
 	if !matchesConversation {
 		return "", "", true, fmt.Errorf(
@@ -312,57 +323,27 @@ func resolveMirroredReplyTargetReadOnly(
 	if legacyMessageID == "" {
 		return "", nil
 	}
-	target, err := legacy.GetMessageByID(legacyMessageID)
+	target, err := loadLegacyReplyTargetMessage(legacy, legacyMessageID)
 	if err != nil {
-		return "", fmt.Errorf("load replay reply target %q: %w", legacyMessageID, err)
+		return "", err
 	}
-	if target == nil || target.ConversationID != strings.TrimSpace(legacyConversationID) {
-		return "", fmt.Errorf("%w: legacy message %q does not belong to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, legacyConversationID)
+	if target.ConversationID != strings.TrimSpace(legacyConversationID) {
+		return "", fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, target.ConversationID)
 	}
 	repository, err := sqlite.NewMessageRepository(v2, time.Now)
 	if err != nil {
 		return "", fmt.Errorf("open replay reply target repo: %w", err)
 	}
-	var remoteMessageID string
-	if accountID == googleAccountID && db.IsGoogleV2PlaceholderID(target.MessageID) {
-		requestID := db.GoogleV2PlaceholderRequestID(target.MessageID)
-		outboxRepo, oerr := sqlite.NewOutboxRepository(v2, time.Now)
-		if oerr != nil {
-			return "", fmt.Errorf("open replay reply outbox repo: %w", oerr)
-		}
-		if row, ferr := outboxRepo.FindPendingRowByTransportRequestID(ctx, googleAccountID, requestID); ferr == nil {
-			if row.ResultRemoteID != nil && strings.TrimSpace(*row.ResultRemoteID) != "" {
-				remoteMessageID = strings.TrimSpace(*row.ResultRemoteID)
-			} else {
-				remoteMessageID = requestID
-			}
-		} else {
-			return "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
-		}
-	} else {
-		remoteMessageID, err = replyRemoteID(accountID, target)
-		if err != nil {
-			return "", err
-		}
+	existingID, _, _, err := resolveExistingReplyTargetInV2(
+		ctx, legacy, v2, repository, legacyMessageID, target, accountID, conversationID,
+	)
+	if err != nil {
+		return "", err
 	}
-	if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); err == nil {
-		return existing.MessageID, nil
-	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return "", fmt.Errorf("load replay reply target %q: %w", legacyMessageID, err)
+	if existingID == "" {
+		return "", fmt.Errorf("replay reply target %q does not match committed intent: %w", legacyMessageID, sqlite.ErrIdempotencyConflict)
 	}
-	if accountID == signalAccountID {
-		if bareID, ok := strings.CutPrefix(remoteMessageID, "signal:"); ok && bareID != "" {
-			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, bareID); err == nil {
-				if existing.Direction == sqlite.MessageDirectionOutgoing ||
-					(existing.SenderIdentityID != nil && strings.TrimSpace(*existing.SenderIdentityID) != "") {
-					return existing.MessageID, nil
-				}
-			} else if !errors.Is(err, sqlite.ErrNotFound) {
-				return "", fmt.Errorf("load replay reply target %q: %w", legacyMessageID, err)
-			}
-		}
-	}
-	return "", fmt.Errorf("%w: reply target %q not mirrored in conversation %q", ErrReplyTargetUnavailable, legacyMessageID, conversationID)
+	return existingID, nil
 }
 
 func replayCommittedLegacyText(ctx context.Context, deps Deps, input TextInput) (messaging.Submission, bool, error) {

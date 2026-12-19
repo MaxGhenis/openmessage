@@ -1237,47 +1237,93 @@ func TestUncorrelatedEchoOutranSendThenPhoneMessagePairsWithItsOwnEcho(t *testin
 }
 
 func TestGoogleTaggedImageEchoAndUnrelatedTextDoNotConfirmWithheldCaption(t *testing.T) {
-	withheld := bridge.OpError{
-		Class:       bridge.FailureRecipientMismatch,
-		Operation:   "send_media",
-		Fingerprint: "google_caption_conversation_roster_mismatch",
-		Dispatch:    bridge.DispatchUncertain,
-		Cause:       errors.New("the image was sent, but the phone's Google thread for this conversation now names other people, so the app withheld the caption"),
-	}
-	h := newGoogleEchoHarness(t, nil)
-	send := h.sendImageLeftUncertain(t, "caption-withheld-key", "OK", withheld)
-	requestID := h.transportRequestID(t, send.OutboxID)
+	for _, tc := range []struct {
+		name      string
+		errClass  bridge.FailureClass
+		fp        string
+		causeText string
+	}{
+		{
+			name:      "roster mismatch withheld caption",
+			errClass:  bridge.FailureRecipientMismatch,
+			fp:        "google_caption_conversation_roster_mismatch",
+			causeText: "the image was sent, but the phone's Google thread for this conversation now names other people, so the app withheld the caption",
+		},
+		{
+			name:      "pre-caption lookup timeout",
+			errClass:  bridge.FailureTransient,
+			fp:        "google_caption_conversation_get_failed",
+			causeText: "recheck Google conversation before media caption: phone did not respond",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withheld := bridge.OpError{
+				Class:       tc.errClass,
+				Operation:   "send_media_caption_not_sent",
+				Fingerprint: tc.fp,
+				Dispatch:    bridge.DispatchUncertain,
+				Cause:       errors.New(tc.causeText),
+			}
+			h := newGoogleEchoHarness(t, nil)
+			h.sender.mediaErr = withheld
+			send := h.enqueueImage(t, "caption-not-sent-"+tc.name, "OK")
+			h.clock.Set(googleEchoNow.Add(time.Second))
+			if processed, err := h.service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+			}
+			initial := h.delivery(t, send.OutboxID)
+			if initial.State != messaging.OutboxUncertain || initial.ErrorCode != "send_media_caption_not_sent" {
+				t.Fatalf("initial delivery = %+v, want uncertain with send_media_caption_not_sent", initial)
+			}
+			requestID := h.transportRequestID(t, send.OutboxID)
 
-	// 1. Tagged image echo (TmpID == requestID) arrives through real Google ingest
-	// on the production google_messages account: must bind remote ID while preserving
-	// uncertainty because the caption was deliberately withheld.
-	h.clock.Set(googleEchoNow.Add(1400 * time.Millisecond))
-	taggedImg := untaggedImageEcho("97001", complete, googleEchoNow.Add(1400*time.Millisecond+phoneClockOffset))
-	taggedImg.TmpID = requestID
-	h.appendMessage(t, taggedImg)
-	h.waitDrained(t)
+			// 1. Tagged image echo (TmpID == requestID) arrives through real Google ingest
+			// on the production google_messages account: must bind remote ID while preserving
+			// uncertainty because the caption was never sent.
+			h.clock.Set(googleEchoNow.Add(1400 * time.Millisecond))
+			taggedImg := untaggedImageEcho("97001", complete, googleEchoNow.Add(1400*time.Millisecond+phoneClockOffset))
+			taggedImg.TmpID = requestID
+			h.appendMessage(t, taggedImg)
+			h.waitDrained(t)
 
-	deliveryAfterImg := h.delivery(t, send.OutboxID)
-	if deliveryAfterImg.State != messaging.OutboxUncertain ||
-		deliveryAfterImg.RemoteMessageID != "97001" ||
-		deliveryAfterImg.ErrorClass != string(bridge.FailureRecipientMismatch) {
-		t.Fatalf("delivery after tagged image echo = %+v, want uncertain bound to 97001 with recipient_mismatch", deliveryAfterImg)
-	}
+			deliveryAfterImg := h.delivery(t, send.OutboxID)
+			if deliveryAfterImg.State != messaging.OutboxUncertain ||
+				deliveryAfterImg.RemoteMessageID != "97001" ||
+				deliveryAfterImg.ErrorCode != "send_media_caption_not_sent" {
+				t.Fatalf("delivery after tagged image echo = %+v, want uncertain bound to 97001 with send_media_caption_not_sent", deliveryAfterImg)
+			}
 
-	// 2. An unrelated outgoing text with the same body ("OK") arrives from the phone:
-	// must NOT split the withheld caption or confirm the uncertain media intent.
-	h.echo(t, "97002", "OK", complete, googleEchoNow.Add(1600*time.Millisecond))
-	deliveryAfterText := h.delivery(t, send.OutboxID)
-	if deliveryAfterText.State != messaging.OutboxUncertain ||
-		deliveryAfterText.RemoteMessageID != "97001" ||
-		deliveryAfterText.ErrorClass != string(bridge.FailureRecipientMismatch) {
-		t.Fatalf("delivery after unrelated text echo = %+v, want still uncertain bound to 97001", deliveryAfterText)
-	}
-	if got := h.captionEcho(t, send.OutboxID); got != "" {
-		t.Fatalf("caption_remote_id = %q, want empty for withheld caption", got)
-	}
-	assertShowsSentImage(t, h, send.LocalMessageID, "OK")
-	if got := h.countV2Messages(t); got != 2 {
-		t.Fatalf("messages = %d (%v), want sent image + independent phone text", got, h.remoteIDs(t))
+			// 2. An unrelated outgoing text with the same body ("OK") arrives from the phone:
+			// must NOT split the unattempted caption or confirm the uncertain media intent.
+			h.echo(t, "97002", "OK", complete, googleEchoNow.Add(1600*time.Millisecond))
+			deliveryAfterText := h.delivery(t, send.OutboxID)
+			if deliveryAfterText.State != messaging.OutboxUncertain ||
+				deliveryAfterText.RemoteMessageID != "97001" ||
+				deliveryAfterText.ErrorCode != "send_media_caption_not_sent" {
+				t.Fatalf("delivery after unrelated text echo = %+v, want still uncertain bound to 97001", deliveryAfterText)
+			}
+			if got := h.captionEcho(t, send.OutboxID); got != "" {
+				t.Fatalf("caption_remote_id = %q, want empty for unattempted caption", got)
+			}
+
+			// 3. Startup repair must also leave the unattempted caption untouched.
+			outboxRepo, err := sqlite.NewOutboxRepository(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			if _, err := outboxRepo.RepairUncorrelatedEchoDuplicates(context.Background()); err != nil {
+				t.Fatalf("RepairUncorrelatedEchoDuplicates(): %v", err)
+			}
+			deliveryAfterRepair := h.delivery(t, send.OutboxID)
+			if deliveryAfterRepair.State != messaging.OutboxUncertain ||
+				deliveryAfterRepair.RemoteMessageID != "97001" ||
+				deliveryAfterRepair.ErrorCode != "send_media_caption_not_sent" {
+				t.Fatalf("delivery after startup repair = %+v, want still uncertain bound to 97001", deliveryAfterRepair)
+			}
+			assertShowsSentImage(t, h, send.LocalMessageID, "OK")
+			if got := h.countV2Messages(t); got != 2 {
+				t.Fatalf("messages = %d (%v), want sent image + independent phone text", got, h.remoteIDs(t))
+			}
+		})
 	}
 }

@@ -376,10 +376,10 @@ func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *t
 		})
 		failure := requireMediaOpError(t, err)
 		if failure.Class != bridge.FailureRecipientMismatch ||
-			failure.Operation != "send_media" ||
+			failure.Operation != "send_media_caption_not_sent" ||
 			failure.Fingerprint != "google_caption_conversation_roster_mismatch" ||
 			failure.Dispatch != bridge.DispatchUncertain {
-			t.Fatalf("failure = %+v, want recipient_mismatch send_media google_caption_conversation_roster_mismatch with DispatchUncertain", failure)
+			t.Fatalf("failure = %+v, want recipient_mismatch send_media_caption_not_sent google_caption_conversation_roster_mismatch with DispatchUncertain", failure)
 		}
 		msg := failure.Error()
 		if !strings.Contains(msg, "image was sent") || !strings.Contains(msg, "withheld the caption") || strings.Contains(msg, "sent nothing") {
@@ -558,12 +558,12 @@ func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *t
 				t.Fatalf("ProjectMessage(unrelated text): %v", err)
 			}
 			if _, err := service.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
-				AccountID:       reactionDispatchAccountID,
-				ConversationID:  convID,
-				RemoteMessageID: "gm-unrelated-text-echo",
-				Body:            "caption blocked after swap",
-				OccurredAtMS:    clock.Now().UnixMilli(),
-				SeenAtMS:        clock.Now().UnixMilli(),
+				AccountID:            reactionDispatchAccountID,
+				RemoteConversationID: "remote-conversation",
+				RemoteMessageID:      "gm-unrelated-text-echo",
+				Body:                 "caption blocked after swap",
+				OccurredAt:           clock.Now(),
+				SeenAt:               clock.Now(),
 			}); err != nil {
 				t.Fatalf("ObserveUncorrelatedEcho(unrelated text): %v", err)
 			}
@@ -590,6 +590,69 @@ func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *t
 			}
 			if len(fake.sent) != 1 {
 				t.Fatalf("SendMessage calls after retry window = %d, want 1", len(fake.sent))
+			}
+		})
+	}
+
+	// Verify pre-caption lookup timeout, nil response, and context cancellation
+	// all surface send_media_caption_not_sent with DispatchUncertain and never
+	// allow an unrelated matching text echo to settle the unattempted caption.
+	for _, tc := range []struct {
+		name string
+		fail func(cancel context.CancelFunc, call int) (*gmproto.Conversation, error)
+	}{
+		{
+			name: "pre-caption lookup timeout",
+			fail: func(_ context.CancelFunc, _ int) (*gmproto.Conversation, error) {
+				return nil, unanswered(gmproto.ActionType_GET_CONVERSATION)
+			},
+		},
+		{
+			name: "pre-caption lookup nil conversation",
+			fail: func(_ context.CancelFunc, _ int) (*gmproto.Conversation, error) {
+				return nil, nil
+			},
+		},
+		{
+			name: "pre-caption context canceled",
+			fail: func(cancel context.CancelFunc, _ int) (*gmproto.Conversation, error) {
+				cancel()
+				return phoneThread(true, targetVic, targetCarol), nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fake := &fakeMediaSendClient{
+				uploadResult: &gmproto.MediaContent{MediaID: "uploaded"},
+				sendResults:  []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+			}
+			fake.onGetConversation = func(call int) (*gmproto.Conversation, error) {
+				if call <= 2 {
+					return phoneThread(true, targetVic, targetCarol), nil
+				}
+				return tc.fail(cancel, call)
+			}
+			a := newMediaSendTestAdapter(t, fake)
+			ref := storedThreadRef("group", targetVic, targetCarol)
+			ref.ExactPeers = true
+			_, err := a.SendMedia(ctx, bridge.MediaRequest{
+				AccountID:    "google-primary",
+				Conversation: ref,
+				Reader:       bytes.NewBufferString("data"),
+				Size:         4,
+				Filename:     "photo.png",
+				MIME:         "image/png",
+				Caption:      "unattempted caption",
+				RequestID:    "req-" + tc.name,
+			})
+			failure := requireMediaOpError(t, err)
+			if failure.Operation != "send_media_caption_not_sent" || failure.Dispatch != bridge.DispatchUncertain {
+				t.Fatalf("%s failure = %+v, want Operation=send_media_caption_not_sent Dispatch=DispatchUncertain", tc.name, failure)
+			}
+			if len(fake.sent) != 1 {
+				t.Fatalf("%s SendMessage calls = %d, want 1 (image only)", tc.name, len(fake.sent))
 			}
 		})
 	}

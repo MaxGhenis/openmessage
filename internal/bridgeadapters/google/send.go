@@ -266,7 +266,7 @@ func (a *Adapter) refuseMovedThreadForCaption(
 	}
 	return &bridge.OpError{
 		Class:       bridge.FailureRecipientMismatch,
-		Operation:   "send_media",
+		Operation:   "send_media_caption_not_sent",
 		Fingerprint: "google_caption_conversation_roster_mismatch",
 		Dispatch:    bridge.DispatchUncertain,
 		Cause: fmt.Errorf(
@@ -947,6 +947,7 @@ func (a *Adapter) SendMedia(
 					"google_caption_conversation_get_failed",
 					bridge.DispatchUncertain,
 				)
+				failure.Operation = "send_media_caption_not_sent"
 				failure.Dispatch = bridge.DispatchUncertain
 				return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 			}
@@ -957,6 +958,7 @@ func (a *Adapter) SendMedia(
 					"google_caption_conversation_get_failed",
 					bridge.DispatchUncertain,
 				)
+				failure.Operation = "send_media_caption_not_sent"
 				failure.Dispatch = bridge.DispatchUncertain
 				return bridge.SendResult{}, failure
 			}
@@ -966,7 +968,7 @@ func (a *Adapter) SendMedia(
 			if err := ctx.Err(); err != nil {
 				return bridge.SendResult{}, bridge.OpError{
 					Class:       bridge.FailureTransient,
-					Operation:   "send_media",
+					Operation:   "send_media_caption_not_sent",
 					Fingerprint: "google_caption_context_done",
 					Dispatch:    bridge.DispatchUncertain,
 					Cause:       err,

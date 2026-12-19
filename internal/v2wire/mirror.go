@@ -658,9 +658,146 @@ func naturalKeyOwnedElsewhere(legacyConversationID, ownerConversationID string, 
 	)
 }
 
-// MirrorReplyTarget creates the minimum normalized v2 message needed for a
-// reply submission. It deliberately does not attempt to synthesize sender
-// identities; Wave-4 ingest owns that richer projection.
+func loadLegacyReplyTargetMessage(legacy *db.Store, legacyMessageID string) (*db.Message, error) {
+	if err := db.ValidateGoogleMessageTarget(legacyMessageID); err != nil {
+		return nil, err
+	}
+	target, err := legacy.GetMessageByID(legacyMessageID)
+	if err != nil {
+		return nil, fmt.Errorf("load legacy reply target %q: %w", legacyMessageID, err)
+	}
+	if target == nil && strings.HasPrefix(legacyMessageID, "tmp_") {
+		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(legacyMessageID)
+		if eerr != nil {
+			return nil, fmt.Errorf("resolve google reply target %q: %w", legacyMessageID, eerr)
+		}
+		if echoedID != "" {
+			target, err = legacy.GetMessageByID(echoedID)
+			if err != nil {
+				return nil, fmt.Errorf("load resolved legacy reply target %q: %w", echoedID, err)
+			}
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("%w: legacy message %q does not exist", ErrReplyTargetUnavailable, legacyMessageID)
+	}
+	return target, nil
+}
+
+// resolveExistingReplyTargetInV2 resolves a legacy reply target against v2
+// without mutating either store, honoring exact tmp_ echo aliases and Google
+// V2 placeholder outbox rows. When existingMessageID is empty, the caller may
+// mirror target under remoteMessageID.
+func resolveExistingReplyTargetInV2(
+	ctx context.Context,
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	repository *sqlite.MessageRepository,
+	legacyMessageID string,
+	target *db.Message,
+	accountID string,
+	conversationID string,
+) (existingMessageID string, resolvedTarget *db.Message, remoteMessageID string, err error) {
+	resolvedTarget = target
+	if accountID == googleAccountID && strings.HasPrefix(strings.TrimSpace(target.MessageID), "tmp_") {
+		targetID := strings.TrimSpace(target.MessageID)
+		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(targetID)
+		if eerr != nil {
+			return "", nil, "", fmt.Errorf("resolve google reply target %q: %w", legacyMessageID, eerr)
+		}
+		if echoedID != "" {
+			if canon, cerr := legacy.GetMessageByID(echoedID); cerr == nil && canon != nil && canon.ConversationID == target.ConversationID {
+				resolvedTarget = canon
+			}
+			remoteMessageID = echoedID
+		} else if strings.HasPrefix(targetID, db.GoogleV2PlaceholderPrefix) {
+			requestID := strings.TrimPrefix(targetID, db.GoogleV2PlaceholderPrefix)
+			outboxRepo, oerr := sqlite.NewOutboxRepository(v2, time.Now)
+			if oerr != nil {
+				return "", nil, "", fmt.Errorf("mirror reply target %q: %w", legacyMessageID, oerr)
+			}
+			row, ferr := outboxRepo.FindByTransportRequestID(ctx, accountID, requestID)
+			if errors.Is(ferr, sqlite.ErrNotFound) {
+				return "", nil, "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
+			}
+			if ferr != nil {
+				return "", nil, "", fmt.Errorf("resolve v2 reply target %q: %w", legacyMessageID, ferr)
+			}
+			if row.ConversationID != conversationID {
+				return "", nil, "", fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, row.ConversationID)
+			}
+			if row.LocalMessageID != nil && strings.TrimSpace(*row.LocalMessageID) != "" {
+				if existing, gerr := repository.GetMessage(ctx, strings.TrimSpace(*row.LocalMessageID)); gerr == nil && existing.AccountID == accountID && existing.ConversationID == conversationID {
+					return existing.MessageID, resolvedTarget, "", nil
+				} else if gerr != nil && !errors.Is(gerr, sqlite.ErrNotFound) {
+					return "", nil, "", fmt.Errorf("load v2 reply target %q: %w", legacyMessageID, gerr)
+				}
+			}
+			if row.ResultRemoteID != nil && strings.TrimSpace(*row.ResultRemoteID) != "" {
+				remoteMessageID = strings.TrimSpace(*row.ResultRemoteID)
+			} else {
+				remoteMessageID = requestID
+			}
+		} else {
+			return "", nil, "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
+		}
+	} else {
+		remoteMessageID, err = replyRemoteID(accountID, target)
+		if err != nil {
+			return "", nil, "", err
+		}
+	}
+	// Check exact remoteMessageID first so an existing legacy-reply copy (e.g.
+	// Signal signal:<ts>) stays stable across idempotent retries even if ingest
+	// later adds a bare-ID copy.
+	if existing, err := repository.GetMessageByRemote(
+		ctx,
+		accountID,
+		conversationID,
+		remoteMessageID,
+	); err == nil {
+		return existing.MessageID, resolvedTarget, remoteMessageID, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return "", nil, "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+	}
+	if accountID == signalAccountID {
+		if bareID, ok := strings.CutPrefix(remoteMessageID, "signal:"); ok && bareID != "" {
+			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, bareID); err == nil {
+				// Reuse a migrated/ingested bare-ID Signal target only when dispatch
+				// can determine its quote author (outgoing, or incoming with sender).
+				// Otherwise keep signal:<ts> so replyQuoteSpec can fall back to legacy.
+				if existing.Direction == sqlite.MessageDirectionOutgoing ||
+					(existing.SenderIdentityID != nil && strings.TrimSpace(*existing.SenderIdentityID) != "") {
+					return existing.MessageID, resolvedTarget, remoteMessageID, nil
+				}
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				return "", nil, "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+			}
+		}
+	}
+	if accountID == googleAccountID {
+		// Migration preserves nonempty SourceID verbatim (deriveRemoteMessageID),
+		// so check the exact SourceID without trimming to match migrated rows.
+		if sourceID := resolvedTarget.SourceID; sourceID != "" && sourceID != remoteMessageID {
+			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, sourceID); err == nil {
+				return "", nil, "", fmt.Errorf(
+					"%w: legacy message %q is already stored as %q under unquotable remote id %q",
+					ErrReplyTargetUnavailable,
+					legacyMessageID,
+					existing.MessageID,
+					sourceID,
+				)
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				return "", nil, "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+			}
+		}
+	}
+	return "", resolvedTarget, remoteMessageID, nil
+}
+
+// MirrorReplyTarget ensures the legacy message being replied to has a matching
+// v2 message row so the durable service can validate ownership and derive the
+// platform quote reference.
 func MirrorReplyTarget(
 	legacy *db.Store,
 	v2 *sqlite.Store,
@@ -674,29 +811,11 @@ func MirrorReplyTarget(
 	}
 	legacyMessageID = strings.TrimSpace(legacyMessageID)
 	if legacyMessageID == "" {
-		return "", fmt.Errorf("%w: message id is empty", ErrReplyTargetUnavailable)
+		return "", fmt.Errorf("%w: reply target id is empty", ErrReplyTargetUnavailable)
 	}
-	if err := db.ValidateGoogleMessageTarget(legacyMessageID); err != nil {
-		return "", err
-	}
-	target, err := legacy.GetMessageByID(legacyMessageID)
+	target, err := loadLegacyReplyTargetMessage(legacy, legacyMessageID)
 	if err != nil {
-		return "", fmt.Errorf("load legacy reply target %q: %w", legacyMessageID, err)
-	}
-	if target == nil && strings.HasPrefix(legacyMessageID, "tmp_") {
-		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(legacyMessageID)
-		if eerr != nil {
-			return "", fmt.Errorf("resolve google reply target %q: %w", legacyMessageID, eerr)
-		}
-		if echoedID != "" {
-			target, err = legacy.GetMessageByID(echoedID)
-			if err != nil {
-				return "", fmt.Errorf("load resolved legacy reply target %q: %w", echoedID, err)
-			}
-		}
-	}
-	if target == nil {
-		return "", fmt.Errorf("%w: legacy message %q does not exist", ErrReplyTargetUnavailable, legacyMessageID)
+		return "", err
 	}
 
 	accountID, conversationID, err := MirrorConversation(legacy, v2, target.ConversationID)
@@ -717,100 +836,16 @@ func MirrorReplyTarget(
 		return "", fmt.Errorf("mirror reply target %q: %w", legacyMessageID, err)
 	}
 
-	var remoteMessageID string
-	if accountID == googleAccountID && strings.HasPrefix(strings.TrimSpace(target.MessageID), "tmp_") {
-		targetID := strings.TrimSpace(target.MessageID)
-		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(targetID)
-		if eerr != nil {
-			return "", fmt.Errorf("resolve google reply target %q: %w", legacyMessageID, eerr)
-		}
-		if echoedID != "" {
-			if canon, cerr := legacy.GetMessageByID(echoedID); cerr == nil && canon != nil && canon.ConversationID == target.ConversationID {
-				target = canon
-			}
-			remoteMessageID = echoedID
-		} else if strings.HasPrefix(targetID, db.GoogleV2PlaceholderPrefix) {
-			requestID := strings.TrimPrefix(targetID, db.GoogleV2PlaceholderPrefix)
-			outboxRepo, oerr := sqlite.NewOutboxRepository(v2, time.Now)
-			if oerr != nil {
-				return "", fmt.Errorf("mirror reply target %q: %w", legacyMessageID, oerr)
-			}
-			row, ferr := outboxRepo.FindByTransportRequestID(ctx, accountID, requestID)
-			if errors.Is(ferr, sqlite.ErrNotFound) {
-				return "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
-			}
-			if ferr != nil {
-				return "", fmt.Errorf("resolve v2 reply target %q: %w", legacyMessageID, ferr)
-			}
-			if row.ConversationID != conversationID {
-				return "", fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, row.ConversationID)
-			}
-			if row.LocalMessageID != nil && strings.TrimSpace(*row.LocalMessageID) != "" {
-				if existing, gerr := repository.GetMessage(ctx, strings.TrimSpace(*row.LocalMessageID)); gerr == nil && existing.AccountID == accountID && existing.ConversationID == conversationID {
-					return existing.MessageID, nil
-				} else if gerr != nil && !errors.Is(gerr, sqlite.ErrNotFound) {
-					return "", fmt.Errorf("load v2 reply target %q: %w", legacyMessageID, gerr)
-				}
-			}
-			if row.ResultRemoteID != nil && strings.TrimSpace(*row.ResultRemoteID) != "" {
-				remoteMessageID = strings.TrimSpace(*row.ResultRemoteID)
-			} else {
-				remoteMessageID = requestID
-			}
-		} else {
-			return "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
-		}
-	} else {
-		remoteMessageID, err = replyRemoteID(accountID, target)
-		if err != nil {
-			return "", err
-		}
+	existingID, resolvedTarget, remoteMessageID, err := resolveExistingReplyTargetInV2(
+		ctx, legacy, v2, repository, legacyMessageID, target, accountID, conversationID,
+	)
+	if err != nil {
+		return "", err
 	}
-	// Check exact remoteMessageID first so an existing legacy-reply copy (e.g.
-	// Signal signal:<ts>) stays stable across idempotent retries even if ingest
-	// later adds a bare-ID copy.
-	if existing, err := repository.GetMessageByRemote(
-		ctx,
-		accountID,
-		conversationID,
-		remoteMessageID,
-	); err == nil {
-		return existing.MessageID, nil
-	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+	if existingID != "" {
+		return existingID, nil
 	}
-	if accountID == signalAccountID {
-		if bareID, ok := strings.CutPrefix(remoteMessageID, "signal:"); ok && bareID != "" {
-			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, bareID); err == nil {
-				// Reuse a migrated/ingested bare-ID Signal target only when dispatch
-				// can determine its quote author (outgoing, or incoming with sender).
-				// Otherwise keep signal:<ts> so replyQuoteSpec can fall back to legacy.
-				if existing.Direction == sqlite.MessageDirectionOutgoing ||
-					(existing.SenderIdentityID != nil && strings.TrimSpace(*existing.SenderIdentityID) != "") {
-					return existing.MessageID, nil
-				}
-			} else if !errors.Is(err, sqlite.ErrNotFound) {
-				return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
-			}
-		}
-	}
-	if accountID == googleAccountID {
-		// Migration preserves nonempty SourceID verbatim (deriveRemoteMessageID),
-		// so check the exact SourceID without trimming to match migrated rows.
-		if sourceID := target.SourceID; sourceID != "" && sourceID != remoteMessageID {
-			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, sourceID); err == nil {
-				return "", fmt.Errorf(
-					"%w: legacy message %q is already stored as %q under unquotable remote id %q",
-					ErrReplyTargetUnavailable,
-					legacyMessageID,
-					existing.MessageID,
-					sourceID,
-				)
-			} else if !errors.Is(err, sqlite.ErrNotFound) {
-				return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
-			}
-		}
-	}
+	target = resolvedTarget
 
 	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
 	key := fmt.Sprintf("%x", digest[:])
