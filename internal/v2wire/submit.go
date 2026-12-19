@@ -369,14 +369,14 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 		}
 		appendCandidate(placeholderID)
 	}
-	// If v2 echo reconciliation later merged and deleted a legacy-reply copy into
-	// the surviving canonical/parent message (repointLocalMessage), retain the
-	// deterministic legacy-reply ID (keyed by canonical remoteMessageID so mixed
-	// aliases converge on one ID, plus legacyMessageID for pre-existing rows) as
-	// read-only replay candidates once v2 target ownership is verified.
+	// If v2 echo reconciliation later merged and deleted a legacy-reply copy or
+	// an ingest-derived echo row into the surviving canonical/parent message
+	// (repointLocalMessage), retain those deterministic IDs as read-only replay
+	// candidates once v2 target ownership is verified.
 	if existingID != "" {
 		if remoteMessageID != "" {
 			appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, remoteMessageID))
+			appendCandidate(v2keys.DeriveID("message", accountID, strings.TrimSpace(legacyConversationID)+"\x1f"+remoteMessageID))
 		}
 		appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID))
 	}

@@ -2,6 +2,7 @@ package v2wire
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -144,7 +145,7 @@ var (
 
 func (p *Projector) legacyConversationGuardForRow(
 	row sqlite.PendingRow,
-) (string, func(participants string, isGroup bool) (allow bool, retryable bool), bool, error) {
+) (string, func(participants string, isGroup bool, sourcePlatform string) (allow bool, retryable bool), bool, error) {
 	if row.ExpectedTargetJSON != nil {
 		expected, err := sqlite.ParseExpectedTarget(row.ExpectedTargetJSON)
 		if err != nil {
@@ -173,12 +174,27 @@ func (p *Projector) legacyConversationGuardForRow(
 	if err != nil || !ok {
 		return "", nil, ok, err
 	}
+	if p.Legacy != nil && (row.AccountID == googleAccountID || row.AccountID == whatsappAccountID || row.AccountID == signalAccountID) {
+		if legacyConv, lerr := p.Legacy.GetConversation(convID); lerr == nil {
+			if routedAcct, rok := accountForLegacyConversationMeta(convID, legacyConv.SourcePlatform); !rok || routedAcct != row.AccountID {
+				return "", nil, false, nil
+			}
+			accountID := row.AccountID
+			platformGuard := func(_ string, _ bool, sourcePlatform string) (bool, bool) {
+				routedAcct, rok := accountForLegacyConversationMeta(convID, sourcePlatform)
+				return rok && routedAcct == accountID, false
+			}
+			return convID, platformGuard, true, nil
+		} else if !errors.Is(lerr, sql.ErrNoRows) {
+			return "", nil, false, lerr
+		}
+	}
 	return convID, nil, true, nil
 }
 
 func (p *Projector) buildLegacyExpectedTargetGuard(
 	expected *sqlite.ExpectedTarget,
-) (func(participants string, isGroup bool) (allow bool, retryable bool), error) {
+) (func(participants string, isGroup bool, sourcePlatform string) (allow bool, retryable bool), error) {
 	selfKeys := map[string]struct{}{}
 	if p.V2Store != nil {
 		v2Self, err := p.V2Store.ListSelfIdentities(googleAccountID)
@@ -193,7 +209,10 @@ func (p *Projector) buildLegacyExpectedTargetGuard(
 	for _, k := range expected.PeerKeys {
 		want[k] = struct{}{}
 	}
-	return func(participants string, isGroup bool) (bool, bool) {
+	return func(participants string, isGroup bool, sourcePlatform string) (bool, bool) {
+		if routedAcct, ok := accountForLegacyConversationMeta(expected.RemoteConversationID, sourcePlatform); !ok || routedAcct != googleAccountID {
+			return false, false
+		}
 		if isGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 			return false, false
 		}

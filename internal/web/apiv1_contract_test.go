@@ -554,8 +554,9 @@ func (s *a3TextSender) snapshotRequests() []bridge.TextRequest {
 }
 
 type a3MediaSender struct {
-	mu       sync.Mutex
-	requests []bridge.MediaRequest
+	mu              sync.Mutex
+	requests        []bridge.MediaRequest
+	returnRequestID bool
 }
 
 func (s *a3MediaSender) SendMedia(_ context.Context, request bridge.MediaRequest) (bridge.SendResult, error) {
@@ -564,7 +565,11 @@ func (s *a3MediaSender) SendMedia(_ context.Context, request bridge.MediaRequest
 	}
 	s.mu.Lock()
 	s.requests = append(s.requests, request)
+	useReqID := s.returnRequestID
 	s.mu.Unlock()
+	if useReqID {
+		return bridge.SendResult{RemoteMessageID: request.RequestID}, nil
+	}
 	return bridge.SendResult{RemoteMessageID: "remote-" + request.RequestID}, nil
 }
 
@@ -1560,4 +1565,217 @@ func TestV1LegacyMixedAliasReplyReplayAcrossParentEchoRepoint(t *testing.T) {
 			verifyMixed(t, "after-repoint-and-displaced")
 		})
 	}
+}
+
+func TestV1LegacyReplyToIngestedImageEchoReplayAfterFinalizationAndDisplacement(t *testing.T) {
+	h := newA3Harness(t, true)
+	nowMS := time.Now().UnixMilli()
+	const legacyID = "google-ingest-image-echo-thread"
+	v2ConvID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS:  nowMS,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ConvID, AccountID: "google-primary", RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	const aliceID = "http-ingest-img-alice"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(Alice): %v", err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: v2ConvID, IdentityID: aliceID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(Alice): %v", err)
+	}
+
+	postTextWithReply := func(t *testing.T, key, body, replyToID string) a3HTTPResponse {
+		t.Helper()
+		fields := map[string]string{
+			"conversation_id": legacyID,
+			"body":            body,
+			"idempotency_key": key,
+		}
+		if replyToID != "" {
+			fields["reply_to_id"] = replyToID
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", raw)
+	}
+	postMediaWithReply := func(t *testing.T, key, caption, replyToID string, payload []byte) a3HTTPResponse {
+		t.Helper()
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		if err := w.WriteField("conversation_id", legacyID); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteField("idempotency_key", key); err != nil {
+			t.Fatal(err)
+		}
+		if caption != "" {
+			if err := w.WriteField("caption", caption); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if replyToID != "" {
+			if err := w.WriteField("reply_to_id", replyToID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := w.CreateFormFile("file", "reply.jpg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
+	}
+
+	// 1. Submit a captioned Google media send on the adopted thread and dispatch
+	// it returning Google's provisional transport_request_id.
+	mediaSender, ok := h.registry.media.(*a3MediaSender)
+	if !ok {
+		t.Fatalf("h.registry.media = %T, want *a3MediaSender", h.registry.media)
+	}
+	mediaSender.mu.Lock()
+	mediaSender.returnRequestID = true
+	mediaSender.mu.Unlock()
+	parentResp := postMediaWithReply(t, "ingest-parent-media-key", "parent photo caption", "", []byte("parent-photo-bytes"))
+	assertA3Status(t, parentResp, http.StatusOK)
+	parentSub := decodeA3JSON[v1SubmissionResponse](t, parentResp.body)
+	if _, err := h.service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(parent media): %v", err)
+	}
+
+	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	parentRow, err := outboxRepo.FindByID(context.Background(), parentSub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(parent): %v", err)
+	}
+
+	// 2. Live ingest projects the image echo separately under its derived v2
+	// message ID (matching internal/ingest/worker.go:2216) before reconciliation
+	// pairs it into the optimistic parent row.
+	const imageEchoID = "gm-ingested-image-echo-1"
+	ingestedEchoV2ID := v2keys.DeriveID("message", "google-primary", legacyID+"\x1f"+imageEchoID)
+	msgRepo, err := sqlite.NewMessageRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	if _, err := msgRepo.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID: "inbox-ingested-image-echo", AccountID: "google-primary", Generation: 1,
+		DedupeKey: "ingested-image-echo-1", Codec: "test", CodecVersion: 1, Payload: []byte("{}"),
+	}); err != nil {
+		t.Fatalf("AppendInbox(): %v", err)
+	}
+	if err := msgRepo.ProjectMessage(context.Background(), sqlite.MessageProjection{
+		InboxID: "inbox-ingested-image-echo",
+		Message: sqlite.Message{
+			MessageID: ingestedEchoV2ID, ConversationID: v2ConvID, AccountID: "google-primary",
+			RemoteMessageID: imageEchoID, Direction: sqlite.MessageDirectionOutgoing, Body: "",
+			State: sqlite.MessageStateActive, OccurredAtMS: nowMS + 500,
+		},
+	}); err != nil {
+		t.Fatalf("ProjectMessage(ingested image echo): %v", err)
+	}
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: imageEchoID, ConversationID: legacyID, Body: "",
+		TimestampMS: nowMS + 500, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertMessage(image echo): %v", err)
+	}
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: "gm-ingest-other", ConversationID: legacyID, Body: "other",
+		TimestampMS: nowMS - 1000, Status: "delivered", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertMessage(other): %v", err)
+	}
+
+	// 3. Submit text & media replies referencing imageEchoID while the separate
+	// ingested row exists; their payload hashes incorporate ingestedEchoV2ID.
+	replyMediaBytes := []byte("reply-to-ingested-image-bytes")
+	textReplyResp := postTextWithReply(t, "reply-ingested-img-text-key", "nice photo!", imageEchoID)
+	assertA3Status(t, textReplyResp, http.StatusOK)
+	textReply := decodeA3JSON[v1SubmissionResponse](t, textReplyResp.body)
+
+	mediaReplyResp := postMediaWithReply(t, "reply-ingested-img-media-key", "reply pic!", imageEchoID, replyMediaBytes)
+	assertA3Status(t, mediaReplyResp, http.StatusOK)
+	mediaReply := decodeA3JSON[v1SubmissionResponse](t, mediaReplyResp.body)
+
+	// 4. Finalization reconciles the parent media send with imageEchoID, deleting
+	// ingestedEchoV2ID via repointLocalMessage while keeping parentSub.LocalMessageID.
+	outcome, err := h.service.ObserveTransportEcho(context.Background(), messaging.TransportEcho{
+		AccountID:          "google-primary",
+		TransportRequestID: parentRow.TransportRequestID,
+		RemoteMessageID:    imageEchoID,
+	})
+	if err != nil || outcome != messaging.EchoEnriched {
+		t.Fatalf("ObserveTransportEcho(image echo) = (%q, %v), want (enriched, nil)", outcome, err)
+	}
+	surviving, err := msgRepo.GetMessageByRemote(context.Background(), "google-primary", v2ConvID, imageEchoID)
+	if err != nil || surviving.MessageID != parentSub.LocalMessageID {
+		t.Fatalf("surviving message after repoint = (%+v, %v), want parent %q", surviving, err, parentSub.LocalMessageID)
+	}
+	if _, err := msgRepo.GetMessage(context.Background(), ingestedEchoV2ID); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("GetMessage(ingestedEchoV2ID) error = %v, want ErrNotFound after repoint", err)
+	}
+
+	verifyReplies := func(t *testing.T, phase string) {
+		t.Helper()
+		rt := postTextWithReply(t, "reply-ingested-img-text-key", "nice photo!", imageEchoID)
+		assertA3Status(t, rt, http.StatusOK)
+		rtSub := decodeA3JSON[v1SubmissionResponse](t, rt.body)
+		if !rtSub.Deduplicated || rtSub.OutboxID != textReply.OutboxID {
+			t.Fatalf("%s text replay = %+v, want deduplicated %q", phase, rtSub, textReply.OutboxID)
+		}
+		rm := postMediaWithReply(t, "reply-ingested-img-media-key", "reply pic!", imageEchoID, replyMediaBytes)
+		assertA3Status(t, rm, http.StatusOK)
+		rmSub := decodeA3JSON[v1SubmissionResponse](t, rm.body)
+		if !rmSub.Deduplicated || rmSub.OutboxID != mediaReply.OutboxID {
+			t.Fatalf("%s media replay = %+v, want deduplicated %q", phase, rmSub, mediaReply.OutboxID)
+		}
+		assertA3Status(t, postTextWithReply(t, "reply-ingested-img-text-key", "mutated", imageEchoID), http.StatusConflict)
+		assertA3Status(t, postTextWithReply(t, "reply-ingested-img-text-key", "nice photo!", "gm-ingest-other"), http.StatusConflict)
+		assertA3Status(t, postMediaWithReply(t, "reply-ingested-img-media-key", "mutated", imageEchoID, replyMediaBytes), http.StatusConflict)
+		assertA3Status(t, postMediaWithReply(t, "reply-ingested-img-media-key", "reply pic!", "gm-ingest-other", replyMediaBytes), http.StatusConflict)
+	}
+
+	verifyReplies(t, "after-finalization-repoint")
+	if _, err := h.v2.DisplaceConversationRemoteID("google-primary", legacyID, nowMS+2000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+	verifyReplies(t, "after-finalization-repoint-and-displaced")
 }

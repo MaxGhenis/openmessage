@@ -799,3 +799,39 @@ func TestShutdownWithoutAGraceUsesTheDefaultGrace(t *testing.T) {
 		t.Fatalf("abandoned %s after cancel, want about the default grace %s", waited, defaultTransportShutdownGrace)
 	}
 }
+
+// TestMediaCaptionGateConcurrentRegisterAndAbandon verifies linearizability of
+// competing StartPreCaptionCheck and Abandon calls. Under a split two-CAS
+// abandonment (Rechecking -> AbandonedNotSent, then None -> AbandonedEarly),
+// StartPreCaptionCheck interleaving between the two CAS calls leaves the gate
+// in Rechecking after Abandon returns, allowing allow() to return true.
+func TestMediaCaptionGateConcurrentRegisterAndAbandon(t *testing.T) {
+	const iterations = 5000
+	for i := range iterations {
+		var gate mediaCaptionGate
+		start := make(chan struct{})
+		abandonedDone := make(chan struct{})
+		allowDone := make(chan bool, 1)
+
+		go func() {
+			<-start
+			allow := gate.StartPreCaptionCheck()
+			<-abandonedDone
+			allowDone <- allow()
+		}()
+		go func() {
+			<-start
+			gate.Abandon()
+			close(abandonedDone)
+		}()
+
+		close(start)
+		if allowed := <-allowDone; allowed {
+			t.Fatalf("iteration %d: allow() returned true after Abandon() completed (state=%d)", i, gate.State())
+		}
+		state := gate.State()
+		if state != captionGateAbandonedNotSent && state != captionGateAbandonedEarly {
+			t.Fatalf("iteration %d: final gate state = %d, want terminal abandoned state", i, state)
+		}
+	}
+}

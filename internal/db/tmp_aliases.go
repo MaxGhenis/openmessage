@@ -2254,12 +2254,13 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 }
 
 // ProjectGoogleV2OutgoingMessageWithGuard runs ProjectGoogleV2OutgoingMessage
-// while validating the legacy conversation's (participants, is_group) inside
-// the same SQLite write transaction when guard is non-nil.
+// while validating the legacy conversation's (participants, is_group,
+// source_platform) inside the same SQLite write transaction when guard is
+// non-nil.
 func (s *Store) ProjectGoogleV2OutgoingMessageWithGuard(
 	m *Message,
 	bareRequestID, resultRemoteID string,
-	guard func(participants string, isGroup bool) (allow bool, retryable bool),
+	guard func(participants string, isGroup bool, sourcePlatform string) (allow bool, retryable bool),
 ) (GoogleV2ProjectionResult, error) {
 	if m == nil {
 		return GoogleV2ProjectionResult{}, errors.New("project google v2 outgoing message: nil message")
@@ -2279,14 +2280,15 @@ func (s *Store) ProjectGoogleV2OutgoingMessageWithGuard(
 	if guard != nil {
 		var participants string
 		var isGroup bool
-		err := tx.QueryRow(`SELECT participants, is_group FROM conversations WHERE conversation_id = ?`, m.ConversationID).Scan(&participants, &isGroup)
+		var sourcePlatform string
+		err := tx.QueryRow(`SELECT participants, is_group, COALESCE(source_platform, '') FROM conversations WHERE conversation_id = ?`, m.ConversationID).Scan(&participants, &isGroup, &sourcePlatform)
 		if errors.Is(err, sql.ErrNoRows) {
 			return GoogleV2ProjectionResult{}, ErrLegacyConversationUnavailable
 		}
 		if err != nil {
 			return GoogleV2ProjectionResult{}, err
 		}
-		allow, retryable := guard(participants, isGroup)
+		allow, retryable := guard(participants, isGroup, sourcePlatform)
 		if !allow {
 			if retryable {
 				return GoogleV2ProjectionResult{}, ErrLegacyConversationUnavailable

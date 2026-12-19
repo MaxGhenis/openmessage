@@ -2,8 +2,10 @@ package v2wire
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -1532,6 +1534,144 @@ func TestProjectorGuardBlocksConcurrentLegacySwapBeforePlaceholderWrite(t *testi
 	}
 	if len(events.conversationIDs) != 0 {
 		t.Fatalf("published conversationIDs = %v, want none after in-tx guard refusal", events.conversationIDs)
+	}
+}
+
+func TestProjectorRefusesAdoptedGoogleWriteWhenLegacyPlatformChangesConcurrently(t *testing.T) {
+	root := t.TempDir()
+	legacyPath := filepath.Join(root, "messages.db")
+	legacy, err := db.New(legacyPath)
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	v2, err := sqlite.Open(filepath.Join(root, "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = v2.Close() })
+
+	const legacyID = "google-platform-flip-thread"
+	const initialTS int64 = 1_700_000_000_000
+	const flippedTS int64 = 1_700_000_005_000
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS:  initialTS,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: googleAccountID, BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: initialTS, UpdatedAtMS: initialTS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertAccount(): %v", err)
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ConvID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: initialTS, UpdatedAtMS: initialTS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	const aliceID = "identity-platform-flip-alice"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: aliceID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: initialTS, UpdatedAtMS: initialTS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: aliceID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(): %v", err)
+	}
+
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {TextSend: true}}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID,
+		Body:           "must not project into signal-reclassified thread",
+		IdempotencyKey: "proj-concurrent-platform-flip-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+
+	flipped := false
+	beforeProjectLegacyWrite = func(outboxID, targetLegacyID string) {
+		if outboxID != sub.OutboxID || flipped {
+			return
+		}
+		flipped = true
+		// Change ONLY source_platform from "sms" to "signal", preserving identical
+		// conversation_id, is_group, and Alice's participant roster.
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice",
+			Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+			LastMessageTS:  flippedTS,
+			SourcePlatform: "signal",
+		}); err != nil {
+			t.Errorf("legacy.UpsertConversation(platform flip): %v", err)
+		}
+	}
+	t.Cleanup(func() { beforeProjectLegacyWrite = nil })
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: time.Now,
+	}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(platform flip): %v", err)
+	}
+	if !flipped {
+		t.Fatal("beforeProjectLegacyWrite hook did not fire")
+	}
+
+	if msgs, err := legacy.GetMessagesByConversation(legacyID, 50); err != nil || len(msgs) != 0 {
+		t.Fatalf("legacy messages after platform flip = (%d, %v), want 0", len(msgs), err)
+	}
+	convAfter, err := legacy.GetConversation(legacyID)
+	if err != nil {
+		t.Fatalf("legacy.GetConversation(): %v", err)
+	}
+	if convAfter.LastMessageTS != flippedTS {
+		t.Fatalf("LastMessageTS = %d, want unchanged %d (recency must not advance)", convAfter.LastMessageTS, flippedTS)
+	}
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatalf("sql.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	var aliasCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM outgoing_tmp_aliases`).Scan(&aliasCount); err != nil {
+		t.Fatalf("count outgoing_tmp_aliases: %v", err)
+	}
+	if aliasCount != 0 {
+		t.Fatalf("outgoing_tmp_aliases count = %d, want 0 after platform-flip refusal", aliasCount)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none after platform-flip refusal", events.conversationIDs)
 	}
 }
 

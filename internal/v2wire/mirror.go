@@ -33,6 +33,30 @@ var (
 	ErrReplyTargetUnavailable = errors.New("reply target is unavailable")
 )
 
+func accountForLegacyConversationMeta(legacyConversationID, sourcePlatform string) (string, bool) {
+	legacyConversationID = strings.TrimSpace(legacyConversationID)
+	if legacyConversationID == "" {
+		return "", false
+	}
+	if strings.HasPrefix(legacyConversationID, "whatsapp:") {
+		return whatsappAccountID, true
+	}
+	if strings.HasPrefix(legacyConversationID, "signal:") ||
+		strings.HasPrefix(legacyConversationID, "signal-group:") {
+		return signalAccountID, true
+	}
+	switch sourcePlatform {
+	case "whatsapp":
+		return whatsappAccountID, true
+	case "signal":
+		return signalAccountID, true
+	case "", "sms":
+		return googleAccountID, true
+	default:
+		return "", false
+	}
+}
+
 // AccountForConversation applies the same routing predicates as the legacy
 // HTTP send path. Prefix routing intentionally wins over stored metadata.
 func AccountForConversation(legacy *db.Store, legacyConversationID string) (string, error) {
@@ -55,21 +79,15 @@ func AccountForConversation(legacy *db.Store, legacyConversationID string) (stri
 	if err != nil {
 		return "", fmt.Errorf("route conversation %q: %w", legacyConversationID, err)
 	}
-	switch conversation.SourcePlatform {
-	case "whatsapp":
-		return whatsappAccountID, nil
-	case "signal":
-		return signalAccountID, nil
-	case "", "sms":
-		return googleAccountID, nil
-	default:
-		return "", fmt.Errorf(
-			"%w: conversation %q uses platform %q",
-			ErrPlatformNotSendable,
-			legacyConversationID,
-			conversation.SourcePlatform,
-		)
+	if accountID, ok := accountForLegacyConversationMeta(legacyConversationID, conversation.SourcePlatform); ok {
+		return accountID, nil
 	}
+	return "", fmt.Errorf(
+		"%w: conversation %q uses platform %q",
+		ErrPlatformNotSendable,
+		legacyConversationID,
+		conversation.SourcePlatform,
+	)
 }
 
 // MirrorConversation idempotently resolves or creates the v2 account, local
@@ -457,6 +475,9 @@ func checkLegacyAgainstExpectedTarget(
 	}
 	if err != nil {
 		return googleRosterUnavailable, err
+	}
+	if routedAcct, ok := accountForLegacyConversationMeta(expected.RemoteConversationID, legacyConv.SourcePlatform); !ok || routedAcct != googleAccountID {
+		return googleRosterMismatch, nil
 	}
 	if legacyConv.IsGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 		return googleRosterMismatch, nil

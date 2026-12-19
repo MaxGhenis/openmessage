@@ -634,37 +634,8 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	request.MediaSent = func() {
 		imageSentAtMS.CompareAndSwap(0, s.clock.Now().UnixMilli())
 	}
-	const (
-		captionGateNone             = 0
-		captionGateRechecking       = 1
-		captionGateAttempted        = 2
-		captionGateAbandonedNotSent = 3
-		captionGateAbandonedEarly   = 4
-	)
-	var (
-		captionGateMu    sync.Mutex
-		captionGateState int
-	)
-	request.StartPreCaptionCheck = func() func() bool {
-		captionGateMu.Lock()
-		if captionGateState != captionGateNone {
-			captionGateMu.Unlock()
-			// Abandonment already closed the call before pre-caption verification
-			// began: withhold the caption unconditionally.
-			return func() bool { return false }
-		}
-		captionGateState = captionGateRechecking
-		captionGateMu.Unlock()
-		return func() bool {
-			captionGateMu.Lock()
-			defer captionGateMu.Unlock()
-			if captionGateState != captionGateRechecking {
-				return false
-			}
-			captionGateState = captionGateAttempted
-			return true
-		}
-	}
+	var captionGate mediaCaptionGate
+	request.StartPreCaptionCheck = captionGate.StartPreCaptionCheck
 	closeReader = false
 	closeLease = false
 	result, sendErr := callTransportWithAbandonHook(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
@@ -673,26 +644,14 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			defer reader.Close()
 			return dispatchLease.Media.SendMedia(callCtx, request)
 		},
-		func() {
-			captionGateMu.Lock()
-			switch captionGateState {
-			case captionGateRechecking:
-				captionGateState = captionGateAbandonedNotSent
-			case captionGateNone:
-				captionGateState = captionGateAbandonedEarly
-			}
-			captionGateMu.Unlock()
-		})
+		captionGate.Abandon)
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	// Runs once the outcome below is recorded, whichever it is.
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
 		if opErr, ok := asOpError(sendErr); ok && opErr.Operation == transportTimeoutOperation {
-			captionGateMu.Lock()
-			finalCaptionGate := captionGateState
-			captionGateMu.Unlock()
-			switch finalCaptionGate {
+			switch captionGate.State() {
 			case captionGateAbandonedNotSent:
 				opErr.Operation = "send_media_caption_not_sent"
 				opErr.Dispatch = bridge.DispatchUncertain
@@ -1276,6 +1235,58 @@ func (s *MessageService) wakeIfSendChanged(ctx context.Context, read sqlite.Outb
 // image went out (bridge.MediaRequest.MediaSent), not from when the caption's
 // call ended. Should it fail, the echo stays as it was, for a re-delivery or
 // the startup repair.
+const (
+	captionGateNone             = 0
+	captionGateRechecking       = 1
+	captionGateAttempted        = 2
+	captionGateAbandonedNotSent = 3
+	captionGateAbandonedEarly   = 4
+)
+
+// mediaCaptionGate serializes Google pre-caption recipient verification
+// registration and dispatcher abandonment under a single mutex so no
+// interleaving can allow a caption SendMessage after transport abandonment.
+type mediaCaptionGate struct {
+	mu    sync.Mutex
+	state int
+}
+
+func (g *mediaCaptionGate) StartPreCaptionCheck() func() bool {
+	g.mu.Lock()
+	if g.state != captionGateNone {
+		g.mu.Unlock()
+		return func() bool { return false }
+	}
+	g.state = captionGateRechecking
+	g.mu.Unlock()
+	return func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.state != captionGateRechecking {
+			return false
+		}
+		g.state = captionGateAttempted
+		return true
+	}
+}
+
+func (g *mediaCaptionGate) Abandon() {
+	g.mu.Lock()
+	switch g.state {
+	case captionGateRechecking:
+		g.state = captionGateAbandonedNotSent
+	case captionGateNone:
+		g.state = captionGateAbandonedEarly
+	}
+	g.mu.Unlock()
+}
+
+func (g *mediaCaptionGate) State() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state
+}
+
 func (s *MessageService) pairStoredMediaEchoes(
 	ctx context.Context,
 	outboxID string,

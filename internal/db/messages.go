@@ -699,12 +699,12 @@ func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, e
 
 // RecordConfirmedSendPreservingConversationWithGuard atomically records a
 // confirmed send while optionally validating the target conversation's
-// (participants, is_group) inside the write transaction before inserting a new
-// row. Returns (storedConvID, wroteOrKept, err); wroteOrKept is false when the
-// guard permanently skips a confirmed recipient mismatch.
+// (participants, is_group, source_platform) inside the write transaction before
+// inserting a new row. Returns (storedConvID, wroteOrKept, err); wroteOrKept is
+// false when the guard permanently skips a confirmed recipient mismatch.
 func (s *Store) RecordConfirmedSendPreservingConversationWithGuard(
 	m *Message,
-	guard func(participants string, isGroup bool) (allow bool, retryable bool),
+	guard func(participants string, isGroup bool, sourcePlatform string) (allow bool, retryable bool),
 ) (string, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -732,14 +732,15 @@ func (s *Store) RecordConfirmedSendPreservingConversationWithGuard(
 	if guard != nil {
 		var participants string
 		var isGroup bool
-		gerr := tx.QueryRow(`SELECT participants, is_group FROM conversations WHERE conversation_id = ?`, send.ConversationID).Scan(&participants, &isGroup)
+		var sourcePlatform string
+		gerr := tx.QueryRow(`SELECT participants, is_group, COALESCE(source_platform, '') FROM conversations WHERE conversation_id = ?`, send.ConversationID).Scan(&participants, &isGroup, &sourcePlatform)
 		if errors.Is(gerr, sql.ErrNoRows) {
 			return "", false, ErrLegacyConversationUnavailable
 		}
 		if gerr != nil {
 			return "", false, gerr
 		}
-		allow, retryable := guard(participants, isGroup)
+		allow, retryable := guard(participants, isGroup, sourcePlatform)
 		if !allow {
 			if retryable {
 				return "", false, ErrLegacyConversationUnavailable
