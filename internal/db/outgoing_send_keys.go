@@ -319,8 +319,13 @@ func recordSendKeyDeliveryTx(exec sqlExecer, wireID, canonicalMessageID, message
 			SET delivery_status = ?,
 				message_id = CASE WHEN ? != '' THEN ? ELSE message_id END,
 				evidence_ts_ms = CASE WHEN ? > evidence_ts_ms THEN ? ELSE evidence_ts_ms END
-			WHERE wire_id = ? AND wire_id != '' AND delivery_status != ?
-		`, OutgoingSendDeliveryDelivered, canonicalMessageID, canonicalMessageID, evidenceTSMS, evidenceTSMS, wireID, OutgoingSendDeliveryDelivered)
+			WHERE wire_id = ? AND wire_id != ''
+				AND (
+					delivery_status != ?
+					OR ((message_id = '' OR message_id GLOB 'tmp_*') AND ? != '')
+				)
+		`, OutgoingSendDeliveryDelivered, canonicalMessageID, canonicalMessageID, evidenceTSMS, evidenceTSMS,
+			wireID, OutgoingSendDeliveryDelivered, canonicalMessageID)
 		return err
 	case bridge.SendEvidenceFailed:
 		_, err := exec.Exec(`
@@ -332,10 +337,10 @@ func recordSendKeyDeliveryTx(exec sqlExecer, wireID, canonicalMessageID, message
 				END,
 				evidence_ts_ms = CASE WHEN ? > evidence_ts_ms THEN ? ELSE evidence_ts_ms END
 			WHERE wire_id = ? AND wire_id != ''
-				AND delivery_status NOT IN (?, ?)
+				AND delivery_status != ?
 				AND NOT (delivery_status = ? AND ? > 0 AND evidence_ts_ms > 0 AND ? < evidence_ts_ms)
 		`, OutgoingSendDeliveryFailed, canonicalMessageID, canonicalMessageID, evidenceTSMS, evidenceTSMS,
-			wireID, OutgoingSendDeliveryDelivered, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying, evidenceTSMS, evidenceTSMS)
+			wireID, OutgoingSendDeliveryDelivered, OutgoingSendDeliveryRetrying, evidenceTSMS, evidenceTSMS)
 		return err
 	case bridge.SendEvidenceSending:
 		// Only genuine transport retry/fallback statuses (OUTGOING_RESENDING,

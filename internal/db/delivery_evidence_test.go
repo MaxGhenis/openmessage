@@ -1619,3 +1619,373 @@ func TestDeliveryEvidenceRound3ReviewFixes(t *testing.T) {
 		t.Fatalf("synthetic wire seeded into watermarks: count=%d err=%v", synCount, err)
 	}
 }
+
+func TestDeliveryEvidenceRound4ReviewFixes(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, cid := range []string{"c-r4", "c-r4-other"} {
+		if err := store.UpsertConversation(&Conversation{ConversationID: cid, Name: cid, SourcePlatform: "sms"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1a. P1: Early tagged FAILED stub + subsequent untagged DELIVERED body frame
+	// must NOT retire wire_1 or drop delivery evidence, and must delete placeholder.
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_untagged_del", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	localUDel, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-u-del", "k_r4_untagged_del", "k_r4_untagged_del", "c-r4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: localUDel, ConversationID: "c-r4", Body: "retry body", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 10_000, SourcePlatform: "sms",
+	}, "wire-r4-u-del", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_r4_untagged_del", "wire-r4-u-del", localUDel, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-r4-u-del", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 10_100, SourcePlatform: "sms",
+	}, "wire-r4-u-del", true); err != nil || !h {
+		t.Fatalf("early tagged stub = (%v, %v), want (true, nil)", h, err)
+	}
+	resUDel, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-u-del", ConversationID: "c-r4", Body: "retry body", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 10_200, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resUDel.MatchedAlias || len(resUDel.DeletedPlaceholderIDs) != 1 || resUDel.DeletedPlaceholderIDs[0] != localUDel {
+		t.Fatalf("untagged body after early stub = %+v, want MatchedAlias=true and deleted %q", resUDel, localUDel)
+	}
+	if ph, _ := store.GetMessageByID(localUDel); ph != nil {
+		t.Fatalf("placeholder %q survived untagged body reconcile: %+v", localUDel, ph)
+	}
+	if mUDel, _ := store.GetMessageByID("canon-r4-u-del"); mUDel == nil || mUDel.Status != "OUTGOING_DELIVERED" {
+		t.Fatalf("canon-r4-u-del = %+v, want OUTGOING_DELIVERED", mUDel)
+	}
+	var retiredUDel int
+	if err := store.db.QueryRow(`SELECT retired FROM outgoing_wire_watermarks WHERE wire_tmp_id = 'wire-r4-u-del'`).Scan(&retiredUDel); err != nil || retiredUDel != 0 {
+		t.Fatalf("wire-r4-u-del watermark retired = (%d, %v), want 0", retiredUDel, err)
+	}
+	var ownerUDel string
+	if err := store.db.QueryRow(selectTmpAliasByEchoedIDSQL, "canon-r4-u-del").Scan(&ownerUDel, new(string), new(int64)); err != nil || ownerUDel != "wire-r4-u-del" {
+		t.Fatalf("canon-r4-u-del alias owner = (%q, %v), want wire-r4-u-del", ownerUDel, err)
+	}
+	kUDel, _ := store.GetOutgoingSendKey("k_r4_untagged_del")
+	if kUDel.DeliveryStatus != OutgoingSendDeliveryDelivered || kUDel.MessageID != "canon-r4-u-del" {
+		t.Fatalf("k_r4_untagged_del = %+v, want delivered/canon-r4-u-del", kUDel)
+	}
+	if ok, err := store.ReclaimOutgoingSendKey("k_r4_untagged_del", kUDel.UpdatedAtMS); err != nil || ok {
+		t.Fatalf("reclaim delivered key = (%v, %v), want false", ok, err)
+	}
+
+	// 1b. P1: Early tagged FAILED stub + subsequent untagged AWAITING_RETRY body frame
+	// moves key to 'retrying' and blocks reclaim.
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_untagged_ret", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	localURet, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-u-ret", "k_r4_untagged_ret", "k_r4_untagged_ret", "c-r4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: localURet, ConversationID: "c-r4", Body: "awaiting body", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 11_000, SourcePlatform: "sms",
+	}, "wire-r4-u-ret", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_r4_untagged_ret", "wire-r4-u-ret", localURet, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-r4-u-ret", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 11_100, SourcePlatform: "sms",
+	}, "wire-r4-u-ret", true); err != nil || !h {
+		t.Fatalf("early tagged failed stub = (%v, %v), want (true, nil)", h, err)
+	}
+	resURet, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-u-ret", ConversationID: "c-r4", Body: "awaiting body", IsFromMe: true,
+		Status: "OUTGOING_AWAITING_RETRY", TimestampMS: 11_200, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil || !resURet.MatchedAlias {
+		t.Fatalf("untagged AWAITING_RETRY body = (%+v, %v), want MatchedAlias=true", resURet, err)
+	}
+	kURet, _ := store.GetOutgoingSendKey("k_r4_untagged_ret")
+	if kURet.DeliveryStatus != OutgoingSendDeliveryRetrying || kURet.MessageID != "canon-r4-u-ret" {
+		t.Fatalf("k_r4_untagged_ret = %+v, want retrying/canon-r4-u-ret", kURet)
+	}
+	if ok, err := store.ReclaimOutgoingSendKey("k_r4_untagged_ret", kURet.UpdatedAtMS); err != nil || ok {
+		t.Fatalf("reclaim retrying key = (%v, %v), want false", ok, err)
+	}
+
+	// 1c. P1: Early tagged FAILED stub + delayed tagged OUTGOING_SENDING body frame
+	// must NOT downgrade stored status to OUTGOING_SENDING.
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_tagged_sending", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	localTSend, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-t-send", "k_r4_tagged_sending", "k_r4_tagged_sending", "c-r4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: localTSend, ConversationID: "c-r4", Body: "delayed sending body", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 12_000, SourcePlatform: "sms",
+	}, "wire-r4-t-send", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_r4_tagged_sending", "wire-r4-t-send", localTSend, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-r4-t-send", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 12_200, SourcePlatform: "sms",
+	}, "wire-r4-t-send", true); err != nil || !h {
+		t.Fatalf("early tagged stub = (%v, %v), want (true, nil)", h, err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-t-send", ConversationID: "c-r4", Body: "delayed sending body", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 12_000, SourcePlatform: "sms",
+	}, "wire-r4-t-send", true); err != nil {
+		t.Fatal(err)
+	}
+	if mTSend, _ := store.GetMessageByID("canon-r4-t-send"); mTSend == nil || mTSend.Status != "OUTGOING_FAILED_GENERIC" || mTSend.TimestampMS != 12_200 {
+		t.Fatalf("canon-r4-t-send = %+v, want OUTGOING_FAILED_GENERIC at ts 12200", mTSend)
+	}
+	if ph, _ := store.GetMessageByID(localTSend); ph != nil {
+		t.Fatalf("placeholder %q survived tagged delayed sending body: %+v", localTSend, ph)
+	}
+
+	// 1d. P1: Incompatible untagged frame after early tagged stub retires alias & keeps placeholder.
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_incompat", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	localIncompat, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-incompat", "k_r4_incompat", "k_r4_incompat", "c-r4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: localIncompat, ConversationID: "c-r4", Body: "intended msg", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 13_000, SourcePlatform: "sms",
+	}, "wire-r4-incompat", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_r4_incompat", "wire-r4-incompat", localIncompat, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-r4-incompat", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 13_100, SourcePlatform: "sms",
+	}, "wire-r4-incompat", true); err != nil || !h {
+		t.Fatalf("early tagged stub = (%v, %v), want (true, nil)", h, err)
+	}
+	resIncompat, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-incompat", ConversationID: "c-r4", Body: "different phone msg", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 13_200, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil || resIncompat.MatchedAlias {
+		t.Fatalf("incompatible untagged reuse = (%+v, %v), want MatchedAlias=false", resIncompat, err)
+	}
+	if ph, _ := store.GetMessageByID(localIncompat); ph == nil {
+		t.Fatalf("placeholder %q should remain on incompatible untagged reuse", localIncompat)
+	}
+	kIncompat, _ := store.GetOutgoingSendKey("k_r4_incompat")
+	if kIncompat.DeliveryStatus != OutgoingSendDeliveryFailed {
+		t.Fatalf("k_r4_incompat delivery_status = %q, want failed", kIncompat.DeliveryStatus)
+	}
+
+	// 2. P2: recordSendKeyDeliveryTx failed->failed advances evidence_ts_ms and
+	// failed->failed / delivered->delivered backfill empty/tmp message_id.
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_ff", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	localFF, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-ff", "k_r4_ff", "k_r4_ff", "c-r4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_r4_ff", "wire-r4-ff", localFF, OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSendKeyDeliveryTx(store.db, "wire-r4-ff", "", "OUTGOING_FAILED_GENERIC", 4000); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSendKeyDeliveryTx(store.db, "wire-r4-ff", "canon-r4-ff", "OUTGOING_FAILED_GENERIC", 5000); err != nil {
+		t.Fatal(err)
+	}
+	// Stale AWAITING_RETRY at 4500 < 5000 must NOT overwrite failed!
+	if err := recordSendKeyDeliveryTx(store.db, "wire-r4-ff", "canon-r4-ff", "OUTGOING_AWAITING_RETRY", 4500); err != nil {
+		t.Fatal(err)
+	}
+	kFF, _ := store.GetOutgoingSendKey("k_r4_ff")
+	if kFF.DeliveryStatus != OutgoingSendDeliveryFailed || kFF.EvidenceTSMS != 5000 || kFF.MessageID != "canon-r4-ff" {
+		t.Fatalf("k_r4_ff = %+v, want failed / evidence_ts_ms=5000 / canon-r4-ff", kFF)
+	}
+
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_dd", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	localDD, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-dd", "k_r4_dd", "k_r4_dd", "c-r4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_r4_dd", "wire-r4-dd", localDD, OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSendKeyDeliveryTx(store.db, "wire-r4-dd", "", "OUTGOING_DELIVERED", 6000); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSendKeyDeliveryTx(store.db, "wire-r4-dd", "canon-r4-dd", "OUTGOING_DELIVERED", 6100); err != nil {
+		t.Fatal(err)
+	}
+	kDD, _ := store.GetOutgoingSendKey("k_r4_dd")
+	if kDD.DeliveryStatus != OutgoingSendDeliveryDelivered || kDD.MessageID != "canon-r4-dd" {
+		t.Fatalf("k_r4_dd = %+v, want delivered / canon-r4-dd", kDD)
+	}
+
+	// 3. P2: Recreating an expired alias restores after_seq from nonretired outgoing_wire_watermarks.
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_seq_earlier", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-seq-1", "k_r4_seq_earlier", "k_r4_seq_earlier", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_seq_later", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-seq-2", "k_r4_seq_later", "k_r4_seq_later", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	// Bump ingest_seq via StoreGoogleMessageAndReconcile so wire-r4-seq-3's watermark > wire-r4-seq-1's watermark.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-seq-bump", ConversationID: "c-r4", Body: "bump", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 14_000, SourcePlatform: "sms",
+	}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_seq_newest", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-seq-3", "k_r4_seq_newest", "k_r4_seq_newest", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	// Simultaneous reservation (same after_seq as wire-r4-seq-3).
+	if _, _, err := store.ClaimOutgoingSendKey("k_r4_seq_simul", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-r4-seq-4", "k_r4_seq_simul", "k_r4_seq_simul", "c-r4"); err != nil {
+		t.Fatal(err)
+	}
+	var seq1WM, seq3WM int64
+	if err := store.db.QueryRow(`SELECT after_seq FROM outgoing_wire_watermarks WHERE wire_tmp_id = 'wire-r4-seq-1'`).Scan(&seq1WM); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT after_seq FROM outgoing_wire_watermarks WHERE wire_tmp_id = 'wire-r4-seq-3'`).Scan(&seq3WM); err != nil || seq3WM <= seq1WM {
+		t.Fatalf("wire-r4-seq-3 watermark = (%d, %v), want > %d", seq3WM, err, seq1WM)
+	}
+	// Expire wire-r4-seq-3 alias before recreating it on StoreGoogleMessageAndReconcile.
+	if _, err := store.db.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'wire-r4-seq-3'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-seq", ConversationID: "c-r4", Body: "seq owner", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 15_000, SourcePlatform: "sms",
+	}, "wire-r4-seq-3", true); err != nil {
+		t.Fatal(err)
+	}
+	var recreatedSeq int64
+	if err := store.db.QueryRow(`SELECT after_seq FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'wire-r4-seq-3'`).Scan(&recreatedSeq); err != nil || recreatedSeq != seq3WM {
+		t.Fatalf("recreated alias after_seq = (%d, %v), want %d", recreatedSeq, err, seq3WM)
+	}
+	// Older wire-r4-seq-1 (< seq3WM) must NOT retire wire-r4-seq-3 or record stub evidence against canon-r4-seq.
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-r4-seq", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 16_000, SourcePlatform: "sms",
+	}, "wire-r4-seq-1", true); err != nil || h {
+		t.Fatalf("older wire-r4-seq-1 stub after alias recreation = (%v, %v), want (false, nil)", h, err)
+	}
+	// Simultaneous wire-r4-seq-4 (== seq3WM) records wire-only evidence without mutating canon-r4-seq or wire-r4-seq-3.
+	if h, err := store.ReconcileGoogleEmptyStubStatus(&Message{
+		MessageID: "canon-r4-seq", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 16_000, SourcePlatform: "sms",
+	}, "wire-r4-seq-4", true); err != nil || !h {
+		t.Fatalf("simultaneous wire-r4-seq-4 stub = (%v, %v), want (true, nil)", h, err)
+	}
+	if kSimul, _ := store.GetOutgoingSendKey("k_r4_seq_simul"); kSimul == nil || kSimul.DeliveryStatus != OutgoingSendDeliveryFailed || kSimul.MessageID != "" {
+		t.Fatalf("k_r4_seq_simul = %+v, want wire-only failed", kSimul)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-seq", ConversationID: "c-r4", Body: "seq owner", IsFromMe: true,
+		Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 16_000, SourcePlatform: "sms",
+	}, "wire-r4-seq-1", true); err != nil {
+		t.Fatal(err)
+	}
+	var seqOwner string
+	if err := store.db.QueryRow(selectTmpAliasByEchoedIDSQL, "canon-r4-seq").Scan(&seqOwner, new(string), new(int64)); err != nil || seqOwner != "wire-r4-seq-3" {
+		t.Fatalf("canon-r4-seq owner = (%q, %v), want wire-r4-seq-3", seqOwner, err)
+	}
+
+	// 4. P2: V2 expected_remote_id protection when canon_X already held an unowned/phone message
+	// across projection, reprojection, contentless Frame 1, and startup repair.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "canon-r4-v2-phone", ConversationID: "c-r4", Body: "phone originated", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 20_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v2PhonePH := GoogleV2PlaceholderID("v2-req-phone")
+	proj1, err := store.ProjectGoogleV2OutgoingMessage(&Message{
+		MessageID: v2PhonePH, ConversationID: "c-r4", Body: "intended v2 msg", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 20_500, SourcePlatform: "sms",
+	}, "v2-req-phone", "canon-r4-v2-phone")
+	if err != nil || proj1.ResolvedID != v2PhonePH {
+		t.Fatalf("ProjectGoogleV2OutgoingMessage initial on uncorroborated canon = (%+v, %v), want ResolvedID=%q", proj1, err, v2PhonePH)
+	}
+	proj2, err := store.ProjectGoogleV2OutgoingMessage(&Message{
+		MessageID: v2PhonePH, ConversationID: "c-r4", Body: "intended v2 msg", IsFromMe: true,
+		Status: "OUTGOING_SENDING", TimestampMS: 20_500, SourcePlatform: "sms",
+	}, "v2-req-phone", "canon-r4-v2-phone")
+	if err != nil || proj2.ResolvedID != v2PhonePH {
+		t.Fatalf("ProjectGoogleV2OutgoingMessage reprojection = (%+v, %v), want ResolvedID=%q", proj2, err, v2PhonePH)
+	}
+	// Simulate pre-existing expected_remote_id pointing at unrelated canon-r4-v2-phone.
+	if _, err := store.db.Exec(`UPDATE outgoing_tmp_aliases SET expected_remote_id = 'canon-r4-v2-phone' WHERE wire_tmp_id = 'v2-req-phone'`); err != nil {
+		t.Fatal(err)
+	}
+	planUncorrob, err := store.PlanTmpPlaceholderRepair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range planUncorrob {
+		if item.PlaceholderID == v2PhonePH {
+			t.Fatalf("PlanTmpPlaceholderRepair planned uncorroborated V2 placeholder: %+v", item)
+		}
+	}
+	if repaired, err := store.RepairOrphanTmpMessages(); err != nil || repaired != 0 {
+		t.Fatalf("RepairOrphanTmpMessages deleted uncorroborated V2 placeholder: (%d, %v)", repaired, err)
+	}
+	if ph, _ := store.GetMessageByID(v2PhonePH); ph == nil {
+		t.Fatalf("V2 placeholder %q was deleted by RepairOrphanTmpMessages", v2PhonePH)
+	}
+	// Contentless Frame 1 arriving on existing canon-r4-v2-phone must NOT match and MUST clear expected_remote_id.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r4-v2-phone", ConversationID: "c-r4", Body: "", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 20_600, SourcePlatform: "sms",
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+	var expRem string
+	if err := store.db.QueryRow(`SELECT expected_remote_id FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'v2-req-phone'`).Scan(&expRem); err != nil || expRem != "" {
+		t.Fatalf("expected_remote_id after contentless Frame 1 = (%q, %v), want empty", expRem, err)
+	}
+	if ph, _ := store.GetMessageByID(v2PhonePH); ph == nil {
+		t.Fatalf("V2 placeholder %q was deleted after contentless Frame 1", v2PhonePH)
+	}
+}
