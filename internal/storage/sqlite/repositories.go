@@ -747,7 +747,10 @@ const conversationColumns = `
 	created_at_ms,
 	updated_at_ms`
 
-const upsertConversationSQL = `
+// conversationUpsertBaseSQL inserts a conversation or, on a natural-key
+// conflict, updates the row's columns other than metadata_json, which each
+// statement below handles in its own way.
+const conversationUpsertBaseSQL = `
 		INSERT INTO conversations (
 			conversation_id,
 			account_id,
@@ -771,9 +774,15 @@ const upsertConversationSQL = `
 			is_favorite = excluded.is_favorite,
 			archived_at_ms = excluded.archived_at_ms,
 			last_message_at_ms = excluded.last_message_at_ms,
-			metadata_json = excluded.metadata_json,
-			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
+			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)`
+
+const upsertConversationSQL = conversationUpsertBaseSQL + `,
+			metadata_json = excluded.metadata_json
 	`
+
+// upsertOwnedConversationSQL keeps the stored metadata_json on update.
+const upsertOwnedConversationSQL = conversationUpsertBaseSQL + `
+		WHERE conversations.conversation_id = excluded.conversation_id`
 
 // UpsertConversation inserts a conversation or updates the row with the same
 // account and remote conversation ID. A natural-key conflict retains the
@@ -792,11 +801,14 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 // ErrConversationIdentityConflict; UpsertConversation would instead rewrite
 // that row's title, kind, archive state, notification mode, favorite flag,
 // and recency in place.
+//
+// An update keeps the row's metadata_json; the given MetadataJSON is written
+// only on insert. The caller owns the conversation ID, not the metadata other
+// writers keep on the row: ingest records roster_incomplete there, and the
+// legacy mirror (the only caller) refreshing a thread for a send or mark-read
+// must not erase it.
 func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
-	affected, err := s.execConversationUpsert(
-		upsertConversationSQL+"WHERE conversations.conversation_id = excluded.conversation_id",
-		conversation,
-	)
+	affected, err := s.execConversationUpsert(upsertOwnedConversationSQL, conversation)
 	if err != nil {
 		return err
 	}
@@ -1042,6 +1054,25 @@ func (s *Store) ReplaceConversationParticipants(
 	conversationID string,
 	participants []ConversationParticipant,
 ) error {
+	return s.replaceConversationParticipants(conversationID, participants, false)
+}
+
+// ReplaceCompleteConversationParticipants is ReplaceConversationParticipants
+// for a roster known to be complete: the same transaction removes the
+// conversation's roster_incomplete marker, so the marker never comes off while
+// the partial roster it describes is still stored.
+func (s *Store) ReplaceCompleteConversationParticipants(
+	conversationID string,
+	participants []ConversationParticipant,
+) error {
+	return s.replaceConversationParticipants(conversationID, participants, true)
+}
+
+func (s *Store) replaceConversationParticipants(
+	conversationID string,
+	participants []ConversationParticipant,
+	rosterComplete bool,
+) error {
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1049,12 +1080,12 @@ func (s *Store) ReplaceConversationParticipants(
 	}
 	defer tx.Rollback()
 
-	var conversationAccountID string
+	var conversationAccountID, metadataJSON string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT account_id FROM conversations WHERE conversation_id = ?`,
+		`SELECT account_id, metadata_json FROM conversations WHERE conversation_id = ?`,
 		conversationID,
-	).Scan(&conversationAccountID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&conversationAccountID, &metadataJSON); errors.Is(err, sql.ErrNoRows) {
 		return notFound("conversation", conversationID)
 	} else if err != nil {
 		return fmt.Errorf("replace participants for conversation %q: read account: %w", conversationID, err)
@@ -1152,6 +1183,19 @@ func (s *Store) ReplaceConversationParticipants(
 				i,
 				err,
 			)
+		}
+	}
+
+	if rosterComplete {
+		if cleared := SetConversationRosterIncomplete(metadataJSON, false); cleared != metadataJSON {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE conversations SET metadata_json = ? WHERE conversation_id = ?`,
+				cleared,
+				conversationID,
+			); err != nil {
+				return fmt.Errorf("replace participants for conversation %q: clear roster_incomplete: %w", conversationID, err)
+			}
 		}
 	}
 

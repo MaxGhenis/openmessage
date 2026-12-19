@@ -123,6 +123,56 @@ func TestMirrorConversationCreatesPerAccountDevicesAndCursors(t *testing.T) {
 	}
 }
 
+// With v2 send and ingest on in legacy-primary mode, ingest refreshes the row
+// the mirror created: an incomplete group snapshot writes roster_incomplete
+// there and keeps its partial roster. A later send or mark-read mirrors the
+// thread again. That must keep the marker (and any other metadata), or a
+// complete subset snapshot on another wire could claim the row (#211 round 3,
+// P2-4).
+func TestMirrorKeepsMetadataIngestWrote(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "4242", "sms", true)
+	if _, _, err := MirrorConversation(legacy, v2, "4242"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	row, err := v2.GetConversation("4242")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	row.MetadataJSON = sqlite.SetConversationRosterIncomplete(`{"other":"kept"}`, true)
+	if err := v2.UpsertConversation(row); err != nil {
+		t.Fatalf("UpsertConversation(ingest's marker): %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: "4242",
+		Name:           "Renamed in legacy",
+		IsGroup:        true,
+		Participants:   `[]`,
+		LastMessageTS:  1_900_000_000_000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(): %v", err)
+	}
+
+	if err := MirrorReadCursor(context.Background(), legacy, v2, "4242", 1_910_000_000_000); err != nil {
+		t.Fatalf("MirrorReadCursor(): %v", err)
+	}
+	if _, _, err := MirrorConversation(legacy, v2, "4242"); err != nil {
+		t.Fatalf("MirrorConversation() again: %v", err)
+	}
+	got, err := v2.GetConversation("4242")
+	if err != nil {
+		t.Fatalf("GetConversation() after mirroring: %v", err)
+	}
+	if !sqlite.ConversationRosterIncomplete(got.MetadataJSON) || got.MetadataJSON != row.MetadataJSON {
+		t.Fatalf("metadata after mirroring = %q, want ingest's %q kept", got.MetadataJSON, row.MetadataJSON)
+	}
+	if got.Title != "Renamed in legacy" || got.Kind != sqlite.ConversationKindGroup {
+		t.Fatalf("mirrored row = %s %q, want the legacy columns refreshed (group \"Renamed in legacy\")", got.Kind, got.Title)
+	}
+}
+
 func TestMirrorReplyTargetDerivesRemoteIDsAndTypedErrors(t *testing.T) {
 	tests := []struct {
 		name           string
