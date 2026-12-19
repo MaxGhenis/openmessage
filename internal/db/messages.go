@@ -689,8 +689,9 @@ func (s *Store) RecordConfirmedSend(m *Message) error {
 }
 
 // RecordConfirmedSendPreservingConversation atomically records a confirmed send
-// without moving an already-stored message out of its current conversation. It
-// returns the conversation_id the row ended up stored under.
+// without moving an already-stored message out of its current conversation or
+// overwriting an unrelated conversation's content on a cross-conversation ID
+// conflict. It returns the conversation_id the row is stored under.
 func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -703,8 +704,10 @@ func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, e
 	err = tx.QueryRow(`SELECT conversation_id, timestamp_ms, status FROM messages
 		WHERE message_id = ?`, m.MessageID).Scan(&existingConvID, &existingTS, &existingStatus)
 	if err == nil {
-		if strings.TrimSpace(existingConvID) != "" {
-			send.ConversationID = existingConvID
+		if strings.TrimSpace(existingConvID) != "" && existingConvID != m.ConversationID {
+			// A different conversation already owns this message ID: leave its
+			// stored row and content completely untouched.
+			return existingConvID, nil
 		}
 		if existingTS > 0 && existingStatus != "" {
 			send.TimestampMS = existingTS

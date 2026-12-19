@@ -1125,21 +1125,21 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 	}); err != nil {
 		t.Fatalf("UpsertConversation(group): %v", err)
 	}
-	for _, peer := range []struct{ id, phone, name string }{
-		{"proj-grp-alice", "+15550001111", "Alice"},
-		{"proj-grp-carol", "+15550003333", "Carol"},
-	} {
-		if err := v2.UpsertIdentity(sqlite.Identity{
-			IdentityID: peer.id, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
-			CanonicalValue: peer.phone, RawValue: peer.phone, DisplayName: peer.name,
-			MetadataJSON: "{}", CreatedAtMS: clock.now.UnixMilli(), UpdatedAtMS: clock.now.UnixMilli(),
-		}); err != nil {
-			t.Fatalf("UpsertIdentity(%s): %v", peer.name, err)
-		}
+	aliceIdentity, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+	}
+	const carolID = "proj-grp-carol"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: carolID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol",
+		MetadataJSON: "{}", CreatedAtMS: clock.now.UnixMilli(), UpdatedAtMS: clock.now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Carol): %v", err)
 	}
 	if err := v2.ReplaceConversationParticipants(grpV2ID, []sqlite.ConversationParticipant{
-		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: "proj-grp-alice", Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
-		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: "proj-grp-carol", Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: aliceIdentity.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
 	}); err != nil {
 		t.Fatalf("ReplaceConversationParticipants(group): %v", err)
 	}
@@ -1198,5 +1198,124 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 	landed, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-temp-empty-roster"))
 	if err != nil || landed == nil || landed.ConversationID != gmLegacyID {
 		t.Fatalf("after roster restored, projected placeholder = %+v, %v; want in %q", landed, err, gmLegacyID)
+	}
+
+	// 3. Missing legacy conversation on a derived Google thread also defers cleanly
+	// instead of writing an orphaned placeholder under the v2 hash.
+	const missingLegacyID = "google-legacy-restored-later"
+	missingV2ID := v2keys.DeriveID("conversation", googleAccountID, missingLegacyID)
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: missingV2ID, AccountID: googleAccountID, RemoteConversationID: missingLegacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice Restored",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: clock.now.UnixMilli(), UpdatedAtMS: clock.now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertConversation(missingLegacy): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(missingV2ID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: missingV2ID, IdentityID: aliceIdentity.IdentityID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(missingLegacy): %v", err)
+	}
+	clock.now = clock.now.Add(2 * time.Second)
+	missingConfirmedMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-missing-legacy-conv", AccountID: googleAccountID, ConversationID: missingV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-missing-legacy-conv",
+		RequestID: "req-missing-legacy-conv", RemoteID: "gm-missing-legacy-canon", Body: "waits for legacy conv",
+	})
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("projectConfirmedSince(missing legacy conv) error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if row, _ := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-missing-legacy-conv")); row != nil {
+		t.Fatalf("orphaned placeholder written under v2 hash while legacy conv missing: %+v", row)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: missingLegacyID, Name: "Alice Restored",
+		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS: missingConfirmedMS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(restored conv): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(after legacy conv restored): %v", err)
+	}
+	restored, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-missing-legacy-conv"))
+	if err != nil || restored == nil || restored.ConversationID != missingLegacyID {
+		t.Fatalf("after legacy conv restored, placeholder = %+v, %v; want in %q", restored, err, missingLegacyID)
+	}
+
+	// 4. Startup repair (>24h old bare placeholder) that fails on empty roster is
+	// retried by Projector.Run once the roster returns.
+	const oldReqID = "req-48h-startup-retry"
+	oldClock := &projectorTestClock{now: clock.now.Add(-48 * time.Hour)}
+	oldOutbox := newProjectorTestOutbox(t, v2, oldClock)
+	enqueueConfirmedProjectorMessage(t, v2, oldOutbox, oldClock, projectorMessageSeed{
+		OutboxID: "outbox-48h-startup-retry", AccountID: googleAccountID, ConversationID: gmV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-48h-startup-retry",
+		RequestID: oldReqID, RemoteID: "gm-48h-startup-canon", Body: "48h bare row",
+	})
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: oldReqID, ConversationID: gmLegacyID, Body: "48h bare row",
+		IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: oldClock.now.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed 48h bare placeholder: %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: gmLegacyID, Name: "Migrated sms", Participants: `[]`,
+		LastMessageTS: confirmedMS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("clear legacy roster before Run: %v", err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {TextSend: true}}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	runProj := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Service: service,
+		Logger: zerolog.Nop(), Now: clock.Now,
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- runProj.Run(runCtx) }()
+
+	// Wait briefly for startup repair to run while roster is empty, then restore
+	// Alice's roster and trigger a service change via a no-op send to wake Run.
+	time.Sleep(50 * time.Millisecond)
+	if stillBare, _ := legacy.GetMessageByID(oldReqID); stillBare == nil {
+		cancelRun()
+		<-runDone
+		t.Fatal("48h bare row repaired prematurely while roster was empty")
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: gmLegacyID, Name: "Migrated sms",
+		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS: confirmedMS, SourcePlatform: "sms",
+	}); err != nil {
+		cancelRun()
+		<-runDone
+		t.Fatalf("restore legacy roster for Run retry: %v", err)
+	}
+	// Trigger service.Changes() so Projector.Run wakes immediately instead of waiting 5s.
+	if _, err := SubmitText(context.Background(), Deps{
+		Legacy: legacy, V2: v2, Service: service, Registry: registry,
+	}, TextInput{
+		ConversationID: gmLegacyID, Body: "wake projector", IdempotencyKey: "wake-startup-repair-retry",
+	}); err != nil {
+		cancelRun()
+		<-runDone
+		t.Fatalf("SubmitText(wake): %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	repaired := false
+	for time.Now().Before(deadline) {
+		if upgraded, _ := legacy.GetMessageByID(db.GoogleV2PlaceholderID(oldReqID)); upgraded != nil && upgraded.ConversationID == gmLegacyID {
+			repaired = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancelRun()
+	<-runDone
+	if !repaired {
+		t.Fatal("48h bare placeholder was not repaired by Projector.Run after roster returned")
 	}
 }

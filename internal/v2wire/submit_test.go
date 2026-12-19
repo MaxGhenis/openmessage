@@ -454,11 +454,10 @@ func (r scriptedDispatchRegistry) Snapshot(accountID string) (bridge.Snapshot, b
 		return bridge.Snapshot{}, false
 	}
 	return bridge.Snapshot{
-		AccountID:    accountID,
-		Platform:     r.adapter.Platform(),
-		State:        bridge.StateConnected,
-		Generation:   1,
-		Capabilities: r.caps,
+		AccountID:  accountID,
+		Platform:   r.adapter.Platform(),
+		State:      bridge.StateOnline,
+		Generation: 1,
 	}, true
 }
 
@@ -567,5 +566,204 @@ func TestAdoptedGoogleQueuedTextAndMediaRefuseDispatchWhenRosterClearedOrReplace
 				}
 			}
 		})
+	}
+}
+
+type hookReader struct {
+	data   *bytes.Reader
+	onRead func()
+	fired  bool
+}
+
+func (r *hookReader) Read(p []byte) (int, error) {
+	if !r.fired && r.onRead != nil {
+		r.fired = true
+		r.onRead()
+	}
+	return r.data.Read(p)
+}
+
+func TestSubmitMediaRejectsRosterSwapDuringBlobUpload(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {MediaSend: true},
+	}}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	reader := &hookReader{
+		data: bytes.NewReader([]byte("media payload bytes")),
+		onRead: func() {
+			// Simulate Alice -> empty -> Bob while blobs.Put is streaming.
+			if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+				t.Errorf("clear participants during upload: %v", err)
+				return
+			}
+			const bobID = "identity-bob-mid-upload"
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+				MetadataJSON: "{}", CreatedAtMS: 1_900_000_040_000, UpdatedAtMS: 1_900_000_040_000,
+			}); err != nil {
+				t.Errorf("upsert bob during upload: %v", err)
+				return
+			}
+			if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+				AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+				Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+			}}); err != nil {
+				t.Errorf("replace with bob during upload: %v", err)
+			}
+		},
+	}
+
+	_, err = SubmitMedia(context.Background(), deps, MediaInput{
+		ConversationID: legacyID,
+		Content:        reader,
+		Filename:       "mid-swap.jpg",
+		MIME:           "image/jpeg",
+		IdempotencyKey: "media-mid-upload-swap",
+	})
+	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SubmitMedia(roster swap during upload) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending outbox items after mid-upload roster swap = %+v, %v; want 0", pending, err)
+	}
+}
+
+type hookTextSender struct {
+	calls int
+	send  func(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error)
+}
+
+func (s *hookTextSender) SendText(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+	s.calls++
+	return s.send(ctx, req)
+}
+
+type hookDispatchRegistry struct {
+	accountID string
+	platform  bridge.Platform
+	text      bridge.TextSender
+	caps      bridge.CapabilitySet
+}
+
+func (r hookDispatchRegistry) Capabilities(accountID string) bridge.CapabilitySet {
+	if accountID == r.accountID {
+		return r.caps
+	}
+	return bridge.CapabilitySet{}
+}
+
+func (r hookDispatchRegistry) Snapshot(accountID string) (bridge.Snapshot, bool) {
+	if accountID != r.accountID {
+		return bridge.Snapshot{}, false
+	}
+	return bridge.Snapshot{
+		AccountID:  accountID,
+		Platform:   r.platform,
+		State:      bridge.StateOnline,
+		Generation: 1,
+	}, true
+}
+
+func (r hookDispatchRegistry) Acquire(
+	ctx context.Context,
+	accountID string,
+	cap bridge.Capability,
+) (*bridge.DispatchLease, error) {
+	if accountID != r.accountID {
+		return nil, bridge.ErrCapabilityUnavailable
+	}
+	return &bridge.DispatchLease{
+		AccountID:  accountID,
+		Platform:   r.platform,
+		Generation: 1,
+		Ctx:        ctx,
+		Text:       r.text,
+	}, nil
+}
+
+func TestRetryableNotDispatchedRejectsWhenRosterSwapsDuringInFlightLookup(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+
+	sender := &hookTextSender{
+		send: func(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+			// While the lookup is in flight (transport_called_at_ms already set),
+			// ingest clears the roster and installs Bob, then the lookup fails
+			// transiently with DispatchNotCalled.
+			if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+				t.Errorf("clear participants in flight: %v", err)
+			}
+			const bobID = "identity-bob-inflight"
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+				MetadataJSON: "{}", CreatedAtMS: 1_900_000_050_000, UpdatedAtMS: 1_900_000_050_000,
+			}); err != nil {
+				t.Errorf("upsert bob in flight: %v", err)
+			}
+			if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+				AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+				Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+			}}); err != nil {
+				t.Errorf("install bob in flight: %v", err)
+			}
+			return bridge.SendResult{}, bridge.OpError{
+				Class:     bridge.FailureTransient,
+				Operation: "send_text",
+				Dispatch:  bridge.DispatchNotCalled,
+				RetryAt:   time.Now().Add(-time.Second),
+				Cause:     errors.New("temporary lookup timeout"),
+			}
+		},
+	}
+	registry := hookDispatchRegistry{
+		accountID: googleAccountID,
+		platform:  bridge.PlatformGoogle,
+		text:      sender,
+		caps:      bridge.CapabilitySet{TextSend: true},
+	}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID,
+		Body:           "must not retry to Bob",
+		IdempotencyKey: "inflight-lookup-swap-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(1): %v", err)
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil {
+		t.Fatalf("service.Get(): %v", err)
+	}
+	if delivery.State != messaging.OutboxRejected || delivery.ErrorCode != "google_roster_changed" {
+		t.Fatalf("delivery after in-flight swap = %+v, want rejected/google_roster_changed", delivery)
+	}
+	// A second dispatch pass must not retry against Bob.
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(2): %v", err)
+	}
+	if sender.calls != 1 {
+		t.Fatalf("transport calls = %d, want 1 (no retry to Bob)", sender.calls)
 	}
 }

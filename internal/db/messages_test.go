@@ -1522,16 +1522,16 @@ func TestRecordConfirmedSendPreservingConversationKeepsStoredConversation(t *tes
 		t.Fatalf("storedConvID = %q, want c2", storedConvID)
 	}
 	got, err := store.GetMessageByID("whatsapp:existing-1")
-	if err != nil || got == nil || got.ConversationID != "c2" || got.TimestampMS != 900 || got.Status != "read" {
-		t.Fatalf("message = %+v, %v; want preserved in c2 at 900/read", got, err)
+	if err != nil || got == nil || got.ConversationID != "c2" || got.TimestampMS != 900 || got.Status != "read" || got.Body != "stored" {
+		t.Fatalf("message = %+v, %v; want untouched in c2 at 900/read with body 'stored'", got, err)
 	}
 	c1, err := store.GetConversation("c1")
 	if err != nil || c1.LastMessageTS != 100 {
 		t.Fatalf("c1 = %+v, %v; want untouched LastMessageTS=100", c1, err)
 	}
 	c2, err := store.GetConversation("c2")
-	if err != nil || c2.LastMessageTS != 900 {
-		t.Fatalf("c2 = %+v, %v; want LastMessageTS=900", c2, err)
+	if err != nil || c2.LastMessageTS != 100 {
+		t.Fatalf("c2 = %+v, %v; want untouched LastMessageTS=100", c2, err)
 	}
 }
 

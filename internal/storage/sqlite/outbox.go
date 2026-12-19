@@ -65,6 +65,7 @@ type NewOutboxItem struct {
 	TransportRequestID           string
 	SendAgainOfOutboxID          string
 	ExpectedRemoteConversationID string
+	ExpectedPeerIdentityIDs      []string
 	ScheduledFor                 time.Time
 	ScheduledForMS               int64
 }
@@ -598,6 +599,33 @@ func (r *OutboxRepository) enqueue(
 			}
 			if bindErr != nil {
 				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
+			}
+		}
+		if len(item.ExpectedPeerIdentityIDs) > 0 {
+			currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
+			if peerErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
+			}
+			expectedPeers := make(map[string]struct{}, len(item.ExpectedPeerIdentityIDs))
+			for _, id := range item.ExpectedPeerIdentityIDs {
+				expectedPeers[id] = struct{}{}
+			}
+			mismatch := len(currentPeers) != len(expectedPeers)
+			if !mismatch {
+				for id := range expectedPeers {
+					if _, ok := currentPeers[id]; !ok {
+						mismatch = true
+						break
+					}
+				}
+			}
+			if mismatch {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q peer roster changed before enqueue: %w",
+					item.OutboxID,
+					item.ConversationID,
+					ErrConversationIdentityConflict,
+				)
 			}
 		}
 		row, err = scanOutboxItem(tx.QueryRowContext(ctx, `
@@ -1874,6 +1902,129 @@ func (r *OutboxRepository) MarkCalledNotDispatched(
 	retryAt time.Time,
 ) error {
 	return r.markNotDispatched(ctx, outboxID, leaseToken, class, code, detail, retryAt, true)
+}
+
+// MarkCalledNotDispatchedForPeers atomically verifies that the conversation's
+// active peer roster still matches expectedPeerIDs before releasing a
+// called-but-undispatched Google intent for retry. If the roster was cleared
+// or replaced incompatibly while the transport lookup was in flight, it
+// terminally rejects the intent instead of retrying against a new recipient.
+func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
+	ctx context.Context,
+	outboxID, leaseToken, class, code, detail string,
+	retryAt time.Time,
+	expectedPeerIDs []string,
+) error {
+	if len(expectedPeerIDs) == 0 {
+		return r.MarkCalledNotDispatched(ctx, outboxID, leaseToken, class, code, detail, retryAt)
+	}
+	retryAtMS := retryAt.UnixMilli()
+	if retryAtMS <= 0 {
+		return fmt.Errorf("mark outbox item %q not dispatched: retry time is not positive", outboxID)
+	}
+	nowMS, err := r.nowMS("mark outbox item not dispatched")
+	if err != nil {
+		return err
+	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+
+	var accountID, conversationID string
+	var kind ConversationKind
+	if err := tx.QueryRowContext(ctx, `
+		SELECT o.account_id, o.conversation_id, COALESCE(c.kind, 'direct')
+		FROM outbox o
+		LEFT JOIN conversations c
+		  ON c.account_id = o.account_id AND c.conversation_id = o.conversation_id
+		WHERE o.outbox_id = ?
+		  AND o.state = 'dispatching'
+		  AND o.lease_token = ?
+		  AND o.transport_called_at_ms IS NOT NULL
+	`, outboxID, leaseToken).Scan(&accountID, &conversationID, &kind); errors.Is(err, sql.ErrNoRows) {
+		var exists bool
+		if qerr := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM outbox WHERE outbox_id = ?)
+		`, outboxID).Scan(&exists); qerr != nil {
+			return fmt.Errorf("mark called not dispatched outbox item %q: inspect lost lease: %w", outboxID, qerr)
+		}
+		if !exists {
+			return notFound("outbox item", outboxID)
+		}
+		return fmt.Errorf("mark called not dispatched outbox item %q: %w", outboxID, ErrLeaseLost)
+	} else if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: read conversation: %w", outboxID, err)
+	}
+
+	currentPeers, err := activePeerIdentityIDsTx(ctx, tx, accountID, conversationID)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: read peers: %w", outboxID, err)
+	}
+	expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
+	for _, id := range expectedPeerIDs {
+		expectedPeers[id] = struct{}{}
+	}
+	if googleRosterInvalidatesPendingSends(kind, expectedPeers, currentPeers) {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET state = 'rejected',
+				error_class = 'recipient_mismatch',
+				error_code = 'google_roster_changed',
+				error_detail = 'google conversation peer roster cleared or replaced during retryable transport attempt',
+				next_attempt_at_ms = NULL,
+				lease_owner = NULL,
+				lease_token = NULL,
+				lease_expires_at_ms = NULL,
+				transport_called_at_ms = NULL,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+			  AND state = 'dispatching'
+			  AND lease_token = ?
+			  AND transport_called_at_ms IS NOT NULL
+		`, nowMS, outboxID, leaseToken)
+		if err != nil {
+			return fmt.Errorf("reject outbox item %q after roster change: %w", outboxID, err)
+		}
+		if err := r.requireLeaseMutationWithQueryer(ctx, tx, "mark called not dispatched", outboxID, result); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'not_dispatched',
+			error_class = ?,
+			error_code = ?,
+			error_detail = ?,
+			next_attempt_at_ms = ?,
+			lease_owner = NULL,
+			lease_token = NULL,
+			lease_expires_at_ms = NULL,
+			transport_called_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND state = 'dispatching'
+		  AND lease_token = ?
+		  AND transport_called_at_ms IS NOT NULL
+	`,
+		nullableOutboxText(class),
+		nullableOutboxText(code),
+		nullableOutboxText(detail),
+		retryAtMS,
+		nowMS,
+		outboxID,
+		leaseToken,
+	)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: %w", outboxID, err)
+	}
+	if err := r.requireLeaseMutationWithQueryer(ctx, tx, "mark called not dispatched", outboxID, result); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *OutboxRepository) markNotDispatched(

@@ -91,10 +91,12 @@ func (p *Projector) Run(ctx context.Context) error {
 	if now == nil {
 		now = time.Now
 	}
+	pendingStartupRepair := false
 	if err := p.RepairLegacyBareProjections(ctx); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		pendingStartupRepair = true
 		p.Logger.Warn().Err(err).Msg("V2 legacy bare projection startup repair had errors")
 	}
 	cursor := newProjectorCursor(now().Add(-projectorReplayWindow).UnixMilli())
@@ -105,6 +107,16 @@ func (p *Projector) Run(ctx context.Context) error {
 		// Capture the broadcast channel before scanning so a change concurrent
 		// with the query remains observable after the scan finishes.
 		changes := p.Service.Changes()
+		if pendingStartupRepair {
+			if err := p.RepairLegacyBareProjections(ctx); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				p.Logger.Warn().Err(err).Msg("V2 legacy bare projection startup repair retry had errors")
+			} else {
+				pendingStartupRepair = false
+			}
+		}
 		if err := p.projectConfirmedSince(ctx, &cursor); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -160,12 +172,15 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 		}
 		return resolved, true, nil
 	}
-	// Do not project a displaced or rebound Google conversation whose remote ID
-	// no longer matches its derived primary key: projecting could land in
-	// another person's legacy thread or orphan a row under the v2 hash.
-	if conv.AccountID == googleAccountID &&
-		conv.ConversationID != conv.RemoteConversationID &&
-		conv.ConversationID != v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
+	// For derived Google conversations whose legacy conversation is currently
+	// absent, defer projection instead of writing under the v2 hash. For
+	// displaced or rebound Google conversations whose remote ID no longer
+	// matches the derived key, skip permanently so sends never land in another
+	// person's thread.
+	if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
+		if conv.ConversationID == v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
+			return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
+		}
 		return "", false, nil
 	}
 	return v2ConversationID, true, nil

@@ -322,7 +322,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 
-	conversationRef, err := s.conversationRef(conversation)
+	conversationRef, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -341,6 +341,10 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			"google_missing_peer_roster",
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
+	}
+	var googlePeerIDs []string
+	if dispatchLease.Platform == bridge.PlatformGoogle {
+		googlePeerIDs = peerIDs
 	}
 
 	if handled, err := s.markTransportCalledForConversation(
@@ -369,7 +373,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, textOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, textOperation, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -505,7 +509,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 
-	conversationRef, err := s.conversationRef(conversation)
+	conversationRef, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -524,6 +528,10 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			"google_missing_peer_roster",
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
+	}
+	var googlePeerIDs []string
+	if dispatchLease.Platform == bridge.PlatformGoogle {
+		googlePeerIDs = peerIDs
 	}
 
 	attachment, err := s.outbox.GetOutboxAttachment(ctx, item.OutboxID)
@@ -608,7 +616,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	// Runs once the outcome below is recorded, whichever it is.
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -784,7 +792,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		)
 	}
 
-	conversationRef, err := s.conversationRef(conversation)
+	conversationRef, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -803,6 +811,10 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			"google_missing_peer_roster",
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
+	}
+	var googlePeerIDs []string
+	if dispatchLease.Platform == bridge.PlatformGoogle {
+		googlePeerIDs = peerIDs
 	}
 
 	if handled, err := s.markTransportCalledForConversation(
@@ -832,7 +844,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, reactionOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, reactionOperation, googlePeerIDs)
 	}
 	// The transport accepted the reaction. Confirming also records it in the
 	// read model as this account's own, in one transaction. The adapters store
@@ -986,7 +998,7 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, readOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, readOperation, nil)
 	}
 	if err := s.outbox.ConfirmWithoutResult(
 		mutationCtx,
@@ -1327,6 +1339,7 @@ func (s *MessageService) recordSendError(
 	item sqlite.OutboxItem,
 	sendErr error,
 	defaultCode string,
+	expectedPeerIDs []string,
 ) error {
 	opErr, classified := asOpError(sendErr)
 	class := "unknown"
@@ -1365,15 +1378,30 @@ func (s *MessageService) recordSendError(
 		}
 
 		if retryableFailure(opErr.Class) && opErr.Dispatch == bridge.DispatchNotCalled {
-			if err := s.outbox.MarkCalledNotDispatched(
-				ctx,
-				item.OutboxID,
-				*item.LeaseToken,
-				class,
-				code,
-				sendErr.Error(),
-				retryAt,
-			); err != nil {
+			var err error
+			if len(expectedPeerIDs) > 0 {
+				err = s.outbox.MarkCalledNotDispatchedForPeers(
+					ctx,
+					item.OutboxID,
+					*item.LeaseToken,
+					class,
+					code,
+					sendErr.Error(),
+					retryAt,
+					expectedPeerIDs,
+				)
+			} else {
+				err = s.outbox.MarkCalledNotDispatched(
+					ctx,
+					item.OutboxID,
+					*item.LeaseToken,
+					class,
+					code,
+					sendErr.Error(),
+					retryAt,
+				)
+			}
+			if err != nil {
 				return fmt.Errorf(
 					"mark called outbox item %q not dispatched: %w",
 					item.OutboxID,
@@ -1414,21 +1442,25 @@ func (s *MessageService) markSendUncertain(
 // remote ID, kind and roster, plus this account's own identities, so an
 // adapter that looks the remote conversation up first can refuse one that now
 // names other people.
-func (s *MessageService) conversationRef(conversation sqlite.Conversation) (bridge.ConversationRef, error) {
+func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversation) (bridge.ConversationRef, []string, error) {
 	peers, err := s.roster.ListConversationPeerIdentities(conversation.AccountID, conversation.ConversationID)
 	if err != nil {
-		return bridge.ConversationRef{}, err
+		return bridge.ConversationRef{}, nil, err
 	}
 	self, err := s.roster.ListSelfIdentities(conversation.AccountID)
 	if err != nil {
-		return bridge.ConversationRef{}, err
+		return bridge.ConversationRef{}, nil, err
+	}
+	peerIDs := make([]string, 0, len(peers))
+	for _, peer := range peers {
+		peerIDs = append(peerIDs, peer.IdentityID)
 	}
 	return bridge.ConversationRef{
 		RemoteID: conversation.RemoteConversationID,
 		Kind:     string(conversation.Kind),
 		Peers:    identityKeyRefs(peers),
 		Self:     identityKeyRefs(self),
-	}, nil
+	}, peerIDs, nil
 }
 
 // missingDerivedGooglePeerRoster guards derived/adopted Google conversations

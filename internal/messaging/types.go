@@ -65,6 +65,7 @@ type CommonCommand struct {
 	AccountID                    string
 	ConversationID               string
 	ExpectedRemoteConversationID string
+	ExpectedPeerIdentityIDs      []string
 	IdempotencyKey               string
 	NotBefore                    time.Time // zero means now
 }
