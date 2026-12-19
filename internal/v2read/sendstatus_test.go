@@ -142,8 +142,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		t.Fatalf("MarkStoreFailed(): %v", err)
 	}
 	sfMsg := statusFor(t, "storefailed-msg")
-	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS || sfMsg.IdempotencyKey == "" {
-		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d non-empty IdempotencyKey", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
+	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS || sfMsg.IdempotencyKey != "key-storefailed-msg" {
+		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d IdempotencyKey=key-storefailed-msg", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
 	}
 
 	// rejected → failed
@@ -177,8 +177,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if err := outbox.MarkUncertain(ctx, "outbox-uncertain-msg", *ul.LeaseToken, "transient", "timeout", "unknown"); err != nil {
 		t.Fatalf("MarkUncertain(): %v", err)
 	}
-	if got := statusFor(t, "uncertain-msg"); got.Status != db.OutgoingSendStatusSending || got.IdempotencyKey == "" {
-		t.Fatalf("uncertain DTO = %+v, want Status=sending non-empty IdempotencyKey", got)
+	if got := statusFor(t, "uncertain-msg"); got.Status != db.OutgoingSendStatusSending || got.IdempotencyKey != "key-uncertain-msg" {
+		t.Fatalf("uncertain DTO = %+v, want Status=sending IdempotencyKey=key-uncertain-msg", got)
 	}
 
 	// A received message (no outbox row) carries no status.

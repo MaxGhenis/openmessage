@@ -111,20 +111,30 @@ func TestWorkerSkipsObserveTransportEchoForFailedAndSendingStatus(t *testing.T) 
 	recorder := &i01EchoRecorder{}
 	decoder := i01DecoderFunc(func(
 		_ context.Context,
-		_ bridge.RawIngressRecord,
+		record bridge.RawIngressRecord,
 	) ([]bridge.Event, error) {
-		failed := i01OutgoingMessageEvents("remote-failed", "photo", "req-failed")[0]
-		failed.Message.Status = "OUTGOING_FAILED_GENERIC"
-		sending := i01OutgoingMessageEvents("remote-sending", "photo", "req-sending")[0]
-		sending.Message.Status = "OUTGOING_SENDING"
-		return []bridge.Event{failed, sending}, nil
+		switch string(record.Payload) {
+		case "failed":
+			failed := i01OutgoingMessageEvents("remote-failed", "failed photo", "req-failed")[0]
+			failed.Message.Status = "OUTGOING_FAILED_GENERIC"
+			return []bridge.Event{failed}, nil
+		case "sending":
+			sending := i01OutgoingMessageEvents("remote-sending", "sending photo", "req-sending")[0]
+			sending.Message.Status = "OUTGOING_SENDING"
+			return []bridge.Event{sending}, nil
+		default:
+			return nil, nil
+		}
 	})
 	harness := i01NewHarness(t, decoder, recorder)
 	i01StartWorker(t, harness.worker)
 
-	i01MustAppend(t, harness.sink, i01IngressRecord("status:frame", []byte("status")))
+	i01MustAppend(t, harness.sink, i01IngressRecord("status:failed", []byte("failed")))
+	i01MustAppend(t, harness.sink, i01IngressRecord("status:sending", []byte("sending")))
 	i01WaitFor(t, "failed/sending status projection", func() bool {
-		return harness.counters.Snapshot(i01AccountID).DecodedEvents == 2
+		_, errFailed := i01GetMessage(harness.messages, "remote-failed")
+		_, errSending := i01GetMessage(harness.messages, "remote-sending")
+		return errFailed == nil && errSending == nil
 	})
 	if calls := recorder.snapshot(); len(calls) != 0 {
 		t.Fatalf("ObserveTransportEcho calls = %+v, want 0 for failed/sending statuses", calls)
