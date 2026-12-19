@@ -15856,16 +15856,16 @@ html[data-theme="light"] .theme-icon-moon {
     const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
+    const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
     const captureViewportGeometry = () => {
       const previousScrollTop = $messagesArea.scrollTop;
       const previousScrollHeight = $messagesArea.scrollHeight;
-      const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
       const previousAnchor = older
         ? captureThreadViewportAnchor()
         : (poll && !wasNearBottom && !pendingInitialThreadLoad && !pendingForceBottom)
           ? captureThreadViewportAnchor(null, { preferConfirmed: true })
           : null;
-      return { previousScrollTop, previousScrollHeight, wasNearBottom, previousAnchor };
+      return { previousScrollTop, previousScrollHeight, previousAnchor };
     };
     let viewportGeometry = captureViewportGeometry();
 
@@ -16105,7 +16105,7 @@ html[data-theme="light"] .theme-icon-moon {
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll)
-        || (!older && viewportGeometry.wasNearBottom);
+        || (!older && wasNearBottom);
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
