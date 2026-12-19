@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	moderncsqlite "modernc.org/sqlite"
 )
@@ -1050,14 +1051,29 @@ func (s *Store) ReplaceConversationParticipants(
 	defer tx.Rollback()
 
 	var conversationAccountID string
+	var conversationKind ConversationKind
+	var bridgeKey string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT account_id FROM conversations WHERE conversation_id = ?`,
+		`SELECT c.account_id, c.kind, COALESCE(a.bridge_key, '')
+		 FROM conversations c
+		 JOIN accounts a ON a.account_id = c.account_id
+		 WHERE c.conversation_id = ?`,
 		conversationID,
-	).Scan(&conversationAccountID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&conversationAccountID, &conversationKind, &bridgeKey); errors.Is(err, sql.ErrNoRows) {
 		return notFound("conversation", conversationID)
 	} else if err != nil {
 		return fmt.Errorf("replace participants for conversation %q: read account: %w", conversationID, err)
+	}
+
+	isGoogle := bridgeKey == "google_messages" || bridgeKey == "google"
+	var oldPeers map[string]struct{}
+	if isGoogle {
+		var err error
+		oldPeers, err = activePeerIdentityIDsTx(ctx, tx, conversationAccountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("replace participants for conversation %q: read existing peers: %w", conversationID, err)
+		}
 	}
 
 	if _, err := tx.ExecContext(
@@ -1155,6 +1171,36 @@ func (s *Store) ReplaceConversationParticipants(
 		}
 	}
 
+	if isGoogle && len(oldPeers) > 0 {
+		newPeers, err := activePeerIdentityIDsTx(ctx, tx, conversationAccountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("replace participants for conversation %q: read updated peers: %w", conversationID, err)
+		}
+		if googleRosterInvalidatesPendingSends(conversationKind, oldPeers, newPeers) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE outbox
+				SET state = 'rejected',
+					error_class = 'recipient_mismatch',
+					error_code = 'google_roster_changed',
+					error_detail = 'google conversation peer roster cleared or replaced while send was queued',
+					next_attempt_at_ms = NULL,
+					lease_owner = NULL,
+					lease_token = NULL,
+					lease_expires_at_ms = NULL,
+					transport_called_at_ms = NULL,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE account_id = ? AND conversation_id = ?
+				  AND kind IN ('text', 'media', 'reaction')
+				  AND (
+				      state IN ('queued', 'not_dispatched')
+				      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
+				  )
+			`, time.Now().UnixMilli(), conversationAccountID, conversationID); err != nil {
+				return fmt.Errorf("replace participants for conversation %q: invalidate pending google sends: %w", conversationID, err)
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		if isSQLiteErrorCode(err, sqliteConstraintForeignKeyCode) {
 			return fmt.Errorf(
@@ -1167,6 +1213,63 @@ func (s *Store) ReplaceConversationParticipants(
 		return fmt.Errorf("replace participants for conversation %q: commit: %w", conversationID, err)
 	}
 	return nil
+}
+
+func activePeerIdentityIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID, conversationID string,
+) (map[string]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT p.identity_id
+		FROM conversation_participants p
+		JOIN identities i
+		  ON i.account_id = p.account_id AND i.identity_id = p.identity_id
+		WHERE p.account_id = ? AND p.conversation_id = ?
+		  AND p.is_active = 1 AND i.is_self = 0
+	`, accountID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	peers := map[string]struct{}{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		peers[id] = struct{}{}
+	}
+	return peers, rows.Err()
+}
+
+func googleRosterInvalidatesPendingSends(
+	kind ConversationKind,
+	oldPeers, newPeers map[string]struct{},
+) bool {
+	if len(oldPeers) == 0 {
+		return false
+	}
+	if len(newPeers) == 0 {
+		return true
+	}
+	if kind == ConversationKindGroup {
+		for id := range oldPeers {
+			if _, ok := newPeers[id]; ok {
+				return false
+			}
+		}
+		return true
+	}
+	if len(oldPeers) != len(newPeers) {
+		return true
+	}
+	for id := range oldPeers {
+		if _, ok := newPeers[id]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ListParticipants returns typed participant rows in stable identity ID order.

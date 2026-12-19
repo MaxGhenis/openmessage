@@ -15,6 +15,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
@@ -1100,5 +1101,102 @@ func TestProjectorSkipsAdoptedGoogleSendWhenLegacyParticipantsChanged(t *testing
 	}
 	if len(events.conversationIDs) != 0 {
 		t.Fatalf("published conversationIDs = %v, want none after legacy recipient mismatch", events.conversationIDs)
+	}
+}
+
+func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	clock := &projectorTestClock{now: time.UnixMilli(1_920_000_300_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: clock.Now,
+	}
+
+	// 1. Partially overlapping Google group ({Alice, Carol} vs {Bob, Carol}) is skipped permanently.
+	const grpLegacyID = "google-group-proj-overlap"
+	grpV2ID := v2keys.DeriveID("conversation", googleAccountID, grpLegacyID)
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: grpV2ID, AccountID: googleAccountID, RemoteConversationID: grpLegacyID,
+		Kind: sqlite.ConversationKindGroup, Title: "Alice + Carol",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: clock.now.UnixMilli(), UpdatedAtMS: clock.now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertConversation(group): %v", err)
+	}
+	for _, peer := range []struct{ id, phone, name string }{
+		{"proj-grp-alice", "+15550001111", "Alice"},
+		{"proj-grp-carol", "+15550003333", "Carol"},
+	} {
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: peer.id, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: peer.phone, RawValue: peer.phone, DisplayName: peer.name,
+			MetadataJSON: "{}", CreatedAtMS: clock.now.UnixMilli(), UpdatedAtMS: clock.now.UnixMilli(),
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", peer.name, err)
+		}
+	}
+	if err := v2.ReplaceConversationParticipants(grpV2ID, []sqlite.ConversationParticipant{
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: "proj-grp-alice", Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: "proj-grp-carol", Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(group): %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: grpLegacyID, Name: "Bob + Carol", IsGroup: true,
+		Participants:  `[{"name":"Bob","number":"+15550002222"},{"name":"Carol","number":"+15550003333"}]`,
+		LastMessageTS: clock.now.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(group): %v", err)
+	}
+	grpConfirmedMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-grp-overlap", AccountID: googleAccountID, ConversationID: grpV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-grp-overlap",
+		RequestID: "req-grp-overlap", RemoteID: "gm-grp-overlap-canon", Body: "Alice+Carol private msg",
+	})
+	cursor := newProjectorCursor(grpConfirmedMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(overlapping group): %v", err)
+	}
+	if rows, err := legacy.GetMessagesByConversation(grpLegacyID, 10); err != nil || len(rows) != 0 {
+		t.Fatalf("Bob+Carol group received Alice+Carol send: %+v, err=%v", rows, err)
+	}
+
+	// 2. Temporarily missing roster does NOT mark confirmed send processed; restoring roster lets the next pass project it.
+	const gmLegacyID = "google-migrated"
+	gmV2ID := v2keys.DeriveID("conversation", googleAccountID, gmLegacyID)
+	clock.now = clock.now.Add(2 * time.Second)
+	confirmedMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-temp-empty-roster", AccountID: googleAccountID, ConversationID: gmV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-temp-empty-roster",
+		RequestID: "req-temp-empty-roster", RemoteID: "gm-temp-empty-canon", Body: "retries once roster returns",
+	})
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: gmLegacyID, Name: "Migrated sms",
+		Participants: `[]`, LastMessageTS: confirmedMS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(empty roster): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("projectConfirmedSince(empty roster) error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if row, _ := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-temp-empty-roster")); row != nil {
+		t.Fatalf("projected prematurely while roster was empty: %+v", row)
+	}
+	// Restore Alice's legacy roster: next projector pass must retry and land the send!
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: gmLegacyID, Name: "Migrated sms",
+		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS: confirmedMS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(restored Alice): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(after roster restored): %v", err)
+	}
+	landed, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-temp-empty-roster"))
+	if err != nil || landed == nil || landed.ConversationID != gmLegacyID {
+		t.Fatalf("after roster restored, projected placeholder = %+v, %v; want in %q", landed, err, gmLegacyID)
 	}
 }

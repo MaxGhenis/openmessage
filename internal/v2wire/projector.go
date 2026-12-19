@@ -121,6 +121,8 @@ func (p *Projector) Run(ctx context.Context) error {
 	}
 }
 
+var errProjectionTargetUnverifiable = errors.New("projection target roster temporarily unavailable")
+
 func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool, error) {
 	if p == nil || p.V2Store == nil || p.Legacy == nil {
 		return v2ConversationID, true, nil
@@ -138,15 +140,22 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 	}
 	if resolved != "" {
 		// For adopted Google conversations (v2 ID != legacy ID), verify the
-		// legacy thread still names the same peer roster before projecting so a
-		// legacy-side phone-swap update cannot receive another person's send.
+		// legacy thread still names the exact same peer roster before projecting
+		// so a legacy-side phone-swap update cannot receive another person's send.
+		// Confirmed mismatches skip permanently; temporarily empty rosters return
+		// an error so projectConfirmedSince retries once the roster returns.
 		if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
-			matches, merr := googleLegacyRosterMatchesV2(p.Legacy, p.V2Store, conv, resolved)
+			status, merr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, resolved)
 			if merr != nil {
 				return "", false, merr
 			}
-			if !matches {
+			switch status {
+			case googleRosterMatch:
+				return resolved, true, nil
+			case googleRosterMismatch:
 				return "", false, nil
+			default:
+				return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
 			}
 		}
 		return resolved, true, nil

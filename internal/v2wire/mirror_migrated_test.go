@@ -202,9 +202,12 @@ func TestMirrorOnMigratedStoreAdoptsSafeOwnersAndRefusesUnsafeOnes(t *testing.T)
 				t.Fatalf("migrated conversation kept legacy ID %q; fixture no longer exercises a derived key", owner.ConversationID)
 			}
 			// Give the v2 row state the legacy mirror would overwrite if it upserted.
+			// Keep Kind consistent on Google direct threads so roster verification matches.
 			archivedAt := owner.LastMessageAtMS + 1
 			owner.Title = "v2-owned title"
-			owner.Kind = sqlite.ConversationKindGroup
+			if conversation.accountID != googleAccountID {
+				owner.Kind = sqlite.ConversationKindGroup
+			}
 			owner.NotificationMode = sqlite.NotificationModeMuted
 			owner.IsFavorite = true
 			owner.ArchivedAtMS = &archivedAt
@@ -835,7 +838,13 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		legacy := openLegacyTestStore(t)
 		v2 := openV2TestStore(t)
 		const adoptID = "google-raced-adopt"
-		seedLegacyConversation(t, legacy, adoptID, "sms", false)
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: adoptID, Name: "Alice Raced",
+			Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+			LastMessageTS: 1_900_000_000_000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy UpsertConversation(%q): %v", adoptID, err)
+		}
 
 		derived := sqlite.Conversation{
 			ConversationID: v2keys.DeriveID("conversation", googleAccountID, adoptID),
@@ -850,6 +859,20 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 				injected++
 				if err := v2.UpsertConversation(derived); err != nil {
 					t.Errorf("hook UpsertConversation(derived): %v", err)
+				}
+				const aliceID = "identity-raced-alice"
+				if err := v2.UpsertIdentity(sqlite.Identity{
+					IdentityID: aliceID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+					CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+					MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+				}); err != nil {
+					t.Errorf("hook UpsertIdentity(alice): %v", err)
+				}
+				if err := v2.ReplaceConversationParticipants(derived.ConversationID, []sqlite.ConversationParticipant{{
+					AccountID: googleAccountID, ConversationID: derived.ConversationID, IdentityID: aliceID,
+					Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+				}}); err != nil {
+					t.Errorf("hook ReplaceConversationParticipants(alice): %v", err)
 				}
 			}
 		}
@@ -898,6 +921,85 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 
 		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 			t.Fatalf("MirrorConversation(displaced mid-adopt) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
+	t.Run("mark-read refuses google thread whose legacy participants switched to another person", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const legacyID = "google-migrated"
+		aliceV2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		device, err := v2.GetLocalInstallationDevice(context.Background(), googleAccountID)
+		if err != nil {
+			t.Fatalf("GetLocalInstallationDevice(): %v", err)
+		}
+		beforeCursor, beforeErr := v2.GetReadCursor(device.DeviceID, aliceV2ID)
+
+		// Legacy snapshot replaces thread participants with Bob while v2 still holds Alice.
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID, Name: "Bob Replacement",
+			Participants:  `[{"name":"Bob","number":"+15559998888"}]`,
+			LastMessageTS: 1_900_000_000_000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy UpsertConversation(bob): %v", err)
+		}
+		if err := MirrorReadCursor(context.Background(), legacy, v2, legacyID, 1_950_000_000_000); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorReadCursor(legacy replaced with Bob) error = %v, want ErrConversationIdentityConflict", err)
+		}
+		afterCursor, afterErr := v2.GetReadCursor(device.DeviceID, aliceV2ID)
+		if !reflect.DeepEqual(afterCursor, beforeCursor) || (afterErr == nil) != (beforeErr == nil) {
+			t.Fatalf("Alice's cursor changed from (%+v, %v) to (%+v, %v)", beforeCursor, beforeErr, afterCursor, afterErr)
+		}
+	})
+
+	t.Run("partially overlapping google group refuses adoption", func(t *testing.T) {
+		legacy := openLegacyTestStore(t)
+		v2 := openV2TestStore(t)
+		const groupLegacyID = "google-group-overlap"
+		v2GroupID := v2keys.DeriveID("conversation", googleAccountID, groupLegacyID)
+		bridgeKey, displayName := accountBootstrap(googleAccountID)
+		if _, err := v2.EnsureAccount(sqlite.Account{
+			AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("EnsureAccount(): %v", err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: v2GroupID, AccountID: googleAccountID, RemoteConversationID: groupLegacyID,
+			Kind: sqlite.ConversationKindGroup, Title: "Alice + Carol",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		for _, peer := range []struct{ id, phone, name string }{
+			{"id-alice-grp", "+15550001111", "Alice"},
+			{"id-carol-grp", "+15550003333", "Carol"},
+		} {
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: peer.id, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: peer.phone, RawValue: peer.phone, DisplayName: peer.name,
+				MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+			}); err != nil {
+				t.Fatalf("UpsertIdentity(%s): %v", peer.name, err)
+			}
+		}
+		if err := v2.ReplaceConversationParticipants(v2GroupID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: v2GroupID, IdentityID: "id-alice-grp", Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: v2GroupID, IdentityID: "id-carol-grp", Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(): %v", err)
+		}
+		// Legacy group shares Carol but swaps Alice -> Bob: must refuse adoption.
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: groupLegacyID, Name: "Bob + Carol", IsGroup: true,
+			Participants:  `[{"name":"Bob","number":"+15550002222"},{"name":"Carol","number":"+15550003333"}]`,
+			LastMessageTS: 1_900_000_000_000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy UpsertConversation(): %v", err)
+		}
+		if _, _, err := MirrorConversation(legacy, v2, groupLegacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(partially overlapping group) error = %v, want ErrConversationIdentityConflict", err)
 		}
 	})
 }

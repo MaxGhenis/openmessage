@@ -266,39 +266,47 @@ func googleIdentityCanonicalKey(accountID string, kind sqlite.IdentityKind, cano
 	return string(kind) + "\x1f" + strings.TrimSpace(canonical)
 }
 
-// googleLegacyRosterMatchesV2 checks whether an adopted Google v2 conversation
-// and its corresponding legacy conversation agree on kind and peer identities.
-// Returning false prevents sending into or projecting onto a device-local
-// Google thread ID that a phone swap or snapshot reassigned to another person.
-func googleLegacyRosterMatchesV2(
+type googleRosterStatus int
+
+const (
+	googleRosterUnavailable googleRosterStatus = iota
+	googleRosterMismatch
+	googleRosterMatch
+)
+
+// checkGoogleLegacyRoster compares an adopted Google v2 conversation with its
+// legacy conversation. It distinguishes three states so callers can refuse
+// adoption on any unverified target while letting the projector permanently
+// skip confirmed recipient contradictions and retry temporarily empty rosters.
+func checkGoogleLegacyRoster(
 	legacy *db.Store,
 	v2 *sqlite.Store,
 	conv sqlite.Conversation,
 	legacyConvID string,
-) (bool, error) {
+) (googleRosterStatus, error) {
 	if legacy == nil || v2 == nil || conv.AccountID != googleAccountID {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
 	legacyConv, err := legacy.GetConversation(legacyConvID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
 	if err != nil {
-		return false, err
+		return googleRosterUnavailable, err
 	}
 	if legacyConv.IsGroup != (conv.Kind == sqlite.ConversationKindGroup) {
-		return false, nil
+		return googleRosterMismatch, nil
 	}
 	v2Peers, err := v2.ListConversationPeerIdentities(conv.AccountID, conv.ConversationID)
 	if err != nil {
-		return false, err
+		return googleRosterUnavailable, err
 	}
 	if len(v2Peers) == 0 {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
 	v2Self, err := v2.ListSelfIdentities(conv.AccountID)
 	if err != nil {
-		return false, err
+		return googleRosterUnavailable, err
 	}
 	selfKeys := make(map[string]struct{}, len(v2Self))
 	for _, id := range v2Self {
@@ -312,15 +320,15 @@ func googleLegacyRosterMatchesV2(
 		}
 	}
 	if len(v2PeerKeys) == 0 {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
 	trimmed := strings.TrimSpace(legacyConv.Participants)
 	if trimmed == "" {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
 	var rawParticipants []legacyParticipantJSON
 	if err := json.Unmarshal([]byte(trimmed), &rawParticipants); err != nil {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
 	legacyPeerKeys := make(map[string]struct{}, len(rawParticipants))
 	for _, p := range rawParticipants {
@@ -351,18 +359,17 @@ func googleLegacyRosterMatchesV2(
 		legacyPeerKeys[canon] = struct{}{}
 	}
 	if len(legacyPeerKeys) == 0 {
-		return false, nil
+		return googleRosterUnavailable, nil
 	}
-	shared := 0
+	if len(legacyPeerKeys) != len(v2PeerKeys) {
+		return googleRosterMismatch, nil
+	}
 	for k := range legacyPeerKeys {
-		if _, ok := v2PeerKeys[k]; ok {
-			shared++
+		if _, ok := v2PeerKeys[k]; !ok {
+			return googleRosterMismatch, nil
 		}
 	}
-	if conv.Kind == sqlite.ConversationKindDirect {
-		return shared == len(v2PeerKeys) && len(legacyPeerKeys) == len(v2PeerKeys), nil
-	}
-	return shared > 0, nil
+	return googleRosterMatch, nil
 }
 
 // ResolveConversationIDForRead maps a legacy conversation ID to its adopted v2
@@ -391,22 +398,6 @@ func ResolveConversationIDForRead(
 	}
 	if adoptedID == "" {
 		return conversationID, nil
-	}
-	if accountID == googleAccountID {
-		conv, gerr := v2.GetConversation(adoptedID)
-		if errors.Is(gerr, sqlite.ErrNotFound) {
-			return conversationID, nil
-		}
-		if gerr != nil {
-			return "", gerr
-		}
-		matches, merr := googleLegacyRosterMatchesV2(legacy, v2, conv, conversationID)
-		if merr != nil {
-			return "", merr
-		}
-		if !matches {
-			return conversationID, nil
-		}
 	}
 	return adoptedID, nil
 }
@@ -473,6 +464,19 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 				return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, rerr)
 			}
 			if resolved == legacyConversationID {
+				if accountID == googleAccountID {
+					rosterStatus, gerr := checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
+					if gerr != nil {
+						return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, gerr)
+					}
+					if rosterStatus != googleRosterMatch {
+						return "", "", naturalKeyOwnedElsewhere(
+							legacyConversationID,
+							owner.ConversationID,
+							sqlite.ErrConversationIdentityConflict,
+						)
+					}
+				}
 				return owner.RemoteConversationID, owner.ConversationID, nil
 			}
 		}

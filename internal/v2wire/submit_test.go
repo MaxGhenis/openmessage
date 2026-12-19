@@ -449,13 +449,26 @@ func (r scriptedDispatchRegistry) Capabilities(accountID string) bridge.Capabili
 	return bridge.CapabilitySet{}
 }
 
+func (r scriptedDispatchRegistry) Snapshot(accountID string) (bridge.Snapshot, bool) {
+	if accountID != r.adapter.AccountID() {
+		return bridge.Snapshot{}, false
+	}
+	return bridge.Snapshot{
+		AccountID:    accountID,
+		Platform:     r.adapter.Platform(),
+		State:        bridge.StateConnected,
+		Generation:   1,
+		Capabilities: r.caps,
+	}, true
+}
+
 func (r scriptedDispatchRegistry) Acquire(
 	ctx context.Context,
 	accountID string,
 	cap bridge.Capability,
 ) (*bridge.DispatchLease, error) {
 	if accountID != r.adapter.AccountID() {
-		return nil, bridge.ErrAccountNotFound
+		return nil, bridge.ErrCapabilityUnavailable
 	}
 	return &bridge.DispatchLease{
 		AccountID:  accountID,
@@ -467,64 +480,92 @@ func (r scriptedDispatchRegistry) Acquire(
 	}, nil
 }
 
-func TestAdoptedGoogleQueuedTextAndMediaRefuseDispatchWhenRosterCleared(t *testing.T) {
-	legacy, v2 := openMigratedTestStores(t)
-	const legacyID = "google-migrated"
-	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
-	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
-	registry := scriptedDispatchRegistry{
-		adapter: adapter,
-		caps:    bridge.CapabilitySet{TextSend: true, MediaSend: true},
-	}
-	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
-	if err != nil {
-		t.Fatalf("blob.New(): %v", err)
-	}
-	service := newSubmitTestService(t, v2, registry, blobs)
-	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+func TestAdoptedGoogleQueuedTextAndMediaRefuseDispatchWhenRosterClearedOrReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		repopulateBob bool
+	}{
+		{name: "cleared to empty before dispatch", repopulateBob: false},
+		{name: "cleared to empty then repopulated with Bob before dispatch", repopulateBob: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			const legacyID = "google-migrated"
+			v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+			adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+			registry := scriptedDispatchRegistry{
+				adapter: adapter,
+				caps:    bridge.CapabilitySet{TextSend: true, MediaSend: true},
+			}
+			blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+			if err != nil {
+				t.Fatalf("blob.New(): %v", err)
+			}
+			service := newSubmitTestService(t, v2, registry, blobs)
+			deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
 
-	// Both text and media submissions succeed while Alice's migrated peer roster is present.
-	textSub, err := SubmitText(context.Background(), deps, TextInput{
-		ConversationID: legacyID,
-		Body:           "queued text to Alice",
-		IdempotencyKey: "queued-google-text-roster-clear",
-	})
-	if err != nil {
-		t.Fatalf("SubmitText(): %v", err)
-	}
-	mediaSub, err := SubmitMedia(context.Background(), deps, MediaInput{
-		ConversationID: legacyID,
-		Content:        bytes.NewReader([]byte("queued image")),
-		Filename:       "alice.jpg",
-		MIME:           "image/jpeg",
-		Caption:        "queued photo to Alice",
-		IdempotencyKey: "queued-google-media-roster-clear",
-	})
-	if err != nil {
-		t.Fatalf("SubmitMedia(): %v", err)
-	}
+			// Both text and media submissions succeed while Alice's migrated peer roster is present.
+			textSub, err := SubmitText(context.Background(), deps, TextInput{
+				ConversationID: legacyID,
+				Body:           "queued text to Alice",
+				IdempotencyKey: "queued-google-text-roster-clear",
+			})
+			if err != nil {
+				t.Fatalf("SubmitText(): %v", err)
+			}
+			mediaSub, err := SubmitMedia(context.Background(), deps, MediaInput{
+				ConversationID: legacyID,
+				Content:        bytes.NewReader([]byte("queued image")),
+				Filename:       "alice.jpg",
+				MIME:           "image/jpeg",
+				Caption:        "queued photo to Alice",
+				IdempotencyKey: "queued-google-media-roster-clear",
+			})
+			if err != nil {
+				t.Fatalf("SubmitMedia(): %v", err)
+			}
 
-	// Simulate an empty-participant live snapshot wiping the peer roster before dispatch.
-	if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
-		t.Fatalf("ReplaceConversationParticipants(clear): %v", err)
-	}
+			// Step 2: an empty live snapshot clears the peer roster.
+			if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(clear): %v", err)
+			}
 
-	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
-		t.Fatalf("DispatchDue(): %v", err)
-	}
-	if got := adapter.TextRequests(); len(got) != 0 {
-		t.Fatalf("scripted Google text sends = %+v, want 0 when peer roster cleared", got)
-	}
-	if got := adapter.MediaRequests(); len(got) != 0 {
-		t.Fatalf("scripted Google media sends = %+v, want 0 when peer roster cleared", got)
-	}
-	for _, outboxID := range []string{textSub.OutboxID, mediaSub.OutboxID} {
-		delivery, err := service.Get(context.Background(), outboxID)
-		if err != nil {
-			t.Fatalf("service.Get(%q): %v", outboxID, err)
-		}
-		if delivery.State != messaging.OutboxRejected || delivery.ErrorCode != "google_missing_peer_roster" {
-			t.Fatalf("delivery %q = %+v, want rejected/google_missing_peer_roster", outboxID, delivery)
-		}
+			// Step 3 (Alice -> empty -> Bob): a second snapshot repopulates the same conversation with Bob.
+			if tc.repopulateBob {
+				const bobIdentityID = "identity-google-bob-replacement"
+				if err := v2.UpsertIdentity(sqlite.Identity{
+					IdentityID: bobIdentityID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+					CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+					MetadataJSON: "{}", CreatedAtMS: 1_900_000_030_000, UpdatedAtMS: 1_900_000_030_000,
+				}); err != nil {
+					t.Fatalf("UpsertIdentity(bob): %v", err)
+				}
+				if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+					AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobIdentityID,
+					Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+				}}); err != nil {
+					t.Fatalf("ReplaceConversationParticipants(bob): %v", err)
+				}
+			}
+
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+			if got := adapter.TextRequests(); len(got) != 0 {
+				t.Fatalf("scripted Google text sends = %+v, want 0", got)
+			}
+			if got := adapter.MediaRequests(); len(got) != 0 {
+				t.Fatalf("scripted Google media sends = %+v, want 0", got)
+			}
+			for _, outboxID := range []string{textSub.OutboxID, mediaSub.OutboxID} {
+				delivery, err := service.Get(context.Background(), outboxID)
+				if err != nil {
+					t.Fatalf("service.Get(%q): %v", outboxID, err)
+				}
+				if delivery.State != messaging.OutboxRejected || delivery.ErrorCode != "google_roster_changed" {
+					t.Fatalf("delivery %q = %+v, want rejected/google_roster_changed", outboxID, delivery)
+				}
+			}
+		})
 	}
 }

@@ -401,8 +401,11 @@ has no stored peer that the send check could compare with the phone, or when
 another conversation took its thread number (a `displaced:` remote ID, which
 the outbox refuses). The route then carries `not_sendable_because`.
 `send_to_conversation` and `send_media_to_conversation` refuse those
-conversations too. The web UI still sends to them through the dispatcher,
-which lets a Google conversation with no stored peer through (issue #464).
+conversations too. The dispatcher also rejects derived Google conversations
+whose peer roster is missing at dispatch (`google_missing_peer_roster`) and
+rejects queued Google sends if the peer roster is cleared or replaced before
+transport is called (`google_roster_changed`); non-derived legacy-keyed Google
+threads still follow the adapter's roster check (issue #464).
 
 Three more cutover artifacts worth knowing:
 
@@ -629,8 +632,12 @@ before every text, media and reaction send, and now compares the phone's
 participants with the stored thread's roster using the rule history applies to
 stale bindings (`ingest.CheckSendTarget`). The kinds must agree, a direct
 thread's peers must match exactly, and a group must keep at least one member.
-A thread with no stored roster, or a phone answer naming only this account,
-proves nothing and sends. On a contradiction nothing goes out:
+A non-derived thread with no stored roster, or a phone answer naming only this
+account, proves nothing and sends; a derived Google thread with no stored
+roster is rejected pre-call at dispatch (`google_missing_peer_roster`), and
+clearing or replacing a Google thread's peer roster while a send is queued
+rejects the queued intent (`google_roster_changed`). On a contradiction nothing
+goes out:
 
 - the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
   `error_code` `send_text`, `send_media` or `send_reaction`. The dispatcher

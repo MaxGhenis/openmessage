@@ -211,11 +211,11 @@ func verifyAdoptedSendTarget(legacy *db.Store, v2 *sqlite.Store, mirrored mirror
 	if err != nil {
 		return fmt.Errorf("verify adopted google send target %q: %w", legacyConversationID, err)
 	}
-	matches, err := googleLegacyRosterMatchesV2(legacy, v2, conv, legacyConversationID)
+	status, err := checkGoogleLegacyRoster(legacy, v2, conv, legacyConversationID)
 	if err != nil {
 		return fmt.Errorf("verify adopted google send target %q: %w", legacyConversationID, err)
 	}
-	if !matches {
+	if status != googleRosterMatch {
 		return fmt.Errorf(
 			"mirror conversation %q: adopted google v2 conversation %q lacks matching peer roster to verify recipient: %w",
 			legacyConversationID,
