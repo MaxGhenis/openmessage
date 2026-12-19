@@ -18676,6 +18676,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   function applyPendingShareTargetToActiveConversation() {
     if (!pendingSharePayload || !activeConversation) return false;
+    if (composeSendInFlight) {
+      showThreadFeedback('Wait for the current send to finish before attaching shared content.');
+      return false;
+    }
     if (editingMsg) {
       showThreadFeedback('Finish or cancel editing before attaching shared content.');
       return false;
@@ -20769,7 +20773,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (restoredReply && $composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
       $composeAccessories.scrollTop = 0;
     }
-    if (pendingSharePayload && activeConversation) {
+    if (restoreCompose && pendingSharePayload && activeConversation) {
       applyPendingShareTargetToActiveConversation();
     }
   }

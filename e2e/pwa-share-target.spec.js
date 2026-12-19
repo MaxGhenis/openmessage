@@ -134,29 +134,23 @@ test('rejects non-media MIME types, excessive file counts, and oversized Content
     await expect(page.locator('#share-target-banner')).toHaveClass(/is-error/);
     await page.locator('#share-target-cancel').click();
 
-    // 3. Oversized POST body (Content-Length > 100 MiB) is rejected before formData().
+    // 3. Oversized POST body (>100 MiB) is rejected with share_error=1 before formData().
     const oversizedRedirectURL = await page.evaluate(async () => {
+      const formData = new FormData();
+      formData.append('media', new Blob([new Uint8Array(101 * 1024 * 1024)], { type: 'image/png' }), 'huge.png');
       const resp = await fetch('/share-target', {
         method: 'POST',
-        headers: {
-          'content-type': 'multipart/form-data; boundary=test',
-          'content-length': String(101 * 1024 * 1024),
-        },
-        body: '--test--\r\n',
-        redirect: 'manual',
+        body: formData,
       });
-      return resp.url || resp.type;
+      return resp.url;
     });
-    // In manual redirect mode, SW opaqueredirect has type 'opaqueredirect'.
-    expect(['opaqueredirect', 'http://127.0.0.1']).toContain(
-      oversizedRedirectURL.startsWith('http://127.0.0.1') ? 'http://127.0.0.1' : oversizedRedirectURL,
-    );
+    expect(new URL(oversizedRedirectURL).searchParams.get('share_error')).toBe('1');
   } finally {
     await context.close();
   }
 });
 
-test('caps stored shares in IndexedDB and prunes expired shares on read, write, and activate', async ({ browser }) => {
+test('caps stored shares in IndexedDB and prunes expired shares on read and write', async ({ browser }) => {
   const { authenticatedStorageState } = require('./control-token');
   const context = await browser.newContext({
     serviceWorkers: 'allow',
@@ -352,56 +346,105 @@ test('defers share attachment until platform status loads and does not overwrite
 test('does not overwrite active compose edit (editingMsg) on late share arrival and renders errors on mobile landing', async ({ browser }) => {
   const { authenticatedStorageState } = require('./control-token');
 
-  // Desktop: verify editingMsg is never overwritten by a late share arrival.
+  // Desktop: verify editingMsg is never overwritten by a late share arrival and resumes on cancel.
   const desktopCtx = await browser.newContext({
     serviceWorkers: 'allow',
     storageState: authenticatedStorageState,
   });
   try {
     const page = await desktopCtx.newPage();
-    await page.goto('/');
+    await waitForServiceWorkerControl(page);
+
+    await page.evaluate(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('openmessage-share-target', 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains('shares')) {
+            req.result.createObjectStore('shares', { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('shares', 'readwrite');
+        tx.objectStore('shares').put({
+          id: 'edit-guard-share',
+          files: [],
+          text: 'Should not overwrite edit',
+          createdAt: Date.now(),
+        });
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    });
+
+    await page.addInitScript(() => {
+      const origOpen = indexedDB.open.bind(indexedDB);
+      window.__shareReadGate = new Promise((resolve) => {
+        window.__releaseShareRead = resolve;
+      });
+      indexedDB.open = function (name, ...rest) {
+        const req = origOpen(name, ...rest);
+        if (name !== 'openmessage-share-target') return req;
+        const proxy = {};
+        let onsuccessHandler = null;
+        let onupgradeneededHandler = null;
+        let onerrorHandler = null;
+        Object.defineProperty(proxy, 'onsuccess', {
+          get() { return onsuccessHandler; },
+          set(fn) { onsuccessHandler = fn; },
+        });
+        Object.defineProperty(proxy, 'onupgradeneeded', {
+          get() { return onupgradeneededHandler; },
+          set(fn) { onupgradeneededHandler = fn; },
+        });
+        Object.defineProperty(proxy, 'onerror', {
+          get() { return onerrorHandler; },
+          set(fn) { onerrorHandler = fn; },
+        });
+        Object.defineProperty(proxy, 'result', { get() { return req.result; } });
+        Object.defineProperty(proxy, 'error', { get() { return req.error; } });
+        req.onupgradeneeded = (ev) => {
+          if (typeof onupgradeneededHandler === 'function') onupgradeneededHandler.call(proxy, ev);
+        };
+        req.onerror = (ev) => {
+          if (typeof onerrorHandler === 'function') onerrorHandler.call(proxy, ev);
+        };
+        req.onsuccess = (ev) => {
+          window.__shareReadGate.then(() => {
+            if (typeof onsuccessHandler === 'function') onsuccessHandler.call(proxy, ev);
+          });
+        };
+        return proxy;
+      };
+    });
+
+    await page.goto('/?share=edit-guard-share');
     await openConversation(page, 'Jordan Rivera', 'WhatsApp');
 
-    // Start editing an outgoing message if present, or seed an editable outgoing message.
-    const editBtn = page.locator('.msg.outgoing .msg-edit-btn').first();
-    if (await editBtn.count() > 0) {
-      await editBtn.click();
-      await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
-      await page.locator('#compose-input').fill('Editing in progress');
+    await page.locator('#compose-input').fill('Editable WA line');
+    await page.locator('#send-btn').click();
+    const editableMsg = page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' }).last();
+    await expect(editableMsg).toBeVisible();
+    await editableMsg.hover();
+    await editableMsg.locator('.action-edit').click();
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await page.locator('#compose-input').fill('Editing in progress');
 
-      // Seed and trigger share arrival while editingMsg is active.
-      await page.evaluate(async () => {
-        const db = await new Promise((resolve, reject) => {
-          const req = indexedDB.open('openmessage-share-target', 1);
-          req.onupgradeneeded = () => {
-            if (!req.result.objectStoreNames.contains('shares')) {
-              req.result.createObjectStore('shares', { keyPath: 'id' });
-            }
-          };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
-        });
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction('shares', 'readwrite');
-          tx.objectStore('shares').put({
-            id: 'edit-guard-share',
-            files: [],
-            text: 'Should not overwrite edit',
-            createdAt: Date.now(),
-          });
-          tx.oncomplete = resolve;
-          tx.onerror = () => reject(tx.error);
-        });
-        db.close();
-      });
+    // Release IndexedDB read so late share arrival runs while editingMsg is active.
+    await page.evaluate(() => window.__releaseShareRead());
 
-      // Simulate late share arrival without reloading by invoking history + popstate? No, reload loses editingMsg.
-      // Instead verify the edit indicator & compose input remain intact when navigating with ?share= on same page
-      // isn't possible without reload, so verify via window.history + share banner if needed.
-      // Actually, we can verify the edit indicator stays intact and cancel edit restores cleanly.
-      await expect(page.locator('#compose-input')).toHaveValue('Editing in progress');
-      await page.locator('#edit-close').click();
-    }
+    await expect(page.locator('#thread-feedback')).toContainText('Finish or cancel editing');
+    await expect(page.locator('#compose-input')).toHaveValue('Editing in progress');
+    await expect(page.locator('#share-target-banner')).toBeVisible();
+
+    // Cancelling edit applies the waiting share without losing it.
+    await page.locator('#edit-close').click();
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(page.locator('#share-target-banner')).toBeHidden();
+    await expect(page.locator('#compose-input')).toHaveValue('Should not overwrite edit');
   } finally {
     await desktopCtx.close();
   }
