@@ -107,6 +107,30 @@ func TestWorkerOnlyFirstMessageRoutesEchoAndAdditionalMessagesImport(t *testing.
 	i01AssertNoPending(t, harness.messages)
 }
 
+func TestWorkerSkipsObserveTransportEchoForFailedAndSendingStatus(t *testing.T) {
+	recorder := &i01EchoRecorder{}
+	decoder := i01DecoderFunc(func(
+		_ context.Context,
+		_ bridge.RawIngressRecord,
+	) ([]bridge.Event, error) {
+		failed := i01OutgoingMessageEvents("remote-failed", "photo", "req-failed")[0]
+		failed.Message.Status = "OUTGOING_FAILED_GENERIC"
+		sending := i01OutgoingMessageEvents("remote-sending", "photo", "req-sending")[0]
+		sending.Message.Status = "OUTGOING_SENDING"
+		return []bridge.Event{failed, sending}, nil
+	})
+	harness := i01NewHarness(t, decoder, recorder)
+	i01StartWorker(t, harness.worker)
+
+	i01MustAppend(t, harness.sink, i01IngressRecord("status:frame", []byte("status")))
+	i01WaitFor(t, "failed/sending status projection", func() bool {
+		return harness.counters.Snapshot(i01AccountID).DecodedEvents == 2
+	})
+	if calls := recorder.snapshot(); len(calls) != 0 {
+		t.Fatalf("ObserveTransportEcho calls = %+v, want 0 for failed/sending statuses", calls)
+	}
+}
+
 func TestWorkerQuarantinesUnknownCodecAndProcessesNoEventFrame(t *testing.T) {
 	decoder := i01DecoderFunc(func(
 		_ context.Context,

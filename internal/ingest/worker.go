@@ -2029,6 +2029,9 @@ func (w *Worker) messageProjection(
 		if !routeEcho || direction != sqlite.MessageDirectionOutgoing {
 			return nil
 		}
+		if bridge.IsNonEditableSendStatus(event.Status) {
+			return nil
+		}
 		if strings.TrimSpace(event.ClientRequestID) == "" {
 			w.observeUncorrelatedEcho(ctx, accountID, platform, event, remoteMessageID, receivedAt)
 			return nil

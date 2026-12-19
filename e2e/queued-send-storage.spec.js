@@ -819,15 +819,37 @@ test('a Google failure report on a keyed media send preserves the failed retry a
   await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
   expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
 
+  // Also verify the frontend guard directly: even if a messages response carries
+  // idempotency_key on an OUTGOING_FAILED* row, the page must NOT remove the retry.
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const msgs = await response.json();
+    const patched = msgs.map(m => String(m.Status || '').toUpperCase().includes('FAILED')
+      ? { ...m, idempotency_key: failedItem.id }
+      : m);
+    await route.fulfill({ response, json: patched });
+  });
+  await openThread(page);
+  await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([failedItem.id]);
+  await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+  await page.unroute(new RegExp(`/api/conversations/${encodeURIComponent(threadID)}/messages\\?`));
+
   // Verify the server API also omits idempotency_key on the OUTGOING_FAILED* row.
   const msgsResp = await page.request.get(`/api/conversations/${encodeURIComponent(threadID)}/messages?limit=50`);
   const failedServerMsgs = (await msgsResp.json()).filter(m => String(m.Status || '').toUpperCase().includes('FAILED'));
   expect(failedServerMsgs.length).toBeGreaterThan(0);
   expect(failedServerMsgs.every(m => !m.idempotency_key)).toBe(true);
 
-  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
-    route.fulfill({ status: 202, json: { outbox_id: 'ob-media-retry', local_message_id: failedItem.id, state: 'queued', status: 'SUCCESS', success: true } }));
+  let retriedKey = '';
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async route => {
+    const postData = route.request().postData() || '';
+    const match = /name="idempotency_key"\r\n\r\n([^\r\n]+)/.exec(postData);
+    retriedKey = match ? match[1] : '';
+    await route.fulfill({ status: 202, json: { outbox_id: 'ob-media-retry', local_message_id: failedItem.id, state: 'queued', status: 'SUCCESS', success: true } });
+  });
   await failedBubble.locator('.msg-retry-send').click();
+  await expect.poll(() => retriedKey).toBe(failedItem.id);
   await expect.poll(() => saved(page)).toEqual([]);
   await expect.poll(() => storedFiles(page)).toEqual([]);
 });
@@ -874,6 +896,87 @@ test('an in-flight attachment retry keeps its stored bytes when another tab sees
   });
   await expect(other.locator('#messages-area .msg .msg-retry-send')).toHaveCount(0);
   expect(await savedStatuses(page)).toEqual(['sending']);
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
+  release();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => storedFiles(page)).toEqual([]);
+});
+
+test('a V2 rejected replay preserves the retry and attachment, and Dismiss removes a failed send', async ({ page }) => {
+  const photo = newPhoto();
+  await openThread(page);
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 200, json: { outbox_id: 'ob-rejected', local_message_id: 'loc-rejected', state: 'rejected', deduplicated: true, error_detail: 'Provider rejected' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'rejected-media.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(failedBubble).toHaveCount(1);
+  await expect(failedBubble.locator('.msg-retry-send')).toHaveText('Send again (may duplicate)');
+  await expect(failedBubble.locator('.msg-dismiss-send')).toBeVisible();
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  await failedBubble.locator('.msg-dismiss-send').click();
+  await expect(failedBubble).toHaveCount(0);
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => storedFiles(page)).toEqual([]);
+});
+
+test('without Web Locks query, another tab does not prune an active sending attachment', async ({ page, context, request }) => {
+  const photo = newPhoto();
+  await openThread(page);
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'nolock-media.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(failedBubble).toHaveCount(1);
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  const [{ id }] = await saved(page);
+
+  const other = await context.newPage();
+  await other.addInitScript(() => {
+    if (navigator.locks) {
+      Object.defineProperty(navigator.locks, 'query', { value: undefined, configurable: true });
+    }
+  });
+  await openThread(other);
+  await expect(other.locator('#messages-area .msg .msg-retry-send')).toBeVisible();
+
+  await page.route(/\/messages\?/, () => {});
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async route => {
+    await held;
+    await route.fulfill({ status: 202, json: { outbox_id: 'ob-nolock', local_message_id: id, state: 'queued', status: 'SUCCESS', success: true } });
+  });
+  const inFlight = page.waitForRequest(/\/api\/(send-media|v1\/outbox\/media)$/);
+  await failedBubble.locator('.msg-retry-send').click();
+  await inFlight;
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
+
+  // Age sending_at past 60s; without navigator.locks.query, other tab must still treat live status as unknown and keep it.
+  await page.evaluate((targetID) => {
+    const raw = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+    const updated = raw.map(item => item && item.id === targetID ? { ...item, sending_at: Date.now() - 120_000 } : item);
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
+  }, id);
+  await request.post('/_e2e/messages', {
+    data: {
+      body: '[Photo]',
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+      idempotency_key: id,
+    },
+  });
+  await openThread(other);
+  await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
   expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
 
   const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);

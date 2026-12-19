@@ -342,31 +342,34 @@ func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing
 		t.Fatal(err)
 	}
 
-	// 3. Internal draft claim must not be exposed.
+	// 3. Internal draft claim must not be exposed even with an exact alias + delivered status.
 	if claimed, _, err := store.ClaimOutgoingSendKey("internal/draft/d1", "conv-keys"); err != nil || !claimed {
 		t.Fatalf("claim internal draft: %v %v", claimed, err)
 	}
-	if err := store.RecordOutgoingMessage(&Message{
-		MessageID: "tmp_draft_3", ConversationID: "conv-keys", Body: "draft", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
-	}, ""); err != nil {
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-draft-3", "tmp_draft_3", "internal/draft/d1", "conv-keys"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteOutgoingSendKey("internal/draft/d1", "tmp_draft_3", OutgoingSendStatusSent); err != nil {
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-draft-3", ConversationID: "conv-keys", Body: "draft", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
+	}, "wire-draft-3", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("internal/draft/d1", "wire-draft-3", "canon-draft-3", OutgoingSendStatusSent); err != nil {
 		t.Fatal(err)
 	}
 
 	// 4. Still-sending (OUTGOING_SENDING) media send must not carry a confirming
-	// IdempotencyKey before delivery completes.
+	// IdempotencyKey before delivery completes, even with an exact alias.
 	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_sending", "conv-keys"); err != nil || !claimed {
 		t.Fatalf("claim sending: %v %v", claimed, err)
 	}
 	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-sending-5", "tmp_key_sending", "tmp_key_sending", "conv-keys"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordOutgoingMessage(&Message{
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
 		MessageID: "canon-sending-5", ConversationID: "conv-keys", Body: "", MediaID: "m-sending", MimeType: "image/png",
 		IsFromMe: true, TimestampMS: 3500, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
-	}, ""); err != nil {
+	}, "wire-sending-5", true); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.CompleteOutgoingSendKeyForWire("tmp_key_sending", "wire-sending-5", "canon-sending-5", OutgoingSendStatusSent); err != nil {
@@ -425,14 +428,14 @@ func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing
 	if got["canon-exact-1"] != "tmp_key_exact" {
 		t.Fatalf("canon-exact-1 IdempotencyKey = %q, want tmp_key_exact", got["canon-exact-1"])
 	}
-	if got["canon-prov-2"] != "" {
-		t.Fatalf("canon-prov-2 IdempotencyKey = %q, want empty for provisional alias", got["canon-prov-2"])
+	if key, ok := got["canon-prov-2"]; !ok || key != "" {
+		t.Fatalf("canon-prov-2 IdempotencyKey = (%q, present=%v), want empty/present for provisional alias", key, ok)
 	}
-	if got["tmp_draft_3"] != "" {
-		t.Fatalf("tmp_draft_3 IdempotencyKey = %q, want empty for internal draft claim", got["tmp_draft_3"])
+	if key, ok := got["canon-draft-3"]; !ok || key != "" {
+		t.Fatalf("canon-draft-3 IdempotencyKey = (%q, present=%v), want empty/present for internal draft claim", key, ok)
 	}
-	if got["canon-sending-5"] != "" {
-		t.Fatalf("canon-sending-5 IdempotencyKey = %q, want empty for OUTGOING_SENDING status", got["canon-sending-5"])
+	if key, ok := got["canon-sending-5"]; !ok || key != "" {
+		t.Fatalf("canon-sending-5 IdempotencyKey = (%q, present=%v), want empty/present for OUTGOING_SENDING status", key, ok)
 	}
 	if got["whatsapp:wa-dispatched-6"] != "tmp_key_wa_fail_delivered" {
 		t.Fatalf("whatsapp:wa-dispatched-6 IdempotencyKey = %q, want tmp_key_wa_fail_delivered", got["whatsapp:wa-dispatched-6"])
@@ -442,17 +445,20 @@ func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing
 	}
 
 	// 6. A send that Google later reports as OUTGOING_FAILED* must never carry a
-	// confirming IdempotencyKey (even if outgoing_send_keys initially recorded sent).
+	// confirming IdempotencyKey (even with an exact alias and sent claim).
 	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_key_google_fail", "conv-keys"); err != nil || !claimed {
 		t.Fatalf("claim google fail: %v %v", claimed, err)
 	}
-	if err := store.RecordOutgoingMessage(&Message{
-		MessageID: "canon-google-fail-4", ConversationID: "conv-keys", Body: "", MediaID: "m-fail", MimeType: "image/png",
-		IsFromMe: true, TimestampMS: 4000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
-	}, ""); err != nil {
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-google-fail-4", "tmp_key_google_fail", "tmp_key_google_fail", "conv-keys"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteOutgoingSendKey("tmp_key_google_fail", "canon-google-fail-4", OutgoingSendStatusSent); err != nil {
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-google-fail-4", ConversationID: "conv-keys", Body: "", MediaID: "m-fail", MimeType: "image/png",
+		IsFromMe: true, TimestampMS: 4000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+	}, "wire-google-fail-4", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("tmp_key_google_fail", "wire-google-fail-4", "canon-google-fail-4", OutgoingSendStatusSent); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpsertMessage(&Message{
@@ -465,9 +471,16 @@ func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	foundGoogleFail := false
 	for _, m := range msgs {
-		if m.MessageID == "canon-google-fail-4" && m.IdempotencyKey != "" {
-			t.Fatalf("canon-google-fail-4 IdempotencyKey = %q, want empty for OUTGOING_FAILED* status", m.IdempotencyKey)
+		if m.MessageID == "canon-google-fail-4" {
+			foundGoogleFail = true
+			if m.IdempotencyKey != "" {
+				t.Fatalf("canon-google-fail-4 IdempotencyKey = %q, want empty for OUTGOING_FAILED* status", m.IdempotencyKey)
+			}
 		}
+	}
+	if !foundGoogleFail {
+		t.Fatal("canon-google-fail-4 missing from GetConversationMessagesWithIdempotencyKeys")
 	}
 }

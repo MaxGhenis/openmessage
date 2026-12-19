@@ -16319,11 +16319,11 @@ test('keeps older confirmed messages and preserves scroll position when a confir
   await expect(olderTarget).toBeVisible();
   await expect(anchorMsg).toBeVisible();
 
-  // Queue a failed copy positioned well above Paged message 045 (15 messages earlier,
-  // above the reader's scrolled-up viewport when Paged message 045 is centered).
+  // Queue a failed copy directly above Paged message 045 so it sits at the top
+  // of the viewport when scrolled there (requiring preferConfirmed to anchor on 045).
   const anchorTS = await anchorMsg.evaluate(el => Number(el._renderedMessage?.TimestampMS || 0));
   expect(anchorTS).toBeGreaterThan(0);
-  const aboveTS = anchorTS - 15 * 60_000;
+  const aboveTS = anchorTS - 1000;
   const droppedID = `tmp_scroll_drop_${Date.now()}`;
   const droppedText = `Scroll anchor drop ${Date.now()}`;
   const pagedConvoID = await page.evaluate(async () => {
@@ -16338,7 +16338,7 @@ test('keeps older confirmed messages and preserves scroll position when a confir
       platform: 'sms',
       type: 'text',
       body,
-      timestamp_ms: ts - 1000,
+      timestamp_ms: ts,
       status: 'failed',
       last_error: 'transient',
     }];
@@ -16346,17 +16346,18 @@ test('keeps older confirmed messages and preserves scroll position when a confir
   }, { id: droppedID, body: droppedText, ts: aboveTS, convoID: pagedConvoID });
   await page.reload();
   await openConversation(page, 'Paged Thread');
+  const droppedBubble = page.locator('#messages-area .msg').filter({ hasText: droppedText });
+  await expect(droppedBubble).toHaveCount(1);
+  await expect(page.locator('#messages-area .msg')).toHaveCount(101);
   await page.evaluate(() => {
     const area = document.querySelector('#messages-area');
     area.scrollTop = 0;
     area.dispatchEvent(new Event('scroll'));
   });
   await expect(olderTarget).toBeVisible();
-  const droppedBubble = page.locator('#messages-area .msg').filter({ hasText: droppedText });
-  await expect(droppedBubble).toHaveCount(1);
 
-  // Position viewport at Paged message 045 (with droppedBubble above it).
-  await anchorMsg.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  // Position viewport so droppedBubble is the first visible row at the top, with Paged message 045 directly below it.
+  await droppedBubble.evaluate(el => el.scrollIntoView({ block: 'start' }));
   await page.waitForTimeout(100);
   const before = await page.evaluate(() => {
     const area = document.querySelector('#messages-area');

@@ -665,3 +665,59 @@ func TestGoogleSendPreDispatchErrorReleasesClaimAndReturns500(t *testing.T) {
 		t.Fatalf("captured %d Google requests on pre-dispatch failure, want 0", len(reqs))
 	}
 }
+
+func TestGoogleSendExactOutOfOrderReturnsResolvedCanonicalID(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "web-r2-exact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "conv-r2-web-exact"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Web Exact", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const canonID = "canon-r2-web-exact-1"
+	var sentOnce sync.Once
+	gmCli, _ := newMockGoogleWebClientWithHook(t, convID, func(req *gmproto.SendMessageRequest) gmproto.SendMessageResponse_Status {
+		sentOnce.Do(func() {
+			// Exact canonical echo arrives mid-SendMessage before RecordOutgoingMessageForWireTmpID.
+			if _, serr := store.StoreGoogleMessageAndReconcile(&db.Message{
+				MessageID: canonID, ConversationID: convID, Body: "exact id please",
+				IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: time.Now().UnixMilli() + 50, SourcePlatform: "sms",
+			}, req.GetTmpID(), true); serr != nil {
+				t.Errorf("StoreGoogleMessageAndReconcile(exact): %v", serr)
+			}
+		})
+		return gmproto.SendMessageResponse_SUCCESS
+	})
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	body := `{"conversation_id":"conv-r2-web-exact","message":"exact id please","idempotency_key":"tmp_mx_r2web_exact"}`
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/send status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var respPayload struct {
+		MessageID string `json:"message_id"`
+		Status    string `json:"status"`
+		Success   bool   `json:"success"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &respPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !respPayload.Success || respPayload.Status != "SUCCESS" || respPayload.MessageID != canonID {
+		t.Fatalf("/api/send payload = %+v, want success=true status=SUCCESS message_id=%q", respPayload, canonID)
+	}
+	sendKey, err := store.GetOutgoingSendKey("tmp_mx_r2web_exact")
+	if err != nil || sendKey == nil || sendKey.MessageID != canonID {
+		t.Fatalf("outgoing_send_keys after exact match = (%+v, %v), want MessageID=%q", sendKey, err, canonID)
+	}
+}

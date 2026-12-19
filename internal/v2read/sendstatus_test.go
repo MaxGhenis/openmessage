@@ -142,8 +142,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		t.Fatalf("MarkStoreFailed(): %v", err)
 	}
 	sfMsg := statusFor(t, "storefailed-msg")
-	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS {
-		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
+	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS || sfMsg.IdempotencyKey == "" {
+		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d non-empty IdempotencyKey", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
 	}
 
 	// rejected → failed
@@ -154,6 +154,15 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	}
 	if got := statusFor(t, "rejected-msg"); got.Status != db.OutgoingSendStatusFailed || got.IdempotencyKey != "" {
 		t.Fatalf("rejected DTO = %+v, want Status=failed IdempotencyKey=\"\"", got)
+	}
+
+	// canceled → failed
+	enqueue(t, "canceled-msg")
+	if err := outbox.Cancel(ctx, "outbox-canceled-msg"); err != nil {
+		t.Fatalf("Cancel(): %v", err)
+	}
+	if got := statusFor(t, "canceled-msg"); got.Status != db.OutgoingSendStatusFailed || got.IdempotencyKey != "" {
+		t.Fatalf("canceled DTO = %+v, want Status=failed IdempotencyKey=\"\"", got)
 	}
 
 	// uncertain → sending (never failed: an ambiguous send is not a failure)
@@ -168,8 +177,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if err := outbox.MarkUncertain(ctx, "outbox-uncertain-msg", *ul.LeaseToken, "transient", "timeout", "unknown"); err != nil {
 		t.Fatalf("MarkUncertain(): %v", err)
 	}
-	if got := statusFor(t, "uncertain-msg").Status; got != db.OutgoingSendStatusSending {
-		t.Fatalf("uncertain status = %q, want sending (never failed)", got)
+	if got := statusFor(t, "uncertain-msg"); got.Status != db.OutgoingSendStatusSending || got.IdempotencyKey == "" {
+		t.Fatalf("uncertain DTO = %+v, want Status=sending non-empty IdempotencyKey", got)
 	}
 
 	// A received message (no outbox row) carries no status.

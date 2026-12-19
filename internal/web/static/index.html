@@ -1464,7 +1464,8 @@ html, body {
   font-size: 10px;
 }
 
-.msg-retry-send {
+.msg-retry-send,
+.msg-dismiss-send {
   margin-left: 6px;
   border: 0;
   background: transparent;
@@ -1476,7 +1477,12 @@ html, body {
   padding: 0;
 }
 
-.msg-retry-send:hover {
+.msg-dismiss-send {
+  color: var(--text-secondary);
+}
+
+.msg-retry-send:hover,
+.msg-dismiss-send:hover {
   text-decoration: underline;
 }
 
@@ -11706,6 +11712,7 @@ html[data-theme="light"] .theme-icon-moon {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const primaryURL = targetURL || urls[0] || '';
     const retryableQueuedSend = canRetryQueuedSend(message);
+    const dismissibleQueuedSend = !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
     const downloadInfo = messageMediaDownloadInfo(message, msgEl);
     const loadUnavailable = !!(msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]'));
     const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
@@ -11714,7 +11721,11 @@ html[data-theme="light"] .theme-icon-moon {
         label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
         action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
-      retryableQueuedSend ? { type: 'divider' } : null,
+      dismissibleQueuedSend ? {
+        label: 'Dismiss',
+        action: 'dismiss-queued-send',
+      } : null,
+      (retryableQueuedSend || dismissibleQueuedSend) ? { type: 'divider' } : null,
       {
         label: 'Reply',
         action: 'reply-message',
@@ -12013,13 +12024,14 @@ html[data-theme="light"] .theme-icon-moon {
   function isFailedMessageStatus(status) {
     if (!status) return false;
     const s = String(status).toUpperCase();
-    return s.includes('FAILED') || s.includes('CANCELED');
+    return s.includes('FAILED') || s.includes('ERROR') || s.includes('CANCELED');
   }
 
   function isSendingMessageStatus(status) {
     if (!status || isFailedMessageStatus(status)) return false;
     const s = String(status).toUpperCase();
-    return s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
+    return s.includes('SENDING') || s.includes('PENDING') || s.includes('QUEUED') ||
+      s.includes('YET_TO_SEND') || s.includes('RESENDING') || s.includes('AWAITING_RETRY') ||
       s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
       s.includes('NOT_DELIVERED_YET');
   }
@@ -12299,6 +12311,7 @@ html[data-theme="light"] .theme-icon-moon {
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
       interrupted_at: Number(raw.interrupted_at || 0),
+      v2_idempotency_key: String(raw.v2_idempotency_key || '').trim(),
     };
   }
 
@@ -12347,7 +12360,7 @@ html[data-theme="light"] .theme-icon-moon {
     const sendingAt = Number(item && item.sending_at || 0);
     const canQueryLocks = typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.query === 'function';
     if (!canQueryLocks) {
-      return sendingAt > 0 && Date.now() - sendingAt < PENDING_SEND_PRUNE_GRACE_MS;
+      return null;
     }
     if (!lockState || !lockState.checkedIDs || !lockState.checkedIDs.has(item.id) || lockState.checkedIDs.get(item.id) !== sendingAt) {
       return null;
@@ -12659,8 +12672,8 @@ html[data-theme="light"] .theme-icon-moon {
         .filter(item => {
           if (!candidateSet.has(item.id) || inMemoryIDs.has(item.id)) return false;
           if (String(item.status || '').trim() !== 'sending') return false;
-          if (confirmedSendingQueuedSends.has(item.id)
-            && confirmedSendingQueuedSends.get(item.id) !== Number(item.sending_at || 0)) {
+          if (!confirmedSendingQueuedSends.has(item.id)
+            || confirmedSendingQueuedSends.get(item.id) !== Number(item.sending_at || 0)) {
             return false;
           }
           return storedSendingQueuedSendIsLive(item, lockState) === false;
@@ -12678,6 +12691,19 @@ html[data-theme="light"] .theme-icon-moon {
       && !isFailedMessageStatus(message.Status)
       && !isSendingMessageStatus(message.Status)
       && String(message.idempotency_key || '').trim());
+    const confirmedIDSet = new Set(confirmedMessages
+      .filter(message => String(message.ConversationID || '') === conversationID)
+      .map(message => String(message.idempotency_key || '').trim())
+      .filter(Boolean));
+    const nonConfirmedKeySet = new Set((messages || [])
+      .filter(message => message
+        && !message._pendingSend
+        && message.IsFromMe
+        && String(message.ConversationID || '') === conversationID
+        && (isFailedMessageStatus(message.Status) || isSendingMessageStatus(message.Status))
+        && String(message.idempotency_key || '').trim())
+      .map(message => String(message.idempotency_key || '').trim()));
+    nonConfirmedKeySet.forEach(id => confirmedSendingQueuedSends.delete(id));
     const removed = [];
     if (confirmedMessages.length) {
       pendingSendQueue = pendingSendQueue.filter(item => {
@@ -12690,7 +12716,8 @@ html[data-theme="light"] .theme-icon-moon {
     if (!removed.length && !confirmedSendingQueuedSends.size) return;
     // Another tab may have retried one of these, and its newer copy stays while
     // pending or while a live tab still holds the send lock. Remember confirmed
-    // sending entries with their sending_at so we prune them once the lock is gone.
+    // sending entries with their sending_at so we prune them once the lock is gone,
+    // but revoke that confirmation if a later poll sees the message fail.
     const retried = new Set();
     const unverifiedSendingIDs = [];
     const removedSet = new Set(removed);
@@ -12708,10 +12735,13 @@ html[data-theme="light"] .theme-icon-moon {
       }
       if (String(item.status || '').trim() === 'sending') {
         const sendingAt = Number(item.sending_at || 0);
+        const stillConfirmed = !nonConfirmedKeySet.has(item.id)
+          && (item.conversation_id !== conversationID || confirmedIDSet.has(item.id));
         const matchesConfirmedSending = !inMemoryIDs.has(item.id)
+          && stillConfirmed
           && confirmedSendingQueuedSends.has(item.id)
           && confirmedSendingQueuedSends.get(item.id) === sendingAt;
-        if (!removedSet.has(item.id) && !matchesConfirmedSending) {
+        if ((!removedSet.has(item.id) && !matchesConfirmedSending) || nonConfirmedKeySet.has(item.id)) {
           if (confirmedSendingQueuedSends.has(item.id)) {
             confirmedSendingQueuedSends.delete(item.id);
           }
@@ -13058,14 +13088,28 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+  function throwIfV2SubmissionRejected(resp) {
+    const outboxState = String((resp && resp.state) || '').trim().toLowerCase();
+    if (outboxState === 'rejected' || outboxState === 'canceled') {
+      const detail = String((resp && (resp.error_detail || resp.error || resp.message)) || '').trim();
+      const err = new Error(detail || `Send ${outboxState}.`);
+      err.status = 409;
+      err.interruptedAt = Date.now();
+      throw err;
+    }
+  }
+
   async function sendQueuedItem(item) {
+    const v2Key = item.v2_idempotency_key || item.id;
     if (state.v2Primary && item.type === 'media') {
       const file = await pendingSendFile(item);
-      const resp = await submitV2Media(item.conversation_id, file, item.body, item.reply_to_id, item.id);
+      const resp = await submitV2Media(item.conversation_id, file, item.body, item.reply_to_id, v2Key);
+      throwIfV2SubmissionRejected(resp);
       return String((resp && (resp.local_message_id || resp.message_id)) || '');
     }
     if (state.v2Primary && item.type === 'text') {
-      const resp = await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id);
+      const resp = await submitV2Text(item.conversation_id, item.body, item.reply_to_id, v2Key);
+      throwIfV2SubmissionRejected(resp);
       return String((resp && (resp.local_message_id || resp.message_id)) || '');
     }
     if (item.type === 'gif') {
@@ -13209,17 +13253,28 @@ html[data-theme="light"] .theme-icon-moon {
 
   async function retryQueuedSend(id) {
     const item = findQueuedSend(id);
-    if (!item) {
+    if (!item || !storedQueuedSends().some(candidate => candidate && candidate.id === id)) {
+      if (item) {
+        pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
+        if (activeConvoId === item.conversation_id) {
+          syncQueuedSendsForActiveConversation();
+        }
+      }
       showThreadFeedback('Queued message is no longer available.', 'send');
       return;
     }
-    const updated = updateQueuedSend(id, {
+    const patch = {
       status: 'pending',
       sending_at: 0,
+      timestamp_ms: Date.now(),
       wait_for_reconnect: false,
       next_attempt_at: 0,
       last_error: '',
-    }) || item;
+    };
+    if (state.v2Primary && item.interrupted_at) {
+      patch.v2_idempotency_key = freshV2IdempotencyKey();
+    }
+    const updated = updateQueuedSend(id, patch) || item;
     if (!queuedSendIsReady(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
       return;
@@ -13230,6 +13285,27 @@ html[data-theme="light"] .theme-icon-moon {
     }
     showThreadFeedback('Retrying message...', 'send');
     await flushQueuedSends();
+  }
+
+  async function dismissQueuedSend(id) {
+    const item = findQueuedSend(id);
+    const stored = storedQueuedSends().find(candidate => candidate && candidate.id === id);
+    if (stored && String(stored.status || '').trim() === 'sending') {
+      const lockState = await queryLiveQueuedSendLockState().catch(() => null);
+      if (storedSendingQueuedSendIsLive(stored, lockState) === true) {
+        showThreadFeedback('Wait for the active send to finish before dismissing.', 'send');
+        return;
+      }
+    }
+    if (!item && !stored) {
+      showThreadFeedback('Queued message is no longer available.', 'send');
+      return;
+    }
+    await removeQueuedSend(id);
+    if (activeConvoId) {
+      syncQueuedSendsForActiveConversation();
+    }
+    showThreadFeedback('Failed message dismissed.', 'send');
   }
 
   function clearThreadFeedback() {
@@ -14204,6 +14280,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (excludeIDs && excludeIDs.has(id)) continue;
       const rect = el.getBoundingClientRect();
       if (rect.bottom < containerRect.top) continue;
+      if (rect.top > containerRect.bottom) break;
       const anchor = {
         messageID: id,
         offsetTop: rect.top - containerRect.top,
@@ -14808,9 +14885,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   function messageTimeInnerHTML(message) {
     const retryableQueuedSend = canRetryQueuedSend(message);
+    const dismissibleQueuedSend = !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
     const beforeEditHTML = message.replaced_by ? '<span class="msg-edited">Before the edit</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}${dismissibleQueuedSend ? '<button type="button" class="msg-dismiss-send">Dismiss</button>' : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -14831,6 +14909,22 @@ html[data-theme="light"] .theme-icon-moon {
       retryQueuedSend(currentMsg.MessageID).catch(err => {
         console.error('Failed to retry queued send:', err);
         showThreadFeedback(err.message || 'Failed to retry message.', 'send');
+      });
+    });
+  }
+
+  function bindDismissSendClick(button, msgEl) {
+    if (!button || button.dataset.dismissBound === '1') return;
+    button.dataset.dismissBound = '1';
+    button.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeMessageAndComposePopovers();
+      closeContextMenu();
+      const currentMsg = (msgEl && msgEl._renderedMessage) || null;
+      if (!currentMsg) return;
+      dismissQueuedSend(currentMsg.MessageID).catch(err => {
+        console.error('Failed to dismiss queued send:', err);
+        showThreadFeedback(err.message || 'Failed to dismiss message.', 'send');
       });
     });
   }
@@ -14882,6 +14976,7 @@ html[data-theme="light"] .theme-icon-moon {
       timeEl.innerHTML = nextTimeHTML;
       timeEl.dataset.lastTimeHtml = nextTimeHTML;
       bindRetrySendClick(timeEl.querySelector('.msg-retry-send'), msgEl);
+      bindDismissSendClick(timeEl.querySelector('.msg-dismiss-send'), msgEl);
     }
 
     const { retryShortcut, pendingSend, editable } = model.patchable;
@@ -15064,6 +15159,9 @@ html[data-theme="light"] .theme-icon-moon {
     }
     el.querySelectorAll('.msg-retry-send, .action-retry-send').forEach(button => {
       bindRetrySendClick(button, el);
+    });
+    el.querySelectorAll('.msg-dismiss-send').forEach(button => {
+      bindDismissSendClick(button, el);
     });
     el.querySelectorAll('.emoji-picker button[data-emoji]').forEach(button => {
       button.addEventListener('click', () => {
@@ -15758,15 +15856,18 @@ html[data-theme="light"] .theme-icon-moon {
     const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
-    const previousScrollTop = $messagesArea.scrollTop;
-    const previousScrollHeight = $messagesArea.scrollHeight;
-    const previousWindowStart = threadRenderWindowStart;
-    const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
-    const previousAnchor = older
-      ? captureThreadViewportAnchor()
-      : (poll && !wasNearBottom && !pendingInitialThreadLoad && !pendingForceBottom)
-        ? captureThreadViewportAnchor(null, { preferConfirmed: true })
-        : null;
+    const captureViewportGeometry = () => {
+      const previousScrollTop = $messagesArea.scrollTop;
+      const previousScrollHeight = $messagesArea.scrollHeight;
+      const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
+      const previousAnchor = older
+        ? captureThreadViewportAnchor()
+        : (poll && !wasNearBottom && !pendingInitialThreadLoad && !pendingForceBottom)
+          ? captureThreadViewportAnchor(null, { preferConfirmed: true })
+          : null;
+      return { previousScrollTop, previousScrollHeight, wasNearBottom, previousAnchor };
+    };
+    let viewportGeometry = captureViewportGeometry();
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -15895,6 +15996,8 @@ html[data-theme="light"] .theme-icon-moon {
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
+        viewportGeometry = captureViewportGeometry();
+        const previousWindowStart = threadRenderWindowStart;
         loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
@@ -15987,6 +16090,7 @@ html[data-theme="light"] .theme-icon-moon {
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
+        viewportGeometry = captureViewportGeometry();
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId, queuedSendLockState);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -16001,7 +16105,7 @@ html[data-theme="light"] .theme-icon-moon {
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll)
-        || (!older && wasNearBottom);
+        || (!older && viewportGeometry.wasNearBottom);
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -16025,10 +16129,10 @@ html[data-theme="light"] .theme-icon-moon {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({
         older,
-        previousScrollTop,
-        previousScrollHeight,
+        previousScrollTop: viewportGeometry.previousScrollTop,
+        previousScrollHeight: viewportGeometry.previousScrollHeight,
         stickToBottom: shouldStickToBottom,
-        preserveAnchor: shouldStickToBottom ? null : previousAnchor,
+        preserveAnchor: shouldStickToBottom ? null : viewportGeometry.previousAnchor,
       });
       scheduleThreadDateDividerRefresh();
     } catch (err) {
@@ -20913,6 +21017,10 @@ html[data-theme="light"] .theme-icon-moon {
             const item = findQueuedSend(message.MessageID);
             const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
             if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
+            return;
+          }
+          if (action === 'dismiss-queued-send') {
+            await dismissQueuedSend(message.MessageID);
             return;
           }
           if (action === 'reply-message') {

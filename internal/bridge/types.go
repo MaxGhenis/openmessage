@@ -69,6 +69,7 @@ type MessageEvent struct {
 	ClientRequestID      string // self-echo/outbox correlation
 	Sender               IdentityRef
 	Direction            string
+	Status               string
 	Body                 string
 	Attachments          []Attachment
 	ReplyToRemoteID      string
