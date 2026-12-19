@@ -116,6 +116,7 @@ const (
 // GoogleReconcileResult reports what StoreGoogleMessageAndReconcile removed,
 // claimed, or restored while reconciling an incoming Google message.
 type GoogleReconcileResult struct {
+	SavedReplay           bool
 	DeletedPlaceholderIDs []string
 	MatchedAlias          bool
 	MatchedFallback       bool
@@ -1046,6 +1047,9 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	state, err := s.upsertMessageAndIndexStateTx(tx, m, 0)
 	if err != nil {
 		return nil, err
+	}
+	if state.SavedReplay {
+		return &GoogleReconcileResult{SavedReplay: true}, nil
 	}
 	if advanceRecency {
 		if err := advanceConversationRecencyTx(tx, m); err != nil {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -14,11 +15,13 @@ import (
 const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
 
 var ErrMessageNotFound = errors.New("message not found")
+var ErrSavedMessageTarget = errors.New("This message was kept from before a phone change and can't be replied to or reacted to.")
 
 const (
 	MaxTranscriptBytes      = 64 << 10
 	MaxTranscriptModelBytes = 128
 	sequenceMessageIngest   = "message_ingest"
+	savedMessagePrefix      = "saved:"
 )
 
 func currentSequenceTx(tx *sql.Tx, name string) (int64, error) {
@@ -85,6 +88,7 @@ func (s *Store) UpsertArchivedMessage(m *Message) error {
 
 type messageUpsertState struct {
 	Existed           bool
+	SavedReplay       bool
 	NewlyReconcilable bool
 	IngestSeq         int64
 }
@@ -114,44 +118,64 @@ func (s *Store) upsertMessageAndIndexStateTx(tx *sql.Tx, m *Message, fixedIngest
 	return s.upsertMessageAndIndexCoreTx(tx, m, fixedIngestSeq, fixedIngestSeq > 0 || shouldTrackIngestSeq(m))
 }
 
-// The same Google message can be re-served under a new thread number.
-// Require different text and send times as well. Move the source ID with
-// the row when it also identifies the reused number.
-func displaceReusedGoogleMessageTx(tx *sql.Tx, m *Message) (bool, error) {
+// ValidateGoogleMessageTarget rejects local copies before any Google request.
+func ValidateGoogleMessageTarget(id string) error {
+	if strings.HasPrefix(strings.TrimSpace(id), savedMessagePrefix) {
+		return ErrSavedMessageTarget
+	}
+	return nil
+}
+
+func savedMessageID(m *Message) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", m.ConversationID, m.TimestampMS, m.Body)))
+	return fmt.Sprintf("%s%s:%x", savedMessagePrefix, m.MessageID, sum[:8])
+}
+
+func incomingGoogleText(m *Message) bool {
 	platform := strings.TrimSpace(m.SourcePlatform)
 	if m.IsFromMe || m.Edited || (platform != "" && platform != "sms") ||
 		m.ConversationID == "" || m.TimestampMS <= 0 || strings.TrimSpace(m.Body) == "" {
-		return false, nil
+		return false
 	}
-	if _, err := strconv.ParseUint(m.MessageID, 10, 64); err != nil {
-		return false, nil
+	_, err := strconv.ParseUint(m.MessageID, 10, 64)
+	return err == nil
+}
+
+// A new phone can reuse a number. Keep a local copy of the old text while
+// leaving the numbered row and all references to it for the usual upsert.
+func (s *Store) saveReusedGoogleMessageTx(tx *sql.Tx, m *Message) error {
+	old, err := loadMessageByIDTx(tx, m.MessageID)
+	if err != nil || old == nil || old.SourcePlatform != "sms" || old.Edited ||
+		old.ConversationID == "" || old.ConversationID == m.ConversationID ||
+		old.TimestampMS <= 0 || old.TimestampMS == m.TimestampMS ||
+		strings.TrimSpace(old.Body) == "" || old.Body == m.Body {
+		return err
 	}
-	var displaced string
-	err := tx.QueryRow(`
-		UPDATE messages SET message_id = 'displaced:' || message_id || ':' || rowid,
-			source_id = CASE WHEN source_id <> '' AND source_id IN (message_id, ?)
-				THEN 'displaced:' || source_id || ':' || rowid ELSE source_id END
-		WHERE message_id = ? AND source_platform = 'sms' AND edited = 0
-		  AND conversation_id <> '' AND conversation_id <> ?
-		  AND timestamp_ms > 0 AND timestamp_ms <> ? AND trim(body) <> '' AND body <> ?
-		RETURNING message_id
-	`, m.SourceID, m.MessageID, m.ConversationID, m.TimestampMS, m.Body).Scan(&displaced)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(`UPDATE message_ingest_seq SET message_id = ? WHERE message_id = ?`, displaced, m.MessageID); err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(`UPDATE outgoing_tmp_aliases SET echoed_message_id = ? WHERE echoed_message_id = ?`, displaced, m.MessageID); err != nil {
-		return false, err
-	}
-	return true, migrateMessageReferencesTx(tx, m.MessageID, displaced)
+	id := savedMessageID(old)
+	return s.withSearchIndexSyncTx(tx, id, func(existed bool) (bool, error) {
+		if existed {
+			return false, nil
+		}
+		_, err := tx.Exec(`
+			INSERT INTO messages (`+messageColumns+`, signal_edit_times, signal_reaction_server_ts)
+			SELECT ?, conversation_id, sender_name, sender_number, body, timestamp_ms, status,
+				is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id,
+				source_platform, ?, transcript, transcribed_at, transcript_model, edited,
+				signal_edit_times, signal_reaction_server_ts
+			FROM messages WHERE message_id = ?`, id, id, m.MessageID)
+		return true, err
+	})
 }
 
 func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestSeq int64, wantState bool) (messageUpsertState, error) {
+	googleText := incomingGoogleText(m)
+	if googleText {
+		// The current holder of the number might already have been deleted.
+		_, _, saved, err := storedMessageBodyAndRowIDTx(tx, savedMessageID(m))
+		if err != nil || saved {
+			return messageUpsertState{Existed: saved, SavedReplay: saved}, err
+		}
+	}
 	var (
 		beforeBody, beforeMime, beforeStatus string
 		beforeExisted                        bool
@@ -166,12 +190,10 @@ func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestS
 		}
 	}
 	if err := s.withSearchIndexSyncTx(tx, m.MessageID, func(existed bool) (bool, error) {
-		if existed {
-			displaced, err := displaceReusedGoogleMessageTx(tx, m)
-			if err != nil {
+		if existed && googleText {
+			if err := s.saveReusedGoogleMessageTx(tx, m); err != nil {
 				return false, err
 			}
-			existed = !displaced
 		}
 		beforeExisted = existed
 		// Record ingest_seq only at first storage for tracked Google-outgoing
@@ -244,9 +266,7 @@ func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(
 	if err != nil {
 		return err
 	}
-	// A displaced row keeps its rowid and indexed body. Only index the new row.
-	updated := existed && beforeRowID == afterRowID
-	if err := s.updateMessageSearchIndex(tx, messageID, updated, wasClean, beforeRowID, beforeBody, afterRowID, afterBody); err != nil {
+	if err := s.updateMessageSearchIndex(tx, messageID, existed, wasClean, beforeRowID, beforeBody, afterRowID, afterBody); err != nil {
 		return err
 	}
 	if wasClean {
@@ -306,6 +326,14 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
 func (s *Store) UpdateMessageReactions(messageID string, change func(stored string) (string, bool, error)) (bool, error) {
+	return s.UpdateMessageReactionsWithServerTS(messageID, 0, change)
+}
+
+// UpdateMessageReactionsWithServerTS updates a message's reactions via change
+// and records the highest Signal serverReceivedTimestamp seen on a live
+// reaction event (including idempotent deliveries where changed is false).
+// Passing serverTS <= 0 preserves the stored timestamp.
+func (s *Store) UpdateMessageReactionsWithServerTS(messageID string, serverTS int64, change func(stored string) (string, bool, error)) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -313,7 +341,8 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 	defer tx.Rollback()
 
 	var stored string
-	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	var storedServerTS int64
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -321,8 +350,57 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 		return false, err
 	}
 	reactions, changed, err := change(stored)
-	if err != nil || !changed {
+	if err != nil {
 		return false, err
+	}
+	nextServerTS := storedServerTS
+	if serverTS > nextServerTS {
+		nextServerTS = serverTS
+	}
+	if !changed {
+		if nextServerTS > storedServerTS {
+			if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, reactions, nextServerTS, messageID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ReplaceSignalDesktopReactions replaces a message's stored reactions with
+// Desktop's list if and only if desktopServerTS is strictly greater than the
+// message's latest live reaction serverReceivedTimestamp. An empty list never
+// replaces anything: Desktop reports the same empty value for a message whose
+// reactions it never saw or couldn't parse, so it isn't evidence of a removal.
+func (s *Store) ReplaceSignalDesktopReactions(messageID, reactions string, desktopServerTS int64) (bool, error) {
+	if strings.TrimSpace(reactions) == "" {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var stored string
+	var storedServerTS int64
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if desktopServerTS <= storedServerTS {
+		return false, nil
+	}
+	if reactions == stored {
+		return false, nil
 	}
 	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
 		return false, err
@@ -1325,12 +1403,9 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, 
 	if !s.ftsEnabled || (existed && beforeRowID == afterRowID && before == after) {
 		return nil
 	}
-	legacyOK := false
-	if existed {
-		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
-		if legacyOK {
-			_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
-		}
+	// Keep the old text searchable under its saved ID in v0.2.9 as well.
+	if (existed || strings.HasPrefix(messageID, savedMessagePrefix)) && scrubLegacyFTSMessageTx(tx, messageID) {
+		_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
 	}
 	if !wasClean {
 		return nil

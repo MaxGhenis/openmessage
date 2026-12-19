@@ -92,6 +92,16 @@ func assertNoVideoTemps(t *testing.T, dir string) {
 	}
 }
 
+// assertNotKept checks a response the browser must not keep or take for a
+// whole conversion.
+func assertNotKept(t *testing.T, got *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	sent := got.Result().Header
+	if got.Code != status || sent.Get("Cache-Control") != "no-store" || sent.Get("ETag") != "" || sent.Get("X-Media-Converted") != "" {
+		t.Fatalf("got %d %q %v, want an uncached %d", got.Code, got.Body, sent, status)
+	}
+}
+
 type videoDeadlineWriter struct {
 	*httptest.ResponseRecorder
 	deadline time.Time
@@ -112,21 +122,38 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	})
 	const path = "/api/media/" + mediaGoneMessageID + "?v=1"
 	original := serveMediaRequest(h, "GET", path, nil, nil)
-	if original.Code != 200 || original.Body.String() != src || original.Header().Get("ETag") == "" || original.Header().Get("X-Media-Converted") != "" {
+	originalTag := original.Header().Get("ETag")
+	if original.Code != 200 || original.Body.String() != src || originalTag == "" || original.Header().Get("X-Media-Converted") != "" {
 		t.Fatalf("original = %d %q %v", original.Code, original.Body, original.Header())
 	}
+	tag := strings.TrimSuffix(originalTag, `"`) + `-h264"`
 	assertMediaSecurityHeaders(t, original.Header(), "private, no-cache", "video/quicktime", "inline;")
 	w := &videoDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 	start := time.Now()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1"+path+"&compat=h264", nil))
-	if w.Code != 200 || w.Body.String() != src+":h264" || w.Header().Get("ETag") != "" || w.Header().Get(importSHA256Header) != "" || w.Header().Get("X-Media-Converted") != "h264" {
-		t.Fatalf("converted = %d %q %v", w.Code, w.Body, w.Header())
+	sent := w.Result().Header // Header() also shows changes made too late to send.
+	if w.Code != 200 || w.Body.String() != src+":h264" || sent.Get("ETag") != tag || sent.Get(importSHA256Header) != "" || sent.Get("X-Media-Converted") != "h264" {
+		t.Fatalf("converted = %d %q %v", w.Code, w.Body, sent)
 	}
 	if w.deadline.Before(start.Add(2*time.Minute)) || w.deadline.After(time.Now().Add(2*time.Minute)) {
 		t.Fatalf("write deadline = %v, expected conversion deadline", w.deadline)
 	}
-	assertMediaSecurityHeaders(t, w.Header(), "no-store", "video/mp4", "inline;")
+	assertMediaSecurityHeaders(t, sent, "private, no-cache", "video/mp4", "inline;")
 	assertNoVideoTemps(t, dir)
+
+	// While another video is converting, a browser that kept the result is told
+	// to reuse it. One that didn't gets an error it must not keep.
+	videoSlot.Lock()
+	kept := serveMediaRequest(h, "GET", path+"&compat=h264", nil, http.Header{"If-None-Match": {tag}})
+	busy := serveMediaRequest(h, "GET", path+"&compat=h264", nil, nil)
+	videoSlot.Unlock()
+	sent = kept.Result().Header
+	// The browser copies these onto what it kept, so the type must still be MP4.
+	if kept.Code != 304 || kept.Body.Len() != 0 || sent.Get("ETag") != tag || sent.Get("Cache-Control") != "private, no-cache" ||
+		sent.Get("X-Media-Converted") != "h264" || sent.Get("Content-Type") != "" {
+		t.Fatalf("kept = %d %q %v, want 304", kept.Code, kept.Body, sent)
+	}
+	assertNotKept(t, busy, 503)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -139,19 +166,25 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 	}
 	const size = len(src + ":h264")
 	wantRange := fmt.Sprintf("bytes %d-%d/%d", size-5, size-1, size)
-	if part.Code != 206 || part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange || part.Header().Get("X-Media-Converted") != "" {
-		t.Fatalf("range = %d %q %v, want converted tail at %s without X-Media-Converted", part.Code, part.Body, part.Header(), wantRange)
+	if part.Body.String() != ":h264" || part.Header().Get("Content-Range") != wantRange {
+		t.Fatalf("range = %d %q %v, want converted tail at %s", part.Code, part.Body, part.Header(), wantRange)
 	}
+	assertNotKept(t, part.ResponseRecorder, 206)
 	badRangeReq := httptest.NewRequest("GET", "http://127.0.0.1"+path+"&compat=h264", nil)
 	badRangeReq.Header.Set("Range", "bytes=9999-")
 	badRange := serveMediaRequest(h, "GET", path+"&compat=h264", nil, badRangeReq.Header)
 	if badRange.Code != 416 || badRange.Header().Get("X-Media-Converted") != "" {
 		t.Fatalf("unsatisfiable range = %d %v, want 416 without X-Media-Converted", badRange.Code, badRange.Header())
 	}
+	// The original was replaced, so the browser asks with the old result's ETag.
+	replaced := serveMediaRequest(h, "GET", path+"&compat=h264", nil, http.Header{"If-None-Match": {`"old-h264"`}})
+	if replaced.Code != 200 || replaced.Body.String() != src+":h264" || replaced.Result().Header.Get("ETag") != tag {
+		t.Fatalf("replaced = %d %q %v, want a new conversion", replaced.Code, replaced.Body, replaced.Result().Header)
+	}
 	assertNoVideoTemps(t, dir)
 	calls, err := os.ReadFile(filepath.Join(os.Getenv("PATH"), "calls"))
-	if err != nil || strings.Count(string(calls), "\n") != 3 {
-		t.Fatalf("expected a fresh conversion on each request, calls = %q, %v", calls, err)
+	if err != nil || strings.Count(string(calls), "\n") != 4 {
+		t.Fatalf("expected a conversion for each 200, 206 and 416, calls = %q, %v", calls, err)
 	}
 	const args = "-nostdin -y -v error -protocol_whitelist file" +
 		" -format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,hevc,h264,aac,mp3,wav" +
@@ -160,8 +193,8 @@ func TestVideoCompatLocalAndWriteDeadline(t *testing.T) {
 		" -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -movflags +faststart -fs 419430400 -f mp4 OUTPUT\n"
 	got := regexp.MustCompile(`\S*/input-\d+`).ReplaceAllString(string(calls), "INPUT")
 	got = regexp.MustCompile(`\S*/output-\d+`).ReplaceAllString(got, "OUTPUT")
-	if got != strings.Repeat(args, 3) {
-		t.Errorf("ffmpeg ran with\n%swant three times\n%s", got, args)
+	if got != strings.Repeat(args, 4) {
+		t.Errorf("ffmpeg ran with\n%swant four times\n%s", got, args)
 	}
 }
 
@@ -182,7 +215,13 @@ func TestVideoCompatLegacyAndOriginals(t *testing.T) {
 		if converted := got.Header().Get("X-Media-Converted"); converted != tc.converted {
 			t.Fatalf("%s X-Media-Converted = %q, want %q", tc.path, converted, tc.converted)
 		}
-		assertMediaSecurityHeaders(t, got.Header(), "", tc.mime, tc.disposition)
+		// These files have no ETag, and a correction can change the one a message
+		// has, so the browser must not keep their conversions.
+		cache := "private, max-age=86400"
+		if tc.converted != "" {
+			cache = "no-store"
+		}
+		assertMediaSecurityHeaders(t, got.Result().Header, cache, tc.mime, tc.disposition)
 	}
 	assertNoVideoTemps(t, dir)
 }
@@ -205,8 +244,10 @@ func TestVideoCompatProjectedAndSizeLimit(t *testing.T) {
 	}
 	const path = "/api/media/sent?compat=h264"
 	got := serveMediaRequest(h.handler, "GET", path, nil, nil)
-	if got.Code != 200 || got.Body.String() != "projected:h264" || got.Header().Get("ETag") != "" || got.Header().Get("X-Media-Converted") != "h264" {
-		t.Fatalf("projected = %d %q %v", got.Code, got.Body, got.Header())
+	sent := got.Result().Header
+	if got.Code != 200 || got.Body.String() != "projected:h264" || sent.Get("ETag") != `"`+ref.Hash+`-h264"` ||
+		sent.Get("Cache-Control") != "private, no-cache" || sent.Get("X-Media-Converted") != "h264" {
+		t.Fatalf("projected = %d %q %v", got.Code, got.Body, sent)
 	}
 	assertNoVideoTemps(t, dir)
 
@@ -220,9 +261,7 @@ func TestVideoCompatProjectedAndSizeLimit(t *testing.T) {
 	if err := os.Truncate(name, (200<<20)+1); err != nil {
 		t.Fatal(err)
 	}
-	if got := serveMediaRequest(h.handler, "GET", path, nil, nil); got.Code != 413 {
-		t.Fatalf("oversized video = %d, want 413", got.Code)
-	}
+	assertNotKept(t, serveMediaRequest(h.handler, "GET", path, nil, nil), 413)
 	assertNoVideoTemps(t, dir)
 }
 

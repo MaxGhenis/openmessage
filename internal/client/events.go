@@ -44,6 +44,7 @@ type EventHandler struct {
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
+	PhoneProtocols           *PhoneProtocols
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -199,8 +200,12 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
+	replay, err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
+		return
+	}
+	if replay {
 		return
 	}
 
@@ -229,14 +234,15 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 // StoreAndReconcileGoogleMessage atomically upserts dbMsg, optionally advances
 // conversation recency, and reconciles any matching Google tmp_ placeholder in
-// the same SQLite transaction.
-func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) error {
+// the same SQLite transaction. It reports replays of saved copies so callers
+// can skip notifications for them.
+func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (savedReplay bool, err error) {
 	if store == nil || dbMsg == nil {
-		return nil
+		return false, nil
 	}
 	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
 	if err != nil {
-		return err
+		return false, err
 	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	switch {
@@ -248,7 +254,7 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 	if res.RestoredPlaceholderID != "" {
 		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
 	}
-	return nil
+	return res.SavedReplay, nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
@@ -261,6 +267,7 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	h.PhoneProtocols.Note(conv)
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
