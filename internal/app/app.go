@@ -203,6 +203,8 @@ type App struct {
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
+	googleEditMu              sync.Mutex
+	googleEditInFlight        map[string]struct{}
 	PhoneProtocols            client.PhoneProtocols
 }
 
@@ -618,21 +620,8 @@ func (a *App) setClient(cli *client.Client) {
 	a.Client = cli
 }
 
-func (a *App) LoadAndConnect() error {
-	sessionData, err := client.LoadSession(a.SessionPath)
-	if err != nil {
-		a.setGoogleLastError(err.Error())
-		return fmt.Errorf("load session (run 'gmessages-mcp pair' first): %w", err)
-	}
-
-	cli, err := client.NewFromSession(sessionData, a.Logger)
-	if err != nil {
-		a.setGoogleLastError(err.Error())
-		return fmt.Errorf("create client: %w", err)
-	}
-	a.setClient(cli)
-
-	a.EventHandler = &client.EventHandler{
+func (a *App) newGoogleEventHandler(cli *client.Client) *client.EventHandler {
+	return &client.EventHandler{
 		Store:       a.Store,
 		Logger:      a.Logger,
 		SessionPath: a.SessionPath,
@@ -640,7 +629,8 @@ func (a *App) LoadAndConnect() error {
 		OnConversationsChange: func() {
 			a.emitConversationsChange()
 		},
-		OnIncomingMessage: a.OnIncomingMessage,
+		OnIncomingMessage:      a.OnIncomingMessage,
+		OnGoogleEditCandidates: a.startGoogleEditCheck,
 		OnPendingMedia: func(conversationID, messageID string) {
 			a.StartPendingMediaRefresh(conversationID, messageID)
 		},
@@ -682,6 +672,22 @@ func (a *App) LoadAndConnect() error {
 			a.Logger.Warn().Msg("Disconnected from Google Messages")
 		},
 	}
+}
+
+func (a *App) LoadAndConnect() error {
+	sessionData, err := client.LoadSession(a.SessionPath)
+	if err != nil {
+		a.setGoogleLastError(err.Error())
+		return fmt.Errorf("load session (run 'gmessages-mcp pair' first): %w", err)
+	}
+
+	cli, err := client.NewFromSession(sessionData, a.Logger)
+	if err != nil {
+		a.setGoogleLastError(err.Error())
+		return fmt.Errorf("create client: %w", err)
+	}
+	a.setClient(cli)
+	a.EventHandler = a.newGoogleEventHandler(cli)
 	// Wrap the handler so a panic on a malformed event can't kill libgm's
 	// single long-poll goroutine (it has no recover() of its own). A dead
 	// goroutine would freeze SMS while Connected stayed true — the zombie. On
