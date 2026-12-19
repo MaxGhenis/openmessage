@@ -1685,6 +1685,93 @@ func TestProjectorRefusesAdoptedGoogleWriteWhenLegacyPlatformChangesConcurrently
 	}
 }
 
+func TestProjectorDoesNotProjectReverseSpacedSignalIntoNormalizedLegacyThread(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	nowMS := time.Now().UnixMilli()
+
+	const spacedLegacyID = "signal:  +16505550100"
+	const canonicalLegacyID = "signal:+16505550100"
+	spacedV2ID := v2keys.DeriveID("conversation", signalAccountID, spacedLegacyID)
+
+	for _, id := range []string{spacedLegacyID, canonicalLegacyID} {
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: id,
+			Name:           "Signal Friend",
+			Participants:   `[{"name":"Signal Friend","number":"+16505550100"}]`,
+			LastMessageTS:  nowMS,
+			SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(%q): %v", id, err)
+		}
+	}
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: signalAccountID, BridgeKey: "signal", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertAccount(): %v", err)
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: spacedV2ID, AccountID: signalAccountID, RemoteConversationID: canonicalLegacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Signal Friend",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+
+	adapter := scripted.New(signalAccountID, bridge.PlatformSignal)
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "signal:1700000099999",
+		AcceptedAt:      time.Now(),
+	})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service := newSubmitTestService(t, v2, registry, nil)
+
+	sub, err := service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:      signalAccountID,
+			ConversationID: spacedV2ID,
+			IdempotencyKey: "reverse-spaced-signal-rollback-proj",
+		},
+		Body: "must not land in canonical normalized signal thread",
+	})
+	if err != nil {
+		t.Fatalf("SendText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil || delivery.State != messaging.OutboxConfirmed {
+		t.Fatalf("delivery after DispatchDue = (%+v, %v), want confirmed", delivery, err)
+	}
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: time.Now,
+	}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+
+	if msgs, err := legacy.GetMessagesByConversation(canonicalLegacyID, 50); err != nil || len(msgs) != 0 {
+		t.Fatalf("canonical legacy thread %q messages = (%d, %v), want 0", canonicalLegacyID, len(msgs), err)
+	}
+	for _, convID := range events.conversationIDs {
+		if convID == canonicalLegacyID {
+			t.Fatalf("published conversationIDs = %v, must not publish for %q", events.conversationIDs, canonicalLegacyID)
+		}
+	}
+}
+
 func TestProjectorSkipsHistoricalSnapshotFreeDerivedGoogleConfirmation(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)
 	const legacyID = "google-migrated"

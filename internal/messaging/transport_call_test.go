@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/quick"
 	"time"
@@ -800,16 +801,43 @@ func TestShutdownWithoutAGraceUsesTheDefaultGrace(t *testing.T) {
 	}
 }
 
+type contentionObservingLocker struct {
+	mu              sync.Mutex
+	lockCalls       atomic.Int32
+	secondAttempted chan struct{}
+	secondAcquired  chan struct{}
+}
+
+func (l *contentionObservingLocker) Lock() {
+	n := l.lockCalls.Add(1)
+	if n == 2 {
+		close(l.secondAttempted)
+	}
+	l.mu.Lock()
+	if n == 2 {
+		close(l.secondAcquired)
+	}
+}
+
+func (l *contentionObservingLocker) Unlock() {
+	l.mu.Unlock()
+}
+
 // TestMediaCaptionGateAbandonSerializesAgainstRegistration deterministically
-// proves that Abandon and StartPreCaptionCheck are mutually exclusive: a
-// registration launched at the abandonment decision boundary cannot complete
-// concurrently with Abandon (as it would between two split CAS operations) and
-// must observe a terminal abandoned state when it runs afterward.
+// proves that Abandon and StartPreCaptionCheck contend on the same lock:
+// registration is launched inside Abandon and observed attempting Lock() before
+// Abandon proceeds, must not acquire the lock or complete until Abandon unlocks,
+// and must observe a terminal abandoned state when it runs afterward.
 func TestMediaCaptionGateAbandonSerializesAgainstRegistration(t *testing.T) {
+	locker := &contentionObservingLocker{
+		secondAttempted: make(chan struct{}),
+		secondAcquired:  make(chan struct{}),
+	}
 	registered := make(chan struct{})
 	abandonedDone := make(chan struct{})
 	allowDone := make(chan bool, 1)
 	var gate mediaCaptionGate
+	gate.locker = locker
 	gate.onAbandonLocked = func() {
 		go func() {
 			allow := gate.StartPreCaptionCheck()
@@ -818,15 +846,31 @@ func TestMediaCaptionGateAbandonSerializesAgainstRegistration(t *testing.T) {
 			allowDone <- allow()
 		}()
 		select {
+		case <-locker.secondAttempted:
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for StartPreCaptionCheck to attempt lock acquisition")
+			return
+		}
+		select {
+		case <-locker.secondAcquired:
+			t.Errorf("StartPreCaptionCheck acquired lock while Abandon still held it")
+		default:
+		}
+		select {
 		case <-registered:
 			t.Errorf("StartPreCaptionCheck completed concurrently with Abandon decision")
-		case <-time.After(20 * time.Millisecond):
+		default:
 		}
 	}
 
 	gate.Abandon()
 	close(abandonedDone)
 
+	select {
+	case <-locker.secondAcquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartPreCaptionCheck to acquire lock after Abandon")
+	}
 	select {
 	case <-registered:
 	case <-time.After(5 * time.Second):

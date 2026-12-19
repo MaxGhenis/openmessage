@@ -1248,21 +1248,30 @@ const (
 // interleaving can allow a caption SendMessage after transport abandonment.
 type mediaCaptionGate struct {
 	mu              sync.Mutex
+	locker          sync.Locker // optional test override; nil uses &mu
 	state           int
-	onAbandonLocked func() // test hook run inside Abandon while holding mu
+	onAbandonLocked func() // test hook run inside Abandon while holding lock
+}
+
+func (g *mediaCaptionGate) lock() sync.Locker {
+	if g.locker != nil {
+		return g.locker
+	}
+	return &g.mu
 }
 
 func (g *mediaCaptionGate) StartPreCaptionCheck() func() bool {
-	g.mu.Lock()
+	mu := g.lock()
+	mu.Lock()
 	if g.state != captionGateNone {
-		g.mu.Unlock()
+		mu.Unlock()
 		return func() bool { return false }
 	}
 	g.state = captionGateRechecking
-	g.mu.Unlock()
+	mu.Unlock()
 	return func() bool {
-		g.mu.Lock()
-		defer g.mu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
 		if g.state != captionGateRechecking {
 			return false
 		}
@@ -1272,7 +1281,8 @@ func (g *mediaCaptionGate) StartPreCaptionCheck() func() bool {
 }
 
 func (g *mediaCaptionGate) Abandon() {
-	g.mu.Lock()
+	mu := g.lock()
+	mu.Lock()
 	if g.onAbandonLocked != nil {
 		g.onAbandonLocked()
 	}
@@ -1282,12 +1292,13 @@ func (g *mediaCaptionGate) Abandon() {
 	case captionGateNone:
 		g.state = captionGateAbandonedEarly
 	}
-	g.mu.Unlock()
+	mu.Unlock()
 }
 
 func (g *mediaCaptionGate) State() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	mu := g.lock()
+	mu.Lock()
+	defer mu.Unlock()
 	return g.state
 }
 

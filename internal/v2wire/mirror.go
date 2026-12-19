@@ -251,11 +251,11 @@ func resolveLegacyConversationID(legacy *db.Store, conv sqlite.Conversation) (st
 		}
 	}
 	if conv.RemoteConversationID != "" && conv.RemoteConversationID != conv.ConversationID {
-		// A Google v2 conversation whose remote ID no longer matches its derived
-		// primary key was displaced or rebound, so its current remote ID may
-		// belong to another thread in the legacy store.
-		if conv.AccountID == googleAccountID &&
-			conv.ConversationID != v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
+		// A v2 conversation whose remote ID no longer matches its derived
+		// primary key was displaced, rebound, or migrated from a differently
+		// formatted legacy ID (such as a spaced Signal ID), so its current
+		// remote ID may belong to another thread in the legacy store.
+		if conv.ConversationID != v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
 			return "", nil
 		}
 		if _, err := legacy.GetConversation(conv.RemoteConversationID); err == nil {
