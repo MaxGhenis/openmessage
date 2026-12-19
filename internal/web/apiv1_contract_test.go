@@ -1357,3 +1357,207 @@ func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {
 	verifyTmpV2Replays(t, "after-v2-parent-echo-repoint-and-displaced")
 	verifyCanonicalCopyReplays(t, "after-v2-parent-echo-repoint-and-displaced")
 }
+
+func TestV1LegacyMixedAliasReplyReplayAcrossParentEchoRepoint(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstIsTmpV2  bool
+		secondIsTmpV2 bool
+	}{
+		{name: "tmp_v2 creates mirror then canonical reuses it", firstIsTmpV2: true, secondIsTmpV2: false},
+		{name: "canonical creates mirror then tmp_v2 reuses it", firstIsTmpV2: false, secondIsTmpV2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newA3Harness(t, true)
+			h.sender.mu.Lock()
+			h.sender.returnRequestID = true
+			h.sender.mu.Unlock()
+			nowMS := time.Now().UnixMilli()
+			const legacyID = "google-mixed-alias-thread"
+			v2ConvID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+
+			if err := h.legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID, Name: "Alice",
+				Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+				LastMessageTS: nowMS, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(): %v", err)
+			}
+			if err := h.v2.UpsertAccount(sqlite.Account{
+				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertAccount(): %v", err)
+			}
+			if err := h.v2.UpsertConversation(sqlite.Conversation{
+				ConversationID: v2ConvID, AccountID: "google-primary", RemoteConversationID: legacyID,
+				Kind: sqlite.ConversationKindDirect, Title: "Alice",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("v2.UpsertConversation(): %v", err)
+			}
+			const aliceID = "http-mixed-alias-alice"
+			if err := h.v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+				MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("v2.UpsertIdentity(Alice): %v", err)
+			}
+			if err := h.v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+				AccountID: "google-primary", ConversationID: v2ConvID, IdentityID: aliceID,
+				Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+			}}); err != nil {
+				t.Fatalf("v2.ReplaceConversationParticipants(Alice): %v", err)
+			}
+
+			postTextWithReply := func(t *testing.T, key, body, replyToID string) a3HTTPResponse {
+				t.Helper()
+				fields := map[string]string{
+					"conversation_id": legacyID,
+					"body":            body,
+					"idempotency_key": key,
+				}
+				if replyToID != "" {
+					fields["reply_to_id"] = replyToID
+				}
+				raw, err := json.Marshal(fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", raw)
+			}
+			postMediaWithReply := func(t *testing.T, key, caption, replyToID string, payload []byte) a3HTTPResponse {
+				t.Helper()
+				var buf bytes.Buffer
+				w := multipart.NewWriter(&buf)
+				if err := w.WriteField("conversation_id", legacyID); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.WriteField("idempotency_key", key); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.WriteField("caption", caption); err != nil {
+					t.Fatal(err)
+				}
+				if replyToID != "" {
+					if err := w.WriteField("reply_to_id", replyToID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				part, err := w.CreateFormFile("file", "mixed.jpg")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := part.Write(payload); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
+			}
+
+			// 1. Commit & dispatch parent message (confirmed with provisional request ID).
+			parentResp := postTextWithReply(t, "mixed-parent-key", "parent msg", "")
+			assertA3Status(t, parentResp, http.StatusOK)
+			parentSub := decodeA3JSON[v1SubmissionResponse](t, parentResp.body)
+			if _, err := h.service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(parent): %v", err)
+			}
+			outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			parentRow, err := outboxRepo.FindByID(context.Background(), parentSub.OutboxID)
+			if err != nil {
+				t.Fatalf("FindByID(parent): %v", err)
+			}
+
+			// 2. Legacy receives exact canonical echo while v2 ingest lags.
+			tmpV2ID := db.GoogleV2PlaceholderID(parentRow.TransportRequestID)
+			const canonicalEchoID = "gm-mixed-canon-echo"
+			if err := h.legacy.UpsertMessage(&db.Message{
+				MessageID: canonicalEchoID, ConversationID: legacyID, Body: "parent msg",
+				TimestampMS: nowMS + 500, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("seed canonical echo: %v", err)
+			}
+			if err := h.legacy.EnsureOutgoingTmpAliasEchoed(tmpV2ID, canonicalEchoID); err != nil {
+				t.Fatalf("EnsureOutgoingTmpAliasEchoed(): %v", err)
+			}
+			if err := h.legacy.UpsertMessage(&db.Message{
+				MessageID: "gm-mixed-other", ConversationID: legacyID, Body: "other",
+				TimestampMS: nowMS - 1000, Status: "delivered", IsFromMe: true, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("seed other target: %v", err)
+			}
+
+			firstTarget := canonicalEchoID
+			if tc.firstIsTmpV2 {
+				firstTarget = tmpV2ID
+			}
+			secondTarget := canonicalEchoID
+			if tc.secondIsTmpV2 {
+				secondTarget = tmpV2ID
+			}
+
+			// 3. First reply creates the legacy-reply copy; second reply uses the other
+			// alias and reuses the same copy via GetMessageByRemote.
+			mediaPayload := []byte("mixed-alias-jpeg-bytes")
+			firstTextResp := postTextWithReply(t, "mixed-text-key", "first mixed text", firstTarget)
+			assertA3Status(t, firstTextResp, http.StatusOK)
+			firstText := decodeA3JSON[v1SubmissionResponse](t, firstTextResp.body)
+
+			secondMediaResp := postMediaWithReply(t, "mixed-media-key", "second mixed media", secondTarget, mediaPayload)
+			assertA3Status(t, secondMediaResp, http.StatusOK)
+			secondMedia := decodeA3JSON[v1SubmissionResponse](t, secondMediaResp.body)
+
+			// 4. V2 ingest processes parent echo, deleting the legacy-reply copy via repointLocalMessage.
+			echoOutcome, err := h.service.ObserveTransportEcho(context.Background(), messaging.TransportEcho{
+				AccountID:          "google-primary",
+				TransportRequestID: parentRow.TransportRequestID,
+				RemoteMessageID:    canonicalEchoID,
+			})
+			if err != nil || echoOutcome != messaging.EchoEnriched {
+				t.Fatalf("ObserveTransportEcho(parent) = (%q, %v), want (enriched, nil)", echoOutcome, err)
+			}
+			msgRepo, err := sqlite.NewMessageRepository(h.v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewMessageRepository(): %v", err)
+			}
+			surviving, err := msgRepo.GetMessageByRemote(context.Background(), "google-primary", v2ConvID, canonicalEchoID)
+			if err != nil || surviving.MessageID != parentSub.LocalMessageID {
+				t.Fatalf("surviving message after repoint = (%+v, %v), want parent %q", surviving, err, parentSub.LocalMessageID)
+			}
+
+			verifyMixed := func(t *testing.T, phase string) {
+				t.Helper()
+				rt := postTextWithReply(t, "mixed-text-key", "first mixed text", firstTarget)
+				assertA3Status(t, rt, http.StatusOK)
+				rtSub := decodeA3JSON[v1SubmissionResponse](t, rt.body)
+				if !rtSub.Deduplicated || rtSub.OutboxID != firstText.OutboxID {
+					t.Fatalf("%s text replay (%q) = %+v, want deduplicated %q", phase, firstTarget, rtSub, firstText.OutboxID)
+				}
+				rm := postMediaWithReply(t, "mixed-media-key", "second mixed media", secondTarget, mediaPayload)
+				assertA3Status(t, rm, http.StatusOK)
+				rmSub := decodeA3JSON[v1SubmissionResponse](t, rm.body)
+				if !rmSub.Deduplicated || rmSub.OutboxID != secondMedia.OutboxID {
+					t.Fatalf("%s media replay (%q) = %+v, want deduplicated %q", phase, secondTarget, rmSub, secondMedia.OutboxID)
+				}
+				assertA3Status(t, postTextWithReply(t, "mixed-text-key", "mutated", firstTarget), http.StatusConflict)
+				assertA3Status(t, postTextWithReply(t, "mixed-text-key", "first mixed text", "gm-mixed-other"), http.StatusConflict)
+				assertA3Status(t, postMediaWithReply(t, "mixed-media-key", "mutated", secondTarget, mediaPayload), http.StatusConflict)
+				assertA3Status(t, postMediaWithReply(t, "mixed-media-key", "second mixed media", "gm-mixed-other", mediaPayload), http.StatusConflict)
+			}
+
+			verifyMixed(t, "after-repoint")
+			if _, err := h.v2.DisplaceConversationRemoteID("google-primary", legacyID, nowMS+2000); err != nil {
+				t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+			}
+			verifyMixed(t, "after-repoint-and-displaced")
+		})
+	}
+}

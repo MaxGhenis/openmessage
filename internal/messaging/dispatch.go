@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -634,21 +635,34 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		imageSentAtMS.CompareAndSwap(0, s.clock.Now().UnixMilli())
 	}
 	const (
-		captionGateNone             int32 = 0
-		captionGateRechecking       int32 = 1
-		captionGateAttempted        int32 = 2
-		captionGateAbandonedNotSent int32 = 3
-		captionGateAbandonedEarly   int32 = 4
+		captionGateNone             = 0
+		captionGateRechecking       = 1
+		captionGateAttempted        = 2
+		captionGateAbandonedNotSent = 3
+		captionGateAbandonedEarly   = 4
 	)
-	var captionGate atomic.Int32
+	var (
+		captionGateMu    sync.Mutex
+		captionGateState int
+	)
 	request.StartPreCaptionCheck = func() func() bool {
-		if !captionGate.CompareAndSwap(captionGateNone, captionGateRechecking) {
+		captionGateMu.Lock()
+		if captionGateState != captionGateNone {
+			captionGateMu.Unlock()
 			// Abandonment already closed the call before pre-caption verification
 			// began: withhold the caption unconditionally.
 			return func() bool { return false }
 		}
+		captionGateState = captionGateRechecking
+		captionGateMu.Unlock()
 		return func() bool {
-			return captionGate.CompareAndSwap(captionGateRechecking, captionGateAttempted)
+			captionGateMu.Lock()
+			defer captionGateMu.Unlock()
+			if captionGateState != captionGateRechecking {
+				return false
+			}
+			captionGateState = captionGateAttempted
+			return true
 		}
 	}
 	closeReader = false
@@ -660,24 +674,46 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			return dispatchLease.Media.SendMedia(callCtx, request)
 		},
 		func() {
-			if !captionGate.CompareAndSwap(captionGateRechecking, captionGateAbandonedNotSent) {
-				captionGate.CompareAndSwap(captionGateNone, captionGateAbandonedEarly)
+			captionGateMu.Lock()
+			switch captionGateState {
+			case captionGateRechecking:
+				captionGateState = captionGateAbandonedNotSent
+			case captionGateNone:
+				captionGateState = captionGateAbandonedEarly
 			}
+			captionGateMu.Unlock()
 		})
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	// Runs once the outcome below is recorded, whichever it is.
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
-		if opErr, ok := asOpError(sendErr); ok && opErr.Operation == transportTimeoutOperation &&
-			captionGate.Load() == captionGateAbandonedNotSent {
-			opErr.Operation = "send_media_caption_not_sent"
-			opErr.Dispatch = bridge.DispatchUncertain
-			opErr.Cause = fmt.Errorf(
-				"the image was sent, but pre-caption recipient verification was abandoned before sending the caption: %w",
-				opErr.Cause,
-			)
-			sendErr = opErr
+		if opErr, ok := asOpError(sendErr); ok && opErr.Operation == transportTimeoutOperation {
+			captionGateMu.Lock()
+			finalCaptionGate := captionGateState
+			captionGateMu.Unlock()
+			switch finalCaptionGate {
+			case captionGateAbandonedNotSent:
+				opErr.Operation = "send_media_caption_not_sent"
+				opErr.Dispatch = bridge.DispatchUncertain
+				opErr.Cause = fmt.Errorf(
+					"the image was sent, but pre-caption recipient verification was abandoned before sending the caption: %w",
+					opErr.Cause,
+				)
+				sendErr = opErr
+			case captionGateAbandonedEarly:
+				if dispatchLease.Platform == bridge.PlatformGoogle &&
+					conversationRef.ExactPeers &&
+					strings.TrimSpace(message.Body) != "" {
+					opErr.Operation = "transport_timeout_caption_not_sent"
+					opErr.Dispatch = bridge.DispatchUncertain
+					opErr.Cause = fmt.Errorf(
+						"media transport was abandoned before image delivery was confirmed, and the caption was withheld: %w",
+						opErr.Cause,
+					)
+					sendErr = opErr
+				}
+			}
 		}
 		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googleKind, googlePeerIDs)
 	}

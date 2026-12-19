@@ -1287,13 +1287,13 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 				}
 			},
 		}
-		_, service, clock, _, sub := setup(t, fake)
+		store, service, clock, convID, sub := setup(t, fake)
 
 		// Release the first SendMessage (image) inside defer deadline.Stop(), which
 		// runs AFTER s.transport.abandon records abandonment (transitioning None ->
-		// AbandonedEarly) and BEFORE defer cancel() cancels callCtx. The adapter sees
-		// image SUCCESS + live ctx + matching 3rd lookup, and MUST still be blocked
-		// from sending the caption by the terminal gate.
+		// AbandonedEarly under captionGateMu) and BEFORE defer cancel() cancels callCtx.
+		// The adapter sees image SUCCESS + live ctx + matching 3rd lookup, and MUST
+		// still be blocked from sending the caption by the terminal gate.
 		clock.mu.Lock()
 		clock.onStop = func() {
 			close(releaseImageSend)
@@ -1350,14 +1350,98 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 		if len(fake.sent) != 1 {
 			t.Fatalf("SendMessage calls = %d, want 1 (late caption gate must withhold caption)", len(fake.sent))
 		}
-		// Because abandonment fired while the image call itself was unresolved,
-		// the stored error_code retains transport_timeout uncertainty.
+		// Because abandonment fired while the image call itself was unresolved AND
+		// terminally withheld the caption, the stored error_code records both.
 		delivery, err := service.Get(ctx, sub.OutboxID)
 		if err != nil {
 			t.Fatalf("service.Get(): %v", err)
 		}
-		if delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "transport_timeout" {
-			t.Fatalf("delivery = %+v, want uncertain with transport_timeout", delivery)
+		if delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "transport_timeout_caption_not_sent" {
+			t.Fatalf("delivery = %+v, want uncertain with transport_timeout_caption_not_sent", delivery)
+		}
+
+		outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		row, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(): %v", err)
+		}
+
+		// 1. Tagged image echo binds the image while keeping uncertainty and caption-withheld code.
+		if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: row.TransportRequestID,
+			RemoteMessageID:    "gm-img-early-abandon-echo",
+		}); err != nil {
+			t.Fatalf("ObserveTransportEcho(): %v", err)
+		}
+		afterImg, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || afterImg.State != messaging.OutboxUncertain ||
+			afterImg.RemoteMessageID != "gm-img-early-abandon-echo" ||
+			afterImg.ErrorCode != "transport_timeout_caption_not_sent" {
+			t.Fatalf("delivery after tagged image echo = (%+v, %v), want uncertain bound to gm-img-early-abandon-echo with transport_timeout_caption_not_sent", afterImg, err)
+		}
+
+		// 2. Unrelated matching phone text must NOT split the withheld caption or confirm the intent.
+		clock.Advance(time.Second)
+		msgRepo, err := sqlite.NewMessageRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		if _, err := msgRepo.AppendInbox(ctx, sqlite.InboxRecord{
+			InboxID: "inbox-early-abandoned-text", AccountID: reactionDispatchAccountID, Generation: 1,
+			DedupeKey: "early-abandoned-text", Codec: "test", CodecVersion: 1, Payload: []byte("{}"),
+		}); err != nil {
+			t.Fatalf("AppendInbox(): %v", err)
+		}
+		if err := msgRepo.ProjectMessage(ctx, sqlite.MessageProjection{
+			InboxID: "inbox-early-abandoned-text",
+			Message: sqlite.Message{
+				MessageID: "msg-early-abandoned-unrelated-text", ConversationID: convID,
+				AccountID: reactionDispatchAccountID, RemoteMessageID: "gm-early-abandoned-unrelated-text",
+				Direction: sqlite.MessageDirectionOutgoing, Body: "caption under deadline",
+				State: sqlite.MessageStateActive, OccurredAtMS: clock.Now().UnixMilli(),
+			},
+		}); err != nil {
+			t.Fatalf("ProjectMessage(): %v", err)
+		}
+		if _, err := service.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
+			AccountID:            reactionDispatchAccountID,
+			RemoteConversationID: "remote-conversation",
+			RemoteMessageID:      "gm-early-abandoned-unrelated-text",
+			Body:                 "caption under deadline",
+			OccurredAt:           clock.Now(),
+			SeenAt:               clock.Now(),
+		}); err != nil {
+			t.Fatalf("ObserveUncorrelatedEcho(): %v", err)
+		}
+
+		// 3. Direct ReconcileCaptionEcho and startup repair must also leave it untouched.
+		captionOutcome, err := outboxRepo.ReconcileCaptionEcho(ctx, sqlite.ReconcileRequest{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: row.TransportRequestID,
+			ResultRemoteID:     "gm-early-abandoned-tagged-caption",
+		})
+		if err != nil || captionOutcome != sqlite.ReconcileOutcomeNoop {
+			t.Fatalf("ReconcileCaptionEcho() = (%q, %v), want (noop, nil)", captionOutcome, err)
+		}
+		if _, err := outboxRepo.RepairUncorrelatedEchoDuplicates(ctx); err != nil {
+			t.Fatalf("RepairUncorrelatedEchoDuplicates(): %v", err)
+		}
+		afterRepair, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || afterRepair.State != messaging.OutboxUncertain ||
+			afterRepair.RemoteMessageID != "gm-img-early-abandon-echo" ||
+			afterRepair.ErrorCode != "transport_timeout_caption_not_sent" {
+			t.Fatalf("delivery after repair = (%+v, %v), want still uncertain bound to gm-img-early-abandon-echo with transport_timeout_caption_not_sent", afterRepair, err)
+		}
+		sentMsg, err := msgRepo.GetMessage(ctx, sub.LocalMessageID)
+		if err != nil || sentMsg.Body != "caption under deadline" {
+			t.Fatalf("sent media local message = (%+v, %v), want unsplit caption body preserved", sentMsg, err)
+		}
+		if msg, err := msgRepo.GetMessage(ctx, "msg-early-abandoned-unrelated-text"); err != nil || msg.Body != "caption under deadline" {
+			t.Fatalf("unrelated phone text = (%+v, %v), want intact", msg, err)
 		}
 	})
 }

@@ -170,7 +170,7 @@ const unsplitCaptionPredicate = `
 	o.kind = 'media'
 	AND m.body <> ''
 	AND o.caption_remote_id IS NULL
-	AND NOT (o.state = 'uncertain' AND COALESCE(o.error_code, '') = 'send_media_caption_not_sent')
+	AND NOT (o.state = 'uncertain' AND COALESCE(o.error_code, '') IN ('send_media_caption_not_sent', 'transport_timeout_caption_not_sent'))
 	AND ` + sendWentOutPredicate
 
 // mediaEchoPredicate and textEchoPredicate tell the two kinds of echo apart.
@@ -741,7 +741,8 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	if err != nil {
 		return "", fmt.Errorf("reconcile caption echo: read media send: %w", err)
 	}
-	if claimed.Valid || (state == OutboxUncertain && errorCode == "send_media_caption_not_sent") {
+	if claimed.Valid || (state == OutboxUncertain &&
+		(errorCode == "send_media_caption_not_sent" || errorCode == "transport_timeout_caption_not_sent")) {
 		return ReconcileOutcomeNoop, nil
 	}
 	switch state {

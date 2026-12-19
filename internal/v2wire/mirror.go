@@ -873,7 +873,7 @@ func MirrorReplyTarget(
 	}
 	target = resolvedTarget
 
-	key := legacyReplyMirrorKey(accountID, conversationID, legacyMessageID)
+	key := legacyReplyMirrorKey(accountID, conversationID, remoteMessageID)
 	messageID := "legacy-reply:" + key
 	inboxID := "legacy-reply-inbox:" + key
 	effectiveInboxID, err := repository.AppendInbox(ctx, sqlite.InboxRecord{

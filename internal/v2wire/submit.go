@@ -335,7 +335,7 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 	if err != nil {
 		return nil, fmt.Errorf("open replay reply target repo: %w", err)
 	}
-	existingID, _, _, err := resolveExistingReplyTargetInV2(
+	existingID, _, remoteMessageID, err := resolveExistingReplyTargetInV2(
 		ctx, legacy, v2, repository, legacyMessageID, target, accountID, conversationID,
 	)
 	if err != nil {
@@ -371,9 +371,13 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 	}
 	// If v2 echo reconciliation later merged and deleted a legacy-reply copy into
 	// the surviving canonical/parent message (repointLocalMessage), retain the
-	// deterministic legacy-reply ID as a read-only replay candidate once v2
-	// ownership of the target in (accountID, conversationID) has been verified.
+	// deterministic legacy-reply ID (keyed by canonical remoteMessageID so mixed
+	// aliases converge on one ID, plus legacyMessageID for pre-existing rows) as
+	// read-only replay candidates once v2 target ownership is verified.
 	if existingID != "" {
+		if remoteMessageID != "" {
+			appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, remoteMessageID))
+		}
 		appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID))
 	}
 	if len(candidates) == 0 {
