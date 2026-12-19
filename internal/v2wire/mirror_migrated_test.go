@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/quick"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
@@ -301,7 +302,7 @@ func TestSubmitTextOnMigratedStoreUsesMirrorWithoutDeviceCollision(t *testing.T)
 		t.Fatalf("SubmitText(migrated conversation): %v", err)
 	}
 	wantV2ID := v2keys.DeriveID("conversation", googleAccountID, "google-migrated")
-	repo, err := sqlite.NewMessageRepository(v2, nil)
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
 	if err != nil {
 		t.Fatalf("NewMessageRepository(): %v", err)
 	}

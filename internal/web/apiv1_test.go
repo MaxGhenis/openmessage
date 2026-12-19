@@ -464,23 +464,19 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp := h.request(
-		t,
-		http.MethodPost,
-		"/api/v1/outbox/messages",
-		fmt.Sprintf(`{"conversation_id":%q,"body":"hello migrated","idempotency_key":"migrated-http-send-1"}`, migratedLegacyID),
-		nil,
-	)
-	assertA3Status(t, resp, http.StatusAccepted)
-	var payload struct {
-		OutboxID       string `json:"outbox_id"`
-		ConversationID string `json:"conversation_id"`
+	resp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-1", "hello migrated")
+	assertA3Status(t, resp, http.StatusOK)
+	submission := decodeA3JSON[v1SubmissionResponse](t, resp.body)
+	if submission.OutboxID == "" || submission.LocalMessageID == "" {
+		t.Fatalf("submission = %+v, want non-empty outbox_id and local_message_id", submission)
 	}
-	if err := json.Unmarshal(resp.body, &payload); err != nil {
-		t.Fatalf("decode response: %v (%s)", err, resp.body)
+	repo, err := sqlite.NewMessageRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
 	}
-	if payload.OutboxID == "" || payload.ConversationID != migratedV2ID {
-		t.Fatalf("response = %+v, want outbox_id and adopted conversation_id %q", payload, migratedV2ID)
+	queued, err := repo.GetMessage(context.Background(), submission.LocalMessageID)
+	if err != nil || queued.ConversationID != migratedV2ID {
+		t.Fatalf("queued v2 message = %+v, %v; want adopted conversation_id %q", queued, err, migratedV2ID)
 	}
 }
 

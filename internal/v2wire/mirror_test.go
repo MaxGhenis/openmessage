@@ -299,9 +299,11 @@ func TestMirrorReplyTargetSignalBareIDReuse(t *testing.T) {
 					if err := v2.UpsertIdentity(sqlite.Identity{
 						IdentityID:     senderID,
 						AccountID:      signalAccountID,
-						AddressKind:    sqlite.AddressKindPhone,
+						Kind:           sqlite.IdentityKind("phone"),
 						CanonicalValue: "+15551230000",
+						RawValue:       "+15551230000",
 						DisplayName:    "Peer",
+						MetadataJSON:   "{}",
 						CreatedAtMS:    ts,
 						UpdatedAtMS:    ts,
 					}); err != nil {
@@ -327,7 +329,7 @@ func TestMirrorReplyTargetSignalBareIDReuse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("MirrorReplyTarget(): %v", err)
 			}
-			repo, err := sqlite.NewMessageRepository(v2, nil)
+			repo, err := sqlite.NewMessageRepository(v2, time.Now)
 			if err != nil {
 				t.Fatalf("NewMessageRepository(): %v", err)
 			}
