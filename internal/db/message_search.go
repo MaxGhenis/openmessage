@@ -351,15 +351,8 @@ func (s *Store) searchMessagesIndexedByTrigram(query, trigram string, f SearchFi
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := scanMessagesWithDirtySentinel(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := s.AttachMessageIdempotencyKeys(msgs); err != nil {
-		return nil, err
-	}
-	return msgs, nil
+	defer rows.Close()
+	return scanMessagesWithDirtySentinel(rows)
 }
 
 func scanMessagesWithDirtySentinel(rows interface {
@@ -399,7 +392,8 @@ func (s *Store) searchMessagesLike(query string, f SearchFilter) ([]*Message, er
 	if err != nil {
 		return nil, err
 	}
-	return s.scanMessagesWithKeys(rows)
+	defer rows.Close()
+	return scanMessages(rows)
 }
 
 // searchLikePattern is the LIKE pattern for a body that contains query. Both

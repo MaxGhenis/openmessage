@@ -417,6 +417,6 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
 		return db.OutgoingSendStatusFailed, 0, "", "", nil
 	default:
-		return "", 0, "", delivery.IdempotencyKey, nil
+		return "", 0, "", "", nil
 	}
 }

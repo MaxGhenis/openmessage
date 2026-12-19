@@ -740,9 +740,34 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 				if bridge.IsFailedSendStatus(msg.Status) {
 					keyStatus = db.OutgoingSendStatusFailed
 				}
-				if err := store.CompleteOutgoingSendKey(msg.IdempotencyKey, msg.MessageID, keyStatus); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
+				plat := strings.TrimSpace(msg.SourcePlatform)
+				if plat == "" || plat == "sms" {
+					wireID := "e2e-wire-" + msg.IdempotencyKey
+					if _, aliasErr := store.ReserveGoogleTmpAliasForSendKey(wireID, msg.IdempotencyKey, msg.IdempotencyKey, req.ConversationID); aliasErr != nil {
+						http.Error(w, aliasErr.Error(), http.StatusInternalServerError)
+						return
+					}
+					if err := store.CompleteOutgoingSendKeyForWire(msg.IdempotencyKey, wireID, msg.MessageID, keyStatus); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					if _, err := store.StoreGoogleMessageAndReconcile(msg, wireID, true); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+				} else {
+					if err := store.BindOutgoingSendKeyWireID(msg.IdempotencyKey, msg.MessageID); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					if err := store.CompleteOutgoingSendKeyForWire(msg.IdempotencyKey, msg.MessageID, msg.MessageID, keyStatus); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					if err := store.RecordOutgoingDeliveryEvidence(msg.MessageID, msg.MessageID, msg.Status); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
 				}
 			}
 		}
