@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 // Google Messages normally echoes a sent message with the TmpID it was sent
@@ -434,7 +436,8 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 				SELECT a.mime FROM message_attachments AS a
 				WHERE a.message_id = e.message_id
 				ORDER BY a.ordinal LIMIT 1
-			), '')
+			), ''),
+			COALESCE(e.legacy_send_status, '')
 		FROM messages AS e
 		WHERE e.account_id = ?
 		  AND e.conversation_id = ?
@@ -461,10 +464,13 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	incomingIsRow := false
 	for rows.Next() {
 		var echo echoCandidate
-		var mime string
-		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &mime); err != nil {
+		var mime, legacySendStatus string
+		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &mime, &legacySendStatus); err != nil {
 			rows.Close()
 			return 0, false, fmt.Errorf("scan echo row: %w", err)
+		}
+		if bridge.IsNonEditableSendStatus(legacySendStatus) {
+			continue
 		}
 		echo.class = mediaClass(mime)
 		if incoming != nil && echo.remoteMessageID == incoming.remoteMessageID {

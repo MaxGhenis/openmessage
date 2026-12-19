@@ -2213,6 +2213,12 @@ func (w *Worker) messageProjection(
 		})
 	}
 
+	var legacySendStatus *string
+	if bridge.IsNonEditableSendStatus(event.Status) {
+		status := strings.TrimSpace(event.Status)
+		legacySendStatus = &status
+	}
+
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
@@ -2224,6 +2230,7 @@ func (w *Worker) messageProjection(
 			Direction:        direction,
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
+			LegacySendStatus: legacySendStatus,
 			State:            sqlite.MessageStateActive,
 			OccurredAtMS:     occurredAtMS,
 		},

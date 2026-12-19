@@ -320,8 +320,11 @@ test('a confirmed retry is removed after its sending tab closes even without a m
   // the remembered sending entry without fresh confirmation from its own thread;
   // returning to Sarah Chen fetches fresh confirmation and prunes it.
   await other.close();
+  const unrelatedFetch = page.waitForResponse(resp =>
+    resp.url().includes('/messages?') && !resp.url().includes('conv1') && resp.ok());
   await page.locator('#conversation-list .convo-name').getByText('Weekend Hiking Group', { exact: true }).first().click();
   await expect(page.locator('#chat-header-name')).toHaveText('Weekend Hiking Group');
+  await unrelatedFetch;
   expect(await savedTexts(page)).toEqual([text]);
 
   await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
@@ -872,7 +875,7 @@ test('a Google failure report on a keyed media send preserves the failed retry a
 test('an in-flight attachment retry keeps its stored bytes when another tab sees it confirmed', async ({ page, context, request }) => {
   const photo = newPhoto();
   await forceLegacyStatus(page);
-  await openThread(page);
+  const threadID = await openThread(page);
   await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
     route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
   await page.locator('#file-input').setInputFiles({ name: 'inflight-media.png', mimeType: 'image/png', buffer: photo });
@@ -929,28 +932,27 @@ test('an in-flight attachment retry keeps its stored bytes when another tab sees
   await expect.poll(() => storedFiles(page)).toEqual([]);
 });
 
-test('a V2 rejected replay rotates the key on Send again, clears even if response is lost, and Dismiss removes a failed send', async ({ page, request }) => {
+test('a V2 rejected replay rotates the key on Send again, clears even if response is lost, and Dismiss removes a failed send', async ({ page }) => {
   const photo = newPhoto();
+  const text = unique('v2 rotated text');
   const threadID = await openThread(page);
-  await page.route(/\/api\/v1\/outbox\/media$/, route =>
+  await page.route(/\/api\/v1\/outbox\/messages$/, route =>
     route.fulfill({ status: 200, json: { outbox_id: 'ob-rejected', local_message_id: 'loc-rejected', state: 'rejected', deduplicated: true, error_detail: 'Provider rejected' } }));
-  await page.locator('#file-input').setInputFiles({ name: 'rejected-media.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#compose-input').fill(text);
   await page.locator('#send-btn').click();
-  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  const failedBubble = bubble(page, text).filter({ has: page.locator('.msg-retry-send') });
   await expect(failedBubble).toHaveCount(1);
   await expect(failedBubble.locator('.msg-retry-send')).toHaveText('Send again (may duplicate)');
   await expect(failedBubble.locator('.msg-dismiss-send')).toBeVisible();
-  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
   const [rejectedItem] = await saved(page);
 
   // Send again rotates v2_idempotency_key; even if that response fails/is lost,
-  // the confirmed echo carrying the rotated key removes the queue item and IDB bytes.
-  await page.unroute(/\/api\/v1\/outbox\/media$/);
+  // the confirmed echo carrying the rotated key removes the queue item naturally.
+  await page.unroute(/\/api\/v1\/outbox\/messages$/);
   let sentV2Key = '';
-  await page.route(/\/api\/v1\/outbox\/media$/, async route => {
-    const postData = route.request().postData() || '';
-    const match = /name="idempotency_key"\r\n\r\n([^\r\n]+)/.exec(postData);
-    sentV2Key = match ? match[1] : '';
+  await page.route(/\/api\/v1\/outbox\/messages$/, async route => {
+    const payload = JSON.parse(route.request().postData() || '{}');
+    sentV2Key = payload.idempotency_key || '';
     await route.fulfill({ status: 500, json: { error: 'lost response' } });
   });
   await failedBubble.locator('.msg-retry-send').click();
@@ -958,13 +960,7 @@ test('a V2 rejected replay rotates the key on Send again, clears even if respons
   expect(sentV2Key).not.toBe(rejectedItem.id);
   await expect(failedBubble.locator('.msg-retry-send')).toHaveText('Retry');
 
-  await page.unroute(/\/api\/v1\/outbox\/media$/);
-  // Test text confirmation under rotated key (V2 Google media intentionally skips auto-prune).
-  await page.evaluate((k) => {
-    const raw = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
-    const updated = raw.map(item => item ? { ...item, type: 'text', body: 'rotated key confirmed', v2_idempotency_key: k } : item);
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-  }, sentV2Key);
+  await page.unroute(/\/api\/v1\/outbox\/messages$/);
   await page.route(new RegExp(`/api/conversations/${encodeURIComponent(threadID)}/messages\\?`), async route => {
     const response = await route.fetch();
     const msgs = await response.json();
@@ -974,7 +970,7 @@ test('a V2 rejected replay rotates the key on Send again, clears even if respons
         {
           MessageID: `msg-rot-${Date.now()}`,
           ConversationID: threadID,
-          Body: 'rotated key confirmed',
+          Body: text,
           IsFromMe: true,
           TimestampMS: Date.now(),
           Status: 'OUTGOING_DELIVERED',
@@ -986,27 +982,25 @@ test('a V2 rejected replay rotates the key on Send again, clears even if respons
   });
   await openThread(page);
   await expect.poll(() => saved(page)).toEqual([]);
-  await expect.poll(() => storedFiles(page)).toEqual([]);
   await page.unroute(new RegExp(`/api/conversations/${encodeURIComponent(threadID)}/messages\\?`));
 
-  // Also verify Dismiss removes a failed send + IDB attachment.
+  // Also verify Dismiss removes a failed media send + IDB attachment.
   await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
     route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
   await page.locator('#file-input').setInputFiles({ name: 'dismiss-media.png', mimeType: 'image/png', buffer: photo });
   await page.locator('#send-btn').click();
-  await expect(failedBubble).toHaveCount(1);
-  const [dismissItem] = await saved(page);
-  await failedBubble.locator('.msg-dismiss-send').click();
-  await expect(failedBubble).toHaveCount(0);
+  const mediaFailedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(mediaFailedBubble).toHaveCount(1);
+  await mediaFailedBubble.locator('.msg-dismiss-send').click();
+  await expect(mediaFailedBubble).toHaveCount(0);
   await expect.poll(() => saved(page)).toEqual([]);
   await expect.poll(() => storedFiles(page)).toEqual([]);
-  void dismissItem;
 });
 
 test('without Web Locks query, another tab does not prune an active sending attachment', async ({ page, context, request }) => {
   const photo = newPhoto();
   await forceLegacyStatus(page);
-  await openThread(page);
+  const threadID = await openThread(page);
   await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
     route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
   await page.locator('#file-input').setInputFiles({ name: 'nolock-media.png', mimeType: 'image/png', buffer: photo });
@@ -1038,13 +1032,28 @@ test('without Web Locks query, another tab does not prune an active sending atta
   await inFlight;
   await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
 
-  // Age sending_at past 60s; without navigator.locks.query and no heartbeat,
-  // other tab treats it as abandoned and prunes it once confirmed.
-  await page.evaluate((targetID) => {
-    const raw = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
-    const updated = raw.map(item => item && item.id === targetID ? { ...item, sending_at: Date.now() - 120_000 } : item);
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-  }, id);
+  // Finish the held upload, then simulate an abandoned sending entry without
+  // Web Locks (aged lease_at, sender closed) and verify other prunes it on confirm.
+  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
+  release();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+
+  await page.evaluate(({ targetID, convoID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: targetID,
+      conversation_id: convoID,
+      platform: 'sms',
+      type: 'media',
+      file_name: 'nolock-media.png',
+      mime_type: 'image/png',
+      file_size: 91,
+      timestamp_ms: Date.now() - 120_000,
+      sending_at: Date.now() - 120_000,
+      lease_at: Date.now() - 120_000,
+      status: 'sending',
+    }]));
+  }, { targetID: id, convoID: threadID });
   await request.post('/_e2e/messages', {
     data: {
       body: '[Photo]',
@@ -1060,8 +1069,4 @@ test('without Web Locks query, another tab does not prune an active sending atta
   await openThread(other);
   await expect.poll(() => saved(other)).toEqual([]);
   await expect.poll(() => storedFiles(other)).toEqual([]);
-
-  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
-  release();
-  expect((await answered).ok()).toBe(true);
 });
