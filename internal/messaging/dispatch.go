@@ -1272,6 +1272,10 @@ func (s *MessageService) releaseUnavailable(
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if err := s.outbox.ReleaseUnavailable(mutationCtx, item.OutboxID, *item.LeaseToken); err != nil {
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, item.OutboxID) {
+			s.signalChange()
+			return nil
+		}
 		return fmt.Errorf(
 			"release unavailable outbox item %q after %v: %w",
 			item.OutboxID,
@@ -1304,6 +1308,10 @@ func (s *MessageService) markPreCallFailure(
 		cause.Error(),
 		retryAt,
 	); err != nil {
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, item.OutboxID) {
+			s.signalChange()
+			return nil
+		}
 		return fmt.Errorf("mark outbox item %q not dispatched: %w", item.OutboxID, err)
 	}
 	s.signalChange()
@@ -1361,6 +1369,10 @@ func (s *MessageService) releaseUntouched(ctx context.Context, leases []sqlite.L
 			lease.OutboxID,
 			*lease.LeaseToken,
 		); err != nil {
+			if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, lease.OutboxID) {
+				released = true
+				continue
+			}
 			releaseErrors = append(releaseErrors, fmt.Errorf(
 				"release untouched outbox item %q: %w",
 				lease.OutboxID,

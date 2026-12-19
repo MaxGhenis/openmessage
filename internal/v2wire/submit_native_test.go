@@ -312,3 +312,59 @@ func seedNativeConversation(t *testing.T, store *sqlite.Store, accountID, conver
 		t.Fatalf("UpsertConversation(%q): %v", conversationID, err)
 	}
 }
+
+func TestSubmitV2GooglePersistsExpectedTargetForDerivedConversations(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	_, v2ConvID, err := MirrorConversation(legacy, v2, legacyID)
+	if err != nil || v2ConvID == legacyID {
+		t.Fatalf("MirrorConversation(%q) = (%q, %v), want derived v2 ID", legacyID, v2ConvID, err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true, MediaSend: true},
+	}}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+	deps := NativeDeps{V2: v2, Service: service, Registry: registry}
+
+	textSub, err := SubmitTextV2(context.Background(), deps, TextInput{
+		ConversationID: v2ConvID,
+		Body:           "native google text",
+		IdempotencyKey: "native-google-expected-text",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(): %v", err)
+	}
+	mediaSub, err := SubmitMediaV2(context.Background(), deps, MediaInput{
+		ConversationID: v2ConvID,
+		Content:        bytes.NewReader([]byte("native google media")),
+		Filename:       "photo.jpg",
+		MIME:           "image/jpeg",
+		Caption:        "native google caption",
+		IdempotencyKey: "native-google-expected-media",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMediaV2(): %v", err)
+	}
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	for _, outboxID := range []string{textSub.OutboxID, mediaSub.OutboxID} {
+		row, err := outbox.FindByID(context.Background(), outboxID)
+		if err != nil {
+			t.Fatalf("FindByID(%q): %v", outboxID, err)
+		}
+		if row.ExpectedTargetJSON == nil {
+			t.Fatalf("outbox %q ExpectedTargetJSON = nil, want persisted target snapshot", outboxID)
+		}
+		target, err := sqlite.ParseExpectedTarget(row.ExpectedTargetJSON)
+		if err != nil || target == nil || target.RemoteConversationID != legacyID || len(target.PeerIdentityIDs) != 1 || len(target.PeerKeys) != 1 {
+			t.Fatalf("outbox %q parsed expected target = (%+v, %v), want remote=%q with 1 peer", outboxID, target, err, legacyID)
+		}
+	}
+}

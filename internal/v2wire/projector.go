@@ -13,7 +13,6 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
-	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -170,16 +169,9 @@ func (p *Projector) legacyConversationGuardForRow(
 			}
 		}
 	}
-	convID, verified, ok, err := p.legacyConversationID(row.ConversationID)
+	convID, ok, err := p.legacyConversationID(row.ConversationID)
 	if err != nil || !ok {
 		return "", nil, ok, err
-	}
-	if verified != nil {
-		guard, berr := p.buildLegacyExpectedTargetGuard(verified)
-		if berr != nil {
-			return "", nil, false, berr
-		}
-		return convID, guard, true, nil
 	}
 	return convID, nil, true, nil
 }
@@ -226,53 +218,33 @@ func (p *Projector) legacyConversationIDForRow(row sqlite.PendingRow) (string, b
 	return convID, ok, err
 }
 
-func (p *Projector) legacyConversationID(v2ConversationID string) (string, *sqlite.ExpectedTarget, bool, error) {
+func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool, error) {
 	if p == nil || p.V2Store == nil || p.Legacy == nil {
-		return v2ConversationID, nil, true, nil
+		return v2ConversationID, true, nil
 	}
 	conv, err := p.V2Store.GetConversation(v2ConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return v2ConversationID, nil, true, nil
+		return v2ConversationID, true, nil
 	}
 	if err != nil {
-		return "", nil, false, err
+		return "", false, err
+	}
+	if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
+		// Derived/adopted Google confirmations without a persisted
+		// ExpectedTarget snapshot (for example historical pre-0014 rows) lack
+		// immutable original-recipient evidence: both stores may have moved to
+		// a replacement thread since confirmation. Never project solely because
+		// the two current rosters agree.
+		return "", false, nil
 	}
 	resolved, err := resolveLegacyConversationID(p.Legacy, conv)
 	if err != nil {
-		return "", nil, false, err
+		return "", false, err
 	}
 	if resolved != "" {
-		// For adopted Google conversations (v2 ID != legacy ID), verify the
-		// legacy thread still names the exact same peer roster before projecting
-		// and retain the verified ExpectedTarget for the in-transaction guard.
-		if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
-			status, verified, merr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, resolved)
-			if merr != nil {
-				return "", nil, false, merr
-			}
-			switch status {
-			case googleRosterMatch:
-				return resolved, verified, true, nil
-			case googleRosterMismatch:
-				return "", nil, false, nil
-			default:
-				return "", nil, false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
-			}
-		}
-		return resolved, nil, true, nil
+		return resolved, true, nil
 	}
-	// For derived Google conversations whose legacy conversation is currently
-	// absent, defer projection instead of writing under the v2 hash. For
-	// displaced or rebound Google conversations whose remote ID no longer
-	// matches the derived key, skip permanently so sends never land in another
-	// person's thread.
-	if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
-		if conv.ConversationID == v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
-			return "", nil, false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
-		}
-		return "", nil, false, nil
-	}
-	return v2ConversationID, nil, true, nil
+	return v2ConversationID, true, nil
 }
 
 // RepairLegacyBareProjections scans legacy pending un-prefixed Google SMS/RCS

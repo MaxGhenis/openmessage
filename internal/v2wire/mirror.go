@@ -275,6 +275,69 @@ const (
 	googleRosterMatch
 )
 
+// v2GoogleExpectedTarget builds an ExpectedTarget snapshot and self-key set
+// from a single read of a Google v2 conversation's active non-self peers.
+// Returns (nil, selfKeys, nil) when the conversation has no active non-self peers.
+func v2GoogleExpectedTarget(
+	v2 *sqlite.Store,
+	conv sqlite.Conversation,
+) (*sqlite.ExpectedTarget, map[string]struct{}, error) {
+	if v2 == nil || conv.AccountID != googleAccountID {
+		return nil, nil, nil
+	}
+	v2Peers, err := v2.ListConversationPeerIdentities(conv.AccountID, conv.ConversationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(v2Peers) == 0 {
+		return nil, nil, nil
+	}
+	v2Self, err := v2.ListSelfIdentities(conv.AccountID)
+	if err != nil {
+		return nil, nil, err
+	}
+	selfKeys := make(map[string]struct{}, len(v2Self))
+	for _, id := range v2Self {
+		selfKeys[googleIdentityCanonicalKey(conv.AccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+	}
+	v2PeerKeys := make(map[string]struct{}, len(v2Peers))
+	peerIDs := make([]string, 0, len(v2Peers))
+	peerKeyList := make([]string, 0, len(v2Peers))
+	for _, peer := range v2Peers {
+		key := googleIdentityCanonicalKey(conv.AccountID, peer.Kind, peer.CanonicalValue)
+		if _, isSelf := selfKeys[key]; !isSelf {
+			if _, seen := v2PeerKeys[key]; !seen {
+				v2PeerKeys[key] = struct{}{}
+				peerKeyList = append(peerKeyList, key)
+			}
+			peerIDs = append(peerIDs, peer.IdentityID)
+		}
+	}
+	if len(v2PeerKeys) == 0 {
+		return nil, selfKeys, nil
+	}
+	return &sqlite.ExpectedTarget{
+		Kind:                 conv.Kind,
+		RemoteConversationID: conv.RemoteConversationID,
+		PeerIdentityIDs:      peerIDs,
+		PeerKeys:             peerKeyList,
+	}, selfKeys, nil
+}
+
+// nativeGoogleExpectedTarget captures an immutable ExpectedTarget for derived
+// Google conversations submitted via v2-native APIs so rollback projection and
+// dispatch retain original recipient evidence even if both stores later move.
+func nativeGoogleExpectedTarget(
+	v2 *sqlite.Store,
+	conv sqlite.Conversation,
+) (*sqlite.ExpectedTarget, error) {
+	if v2 == nil || conv.AccountID != googleAccountID || conv.ConversationID == conv.RemoteConversationID {
+		return nil, nil
+	}
+	expected, _, err := v2GoogleExpectedTarget(v2, conv)
+	return expected, err
+}
+
 // checkGoogleLegacyRoster compares an adopted Google v2 conversation with its
 // legacy conversation using one peer read and returns the verified immutable
 // ExpectedTarget snapshot alongside the status so callers never re-read peers.
@@ -297,36 +360,16 @@ func checkGoogleLegacyRoster(
 	if legacyConv.IsGroup != (conv.Kind == sqlite.ConversationKindGroup) {
 		return googleRosterMismatch, nil, nil
 	}
-	v2Peers, err := v2.ListConversationPeerIdentities(conv.AccountID, conv.ConversationID)
+	expected, selfKeys, err := v2GoogleExpectedTarget(v2, conv)
 	if err != nil {
 		return googleRosterUnavailable, nil, err
 	}
-	if len(v2Peers) == 0 {
+	if expected == nil {
 		return googleRosterUnavailable, nil, nil
 	}
-	v2Self, err := v2.ListSelfIdentities(conv.AccountID)
-	if err != nil {
-		return googleRosterUnavailable, nil, err
-	}
-	selfKeys := make(map[string]struct{}, len(v2Self))
-	for _, id := range v2Self {
-		selfKeys[googleIdentityCanonicalKey(conv.AccountID, id.Kind, id.CanonicalValue)] = struct{}{}
-	}
-	v2PeerKeys := make(map[string]struct{}, len(v2Peers))
-	peerIDs := make([]string, 0, len(v2Peers))
-	peerKeyList := make([]string, 0, len(v2Peers))
-	for _, peer := range v2Peers {
-		key := googleIdentityCanonicalKey(conv.AccountID, peer.Kind, peer.CanonicalValue)
-		if _, isSelf := selfKeys[key]; !isSelf {
-			if _, seen := v2PeerKeys[key]; !seen {
-				v2PeerKeys[key] = struct{}{}
-				peerKeyList = append(peerKeyList, key)
-			}
-			peerIDs = append(peerIDs, peer.IdentityID)
-		}
-	}
-	if len(v2PeerKeys) == 0 {
-		return googleRosterUnavailable, nil, nil
+	v2PeerKeys := make(map[string]struct{}, len(expected.PeerKeys))
+	for _, k := range expected.PeerKeys {
+		v2PeerKeys[k] = struct{}{}
 	}
 	legacyPeerKeys, ok := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
 	if !ok {
@@ -340,12 +383,7 @@ func checkGoogleLegacyRoster(
 			return googleRosterMismatch, nil, nil
 		}
 	}
-	return googleRosterMatch, &sqlite.ExpectedTarget{
-		Kind:                 conv.Kind,
-		RemoteConversationID: conv.RemoteConversationID,
-		PeerIdentityIDs:      peerIDs,
-		PeerKeys:             peerKeyList,
-	}, nil
+	return googleRosterMatch, expected, nil
 }
 
 func parseLegacyGooglePeerKeys(

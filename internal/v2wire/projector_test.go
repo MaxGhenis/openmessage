@@ -427,6 +427,20 @@ type projectorMessageSeed struct {
 	BlobHash        string
 	MIME            string
 	Filename        string
+	ExpectedTarget  *sqlite.ExpectedTarget
+}
+
+func mustExpectedTargetForConversation(t *testing.T, v2 *sqlite.Store, convID string) *sqlite.ExpectedTarget {
+	t.Helper()
+	conv, err := v2.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation(%q): %v", convID, err)
+	}
+	expected, _, err := v2GoogleExpectedTarget(v2, conv)
+	if err != nil || expected == nil {
+		t.Fatalf("v2GoogleExpectedTarget(%q) = (%+v, %v), want non-nil expected target", convID, expected, err)
+	}
+	return expected
 }
 
 func enqueueConfirmedProjectorMessage(
@@ -447,6 +461,7 @@ func enqueueConfirmedProjectorMessage(
 		Kind: seed.Kind, IdempotencyKey: seed.OutboxID, PayloadHash: "hash-" + seed.OutboxID,
 		Operation: "send_text", LocalMessageID: seed.LocalMessageID,
 		TransportRequestID: seed.RequestID, ScheduledFor: clock.Now(),
+		ExpectedTarget: seed.ExpectedTarget,
 	}
 	message := sqlite.Message{
 		MessageID: seed.LocalMessageID, ConversationID: seed.ConversationID, AccountID: seed.AccountID,
@@ -981,6 +996,7 @@ func TestProjectorResolvesAdoptedMigratedThreadsAndPreservesStoredConversation(t
 		OutboxID: "outbox-gm-adopted-repair", AccountID: googleAccountID, ConversationID: gmV2ID,
 		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-gm-adopted-repair",
 		RequestID: bareReqID, RemoteID: "gm-adopted-canon", Body: "repaired adopted send",
+		ExpectedTarget: mustExpectedTargetForConversation(t, v2, gmV2ID),
 	})
 	if err := legacy.UpsertMessage(&db.Message{
 		MessageID: bareReqID, ConversationID: gmLegacyID, Body: "repaired adopted send",
@@ -1073,7 +1089,8 @@ func TestProjectorSkipsAdoptedGoogleSendWhenLegacyParticipantsChanged(t *testing
 		OutboxID: "outbox-alice-legacy-swap", AccountID: googleAccountID, ConversationID: aliceV2ID,
 		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-alice-legacy-swap",
 		RequestID: "req-alice-legacy-swap", RemoteID: "gm-alice-legacy-swap-canon",
-		Body: "private note to Alice before legacy swap",
+		Body:           "private note to Alice before legacy swap",
+		ExpectedTarget: mustExpectedTargetForConversation(t, v2, aliceV2ID),
 	})
 
 	// Before projection runs, a replacement phone's legacy snapshot updates the
@@ -1155,6 +1172,7 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 		OutboxID: "outbox-grp-overlap", AccountID: googleAccountID, ConversationID: grpV2ID,
 		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-grp-overlap",
 		RequestID: "req-grp-overlap", RemoteID: "gm-grp-overlap-canon", Body: "Alice+Carol private msg",
+		ExpectedTarget: mustExpectedTargetForConversation(t, v2, grpV2ID),
 	})
 	cursor := newProjectorCursor(grpConfirmedMS - 1)
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
@@ -1167,11 +1185,13 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 	// 2. Temporarily missing roster does NOT mark confirmed send processed; restoring roster lets the next pass project it.
 	const gmLegacyID = "google-migrated"
 	gmV2ID := v2keys.DeriveID("conversation", googleAccountID, gmLegacyID)
+	gmExpected := mustExpectedTargetForConversation(t, v2, gmV2ID)
 	clock.now = clock.now.Add(2 * time.Second)
 	confirmedMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
 		OutboxID: "outbox-temp-empty-roster", AccountID: googleAccountID, ConversationID: gmV2ID,
 		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-temp-empty-roster",
 		RequestID: "req-temp-empty-roster", RemoteID: "gm-temp-empty-canon", Body: "retries once roster returns",
+		ExpectedTarget: gmExpected,
 	})
 	if err := legacy.UpsertConversation(&db.Conversation{
 		ConversationID: gmLegacyID, Name: "Migrated sms",
@@ -1224,6 +1244,7 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 		OutboxID: "outbox-missing-legacy-conv", AccountID: googleAccountID, ConversationID: missingV2ID,
 		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-missing-legacy-conv",
 		RequestID: "req-missing-legacy-conv", RemoteID: "gm-missing-legacy-canon", Body: "waits for legacy conv",
+		ExpectedTarget: mustExpectedTargetForConversation(t, v2, missingV2ID),
 	})
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
 		t.Fatalf("projectConfirmedSince(missing legacy conv) error = %v, want errProjectionTargetUnverifiable", err)
@@ -1255,6 +1276,7 @@ func TestProjectorSkipsOverlappingGoogleGroupAndRetriesTemporarilyMissingRoster(
 		OutboxID: "outbox-48h-startup-retry", AccountID: googleAccountID, ConversationID: gmV2ID,
 		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-48h-startup-retry",
 		RequestID: oldReqID, RemoteID: "gm-48h-startup-canon", Body: "48h bare row",
+		ExpectedTarget: gmExpected,
 	})
 	if err := legacy.UpsertMessage(&db.Message{
 		MessageID: oldReqID, ConversationID: gmLegacyID, Body: "48h bare row",
@@ -1510,5 +1532,159 @@ func TestProjectorGuardBlocksConcurrentLegacySwapBeforePlaceholderWrite(t *testi
 	}
 	if len(events.conversationIDs) != 0 {
 		t.Fatalf("published conversationIDs = %v, want none after in-tx guard refusal", events.conversationIDs)
+	}
+}
+
+func TestProjectorSkipsHistoricalSnapshotFreeDerivedGoogleConfirmation(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	beforeRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(before): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_920_000_500_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+
+	// Simulate a historical pre-0014 confirmation (ExpectedTarget == nil) for Alice.
+	confirmedAtMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-pre0014-alice", AccountID: googleAccountID, ConversationID: v2ConvID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-pre0014-alice",
+		RequestID: "req-pre0014-alice", RemoteID: "gm-pre0014-alice-canon",
+		Body: "historical Alice note without expected_target_json",
+	})
+
+	// Before projection runs, BOTH v2 and legacy move to Bob so the two current rosters agree.
+	const bobID = "identity-bob-pre0014"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: clock.now.UnixMilli(), UpdatedAtMS: clock.now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Bob): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(Bob): %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID, Name: "Bob Replacement",
+		Participants:  `[{"name":"Bob","number":"+15559998888"}]`,
+		LastMessageTS: confirmedAtMS + 10, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(Bob): %v", err)
+	}
+
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: clock.Now,
+	}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(pre-0014 both moved): %v", err)
+	}
+
+	afterRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil || len(afterRows) != len(beforeRows) {
+		t.Fatalf("Bob received historical snapshot-free send: before=%d after=%d err=%v", len(beforeRows), len(afterRows), err)
+	}
+	if hashRows, err := legacy.GetMessagesByConversation(v2ConvID, 10); err != nil || len(hashRows) != 0 {
+		t.Fatalf("stray rows under v2 hash %q: %+v, err=%v", v2ConvID, hashRows, err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none", events.conversationIDs)
+	}
+}
+
+func TestSubmitTextV2GooglePersistsExpectedTargetAndBlocksRollbackProjectionWhenBothStoresMoveToBob(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	beforeRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(before): %v", err)
+	}
+
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "gm-native-alice-both-moved",
+		AcceptedAt:      time.Now(),
+		EchoExpected:    true,
+	})
+	registry := scriptedDispatchRegistry{
+		adapter: adapter,
+		caps:    bridge.CapabilitySet{TextSend: true},
+	}
+	service := newSubmitTestService(t, v2, registry, nil)
+
+	// Submit via v2-native SubmitTextV2 (which must persist ExpectedTarget for Alice).
+	sub, err := SubmitTextV2(context.Background(), NativeDeps{
+		V2: v2, Service: service, Registry: registry,
+	}, TextInput{
+		ConversationID: v2ConvID,
+		Body:           "native v2 note to Alice before both stores moved",
+		IdempotencyKey: "native-v2-both-moved-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil || delivery.State != messaging.OutboxConfirmed {
+		t.Fatalf("delivery = (%+v, %v), want confirmed", delivery, err)
+	}
+
+	// Move BOTH v2 and legacy from Alice to Bob before rollback projection runs.
+	const bobID = "identity-bob-native-moved"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: time.Now().UnixMilli(), UpdatedAtMS: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Bob): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: bobID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(Bob): %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID, Name: "Bob Replacement",
+		Participants:  `[{"name":"Bob","number":"+15559998888"}]`,
+		LastMessageTS: time.Now().UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(Bob): %v", err)
+	}
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: time.Now,
+	}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(native both moved): %v", err)
+	}
+
+	afterRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil || len(afterRows) != len(beforeRows) {
+		t.Fatalf("Bob received native v2 Alice send: before=%d after=%d err=%v", len(beforeRows), len(afterRows), err)
+	}
+	if hashRows, err := legacy.GetMessagesByConversation(v2ConvID, 10); err != nil || len(hashRows) != 0 {
+		t.Fatalf("stray rows under v2 hash %q: %+v, err=%v", v2ConvID, hashRows, err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none", events.conversationIDs)
 	}
 }

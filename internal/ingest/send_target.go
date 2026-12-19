@@ -27,14 +27,18 @@ type SendTargetCheck struct {
 
 // CheckSendTarget applies historySnapshotContradicts' rule to a send: the
 // stored conversation comes from the dispatcher's ConversationRef and the
-// snapshot from the transport's lookup of RemoteID just before sending. A ref
-// without Kind or Peers, or a snapshot that names no one but this account,
-// proves nothing either way. Otherwise the kinds must agree and the rosters
-// must pass #176's consistency rule: a direct thread's peer set must match
-// exactly, and a group's must share at least one member. It leaves out a
-// snapshot entry whose address v2keys cannot key, and any entry that is this
-// account, flagged or not (the phone sometimes lists its own number
-// unflagged), so such entries never cause a refusal.
+// snapshot from the transport's lookup of RemoteID just before sending. For
+// ordinary sends (ExactPeers == false), a ref without Kind or Peers, or a
+// snapshot that names no one but this account, proves nothing either way;
+// otherwise the kinds must agree and the rosters must pass #176's consistency
+// rule (a direct thread's peer set must match exactly, and a group's must share
+// at least one member), leaving out snapshot entries whose address v2keys
+// cannot key. When ref.ExactPeers is true (adopted Google threads), the
+// snapshot must name a nonempty, completely keyable non-self peer set matching
+// ref.Peers exactly even for groups: empty, self-only, or partially/wholly
+// unkeyable non-self snapshots contradict. Any entry that is this account,
+// flagged or not (the phone sometimes lists its own number unflagged), is
+// excluded so it never causes a refusal.
 func CheckSendTarget(
 	accountID string,
 	platform bridge.Platform,
@@ -58,12 +62,19 @@ func CheckSendTarget(
 	}
 	remotePeers := make([]sqlite.Identity, 0, len(snapshot.Participants))
 	seen := make(map[string]struct{}, len(snapshot.Participants))
+	unverifiableNonSelf := false
 	for _, participant := range snapshot.Participants {
-		if participant.Identity.IsSelf || identityRaw(participant.Identity) == "" {
+		if participant.Identity.IsSelf {
 			continue
 		}
-		key, err := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
+		raw := identityRaw(participant.Identity)
+		if raw == "" {
+			unverifiableNonSelf = true
+			continue
+		}
+		key, err := v2keys.IdentityKey(accountID, string(platform), raw)
 		if err != nil {
+			unverifiableNonSelf = true
 			continue
 		}
 		id := sendTargetIdentityID(accountID, key.Kind, key.Canonical)
@@ -90,7 +101,7 @@ func CheckSendTarget(
 		return check
 	}
 	if ref.ExactPeers {
-		check.Contradicts = len(remotePeers) == 0 || len(remotePeers) != len(storedPeers) || check.Shared != len(storedPeers)
+		check.Contradicts = unverifiableNonSelf || len(remotePeers) == 0 || len(remotePeers) != len(storedPeers) || check.Shared != len(storedPeers)
 		return check
 	}
 	if len(remotePeers) == 0 {

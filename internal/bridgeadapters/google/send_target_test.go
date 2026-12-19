@@ -147,6 +147,72 @@ func TestSendMediaRefusesAMovedThreadBeforeUploading(t *testing.T) {
 	}
 }
 
+func TestSendMediaRechecksExactPeersAfterUploadAndRefusesMembershipSwap(t *testing.T) {
+	const targetCarol = "+15550100003"
+
+	t.Run("membership swapped during upload", func(t *testing.T) {
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+			conversationResult: phoneThread(true, targetVic, targetCarol),
+			sendResults:        []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+		}
+		fake.onUpload = func() {
+			// Group membership changes on the phone while UploadMedia is in flight.
+			fake.conversationResult = phoneThread(true, targetLee, targetCarol)
+		}
+		a := newMediaSendTestAdapter(t, fake)
+		ref := storedThreadRef("group", targetVic, targetCarol)
+		ref.ExactPeers = true
+
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: ref,
+			Reader:       bytes.NewBufferString("data"),
+			Size:         4,
+			Filename:     "photo.png",
+			MIME:         "image/png",
+			Caption:      "for Vic and Carol",
+			RequestID:    "request-id",
+		})
+		requireMovedThreadRefusal(t, requireMediaOpError(t, err), "send_media")
+		if fake.uploadCalls != 1 {
+			t.Fatalf("UploadMedia calls = %d, want 1", fake.uploadCalls)
+		}
+		if fake.getConversationCalls != 2 {
+			t.Fatalf("GetConversation calls = %d, want 2 (pre-upload + post-upload recheck)", fake.getConversationCalls)
+		}
+		if len(fake.sent) != 0 {
+			t.Fatalf("SendMessage called %d times after post-upload membership swap, want 0", len(fake.sent))
+		}
+	})
+
+	t.Run("membership unchanged during upload", func(t *testing.T) {
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+			conversationResult: phoneThread(true, targetVic, targetCarol),
+			sendResults:        []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+		}
+		a := newMediaSendTestAdapter(t, fake)
+		ref := storedThreadRef("group", targetVic, targetCarol)
+		ref.ExactPeers = true
+
+		if _, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: ref,
+			Reader:       bytes.NewBufferString("data"),
+			Size:         4,
+			Filename:     "photo.png",
+			MIME:         "image/png",
+			RequestID:    "request-id",
+		}); err != nil {
+			t.Fatalf("SendMedia(unchanged exact peers) error = %v", err)
+		}
+		if fake.uploadCalls != 1 || fake.getConversationCalls != 2 || len(fake.sent) != 1 {
+			t.Fatalf("calls = (upload=%d, getConv=%d, send=%d), want (1, 2, 1)", fake.uploadCalls, fake.getConversationCalls, len(fake.sent))
+		}
+	})
+}
+
 func TestSendReactionRefusesAThreadThatNowNamesOtherPeople(t *testing.T) {
 	fake := &fakeReactionSendClient{
 		conversationResult: phoneThread(true, targetLee),

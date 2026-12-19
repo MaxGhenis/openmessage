@@ -807,6 +807,37 @@ func (a *Adapter) SendMedia(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
+	if req.Conversation.ExactPeers {
+		// Uploads can run for up to five minutes; revalidate exact-peer
+		// recipients against the phone immediately before sending the payload.
+		recheckCtx, cancelRecheck := context.WithTimeout(ctx, a.lookupTimeout())
+		refreshed, err := a.getConversationBounded(recheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+		cancelRecheck()
+		if err != nil {
+			failure := a.classifyMediaTransportError(
+				fmt.Errorf("recheck Google conversation after media upload: %w", err),
+				"google_conversation_get_failed",
+				bridge.DispatchNotCalled,
+			)
+			return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
+		}
+		a.phoneAnswered(req.RequestID)
+		if refreshed == nil {
+			failure := a.classifyMediaTransportError(
+				errors.New("recheck Google conversation after media upload: transport returned no conversation"),
+				"google_conversation_get_failed",
+				bridge.DispatchNotCalled,
+			)
+			return bridge.SendResult{}, failure
+		}
+		if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed); refused != nil {
+			return bridge.SendResult{}, *refused
+		}
+		if err := ctx.Err(); err != nil {
+			return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
+		}
+		conversation = refreshed
+	}
 	participantID, sim := app.ExtractSIMAndParticipant(conversation)
 	payload := app.BuildSendMediaPayloadWithTmpID(
 		req.Conversation.RemoteID,

@@ -474,6 +474,21 @@ func TestCheckSendTargetExactPeersRejectsOverlappingAndUnverifiableGroups(t *tes
 			wantContradict: true,
 		},
 		{
+			name:           "mixed valid and blank non-self participant rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer("")),
+			wantContradict: true,
+		},
+		{
+			name:           "mixed valid and unkeyable non-self participant rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer("+")),
+			wantContradict: true,
+		},
+		{
+			name:           "exact matching group with self entry permitted",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stMe(stSelf), stPeer("+15550001111"), stPeer("+15550003333")),
+			wantContradict: false,
+		},
+		{
 			name:           "exact matching group permitted",
 			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333")),
 			wantContradict: false,
@@ -486,6 +501,18 @@ func TestCheckSendTargetExactPeersRejectsOverlappingAndUnverifiableGroups(t *tes
 				t.Fatalf("CheckSendTarget(%s) = %+v, want Contradicts=%v", tc.name, check, tc.wantContradict)
 			}
 		})
+	}
+
+	// Ordinary (non-ExactPeers) sends preserve legacy tolerance for unkeyable/blank entries.
+	ordinaryRef := stRef(string(sqlite.ConversationKindGroup), "+15550001111", "+15550003333")
+	ordinaryCheck := CheckSendTarget(
+		"google-primary",
+		bridge.PlatformGoogle,
+		ordinaryRef,
+		stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer(""), stPeer("+")),
+	)
+	if ordinaryCheck.Contradicts {
+		t.Fatalf("CheckSendTarget(ordinary mixed) = %+v, want Contradicts=false", ordinaryCheck)
 	}
 }
 
