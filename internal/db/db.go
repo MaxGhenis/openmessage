@@ -100,6 +100,16 @@ type Message struct {
 	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
 	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
 	SentAtMS int64 `json:"sent_at_ms,omitempty"`
+
+	// IdempotencyKey attaches the caller's confirmed outgoing_send_keys key on
+	// legacy message reads so clients can reconcile in-flight or timed-out
+	// sends. Populated at read time; not a messages table column.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+
+	// ThumbnailMediaID holds the raw Google thumbnail media ID (if any) so
+	// thumbnail-to-full-media upgrades on the same message are not mistaken for
+	// canonical ID reuse.
+	ThumbnailMediaID string `json:"-"`
 }
 
 type Contact struct {
@@ -540,6 +550,10 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outgoing_tmp_aliases')`).Scan(&hadAliasesTable); err != nil {
 		return fmt.Errorf("check outgoing_tmp_aliases table: %w", err)
 	}
+	var hadWatermarksTable bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outgoing_wire_watermarks')`).Scan(&hadWatermarksTable); err != nil {
+		return fmt.Errorf("check outgoing_wire_watermarks table: %w", err)
+	}
 	schema := `
 	CREATE TABLE IF NOT EXISTS conversations (
 		conversation_id TEXT PRIMARY KEY,
@@ -575,7 +589,8 @@ func (s *Store) migrate() error {
 		reactions TEXT NOT NULL DEFAULT '',
 		reply_to_id TEXT NOT NULL DEFAULT '',
 		edited INTEGER NOT NULL DEFAULT 0,
-		signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0
+		signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0,
+		thumbnail_media_id TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE TABLE IF NOT EXISTS db_sequences (
@@ -627,6 +642,9 @@ func (s *Store) migrate() error {
 		conversation_id TEXT NOT NULL DEFAULT '',
 		message_id TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT '',
+		wire_id TEXT NOT NULL DEFAULT '',
+		delivery_status TEXT NOT NULL DEFAULT '',
+		evidence_ts_ms INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
@@ -642,6 +660,13 @@ func (s *Store) migrate() error {
 		after_seq INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL DEFAULT 0,
 		matched_at INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS outgoing_wire_watermarks (
+		wire_tmp_id TEXT PRIMARY KEY,
+		after_seq INTEGER NOT NULL DEFAULT 0,
+		retired INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0
 	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
@@ -671,6 +696,10 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE outgoing_send_keys ADD COLUMN wire_id TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE outgoing_send_keys ADD COLUMN delivery_status TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE outgoing_send_keys ADD COLUMN evidence_ts_ms INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN thumbnail_media_id TEXT NOT NULL DEFAULT ''",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
@@ -691,6 +720,12 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts FROM messages LIMIT 0`); err != nil {
 		return fmt.Errorf("add the Signal reaction server timestamp column: %w", err)
+	}
+	if _, err := s.db.Exec(`SELECT wire_id, delivery_status, evidence_ts_ms FROM outgoing_send_keys LIMIT 0`); err != nil {
+		return fmt.Errorf("add outgoing_send_keys delivery evidence columns: %w", err)
+	}
+	if _, err := s.db.Exec(`SELECT thumbnail_media_id FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add messages thumbnail_media_id column: %w", err)
 	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
@@ -717,6 +752,24 @@ func (s *Store) migrate() error {
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
+	if _, err := s.db.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_outgoing_send_keys_wire_id ON outgoing_send_keys(wire_id) WHERE wire_id != '';
+		CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_message_id ON outgoing_send_keys(message_id);
+		CREATE INDEX IF NOT EXISTS idx_outgoing_wire_watermarks_created ON outgoing_wire_watermarks(created_at);
+	`); err != nil {
+		return err
+	}
+	if !hadWatermarksTable && hadAliasesTable {
+		if _, err := s.db.Exec(`
+			INSERT OR IGNORE INTO outgoing_wire_watermarks (wire_tmp_id, after_seq, retired, created_at)
+			SELECT wire_tmp_id, after_seq, 0, created_at
+			FROM outgoing_tmp_aliases
+			WHERE wire_tmp_id != ''
+			  AND NOT (wire_tmp_id GLOB 'unpaired:*' OR wire_tmp_id GLOB 'repair:*')
+		`); err != nil {
+			return fmt.Errorf("seed outgoing_wire_watermarks: %w", err)
+		}
+	}
 	if hadAliasesTable {
 		var echoedIdxSQL string
 		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outgoing_tmp_aliases_echoed'`).Scan(&echoedIdxSQL); err == nil {

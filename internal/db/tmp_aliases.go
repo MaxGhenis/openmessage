@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 const (
@@ -21,6 +23,34 @@ const (
 
 	tmpMatchExact       = "exact"
 	tmpMatchProvisional = "provisional"
+
+	selectTmpAliasByEchoedIDSQL = `
+		SELECT a.wire_tmp_id, a.match_kind,
+			CASE
+				WHEN a.after_seq >= 0 THEN a.after_seq
+				WHEN w.retired = 0 AND w.after_seq >= 0 THEN w.after_seq
+				ELSE a.after_seq
+			END
+		FROM outgoing_tmp_aliases a
+		LEFT JOIN outgoing_wire_watermarks w ON w.wire_tmp_id = a.wire_tmp_id
+		WHERE a.echoed_message_id = ? AND a.echoed_message_id != ''
+	`
+	deleteExactTmpAliasByEchoedIDSQL    = `DELETE FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND echoed_message_id != '' AND match_kind = ?`
+	selectExpectedTmpAliasByRemoteIDSQL = `
+		SELECT a.wire_tmp_id, a.conversation_id, COALESCE(p.conversation_id, '')
+		FROM outgoing_tmp_aliases a
+		LEFT JOIN messages p ON p.message_id = a.local_message_id
+		WHERE a.expected_remote_id = ? AND a.expected_remote_id != '' AND a.echoed_message_id = ''
+		ORDER BY a.created_at ASC, a.rowid ASC
+	`
+	existsResolvedSendKeyForWireSQL = `
+		SELECT EXISTS(
+			SELECT 1 FROM outgoing_send_keys
+			WHERE wire_id = ?
+				AND wire_id != ''
+				AND delivery_status != ''
+		)
+	`
 
 	// GoogleGeneratedPlaceholderPrefix is used for newly allocated local
 	// placeholders so UI/API idempotency keys can never collide with prior
@@ -202,8 +232,43 @@ func expectedAliasMatchesConversation(aliasConv, placeholderConv, targetConv str
 	return aliasConv == targetConv || placeholderConv == targetConv
 }
 
-func upsertRegisteredTmpAliasTx(tx *sql.Tx, wireTmpID, localMessageID, conversationID string, afterSeq, nowMS int64) error {
+func recordWireWatermarkTx(tx *sql.Tx, wireTmpID string, afterSeq, nowMS int64) error {
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	if wireTmpID == "" || isSyntheticAliasWireID(wireTmpID) {
+		return nil
+	}
 	_, err := tx.Exec(`
+		INSERT INTO outgoing_wire_watermarks (wire_tmp_id, after_seq, retired, created_at)
+		VALUES (?, ?, 0, ?)
+		ON CONFLICT(wire_tmp_id) DO UPDATE SET
+			after_seq = CASE
+				WHEN excluded.after_seq >= 0 THEN excluded.after_seq
+				ELSE outgoing_wire_watermarks.after_seq
+			END,
+			retired = 0,
+			created_at = CASE
+				WHEN outgoing_wire_watermarks.created_at = 0 THEN excluded.created_at
+				ELSE outgoing_wire_watermarks.created_at
+			END
+	`, wireTmpID, afterSeq, nowMS)
+	return err
+}
+
+func markWireRetiredTx(tx *sql.Tx, wireTmpID string, nowMS int64) error {
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	if wireTmpID == "" || isSyntheticAliasWireID(wireTmpID) {
+		return nil
+	}
+	_, err := tx.Exec(`
+		INSERT INTO outgoing_wire_watermarks (wire_tmp_id, after_seq, retired, created_at)
+		VALUES (?, -1, 1, ?)
+		ON CONFLICT(wire_tmp_id) DO UPDATE SET retired = 1
+	`, wireTmpID, nowMS)
+	return err
+}
+
+func upsertRegisteredTmpAliasTx(tx *sql.Tx, wireTmpID, localMessageID, conversationID string, afterSeq, nowMS int64) error {
+	if _, err := tx.Exec(`
 		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, provisional_msg_json, after_seq, created_at, matched_at)
 		VALUES (?, ?, '', ?, '', '', ?, ?, 0)
 		ON CONFLICT(wire_tmp_id) DO UPDATE SET
@@ -215,8 +280,10 @@ func upsertRegisteredTmpAliasTx(tx *sql.Tx, wireTmpID, localMessageID, conversat
 			after_seq = excluded.after_seq,
 			created_at = excluded.created_at,
 			matched_at = 0
-	`, wireTmpID, localMessageID, strings.TrimSpace(conversationID), afterSeq, nowMS)
-	return err
+	`, wireTmpID, localMessageID, strings.TrimSpace(conversationID), afterSeq, nowMS); err != nil {
+		return err
+	}
+	return recordWireWatermarkTx(tx, wireTmpID, afterSeq, nowMS)
 }
 
 func canReuseTmpPlaceholderIDTx(tx *sql.Tx, candidateID, conversationID string) (bool, error) {
@@ -278,8 +345,17 @@ func canReuseTmpPlaceholderIDTx(tx *sql.Tx, candidateID, conversationID string) 
 // "tmp_om_"+wireTmpID) and registers wireTmpID -> local_message_id with the
 // current ingest sequence watermark.
 func (s *Store) ReserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID string) (string, error) {
+	return s.ReserveGoogleTmpAliasForSendKey(wireTmpID, candidateOrKey, "", conversationID)
+}
+
+// ReserveGoogleTmpAliasForSendKey reserves a Google placeholder alias like
+// ReserveGoogleTmpAlias and, when sendKey is non-empty, atomically binds
+// wireTmpID onto outgoing_send_keys.wire_id inside the same transaction
+// (failing closed if sendKey does not name an unbound 'sending' row).
+func (s *Store) ReserveGoogleTmpAliasForSendKey(wireTmpID, candidateOrKey, sendKey, conversationID string) (string, error) {
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	candidateOrKey = strings.TrimSpace(candidateOrKey)
+	sendKey = strings.TrimSpace(sendKey)
 	conversationID = strings.TrimSpace(conversationID)
 	if wireTmpID == "" {
 		return "", errors.New("reserve google tmp alias: empty wireTmpID")
@@ -290,6 +366,12 @@ func (s *Store) ReserveGoogleTmpAlias(wireTmpID, candidateOrKey, conversationID 
 		return "", err
 	}
 	defer tx.Rollback()
+
+	if sendKey != "" {
+		if err := bindOutgoingSendKeyWireIDExec(tx, sendKey, wireTmpID); err != nil {
+			return "", err
+		}
+	}
 
 	afterSeq, err := currentSequenceTx(tx, sequenceMessageIngest)
 	if err != nil {
@@ -385,7 +467,7 @@ func (s *Store) EnsureOutgoingTmpAliasEchoed(wireTmpID, canonicalMessageID strin
 	}
 	defer tx.Rollback()
 
-	if _, _, err := s.claimExactTmpAliasTx(tx, wireTmpID, wireTmpID, canonicalMessageID, time.Now().UnixMilli(), true); err != nil {
+	if _, _, err := s.claimExactTmpAliasTx(tx, wireTmpID, wireTmpID, canonicalMessageID, time.Now().UnixMilli(), false); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -398,8 +480,21 @@ func (s *Store) DeleteOutgoingTmpAlias(wireTmpID string) error {
 	if wireTmpID == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = ? AND echoed_message_id = ''`, wireTmpID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = ? AND echoed_message_id = ''`, wireTmpID)
+	if err != nil {
+		return err
+	}
+	if rows, rerr := res.RowsAffected(); rerr == nil && rows > 0 {
+		if err := markWireRetiredTx(tx, wireTmpID, time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // GetEchoedMessageIDForTmp returns the canonical message_id if a send's exact
@@ -586,7 +681,7 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 	err = tx.QueryRow(`
 		SELECT wire_tmp_id, local_message_id, match_kind, provisional_msg_json
 		FROM outgoing_tmp_aliases
-		WHERE echoed_message_id = ? AND wire_tmp_id != ?
+		WHERE echoed_message_id = ? AND echoed_message_id != '' AND wire_tmp_id != ?
 	`, canonicalID, wireTmpID).Scan(&ownerWireID, &ownerLocalID, &ownerMatchKind, &ownerSnapshot)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", false, err
@@ -601,6 +696,9 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 			// A tagged echo with a newer wireTmpID proves Google reassigned
 			// canonicalID (e.g. after a Bugle ID reset): retire the superseded
 			// exact alias so the new claim can delete its placeholder cleanly.
+			if err := markWireRetiredTx(tx, ownerWireID, nowMS); err != nil {
+				return "", false, err
+			}
 			if _, err := tx.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, ownerWireID); err != nil {
 				return "", false, err
 			}
@@ -654,7 +752,9 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 
 	_, err = tx.Exec(`
 		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, provisional_msg_json, after_seq, created_at, matched_at)
-		VALUES (?, ?, ?, COALESCE((SELECT conversation_id FROM messages WHERE message_id = ?), ''), ?, '', -1, ?, ?)
+		VALUES (?, ?, ?, COALESCE((SELECT conversation_id FROM messages WHERE message_id = ?), ''), ?, '',
+			COALESCE((SELECT w.after_seq FROM outgoing_wire_watermarks w WHERE w.wire_tmp_id = ? AND w.retired = 0 AND w.after_seq >= 0), -1),
+			?, ?)
 		ON CONFLICT(wire_tmp_id) DO UPDATE SET
 			local_message_id = CASE
 				WHEN outgoing_tmp_aliases.local_message_id = '' THEN excluded.local_message_id
@@ -676,11 +776,15 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 				WHEN outgoing_tmp_aliases.echoed_message_id = '' OR outgoing_tmp_aliases.match_kind != ? THEN ''
 				ELSE outgoing_tmp_aliases.provisional_msg_json
 			END,
+			after_seq = CASE
+				WHEN outgoing_tmp_aliases.after_seq < 0 AND excluded.after_seq >= 0 THEN excluded.after_seq
+				ELSE outgoing_tmp_aliases.after_seq
+			END,
 			matched_at = CASE
 				WHEN outgoing_tmp_aliases.echoed_message_id = '' OR outgoing_tmp_aliases.match_kind != ? THEN excluded.matched_at
 				ELSE outgoing_tmp_aliases.matched_at
 			END
-	`, wireTmpID, effectiveLocalID, canonicalID, canonicalID, tmpMatchExact, nowMS, nowMS,
+	`, wireTmpID, effectiveLocalID, canonicalID, canonicalID, tmpMatchExact, wireTmpID, nowMS, nowMS,
 		tmpMatchExact, tmpMatchExact, tmpMatchExact, tmpMatchExact)
 	if err != nil {
 		return "", false, err
@@ -983,6 +1087,11 @@ func (s *Store) resolveExactTmpPlaceholderTx(tx *sql.Tx, conversationID, wireTmp
 		if !claimed {
 			return nil, aliasMatched, false, "", nil
 		}
+		if convID := strings.TrimSpace(conversationID); convID != "" && aliasConv == "" {
+			if _, err := tx.Exec(`UPDATE outgoing_tmp_aliases SET conversation_id = ? WHERE wire_tmp_id = ? AND conversation_id = ''`, convID, wireTmpID); err != nil {
+				return nil, false, false, "", err
+			}
+		}
 	}
 
 	deletedIDs, err = s.deleteTargetPlaceholderIDsTx(tx, conversationID, canonicalMessageID, false, wireTmpID, localID, GoogleV2PlaceholderID(wireTmpID))
@@ -1009,7 +1118,7 @@ func (s *Store) ResolveAndDeleteTmpPlaceholder(wireTmpID, canonicalMessageID str
 	}
 	defer tx.Rollback()
 
-	deletedIDs, matched, _, _, err := s.resolveExactTmpPlaceholderTx(tx, "", wireTmpID, canonicalMessageID, time.Now().UnixMilli(), true)
+	deletedIDs, matched, _, _, err := s.resolveExactTmpPlaceholderTx(tx, "", wireTmpID, canonicalMessageID, time.Now().UnixMilli(), false)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1034,22 +1143,468 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	}
 	defer tx.Rollback()
 
+	res, err = s.storeGoogleMessageAndReconcileTx(tx, m, wireTmpID, advanceRecency)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// ReconcileGoogleEmptyStubStatus reconciles a contentless Google outgoing
+// status update (such as OUTGOING_DELIVERED, OUTGOING_COMPLETE,
+// OUTGOING_FAILED*, or OUTGOING_AWAITING_RETRY) when it matches a known
+// attempt, alias, or existing Google outgoing message, returning handled=false
+// for unrelated empty stubs so callers can drop them without inserting empty rows.
+// It never calls storeGoogleMessageAndReconcileTx or overwrites body/conversation_id.
+func (s *Store) ReconcileGoogleEmptyStubStatus(m *Message, wireTmpID string, advanceRecency bool) (bool, error) {
+	if m == nil || !m.IsFromMe || m.MessageID == "" || strings.HasPrefix(m.MessageID, "tmp_") || !isGooglePlatform(m.SourcePlatform) {
+		return false, nil
+	}
+	if bridge.ClassifySendEvidence(m.Status) == bridge.SendEvidenceNone {
+		return false, nil
+	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
-	checkReconcile := m.IsFromMe && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_")
-	var beforeMsg *Message
-	if checkReconcile && (wireTmpID == "" || wireTmpID == m.MessageID) {
-		beforeMsg, err = loadMessageByIDTx(tx, m.MessageID)
-		if err != nil {
-			return nil, err
+	isTagged := wireTmpID != "" && wireTmpID != m.MessageID
+	nowMS := time.Now().UnixMilli()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	beforeMsg, beforeIngestSeq, err := loadMessageWithSeqTx(tx, m.MessageID)
+	if err != nil {
+		return false, err
+	}
+	if beforeMsg != nil {
+		if !beforeMsg.IsFromMe || !isGooglePlatform(beforeMsg.SourcePlatform) ||
+			(beforeMsg.ConversationID != "" && m.ConversationID != "" && beforeMsg.ConversationID != m.ConversationID) {
+			return false, nil
 		}
 	}
 
-	state, err := s.upsertMessageAndIndexStateTx(tx, m, 0)
+	var ownerWire, ownerKind string
+	var ownerAfterSeq int64
+	if err := tx.QueryRow(selectTmpAliasByEchoedIDSQL, m.MessageID).Scan(&ownerWire, &ownerKind, &ownerAfterSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+
+	updateBeforeMsgInPlace := func(effectiveStatus string, nextTS int64) error {
+		if effectiveStatus != beforeMsg.Status || nextTS != beforeMsg.TimestampMS {
+			if _, err := tx.Exec(`UPDATE messages SET status = ?, timestamp_ms = ? WHERE message_id = ?`, effectiveStatus, nextTS, beforeMsg.MessageID); err != nil {
+				return err
+			}
+		}
+		if advanceRecency && beforeMsg.ConversationID != "" {
+			recMsg := *beforeMsg
+			recMsg.Status = effectiveStatus
+			recMsg.TimestampMS = nextTS
+			if err := advanceConversationRecencyTx(tx, &recMsg); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if isTagged {
+		var wmAfterSeq int64
+		var wmRetired int
+		wmErr := tx.QueryRow(`SELECT after_seq, retired FROM outgoing_wire_watermarks WHERE wire_tmp_id = ?`, wireTmpID).Scan(&wmAfterSeq, &wmRetired)
+		if wmErr != nil && !errors.Is(wmErr, sql.ErrNoRows) {
+			return false, wmErr
+		}
+		hasWM := wmErr == nil
+		if hasWM && wmRetired != 0 {
+			return false, nil
+		}
+
+		var aliasLocalID, aliasEchoed, aliasKind, aliasConv string
+		var aliasAfterSeq int64
+		aliasErr := tx.QueryRow(`
+			SELECT local_message_id, echoed_message_id, match_kind, conversation_id, after_seq
+			FROM outgoing_tmp_aliases
+			WHERE wire_tmp_id = ?
+		`, wireTmpID).Scan(&aliasLocalID, &aliasEchoed, &aliasKind, &aliasConv, &aliasAfterSeq)
+		if aliasErr != nil && !errors.Is(aliasErr, sql.ErrNoRows) {
+			return false, aliasErr
+		}
+		aliasExists := aliasErr == nil
+
+		var keyConv string
+		keyErr := tx.QueryRow(`SELECT conversation_id FROM outgoing_send_keys WHERE wire_id = ? AND wire_id != ''`, wireTmpID).Scan(&keyConv)
+		if keyErr != nil && !errors.Is(keyErr, sql.ErrNoRows) {
+			return false, keyErr
+		}
+		keyExists := keyErr == nil
+		knownAttempt := aliasExists || keyExists
+
+		if knownAttempt {
+			if m.ConversationID != "" && ((aliasConv != "" && aliasConv != m.ConversationID) || (keyConv != "" && keyConv != m.ConversationID)) {
+				return false, nil
+			}
+			if beforeMsg != nil && beforeMsg.ConversationID != "" && ((aliasConv != "" && aliasConv != beforeMsg.ConversationID) || (keyConv != "" && keyConv != beforeMsg.ConversationID)) {
+				return false, nil
+			}
+			if aliasExists && aliasEchoed != "" && aliasEchoed != m.MessageID && aliasKind == tmpMatchExact {
+				return false, nil
+			}
+		}
+
+		var incomingAfterSeq int64
+		hasIncomingAfterSeq := false
+		if aliasExists && aliasAfterSeq >= 0 {
+			incomingAfterSeq = aliasAfterSeq
+			hasIncomingAfterSeq = true
+		} else if hasWM && wmRetired == 0 && wmAfterSeq >= 0 {
+			incomingAfterSeq = wmAfterSeq
+			hasIncomingAfterSeq = true
+		}
+
+		if beforeMsg != nil {
+			if ownerWire != "" && ownerWire != wireTmpID && ownerKind != tmpMatchProvisional {
+				// Another exact attempt already owns beforeMsg: a status-only stub
+				// must never retire ownerWire or attach A's body to B.
+				if knownAttempt && (!hasIncomingAfterSeq || ownerAfterSeq < 0 || incomingAfterSeq >= ownerAfterSeq) {
+					if err := recordSendKeyDeliveryTx(tx, wireTmpID, "", m.Status, m.TimestampMS); err != nil {
+						return false, err
+					}
+					if err := tx.Commit(); err != nil {
+						return false, err
+					}
+					return true, nil
+				}
+				return false, nil
+			}
+
+			sameLogicalMsg := false
+			if ownerWire == wireTmpID && ownerKind != tmpMatchProvisional {
+				sameLogicalMsg = isSameGoogleMessageForStatusUpdateWithOwner(beforeMsg, m, true)
+			} else if knownAttempt {
+				sameLogicalMsg = hasIncomingAfterSeq && beforeIngestSeq > incomingAfterSeq && isSameGoogleMessageForStatusUpdateWithOwner(beforeMsg, m, false)
+			} else if ownerWire == "" {
+				// Phone-originated message already stored without an OpenMessage alias.
+				sameLogicalMsg = isSameGoogleMessageForStatusUpdateWithOwner(beforeMsg, m, false)
+			}
+			if !sameLogicalMsg {
+				if knownAttempt && keyExists && (!hasIncomingAfterSeq || beforeIngestSeq <= incomingAfterSeq) {
+					// Known attempt received a status-only stub whose canonical ID
+					// currently holds an older unrelated message: record wire
+					// evidence without associating or mutating beforeMsg.
+					if err := recordSendKeyDeliveryTx(tx, wireTmpID, "", m.Status, m.TimestampMS); err != nil {
+						return false, err
+					}
+					if err := tx.Commit(); err != nil {
+						return false, err
+					}
+					return true, nil
+				}
+				return false, nil
+			}
+
+			if knownAttempt && (ownerWire != wireTmpID || ownerKind == tmpMatchProvisional) {
+				if _, _, claimed, _, rerr := s.resolveExactTmpPlaceholderTx(tx, firstNonEmptyString(m.ConversationID, beforeMsg.ConversationID, aliasConv, keyConv), wireTmpID, m.MessageID, nowMS, false); rerr != nil {
+					return false, rerr
+				} else if !claimed {
+					return false, nil
+				}
+				if convID := firstNonEmptyString(m.ConversationID, beforeMsg.ConversationID, aliasConv, keyConv); convID != "" {
+					if _, err := tx.Exec(`UPDATE outgoing_tmp_aliases SET conversation_id = ? WHERE wire_tmp_id = ? AND conversation_id = ''`, convID, wireTmpID); err != nil {
+						return false, err
+					}
+				}
+			}
+
+			effectiveStatus := strongerGoogleOutgoingStatus(beforeMsg.Status, m.Status, beforeMsg.TimestampMS, m.TimestampMS)
+			nextTS := beforeMsg.TimestampMS
+			if effectiveStatus == m.Status && m.TimestampMS > nextTS {
+				nextTS = m.TimestampMS
+			}
+			if err := updateBeforeMsgInPlace(effectiveStatus, nextTS); err != nil {
+				return false, err
+			}
+			if knownAttempt {
+				if err := recordSendKeyDeliveryTx(tx, wireTmpID, m.MessageID, effectiveStatus, nextTS); err != nil {
+					return false, err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+
+		// beforeMsg == nil: no canonical row in messages yet.
+		if !knownAttempt {
+			return false, nil
+		}
+		if ownerWire != "" && ownerWire != wireTmpID && ownerKind != tmpMatchProvisional {
+			if hasIncomingAfterSeq && ownerAfterSeq >= 0 && incomingAfterSeq < ownerAfterSeq {
+				return false, nil
+			}
+			if err := recordSendKeyDeliveryTx(tx, wireTmpID, "", m.Status, m.TimestampMS); err != nil {
+				return false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		if _, claimed, cerr := s.claimExactTmpAliasTx(tx, wireTmpID, firstNonEmptyString(aliasLocalID, wireTmpID), m.MessageID, nowMS, false); cerr != nil {
+			return false, cerr
+		} else if !claimed {
+			return false, nil
+		}
+		if convID := firstNonEmptyString(m.ConversationID, aliasConv, keyConv); convID != "" {
+			if _, err := tx.Exec(`UPDATE outgoing_tmp_aliases SET conversation_id = ? WHERE wire_tmp_id = ? AND conversation_id = ''`, convID, wireTmpID); err != nil {
+				return false, err
+			}
+		}
+		if err := recordSendKeyDeliveryTx(tx, wireTmpID, m.MessageID, m.Status, m.TimestampMS); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	// Untagged contentless stub.
+	if beforeMsg != nil {
+		hasExactOwner := ownerWire != "" && ownerKind == tmpMatchExact
+		if !isSameGoogleMessageForStatusUpdateWithOwner(beforeMsg, m, hasExactOwner) {
+			return false, nil
+		}
+		effectiveStatus := strongerGoogleOutgoingStatus(beforeMsg.Status, m.Status, beforeMsg.TimestampMS, m.TimestampMS)
+		nextTS := beforeMsg.TimestampMS
+		if effectiveStatus == m.Status && m.TimestampMS > nextTS {
+			nextTS = m.TimestampMS
+		}
+		if err := updateBeforeMsgInPlace(effectiveStatus, nextTS); err != nil {
+			return false, err
+		}
+		if hasExactOwner {
+			if err := recordSendKeyDeliveryTx(tx, ownerWire, m.MessageID, effectiveStatus, nextTS); err != nil {
+				return false, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	var matchedWireID string
+	if err := tx.QueryRow(`
+		SELECT a.wire_tmp_id
+		FROM outgoing_tmp_aliases a
+		JOIN outgoing_send_keys k ON k.wire_id = a.wire_tmp_id
+		WHERE (
+			(a.echoed_message_id = ? AND a.echoed_message_id != '' AND a.match_kind = ?)
+			OR (a.expected_remote_id = ? AND a.expected_remote_id != '' AND a.echoed_message_id = '')
+		)
+			AND k.wire_id != ''
+			AND (? = '' OR a.conversation_id = '' OR a.conversation_id = ?)
+		ORDER BY a.matched_at DESC, a.created_at DESC, a.rowid DESC
+		LIMIT 1
+	`, m.MessageID, tmpMatchExact, m.MessageID, m.ConversationID, m.ConversationID).Scan(&matchedWireID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if matchedWireID != "" {
+		if err := recordSendKeyDeliveryTx(tx, matchedWireID, m.MessageID, m.Status, m.TimestampMS); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func loadMessageWithSeqTx(tx *sql.Tx, messageID string) (*Message, int64, error) {
+	msg, err := loadMessageByIDTx(tx, messageID)
+	if err != nil || msg == nil {
+		return msg, 0, err
+	}
+	var ingestSeq int64
+	if err := tx.QueryRow(`
+		SELECT COALESCE(m.thumbnail_media_id, ''), COALESCE(s.ingest_seq, 0)
+		FROM messages m
+		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
+		WHERE m.message_id = ?
+	`, messageID).Scan(&msg.ThumbnailMediaID, &ingestSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, err
+	}
+	return msg, ingestSeq, nil
+}
+
+func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmpID string, advanceRecency bool) (*GoogleReconcileResult, error) {
+	res := &GoogleReconcileResult{}
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	isCanonicalID := m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_")
+	checkReconcile := m.IsFromMe && isCanonicalID
+	isTagged := checkReconcile && wireTmpID != "" && wireTmpID != m.MessageID
+
+	var (
+		beforeMsg            *Message
+		beforeIngestSeq      int64
+		currentOwnerWireID   string
+		currentOwnerKind     string
+		currentOwnerAfterSeq int64
+		allowRetireExact     bool
+		wmAfterSeq           int64
+		wmRetired            int
+		hasWM                bool
+	)
+	if isCanonicalID {
+		var err error
+		beforeMsg, beforeIngestSeq, err = loadMessageWithSeqTx(tx, m.MessageID)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRow(selectTmpAliasByEchoedIDSQL, m.MessageID).Scan(&currentOwnerWireID, &currentOwnerKind, &currentOwnerAfterSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if !m.IsFromMe && isCanonicalID && beforeMsg != nil && currentOwnerWireID != "" && currentOwnerKind == tmpMatchExact {
+		if m.TimestampMS > 0 && beforeMsg.TimestampMS > 0 && m.TimestampMS <= beforeMsg.TimestampMS {
+			// Demonstrably older incoming backfill frame reusing canon_X:
+			// preserve the current exact owner and message.
+			return res, nil
+		}
+	}
+	if checkReconcile && isTagged {
+		wmErr := tx.QueryRow(`
+			SELECT after_seq, retired
+			FROM outgoing_wire_watermarks
+			WHERE wire_tmp_id = ?
+		`, wireTmpID).Scan(&wmAfterSeq, &wmRetired)
+		if wmErr != nil && !errors.Is(wmErr, sql.ErrNoRows) {
+			return nil, wmErr
+		}
+		hasWM = wmErr == nil
+
+		if currentOwnerWireID != "" && currentOwnerWireID != wireTmpID && currentOwnerKind != tmpMatchProvisional {
+			var err error
+			allowRetireExact, err = s.canRetireExactTmpOwnerTx(tx, wireTmpID, currentOwnerAfterSeq, m, beforeMsg)
+			if err != nil {
+				return nil, err
+			}
+			if !allowRetireExact {
+				// Superseded earlier send replaying an echo onto a canonical ID
+				// now owned by a newer exact claim: skip upsert, placeholder
+				// deletion, alias mutation, and delivery evidence recording.
+				return res, nil
+			}
+		} else if beforeMsg != nil && hasWM && wmRetired != 0 {
+			// Retained retirement evidence blocks conflicting tagged frames from
+			// overwriting canon_X even when canon_X currently has no exact owner.
+			return res, nil
+		}
+	}
+
+	mToStore := m
+	effectiveStatus := m.Status
+	sameLogicalMsg := false
+	hasExactOwner := currentOwnerWireID != "" && currentOwnerKind == tmpMatchExact
+	if checkReconcile {
+		if beforeMsg != nil {
+			if isTagged {
+				if currentOwnerWireID == wireTmpID && currentOwnerKind != tmpMatchProvisional {
+					sameLogicalMsg = true
+				} else if (currentOwnerWireID == "" || currentOwnerKind == tmpMatchProvisional) &&
+					isSameGoogleMessageForStatusUpdateWithOwner(beforeMsg, m, false) {
+					var incomingAfterSeq int64
+					hasIncomingAfterSeq := false
+					if err := tx.QueryRow(`SELECT after_seq FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, wireTmpID).Scan(&incomingAfterSeq); err == nil {
+						hasIncomingAfterSeq = true
+					} else if !errors.Is(err, sql.ErrNoRows) {
+						return nil, err
+					}
+					if (!hasIncomingAfterSeq || incomingAfterSeq < 0) && hasWM && wmRetired == 0 && wmAfterSeq >= 0 {
+						incomingAfterSeq = wmAfterSeq
+						hasIncomingAfterSeq = true
+					}
+					if hasIncomingAfterSeq && incomingAfterSeq >= 0 && beforeIngestSeq > incomingAfterSeq {
+						sameLogicalMsg = true
+					}
+				}
+			} else {
+				sameLogicalMsg = isSameGoogleMessageForStatusUpdateWithOwner(beforeMsg, m, hasExactOwner)
+			}
+			if sameLogicalMsg {
+				effectiveStatus = strongerGoogleOutgoingStatus(beforeMsg.Status, m.Status, beforeMsg.TimestampMS, m.TimestampMS)
+				if effectiveStatus != m.Status || (effectiveStatus == beforeMsg.Status && beforeMsg.TimestampMS > m.TimestampMS) {
+					copyMsg := *m
+					copyMsg.Status = effectiveStatus
+					if effectiveStatus == beforeMsg.Status && beforeMsg.TimestampMS > 0 {
+						copyMsg.TimestampMS = beforeMsg.TimestampMS
+					}
+					mToStore = &copyMsg
+				}
+			}
+		} else if isTagged {
+			if currentOwnerWireID == "" || currentOwnerWireID == wireTmpID {
+				var rerr error
+				mToStore, effectiveStatus, rerr = reconcileGoogleStatusWithSendKeyTx(tx, wireTmpID, m)
+				if rerr != nil {
+					return nil, rerr
+				}
+			}
+		} else if hasExactOwner {
+			compatible, olderBackfill, cerr := s.isCompatibleExactOwnerPlaceholderTx(tx, currentOwnerWireID, m)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if olderBackfill {
+				return res, nil
+			}
+			if compatible {
+				sameLogicalMsg = true
+				var rerr error
+				mToStore, effectiveStatus, rerr = reconcileGoogleStatusWithSendKeyTx(tx, currentOwnerWireID, m)
+				if rerr != nil {
+					return nil, rerr
+				}
+			}
+		}
+	}
+
+	if checkReconcile && !isTagged && beforeMsg != nil && currentOwnerWireID != "" && currentOwnerKind == tmpMatchExact && !sameLogicalMsg {
+		if m.TimestampMS > 0 && beforeMsg.TimestampMS > 0 && m.TimestampMS <= beforeMsg.TimestampMS {
+			// Demonstrably older conflicting untagged frame (e.g. backfill copy
+			// of a superseded send): preserve the current exact owner and message.
+			return res, nil
+		}
+	}
+
+	state, err := s.upsertMessageAndIndexStateTx(tx, mToStore, 0)
 	if err != nil {
 		return nil, err
 	}
 	if advanceRecency {
-		if err := advanceConversationRecencyTx(tx, m); err != nil {
+		if err := advanceConversationRecencyTx(tx, mToStore); err != nil {
+			return nil, err
+		}
+	}
+
+	nowMS := time.Now().UnixMilli()
+	if !m.IsFromMe && isCanonicalID {
+		if _, err := tx.Exec(`
+			UPDATE outgoing_wire_watermarks
+			SET retired = 1
+			WHERE wire_tmp_id IN (
+				SELECT wire_tmp_id FROM outgoing_tmp_aliases
+				WHERE echoed_message_id = ? AND echoed_message_id != '' AND match_kind = ?
+			)
+		`, m.MessageID, tmpMatchExact); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(deleteExactTmpAliasByEchoedIDSQL, m.MessageID, tmpMatchExact); err != nil {
 			return nil, err
 		}
 	}
@@ -1063,12 +1618,16 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 		}
 	}
 
-	nowMS := time.Now().UnixMilli()
 	if checkReconcile {
-		if wireTmpID != "" && wireTmpID != m.MessageID {
-			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS, true)
+		if isTagged {
+			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS, allowRetireExact)
 			if rerr != nil {
 				return nil, rerr
+			}
+			if claimed {
+				if err := recordSendKeyDeliveryTx(tx, wireTmpID, m.MessageID, effectiveStatus, mToStore.TimestampMS); err != nil {
+					return nil, err
+				}
 			}
 			res.DeletedPlaceholderIDs = deletedIDs
 			res.MatchedAlias = aliasMatched && claimed
@@ -1076,21 +1635,50 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			if !aliasMatched && len(deletedIDs) == 0 && claimed {
 				res.RecordedEarlyAlias = true
 			}
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
 			return res, nil
+		}
+
+		conflictingUntaggedReuse := false
+		if currentOwnerWireID != "" && currentOwnerKind == tmpMatchExact {
+			if sameLogicalMsg {
+				if beforeMsg == nil {
+					deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, currentOwnerWireID, m.MessageID, nowMS, false)
+					if rerr != nil {
+						return nil, rerr
+					}
+					if claimed {
+						if err := recordSendKeyDeliveryTx(tx, currentOwnerWireID, m.MessageID, effectiveStatus, mToStore.TimestampMS); err != nil {
+							return nil, err
+						}
+					}
+					res.DeletedPlaceholderIDs = deletedIDs
+					res.MatchedAlias = aliasMatched && claimed
+					res.RestoredPlaceholderID = restoredID
+					return res, nil
+				}
+				if err := recordSendKeyDeliveryTx(tx, currentOwnerWireID, m.MessageID, effectiveStatus, mToStore.TimestampMS); err != nil {
+					return nil, err
+				}
+			} else {
+				conflictingUntaggedReuse = true
+				// Google reused canonical MessageID for a different untagged
+				// message: retire the stale exact alias without altering the
+				// older send's delivery_status.
+				if err := markWireRetiredTx(tx, currentOwnerWireID, nowMS); err != nil {
+					return nil, err
+				}
+				if _, err := tx.Exec(`
+					DELETE FROM outgoing_tmp_aliases
+					WHERE wire_tmp_id = ? AND echoed_message_id = ? AND echoed_message_id != '' AND match_kind = ?
+				`, currentOwnerWireID, m.MessageID, tmpMatchExact); err != nil {
+					return nil, err
+				}
+			}
 		}
 
 		// Untagged arrival: check authoritative V2 expected_remote_id within the same conversation before heuristic fallback.
 		var expectedWireID string
-		qrows, err := tx.Query(`
-			SELECT a.wire_tmp_id, a.conversation_id, COALESCE(p.conversation_id, '')
-			FROM outgoing_tmp_aliases a
-			LEFT JOIN messages p ON p.message_id = a.local_message_id
-			WHERE a.expected_remote_id = ? AND a.echoed_message_id = ''
-			ORDER BY a.created_at ASC, a.rowid ASC
-		`, m.MessageID)
+		qrows, err := tx.Query(selectExpectedTmpAliasByRemoteIDSQL, m.MessageID)
 		if err != nil {
 			return nil, err
 		}
@@ -1110,6 +1698,30 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			return nil, rerr
 		}
 		qrows.Close()
+		if expectedWireID != "" && (conflictingUntaggedReuse || beforeMsg != nil) {
+			ok, cerr := corroboratesExpectedAliasTx(tx, expectedWireID, m)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if !ok && beforeMsg != nil && !hasMatchableTmpContent(m.Body, m.MimeType) {
+				ok, cerr = corroboratesExpectedAliasTx(tx, expectedWireID, beforeMsg)
+				if cerr != nil {
+					return nil, cerr
+				}
+			}
+			if !ok {
+				if beforeMsg != nil || (conflictingUntaggedReuse && hasMatchableTmpContent(m.Body, m.MimeType)) {
+					if _, uerr := tx.Exec(`
+						UPDATE outgoing_tmp_aliases
+						SET expected_remote_id = ''
+						WHERE wire_tmp_id = ? AND expected_remote_id = ? AND echoed_message_id = ''
+					`, expectedWireID, m.MessageID); uerr != nil {
+						return nil, uerr
+					}
+				}
+				expectedWireID = ""
+			}
+		}
 		if expectedWireID != "" {
 			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
 			if rerr != nil {
@@ -1119,9 +1731,6 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			res.MatchedAlias = aliasMatched && claimed
 			res.RestoredPlaceholderID = restoredID
 			collectEditCandidates()
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
 			return res, nil
 		}
 
@@ -1155,9 +1764,6 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	}
 
 	collectEditCandidates()
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
 	return res, nil
 }
 
@@ -1202,6 +1808,54 @@ func (s *Store) MarkGoogleMessageReplaced(original *Message, replacementID strin
 	return n > 0, err
 }
 
+func corroboratesExpectedAliasTx(tx *sql.Tx, wireID string, m *Message) (bool, error) {
+	if m == nil || !hasMatchableTmpContent(m.Body, m.MimeType) || m.TimestampMS <= 0 {
+		return false, nil
+	}
+	var localID string
+	if err := tx.QueryRow(`SELECT local_message_id FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, wireID).Scan(&localID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	candIDs := []string{wireID}
+	if localID != "" && localID != wireID {
+		candIDs = append(candIDs, localID)
+	}
+	if v2ID := GoogleV2PlaceholderID(wireID); v2ID != "" && v2ID != wireID && v2ID != localID {
+		candIDs = append(candIDs, v2ID)
+	}
+	placeholders := strings.Repeat("?,", len(candIDs)-1) + "?"
+	args := make([]any, 0, len(candIDs)+1)
+	for _, id := range candIDs {
+		args = append(args, id)
+	}
+	args = append(args, m.ConversationID)
+	rows, err := tx.Query(`
+		SELECT message_id, conversation_id, body, timestamp_ms, mime_type, reply_to_id, 0
+		FROM messages
+		WHERE message_id IN (`+placeholders+`)
+			AND conversation_id = ?
+			AND is_from_me = 1
+			AND IFNULL(source_platform, 'sms') IN ('', 'sms')
+	`, args...)
+	if err != nil {
+		return false, err
+	}
+	cands, err := scanTmpCandidates(rows)
+	if err != nil {
+		return false, err
+	}
+	canon := tmpCandidateFromMessage(m)
+	for _, cand := range cands {
+		if tmpMatchesCanonical(cand, canon) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func loadMessageByIDTx(tx *sql.Tx, messageID string) (*Message, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return nil, nil
@@ -1211,6 +1865,298 @@ func loadMessageByIDTx(tx *sql.Tx, messageID string) (*Message, error) {
 		return nil, nil
 	}
 	return m, err
+}
+
+func googleDeliveredStatusRank(status string) int {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "OUTGOING_COMPLETE":
+		return 1
+	case "OUTGOING_DELIVERED":
+		return 2
+	case "OUTGOING_DISPLAYED", "OUTGOING_READ":
+		return 3
+	default:
+		return 0
+	}
+}
+
+func strongerGoogleOutgoingStatus(prev, next string, prevTS, nextTS int64) string {
+	prevRank := googleDeliveredStatusRank(prev)
+	nextRank := googleDeliveredStatusRank(next)
+	if prevRank > 0 && prevRank >= nextRank {
+		return prev
+	}
+	if bridge.ClassifySendEvidence(prev) == bridge.SendEvidenceDelivered &&
+		bridge.ClassifySendEvidence(next) != bridge.SendEvidenceDelivered {
+		return prev
+	}
+	olderSnapshot := prevTS > 0 && nextTS > 0 && nextTS < prevTS
+	if bridge.ClassifySendEvidence(prev) == bridge.SendEvidenceFailed {
+		if bridge.ClassifySendEvidence(next) == bridge.SendEvidenceDelivered {
+			return next
+		}
+		if bridge.IsRetryingSendStatus(next) && !olderSnapshot {
+			return next
+		}
+		return prev
+	}
+	if bridge.IsRetryingSendStatus(prev) {
+		if bridge.ClassifySendEvidence(next) == bridge.SendEvidenceDelivered {
+			return next
+		}
+		if bridge.ClassifySendEvidence(next) == bridge.SendEvidenceFailed {
+			if olderSnapshot {
+				return prev
+			}
+			return next
+		}
+		if bridge.ClassifySendEvidence(next) == bridge.SendEvidenceSending && (!bridge.IsRetryingSendStatus(next) || olderSnapshot) {
+			return prev
+		}
+	}
+	return next
+}
+
+func isGooglePlatform(platform string) bool {
+	p := strings.TrimSpace(platform)
+	return p == "" || p == "sms"
+}
+
+func isSameGoogleMessageForStatusUpdate(before, incoming *Message) bool {
+	return isSameGoogleMessageForStatusUpdateWithOwner(before, incoming, false)
+}
+
+func googleMediaMatches(before, incoming *Message) bool {
+	if before.MediaID != "" && incoming.MediaID != "" && before.MediaID != incoming.MediaID {
+		if before.ThumbnailMediaID != "" && incoming.ThumbnailMediaID != "" && before.ThumbnailMediaID != incoming.ThumbnailMediaID {
+			return false
+		}
+		if incoming.ThumbnailMediaID != "" && incoming.ThumbnailMediaID != before.MediaID && incoming.ThumbnailMediaID != before.ThumbnailMediaID {
+			return false
+		}
+		beforeWasThumb := before.ThumbnailMediaID != "" && before.MediaID == before.ThumbnailMediaID
+		incomingHasSameThumb := incoming.ThumbnailMediaID != "" && incoming.ThumbnailMediaID == before.MediaID
+		if !beforeWasThumb && !incomingHasSameThumb {
+			return false
+		}
+	}
+	return true
+}
+
+func googleMessageMetadataMatches(before, incoming *Message) bool {
+	if before == nil || incoming == nil {
+		return false
+	}
+	if !before.IsFromMe || !incoming.IsFromMe {
+		return false
+	}
+	if !isGooglePlatform(before.SourcePlatform) || !isGooglePlatform(incoming.SourcePlatform) {
+		return false
+	}
+	if before.ConversationID != "" && incoming.ConversationID != "" && before.ConversationID != incoming.ConversationID {
+		return false
+	}
+	if !googleMediaMatches(before, incoming) {
+		return false
+	}
+	if r1, r2 := strings.TrimSpace(before.ReplyToID), strings.TrimSpace(incoming.ReplyToID); r1 != "" && r2 != "" && r1 != r2 {
+		return false
+	}
+	if hasMatchableTmpContent(before.Body, before.MimeType) && hasMatchableTmpContent(incoming.Body, incoming.MimeType) {
+		if strings.TrimSpace(before.Body) != strings.TrimSpace(incoming.Body) {
+			return false
+		}
+		if normalizeTmpMime(before.MimeType) != normalizeTmpMime(incoming.MimeType) {
+			return false
+		}
+	}
+	return true
+}
+
+func reconcileGoogleStatusWithSendKeyTx(tx *sql.Tx, wireID string, m *Message) (*Message, string, error) {
+	if m == nil {
+		return nil, "", nil
+	}
+	wireID = strings.TrimSpace(wireID)
+	if wireID == "" {
+		return m, m.Status, nil
+	}
+	var deliveryStatus string
+	var evidenceTS int64
+	err := tx.QueryRow(`
+		SELECT delivery_status, evidence_ts_ms
+		FROM outgoing_send_keys
+		WHERE wire_id = ? AND wire_id != ''
+	`, wireID).Scan(&deliveryStatus, &evidenceTS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, m.Status, nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var priorStatus string
+	switch deliveryStatus {
+	case OutgoingSendDeliveryDelivered:
+		priorStatus = "OUTGOING_DELIVERED"
+	case OutgoingSendDeliveryFailed:
+		priorStatus = "OUTGOING_FAILED_GENERIC"
+	case OutgoingSendDeliveryRetrying:
+		priorStatus = "OUTGOING_AWAITING_RETRY"
+	default:
+		return m, m.Status, nil
+	}
+	effectiveStatus := strongerGoogleOutgoingStatus(priorStatus, m.Status, evidenceTS, m.TimestampMS)
+	if effectiveStatus != m.Status || (effectiveStatus == priorStatus && evidenceTS > m.TimestampMS) {
+		copyMsg := *m
+		copyMsg.Status = effectiveStatus
+		if effectiveStatus == priorStatus && evidenceTS > m.TimestampMS {
+			copyMsg.TimestampMS = evidenceTS
+		}
+		return &copyMsg, effectiveStatus, nil
+	}
+	return m, effectiveStatus, nil
+}
+
+func (s *Store) isCompatibleExactOwnerPlaceholderTx(tx *sql.Tx, ownerWireID string, m *Message) (compatible bool, olderBackfill bool, err error) {
+	var aliasLocalID, aliasConv string
+	if err := tx.QueryRow(`
+		SELECT local_message_id, conversation_id
+		FROM outgoing_tmp_aliases
+		WHERE wire_tmp_id = ?
+	`, ownerWireID).Scan(&aliasLocalID, &aliasConv); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	var keyConv string
+	if err := tx.QueryRow(`
+		SELECT conversation_id
+		FROM outgoing_send_keys
+		WHERE wire_id = ? AND wire_id != ''
+	`, ownerWireID).Scan(&keyConv); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, err
+	}
+	if m.ConversationID != "" {
+		if (aliasConv != "" && aliasConv != m.ConversationID) || (keyConv != "" && keyConv != m.ConversationID) {
+			return false, false, nil
+		}
+	}
+	var placeholderMsg *Message
+	for _, candID := range []string{aliasLocalID, ownerWireID, GoogleV2PlaceholderID(ownerWireID)} {
+		candID = strings.TrimSpace(candID)
+		if candID == "" || candID == m.MessageID {
+			continue
+		}
+		msg, lerr := loadMessageByIDTx(tx, candID)
+		if lerr != nil {
+			return false, false, lerr
+		}
+		if msg != nil {
+			placeholderMsg = msg
+			break
+		}
+	}
+	if placeholderMsg == nil {
+		return true, false, nil
+	}
+	if placeholderMsg.TimestampMS > 0 && m.TimestampMS > 0 && m.TimestampMS < placeholderMsg.TimestampMS-tmpEchoLookbackMS {
+		return false, true, nil
+	}
+	if !googleMessageMetadataMatches(placeholderMsg, m) {
+		return false, false, nil
+	}
+	return true, false, nil
+}
+
+// isSameGoogleMessageForStatusUpdateWithOwner reports whether incoming is a
+// status or enrichment frame for the same logical Google outgoing message as
+// before, rather than a reused Bugle message ID from a different send.
+func isSameGoogleMessageForStatusUpdateWithOwner(before, incoming *Message, hasActiveExactOwner bool) bool {
+	if !googleMessageMetadataMatches(before, incoming) {
+		return false
+	}
+	isContentlessIncoming := !hasMatchableTmpContent(incoming.Body, incoming.MimeType) &&
+		strings.TrimSpace(incoming.MediaID) == "" &&
+		strings.TrimSpace(incoming.ThumbnailMediaID) == "" &&
+		strings.TrimSpace(incoming.ReplyToID) == ""
+	if before.TimestampMS > 0 && incoming.TimestampMS > 0 {
+		diff := incoming.TimestampMS - before.TimestampMS
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > tmpEchoLookaheadMS {
+			allowLateContentless := hasActiveExactOwner && isContentlessIncoming && incoming.TimestampMS >= before.TimestampMS
+			if !allowLateContentless {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// canRetireExactTmpOwnerTx decides whether an incoming tagged Google echo for
+// wireTmpID is a genuinely newer send taking over an active exact-owned
+// canonical ID (e.g. after a Bugle ID reset), as opposed to a delayed replay
+// of a superseded earlier send whose own alias row may already have been
+// deleted when the newer send claimed m.MessageID.
+func (s *Store) canRetireExactTmpOwnerTx(tx *sql.Tx, wireTmpID string, ownerAfterSeq int64, m, beforeMsg *Message) (bool, error) {
+	if beforeMsg == nil || m == nil || m.TimestampMS <= beforeMsg.TimestampMS {
+		return false, nil
+	}
+	var wmAfterSeq int64
+	var wmRetired int
+	wmErr := tx.QueryRow(`
+		SELECT after_seq, retired
+		FROM outgoing_wire_watermarks
+		WHERE wire_tmp_id = ?
+	`, wireTmpID).Scan(&wmAfterSeq, &wmRetired)
+	if wmErr != nil && !errors.Is(wmErr, sql.ErrNoRows) {
+		return false, wmErr
+	}
+	if wmErr == nil && wmRetired != 0 {
+		return false, nil
+	}
+
+	var existingEchoed, existingKind, existingConv string
+	var existingAfterSeq int64
+	err := tx.QueryRow(`
+		SELECT echoed_message_id, match_kind, conversation_id, after_seq
+		FROM outgoing_tmp_aliases
+		WHERE wire_tmp_id = ?
+	`, wireTmpID).Scan(&existingEchoed, &existingKind, &existingConv, &existingAfterSeq)
+	if err == nil {
+		if existingEchoed != "" && existingEchoed != m.MessageID && existingKind == tmpMatchExact {
+			return false, nil
+		}
+		if existingConv != "" && m.ConversationID != "" && existingConv != m.ConversationID {
+			return false, nil
+		}
+		if existingAfterSeq < 0 && wmErr == nil && wmAfterSeq >= 0 {
+			existingAfterSeq = wmAfterSeq
+		}
+		if existingAfterSeq >= 0 && ownerAfterSeq >= 0 && existingAfterSeq < ownerAfterSeq {
+			return false, nil
+		}
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if !hasMatchableTmpContent(m.Body, m.MimeType) {
+		return false, nil
+	}
+	if wmErr == nil {
+		if wmAfterSeq >= 0 && ownerAfterSeq >= 0 && wmAfterSeq < ownerAfterSeq {
+			return false, nil
+		}
+		return true, nil
+	}
+	var alreadyResolved bool
+	if err := tx.QueryRow(existsResolvedSendKeyForWireSQL, wireTmpID).Scan(&alreadyResolved); err != nil {
+		return false, err
+	}
+	return !alreadyResolved, nil
 }
 
 func tmpMatchFieldsChanged(before, after *Message) bool {
@@ -1231,7 +2177,7 @@ func tmpMatchFieldsChanged(before, after *Message) bool {
 
 func hasEchoedAliasForCanonicalTx(tx *sql.Tx, canonicalID string) (bool, error) {
 	var exists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ?)`, canonicalID).Scan(&exists); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND echoed_message_id != '')`, canonicalID).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists, nil
@@ -1239,7 +2185,7 @@ func hasEchoedAliasForCanonicalTx(tx *sql.Tx, canonicalID string) (bool, error) 
 
 func hasExactEchoedAliasForCanonicalTx(tx *sql.Tx, canonicalID string) (bool, error) {
 	var exists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND match_kind != ?)`, canonicalID, tmpMatchProvisional).Scan(&exists); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND echoed_message_id != '' AND match_kind != ?)`, canonicalID, tmpMatchProvisional).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists, nil
@@ -1351,45 +2297,71 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 			return GoogleV2ProjectionResult{}, rerr
 		}
 		if resultSlot.ownedByGoogleConversation(m.ConversationID) {
-			var claimed bool
-			var restoredID string
-			if bareRequestID != "" {
-				restoredID, claimed, err = s.claimExactTmpAliasTx(tx, bareRequestID, prefixedID, resultRemoteID, nowMS, false)
-				if err != nil {
-					return GoogleV2ProjectionResult{}, err
-				}
-			} else {
-				hasExactClaim, herr := hasExactEchoedAliasForCanonicalTx(tx, resultRemoteID)
-				if herr != nil {
-					return GoogleV2ProjectionResult{}, herr
-				}
-				claimed = !hasExactClaim
+			canonMsg, cerr := loadMessageByIDTx(tx, resultRemoteID)
+			if cerr != nil {
+				return GoogleV2ProjectionResult{}, cerr
 			}
-			// Only short-circuit when the alias actually claimed resultRemoteID;
-			// if another send owns resultRemoteID, fall through and insert the
-			// V2 placeholder so the legacy thread does not lose the send.
-			if claimed {
-				deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, m.ConversationID, resultRemoteID, false, candidateIDs...)
-				if derr != nil {
-					return GoogleV2ProjectionResult{}, derr
-				}
-				if bareRequestID != "" && bareRequestID != resultRemoteID && containsString(deletedIDs, bareRequestID) {
-					if merr := migrateMessageReferencesTx(tx, bareRequestID, resultRemoteID); merr != nil {
-						return GoogleV2ProjectionResult{}, merr
+			corroborated := false
+			if canonMsg != nil {
+				corroborated = tmpMatchesCanonical(tmpCandidateFromMessage(m), tmpCandidateFromMessage(canonMsg))
+				if !corroborated && bareRequestID != "" {
+					corroborated, cerr = corroboratesExpectedAliasTx(tx, bareRequestID, canonMsg)
+					if cerr != nil {
+						return GoogleV2ProjectionResult{}, cerr
 					}
 				}
-				if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
-					return GoogleV2ProjectionResult{}, err
+			}
+			if !corroborated {
+				if bareRequestID != "" {
+					if _, uerr := tx.Exec(`
+						UPDATE outgoing_tmp_aliases
+						SET expected_remote_id = ''
+						WHERE wire_tmp_id = ? AND expected_remote_id = ? AND echoed_message_id = ''
+					`, bareRequestID, expectedRemote); uerr != nil {
+						return GoogleV2ProjectionResult{}, uerr
+					}
 				}
-				if err := tx.Commit(); err != nil {
-					return GoogleV2ProjectionResult{}, err
+			} else {
+				var claimed bool
+				var restoredID string
+				if bareRequestID != "" {
+					restoredID, claimed, err = s.claimExactTmpAliasTx(tx, bareRequestID, prefixedID, resultRemoteID, nowMS, false)
+					if err != nil {
+						return GoogleV2ProjectionResult{}, err
+					}
+				} else {
+					hasExactClaim, herr := hasExactEchoedAliasForCanonicalTx(tx, resultRemoteID)
+					if herr != nil {
+						return GoogleV2ProjectionResult{}, herr
+					}
+					claimed = !hasExactClaim
 				}
-				return GoogleV2ProjectionResult{
-					ResolvedID:            resultRemoteID,
-					NotifyEvents:          len(deletedIDs) > 0 || restoredID != "",
-					DeletedPlaceholderIDs: deletedIDs,
-					RestoredPlaceholderID: restoredID,
-				}, nil
+				// Only short-circuit when the alias actually claimed resultRemoteID;
+				// if another send owns resultRemoteID, fall through and insert the
+				// V2 placeholder so the legacy thread does not lose the send.
+				if claimed {
+					deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, m.ConversationID, resultRemoteID, false, candidateIDs...)
+					if derr != nil {
+						return GoogleV2ProjectionResult{}, derr
+					}
+					if bareRequestID != "" && bareRequestID != resultRemoteID && containsString(deletedIDs, bareRequestID) {
+						if merr := migrateMessageReferencesTx(tx, bareRequestID, resultRemoteID); merr != nil {
+							return GoogleV2ProjectionResult{}, merr
+						}
+					}
+					if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+						return GoogleV2ProjectionResult{}, err
+					}
+					if err := tx.Commit(); err != nil {
+						return GoogleV2ProjectionResult{}, err
+					}
+					return GoogleV2ProjectionResult{
+						ResolvedID:            resultRemoteID,
+						NotifyEvents:          len(deletedIDs) > 0 || restoredID != "",
+						DeletedPlaceholderIDs: deletedIDs,
+						RestoredPlaceholderID: restoredID,
+					}, nil
+				}
 			}
 		}
 	}
@@ -1532,12 +2504,36 @@ func (s *Store) resolveOutOfOrderGoogleEchoTx(tx *sql.Tx, m *Message, wireTmpID 
 			return "", false, err
 		}
 		if slot.ownedByGoogleConversation(m.ConversationID) {
-			_, claimed, cerr := s.claimExactTmpAliasTx(tx, wireTmpID, firstNonEmptyString(localID, m.MessageID), expectedRemoteID, time.Now().UnixMilli(), false)
+			canonMsg, cerr := loadMessageByIDTx(tx, expectedRemoteID)
 			if cerr != nil {
 				return "", false, cerr
 			}
-			if claimed {
-				return expectedRemoteID, true, nil
+			corroborated := false
+			if canonMsg != nil {
+				corroborated = tmpMatchesCanonical(tmpCandidateFromMessage(m), tmpCandidateFromMessage(canonMsg))
+				if !corroborated {
+					corroborated, cerr = corroboratesExpectedAliasTx(tx, wireTmpID, canonMsg)
+					if cerr != nil {
+						return "", false, cerr
+					}
+				}
+			}
+			if !corroborated {
+				if _, uerr := tx.Exec(`
+					UPDATE outgoing_tmp_aliases
+					SET expected_remote_id = ''
+					WHERE wire_tmp_id = ? AND expected_remote_id = ? AND echoed_message_id = ''
+				`, wireTmpID, expectedRemoteID); uerr != nil {
+					return "", false, uerr
+				}
+			} else {
+				_, claimed, cerr := s.claimExactTmpAliasTx(tx, wireTmpID, firstNonEmptyString(localID, m.MessageID), expectedRemoteID, time.Now().UnixMilli(), false)
+				if cerr != nil {
+					return "", false, cerr
+				}
+				if claimed {
+					return expectedRemoteID, true, nil
+				}
 			}
 		}
 	}
@@ -1713,7 +2709,7 @@ func (s *Store) matchUnpairedTmpPlaceholderTx(tx *sql.Tx, m *Message, canonSeq, 
 	var alreadyUsed bool
 	if err := tx.QueryRow(`
 		SELECT EXISTS(
-			SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ?
+			SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND echoed_message_id != ''
 		)
 	`, m.MessageID).Scan(&alreadyUsed); err != nil {
 		return "", err
@@ -1973,7 +2969,9 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 	expectedWireByCanonical := make(map[string]string)
 
 	expRows, err := tx.Query(`
-		SELECT a.wire_tmp_id, p.message_id, a.expected_remote_id, c.conversation_id, COALESCE(p.timestamp_ms, 0)
+		SELECT a.wire_tmp_id, p.message_id, a.expected_remote_id, c.conversation_id, COALESCE(p.timestamp_ms, 0),
+		       p.body, p.mime_type, p.reply_to_id,
+		       c.body, COALESCE(c.timestamp_ms, 0), c.mime_type, c.reply_to_id
 		FROM outgoing_tmp_aliases a
 		JOIN messages c ON c.message_id = a.expected_remote_id
 		JOIN messages p ON p.conversation_id = c.conversation_id
@@ -2001,10 +2999,17 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 	}
 	for expRows.Next() {
 		var wireID, placeholderID, expectedRemote, convID string
-		var ts int64
-		if serr := expRows.Scan(&wireID, &placeholderID, &expectedRemote, &convID, &ts); serr != nil {
+		var ts, canonTS int64
+		var pBody, pMime, pReply, cBody, cMime, cReply string
+		if serr := expRows.Scan(&wireID, &placeholderID, &expectedRemote, &convID, &ts,
+			&pBody, &pMime, &pReply, &cBody, &canonTS, &cMime, &cReply); serr != nil {
 			expRows.Close()
 			return nil, serr
+		}
+		pCand := tmpCandidate{MessageID: placeholderID, ConversationID: convID, Body: pBody, TimestampMS: ts, MimeType: pMime, ReplyToID: pReply}
+		cCand := tmpCandidate{MessageID: expectedRemote, ConversationID: convID, Body: cBody, TimestampMS: canonTS, MimeType: cMime, ReplyToID: cReply}
+		if !tmpMatchesCanonical(pCand, cCand) {
+			continue
 		}
 		if plannedPlaceholders[placeholderID] {
 			continue
@@ -2284,6 +3289,17 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 		if !canonSlot.ownedByGoogleConversation(item.ConversationID) {
 			continue
 		}
+		placeholderMsg, perr := loadMessageByIDTx(tx, item.PlaceholderID)
+		if perr != nil {
+			return 0, perr
+		}
+		canonMsg, merr := loadMessageByIDTx(tx, item.CanonicalID)
+		if merr != nil {
+			return 0, merr
+		}
+		if placeholderMsg == nil || canonMsg == nil || !tmpMatchesCanonical(tmpCandidateFromMessage(placeholderMsg), tmpCandidateFromMessage(canonMsg)) {
+			continue
+		}
 		_, claimed, cerr := s.claimExactTmpAliasTx(tx, item.WireTmpID, item.PlaceholderID, item.CanonicalID, nowMS, false)
 		if cerr != nil {
 			return 0, cerr
@@ -2409,7 +3425,15 @@ func (s *Store) RepairOrphanTmpMessagesWithOptions(opts RepairOrphanOptions) (in
 					)
 			)
 			OR EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE `+pruneableExpiredTmpAliasPredicate+`)
-	`, tmpMatchProvisional, unpairedCutoffMS, echoCutoffMS, tmpEchoLookaheadMS, tmpEchoLookbackMS, tmpEchoLookaheadMS, tmpEchoLookbackMS).Scan(&hasWork); err != nil {
+			OR EXISTS(
+				SELECT 1 FROM outgoing_wire_watermarks w
+				WHERE w.created_at > 0 AND w.created_at < ?
+					AND NOT EXISTS (
+						SELECT 1 FROM outgoing_tmp_aliases a
+						WHERE a.wire_tmp_id = w.wire_tmp_id
+					)
+			)
+	`, tmpMatchProvisional, unpairedCutoffMS, echoCutoffMS, tmpEchoLookaheadMS, tmpEchoLookbackMS, tmpEchoLookaheadMS, tmpEchoLookbackMS, echoCutoffMS).Scan(&hasWork); err != nil {
 		return 0, err
 	}
 	if !hasWork {
@@ -2428,6 +3452,16 @@ func (s *Store) RepairOrphanTmpMessagesWithOptions(opts RepairOrphanOptions) (in
 	}
 
 	if _, err := tx.Exec(`DELETE FROM outgoing_tmp_aliases WHERE `+pruneableExpiredTmpAliasPredicate, unpairedCutoffMS, echoCutoffMS, tmpEchoLookaheadMS, tmpEchoLookbackMS, tmpEchoLookaheadMS, tmpEchoLookbackMS); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`
+		DELETE FROM outgoing_wire_watermarks
+		WHERE created_at > 0 AND created_at < ?
+			AND NOT EXISTS (
+				SELECT 1 FROM outgoing_tmp_aliases a
+				WHERE a.wire_tmp_id = outgoing_wire_watermarks.wire_tmp_id
+			)
+	`, echoCutoffMS); err != nil {
 		return 0, err
 	}
 
@@ -2487,6 +3521,17 @@ func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDelete
 
 	deleted := 0
 	for _, item := range items {
+		canonMsg, merr := loadMessageByIDTx(tx, item.expectedRemoteID)
+		if merr != nil {
+			return 0, merr
+		}
+		ok, cerr := corroboratesExpectedAliasTx(tx, item.wireTmpID, canonMsg)
+		if cerr != nil {
+			return 0, cerr
+		}
+		if !ok {
+			continue
+		}
 		deletedIDs, _, _, _, rerr := s.resolveExactTmpPlaceholderTx(tx, item.conversationID, item.wireTmpID, item.expectedRemoteID, nowMS, false)
 		if rerr != nil {
 			return 0, rerr

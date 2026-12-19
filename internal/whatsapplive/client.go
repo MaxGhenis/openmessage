@@ -2,6 +2,7 @@ package whatsapplive
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -1640,9 +1641,14 @@ func (b *Bridge) SendTextRequest(conversationID, body, replyToID, requestID stri
 }
 
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
-	// An empty ID preserves the legacy GenerateMessageID call at the pre-send
-	// boundary. The v2 request path supplies its stable derived ID instead.
-	result, err := b.sendTextRequest(conversationID, body, replyToID, "", true)
+	return b.SendTextWithID(conversationID, body, replyToID, "")
+}
+
+// SendTextWithID sends a WhatsApp text message using a caller-supplied Web
+// transport message ID when requestID is non-empty, or generates one before
+// wire dispatch when requestID is empty.
+func (b *Bridge) SendTextWithID(conversationID, body, replyToID, requestID string) (*db.Message, error) {
+	result, err := b.sendTextRequest(conversationID, body, replyToID, watypes.MessageID(strings.TrimSpace(requestID)), true)
 	if err != nil {
 		return nil, err
 	}
@@ -1775,10 +1781,14 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 }
 
 func (b *Bridge) SendMediaContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
-	// Both APIs share the rich core because the legacy wrapper must retain the
-	// upload metadata used to assemble its persisted db.Message. An empty ID
-	// preserves its single GenerateMessageID call at the pre-send boundary.
-	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", true)
+	return b.SendMediaContextWithID(ctx, conversationID, data, filename, mime, caption, replyToID, "")
+}
+
+// SendMediaContextWithID sends WhatsApp media using a caller-supplied Web
+// transport message ID when requestID is non-empty, or generates one before
+// wire dispatch when requestID is empty.
+func (b *Bridge) SendMediaContextWithID(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (*db.Message, error) {
+	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, watypes.MessageID(strings.TrimSpace(requestID)), true)
 	if err != nil {
 		return nil, err
 	}
@@ -1930,6 +1940,16 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 		mime:      actualMIME,
 		isGIF:     isGIF,
 	}, nil
+}
+
+// NewWebMessageID allocates a fresh random WhatsApp Web transport message ID
+// ("3EB0" + 9 random uppercase hex bytes).
+func NewWebMessageID() (string, error) {
+	var raw [9]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate WhatsApp message ID: %w", err)
+	}
+	return whatsmeow.WebMessageIDPrefix + strings.ToUpper(hex.EncodeToString(raw[:])), nil
 }
 
 func deriveWebMessageID(requestID string) watypes.MessageID {
@@ -3392,7 +3412,7 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		msg.MimeType = mimeType
 	}
 
-	if err := b.store.UpsertMessage(msg); err != nil {
+	if err := b.store.StoreWhatsAppEchoAndDeliveryEvidence(msg); err != nil {
 		b.logger.Error().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to store WhatsApp message")
 		return err
 	}
@@ -3469,10 +3489,16 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 	if !ok {
 		return
 	}
+	recordEvidence := evt.Type != watypes.ReceiptTypeReadSelf && evt.Type != watypes.ReceiptTypePlayedSelf
 
 	updatedConversations := map[string]struct{}{}
 	for _, id := range evt.MessageIDs {
 		msgID := "whatsapp:" + string(id)
+		if recordEvidence && b.store != nil {
+			if err := b.store.RecordOutgoingDeliveryEvidence(msgID, msgID, nextStatus); err != nil {
+				b.logger.Warn().Err(err).Str("msg_id", msgID).Str("status", nextStatus).Msg("Failed to record WhatsApp receipt delivery evidence")
+			}
+		}
 		msg, err := b.store.GetMessageByID(msgID)
 		if err != nil {
 			b.logger.Warn().Err(err).Str("msg_id", msgID).Msg("Failed to load WhatsApp message for receipt")

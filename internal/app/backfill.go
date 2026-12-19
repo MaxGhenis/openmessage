@@ -1145,6 +1145,7 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 
 	if media := client.ExtractMediaInfo(msg); media != nil {
 		dbMsg.MediaID = media.MediaID
+		dbMsg.ThumbnailMediaID = media.ThumbnailMediaID
 		dbMsg.MimeType = media.MimeType
 		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
 	}
@@ -1156,9 +1157,13 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
 
-	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
-	// message" rows that the live path and startup repair remove.
+	// Reconcile recognized outgoing status updates for known attempts/aliases
+	// before skipping unrelated empty stubs so backfill delivers status updates
+	// without repopulating "Empty message" rows.
 	if db.IsEmptyStubMessage(dbMsg) {
+		if _, err := a.Store.ReconcileGoogleEmptyStubStatus(dbMsg, msg.GetTmpID(), false); err != nil {
+			a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to reconcile backfill status update")
+		}
 		return
 	}
 
