@@ -1,0 +1,157 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five runs, each on a fresh server
+        if: matrix.arm == 'new-tests-repeated'
+        run: |
+          bad=0
+          for r in 1 2 3 4 5; do
+            if bunx playwright test e2e/pwa-share-target.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE run $r PASS: $(grep -E '[0-9]+ passed' /tmp/out | tail -1)"; else bad=1; echo "PROBE run $r FAIL: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|[0-9]+ (passed|failed|flaky)' | cut -c1-160 | tr '\n' ' ' | cut -c1-900)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE repeat=all PASS"
+          exit $bad
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "panes-auto-row": [
+            "internal/web/static/index.html",
+            [
+             [
+              ".sidebar {\n  grid-row: 2;\n",
+              ".sidebar {\n"
+             ],
+             [
+              ".chat-pane {\n  grid-row: 2;\n",
+              ".chat-pane {\n"
+             ]
+            ]
+           ],
+           "delete-before-apply": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    const files = Array.isArray(payload.files) ? payload.files : [];\n",
+              "    if (targetID) await deleteSharePayloadByID(targetID).catch(() => {});\n    const files = Array.isArray(payload.files) ? payload.files : [];\n"
+             ]
+            ]
+           ],
+           "no-edit-block": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (editingMsg) return 'Finish or cancel editing before attaching shared content.';",
+              "    // edit block removed"
+             ]
+            ]
+           ],
+           "no-sending-block": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (composeSendInFlight) return 'Wait for the current send to finish before attaching shared content.';",
+              "    // sending block removed"
+             ]
+            ]
+           ],
+           "no-media-route-check": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (hasFiles && !conversationCanQueueMediaOutbound(convo)) {\n",
+              "    if (false) {\n"
+             ]
+            ]
+           ],
+           "no-text-route-check": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (hasText && !conversationCanQueueOutbound(convo)) {\n",
+              "    if (false) {\n"
+             ]
+            ]
+           ],
+           "no-cancel-delete": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        await deleteSharePayloadByID(targetID);\n      } catch (err) {\n        console.error('Failed to delete cancelled share payload:', err);",
+              "        void 0;\n      } catch (err) {\n        console.error('Failed to delete cancelled share payload:', err);"
+             ]
+            ]
+           ],
+           "no-attach-delete": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        await deleteSharePayloadByID(targetID);\n      } catch (err) {\n        console.error('Failed to delete attached share payload:', err);",
+              "        void 0;\n      } catch (err) {\n        console.error('Failed to delete attached share payload:', err);"
+             ]
+            ]
+           ],
+           "no-expiry-check": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (isShareRecordExpired(payload)) {\n",
+              "    if (false) {\n"
+             ]
+            ]
+           ],
+           "auto-apply-on-open": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    refreshConversationChrome();\n    resetLoadedThreadState();\n",
+              "    refreshConversationChrome();\n    attachPendingShareTarget();\n    resetLoadedThreadState();\n"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/pwa-share-target.spec.js --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/pwa-share-target.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
