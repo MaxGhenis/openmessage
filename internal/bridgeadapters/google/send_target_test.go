@@ -845,17 +845,26 @@ func TestNativeSubmitV2GooglePreservesOrdinaryGroupOverlapAndSelfOnlyPolicy(t *t
 }
 
 type controlledMediaTimer struct {
-	ch chan time.Time
+	ch       chan time.Time
+	onStop   func()
+	stopOnce *sync.Once
 }
 
 func (t *controlledMediaTimer) C() <-chan time.Time { return t.ch }
-func (t *controlledMediaTimer) Stop() bool          { return true }
+func (t *controlledMediaTimer) Stop() bool {
+	if t.onStop != nil && t.stopOnce != nil {
+		t.stopOnce.Do(t.onStop)
+	}
+	return true
+}
 
 type controlledMediaClock struct {
 	mu         sync.Mutex
 	now        time.Time
 	deadlineCh chan time.Time
 	armed      chan struct{}
+	onStop     func()
+	stopOnce   sync.Once
 }
 
 func newControlledMediaClock(now time.Time) *controlledMediaClock {
@@ -883,7 +892,10 @@ func (c *controlledMediaClock) NewTimer(time.Duration) messaging.Timer {
 	case c.armed <- struct{}{}:
 	default:
 	}
-	return &controlledMediaTimer{ch: c.deadlineCh}
+	c.mu.Lock()
+	onStop := c.onStop
+	c.mu.Unlock()
+	return &controlledMediaTimer{ch: c.deadlineCh, onStop: onStop, stopOnce: &c.stopOnce}
 }
 
 func (c *controlledMediaClock) FireDeadline() {
@@ -992,6 +1004,7 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 		ctx := context.Background()
 		enteredThirdLookup := make(chan struct{})
 		releaseThirdLookup := make(chan struct{})
+		gateEvaluatedBeforeCancel := make(chan bool, 1)
 		fake := &fakeMediaSendClient{
 			uploadResult: &gmproto.MediaContent{MediaID: "uploaded"},
 			sendResults: []*gmproto.SendMessageResponse{
@@ -1007,6 +1020,25 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 			},
 		}
 		store, service, clock, convID, sub := setup(t, fake)
+
+		// Release the 3rd GetConversation inside defer deadline.Stop(), which runs
+		// AFTER s.transport.abandon records abandonment and closes the caption gate,
+		// and BEFORE defer cancel() cancels callCtx. The adapter therefore observes
+		// ctx.Err() == nil and MUST be stopped by the caption gate itself.
+		clock.mu.Lock()
+		clock.onStop = func() {
+			close(releaseThirdLookup)
+			deadline := time.Now().Add(5 * time.Second)
+			for service.DispatchHealth().AbandonedStillRunning > 0 {
+				if time.Now().After(deadline) {
+					gateEvaluatedBeforeCancel <- false
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			gateEvaluatedBeforeCancel <- true
+		}
+		clock.mu.Unlock()
 
 		done := make(chan error, 1)
 		go func() {
@@ -1036,9 +1068,14 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 			t.Fatal("timed out waiting for DispatchDue to abandon")
 		}
 
-		// Even after the hung 3rd lookup returns matching peers, the gate must
-		// withhold the caption so SendMessage is never called a second time.
-		close(releaseThirdLookup)
+		select {
+		case ok := <-gateEvaluatedBeforeCancel:
+			if !ok {
+				t.Fatal("abandoned 3rd GetConversation goroutine did not exit before defer cancel()")
+			}
+		default:
+			t.Fatal("controlled timer Stop() hook did not run during abandonment")
+		}
 		waitAbandonedSettled(t, service)
 
 		if len(fake.sent) != 1 {
@@ -1134,12 +1171,9 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 			afterRepair.ErrorCode != "send_media_caption_not_sent" {
 			t.Fatalf("delivery after repair = (%+v, %v), want still uncertain bound to gm-img-abandoned-echo with send_media_caption_not_sent", afterRepair, err)
 		}
-		rowAfterRepair, err := outboxRepo.FindByID(ctx, sub.OutboxID)
-		if err != nil {
-			t.Fatalf("FindByID(after repair): %v", err)
-		}
-		if rowAfterRepair.CaptionRemoteID != nil {
-			t.Fatalf("CaptionRemoteID = %q, want nil", *rowAfterRepair.CaptionRemoteID)
+		sentMsg, err := msgRepo.GetMessage(ctx, sub.LocalMessageID)
+		if err != nil || sentMsg.Body != "caption under deadline" {
+			t.Fatalf("sent media local message = (%+v, %v), want unsplit caption body preserved", sentMsg, err)
 		}
 		if msg, err := msgRepo.GetMessage(ctx, "msg-abandoned-unrelated-text"); err != nil || msg.Body != "caption under deadline" {
 			t.Fatalf("unrelated phone text = (%+v, %v), want intact", msg, err)

@@ -648,11 +648,14 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	}
 	closeReader = false
 	closeLease = false
-	result, sendErr := callTransport(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
+	result, sendErr := callTransportWithAbandonHook(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
 		func(callCtx context.Context) (bridge.SendResult, error) {
 			defer dispatchLease.Close()
 			defer reader.Close()
 			return dispatchLease.Media.SendMedia(callCtx, request)
+		},
+		func() {
+			captionGate.CompareAndSwap(captionGateRechecking, captionGateAbandonedNotSent)
 		})
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
@@ -660,7 +663,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
 		if opErr, ok := asOpError(sendErr); ok && opErr.Operation == transportTimeoutOperation &&
-			captionGate.CompareAndSwap(captionGateRechecking, captionGateAbandonedNotSent) {
+			captionGate.Load() == captionGateAbandonedNotSent {
 			opErr.Operation = "send_media_caption_not_sent"
 			opErr.Dispatch = bridge.DispatchUncertain
 			opErr.Cause = fmt.Errorf(

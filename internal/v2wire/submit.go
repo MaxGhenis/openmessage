@@ -1,6 +1,7 @@
 package v2wire
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -310,7 +311,7 @@ func resolveCommittedLegacyReplayTarget(
 	return accountID, existing.ConversationID, true, nil
 }
 
-func resolveMirroredReplyTargetReadOnly(
+func resolveMirroredReplyTargetCandidatesReadOnly(
 	ctx context.Context,
 	legacy *db.Store,
 	v2 *sqlite.Store,
@@ -318,32 +319,53 @@ func resolveMirroredReplyTargetReadOnly(
 	legacyConversationID string,
 	accountID string,
 	conversationID string,
-) (string, error) {
+) ([]string, error) {
 	legacyMessageID = strings.TrimSpace(legacyMessageID)
 	if legacyMessageID == "" {
-		return "", nil
+		return []string{""}, nil
 	}
 	target, err := loadLegacyReplyTargetMessage(legacy, legacyMessageID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if target.ConversationID != strings.TrimSpace(legacyConversationID) {
-		return "", fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, target.ConversationID)
+		return nil, fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, target.ConversationID)
 	}
 	repository, err := sqlite.NewMessageRepository(v2, time.Now)
 	if err != nil {
-		return "", fmt.Errorf("open replay reply target repo: %w", err)
+		return nil, fmt.Errorf("open replay reply target repo: %w", err)
 	}
 	existingID, _, _, err := resolveExistingReplyTargetInV2(
 		ctx, legacy, v2, repository, legacyMessageID, target, accountID, conversationID,
 	)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if existingID == "" {
-		return "", fmt.Errorf("replay reply target %q does not match committed intent: %w", legacyMessageID, sqlite.ErrIdempotencyConflict)
+	var candidates []string
+	if existingID != "" {
+		candidates = append(candidates, existingID)
 	}
-	return existingID, nil
+	// When a Google tmp_v2_<requestID> placeholder already reconciled in legacy
+	// before v2 ingest caught up (or while a canonical legacy-reply copy coexists
+	// with the original parent local message), preserve read-only replay identity
+	// for intents committed under the parent's local message ID without affecting
+	// canonical quote selection on fresh sends.
+	if accountID == googleAccountID && strings.HasPrefix(legacyMessageID, db.GoogleV2PlaceholderPrefix) {
+		requestID := strings.TrimPrefix(legacyMessageID, db.GoogleV2PlaceholderPrefix)
+		placeholderID, _, _, perr := resolveGoogleV2PlaceholderTarget(
+			ctx, v2, repository, legacyMessageID, requestID, accountID, conversationID,
+		)
+		if perr != nil {
+			return nil, perr
+		}
+		if placeholderID != "" && placeholderID != existingID {
+			candidates = append(candidates, placeholderID)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("replay reply target %q does not match committed intent: %w", legacyMessageID, sqlite.ErrIdempotencyConflict)
+	}
+	return candidates, nil
 }
 
 func replayCommittedLegacyText(ctx context.Context, deps Deps, input TextInput) (messaging.Submission, bool, error) {
@@ -361,25 +383,35 @@ func replayCommittedLegacyText(ctx context.Context, deps Deps, input TextInput) 
 			accountID,
 		)
 	}
-	replyToMessageID, err := resolveMirroredReplyTargetReadOnly(ctx, deps.Legacy, deps.V2, input.ReplyToID, input.ConversationID, accountID, conversationID)
+	replyCandidates, err := resolveMirroredReplyTargetCandidatesReadOnly(ctx, deps.Legacy, deps.V2, input.ReplyToID, input.ConversationID, accountID, conversationID)
 	if err != nil {
 		return messaging.Submission{}, true, err
 	}
-	sub, err := deps.Service.SendText(ctx, messaging.SendTextCommand{
-		CommonCommand: messaging.CommonCommand{
-			AccountID:      accountID,
-			ConversationID: conversationID,
-			IdempotencyKey: input.IdempotencyKey,
-			NotBefore:      input.NotBefore,
-			ReplayOnly:     true,
-		},
-		Body:             input.Body,
-		ReplyToMessageID: replyToMessageID,
-	})
-	if errors.Is(err, sqlite.ErrNotFound) {
-		return messaging.Submission{}, false, nil
+	var lastErr error
+	for _, replyToMessageID := range replyCandidates {
+		sub, err := deps.Service.SendText(ctx, messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      accountID,
+				ConversationID: conversationID,
+				IdempotencyKey: input.IdempotencyKey,
+				NotBefore:      input.NotBefore,
+				ReplayOnly:     true,
+			},
+			Body:             input.Body,
+			ReplyToMessageID: replyToMessageID,
+		})
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return messaging.Submission{}, false, nil
+		}
+		if err == nil {
+			return sub, true, nil
+		}
+		lastErr = err
+		if !errors.Is(err, sqlite.ErrIdempotencyConflict) {
+			return messaging.Submission{}, true, err
+		}
 	}
-	return sub, true, err
+	return messaging.Submission{}, true, lastErr
 }
 
 func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Submission, bool, error) {
@@ -397,26 +429,48 @@ func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input MediaInput
 			accountID,
 		)
 	}
-	replyToMessageID, err := resolveMirroredReplyTargetReadOnly(ctx, deps.Legacy, deps.V2, input.ReplyToID, input.ConversationID, accountID, conversationID)
+	replyCandidates, err := resolveMirroredReplyTargetCandidatesReadOnly(ctx, deps.Legacy, deps.V2, input.ReplyToID, input.ConversationID, accountID, conversationID)
 	if err != nil {
 		return messaging.Submission{}, true, err
 	}
-	sub, err := deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
-		CommonCommand: messaging.CommonCommand{
-			AccountID:      accountID,
-			ConversationID: conversationID,
-			IdempotencyKey: input.IdempotencyKey,
-			NotBefore:      input.NotBefore,
-			ReplayOnly:     true,
-		},
-		Content:          input.Content,
-		Filename:         input.Filename,
-		MIME:             input.MIME,
-		Caption:          input.Caption,
-		ReplyToMessageID: replyToMessageID,
-	})
-	if errors.Is(err, sqlite.ErrNotFound) {
-		return messaging.Submission{}, false, nil
+	var buffered []byte
+	if len(replyCandidates) > 1 && input.Content != nil {
+		var rerr error
+		buffered, rerr = io.ReadAll(io.LimitReader(input.Content, messaging.DefaultMaxMediaBytes+1))
+		if rerr != nil {
+			return messaging.Submission{}, true, fmt.Errorf("read replay media content: %w", rerr)
+		}
 	}
-	return sub, true, err
+	var lastErr error
+	for _, replyToMessageID := range replyCandidates {
+		content := input.Content
+		if len(replyCandidates) > 1 && input.Content != nil {
+			content = bytes.NewReader(buffered)
+		}
+		sub, err := deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      accountID,
+				ConversationID: conversationID,
+				IdempotencyKey: input.IdempotencyKey,
+				NotBefore:      input.NotBefore,
+				ReplayOnly:     true,
+			},
+			Content:          content,
+			Filename:         input.Filename,
+			MIME:             input.MIME,
+			Caption:          input.Caption,
+			ReplyToMessageID: replyToMessageID,
+		})
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return messaging.Submission{}, false, nil
+		}
+		if err == nil {
+			return sub, true, nil
+		}
+		lastErr = err
+		if !errors.Is(err, sqlite.ErrIdempotencyConflict) {
+			return messaging.Submission{}, true, err
+		}
+	}
+	return messaging.Submission{}, true, lastErr
 }

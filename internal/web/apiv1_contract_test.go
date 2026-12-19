@@ -387,12 +387,13 @@ func newA3Harness(t *testing.T, online bool, steps ...a3SendStep) *a3Harness {
 	}
 
 	sender := &a3TextSender{steps: append([]a3SendStep(nil), steps...)}
+	mediaSender := &a3MediaSender{}
 	registry := &a3Registry{
 		accountID: "google-primary",
 		platform:  bridge.PlatformGoogle,
 		online:    online,
 		text:      sender,
-		media:     a3MediaSender{},
+		media:     mediaSender,
 	}
 	clock := messaging.SystemClock{}
 	ids := &a3IDs{}
@@ -548,13 +549,25 @@ func (s *a3TextSender) snapshotRequests() []bridge.TextRequest {
 	return append([]bridge.TextRequest(nil), s.requests...)
 }
 
-type a3MediaSender struct{}
+type a3MediaSender struct {
+	mu       sync.Mutex
+	requests []bridge.MediaRequest
+}
 
-func (a3MediaSender) SendMedia(_ context.Context, request bridge.MediaRequest) (bridge.SendResult, error) {
+func (s *a3MediaSender) SendMedia(_ context.Context, request bridge.MediaRequest) (bridge.SendResult, error) {
 	if _, err := io.Copy(io.Discard, request.Reader); err != nil {
 		return bridge.SendResult{}, err
 	}
+	s.mu.Lock()
+	s.requests = append(s.requests, request)
+	s.mu.Unlock()
 	return bridge.SendResult{RemoteMessageID: "remote-" + request.RequestID}, nil
+}
+
+func (s *a3MediaSender) snapshotRequests() []bridge.MediaRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bridge.MediaRequest(nil), s.requests...)
 }
 
 type a3Registry struct {
@@ -1228,10 +1241,87 @@ func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {
 	}
 	verifyTmpV2Replays(t, "after-legacy-echo-deleted-tmp-v2-before-v2-ingest")
 
+	// Phase 3b: Submit FRESH text and captioned-media replies referencing tmp_v2_
+	// during the delayed v2-ingest interval. They must mirror and dispatch with
+	// the canonical echo ID (never the temporary transport request ID), while
+	// keeping BOTH pre-echo and canonical-copy replays working side by side.
+	freshMediaPayload := []byte("fresh-delayed-ingest-jpeg")
+	freshTextResp := postTextWithReply(t, "tmp-v2-fresh-text-delayed-key", "fresh text during delayed v2 ingest", tmpV2ID)
+	assertA3Status(t, freshTextResp, http.StatusOK)
+	freshText := decodeA3JSON[v1SubmissionResponse](t, freshTextResp.body)
+	if freshText.Deduplicated {
+		t.Fatalf("freshText = %+v, want Deduplicated=false", freshText)
+	}
+
+	freshMediaResp := postMediaWithReply(t, "tmp-v2-fresh-media-delayed-key", "fresh media during delayed v2 ingest", tmpV2ID, freshMediaPayload)
+	assertA3Status(t, freshMediaResp, http.StatusOK)
+	freshMedia := decodeA3JSON[v1SubmissionResponse](t, freshMediaResp.body)
+	if freshMedia.Deduplicated {
+		t.Fatalf("freshMedia = %+v, want Deduplicated=false", freshMedia)
+	}
+
+	// Dispatch all queued sends and verify the fresh replies quote canonicalEchoID.
+	if _, err := h.service.DispatchDue(context.Background(), 20); err != nil {
+		t.Fatalf("DispatchDue(delayed v2 ingest): %v", err)
+	}
+	var foundFreshTextQuote, foundFreshMediaQuote bool
+	for _, req := range h.sender.snapshotRequests() {
+		if req.Body == "fresh text during delayed v2 ingest" {
+			foundFreshTextQuote = true
+			if req.ReplyTo == nil || req.ReplyTo.RemoteID != canonicalEchoID {
+				t.Fatalf("fresh text ReplyTo = %+v, want RemoteID=%q (not temporary request ID)", req.ReplyTo, canonicalEchoID)
+			}
+		}
+	}
+	if !foundFreshTextQuote {
+		t.Fatal("fresh text reply was not dispatched")
+	}
+	mediaSender, ok := h.registry.media.(*a3MediaSender)
+	if !ok {
+		t.Fatalf("h.registry.media = %T, want *a3MediaSender", h.registry.media)
+	}
+	for _, req := range mediaSender.snapshotRequests() {
+		if req.Caption == "fresh media during delayed v2 ingest" {
+			foundFreshMediaQuote = true
+			if req.ReplyTo == nil || req.ReplyTo.RemoteID != canonicalEchoID {
+				t.Fatalf("fresh media ReplyTo = %+v, want RemoteID=%q (not temporary request ID)", req.ReplyTo, canonicalEchoID)
+			}
+		}
+	}
+	if !foundFreshMediaQuote {
+		t.Fatal("fresh media reply was not dispatched")
+	}
+
+	verifyCanonicalCopyReplays := func(t *testing.T, phase string) {
+		t.Helper()
+		ft := postTextWithReply(t, "tmp-v2-fresh-text-delayed-key", "fresh text during delayed v2 ingest", tmpV2ID)
+		assertA3Status(t, ft, http.StatusOK)
+		ftSub := decodeA3JSON[v1SubmissionResponse](t, ft.body)
+		if !ftSub.Deduplicated || ftSub.OutboxID != freshText.OutboxID {
+			t.Fatalf("%s canonical-copy text replay = %+v, want deduplicated %q", phase, ftSub, freshText.OutboxID)
+		}
+		fm := postMediaWithReply(t, "tmp-v2-fresh-media-delayed-key", "fresh media during delayed v2 ingest", tmpV2ID, freshMediaPayload)
+		assertA3Status(t, fm, http.StatusOK)
+		fmSub := decodeA3JSON[v1SubmissionResponse](t, fm.body)
+		if !fmSub.Deduplicated || fmSub.OutboxID != freshMedia.OutboxID {
+			t.Fatalf("%s canonical-copy media replay = %+v, want deduplicated %q", phase, fmSub, freshMedia.OutboxID)
+		}
+		assertA3Status(t, postTextWithReply(t, "tmp-v2-fresh-text-delayed-key", "mutated fresh text", tmpV2ID), http.StatusConflict)
+		assertA3Status(t, postTextWithReply(t, "tmp-v2-fresh-text-delayed-key", "fresh text during delayed v2 ingest", "gm-other-reply-target"), http.StatusConflict)
+		assertA3Status(t, postMediaWithReply(t, "tmp-v2-fresh-media-delayed-key", "mutated fresh media", tmpV2ID, freshMediaPayload), http.StatusConflict)
+		assertA3Status(t, postMediaWithReply(t, "tmp-v2-fresh-media-delayed-key", "fresh media during delayed v2 ingest", "gm-other-reply-target", freshMediaPayload), http.StatusConflict)
+	}
+
+	// Both pre-echo replies AND canonical-copy replies must replay cleanly while
+	// both v2 target rows coexist.
+	verifyTmpV2Replays(t, "coexisting-parent-and-canonical-copy")
+	verifyCanonicalCopyReplays(t, "coexisting-parent-and-canonical-copy")
+
 	// Phase 4: Even after displacing the adopted conversation while v2 ingest still
-	// lags, read-only replay continues to resolve tmp_v2_ to its stable local ID.
+	// lags and both target rows coexist, read-only replay succeeds for both kinds.
 	if _, err := h.v2.DisplaceConversationRemoteID("google-primary", legacyID, nowMS+2000); err != nil {
 		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
 	}
 	verifyTmpV2Replays(t, "after-legacy-echo-deleted-tmp-v2-and-displaced")
+	verifyCanonicalCopyReplays(t, "after-legacy-echo-deleted-tmp-v2-and-displaced")
 }

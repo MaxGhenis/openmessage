@@ -713,8 +713,11 @@ func resolveGoogleV2PlaceholderTarget(
 
 // resolveExistingReplyTargetInV2 resolves a legacy reply target against v2
 // without mutating either store, honoring exact tmp_ echo aliases and Google
-// V2 placeholder outbox rows. When existingMessageID is empty, the caller may
-// mirror target under remoteMessageID.
+// V2 placeholder outbox rows. Canonical exact echoes take precedence over
+// pre-echo placeholder outbox rows so fresh replies after legacy reconciliation
+// dispatch with the canonical quote ID even if v2 ingest lags behind legacy.
+// When existingMessageID is empty, the caller may mirror target under
+// remoteMessageID.
 func resolveExistingReplyTargetInV2(
 	ctx context.Context,
 	legacy *db.Store,
@@ -726,25 +729,6 @@ func resolveExistingReplyTargetInV2(
 	conversationID string,
 ) (existingMessageID string, resolvedTarget *db.Message, remoteMessageID string, err error) {
 	resolvedTarget = target
-	var (
-		placeholderFound    bool
-		placeholderRemoteID string
-	)
-	trimmedLegacyID := strings.TrimSpace(legacyMessageID)
-	if accountID == googleAccountID && strings.HasPrefix(trimmedLegacyID, db.GoogleV2PlaceholderPrefix) {
-		requestID := strings.TrimPrefix(trimmedLegacyID, db.GoogleV2PlaceholderPrefix)
-		existingID, outboxRemoteID, found, perr := resolveGoogleV2PlaceholderTarget(
-			ctx, v2, repository, legacyMessageID, requestID, accountID, conversationID,
-		)
-		if perr != nil {
-			return "", nil, "", perr
-		}
-		if existingID != "" {
-			return existingID, resolvedTarget, "", nil
-		}
-		placeholderFound = found
-		placeholderRemoteID = outboxRemoteID
-	}
 	if accountID == googleAccountID && strings.HasPrefix(strings.TrimSpace(target.MessageID), "tmp_") {
 		targetID := strings.TrimSpace(target.MessageID)
 		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(targetID)
@@ -756,8 +740,21 @@ func resolveExistingReplyTargetInV2(
 				resolvedTarget = canon
 			}
 			remoteMessageID = echoedID
-		} else if placeholderFound && placeholderRemoteID != "" {
-			remoteMessageID = placeholderRemoteID
+		} else if strings.HasPrefix(targetID, db.GoogleV2PlaceholderPrefix) {
+			requestID := strings.TrimPrefix(targetID, db.GoogleV2PlaceholderPrefix)
+			existingID, outboxRemoteID, found, perr := resolveGoogleV2PlaceholderTarget(
+				ctx, v2, repository, legacyMessageID, requestID, accountID, conversationID,
+			)
+			if perr != nil {
+				return "", nil, "", perr
+			}
+			if !found {
+				return "", nil, "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
+			}
+			if existingID != "" {
+				return existingID, resolvedTarget, "", nil
+			}
+			remoteMessageID = outboxRemoteID
 		} else {
 			return "", nil, "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
 		}

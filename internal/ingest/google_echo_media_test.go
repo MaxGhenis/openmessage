@@ -1313,7 +1313,7 @@ func TestGoogleTaggedImageEchoAndUnrelatedTextDoNotConfirmWithheldCaption(t *tes
 				t.Fatalf("NewOutboxRepository(): %v", err)
 			}
 			if outcome, err := outboxRepo.ReconcileCaptionEcho(context.Background(), sqlite.ReconcileRequest{
-				AccountID:          googleEchoAccount,
+				AccountID:          googleEchoAccountID,
 				TransportRequestID: requestID,
 				ResultRemoteID:     "97003",
 			}); err != nil || outcome != sqlite.ReconcileOutcomeNoop {
