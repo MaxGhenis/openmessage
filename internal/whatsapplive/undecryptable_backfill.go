@@ -2,6 +2,9 @@ package whatsapplive
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -9,6 +12,8 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	watypes "go.mau.fi/whatsmeow/types"
 	waevents "go.mau.fi/whatsmeow/types/events"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 var sendPeerMessage = func(cli *whatsmeow.Client, ctx context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -16,22 +21,124 @@ var sendPeerMessage = func(cli *whatsmeow.Client, ctx context.Context, message *
 }
 
 const (
-	undecryptableBackfillBaseCount   = 20
-	undecryptableBackfillMaxCount    = 50
-	undecryptableBackfillPerMsgBoost = 4
-	undecryptableBackfillCooldown    = time.Minute
-	undecryptableBackfillMaxAttempts = 5
-	undecryptableBackfillSeenCap     = 512
-	undecryptableBackfillTimeout     = 15 * time.Second
+	undecryptableBackfillBaseCount        = 20
+	undecryptableBackfillMaxCount         = 50
+	undecryptableBackfillPerMsgBoost      = 4
+	undecryptableBackfillCooldown         = time.Minute
+	undecryptableBackfillMaxAttempts      = 5
+	undecryptableBackfillSeenCap          = 512
+	undecryptableBackfillMaxMissedPerChat = 256
+	undecryptableBackfillTimeout          = 15 * time.Second
 )
 
 type undecryptableBackfillState struct {
 	ChatKey       string
 	EarliestTSMS  int64
+	LatestTSMS    int64
 	MissedCount   int
+	Missed        map[string]int64
 	LastAttemptMS int64
 	Attempts      int
 	InFlight      bool
+}
+
+type undecryptableBackfillAttempt struct {
+	Attempts        int
+	MissedCount     int
+	CoveredIDs      []string
+	UncappedCovered int
+}
+
+func (s *undecryptableBackfillState) clone() *undecryptableBackfillState {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.Missed) > 0 {
+		cp.Missed = make(map[string]int64, len(s.Missed))
+		for id, ts := range s.Missed {
+			cp.Missed[id] = ts
+		}
+	}
+	return &cp
+}
+
+func (s *undecryptableBackfillState) recomputeTimestamps() {
+	if len(s.Missed) == 0 {
+		s.EarliestTSMS = 0
+		s.LatestTSMS = 0
+		return
+	}
+	var earliest, latest int64
+	for _, ts := range s.Missed {
+		if ts <= 0 {
+			continue
+		}
+		if earliest == 0 || ts < earliest {
+			earliest = ts
+		}
+		if ts > latest {
+			latest = ts
+		}
+	}
+	s.EarliestTSMS = earliest
+	s.LatestTSMS = latest
+}
+
+func (s *undecryptableBackfillState) evictOldestMissed() {
+	if len(s.Missed) == 0 {
+		return
+	}
+	var oldestID string
+	var oldestTS int64
+	first := true
+	for id, ts := range s.Missed {
+		if first || ts < oldestTS || (ts == oldestTS && id < oldestID) {
+			oldestID = id
+			oldestTS = ts
+			first = false
+		}
+	}
+	if oldestID != "" {
+		delete(s.Missed, oldestID)
+	}
+}
+
+func (s *undecryptableBackfillState) selectCoveredMisses(anchorTS int64, count int) ([]string, int) {
+	if count <= 0 {
+		return nil, 0
+	}
+	type missedItem struct {
+		id string
+		ts int64
+	}
+	items := make([]missedItem, 0, len(s.Missed))
+	for id, ts := range s.Missed {
+		if ts == 0 || ts <= anchorTS {
+			items = append(items, missedItem{id: id, ts: ts})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].ts != items[j].ts {
+			return items[i].ts > items[j].ts
+		}
+		return items[i].id > items[j].id
+	})
+	if len(items) > count {
+		items = items[:count]
+	}
+	coveredIDs := make([]string, len(items))
+	for i, item := range items {
+		coveredIDs[i] = item.id
+	}
+	uncapped := 0
+	if extra := s.MissedCount - len(s.Missed); extra > 0 && len(coveredIDs) < count {
+		uncapped = count - len(coveredIDs)
+		if uncapped > extra {
+			uncapped = extra
+		}
+	}
+	return coveredIDs, uncapped
 }
 
 func (s *undecryptableBackfillState) requestCount() int {
@@ -45,17 +152,68 @@ func (s *undecryptableBackfillState) requestCount() int {
 	return n
 }
 
-func (b *Bridge) loadUndecryptableBackfillState() error {
-	b.runtimeMu.Lock()
-	database := b.runtimeDB
-	b.runtimeMu.Unlock()
-	if database == nil {
-		return nil
-	}
-
+func ensureUndecryptableBackfillColumns(database *sql.DB) error {
 	rows, err := database.QueryContext(
 		context.Background(),
-		`SELECT chat_key, earliest_ts_ms, missed_count, last_attempt_ms, attempts
+		`PRAGMA table_info(openmessage_whatsapp_undecryptable_backfill)`,
+	)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if !cols["latest_ts_ms"] {
+		if _, err := database.ExecContext(
+			context.Background(),
+			`ALTER TABLE openmessage_whatsapp_undecryptable_backfill ADD COLUMN latest_ts_ms INTEGER NOT NULL DEFAULT 0`,
+		); err != nil {
+			return err
+		}
+	}
+	if !cols["missed_json"] {
+		if _, err := database.ExecContext(
+			context.Background(),
+			`ALTER TABLE openmessage_whatsapp_undecryptable_backfill ADD COLUMN missed_json TEXT NOT NULL DEFAULT ''`,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Bridge) loadUndecryptableBackfillState() error {
+	b.runtimeMu.Lock()
+	defer b.runtimeMu.Unlock()
+	if b.runtimeDB == nil {
+		return nil
+	}
+	if err := ensureUndecryptableBackfillColumns(b.runtimeDB); err != nil {
+		return err
+	}
+
+	rows, err := b.runtimeDB.QueryContext(
+		context.Background(),
+		`SELECT chat_key, earliest_ts_ms, latest_ts_ms, missed_count, missed_json, last_attempt_ms, attempts
 		 FROM openmessage_whatsapp_undecryptable_backfill`,
 	)
 	if err != nil {
@@ -65,12 +223,44 @@ func (b *Bridge) loadUndecryptableBackfillState() error {
 
 	loaded := map[string]*undecryptableBackfillState{}
 	for rows.Next() {
-		var st undecryptableBackfillState
-		if err := rows.Scan(&st.ChatKey, &st.EarliestTSMS, &st.MissedCount, &st.LastAttemptMS, &st.Attempts); err != nil {
+		var (
+			st         undecryptableBackfillState
+			missedJSON string
+		)
+		if err := rows.Scan(
+			&st.ChatKey,
+			&st.EarliestTSMS,
+			&st.LatestTSMS,
+			&st.MissedCount,
+			&missedJSON,
+			&st.LastAttemptMS,
+			&st.Attempts,
+		); err != nil {
 			return err
 		}
 		st.ChatKey = strings.TrimSpace(st.ChatKey)
 		if st.ChatKey == "" {
+			continue
+		}
+		if strings.TrimSpace(missedJSON) != "" {
+			var decoded map[string]int64
+			if err := json.Unmarshal([]byte(missedJSON), &decoded); err != nil {
+				b.logger.Warn().
+					Err(err).
+					Str("chat_key", st.ChatKey).
+					Msg("Failed to decode persisted WhatsApp undecryptable missed IDs")
+			} else if len(decoded) > 0 {
+				st.Missed = decoded
+				st.recomputeTimestamps()
+				if st.MissedCount < len(st.Missed) {
+					st.MissedCount = len(st.Missed)
+				}
+			}
+		}
+		if st.LatestTSMS == 0 && st.EarliestTSMS > 0 {
+			st.LatestTSMS = st.EarliestTSMS
+		}
+		if st.MissedCount <= 0 && len(st.Missed) == 0 {
 			continue
 		}
 		cp := st
@@ -93,24 +283,38 @@ func (b *Bridge) syncUndecryptableBackfillDB(chatKey string) {
 	b.undecryptableBackfillDBMu.Lock()
 	defer b.undecryptableBackfillDBMu.Unlock()
 
-	b.runtimeMu.Lock()
-	database := b.runtimeDB
-	b.runtimeMu.Unlock()
-	if database == nil {
+	b.mu.RLock()
+	closed := b.closed
+	var snapshot *undecryptableBackfillState
+	if !closed {
+		snapshot = b.pendingUndecryptableBackfill[chatKey].clone()
+	}
+	b.mu.RUnlock()
+	if closed {
 		return
 	}
 
-	b.mu.RLock()
-	st := b.pendingUndecryptableBackfill[chatKey]
-	var snapshot *undecryptableBackfillState
-	if st != nil {
-		cp := *st
-		snapshot = &cp
+	var missedJSON string
+	if snapshot != nil && len(snapshot.Missed) > 0 {
+		encoded, err := json.Marshal(snapshot.Missed)
+		if err != nil {
+			b.logger.Warn().
+				Err(err).
+				Str("chat_key", chatKey).
+				Msg("Failed to encode WhatsApp undecryptable missed IDs")
+		} else {
+			missedJSON = string(encoded)
+		}
 	}
-	b.mu.RUnlock()
+
+	b.runtimeMu.Lock()
+	defer b.runtimeMu.Unlock()
+	if b.runtimeDB == nil {
+		return
+	}
 
 	if snapshot == nil {
-		if _, err := database.ExecContext(
+		if _, err := b.runtimeDB.ExecContext(
 			context.Background(),
 			`DELETE FROM openmessage_whatsapp_undecryptable_backfill WHERE chat_key = ?`,
 			chatKey,
@@ -122,22 +326,56 @@ func (b *Bridge) syncUndecryptableBackfillDB(chatKey string) {
 		}
 		return
 	}
-	if _, err := database.ExecContext(
+	if _, err := b.runtimeDB.ExecContext(
 		context.Background(),
 		`INSERT INTO openmessage_whatsapp_undecryptable_backfill
-		 (chat_key, earliest_ts_ms, missed_count, last_attempt_ms, attempts)
-		 VALUES (?, ?, ?, ?, ?)
+		 (chat_key, earliest_ts_ms, latest_ts_ms, missed_count, missed_json, last_attempt_ms, attempts)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(chat_key) DO UPDATE SET
 		     earliest_ts_ms = excluded.earliest_ts_ms,
+		     latest_ts_ms = excluded.latest_ts_ms,
 		     missed_count = excluded.missed_count,
+		     missed_json = excluded.missed_json,
 		     last_attempt_ms = excluded.last_attempt_ms,
 		     attempts = excluded.attempts`,
-		snapshot.ChatKey, snapshot.EarliestTSMS, snapshot.MissedCount, snapshot.LastAttemptMS, snapshot.Attempts,
+		snapshot.ChatKey,
+		snapshot.EarliestTSMS,
+		snapshot.LatestTSMS,
+		snapshot.MissedCount,
+		missedJSON,
+		snapshot.LastAttemptMS,
+		snapshot.Attempts,
 	); err != nil {
 		b.logger.Warn().
 			Err(err).
 			Str("chat_key", chatKey).
 			Msg("Failed to persist WhatsApp undecryptable backfill marker")
+	}
+}
+
+func (b *Bridge) clearUndecryptableBackfillDB() {
+	b.undecryptableBackfillDBMu.Lock()
+	defer b.undecryptableBackfillDBMu.Unlock()
+
+	b.mu.RLock()
+	closed := b.closed
+	b.mu.RUnlock()
+	if closed {
+		return
+	}
+
+	b.runtimeMu.Lock()
+	defer b.runtimeMu.Unlock()
+	if b.runtimeDB == nil {
+		return
+	}
+	if _, err := b.runtimeDB.ExecContext(
+		context.Background(),
+		`DELETE FROM openmessage_whatsapp_undecryptable_backfill`,
+	); err != nil {
+		b.logger.Warn().
+			Err(err).
+			Msg("Failed to clear persisted WhatsApp undecryptable backfill markers")
 	}
 }
 
@@ -171,8 +409,11 @@ func (b *Bridge) handleUndecryptableMessage(evt *waevents.UndecryptableMessage) 
 	chatKey := chatJID.String()
 	seenKey := chatKey + "|" + msgID
 	tsMS := evt.Info.Timestamp.UnixMilli()
+	if tsMS < 0 {
+		tsMS = 0
+	}
 
-	var snapshot undecryptableBackfillState
+	var missedCount int
 	changed := false
 
 	b.mu.Lock()
@@ -195,21 +436,33 @@ func (b *Bridge) handleUndecryptableMessage(evt *waevents.UndecryptableMessage) 
 		st = &undecryptableBackfillState{
 			ChatKey:      chatKey,
 			EarliestTSMS: tsMS,
+			LatestTSMS:   tsMS,
 			MissedCount:  1,
+			Missed:       map[string]int64{msgID: tsMS},
 		}
 		b.pendingUndecryptableBackfill[chatKey] = st
 		changed = true
 	} else {
-		if tsMS > 0 && (st.EarliestTSMS == 0 || tsMS < st.EarliestTSMS) {
-			st.EarliestTSMS = tsMS
-			changed = true
+		if st.Missed == nil {
+			st.Missed = map[string]int64{}
 		}
-		if !alreadySeen {
+		if prevTS, exists := st.Missed[msgID]; exists {
+			if tsMS > 0 && prevTS != tsMS {
+				st.Missed[msgID] = tsMS
+				st.recomputeTimestamps()
+				changed = true
+			}
+		} else if !alreadySeen {
+			if len(st.Missed) >= undecryptableBackfillMaxMissedPerChat {
+				st.evictOldestMissed()
+			}
+			st.Missed[msgID] = tsMS
 			st.MissedCount++
+			st.recomputeTimestamps()
 			changed = true
 		}
 	}
-	snapshot = *st
+	missedCount = st.MissedCount
 	b.mu.Unlock()
 
 	if changed {
@@ -218,9 +471,23 @@ func (b *Bridge) handleUndecryptableMessage(evt *waevents.UndecryptableMessage) 
 			Str("chat_jid", chatKey).
 			Str("msg_id", msgID).
 			Bool("is_unavailable", evt.IsUnavailable).
-			Int("missed_count", snapshot.MissedCount).
+			Int("missed_count", missedCount).
 			Msg("Recorded undecryptable WhatsApp message for backfill on next message")
 	}
+}
+
+func (b *Bridge) isEligibleUndecryptableBackfillAnchor(chatJID watypes.JID, evt *waevents.Message) bool {
+	if evt == nil || evt.Message == nil {
+		return false
+	}
+	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
+		return false
+	}
+	if extractReactionMessage(evt.Message) != nil || extractProtocolMessage(evt.Message) != nil || hasEncryptedReactionMessage(evt.Message) {
+		return false
+	}
+	body := extractMessageBody(evt.Message)
+	return !bridge.IsReadReceiptPlaceholderBody(body)
 }
 
 func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, chatJID watypes.JID, evt *waevents.Message) {
@@ -231,32 +498,23 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 	if msgID == "" || evt.Info.Timestamp.IsZero() {
 		return
 	}
-	if extractReactionMessage(evt.Message) != nil || extractProtocolMessage(evt.Message) != nil || hasEncryptedReactionMessage(evt.Message) {
-		return
-	}
+	eligibleAnchor := b.isEligibleUndecryptableBackfillAnchor(chatJID, evt)
 
 	normKey := chatJID.ToNonAD().String()
 	rawKey := evt.Info.Chat.ToNonAD().String()
 
 	now := time.Now()
 	nowMS := now.UnixMilli()
+	anchorTS := evt.Info.Timestamp.UnixMilli()
 
 	var (
-		matchedKey string
-		count      int
-		snapshot   undecryptableBackfillState
-		shouldDrop bool
+		matchedKey  string
+		count       int
+		attempt     undecryptableBackfillAttempt
+		cli         *whatsmeow.Client
+		needsDBSync bool
+		trigger     bool
 	)
-
-	cli := source
-	if cli == nil {
-		b.mu.RLock()
-		cli = b.client
-		b.mu.RUnlock()
-	}
-	if cli == nil {
-		return
-	}
 
 	b.mu.Lock()
 	var st *undecryptableBackfillState
@@ -272,30 +530,67 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 			matchedKey = rawKey
 		}
 	}
-	if st == nil || st.InFlight {
-		b.mu.Unlock()
-		return
-	}
-	if st.Attempts >= undecryptableBackfillMaxAttempts {
-		delete(b.pendingUndecryptableBackfill, matchedKey)
-		shouldDrop = true
-		b.mu.Unlock()
-		if shouldDrop {
-			b.syncUndecryptableBackfillDB(matchedKey)
-		}
-		return
-	}
-	if st.LastAttemptMS > 0 && now.Sub(time.UnixMilli(st.LastAttemptMS)) < undecryptableBackfillCooldown {
+	if st == nil {
 		b.mu.Unlock()
 		return
 	}
 
-	st.InFlight = true
-	st.LastAttemptMS = nowMS
-	st.Attempts++
-	count = st.requestCount()
-	snapshot = *st
+	_, wasMissed := st.Missed[msgID]
+	if wasMissed {
+		delete(st.Missed, msgID)
+		if st.MissedCount > 0 {
+			st.MissedCount--
+		}
+		st.recomputeTimestamps()
+		needsDBSync = true
+		if st.MissedCount <= 0 && len(st.Missed) == 0 && !st.InFlight {
+			delete(b.pendingUndecryptableBackfill, matchedKey)
+			b.mu.Unlock()
+			b.syncUndecryptableBackfillDB(matchedKey)
+			return
+		}
+	}
+
+	if eligibleAnchor && !st.InFlight {
+		targetTS := st.LatestTSMS
+		if targetTS == 0 {
+			targetTS = st.EarliestTSMS
+		}
+		anchorAfterMisses := targetTS == 0 || (anchorTS >= targetTS && (!wasMissed || anchorTS > targetTS))
+		if anchorAfterMisses {
+			if st.Attempts >= undecryptableBackfillMaxAttempts {
+				delete(b.pendingUndecryptableBackfill, matchedKey)
+				needsDBSync = true
+			} else if st.LastAttemptMS == 0 || now.Sub(time.UnixMilli(st.LastAttemptMS)) >= undecryptableBackfillCooldown {
+				cli = source
+				if cli == nil {
+					cli = b.client
+				}
+				if cli != nil {
+					st.InFlight = true
+					st.LastAttemptMS = nowMS
+					st.Attempts++
+					count = st.requestCount()
+					coveredIDs, uncapped := st.selectCoveredMisses(anchorTS, count)
+					attempt = undecryptableBackfillAttempt{
+						Attempts:        st.Attempts,
+						MissedCount:     st.MissedCount,
+						CoveredIDs:      coveredIDs,
+						UncappedCovered: uncapped,
+					}
+					trigger = true
+				}
+			}
+		}
+	}
 	b.mu.Unlock()
+
+	if !trigger {
+		if needsDBSync {
+			b.syncUndecryptableBackfillDB(matchedKey)
+		}
+		return
+	}
 
 	anchorChat := evt.Info.Chat.ToNonAD()
 	if anchorChat.IsEmpty() {
@@ -323,34 +618,53 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 				Err(err).
 				Str("chat_jid", anchorChat.String()).
 				Str("anchor_msg_id", msgID).
-				Int("attempt", snapshot.Attempts).
+				Int("attempt", attempt.Attempts).
 				Msg("Failed to request WhatsApp history sync backfill after undecryptable message")
-			b.releaseUndecryptableBackfill(matchedKey, false, snapshot)
+			b.releaseUndecryptableBackfill(matchedKey, false, attempt)
 			return
 		}
 		b.logger.Info().
 			Str("chat_jid", anchorChat.String()).
 			Str("anchor_msg_id", msgID).
 			Int("count", count).
-			Int("missed_count", snapshot.MissedCount).
+			Int("missed_count", attempt.MissedCount).
 			Msg("Requested WhatsApp history sync backfill after undecryptable message")
-		b.releaseUndecryptableBackfill(matchedKey, true, snapshot)
+		b.releaseUndecryptableBackfill(matchedKey, true, attempt)
 	}()
 }
 
-func (b *Bridge) releaseUndecryptableBackfill(chatKey string, succeeded bool, attemptSnapshot undecryptableBackfillState) {
+func (b *Bridge) releaseUndecryptableBackfill(chatKey string, succeeded bool, attempt undecryptableBackfillAttempt) {
 	changed := false
 	b.mu.Lock()
 	st := b.pendingUndecryptableBackfill[chatKey]
 	if st != nil {
 		st.InFlight = false
-		if succeeded && st.MissedCount <= attemptSnapshot.MissedCount {
-			delete(b.pendingUndecryptableBackfill, chatKey)
-			changed = true
-		} else if succeeded {
-			st.MissedCount -= attemptSnapshot.MissedCount
-			st.Attempts = 0
-			st.LastAttemptMS = 0
+		if succeeded {
+			removed := 0
+			for _, id := range attempt.CoveredIDs {
+				if _, ok := st.Missed[id]; ok {
+					delete(st.Missed, id)
+					removed++
+				}
+			}
+			totalRemoved := removed + attempt.UncappedCovered
+			if totalRemoved > 0 {
+				if st.MissedCount >= totalRemoved {
+					st.MissedCount -= totalRemoved
+				} else {
+					st.MissedCount = 0
+				}
+			}
+			if st.MissedCount < len(st.Missed) {
+				st.MissedCount = len(st.Missed)
+			}
+			st.recomputeTimestamps()
+			if st.MissedCount <= 0 && len(st.Missed) == 0 {
+				delete(b.pendingUndecryptableBackfill, chatKey)
+			} else {
+				st.Attempts = 0
+				st.LastAttemptMS = 0
+			}
 			changed = true
 		} else if st.Attempts >= undecryptableBackfillMaxAttempts {
 			delete(b.pendingUndecryptableBackfill, chatKey)

@@ -181,7 +181,9 @@ VALUES (1, 0);
 CREATE TABLE IF NOT EXISTS openmessage_whatsapp_undecryptable_backfill (
     chat_key TEXT PRIMARY KEY,
     earliest_ts_ms INTEGER NOT NULL DEFAULT 0,
+    latest_ts_ms INTEGER NOT NULL DEFAULT 0,
     missed_count INTEGER NOT NULL DEFAULT 0,
+    missed_json TEXT NOT NULL DEFAULT '',
     last_attempt_ms INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0
 );
@@ -550,51 +552,51 @@ type Bridge struct {
 	runtimeDB    *sql.DB
 	blockedUntil time.Time
 
-	connected                 bool
-	connecting                bool
-	pairing                   bool
-	lastError                 string
-	loggedOut                 bool
-	qr                        QRSnapshot
+	connected                    bool
+	connecting                   bool
+	pairing                      bool
+	lastError                    string
+	loggedOut                    bool
+	qr                           QRSnapshot
 	avatars                      map[string]avatarCacheEntry
 	unavailableRepairRequests    map[string]time.Time
 	pendingUndecryptableBackfill map[string]*undecryptableBackfillState
 	undecryptableBackfillSeen    map[string]struct{}
 	undecryptableBackfillDBMu    sync.Mutex
 	recentlyLeftGroups           map[string]time.Time
-	convWriteMu               sync.Mutex
-	groupReconcileMu          sync.Mutex
-	groupSyncTasksMu          sync.Mutex
-	groupSyncTasks            map[chan struct{}]struct{}
-	groupSyncCtx              context.Context
-	groupSyncCancel           context.CancelFunc
-	groupSyncPaused           int
-	v2SessionEpoch            int64
-	closed                    bool
-	groupEnrichMu             sync.Mutex
-	groupEnrichGen            uint64
-	groupEnrichInFlight       map[string]uint64
-	groupEnrichPendingRefresh map[string]groupPendingRefresh
-	groupEnrichRetryTimer     *time.Timer
-	groupEnrichCooldownUntil  map[string]time.Time
-	groupEnrichBlockedUntil   time.Time
-	groupEnrichBlockedCh      chan struct{}
-	groupEnrichNextAt         time.Time
-	groupEnrichLastDispatchAt time.Time
-	groupBulkLookupInFlight   bool
-	groupBulkLookupDoneCh     chan struct{}
-	groupRevision             map[string]uint64
-	joinedGroupsCache         map[string]joinedGroupCacheEntry
-	joinedGroupsCacheGen      uint64
-	lastJoinedGroupsSyncAt    time.Time
-	lastJoinedGroupsSyncGen   uint64
-	emptyParticipantsSynced   map[string]bool
-	emptyParticipantsAttempts map[string]int
-	v2GroupSyncedGen          map[string]uint64
-	v2GroupEmitSeq            map[string]uint64
-	v2GroupLastSuccessSeq     map[string]uint64
-	v2GroupNeedsEmit          map[string]bool
-	groupReconcileQueued      bool
+	convWriteMu                  sync.Mutex
+	groupReconcileMu             sync.Mutex
+	groupSyncTasksMu             sync.Mutex
+	groupSyncTasks               map[chan struct{}]struct{}
+	groupSyncCtx                 context.Context
+	groupSyncCancel              context.CancelFunc
+	groupSyncPaused              int
+	v2SessionEpoch               int64
+	closed                       bool
+	groupEnrichMu                sync.Mutex
+	groupEnrichGen               uint64
+	groupEnrichInFlight          map[string]uint64
+	groupEnrichPendingRefresh    map[string]groupPendingRefresh
+	groupEnrichRetryTimer        *time.Timer
+	groupEnrichCooldownUntil     map[string]time.Time
+	groupEnrichBlockedUntil      time.Time
+	groupEnrichBlockedCh         chan struct{}
+	groupEnrichNextAt            time.Time
+	groupEnrichLastDispatchAt    time.Time
+	groupBulkLookupInFlight      bool
+	groupBulkLookupDoneCh        chan struct{}
+	groupRevision                map[string]uint64
+	joinedGroupsCache            map[string]joinedGroupCacheEntry
+	joinedGroupsCacheGen         uint64
+	lastJoinedGroupsSyncAt       time.Time
+	lastJoinedGroupsSyncGen      uint64
+	emptyParticipantsSynced      map[string]bool
+	emptyParticipantsAttempts    map[string]int
+	v2GroupSyncedGen             map[string]uint64
+	v2GroupEmitSeq               map[string]uint64
+	v2GroupLastSuccessSeq        map[string]uint64
+	v2GroupNeedsEmit             map[string]bool
+	groupReconcileQueued         bool
 }
 
 func New(sessionPath string, store *db.Store, logger zerolog.Logger, callbacks Callbacks) (*Bridge, error) {
@@ -1474,10 +1476,13 @@ func (b *Bridge) Unpair() error {
 	b.loggedOut = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
+	clear(b.pendingUndecryptableBackfill)
+	clear(b.undecryptableBackfillSeen)
 	err := b.resetClientLocked()
 	rem := b.snapshotGroupSyncTasks()
 	b.mu.Unlock()
 	waitGroupSyncTasks(rem)
+	b.clearUndecryptableBackfillDB()
 	b.emitStatusChange()
 	if err != nil {
 		return fmt.Errorf("reset WhatsApp bridge: %w", err)
