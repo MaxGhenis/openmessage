@@ -94,6 +94,7 @@ type mirroredConversation struct {
 	conversationID string
 	remoteID       string
 	deviceID       string
+	adopted        bool
 }
 
 // Package-internal test hooks for deterministic concurrent-ingest/rebind tests.
@@ -158,7 +159,7 @@ func mirrorConversation(
 				sqlite.ErrConversationIdentityConflict,
 			)
 		}
-		return mirroredConversation{accountID: accountID, conversationID: adoptedID, remoteID: remoteID, deviceID: deviceID}, nil
+		return mirroredConversation{accountID: accountID, conversationID: adoptedID, remoteID: remoteID, deviceID: deviceID, adopted: true}, nil
 	}
 
 	kind := sqlite.ConversationKindDirect
@@ -183,7 +184,7 @@ func mirrorConversation(
 	}); err != nil {
 		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 			if racedRemoteID, racedID, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID); rerr == nil && racedID != "" {
-				return mirroredConversation{accountID: accountID, conversationID: racedID, remoteID: racedRemoteID, deviceID: deviceID}, nil
+				return mirroredConversation{accountID: accountID, conversationID: racedID, remoteID: racedRemoteID, deviceID: deviceID, adopted: true}, nil
 			}
 			if owner, lookupErr := v2.GetConversationByRemote(accountID, remoteID); lookupErr == nil {
 				return mirroredConversation{}, naturalKeyOwnedElsewhere(legacyConversationID, owner.ConversationID, err)
@@ -198,7 +199,7 @@ func mirrorConversation(
 	}
 	if mirrored.ConversationID != legacyConversationID {
 		if racedRemoteID, racedID, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID); rerr == nil && racedID != "" {
-			return mirroredConversation{accountID: accountID, conversationID: racedID, remoteID: racedRemoteID, deviceID: deviceID}, nil
+			return mirroredConversation{accountID: accountID, conversationID: racedID, remoteID: racedRemoteID, deviceID: deviceID, adopted: true}, nil
 		}
 		return mirroredConversation{}, naturalKeyOwnedElsewhere(
 			legacyConversationID,
@@ -230,6 +231,13 @@ func resolveLegacyConversationID(legacy *db.Store, conv sqlite.Conversation) (st
 		}
 	}
 	if conv.RemoteConversationID != "" && conv.RemoteConversationID != conv.ConversationID {
+		// A Google v2 conversation whose remote ID no longer matches its derived
+		// primary key was displaced or rebound, so its current remote ID may
+		// belong to another thread in the legacy store.
+		if conv.AccountID == googleAccountID &&
+			conv.ConversationID != v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
+			return "", nil
+		}
 		if _, err := legacy.GetConversation(conv.RemoteConversationID); err == nil {
 			return conv.RemoteConversationID, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -275,20 +283,15 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 	}
 	hasExisting := err == nil
 
-	if displaced, derr := v2.HasDisplacedConversation(accountID, legacyConversationID); derr != nil {
+	displaced, derr := v2.HasDisplacedConversation(accountID, legacyConversationID)
+	if derr != nil {
 		return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
-	} else if displaced {
-		return "", "", fmt.Errorf(
-			"mirror conversation %q: remote binding was displaced: %w",
-			legacyConversationID,
-			sqlite.ErrConversationIdentityConflict,
-		)
 	}
 
 	derivedID := v2keys.DeriveID("conversation", accountID, legacyConversationID)
 	if len(otherOwners) > 0 {
 		owner := otherOwners[0]
-		if len(otherOwners) == 1 && !hasExisting &&
+		if len(otherOwners) == 1 && !hasExisting && !displaced &&
 			owner.AccountID == accountID &&
 			owner.RemoteConversationID == legacyConversationID &&
 			(accountID != googleAccountID || owner.ConversationID == derivedID) {
@@ -317,6 +320,13 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 	}
 
 	if !hasExisting {
+		if displaced {
+			return "", "", fmt.Errorf(
+				"mirror conversation %q: remote binding was displaced: %w",
+				legacyConversationID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
 		if derivedRow, derr := v2.GetConversation(derivedID); derr == nil && derivedRow.ConversationID != legacyConversationID {
 			return "", "", naturalKeyOwnedElsewhere(
 				legacyConversationID,
@@ -327,6 +337,14 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 			return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
 		}
 		return normalized, "", nil
+	}
+	if displaced {
+		return "", "", fmt.Errorf(
+			"mirror conversation %q: v2 conversation %q binding was displaced: %w",
+			legacyConversationID,
+			existing.ConversationID,
+			sqlite.ErrConversationIdentityConflict,
+		)
 	}
 	switch {
 	case existing.AccountID == accountID && existing.RemoteConversationID == normalized:
@@ -491,7 +509,9 @@ func MirrorReplyTarget(
 		}
 	}
 	if accountID == googleAccountID {
-		if sourceID := strings.TrimSpace(target.SourceID); sourceID != "" && sourceID != remoteMessageID {
+		// Migration preserves nonempty SourceID verbatim (deriveRemoteMessageID),
+		// so check the exact SourceID without trimming to match migrated rows.
+		if sourceID := target.SourceID; sourceID != "" && sourceID != remoteMessageID {
 			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, sourceID); err == nil {
 				return "", fmt.Errorf(
 					"%w: legacy message %q is already stored as %q under unquotable remote id %q",
@@ -601,11 +621,9 @@ func replyRemoteID(accountID string, target *db.Message) (string, error) {
 		if strings.HasPrefix(legacyID, "signal:") {
 			timestamp := strings.TrimPrefix(legacyID, "signal:")
 			if parsed, err := strconv.ParseInt(timestamp, 10, 64); err == nil && parsed > 0 {
-				// The design document says the v2 remote ID should be the bare
-				// timestamp. The merged Signal adapter, however, forwards this ID
-				// to legacy signalQuoteArgs, which resolves it with GetMessageByID.
-				// Retaining the full legacy ID is therefore required until that
-				// forbidden transport seam is changed in a later wave.
+				// Return the prefixed legacy ID so MirrorReplyTarget preserves
+				// existing legacy-reply copies and falls back to legacy quote
+				// lookup when no sender-bearing bare-ID v2 copy can be reused.
 				return legacyID, nil
 			}
 		}

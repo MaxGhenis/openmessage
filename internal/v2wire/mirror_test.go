@@ -548,3 +548,42 @@ func TestMirrorReplyTargetGoogleExactEchoUsesCanonicalRowOnAdoptedThread(t *test
 			got, v2ConvID, canonicalTS)
 	}
 }
+
+func TestMirrorReplyTargetGoogleUnquotableWhitespaceSourceID(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const convID = "google-migrated"
+	_, v2ConvID, err := MirrorConversation(legacy, v2, convID)
+	if err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	const paddedSourceID = " remote-padded-1 "
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "google-padded-msg", ConversationID: convID,
+		Body: "migrated with padded source id", TimestampMS: 1_900_000_020_000,
+		SourcePlatform: "sms", SourceID: paddedSourceID,
+	}); err != nil {
+		t.Fatalf("legacy UpsertMessage(): %v", err)
+	}
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-migrated-padded", ConversationID: v2ConvID, AccountID: googleAccountID,
+		RemoteMessageID: paddedSourceID, Direction: sqlite.MessageDirectionIncoming,
+		Body: "migrated with padded source id", State: sqlite.MessageStateActive,
+		OccurredAtMS: 1_900_000_020_000,
+	})
+
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := repo.ListMessagesByConversation(context.Background(), v2ConvID, 0, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MirrorReplyTarget(legacy, v2, "google-padded-msg"); !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("MirrorReplyTarget(padded source id) error = %v, want ErrReplyTargetUnavailable", err)
+	}
+	after, err := repo.ListMessagesByConversation(context.Background(), v2ConvID, 0, "", 50)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("v2 messages after rejected padded source = %d, %v; want unchanged %d", len(after), err, len(before))
+	}
+}

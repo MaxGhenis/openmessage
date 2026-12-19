@@ -14,6 +14,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestSubmitTextMirrorsReplyAndForwardsSchedulingAndIdempotency(t *testing.T) {
@@ -282,63 +283,155 @@ func TestSubmitTextSignalReplyIdempotentAfterLaterBareIngest(t *testing.T) {
 	}
 }
 
-func TestSendTextRejectsConcurrentRemoteRebindOnExpectedBinding(t *testing.T) {
+func TestSubmitTextRefusesAdoptedGoogleThreadWithoutPeerRoster(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const emptyConvID = "google-empty-roster-migrated"
+	seedLegacyConversation(t, legacy, emptyConvID, "sms", false)
+	bridgeKey, displayName := accountBootstrap(googleAccountID)
+	if _, err := v2.EnsureAccount(sqlite.Account{
+		AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+	}); err != nil {
+		t.Fatalf("EnsureAccount(): %v", err)
+	}
+	v2ID := v2keys.DeriveID("conversation", googleAccountID, emptyConvID)
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: emptyConvID,
+		Kind: sqlite.ConversationKindDirect, Title: "Degraded Empty Roster",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true, MediaSend: true},
+	}}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	deps := Deps{Legacy: legacy, V2: v2, Service: newSubmitTestService(t, v2, registry, blobs), Registry: registry}
+
+	if _, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: emptyConvID, Body: "cannot verify recipient", IdempotencyKey: "empty-roster-text",
+	}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SubmitText(empty roster) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	if _, err := SubmitMedia(context.Background(), deps, MediaInput{
+		ConversationID: emptyConvID, Content: bytes.NewReader([]byte("img")),
+		Filename: "a.jpg", MIME: "image/jpeg", IdempotencyKey: "empty-roster-media",
+	}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SubmitMedia(empty roster) error = %v, want ErrConversationIdentityConflict", err)
+	}
+}
+
+func TestSendTextAndMediaExpectedBindingPreservesReplayWhileBlockingNewSend(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)
 	const legacyID = "google-migrated"
 	accountID, v2ConvID, err := MirrorConversation(legacy, v2, legacyID)
 	if err != nil {
 		t.Fatalf("MirrorConversation(): %v", err)
 	}
-	// Simulate concurrent displacement/rebind after mirror completed.
-	if _, err := v2.DisplaceConversationRemoteID(accountID, legacyID, 1_900_000_010_000); err != nil {
-		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
-	}
 	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
-		googleAccountID: {TextSend: true},
+		googleAccountID: {TextSend: true, MediaSend: true},
 	}}
-	service := newSubmitTestService(t, v2, registry, nil)
-	_, err = service.SendText(context.Background(), messaging.SendTextCommand{
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+
+	// Commit one text send and one media send while the binding matches legacyID.
+	textCmd := messaging.SendTextCommand{
 		CommonCommand: messaging.CommonCommand{
 			AccountID:                    accountID,
 			ConversationID:               v2ConvID,
 			ExpectedRemoteConversationID: legacyID,
-			IdempotencyKey:               "rebound-send-1",
+			IdempotencyKey:               "committed-text-replay",
+		},
+		Body: "committed text",
+	}
+	firstText, err := service.SendText(context.Background(), textCmd)
+	if err != nil {
+		t.Fatalf("SendText(first): %v", err)
+	}
+	mediaBytes := []byte("committed media bytes")
+	firstMedia, err := service.SendMedia(context.Background(), messaging.SendMediaCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:                    accountID,
+			ConversationID:               v2ConvID,
+			ExpectedRemoteConversationID: legacyID,
+			IdempotencyKey:               "committed-media-replay",
+		},
+		Content:  bytes.NewReader(mediaBytes),
+		Filename: "photo.jpg",
+		MIME:     "image/jpeg",
+		Caption:  "committed media",
+	})
+	if err != nil {
+		t.Fatalf("SendMedia(first): %v", err)
+	}
+
+	// Simulate concurrent displacement/rebind after the original sends committed.
+	if _, err := v2.DisplaceConversationRemoteID(accountID, legacyID, 1_900_000_010_000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+
+	// Identical committed replays must still deduplicate cleanly through service.
+	replayText, err := service.SendText(context.Background(), textCmd)
+	if err != nil || !replayText.Deduplicated || replayText.OutboxID != firstText.OutboxID {
+		t.Fatalf("SendText(replay after displace) = (%+v, %v), want deduplicated %q", replayText, err, firstText.OutboxID)
+	}
+	replayMedia, err := service.SendMedia(context.Background(), messaging.SendMediaCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:                    accountID,
+			ConversationID:               v2ConvID,
+			ExpectedRemoteConversationID: legacyID,
+			IdempotencyKey:               "committed-media-replay",
+		},
+		Content:  bytes.NewReader(mediaBytes),
+		Filename: "photo.jpg",
+		MIME:     "image/jpeg",
+		Caption:  "committed media",
+	})
+	if err != nil || !replayMedia.Deduplicated || replayMedia.OutboxID != firstMedia.OutboxID {
+		t.Fatalf("SendMedia(replay after displace) = (%+v, %v), want deduplicated %q", replayMedia, err, firstMedia.OutboxID)
+	}
+
+	// Brand-new intents with the stale expected binding must fail atomically with 409.
+	if _, err := service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:                    accountID,
+			ConversationID:               v2ConvID,
+			ExpectedRemoteConversationID: legacyID,
+			IdempotencyKey:               "new-text-after-displace",
 		},
 		Body: "should not send to displaced thread",
-	})
-	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-		t.Fatalf("SendText(rebound) error = %v, want ErrConversationIdentityConflict", err)
+	}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SendText(new after displace) error = %v, want ErrConversationIdentityConflict", err)
 	}
+	if _, err := service.SendMedia(context.Background(), messaging.SendMediaCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:                    accountID,
+			ConversationID:               v2ConvID,
+			ExpectedRemoteConversationID: legacyID,
+			IdempotencyKey:               "new-media-after-displace",
+		},
+		Content:  bytes.NewReader([]byte("blocked media")),
+		Filename: "blocked.jpg",
+		MIME:     "image/jpeg",
+	}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SendMedia(new after displace) error = %v, want ErrConversationIdentityConflict", err)
+	}
+
 	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
 	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
-	if err != nil || len(pending) != 0 {
-		t.Fatalf("pending outbox items = %+v, %v; want none", pending, err)
-	}
-	// Also exercise the atomic SQLite enqueue guard directly (bypassing service GetConversation).
-	_, _, err = outbox.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
-		OutboxID:                     "outbox-atomic-rebind",
-		AccountID:                    accountID,
-		ConversationID:               v2ConvID,
-		ExpectedRemoteConversationID: legacyID,
-		Kind:                         sqlite.OutboxKindText,
-		IdempotencyKey:               "atomic-rebind-key",
-		PayloadHash:                  "hash-atomic-rebind",
-		Operation:                    "text.send",
-		LocalMessageID:               "local-atomic-rebind",
-		TransportRequestID:           "req-atomic-rebind",
-	}, sqlite.Message{
-		MessageID: "local-atomic-rebind", ConversationID: v2ConvID, AccountID: accountID,
-		RemoteMessageID: "req-atomic-rebind", Direction: sqlite.MessageDirectionOutgoing,
-		Body: "should roll back", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_011_000,
-	})
-	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-		t.Fatalf("EnqueueOutgoingMessage(rebound) error = %v, want ErrConversationIdentityConflict", err)
-	}
-	pending, err = outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
-	if err != nil || len(pending) != 0 {
-		t.Fatalf("pending outbox items after atomic rollback = %+v, %v; want none", pending, err)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending outbox items = %d, %v; want only the 2 originally committed items", len(pending), err)
 	}
 }

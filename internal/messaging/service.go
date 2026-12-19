@@ -197,15 +197,6 @@ func (s *MessageService) SendText(
 			cmd.AccountID,
 		)
 	}
-	if cmd.ExpectedRemoteConversationID != "" && conversation.RemoteConversationID != cmd.ExpectedRemoteConversationID {
-		return Submission{}, fmt.Errorf(
-			"send text: conversation %q remote binding changed from %q to %q: %w",
-			cmd.ConversationID,
-			cmd.ExpectedRemoteConversationID,
-			conversation.RemoteConversationID,
-			sqlite.ErrConversationIdentityConflict,
-		)
-	}
 
 	var replyToRemoteID *string
 	if cmd.ReplyToMessageID != "" {
@@ -303,15 +294,6 @@ func (s *MessageService) SendMedia(
 			cmd.ConversationID,
 			conversation.AccountID,
 			cmd.AccountID,
-		)
-	}
-	if cmd.ExpectedRemoteConversationID != "" && conversation.RemoteConversationID != cmd.ExpectedRemoteConversationID {
-		return Submission{}, fmt.Errorf(
-			"send media: conversation %q remote binding changed from %q to %q: %w",
-			cmd.ConversationID,
-			cmd.ExpectedRemoteConversationID,
-			conversation.RemoteConversationID,
-			sqlite.ErrConversationIdentityConflict,
 		)
 	}
 

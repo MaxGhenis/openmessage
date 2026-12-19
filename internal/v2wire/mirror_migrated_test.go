@@ -66,10 +66,14 @@ func openMigratedTestStores(t *testing.T) (*db.Store, *sqlite.Store) {
 	}
 	const baseMS int64 = 1_700_000_000_000
 	for index, conversation := range migratedFixtureConversations {
+		participants := `[]`
+		if conversation.legacyID == "google-migrated" {
+			participants = `[{"name":"Alice","number":"+15550001111"}]`
+		}
 		if err := legacy.UpsertConversation(&db.Conversation{
 			ConversationID: conversation.legacyID,
 			Name:           "Migrated " + conversation.platform,
-			Participants:   `[]`,
+			Participants:   participants,
 			LastMessageTS:  baseMS + int64(index),
 			SourcePlatform: conversation.platform,
 		}); err != nil {

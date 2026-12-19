@@ -13,6 +13,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -120,25 +121,33 @@ func (p *Projector) Run(ctx context.Context) error {
 	}
 }
 
-func (p *Projector) legacyConversationID(v2ConversationID string) (string, error) {
+func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool, error) {
 	if p == nil || p.V2Store == nil || p.Legacy == nil {
-		return v2ConversationID, nil
+		return v2ConversationID, true, nil
 	}
 	conv, err := p.V2Store.GetConversation(v2ConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return v2ConversationID, nil
+		return v2ConversationID, true, nil
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	resolved, err := resolveLegacyConversationID(p.Legacy, conv)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	if resolved == "" {
-		return v2ConversationID, nil
+	if resolved != "" {
+		return resolved, true, nil
 	}
-	return resolved, nil
+	// Do not project a displaced or rebound Google conversation whose remote ID
+	// no longer matches its derived primary key: projecting could land in
+	// another person's legacy thread or orphan a row under the v2 hash.
+	if conv.AccountID == googleAccountID &&
+		conv.ConversationID != conv.RemoteConversationID &&
+		conv.ConversationID != v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
+		return "", false, nil
+	}
+	return v2ConversationID, true, nil
 }
 
 // RepairLegacyBareProjections scans legacy pending un-prefixed Google SMS/RCS
@@ -176,12 +185,12 @@ func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
 		if row.State != sqlite.OutboxConfirmed {
 			continue
 		}
-		targetConvID, err := p.legacyConversationID(row.ConversationID)
+		targetConvID, ok, err := p.legacyConversationID(row.ConversationID)
 		if err != nil {
 			repairErr = errors.Join(repairErr, err)
 			continue
 		}
-		if targetConvID != bare.ConversationID {
+		if !ok || targetConvID != bare.ConversationID {
 			continue
 		}
 		if row.Kind != sqlite.OutboxKindText && row.Kind != sqlite.OutboxKindMedia {
@@ -305,9 +314,12 @@ func (p *Projector) projectMessageRow(
 		)
 	}
 
-	legacyConvID, err := p.legacyConversationID(row.ConversationID)
+	legacyConvID, ok, err := p.legacyConversationID(row.ConversationID)
 	if err != nil {
 		return fmt.Errorf("project confirmed outbox item %q: resolve legacy conversation: %w", row.OutboxID, err)
+	}
+	if !ok {
+		return nil
 	}
 	legacyMessage, err := legacyProjection(row, message, legacyConvID)
 	if err != nil {

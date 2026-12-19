@@ -52,6 +52,9 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	if err != nil {
 		return messaging.Submission{}, err
 	}
+	if err := verifyAdoptedSendTarget(deps.V2, mirrored, input.ConversationID); err != nil {
+		return messaging.Submission{}, err
+	}
 	accountID, conversationID := mirrored.accountID, mirrored.conversationID
 	if !deps.Registry.Capabilities(accountID).TextSend {
 		return messaging.Submission{}, fmt.Errorf(
@@ -94,6 +97,9 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 	}
 	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
 	if err != nil {
+		return messaging.Submission{}, err
+	}
+	if err := verifyAdoptedSendTarget(deps.V2, mirrored, input.ConversationID); err != nil {
 		return messaging.Submission{}, err
 	}
 	accountID, conversationID := mirrored.accountID, mirrored.conversationID
@@ -184,4 +190,26 @@ func mirrorSubmitReplyTarget(
 		)
 	}
 	return messageID, nil
+}
+
+// verifyAdoptedSendTarget refuses sending into an adopted Google conversation
+// that lacks peer identities: CheckGoogleSendTarget cannot detect a moved
+// device-local Google thread ID when the stored peer roster is empty.
+func verifyAdoptedSendTarget(v2 *sqlite.Store, mirrored mirroredConversation, legacyConversationID string) error {
+	if !mirrored.adopted || mirrored.accountID != googleAccountID {
+		return nil
+	}
+	peers, err := v2.ListConversationPeerIdentities(mirrored.accountID, mirrored.conversationID)
+	if err != nil {
+		return fmt.Errorf("verify adopted google send target %q: %w", legacyConversationID, err)
+	}
+	if len(peers) == 0 {
+		return fmt.Errorf(
+			"mirror conversation %q: adopted google v2 conversation %q has no peer roster to verify recipient: %w",
+			legacyConversationID,
+			mirrored.conversationID,
+			sqlite.ErrConversationIdentityConflict,
+		)
+	}
+	return nil
 }

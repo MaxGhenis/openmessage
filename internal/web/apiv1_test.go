@@ -463,6 +463,24 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Before a peer roster is present, sending to an adopted Google thread returns 409.
+	emptyRosterResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-empty-roster", "must refuse blind")
+	assertA3Status(t, emptyRosterResp, http.StatusConflict)
+
+	const peerID = "identity-migrated-google-peer"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: peerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("phone"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(migratedV2ID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: migratedV2ID, IdentityID: peerID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
 
 	resp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-1", "hello migrated")
 	assertA3Status(t, resp, http.StatusOK)

@@ -997,3 +997,51 @@ func TestProjectorResolvesAdoptedMigratedThreadsAndPreservesStoredConversation(t
 		t.Fatalf("upgraded placeholder = %+v, %v; want in %q", upgraded, err, gmLegacyID)
 	}
 }
+
+func TestProjectorSkipsReboundGoogleConversationTargetingAnotherLegacyThread(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const aliceLegacyID = "google-migrated"
+	const bobLegacyID = "google-bob-thread"
+	seedLegacyConversation(t, legacy, bobLegacyID, "sms", false)
+
+	_, aliceV2ID, err := MirrorConversation(legacy, v2, aliceLegacyID)
+	if err != nil || aliceV2ID == aliceLegacyID {
+		t.Fatalf("MirrorConversation(alice) = (%q, %v), want derived v2 ID", aliceV2ID, err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_920_000_100_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: clock.Now,
+	}
+
+	// Send confirms in Alice's migrated thread.
+	const reqID = "req-alice-before-rebind"
+	confirmedAtMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-alice-rebind", AccountID: googleAccountID, ConversationID: aliceV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-alice-rebind",
+		RequestID: reqID, RemoteID: "gm-alice-rebind-canon", Body: "private note to Alice",
+	})
+
+	// Before projection runs, ingest rebinds Alice's v2 conversation onto Bob's legacy thread ID.
+	if err := v2.ReassignConversationRemoteID(googleAccountID, bobLegacyID, aliceV2ID, confirmedAtMS+100); err != nil {
+		t.Fatalf("ReassignConversationRemoteID(): %v", err)
+	}
+
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(rebound google): %v", err)
+	}
+
+	if bobRows, err := legacy.GetMessagesByConversation(bobLegacyID, 10); err != nil || len(bobRows) != 0 {
+		t.Fatalf("Bob's legacy thread got Alice's send: %+v, err=%v", bobRows, err)
+	}
+	if hashRows, err := legacy.GetMessagesByConversation(aliceV2ID, 10); err != nil || len(hashRows) != 0 {
+		t.Fatalf("stray rows under v2 hash %q: %+v, err=%v", aliceV2ID, hashRows, err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none after rebound skip", events.conversationIDs)
+	}
+}
