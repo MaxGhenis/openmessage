@@ -368,8 +368,10 @@ func TestGoogleReusedMessageIDKeepsAliasAndSendOrder(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT ingest_seq FROM message_ingest_seq WHERE message_id = ?`, saved.MessageID).Scan(&seq); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("ingest sequence lookup for saved copy = %v, want no rows", err)
 	}
-	if got, err := store.GetEchoedMessageIDForTmp("wire"); err != nil || got != "700" {
-		t.Fatalf("echoed ID = %q, %v, want 700", got, err)
+	// When a newer incoming message reuses row 700, #489 retires the displaced
+	// outgoing attempt's exact alias so it cannot falsely confirm the incoming row.
+	if got, err := store.GetEchoedMessageIDForTmp("wire"); err != nil || got != "" {
+		t.Fatalf("echoed ID after incoming reuse = %q, %v, want empty (retired)", got, err)
 	}
 
 	// Replaying the displaced outgoing message must be treated as a saved replay
