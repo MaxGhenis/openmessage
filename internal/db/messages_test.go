@@ -371,6 +371,24 @@ func TestGoogleReusedMessageIDKeepsAliasAndSendOrder(t *testing.T) {
 	if got, err := store.GetEchoedMessageIDForTmp("wire"); err != nil || got != "700" {
 		t.Fatalf("echoed ID = %q, %v, want 700", got, err)
 	}
+
+	// Replaying the displaced outgoing message must be treated as a saved replay
+	// rather than clobbering the new phone's row 700 or duplicating old.
+	replayRes, err := store.StoreGoogleMessageAndReconcile(&old, "", true)
+	if err != nil {
+		t.Fatalf("replay outgoing old: %v", err)
+	}
+	if !replayRes.SavedReplay {
+		t.Fatal("replaying displaced outgoing message was not detected as SavedReplay")
+	}
+	cur, err := store.GetMessageByID("700")
+	if err != nil || cur == nil || cur.ConversationID != incoming.ConversationID || cur.Body != incoming.Body {
+		t.Fatalf("row 700 after outgoing replay = %+v, %v; want %+v", cur, err, incoming)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("message count after outgoing replay = %d, %v; want 2", count, err)
+	}
 }
 
 func TestMessageUpdatesKeepOneRow(t *testing.T) {

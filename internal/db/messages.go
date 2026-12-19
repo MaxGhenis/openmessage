@@ -131,9 +131,9 @@ func savedMessageID(m *Message) string {
 	return fmt.Sprintf("%s%s:%x", savedMessagePrefix, m.MessageID, sum[:8])
 }
 
-func incomingGoogleText(m *Message) bool {
+func googleTextForSavedID(m *Message) bool {
 	platform := strings.TrimSpace(m.SourcePlatform)
-	if m.IsFromMe || m.Edited || (platform != "" && platform != "sms") ||
+	if m.Edited || (platform != "" && platform != "sms") ||
 		m.ConversationID == "" || m.TimestampMS <= 0 || strings.TrimSpace(m.Body) == "" {
 		return false
 	}
@@ -168,9 +168,10 @@ func (s *Store) saveReusedGoogleMessageTx(tx *sql.Tx, m *Message) error {
 }
 
 func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestSeq int64, wantState bool) (messageUpsertState, error) {
-	googleText := incomingGoogleText(m)
+	googleText := googleTextForSavedID(m)
 	if googleText {
-		// The current holder of the number might already have been deleted.
+		// The current holder of the number might already have been deleted, and
+		// a saved copy can belong to an outgoing message as well as an incoming one.
 		_, _, saved, err := storedMessageBodyAndRowIDTx(tx, savedMessageID(m))
 		if err != nil || saved {
 			return messageUpsertState{Existed: saved, SavedReplay: saved}, err
@@ -190,7 +191,7 @@ func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestS
 		}
 	}
 	if err := s.withSearchIndexSyncTx(tx, m.MessageID, func(existed bool) (bool, error) {
-		if existed && googleText {
+		if existed && googleText && !m.IsFromMe {
 			if err := s.saveReusedGoogleMessageTx(tx, m); err != nil {
 				return false, err
 			}

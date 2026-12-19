@@ -1166,7 +1166,8 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 }
 
 func isSettledGoogleText(m *Message) bool {
-	if m.SourcePlatform != "sms" || m.ConversationID == "" || m.MessageID == "" || strings.HasPrefix(m.MessageID, "tmp_") ||
+	if m.SourcePlatform != "sms" || m.ConversationID == "" || m.MessageID == "" ||
+		strings.HasPrefix(m.MessageID, "tmp_") || strings.HasPrefix(m.MessageID, savedMessagePrefix) ||
 		strings.TrimSpace(m.Body) == "" || m.MediaID != "" || m.MimeType != "" {
 		return false
 	}
@@ -1179,7 +1180,7 @@ func isSettledGoogleText(m *Message) bool {
 // The phone gives an edit a fresh ID, usually one millisecond after the original.
 func googleEditCandidatesTx(tx *sql.Tx, m *Message) ([]*Message, error) {
 	rows, err := tx.Query(`SELECT `+messageColumns+` FROM messages
-		WHERE message_id IS NOT NULL AND message_id != ''
+		WHERE message_id IS NOT NULL AND message_id != '' AND message_id NOT LIKE 'saved:%'
 		AND conversation_id = ? AND timestamp_ms BETWEEN ? AND ?
 		AND is_from_me = ? AND (is_from_me = 1 OR sender_number = ?) AND replaced_by = ''
 		AND NOT (`+unpairedTmpPlaceholderPredicate+`)`,
