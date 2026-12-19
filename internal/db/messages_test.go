@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -165,6 +166,167 @@ func TestUpsertMessage_InsertAndUpdate(t *testing.T) {
 			t.Fatalf("UpsertMessage should not persist transcript fields, got transcript=%q transcribed_at=%d model=%q", got.Transcript, got.TranscribedAtMS, got.TranscriptModel)
 		}
 	})
+}
+
+func TestGoogleReusedMessageIDKeepsBothThreadsAndReferences(t *testing.T) {
+	store := newTestStore(t)
+	old := &Message{
+		MessageID: "700", ConversationID: "2916", SourceID: "700", TimestampMS: 1000,
+		Body: "Vote Racine", MediaID: "photo", DecryptionKey: "key", Reactions: `[{"emoji":"heart"}]`,
+	}
+	if err := store.UpsertMessage(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "701", ConversationID: "2916", SourceID: "701", TimestampMS: 2000, Body: "reply", ReplyToID: "700",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	incoming := &Message{
+		MessageID: "700", ConversationID: "4100", SourceID: "701", TimestampMS: 86_400_000, Body: "new text",
+	}
+	// The reply's unique source ID makes the insert fail after displacement.
+	if err := store.UpsertMessage(incoming); err == nil {
+		t.Fatal("insert with a conflicting source ID succeeded")
+	}
+	if got, err := store.GetMessageByID("700"); err != nil || got == nil || got.Body != old.Body {
+		t.Fatalf("original after rollback = %+v, %v", got, err)
+	}
+	if got, err := store.GetMessageByID("701"); err != nil || got == nil || got.ReplyToID != "700" {
+		t.Fatalf("reply after rollback = %+v, %v", got, err)
+	}
+	incoming.SourceID = "700"
+	if _, err := store.StoreGoogleMessageAndReconcile(incoming, "", false); err != nil {
+		t.Fatal(err)
+	}
+	incoming.TimestampMS += 5000
+	if err := store.UpsertMessage(incoming); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetMessagesByConversation("2916", 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("old thread = %+v, %v, want original and reply", rows, err)
+	}
+	reply, original := rows[0], rows[1]
+	if !strings.HasPrefix(original.MessageID, "displaced:700:") || reply.ReplyToID != original.MessageID ||
+		original.SourceID != original.MessageID ||
+		original.Body != old.Body || original.MediaID != old.MediaID || original.DecryptionKey != old.DecryptionKey ||
+		original.Reactions != old.Reactions {
+		t.Fatalf("original = %+v, reply = %+v", original, reply)
+	}
+	rows, err = store.GetMessagesByConversation("4100", 10)
+	if err != nil || len(rows) != 1 || rows[0].MessageID != "700" || rows[0].Body != incoming.Body ||
+		rows[0].TimestampMS != incoming.TimestampMS || rows[0].MediaID != "" || rows[0].Reactions != "" {
+		t.Fatalf("new thread = %+v, %v", rows, err)
+	}
+	if store.ftsEnabled && !reflect.DeepEqual(searchIndexEntries(t, store), messageEntries(t, store)) {
+		t.Fatal("search index lost a message during displacement")
+	}
+}
+
+// A displaced sent message keeps its send order, and the incoming message that
+// takes its number doesn't inherit it.
+func TestGoogleReusedMessageIDMovesTheSendOrder(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.UpsertMessage(&Message{
+		MessageID: "700", ConversationID: "2916", SourceID: "700", TimestampMS: 1000,
+		Body: "sent", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ingestSeq := func(id string) int64 {
+		var seq int64
+		err := store.db.QueryRow(`SELECT ingest_seq FROM message_ingest_seq WHERE message_id = ?`, id).Scan(&seq)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		return seq
+	}
+	sent := ingestSeq("700")
+	if sent <= 0 {
+		t.Fatalf("sent message ingest_seq = %d, want one", sent)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "700", ConversationID: "4100", SourceID: "700", TimestampMS: 86_400_000,
+		Body: "new text", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetMessagesByConversation("2916", 10)
+	if err != nil || len(rows) != 1 || !strings.HasPrefix(rows[0].MessageID, "displaced:700:") {
+		t.Fatalf("old thread = %+v, %v", rows, err)
+	}
+	if got := ingestSeq(rows[0].MessageID); got != sent {
+		t.Fatalf("displaced message ingest_seq = %d, want %d", got, sent)
+	}
+	if got := ingestSeq("700"); got != 0 {
+		t.Fatalf("incoming message ingest_seq = %d, want none", got)
+	}
+}
+
+func TestMessageUpdatesKeepOneRow(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, thread, body, want string
+		edited                             bool
+	}{
+		{"receipt", "sms", "4100", "", "original", false},
+		{"edit", "sms", "4100", "corrected", "corrected", true},
+		{"replayed history", "sms", "4100", "original", "original", false},
+		{"same thread", "sms", "2916", "updated", "updated", false},
+		{"other platform", "signal", "4100", "updated", "updated", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			m := &Message{MessageID: "700", ConversationID: "2916", Body: "original", TimestampMS: 1000, SourcePlatform: tc.platform}
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatal(err)
+			}
+			m.ConversationID, m.Body, m.Edited = tc.thread, tc.body, tc.edited
+			m.TimestampMS, m.Status = 86_400_000, "read"
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetMessageByID("700")
+			if err != nil || got == nil || got.Body != tc.want || got.Status != "read" ||
+				got.Edited != tc.edited || got.ConversationID != tc.thread {
+				t.Fatalf("updated message = %+v, %v", got, err)
+			}
+			if n, err := store.MessageCount(""); err != nil || n != 1 {
+				t.Fatalf("message count = %d, %v, want 1", n, err)
+			}
+		})
+	}
+}
+
+func TestGoogleOutgoingEchoAfterRekeyKeepsOneRow(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.RegisterOutgoingTmpAlias("wire", "tmp_local"); err != nil {
+		t.Fatal(err)
+	}
+	m := &Message{
+		MessageID: "tmp_local", ConversationID: "4100", Body: "sent",
+		TimestampMS: 1000, IsFromMe: true, Status: "OUTGOING_SENDING",
+	}
+	if err := store.RecordOutgoingMessage(m, ""); err != nil {
+		t.Fatal(err)
+	}
+	// A canonical row arrived before the tagged echo.
+	m.MessageID, m.ConversationID, m.Body = "700", "2916", "early copy"
+	if err := store.UpsertMessage(m); err != nil {
+		t.Fatal(err)
+	}
+	m.ConversationID, m.Body, m.TimestampMS, m.Status = "4100", "sent", 86_400_000, "OUTGOING_DELIVERED"
+	result, err := store.StoreGoogleMessageAndReconcile(m, "wire", false)
+	if err != nil || !result.MatchedAlias {
+		t.Fatalf("echo = %+v, %v", result, err)
+	}
+	got, err := store.GetMessageByID("700")
+	if err != nil || got == nil || got.Body != "sent" || got.Status != m.Status || got.ConversationID != "4100" {
+		t.Fatalf("canonical message = %+v, %v", got, err)
+	}
+	if n, err := store.MessageCount(""); err != nil || n != 1 {
+		t.Fatalf("message count = %d, %v, want 1", n, err)
+	}
 }
 
 // TestUpsertMessage_StatusUpdatePreservesContent guards the data-loss path

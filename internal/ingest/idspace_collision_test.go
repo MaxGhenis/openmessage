@@ -262,6 +262,46 @@ func TestGoogleIDSpaceResetRoutesIncomingBySenderNotByCollidingID(t *testing.T) 
 	}
 }
 
+func TestGoogleReusedMessageIDInAContinuedThreadKeepsBothMessages(t *testing.T) {
+	script := &idsScript{}
+	harness := i01NewHarness(t, script, nil)
+	_, _, karl := seedOldPhone(t, script, harness)
+	script.add("reset", idsConversationEvent("2873", "direct", "Shoshana W.", idsShoshana))
+	script.add("new-karl", idsConversationEvent("4100", "direct", "Karl", idsKarl))
+	idsRun(t, harness, "reset")
+	idsRun(t, harness, "new-karl")
+	bound, err := harness.store.GetConversationByRemote(i01AccountID, "4100")
+	if err != nil || bound.ConversationID != karl.ConversationID {
+		t.Fatalf("4100 bound to %q (err %v), want Karl's thread", bound.ConversationID, err)
+	}
+
+	// A new wire thread alone does not make a replay a new message.
+	script.add("old-again", idsIncoming("4100", "700", idsKarl, "Vote Racine", idsAnimalsTimeMS-3_600_000))
+	idsRun(t, harness, "old-again")
+	if got := idsMessageCount(t, harness, karl.ConversationID); got != 1 {
+		t.Fatalf("Karl thread messages after replay = %d, want 1", got)
+	}
+
+	later := idsAnimalsTimeMS + 30*24*3_600_000
+	script.add("reused-id", idsIncoming("4100", "700", idsKarl, "a different message", later))
+	script.add("reused-id-again", idsIncoming("4100", "700", idsKarl, "a different message", later+5_000))
+	idsRun(t, harness, "reused-id")
+	idsRun(t, harness, "reused-id-again")
+	if got := idsMessageCount(t, harness, karl.ConversationID); got != 2 {
+		t.Fatalf("Karl thread messages = %d, want both messages numbered 700", got)
+	}
+	oldID := v2keys.DeriveID("message", i01AccountID, "2916\x1f700")
+	old, err := harness.messages.GetMessage(context.Background(), oldID)
+	if err != nil || old.ConversationID != karl.ConversationID || old.Body != "Vote Racine" ||
+		old.RemoteMessageID != sqlite.DisplacedRemoteIDPrefix+"700:"+oldID {
+		t.Fatalf("original message = %+v, %v", old, err)
+	}
+	current, err := harness.messages.GetMessageByRemote(context.Background(), i01AccountID, karl.ConversationID, "700")
+	if err != nil || current.Body != "a different message" || current.OccurredAtMS != later+5_000 {
+		t.Fatalf("new message after redelivery = %+v, %v", current, err)
+	}
+}
+
 func TestGoogleIDSpaceResetConversationEventRebindsByRoster(t *testing.T) {
 	script := &idsScript{}
 	harness := i01NewHarness(t, script, nil)

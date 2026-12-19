@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -843,12 +844,51 @@ func (r *MessageRepository) ProjectMessage(
 	return nil
 }
 
+// The worker derives message_id from both wire numbers. A different key for
+// the same Google number in a continued thread signals a rebind, but can also
+// be a replay or a local send's echo. Only displace distinct incoming text.
+func displaceReusedGoogleMessage(ctx context.Context, tx *sql.Tx, m Message, nowMS int64) error {
+	if m.Direction != MessageDirectionIncoming || m.State != MessageStateActive || strings.TrimSpace(m.Body) == "" {
+		return nil
+	}
+	if _, err := strconv.ParseUint(m.RemoteMessageID, 10, 64); err != nil {
+		return nil
+	}
+	var displaced string
+	err := tx.QueryRowContext(ctx, `
+		UPDATE messages
+		SET remote_message_id = ? || remote_message_id || ':' || message_id,
+		    updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE account_id = ? AND conversation_id = ? AND remote_message_id = ?
+		  AND message_id <> ? AND state = 'active'
+		  AND occurred_at_ms <> ? AND trim(body) <> '' AND body <> ?
+		  AND EXISTS (SELECT 1 FROM accounts WHERE account_id = messages.account_id AND bridge_key = 'google_messages')
+		RETURNING remote_message_id
+	`, DisplacedRemoteIDPrefix, nowMS, m.AccountID, m.ConversationID, m.RemoteMessageID,
+		m.MessageID, m.OccurredAtMS, m.Body).Scan(&displaced)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Reactions and attachments use the stable local key. Replies use the wire ID.
+	_, err = tx.ExecContext(ctx, `
+		UPDATE messages SET reply_to_remote_id = ?, updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE account_id = ? AND conversation_id = ? AND reply_to_remote_id = ?
+	`, displaced, nowMS, m.AccountID, m.ConversationID, m.RemoteMessageID)
+	return err
+}
+
 func (r *MessageRepository) upsertMessage(
 	ctx context.Context,
 	tx *sql.Tx,
 	message Message,
 	nowMS int64,
 ) error {
+	if err := displaceReusedGoogleMessage(ctx, tx, message, nowMS); err != nil {
+		return fmt.Errorf("displace reused Google message %q: %w", message.RemoteMessageID, err)
+	}
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)

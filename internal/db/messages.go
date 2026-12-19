@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -113,6 +114,43 @@ func (s *Store) upsertMessageAndIndexStateTx(tx *sql.Tx, m *Message, fixedIngest
 	return s.upsertMessageAndIndexCoreTx(tx, m, fixedIngestSeq, fixedIngestSeq > 0 || shouldTrackIngestSeq(m))
 }
 
+// The same Google message can be re-served under a new thread number.
+// Require different text and send times as well. Move the source ID with
+// the row when it also identifies the reused number.
+func displaceReusedGoogleMessageTx(tx *sql.Tx, m *Message) (bool, error) {
+	platform := strings.TrimSpace(m.SourcePlatform)
+	if m.IsFromMe || m.Edited || (platform != "" && platform != "sms") ||
+		m.ConversationID == "" || m.TimestampMS <= 0 || strings.TrimSpace(m.Body) == "" {
+		return false, nil
+	}
+	if _, err := strconv.ParseUint(m.MessageID, 10, 64); err != nil {
+		return false, nil
+	}
+	var displaced string
+	err := tx.QueryRow(`
+		UPDATE messages SET message_id = 'displaced:' || message_id || ':' || rowid,
+			source_id = CASE WHEN source_id <> '' AND source_id IN (message_id, ?)
+				THEN 'displaced:' || source_id || ':' || rowid ELSE source_id END
+		WHERE message_id = ? AND source_platform = 'sms' AND edited = 0
+		  AND conversation_id <> '' AND conversation_id <> ?
+		  AND timestamp_ms > 0 AND timestamp_ms <> ? AND trim(body) <> '' AND body <> ?
+		RETURNING message_id
+	`, m.SourceID, m.MessageID, m.ConversationID, m.TimestampMS, m.Body).Scan(&displaced)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE message_ingest_seq SET message_id = ? WHERE message_id = ?`, displaced, m.MessageID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE outgoing_tmp_aliases SET echoed_message_id = ? WHERE echoed_message_id = ?`, displaced, m.MessageID); err != nil {
+		return false, err
+	}
+	return true, migrateMessageReferencesTx(tx, m.MessageID, displaced)
+}
+
 func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestSeq int64, wantState bool) (messageUpsertState, error) {
 	var (
 		beforeBody, beforeMime, beforeStatus string
@@ -128,6 +166,13 @@ func (s *Store) upsertMessageAndIndexCoreTx(tx *sql.Tx, m *Message, fixedIngestS
 		}
 	}
 	if err := s.withSearchIndexSyncTx(tx, m.MessageID, func(existed bool) (bool, error) {
+		if existed {
+			displaced, err := displaceReusedGoogleMessageTx(tx, m)
+			if err != nil {
+				return false, err
+			}
+			existed = !displaced
+		}
 		beforeExisted = existed
 		// Record ingest_seq only at first storage for tracked Google-outgoing
 		// (or explicitly restored) rows; a pre-existing row stored without
@@ -199,7 +244,9 @@ func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(
 	if err != nil {
 		return err
 	}
-	if err := s.updateMessageSearchIndex(tx, messageID, existed, wasClean, beforeRowID, beforeBody, afterRowID, afterBody); err != nil {
+	// A displaced row keeps its rowid and indexed body. Only index the new row.
+	updated := existed && beforeRowID == afterRowID
+	if err := s.updateMessageSearchIndex(tx, messageID, updated, wasClean, beforeRowID, beforeBody, afterRowID, afterBody); err != nil {
 		return err
 	}
 	if wasClean {
