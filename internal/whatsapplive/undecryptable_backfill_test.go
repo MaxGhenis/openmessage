@@ -2,6 +2,7 @@ package whatsapplive
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -304,12 +305,12 @@ func TestUndecryptableBackfillRetriesCooldownAndDeletesAtMaxAttempts(t *testing.
 
 	var mu sync.Mutex
 	calls := 0
-	doneCh := make(chan struct{}, undecryptableBackfillMaxAttempts)
-	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, _ *waE2E.Message) (whatsmeow.SendResponse, error) {
+	doneCh := make(chan *waE2E.Message, undecryptableBackfillMaxAttempts)
+	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
 		mu.Lock()
 		calls++
 		mu.Unlock()
-		doneCh <- struct{}{}
+		doneCh <- message
 		return whatsmeow.SendResponse{}, errors.New("offline")
 	}
 
@@ -344,10 +345,22 @@ func TestUndecryptableBackfillRetriesCooldownAndDeletesAtMaxAttempts(t *testing.
 			b.mu.Unlock()
 		}
 		b.maybeTriggerUndecryptableBackfill(nil, chat, anchor)
+		var req *waE2E.Message
 		select {
-		case <-doneCh:
+		case req = <-doneCh:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out waiting for attempt %d", attempt)
+		}
+		hsReq := req.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+		if hsReq == nil {
+			t.Fatalf("attempt %d: expected HistorySyncOnDemandRequest", attempt)
+		}
+		wantCount := int32(undecryptableBackfillBaseCount)
+		if attempt > 1 {
+			wantCount = undecryptableBackfillMaxCount
+		}
+		if hsReq.GetOnDemandMsgCount() != wantCount {
+			t.Fatalf("attempt %d: expected count=%d, got %d", attempt, wantCount, hsReq.GetOnDemandMsgCount())
 		}
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
@@ -814,9 +827,22 @@ func TestUndecryptableBackfillFailurePathsPreserveUntargetedAndDeleteEmpty(t *te
 		})
 		<-entered
 		// Fresh miss M2 arrives while M1's 5th attempt is in-flight.
+		// Persisted attempts must reflect only completed attempts (4), not the in-flight 5th attempt.
 		b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
 			Info: watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat}, ID: "M2", Timestamp: t2},
 		})
+		var persistedAttempts int
+		if err := b.runtimeDB.QueryRowContext(
+			context.Background(),
+			`SELECT attempts FROM openmessage_whatsapp_undecryptable_backfill WHERE chat_key = ?`,
+			chat.String(),
+		).Scan(&persistedAttempts); err != nil {
+			t.Fatalf("query persisted attempts during in-flight send: %v", err)
+		}
+		if persistedAttempts != undecryptableBackfillMaxAttempts-1 {
+			t.Fatalf("expected persisted attempts=%d while 5th attempt in-flight, got %d",
+				undecryptableBackfillMaxAttempts-1, persistedAttempts)
+		}
 		close(proceed)
 
 		deadline := time.Now().Add(2 * time.Second)
@@ -958,6 +984,9 @@ func TestUndecryptableBackfillLegacyWriteFailureRetainsMarker(t *testing.T) {
 		return whatsmeow.SendResponse{}, nil
 	}
 
+	unsubNonDurable := b.ObserveIngress(func(IngressFrame) error { return nil }, false)
+	defer unsubNonDurable()
+
 	t1 := time.Unix(1797646418, 0)
 	b.applyEventWithSource(nil, &waevents.UndecryptableMessage{
 		Info: watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat}, ID: "LEG-DROP1", Timestamp: t1},
@@ -979,12 +1008,17 @@ func TestUndecryptableBackfillLegacyWriteFailureRetainsMarker(t *testing.T) {
 	st := b.pendingUndecryptableBackfill[chat.String()]
 	_, hasDrop := st.Missed["LEG-DROP1"]
 	missedCount := 0
+	var inFlight bool
+	var attempts int
 	if st != nil {
 		missedCount = st.MissedCount
+		inFlight = st.InFlight
+		attempts = st.Attempts
 	}
 	b.mu.RUnlock()
-	if st == nil || !hasDrop || missedCount != 1 || calls != 0 {
-		t.Fatalf("expected failed legacy write to retain marker and skip backfill, got st=%+v hasDrop=%v calls=%d", st, hasDrop, calls)
+	if st == nil || !hasDrop || missedCount != 1 || inFlight || attempts != 0 || calls != 0 {
+		t.Fatalf("expected failed legacy write to retain marker and skip backfill, got st=%+v hasDrop=%v inFlight=%v attempts=%d calls=%d",
+			st, hasDrop, inFlight, attempts, calls)
 	}
 }
 
@@ -1060,7 +1094,11 @@ func TestUndecryptableBackfillEvictedAndInFlightTimestampGuards(t *testing.T) {
 			Info:    watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat, Sender: chat}, ID: "NEWER_ANCHOR", Timestamp: time.Unix(baseSec+int64(total)+10, 0)},
 			Message: &waE2E.Message{Conversation: proto.String("newer")},
 		})
-		<-reqCh
+		req := <-reqCh
+		hsReq := req.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+		if hsReq == nil || hsReq.GetOldestMsgID() != "NEWER_ANCHOR" {
+			t.Fatalf("expected NEWER_ANCHOR backfill request, got %+v", hsReq)
+		}
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			b.mu.RLock()
@@ -1128,4 +1166,202 @@ func TestUndecryptableBackfillEvictedAndInFlightTimestampGuards(t *testing.T) {
 		}
 		t.Fatal("timed out waiting for in-flight backfill release")
 	})
+
+	t.Run("mid_flight_eviction_does_not_leave_phantom_count", func(t *testing.T) {
+		b := newTestBackfillBridge(t)
+		b.client = &whatsmeow.Client{}
+
+		baseSec := int64(1797646000)
+		for i := 1; i <= undecryptableBackfillMaxMissedPerChat; i++ {
+			b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+				Info: watypes.MessageInfo{
+					MessageSource: watypes.MessageSource{Chat: chat},
+					ID:            watypes.MessageID(fmt.Sprintf("MF-%03d", i)),
+					Timestamp:     time.Unix(baseSec+int64(i), 0),
+				},
+			})
+		}
+
+		origSendPeer := sendPeerMessage
+		defer func() { sendPeerMessage = origSendPeer }()
+
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, _ *waE2E.Message) (whatsmeow.SendResponse, error) {
+			close(entered)
+			<-proceed
+			return whatsmeow.SendResponse{}, nil
+		}
+
+		b.maybeTriggerUndecryptableBackfill(nil, chat, &waevents.Message{
+			Info:    watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat, Sender: chat}, ID: "MF-ANCHOR", Timestamp: time.Unix(baseSec+300, 0)},
+			Message: &waE2E.Message{Conversation: proto.String("anchor")},
+		})
+		<-entered
+
+		// M257 arrives mid-flight with timestamp > anchor, evicting MF-001 (which was in CoveredIDs).
+		tNew := time.Unix(baseSec+305, 0)
+		b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+			Info: watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat}, ID: "MF-257", Timestamp: tNew},
+		})
+		close(proceed)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.RLock()
+			st := b.pendingUndecryptableBackfill[chat.String()]
+			if st != nil && !st.InFlight {
+				missedCount := st.MissedCount
+				trackedLen := len(st.Missed)
+				_, has257 := st.Missed["MF-257"]
+				latestTS := st.LatestTSMS
+				b.mu.RUnlock()
+				if missedCount != 1 || trackedLen != 1 || !has257 || latestTS != tNew.UnixMilli() {
+					t.Fatalf("expected only MF-257 remaining with MissedCount=1, got count=%d tracked=%d has257=%v latest=%d",
+						missedCount, trackedLen, has257, latestTS)
+				}
+				return
+			}
+			b.mu.RUnlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for mid-flight eviction backfill release")
+	})
+
+	t.Run("evicted_zero_ts_retry_updates_timestamp_bound", func(t *testing.T) {
+		b := newTestBackfillBridge(t)
+		b.client = &whatsmeow.Client{}
+
+		origSendPeer := sendPeerMessage
+		defer func() { sendPeerMessage = origSendPeer }()
+
+		reqCh := make(chan *waE2E.Message, 2)
+		sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
+			reqCh <- message
+			return whatsmeow.SendResponse{}, nil
+		}
+
+		// Record Z0 without timestamp (ts=0) followed by 255 timestamped misses.
+		b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+			Info: watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat}, ID: "Z0"},
+		})
+		baseSec := int64(1797646000)
+		for i := 2; i <= undecryptableBackfillMaxMissedPerChat; i++ {
+			b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+				Info: watypes.MessageInfo{
+					MessageSource: watypes.MessageSource{Chat: chat},
+					ID:            watypes.MessageID(fmt.Sprintf("ZT-%03d", i)),
+					Timestamp:     time.Unix(baseSec+int64(i), 0),
+				},
+			})
+		}
+		// 257th miss evicts Z0 (ts=0).
+		b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: chat},
+				ID:            "ZT-257",
+				Timestamp:     time.Unix(baseSec+257, 0),
+			},
+		})
+
+		// Retry of Z0 arrives with a newer timestamp; LatestTSMS must reflect it.
+		tZ0 := time.Unix(baseSec+500, 0)
+		b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+			Info: watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat}, ID: "Z0", Timestamp: tZ0},
+		})
+
+		b.mu.RLock()
+		st := b.pendingUndecryptableBackfill[chat.String()]
+		latestTS := st.LatestTSMS
+		missedCount := st.MissedCount
+		_, hasZ0 := st.Missed["Z0"]
+		b.mu.RUnlock()
+		if latestTS != tZ0.UnixMilli() || missedCount != undecryptableBackfillMaxMissedPerChat+1 || !hasZ0 {
+			t.Fatalf("expected evicted ts=0 retry to update LatestTSMS=%d without double-counting, got latest=%d count=%d hasZ0=%v",
+				tZ0.UnixMilli(), latestTS, missedCount, hasZ0)
+		}
+
+		// Older anchor at baseSec+400 must NOT trigger because Z0 is at baseSec+500.
+		b.maybeTriggerUndecryptableBackfill(nil, chat, &waevents.Message{
+			Info:    watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: chat, Sender: chat}, ID: "OLDER_THAN_Z0", Timestamp: time.Unix(baseSec+400, 0)},
+			Message: &waE2E.Message{Conversation: proto.String("older")},
+		})
+		select {
+		case req := <-reqCh:
+			t.Fatalf("expected older anchor not to trigger after Z0 timestamp update, got %+v", req)
+		default:
+		}
+	})
+}
+
+func TestUndecryptableBackfillPNAnchorFindsLIDMarkerAndSendsBoth(t *testing.T) {
+	b := newTestBackfillBridge(t)
+	b.client = &whatsmeow.Client{}
+
+	pnChat := watypes.NewJID("12269786333", watypes.DefaultUserServer)
+	lidChat := watypes.NewJID("998877665544", watypes.HiddenUserServer)
+
+	// Record undecryptable miss under @lid before the LID->PN mapping exists.
+	b.handleUndecryptableMessage(&waevents.UndecryptableMessage{
+		Info: watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: lidChat}, ID: "LID-MISS1", Timestamp: time.Unix(1797646418, 0)},
+	})
+
+	// Add LID<->PN mapping to session store after the miss was recorded.
+	sessionDB, err := sql.Open("sqlite", b.sessionPath)
+	if err != nil {
+		t.Fatalf("open session db: %v", err)
+	}
+	if _, err := sessionDB.Exec(`CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT NOT NULL)`); err != nil {
+		_ = sessionDB.Close()
+		t.Fatalf("create lid map: %v", err)
+	}
+	if _, err := sessionDB.Exec(`INSERT INTO whatsmeow_lid_map (lid, pn) VALUES (?, ?)`, lidChat.User, pnChat.User); err != nil {
+		_ = sessionDB.Close()
+		t.Fatalf("insert lid map: %v", err)
+	}
+	_ = sessionDB.Close()
+
+	origSendPeer := sendPeerMessage
+	defer func() { sendPeerMessage = origSendPeer }()
+
+	reqCh := make(chan *waE2E.Message, 4)
+	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
+		reqCh <- message
+		return whatsmeow.SendResponse{}, nil
+	}
+
+	// Anchor arrives with PN JID in both chatJID and evt.Info.Chat.
+	b.maybeTriggerUndecryptableBackfill(nil, pnChat, &waevents.Message{
+		Info:    watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: pnChat, Sender: pnChat}, ID: "PN-ANCHOR1", Timestamp: time.Unix(1797646500, 0)},
+		Message: &waE2E.Message{Conversation: proto.String("hello")},
+	})
+
+	gotChats := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		select {
+		case req := <-reqCh:
+			hs := req.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+			if hs == nil {
+				t.Fatalf("expected HistorySyncOnDemandRequest, got %+v", req)
+			}
+			gotChats[hs.GetChatJID()] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for target chat %d", i)
+		}
+	}
+	if !gotChats[pnChat.String()] || !gotChats[lidChat.String()] {
+		t.Fatalf("expected backfill requests for both PN and LID chats, got %+v", gotChats)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.mu.RLock()
+		_, exists := b.pendingUndecryptableBackfill[lidChat.String()]
+		b.mu.RUnlock()
+		if !exists {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected @lid marker to clear after PN anchor triggered backfill")
 }

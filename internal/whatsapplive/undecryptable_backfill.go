@@ -33,14 +33,18 @@ const (
 )
 
 type undecryptableBackfillState struct {
-	ChatKey       string
-	EarliestTSMS  int64
-	LatestTSMS    int64
-	MissedCount   int
-	Missed        map[string]int64
-	LastAttemptMS int64
-	Attempts      int
-	InFlight      bool
+	ChatKey                string
+	EarliestTSMS           int64
+	LatestTSMS             int64
+	MissedCount            int
+	Missed                 map[string]int64
+	LastAttemptMS          int64
+	Attempts               int
+	InFlight               bool
+	inFlightCovered        map[string]struct{}
+	inFlightEvictedCovered int
+	inFlightEvictedZeroIDs map[string]struct{}
+	evictedZeroIDs         map[string]struct{}
 }
 
 type undecryptableBackfillAttempt struct {
@@ -64,6 +68,10 @@ func (s *undecryptableBackfillState) clone() *undecryptableBackfillState {
 	} else {
 		cp.Missed = nil
 	}
+	cp.inFlightCovered = nil
+	cp.inFlightEvictedCovered = 0
+	cp.inFlightEvictedZeroIDs = nil
+	cp.evictedZeroIDs = nil
 	return &cp
 }
 
@@ -109,9 +117,9 @@ func (s *undecryptableBackfillState) recomputeTimestamps() {
 	s.LatestTSMS = latest
 }
 
-func (s *undecryptableBackfillState) evictOldestMissed() {
+func (s *undecryptableBackfillState) evictOldestMissed() (string, int64) {
 	if len(s.Missed) == 0 {
-		return
+		return "", 0
 	}
 	var oldestID string
 	var oldestTS int64
@@ -125,6 +133,31 @@ func (s *undecryptableBackfillState) evictOldestMissed() {
 	}
 	if oldestID != "" {
 		delete(s.Missed, oldestID)
+	}
+	return oldestID, oldestTS
+}
+
+func (s *undecryptableBackfillState) noteEvicted(evictedID string, evictedTS int64) {
+	if evictedID == "" {
+		return
+	}
+	if evictedTS == 0 {
+		if s.evictedZeroIDs == nil {
+			s.evictedZeroIDs = map[string]struct{}{}
+		}
+		if len(s.evictedZeroIDs) < undecryptableBackfillMaxMissedPerChat {
+			s.evictedZeroIDs[evictedID] = struct{}{}
+		}
+	}
+	if _, inFlight := s.inFlightCovered[evictedID]; inFlight {
+		delete(s.inFlightCovered, evictedID)
+		s.inFlightEvictedCovered++
+		if evictedTS == 0 {
+			if s.inFlightEvictedZeroIDs == nil {
+				s.inFlightEvictedZeroIDs = map[string]struct{}{}
+			}
+			s.inFlightEvictedZeroIDs[evictedID] = struct{}{}
+		}
 	}
 }
 
@@ -164,6 +197,9 @@ func (s *undecryptableBackfillState) selectCoveredMisses(anchorTS int64) ([]stri
 }
 
 func (s *undecryptableBackfillState) requestCount() int {
+	if s.Attempts > 1 {
+		return undecryptableBackfillMaxCount
+	}
 	n := undecryptableBackfillBaseCount
 	if boost := s.MissedCount * undecryptableBackfillPerMsgBoost; boost > n {
 		n = boost
@@ -348,6 +384,10 @@ func (b *Bridge) syncUndecryptableBackfillDB(chatKey string) {
 		}
 		return
 	}
+	persistedAttempts := snapshot.Attempts
+	if snapshot.InFlight && persistedAttempts > 0 {
+		persistedAttempts--
+	}
 	if _, err := b.runtimeDB.ExecContext(
 		context.Background(),
 		`INSERT INTO openmessage_whatsapp_undecryptable_backfill
@@ -366,7 +406,7 @@ func (b *Bridge) syncUndecryptableBackfillDB(chatKey string) {
 		snapshot.MissedCount,
 		missedJSON,
 		snapshot.LastAttemptMS,
-		snapshot.Attempts,
+		persistedAttempts,
 	); err != nil {
 		b.logger.Warn().
 			Err(err).
@@ -484,12 +524,34 @@ func (b *Bridge) handleUndecryptableMessageWithSource(source *whatsmeow.Client, 
 			}
 		} else if !alreadySeen {
 			if len(st.Missed) >= undecryptableBackfillMaxMissedPerChat {
-				st.evictOldestMissed()
+				evictedID, evictedTS := st.evictOldestMissed()
+				st.noteEvicted(evictedID, evictedTS)
 			}
 			st.Missed[msgID] = tsMS
 			st.MissedCount++
 			st.recomputeTimestamps()
 			changed = true
+		} else if tsMS > 0 {
+			if _, wasEvictedZero := st.evictedZeroIDs[msgID]; wasEvictedZero {
+				delete(st.evictedZeroIDs, msgID)
+				if _, wasInFlightEvictedZero := st.inFlightEvictedZeroIDs[msgID]; wasInFlightEvictedZero {
+					delete(st.inFlightEvictedZeroIDs, msgID)
+					if st.inFlightEvictedCovered > 0 {
+						st.inFlightEvictedCovered--
+					}
+					if st.inFlightCovered == nil {
+						st.inFlightCovered = map[string]struct{}{}
+					}
+					st.inFlightCovered[msgID] = struct{}{}
+				}
+				if len(st.Missed) >= undecryptableBackfillMaxMissedPerChat {
+					evictedID, evictedTS := st.evictOldestMissed()
+					st.noteEvicted(evictedID, evictedTS)
+				}
+				st.Missed[msgID] = tsMS
+				st.recomputeTimestamps()
+				changed = true
+			}
 		}
 	}
 	missedCount = st.MissedCount
@@ -530,8 +592,29 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 	}
 	eligibleAnchor := b.isEligibleUndecryptableBackfillAnchor(chatJID, evt)
 
-	normKey := chatJID.ToNonAD().String()
-	rawKey := evt.Info.Chat.ToNonAD().String()
+	normChat := chatJID.ToNonAD()
+	rawChat := evt.Info.Chat.ToNonAD()
+	normKey := normChat.String()
+	rawKey := rawChat.String()
+
+	lookupCli := source
+	if lookupCli == nil {
+		b.mu.RLock()
+		lookupCli = b.client
+		b.mu.RUnlock()
+	}
+	var lidChat watypes.JID
+	pnChat := normChat
+	if pnChat.Server != watypes.DefaultUserServer && rawChat.Server == watypes.DefaultUserServer {
+		pnChat = rawChat
+	}
+	if pnChat.Server == watypes.DefaultUserServer {
+		lidChat = b.lidForPhoneJID(lookupCli, context.Background(), pnChat).ToNonAD()
+	}
+	lidKey := ""
+	if !lidChat.IsEmpty() && lidChat.String() != normKey && lidChat.String() != rawKey {
+		lidKey = lidChat.String()
+	}
 
 	now := time.Now()
 	nowMS := now.UnixMilli()
@@ -560,11 +643,18 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 			matchedKey = rawKey
 		}
 	}
+	if st == nil && lidKey != "" {
+		if cand := b.pendingUndecryptableBackfill[lidKey]; cand != nil {
+			st = cand
+			matchedKey = lidKey
+		}
+	}
 	if st == nil {
 		b.mu.Unlock()
 		return
 	}
 
+	delete(st.evictedZeroIDs, msgID)
 	_, wasMissed := st.Missed[msgID]
 	if wasMissed {
 		delete(st.Missed, msgID)
@@ -602,6 +692,12 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 					st.Attempts++
 					count = st.requestCount()
 					coveredIDs, uncapped := st.selectCoveredMisses(anchorTS)
+					st.inFlightCovered = make(map[string]struct{}, len(coveredIDs))
+					for _, id := range coveredIDs {
+						st.inFlightCovered[id] = struct{}{}
+					}
+					st.inFlightEvictedCovered = 0
+					st.inFlightEvictedZeroIDs = nil
 					attempt = undecryptableBackfillAttempt{
 						Attempts:        st.Attempts,
 						MissedCount:     st.MissedCount,
@@ -624,17 +720,24 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 	}
 
 	// Build distinct target chat JIDs: prefer normalized PN JID first when
-	// available, then raw JID (e.g. @lid) if different, because WhatsApp's
+	// available, then raw JID or known LID if different, because WhatsApp's
 	// primary device may index HistorySyncOnDemandRequest by either space.
 	var targetChats []watypes.JID
-	normChat := chatJID.ToNonAD()
-	rawChat := evt.Info.Chat.ToNonAD()
-	if !normChat.IsEmpty() {
-		targetChats = append(targetChats, normChat)
+	addTargetChat := func(jid watypes.JID) {
+		jid = jid.ToNonAD()
+		if jid.IsEmpty() {
+			return
+		}
+		for _, existing := range targetChats {
+			if existing.String() == jid.String() {
+				return
+			}
+		}
+		targetChats = append(targetChats, jid)
 	}
-	if !rawChat.IsEmpty() && rawChat.String() != normChat.String() {
-		targetChats = append(targetChats, rawChat)
-	}
+	addTargetChat(normChat)
+	addTargetChat(rawChat)
+	addTargetChat(lidChat)
 	if len(targetChats) == 0 {
 		b.releaseUndecryptableBackfill(matchedKey, false, attempt)
 		return
@@ -708,7 +811,7 @@ func (s *undecryptableBackfillState) removeAttemptedMisses(attempt undecryptable
 			removed++
 		}
 	}
-	totalRemoved := removed + attempt.UncappedCovered
+	totalRemoved := removed + attempt.UncappedCovered + s.inFlightEvictedCovered
 	if totalRemoved > 0 {
 		if s.MissedCount >= totalRemoved {
 			s.MissedCount -= totalRemoved
@@ -718,6 +821,9 @@ func (s *undecryptableBackfillState) removeAttemptedMisses(attempt undecryptable
 	}
 	if s.MissedCount < len(s.Missed) {
 		s.MissedCount = len(s.Missed)
+	}
+	if s.MissedCount <= len(s.Missed) {
+		s.evictedZeroIDs = nil
 	}
 	s.recomputeTimestamps()
 }
@@ -730,19 +836,18 @@ func (b *Bridge) releaseUndecryptableBackfill(chatKey string, succeeded bool, at
 		st.InFlight = false
 		if succeeded || st.Attempts >= undecryptableBackfillMaxAttempts {
 			st.removeAttemptedMisses(attempt)
-			if st.MissedCount <= 0 && len(st.Missed) == 0 {
-				delete(b.pendingUndecryptableBackfill, chatKey)
-			} else {
+			if st.MissedCount > 0 || len(st.Missed) > 0 {
 				st.Attempts = 0
 				st.LastAttemptMS = 0
 			}
-			changed = true
-		} else {
-			if st.MissedCount <= 0 && len(st.Missed) == 0 {
-				delete(b.pendingUndecryptableBackfill, chatKey)
-			}
-			changed = true
 		}
+		st.inFlightCovered = nil
+		st.inFlightEvictedCovered = 0
+		st.inFlightEvictedZeroIDs = nil
+		if st.MissedCount <= 0 && len(st.Missed) == 0 {
+			delete(b.pendingUndecryptableBackfill, chatKey)
+		}
+		changed = true
 	}
 	b.mu.Unlock()
 
