@@ -1823,22 +1823,38 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterR
 		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
 		Logger: zerolog.Nop(), Now: time.Now,
 	}
+	outboxRow, err := outbox.FindByID(context.Background(), sub.OutboxID)
+	if err != nil {
+		t.Fatalf("outbox.FindByID(): %v", err)
+	}
 	cursor := newProjectorCursor(0)
 	err = projector.projectConfirmedSince(context.Background(), &cursor)
 	if !errors.Is(err, errProjectionTargetUnverifiable) {
-		t.Fatalf("projectConfirmedSince(deleted whatsapp) error = %v, want errProjectionTargetUnverifiable", err)
+		t.Fatalf("projectConfirmedSince(deleted whatsapp, scan 1) error = %v, want errProjectionTargetUnverifiable", err)
 	}
 	if !deleted {
 		t.Fatal("afterResolveLegacyConversationID hook did not fire")
 	}
-	if msgs, err := legacy.GetMessagesByConversation(waLegacyID, 50); err != nil || len(msgs) != 0 {
-		t.Fatalf("messages under deleted %q = (%d, %v), want 0", waLegacyID, len(msgs), err)
+	if cursor.updatedAtMS != outboxRow.UpdatedAtMS || len(cursor.processedRows) != 0 {
+		t.Fatalf("cursor after scan 1 = (%d, %d processed), want watermark=%d and 0 processed", cursor.updatedAtMS, len(cursor.processedRows), outboxRow.UpdatedAtMS)
+	}
+
+	// Second scan while the deleted legacy conversation stays absent must also
+	// retry safely and never fall back to writing an orphaned row under waV2ID.
+	err = projector.projectConfirmedSince(context.Background(), &cursor)
+	if !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("projectConfirmedSince(deleted whatsapp, scan 2) error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if cursor.updatedAtMS != outboxRow.UpdatedAtMS || len(cursor.processedRows) != 0 {
+		t.Fatalf("cursor after scan 2 = (%d, %d processed), want watermark=%d and 0 processed", cursor.updatedAtMS, len(cursor.processedRows), outboxRow.UpdatedAtMS)
+	}
+	for _, convID := range []string{waLegacyID, waV2ID} {
+		if msgs, err := legacy.GetMessagesByConversation(convID, 50); err != nil || len(msgs) != 0 {
+			t.Fatalf("messages under %q = (%d, %v), want 0", convID, len(msgs), err)
+		}
 	}
 	if len(events.conversationIDs) != 0 {
 		t.Fatalf("published conversationIDs = %v, want none when legacy conversation disappeared", events.conversationIDs)
-	}
-	if cursor.updatedAtMS != 0 || len(cursor.processedRows) != 0 {
-		t.Fatalf("cursor advanced to (%d, %d rows) on retryable disappearance, want (0, 0)", cursor.updatedAtMS, len(cursor.processedRows))
 	}
 }
 

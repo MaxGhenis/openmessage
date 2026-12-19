@@ -14,6 +14,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -274,6 +275,13 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 	}
 	if resolved != "" {
 		return resolved, true, nil
+	}
+	if conv.ConversationID != conv.RemoteConversationID &&
+		conv.ConversationID == v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
+		// Adopted/migrated v2 conversation whose legacy conversation is absent
+		// (e.g. during WhatsApp alias consolidation): treat as retryable rather
+		// than writing an orphaned message under the opaque v2 hash.
+		return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
 	}
 	return v2ConversationID, true, nil
 }

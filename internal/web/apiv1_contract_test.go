@@ -1080,17 +1080,12 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		const aliceLegacyID = "google-alice-shadow-replay"
 		aliceV2Hash := v2keys.DeriveID("conversation", "google-primary", aliceLegacyID)
 
-		for _, c := range []struct{ id, name, num string }{
-			{aliceLegacyID, "Alice", "+15550001111"},
-			{aliceV2Hash, "Shadow Hash Thread", "+15559998888"},
-		} {
-			if err := h.legacy.UpsertConversation(&db.Conversation{
-				ConversationID: c.id, Name: c.name,
-				Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, c.name, c.num),
-				LastMessageTS: nowMS, SourcePlatform: "sms",
-			}); err != nil {
-				t.Fatalf("legacy.UpsertConversation(%s): %v", c.id, err)
-			}
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: aliceLegacyID, Name: "Alice",
+			Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+			LastMessageTS: nowMS, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(%s): %v", aliceLegacyID, err)
 		}
 		if err := h.v2.UpsertAccount(sqlite.Account{
 			AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
@@ -1109,18 +1104,19 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		}
 
 		// Commit snapshot-free text and media intents directly on Alice's migrated v2 hash.
-		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+		textSeed, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
 			CommonCommand: messaging.CommonCommand{
 				AccountID:      "google-primary",
 				ConversationID: aliceV2Hash,
 				IdempotencyKey: "shadow-hash-text-key",
 			},
 			Body: "alice secret text",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("SendText(aliceV2Hash): %v", err)
 		}
 		mediaBytes := []byte("alice-secret-photo")
-		if _, err := h.service.SendMedia(context.Background(), messaging.SendMediaCommand{
+		mediaSeed, err := h.service.SendMedia(context.Background(), messaging.SendMediaCommand{
 			CommonCommand: messaging.CommonCommand{
 				AccountID:      "google-primary",
 				ConversationID: aliceV2Hash,
@@ -1128,15 +1124,12 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 			},
 			Content:  bytes.NewReader(mediaBytes),
 			Filename: "photo.jpg",
-			MIME:     "image/jpeg",
+			MIME:     "application/octet-stream",
 			Caption:  "alice secret caption",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("SendMedia(aliceV2Hash): %v", err)
 		}
-
-		// Replaying with the shadowing legacy conversation ID (literally aliceV2Hash)
-		// must fail with 409 for BOTH text and media.
-		assertA3Status(t, h.postTextToConversation(t, aliceV2Hash, "shadow-hash-text-key", "alice secret text"), http.StatusConflict)
 
 		postShadowMedia := func(t *testing.T, convID string) a3HTTPResponse {
 			t.Helper()
@@ -1163,6 +1156,33 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 			}
 			return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
 		}
+
+		// Positive control before introducing the shadowing hash row: Alice's own
+		// legacy ID deduplicates both text and media identically (proving the
+		// payload hashes — including MIME — match the seeded intents).
+		aliceTextReplay := h.postTextToConversation(t, aliceLegacyID, "shadow-hash-text-key", "alice secret text")
+		assertA3Status(t, aliceTextReplay, http.StatusOK)
+		if got := decodeA3JSON[v1SubmissionResponse](t, aliceTextReplay.body); !got.Deduplicated || got.OutboxID != textSeed.OutboxID {
+			t.Fatalf("alice text control replay = %+v, want deduplicated %q", got, textSeed.OutboxID)
+		}
+		aliceMediaReplay := postShadowMedia(t, aliceLegacyID)
+		assertA3Status(t, aliceMediaReplay, http.StatusOK)
+		if got := decodeA3JSON[v1SubmissionResponse](t, aliceMediaReplay.body); !got.Deduplicated || got.OutboxID != mediaSeed.OutboxID {
+			t.Fatalf("alice media control replay = %+v, want deduplicated %q", got, mediaSeed.OutboxID)
+		}
+
+		// Introduce the shadowing legacy conversation literally keyed by aliceV2Hash.
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: aliceV2Hash, Name: "Shadow Hash Thread",
+			Participants:  `[{"name":"Shadow Hash Thread","number":"+15559998888"}]`,
+			LastMessageTS: nowMS, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(%s): %v", aliceV2Hash, err)
+		}
+
+		// Replaying with the shadowing legacy conversation ID (literally aliceV2Hash)
+		// must fail with 409 for BOTH text and media.
+		assertA3Status(t, h.postTextToConversation(t, aliceV2Hash, "shadow-hash-text-key", "alice secret text"), http.StatusConflict)
 		assertA3Status(t, postShadowMedia(t, aliceV2Hash), http.StatusConflict)
 		// Even after displacing Alice's migrated row, shadowing legacy ID H still gets 409.
 		if _, err := h.v2.DisplaceConversationRemoteID("google-primary", aliceLegacyID, nowMS+1000); err != nil {
