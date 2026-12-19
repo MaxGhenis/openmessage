@@ -12868,12 +12868,12 @@ html[data-theme="light"] .theme-icon-moon {
     return pendingSendQueue.find(item => item.id === id) || null;
   }
 
-  function updateQueuedSend(id, patch, { persistOnly = false } = {}) {
+  function updateQueuedSend(id, patch, { persistOnly = false, requirePersist = false } = {}) {
     const item = findQueuedSend(id);
     if (!item) return null;
-    const prevSnapshot = { ...item };
+    const prevSnapshot = requirePersist ? { ...item } : null;
     Object.assign(item, patch);
-    if (!saveQueuedSends(id)) {
+    if (!saveQueuedSends(id) && requirePersist) {
       Object.keys(item).forEach(k => { delete item[k]; });
       Object.assign(item, prevSnapshot);
       return null;
@@ -13220,12 +13220,11 @@ html[data-theme="light"] .theme-icon-moon {
         await withQueuedSendLock(item.id, async () => {
           const stored = storedQueuedSends().find(candidate => candidate && candidate.id === item.id);
           const liveItem = findQueuedSend(item.id);
-          if (!liveItem || !stored || String(stored.status || '').trim() !== 'pending' || !queuedSendCanFlush(liveItem)) return;
+          if (!liveItem || !queuedSendCanFlush(liveItem)) return;
+          if (stored ? String(stored.status || '').trim() !== 'pending' : !unsavedQueuedSendIDs.has(item.id)) return;
           const googleGenerationAtSend = googleConnectionGeneration();
           const nowMS = Date.now();
-          if (!updateQueuedSend(liveItem.id, { status: 'sending', sending_at: nowMS, lease_at: nowMS, last_error: '' })) {
-            return;
-          }
+          updateQueuedSend(liveItem.id, { status: 'sending', sending_at: nowMS, lease_at: nowMS, last_error: '' });
           const leaseTimer = setInterval(() => {
             renewQueuedSendLease(liveItem.id);
           }, 15000);
@@ -13386,7 +13385,7 @@ html[data-theme="light"] .theme-icon-moon {
         patch.v2_idempotency_key = freshV2IdempotencyKey();
         patch.interrupted_at = 0;
       }
-      updated = updateQueuedSend(id, patch);
+      updated = updateQueuedSend(id, patch, { requirePersist: !!(state.v2Primary && stored.interrupted_at) });
       if (!updated) {
         blockedReason = 'Unable to save queued message state.';
       }
@@ -20729,7 +20728,13 @@ html[data-theme="light"] .theme-icon-moon {
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
-        if (v2PrimaryChanged) syncOutboxMode();
+        if (v2PrimaryChanged) {
+          syncOutboxMode();
+          if (activeConvoId && lastLatestThreadMessages.length) {
+            pruneQueuedSendsConfirmedByMessages(lastLatestThreadMessages, activeConvoId);
+            syncQueuedSendsForActiveConversation();
+          }
+        }
         refreshActiveThreadForStatusChange();
       }
     } catch {
