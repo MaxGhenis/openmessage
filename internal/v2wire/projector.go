@@ -335,16 +335,11 @@ func (p *Projector) projectMessageRow(
 			return nil
 		}
 	} else {
-		// Legacy upsert replaces conversation_id on an ID conflict, so preserve
-		// the stored thread if this message ID already exists in legacy.
-		if existing, err := p.Legacy.GetMessageByID(legacyMessage.MessageID); err != nil {
-			return fmt.Errorf("project confirmed outbox item %q: check legacy message: %w", row.OutboxID, err)
-		} else if existing != nil && strings.TrimSpace(existing.ConversationID) != "" {
-			legacyMessage.ConversationID = existing.ConversationID
-		}
-		if err := p.Legacy.RecordConfirmedSend(legacyMessage); err != nil {
+		storedConvID, err := p.Legacy.RecordConfirmedSendPreservingConversation(legacyMessage)
+		if err != nil {
 			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 		}
+		legacyMessage.ConversationID = storedConvID
 	}
 	if p.Events != nil {
 		p.Events.PublishMessages(legacyMessage.ConversationID)

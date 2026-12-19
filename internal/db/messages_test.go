@@ -1498,6 +1498,43 @@ func TestRecordConfirmedSendKeepsTheStoredTimeAndStatus(t *testing.T) {
 	}
 }
 
+func TestRecordConfirmedSendPreservingConversationKeepsStoredConversation(t *testing.T) {
+	store := newTestStore(t)
+	for _, id := range []string{"c1", "c2"} {
+		if err := store.UpsertConversation(&Conversation{ConversationID: id, Name: id, LastMessageTS: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "whatsapp:existing-1", ConversationID: "c2", Body: "stored", TimestampMS: 900, Status: "read",
+		IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "existing-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	storedConvID, err := store.RecordConfirmedSendPreservingConversation(&Message{
+		MessageID: "whatsapp:existing-1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "existing-1",
+	})
+	if err != nil {
+		t.Fatalf("RecordConfirmedSendPreservingConversation(): %v", err)
+	}
+	if storedConvID != "c2" {
+		t.Fatalf("storedConvID = %q, want c2", storedConvID)
+	}
+	got, err := store.GetMessageByID("whatsapp:existing-1")
+	if err != nil || got == nil || got.ConversationID != "c2" || got.TimestampMS != 900 || got.Status != "read" {
+		t.Fatalf("message = %+v, %v; want preserved in c2 at 900/read", got, err)
+	}
+	c1, err := store.GetConversation("c1")
+	if err != nil || c1.LastMessageTS != 100 {
+		t.Fatalf("c1 = %+v, %v; want untouched LastMessageTS=100", c1, err)
+	}
+	c2, err := store.GetConversation("c2")
+	if err != nil || c2.LastMessageTS != 900 {
+		t.Fatalf("c2 = %+v, %v; want LastMessageTS=900", c2, err)
+	}
+}
+
 func TestRecordOutgoingMessageDeletesDraftAtomically(t *testing.T) {
 	store := newTestStore(t)
 

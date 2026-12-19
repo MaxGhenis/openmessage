@@ -224,3 +224,121 @@ func newSubmitTestService(
 	}
 	return service
 }
+
+func TestSubmitTextSignalReplyIdempotentAfterLaterBareIngest(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convID = "signal:+15551230000"
+	const bareTS = "1700000009999"
+	seedLegacyConversation(t, legacy, convID, "signal", false)
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "signal:" + bareTS, ConversationID: convID,
+		Body: "quoted peer text", TimestampMS: 1_700_000_009_999,
+		SourcePlatform: "signal", SourceID: bareTS,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		signalAccountID: {TextSend: true},
+	}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	// First submission runs before ingest has written a bare-ID v2 copy.
+	first, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: convID, Body: "reply text", ReplyToID: "signal:" + bareTS,
+		IdempotencyKey: "sig-retry-key-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(first): %v", err)
+	}
+
+	// Ingest subsequently writes a qualifying bare-ID copy with a sender identity.
+	const senderID = "identity-signal-later"
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: senderID, AccountID: signalAccountID, Kind: sqlite.IdentityKind("phone"),
+		CanonicalValue: "+15551230000", RawValue: "+15551230000", DisplayName: "Peer",
+		MetadataJSON: "{}", CreatedAtMS: 1_700_000_009_999, UpdatedAtMS: 1_700_000_009_999,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(): %v", err)
+	}
+	s := senderID
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-ingested-bare-later", ConversationID: convID, AccountID: signalAccountID,
+		RemoteMessageID: bareTS, SenderIdentityID: &s, Direction: sqlite.MessageDirectionIncoming,
+		Body: "quoted peer text", State: sqlite.MessageStateActive, OccurredAtMS: 1_700_000_009_999,
+	})
+
+	// Retrying the identical request with the same key must deduplicate instead of 409.
+	retry, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: convID, Body: "reply text", ReplyToID: "signal:" + bareTS,
+		IdempotencyKey: "sig-retry-key-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(retry after bare ingest): %v", err)
+	}
+	if !retry.Deduplicated || retry.OutboxID != first.OutboxID {
+		t.Fatalf("retry = %+v, want deduplicated %q", retry, first.OutboxID)
+	}
+}
+
+func TestSendTextRejectsConcurrentRemoteRebindOnExpectedBinding(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	accountID, v2ConvID, err := MirrorConversation(legacy, v2, legacyID)
+	if err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	// Simulate concurrent displacement/rebind after mirror completed.
+	if _, err := v2.DisplaceConversationRemoteID(accountID, legacyID, 1_900_000_010_000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true},
+	}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	_, err = service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:                    accountID,
+			ConversationID:               v2ConvID,
+			ExpectedRemoteConversationID: legacyID,
+			IdempotencyKey:               "rebound-send-1",
+		},
+		Body: "should not send to displaced thread",
+	})
+	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("SendText(rebound) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending outbox items = %+v, %v; want none", pending, err)
+	}
+	// Also exercise the atomic SQLite enqueue guard directly (bypassing service GetConversation).
+	_, _, err = outbox.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID:                     "outbox-atomic-rebind",
+		AccountID:                    accountID,
+		ConversationID:               v2ConvID,
+		ExpectedRemoteConversationID: legacyID,
+		Kind:                         sqlite.OutboxKindText,
+		IdempotencyKey:               "atomic-rebind-key",
+		PayloadHash:                  "hash-atomic-rebind",
+		Operation:                    "text.send",
+		LocalMessageID:               "local-atomic-rebind",
+		TransportRequestID:           "req-atomic-rebind",
+	}, sqlite.Message{
+		MessageID: "local-atomic-rebind", ConversationID: v2ConvID, AccountID: accountID,
+		RemoteMessageID: "req-atomic-rebind", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "should roll back", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_011_000,
+	})
+	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("EnqueueOutgoingMessage(rebound) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	pending, err = outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending outbox items after atomic rollback = %+v, %v; want none", pending, err)
+	}
+}

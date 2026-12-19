@@ -62,10 +62,11 @@ var (
 )
 
 type CommonCommand struct {
-	AccountID      string
-	ConversationID string
-	IdempotencyKey string
-	NotBefore      time.Time // zero means now
+	AccountID                    string
+	ConversationID               string
+	ExpectedRemoteConversationID string
+	IdempotencyKey               string
+	NotBefore                    time.Time // zero means now
 }
 
 type SendTextCommand struct {

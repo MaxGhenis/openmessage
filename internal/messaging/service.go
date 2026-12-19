@@ -183,6 +183,9 @@ func (s *MessageService) SendText(
 
 	conversation, err := s.store.GetConversation(cmd.ConversationID)
 	if err != nil {
+		if cmd.ExpectedRemoteConversationID != "" && errors.Is(err, sqlite.ErrNotFound) {
+			return Submission{}, fmt.Errorf("send text: conversation %q disappeared: %w", cmd.ConversationID, sqlite.ErrConversationIdentityConflict)
+		}
 		return Submission{}, fmt.Errorf("send text: read conversation: %w", err)
 	}
 	if conversation.AccountID != cmd.AccountID {
@@ -192,6 +195,15 @@ func (s *MessageService) SendText(
 			cmd.ConversationID,
 			conversation.AccountID,
 			cmd.AccountID,
+		)
+	}
+	if cmd.ExpectedRemoteConversationID != "" && conversation.RemoteConversationID != cmd.ExpectedRemoteConversationID {
+		return Submission{}, fmt.Errorf(
+			"send text: conversation %q remote binding changed from %q to %q: %w",
+			cmd.ConversationID,
+			cmd.ExpectedRemoteConversationID,
+			conversation.RemoteConversationID,
+			sqlite.ErrConversationIdentityConflict,
 		)
 	}
 
@@ -227,16 +239,17 @@ func (s *MessageService) SendText(
 	}
 
 	item, disposition, err := s.outbox.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
-		OutboxID:           outboxID,
-		AccountID:          cmd.AccountID,
-		ConversationID:     cmd.ConversationID,
-		Kind:               sqlite.OutboxKindText,
-		IdempotencyKey:     cmd.IdempotencyKey,
-		PayloadHash:        payloadHash,
-		Operation:          textOperation,
-		LocalMessageID:     localMessageID,
-		TransportRequestID: requestID,
-		ScheduledFor:       scheduledFor,
+		OutboxID:                     outboxID,
+		AccountID:                    cmd.AccountID,
+		ConversationID:               cmd.ConversationID,
+		ExpectedRemoteConversationID: cmd.ExpectedRemoteConversationID,
+		Kind:                         sqlite.OutboxKindText,
+		IdempotencyKey:               cmd.IdempotencyKey,
+		PayloadHash:                  payloadHash,
+		Operation:                    textOperation,
+		LocalMessageID:               localMessageID,
+		TransportRequestID:           requestID,
+		ScheduledFor:                 scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
 		ConversationID:  cmd.ConversationID,
@@ -278,6 +291,9 @@ func (s *MessageService) SendMedia(
 
 	conversation, err := s.store.GetConversation(cmd.ConversationID)
 	if err != nil {
+		if cmd.ExpectedRemoteConversationID != "" && errors.Is(err, sqlite.ErrNotFound) {
+			return Submission{}, fmt.Errorf("send media: conversation %q disappeared: %w", cmd.ConversationID, sqlite.ErrConversationIdentityConflict)
+		}
 		return Submission{}, fmt.Errorf("send media: read conversation: %w", err)
 	}
 	if conversation.AccountID != cmd.AccountID {
@@ -287,6 +303,15 @@ func (s *MessageService) SendMedia(
 			cmd.ConversationID,
 			conversation.AccountID,
 			cmd.AccountID,
+		)
+	}
+	if cmd.ExpectedRemoteConversationID != "" && conversation.RemoteConversationID != cmd.ExpectedRemoteConversationID {
+		return Submission{}, fmt.Errorf(
+			"send media: conversation %q remote binding changed from %q to %q: %w",
+			cmd.ConversationID,
+			cmd.ExpectedRemoteConversationID,
+			conversation.RemoteConversationID,
+			sqlite.ErrConversationIdentityConflict,
 		)
 	}
 
@@ -354,16 +379,17 @@ func (s *MessageService) SendMedia(
 	}
 
 	item, disposition, err := s.outbox.EnqueueOutgoingMediaMessage(ctx, sqlite.NewOutboxItem{
-		OutboxID:           outboxID,
-		AccountID:          cmd.AccountID,
-		ConversationID:     cmd.ConversationID,
-		Kind:               sqlite.OutboxKindMedia,
-		IdempotencyKey:     cmd.IdempotencyKey,
-		PayloadHash:        payloadHash,
-		Operation:          mediaOperation,
-		LocalMessageID:     localMessageID,
-		TransportRequestID: requestID,
-		ScheduledFor:       scheduledFor,
+		OutboxID:                     outboxID,
+		AccountID:                    cmd.AccountID,
+		ConversationID:               cmd.ConversationID,
+		ExpectedRemoteConversationID: cmd.ExpectedRemoteConversationID,
+		Kind:                         sqlite.OutboxKindMedia,
+		IdempotencyKey:               cmd.IdempotencyKey,
+		PayloadHash:                  payloadHash,
+		Operation:                    mediaOperation,
+		LocalMessageID:               localMessageID,
+		TransportRequestID:           requestID,
+		ScheduledFor:                 scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
 		ConversationID:  cmd.ConversationID,

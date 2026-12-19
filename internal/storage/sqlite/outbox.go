@@ -54,18 +54,19 @@ const (
 // NewOutboxItem contains the caller-owned identity and intent fields for a new
 // durable outbound operation. A zero ScheduledFor means immediately eligible.
 type NewOutboxItem struct {
-	OutboxID            string
-	AccountID           string
-	ConversationID      string
-	Kind                OutboxKind
-	IdempotencyKey      string
-	PayloadHash         string
-	Operation           string
-	LocalMessageID      string
-	TransportRequestID  string
-	SendAgainOfOutboxID string
-	ScheduledFor        time.Time
-	ScheduledForMS      int64
+	OutboxID                     string
+	AccountID                    string
+	ConversationID               string
+	Kind                         OutboxKind
+	IdempotencyKey               string
+	PayloadHash                  string
+	Operation                    string
+	LocalMessageID               string
+	TransportRequestID           string
+	SendAgainOfOutboxID          string
+	ExpectedRemoteConversationID string
+	ScheduledFor                 time.Time
+	ScheduledForMS               int64
 }
 
 // OutboxItem mirrors one row in outbox. Nullable database fields are pointers.
@@ -579,6 +580,26 @@ func (r *OutboxRepository) enqueue(
 	var row OutboxItem
 	switch affected {
 	case 1:
+		if item.ExpectedRemoteConversationID != "" {
+			var actualRemoteID string
+			bindErr := tx.QueryRowContext(ctx, `
+				SELECT remote_conversation_id FROM conversations
+				WHERE account_id = ? AND conversation_id = ?
+			`, item.AccountID, item.ConversationID).Scan(&actualRemoteID)
+			if errors.Is(bindErr, sql.ErrNoRows) || (bindErr == nil && actualRemoteID != item.ExpectedRemoteConversationID) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q binding changed from %q to %q: %w",
+					item.OutboxID,
+					item.ConversationID,
+					item.ExpectedRemoteConversationID,
+					actualRemoteID,
+					ErrConversationIdentityConflict,
+				)
+			}
+			if bindErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
+			}
+		}
 		row, err = scanOutboxItem(tx.QueryRowContext(ctx, `
 			SELECT `+outboxColumns+`
 			FROM outbox

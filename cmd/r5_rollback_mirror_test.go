@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -212,6 +213,23 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 		devices, err := stack.Store.ListDevices(r5SignalAccountID)
 		if err != nil || len(devices) != 1 {
 			t.Fatalf("Signal devices = %+v, %v; want only the migrated one", devices, err)
+		}
+	})
+
+	t.Run("google unquotable explicit source rejected without duplicate", func(t *testing.T) {
+		v2ID := conversationByLegacyID[r5GoogleConversation].V2ID()
+		before := r5ConversationMessageCount(t, messages, v2ID)
+		_, err := v2wire.SubmitText(context.Background(), deps, v2wire.TextInput{
+			ConversationID: r5GoogleConversation,
+			Body:           "reply to explicit-source migrated row",
+			ReplyToID:      "google-r5-explicit-source",
+			IdempotencyKey: "rollback-google-unquotable",
+		})
+		if !errors.Is(err, v2wire.ErrReplyTargetUnavailable) {
+			t.Fatalf("SubmitText(unquotable explicit source) error = %v, want ErrReplyTargetUnavailable", err)
+		}
+		if after := r5ConversationMessageCount(t, messages, v2ID); after != before {
+			t.Fatalf("v2 messages after rejected reply = %d, want unchanged %d", after, before)
 		}
 	})
 }

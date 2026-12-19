@@ -437,14 +437,16 @@ om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
   (`9bcc1343…` for Google), not `local-primary:<account>`, and leaves the
   account row alone. When a migrated or ingested v2 conversation already owns
   the legacy thread under the routed account with an exact byte-for-byte
-  matching remote ID and no conflicting/shadowing row, the mirror adopts that
-  v2 conversation ID without altering its metadata, and the visibility
-  projector maps confirmed sends back into the legacy thread. Unsafe or
-  ambiguous cases still fail with HTTP 409 (`ErrConversationIdentityConflict`)
-  and leave existing rows untouched: another account or post-migration platform
-  change, a displaced Google binding (`displaced:…`), a legacy ID whose
-  normalized key differs from it (such as a Signal ID with stray whitespace),
-  a shadowing legacy-ID row, or multiple candidate owners. Before
+  matching remote ID and no displaced, rebound, or shadowing row, the mirror
+  adopts that v2 conversation ID without altering its metadata, and the
+  visibility projector maps confirmed sends back into the legacy thread. Unsafe
+  or ambiguous cases still fail with `ErrConversationIdentityConflict` (HTTP
+  409 on `/api/v1/outbox`; logged on `/api/mark-read`) and leave existing rows
+  untouched: another account or post-migration platform change, a displaced or
+  rebound Google binding (`displaced:…`), a legacy ID whose normalized key
+  collides with a differently keyed owner (such as a Signal ID with stray
+  whitespace alongside a migrated normalized thread), a shadowing legacy-ID
+  row, or multiple candidate owners. Before
   2026-10-09 every mirror call on a migrated store failed with
   `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
   account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a

@@ -501,3 +501,50 @@ func TestMirrorReplyTargetResolvesGooglePlaceholders(t *testing.T) {
 		t.Fatalf("mirrored deleted-tmp target = (%+v, %v), want RemoteMessageID=canon-reply-deleted", gotDeletedMsg, err)
 	}
 }
+
+func TestMirrorReplyTargetGoogleExactEchoUsesCanonicalRowOnAdoptedThread(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const convID = "google-migrated"
+	_, v2ConvID, err := MirrorConversation(legacy, v2, convID)
+	if err != nil || v2ConvID == convID {
+		t.Fatalf("MirrorConversation(%q) = (%q, %v), want adopted derived v2 ID", convID, v2ConvID, err)
+	}
+
+	const placeholderTS = int64(1_900_000_010_000)
+	const canonicalTS = int64(1_900_000_015_500)
+	if err := legacy.RegisterOutgoingTmpAlias("wire-adopted-echo", "tmp_mx_adopted"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.StoreGoogleMessageAndReconcile(&db.Message{
+		MessageID: "canon-adopted-echo", ConversationID: convID, Body: "canonical body",
+		IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: canonicalTS, SourcePlatform: "sms",
+	}, "wire-adopted-echo", false); err != nil {
+		t.Fatal(err)
+	}
+	// Re-insert the placeholder with a distinct timestamp/body so reverting
+	// canon.ConversationID == target.ConversationID falls back to the placeholder row.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_mx_adopted", ConversationID: convID, Body: "placeholder body",
+		IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: placeholderTS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mirroredID, err := MirrorReplyTarget(legacy, v2, "tmp_mx_adopted")
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(adopted exact echo): %v", err)
+	}
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.GetMessage(context.Background(), mirroredID)
+	if err != nil {
+		t.Fatalf("GetMessage(%q): %v", mirroredID, err)
+	}
+	if got.ConversationID != v2ConvID || got.RemoteMessageID != "canon-adopted-echo" ||
+		got.OccurredAtMS != canonicalTS || got.Body != "canonical body" {
+		t.Fatalf("mirrored adopted canonical target = %+v, want conv=%q remote=canon-adopted-echo ts=%d body='canonical body'",
+			got, v2ConvID, canonicalTS)
+	}
+}

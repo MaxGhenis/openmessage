@@ -48,10 +48,11 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	accountID, conversationID, err := MirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
+	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
 	if err != nil {
 		return messaging.Submission{}, err
 	}
+	accountID, conversationID := mirrored.accountID, mirrored.conversationID
 	if !deps.Registry.Capabilities(accountID).TextSend {
 		return messaging.Submission{}, fmt.Errorf(
 			"%w: account %q does not support text sends",
@@ -75,10 +76,11 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	}
 	return deps.Service.SendText(ctx, messaging.SendTextCommand{
 		CommonCommand: messaging.CommonCommand{
-			AccountID:      accountID,
-			ConversationID: conversationID,
-			IdempotencyKey: input.IdempotencyKey,
-			NotBefore:      input.NotBefore,
+			AccountID:                    accountID,
+			ConversationID:               conversationID,
+			ExpectedRemoteConversationID: mirrored.remoteID,
+			IdempotencyKey:               input.IdempotencyKey,
+			NotBefore:                    input.NotBefore,
 		},
 		Body:             input.Body,
 		ReplyToMessageID: replyToMessageID,
@@ -90,10 +92,11 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	accountID, conversationID, err := MirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
+	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
 	if err != nil {
 		return messaging.Submission{}, err
 	}
+	accountID, conversationID := mirrored.accountID, mirrored.conversationID
 	if !deps.Registry.Capabilities(accountID).MediaSend {
 		return messaging.Submission{}, fmt.Errorf(
 			"%w: account %q does not support media sends",
@@ -117,10 +120,11 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 	}
 	return deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
 		CommonCommand: messaging.CommonCommand{
-			AccountID:      accountID,
-			ConversationID: conversationID,
-			IdempotencyKey: input.IdempotencyKey,
-			NotBefore:      input.NotBefore,
+			AccountID:                    accountID,
+			ConversationID:               conversationID,
+			ExpectedRemoteConversationID: mirrored.remoteID,
+			IdempotencyKey:               input.IdempotencyKey,
+			NotBefore:                    input.NotBefore,
 		},
 		Content:          input.Content,
 		Filename:         input.Filename,

@@ -688,6 +688,43 @@ func (s *Store) RecordConfirmedSend(m *Message) error {
 	return tx.Commit()
 }
 
+// RecordConfirmedSendPreservingConversation atomically records a confirmed send
+// without moving an already-stored message out of its current conversation. It
+// returns the conversation_id the row ended up stored under.
+func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	send := *m
+	var existingConvID, existingStatus string
+	var existingTS int64
+	err = tx.QueryRow(`SELECT conversation_id, timestamp_ms, status FROM messages
+		WHERE message_id = ?`, m.MessageID).Scan(&existingConvID, &existingTS, &existingStatus)
+	if err == nil {
+		if strings.TrimSpace(existingConvID) != "" {
+			send.ConversationID = existingConvID
+		}
+		if existingTS > 0 && existingStatus != "" {
+			send.TimestampMS = existingTS
+			send.Status = existingStatus
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, &send); err != nil {
+		return "", err
+	}
+	if err := bumpConversationTimestampExec(tx, send.ConversationID, send.TimestampMS); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return send.ConversationID, nil
+}
+
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
 	var rowID int64
 	var body string

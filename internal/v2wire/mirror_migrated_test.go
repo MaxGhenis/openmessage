@@ -793,20 +793,46 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrent ingest race adopts qualifying owner and refuses non-qualifying owner", func(t *testing.T) {
+	t.Run("displaced migrated google thread refuses replacement", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const legacyID = "google-migrated"
+		aliceID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		if displaced, err := v2.DisplaceConversationRemoteID(googleAccountID, legacyID, 1_900_000_000_000); err != nil || !displaced {
+			t.Fatalf("DisplaceConversationRemoteID() = (%v, %v), want true", displaced, err)
+		}
+		// Even before a replacement arrives, mirroring must refuse rather than minting a duplicate.
+		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(displaced, no replacement) error = %v, want ErrConversationIdentityConflict", err)
+		}
+		// Now ingest mints Bob's replacement thread holding remote ID "google-migrated".
+		bobID := v2keys.DeriveID("conversation", googleAccountID, legacyID+"\x1frebind\x1f1")
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: bobID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+			Kind: sqlite.ConversationKindDirect, Title: "Bob Replacement",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: 1_900_000_001_000, UpdatedAtMS: 1_900_000_001_000,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(bob): %v", err)
+		}
+		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(displaced migrated + replacement) error = %v, want ErrConversationIdentityConflict", err)
+		}
+		// Even after Alice's displaced row is rebound to a new wire ID (clearing the
+		// displaced: marker), Bob's non-derived owner must still be refused.
+		if err := v2.ReassignConversationRemoteID(googleAccountID, "google-alice-new-wire-id", aliceID, 1_900_000_002_000); err != nil {
+			t.Fatalf("ReassignConversationRemoteID(alice): %v", err)
+		}
+		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(rebound alice + bob replacement) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
+	t.Run("concurrent ingest race exercises retry branch for adoptable and unadoptable owners", func(t *testing.T) {
 		legacy := openLegacyTestStore(t)
 		v2 := openV2TestStore(t)
 		const adoptID = "google-raced-adopt"
 		seedLegacyConversation(t, legacy, adoptID, "sms", false)
-		bridgeKey, displayName := accountBootstrap(googleAccountID)
-		if _, err := v2.EnsureAccount(sqlite.Account{
-			AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
-			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
-			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
-		}); err != nil {
-			t.Fatalf("EnsureAccount(): %v", err)
-		}
-		// Simulate ingest taking the natural key with a derived ID.
+
 		derived := sqlite.Conversation{
 			ConversationID: v2keys.DeriveID("conversation", googleAccountID, adoptID),
 			AccountID:      googleAccountID, RemoteConversationID: adoptID,
@@ -814,39 +840,60 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			NotificationMode: sqlite.NotificationModeMuted, MetadataJSON: `{"ingested":true}`,
 			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
 		}
-		if err := v2.UpsertConversation(derived); err != nil {
-			t.Fatalf("UpsertConversation(derived): %v", err)
+		var injected int
+		beforeMirrorConversationUpsert = func(acct, legacyID string) {
+			if legacyID == adoptID {
+				injected++
+				if err := v2.UpsertConversation(derived); err != nil {
+					t.Errorf("hook UpsertConversation(derived): %v", err)
+				}
+			}
 		}
-		// Direct UpsertOwnedConversation sees ErrConversationIdentityConflict;
-		// mirrorNaturalKey re-check adopts derived without altering its metadata.
-		if err := v2.UpsertOwnedConversation(sqlite.Conversation{
-			ConversationID: adoptID, AccountID: googleAccountID, RemoteConversationID: adoptID,
-			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
-			MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_001, UpdatedAtMS: 1_800_000_001_000,
-		}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-			t.Fatalf("UpsertOwnedConversation precondition error = %v, want ErrConversationIdentityConflict", err)
-		}
+		t.Cleanup(func() { beforeMirrorConversationUpsert = nil })
+
 		_, gotID, err := MirrorConversation(legacy, v2, adoptID)
-		if err != nil || gotID != derived.ConversationID {
-			t.Fatalf("MirrorConversation(raced adopt) = (%q, %v), want (%q, nil)", gotID, err, derived.ConversationID)
+		if err != nil || gotID != derived.ConversationID || injected != 1 {
+			t.Fatalf("MirrorConversation(raced adopt) = (%q, %v, injected=%d), want (%q, nil, 1)", gotID, err, injected, derived.ConversationID)
 		}
 		if got, err := v2.GetConversation(derived.ConversationID); err != nil || !reflect.DeepEqual(got, derived) {
 			t.Fatalf("derived row = %+v, %v; want untouched %+v", got, err, derived)
 		}
 
-		// Non-qualifying concurrent owner (cross-account placement conflict) still refuses.
-		const refuseID = "signal:+15550008888"
-		seedLegacyConversation(t, legacy, refuseID, "signal", false)
-		if err := v2.UpsertConversation(sqlite.Conversation{
-			ConversationID: v2keys.DeriveID("conversation", googleAccountID, refuseID),
-			AccountID:      googleAccountID, RemoteConversationID: refuseID,
-			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
-			MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
-		}); err != nil {
-			t.Fatalf("UpsertConversation(cross-account): %v", err)
+		// Non-qualifying concurrent ingest (spaced Signal legacy ID raced by normalized owner) refuses.
+		const spacedID = "signal:  +15550008888"
+		const normalizedID = "signal:+15550008888"
+		seedLegacyConversation(t, legacy, spacedID, "signal", false)
+		beforeMirrorConversationUpsert = func(acct, legacyID string) {
+			if legacyID == spacedID {
+				if err := v2.UpsertConversation(sqlite.Conversation{
+					ConversationID: v2keys.DeriveID("conversation", signalAccountID, normalizedID),
+					AccountID:      signalAccountID, RemoteConversationID: normalizedID,
+					Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+					MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+				}); err != nil {
+					t.Errorf("hook UpsertConversation(spaced normalized): %v", err)
+				}
+			}
 		}
-		if _, _, err := MirrorConversation(legacy, v2, refuseID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-			t.Fatalf("MirrorConversation(cross-account) error = %v, want ErrConversationIdentityConflict", err)
+		if _, _, err := MirrorConversation(legacy, v2, spacedID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(raced unadoptable) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
+	t.Run("concurrent rebind or deletion after bootstrap refuses stale adoption", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const legacyID = "google-migrated"
+		beforeMirrorAdoptionReturn = func(acct, lID, adoptedID string) {
+			if lID == legacyID {
+				if _, err := v2.DisplaceConversationRemoteID(acct, lID, 1_900_000_005_000); err != nil {
+					t.Errorf("hook DisplaceConversationRemoteID(): %v", err)
+				}
+			}
+		}
+		t.Cleanup(func() { beforeMirrorAdoptionReturn = nil })
+
+		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(displaced mid-adopt) error = %v, want ErrConversationIdentityConflict", err)
 		}
 	})
 }

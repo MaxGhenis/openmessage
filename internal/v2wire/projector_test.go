@@ -962,6 +962,9 @@ func TestProjectorResolvesAdoptedMigratedThreadsAndPreservesStoredConversation(t
 	if err != nil || kept == nil || kept.ConversationID != otherLegacyConv {
 		t.Fatalf("already-stored message = %+v, %v; want kept in %q", kept, err, otherLegacyConv)
 	}
+	if len(events.conversationIDs) != 2 || events.conversationIDs[1] != otherLegacyConv {
+		t.Fatalf("published conversationIDs after preserved row = %v, want second=%q", events.conversationIDs, otherLegacyConv)
+	}
 
 	// 3. Startup repair (RepairLegacyBareProjections) resolves an adopted Google thread.
 	const gmLegacyID = "google-migrated"
