@@ -132,11 +132,15 @@ func (a *App) UsesWhatsAppLiveBridge() bool {
 }
 
 func (a *App) SendWhatsAppText(conversationID, body, replyToID string) (*db.Message, error) {
+	return a.SendWhatsAppTextWithID(conversationID, body, replyToID, "")
+}
+
+func (a *App) SendWhatsAppTextWithID(conversationID, body, replyToID, requestID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
-		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+		return nil, fmt.Errorf("%w: init WhatsApp bridge: %w", whatsapplive.ErrSendNotDispatched, err)
 	}
-	return bridge.SendText(conversationID, body, replyToID)
+	return bridge.SendTextWithID(conversationID, body, replyToID, requestID)
 }
 
 func (a *App) SendWhatsAppMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
@@ -144,11 +148,15 @@ func (a *App) SendWhatsAppMedia(conversationID string, data []byte, filename, mi
 }
 
 func (a *App) SendWhatsAppMediaContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	return a.SendWhatsAppMediaContextWithID(ctx, conversationID, data, filename, mime, caption, replyToID, "")
+}
+
+func (a *App) SendWhatsAppMediaContextWithID(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
-		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+		return nil, fmt.Errorf("%w: init WhatsApp bridge: %w", whatsapplive.ErrSendNotDispatched, err)
 	}
-	return bridge.SendMediaContext(ctx, conversationID, data, filename, mime, caption, replyToID)
+	return bridge.SendMediaContextWithID(ctx, conversationID, data, filename, mime, caption, replyToID, requestID)
 }
 
 func (a *App) SendWhatsAppReaction(conversationID, messageID, emoji, action string) error {

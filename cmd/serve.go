@@ -807,6 +807,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 					return a.SignalQRCode()
 				},
 				SendWhatsAppText:                    a.SendWhatsAppText,
+				SendWhatsAppTextWithID:              a.SendWhatsAppTextWithID,
 				EditWhatsAppMessage:                 a.EditWhatsAppMessage,
 				SendWhatsAppReaction:                a.SendWhatsAppReaction,
 				SendSignalText:                      a.SendSignalText,
@@ -815,6 +816,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendSignalReaction:                  a.SendSignalReaction,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
+				SendWhatsAppMediaContextWithID:      a.SendWhatsAppMediaContextWithID,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,
