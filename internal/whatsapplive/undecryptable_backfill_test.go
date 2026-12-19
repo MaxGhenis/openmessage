@@ -158,19 +158,27 @@ func TestUndecryptableBackfillTriggersViaSendPeerMessageAndClears(t *testing.T) 
 	}
 	b.mu.RUnlock()
 
-	// Normal LID-addressed incoming message matching a PN-normalized marker keeps raw LID ChatJID.
+	// Normal LID-addressed incoming message matching a PN-normalized marker sends both PN and raw LID ChatJIDs.
 	b.maybeTriggerUndecryptableBackfill(nil, chat, &waevents.Message{
 		Info:    watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: lidChat, Sender: lidChat}, ID: "ANCHOR_LID", Timestamp: time.Unix(1797650000, 0)},
 		Message: &waE2E.Message{Conversation: proto.String("good morning")},
 	})
 
-	msg := <-reqCh
-	hsReq := msg.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
-	if hsReq == nil {
-		t.Fatalf("expected HistorySyncOnDemandRequest, got %+v", msg)
+	pnMsg := <-reqCh
+	pnReq := pnMsg.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+	if pnReq == nil {
+		t.Fatalf("expected PN HistorySyncOnDemandRequest, got %+v", pnMsg)
 	}
-	if hsReq.GetChatJID() != lidChat.String() || hsReq.GetOldestMsgID() != "ANCHOR_LID" || hsReq.GetOldestMsgFromMe() || hsReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount {
-		t.Fatalf("unexpected LID HistorySyncOnDemandRequest: %+v", hsReq)
+	if pnReq.GetChatJID() != chat.String() || pnReq.GetOldestMsgID() != "ANCHOR_LID" || pnReq.GetOldestMsgFromMe() || pnReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount {
+		t.Fatalf("unexpected PN HistorySyncOnDemandRequest: %+v", pnReq)
+	}
+	lidMsg := <-reqCh
+	lidReq := lidMsg.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+	if lidReq == nil {
+		t.Fatalf("expected LID HistorySyncOnDemandRequest, got %+v", lidMsg)
+	}
+	if lidReq.GetChatJID() != lidChat.String() || lidReq.GetOldestMsgID() != "ANCHOR_LID" || lidReq.GetOldestMsgFromMe() || lidReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount {
+		t.Fatalf("unexpected LID HistorySyncOnDemandRequest: %+v", lidReq)
 	}
 
 	// Wait for marker cleanup.

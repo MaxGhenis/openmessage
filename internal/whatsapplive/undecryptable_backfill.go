@@ -592,39 +592,66 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 		return
 	}
 
-	anchorChat := evt.Info.Chat.ToNonAD()
-	if anchorChat.IsEmpty() {
-		anchorChat = chatJID.ToNonAD()
+	// Build distinct target chat JIDs: prefer normalized PN JID first when
+	// available, then raw JID (e.g. @lid) if different, because WhatsApp's
+	// primary device may index HistorySyncOnDemandRequest by either space.
+	var targetChats []watypes.JID
+	normChat := chatJID.ToNonAD()
+	rawChat := evt.Info.Chat.ToNonAD()
+	if !normChat.IsEmpty() {
+		targetChats = append(targetChats, normChat)
 	}
-	anchorInfo := &watypes.MessageInfo{
-		MessageSource: watypes.MessageSource{
-			Chat:     anchorChat,
-			Sender:   watypes.EmptyJID,
-			IsFromMe: evt.Info.IsFromMe,
-			IsGroup:  evt.Info.IsGroup,
-		},
-		ID:        watypes.MessageID(msgID),
-		Timestamp: evt.Info.Timestamp,
+	if !rawChat.IsEmpty() && rawChat.String() != normChat.String() {
+		targetChats = append(targetChats, rawChat)
 	}
-	if !evt.Info.IsFromMe && !evt.Info.Sender.IsEmpty() {
-		anchorInfo.Sender = evt.Info.Sender.ToNonAD()
+	if len(targetChats) == 0 {
+		b.releaseUndecryptableBackfill(matchedKey, false, attempt)
+		return
 	}
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), undecryptableBackfillTimeout)
 		defer cancel()
-		if _, err := sendPeerMessage(cli, ctx, cli.BuildHistorySyncRequest(anchorInfo, count)); err != nil {
+		var sentTargets []string
+		var lastErr error
+		for _, targetChat := range targetChats {
+			anchorInfo := &watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{
+					Chat:     targetChat,
+					Sender:   watypes.EmptyJID,
+					IsFromMe: evt.Info.IsFromMe,
+					IsGroup:  evt.Info.IsGroup,
+				},
+				ID:        watypes.MessageID(msgID),
+				Timestamp: evt.Info.Timestamp,
+			}
+			if !evt.Info.IsFromMe && !evt.Info.Sender.IsEmpty() {
+				anchorInfo.Sender = evt.Info.Sender.ToNonAD()
+			}
+			if _, err := sendPeerMessage(cli, ctx, cli.BuildHistorySyncRequest(anchorInfo, count)); err != nil {
+				lastErr = err
+				b.logger.Warn().
+					Err(err).
+					Str("chat_jid", targetChat.String()).
+					Str("anchor_msg_id", msgID).
+					Int("attempt", attempt.Attempts).
+					Msg("Failed to request WhatsApp history sync backfill after undecryptable message")
+				continue
+			}
+			sentTargets = append(sentTargets, targetChat.String())
+		}
+		if len(sentTargets) == 0 {
 			b.logger.Warn().
-				Err(err).
-				Str("chat_jid", anchorChat.String()).
+				Err(lastErr).
+				Str("chat_key", matchedKey).
 				Str("anchor_msg_id", msgID).
 				Int("attempt", attempt.Attempts).
-				Msg("Failed to request WhatsApp history sync backfill after undecryptable message")
+				Msg("All WhatsApp history sync backfill requests failed")
 			b.releaseUndecryptableBackfill(matchedKey, false, attempt)
 			return
 		}
 		b.logger.Info().
-			Str("chat_jid", anchorChat.String()).
+			Strs("chat_jids", sentTargets).
 			Str("anchor_msg_id", msgID).
 			Int("count", count).
 			Int("missed_count", attempt.MissedCount).

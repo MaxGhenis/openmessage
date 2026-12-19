@@ -3679,6 +3679,9 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 	}
 	anyMetadataChanged := false
 	touchedGroups := make(map[string]watypes.JID)
+	totalMessages := 0
+	parsedMessages := 0
+	parseErrors := 0
 	for _, conversation := range evt.Data.GetConversations() {
 		if conversation == nil {
 			continue
@@ -3695,12 +3698,15 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 			if webMsg == nil {
 				continue
 			}
+			totalMessages++
 			msgEvt, err := cli.ParseWebMessage(watypes.EmptyJID, webMsg)
 			if err != nil {
+				parseErrors++
 				b.logger.Debug().Err(err).Msg("Failed to parse WhatsApp history sync message")
 				continue
 			}
 			b.handleMessageWithoutIngress(msgEvt)
+			parsedMessages++
 			hadParsedMessage = true
 		}
 		if hadParsedMessage {
@@ -3723,6 +3729,13 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 			}
 		}
 	}
+	b.logger.Info().
+		Str("sync_type", evt.Data.GetSyncType().String()).
+		Int("conversations", len(evt.Data.GetConversations())).
+		Int("messages", totalMessages).
+		Int("parsed", parsedMessages).
+		Int("parse_errors", parseErrors).
+		Msg("Processed WhatsApp history sync payload")
 	if anyMetadataChanged && b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
 	}
