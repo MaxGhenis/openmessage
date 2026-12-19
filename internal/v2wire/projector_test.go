@@ -1595,7 +1595,13 @@ func TestProjectorRefusesAdoptedGoogleWriteWhenLegacyPlatformChangesConcurrently
 		t.Fatalf("v2.ReplaceConversationParticipants(): %v", err)
 	}
 
-	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {TextSend: true}}}
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "gm-concurrent-platform-flip-canon",
+		AcceptedAt:      time.Now(),
+		EchoExpected:    true,
+	})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
 	service := newSubmitTestService(t, v2, registry, nil)
 	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
 
@@ -1609,6 +1615,10 @@ func TestProjectorRefusesAdoptedGoogleWriteWhenLegacyPlatformChangesConcurrently
 	}
 	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
 		t.Fatalf("DispatchDue(): %v", err)
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil || delivery.State != messaging.OutboxConfirmed {
+		t.Fatalf("delivery after DispatchDue = (%+v, %v), want confirmed before projection", delivery, err)
 	}
 
 	flipped := false

@@ -375,6 +375,9 @@ func checkGoogleLegacyRoster(
 	if err != nil {
 		return googleRosterUnavailable, nil, err
 	}
+	if routedAcct, ok := accountForLegacyConversationMeta(legacyConvID, legacyConv.SourcePlatform); !ok || routedAcct != googleAccountID {
+		return googleRosterMismatch, nil, nil
+	}
 	if legacyConv.IsGroup != (conv.Kind == sqlite.ConversationKindGroup) {
 		return googleRosterMismatch, nil, nil
 	}
@@ -594,6 +597,19 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 				return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, rerr)
 			}
 			if resolved == legacyConversationID {
+				if legacy != nil {
+					if legacyConv, lerr := legacy.GetConversation(legacyConversationID); lerr == nil {
+						if routedAcct, ok := accountForLegacyConversationMeta(legacyConversationID, legacyConv.SourcePlatform); !ok || routedAcct != accountID {
+							return "", "", naturalKeyOwnedElsewhere(
+								legacyConversationID,
+								owner.ConversationID,
+								sqlite.ErrConversationIdentityConflict,
+							)
+						}
+					} else if !errors.Is(lerr, sql.ErrNoRows) {
+						return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, lerr)
+					}
+				}
 				if accountID == googleAccountID {
 					rosterStatus, _, gerr := checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
 					if gerr != nil {

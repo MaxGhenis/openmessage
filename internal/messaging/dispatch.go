@@ -1247,8 +1247,9 @@ const (
 // registration and dispatcher abandonment under a single mutex so no
 // interleaving can allow a caption SendMessage after transport abandonment.
 type mediaCaptionGate struct {
-	mu    sync.Mutex
-	state int
+	mu              sync.Mutex
+	state           int
+	onAbandonLocked func() // test hook run inside Abandon while holding mu
 }
 
 func (g *mediaCaptionGate) StartPreCaptionCheck() func() bool {
@@ -1272,6 +1273,9 @@ func (g *mediaCaptionGate) StartPreCaptionCheck() func() bool {
 
 func (g *mediaCaptionGate) Abandon() {
 	g.mu.Lock()
+	if g.onAbandonLocked != nil {
+		g.onAbandonLocked()
+	}
 	switch g.state {
 	case captionGateRechecking:
 		g.state = captionGateAbandonedNotSent

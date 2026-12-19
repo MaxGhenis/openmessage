@@ -950,6 +950,54 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("concurrent platform change during adoption refuses submit and writes no outbox row", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const legacyID = "google-migrated"
+		flipped := false
+		beforeMirrorAdoptionReturn = func(acct, lID, adoptedID string) {
+			if lID != legacyID || flipped {
+				return
+			}
+			flipped = true
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID,
+				Name:           "Migrated sms",
+				Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+				LastMessageTS:  1_900_000_005_000,
+				SourcePlatform: "signal",
+			}); err != nil {
+				t.Errorf("hook UpsertConversation(platform flip): %v", err)
+			}
+		}
+		t.Cleanup(func() { beforeMirrorAdoptionReturn = nil })
+
+		registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+			googleAccountID: {TextSend: true},
+			signalAccountID: {TextSend: true},
+		}}
+		deps := Deps{Legacy: legacy, V2: v2, Service: newSubmitTestService(t, v2, registry, nil), Registry: registry}
+		_, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: legacyID,
+			Body:           "must not enqueue on google after platform flipped to signal",
+			IdempotencyKey: "adopt-platform-flip-key",
+		})
+		if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("SubmitText(platform flip mid-adopt) error = %v, want ErrConversationIdentityConflict", err)
+		}
+		if !flipped {
+			t.Fatal("beforeMirrorAdoptionReturn hook did not fire")
+		}
+		outboxRepo, err := sqlite.NewOutboxRepository(v2, time.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		for _, acct := range []string{googleAccountID, signalAccountID} {
+			if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), acct, "adopt-platform-flip-key"); !errors.Is(err, sqlite.ErrNotFound) {
+				t.Fatalf("FindByIdempotencyKey(%q) error = %v, want ErrNotFound", acct, err)
+			}
+		}
+	})
+
 	t.Run("mark-read refuses google thread whose legacy participants switched to another person", func(t *testing.T) {
 		legacy, v2 := openMigratedTestStores(t)
 		const legacyID = "google-migrated"

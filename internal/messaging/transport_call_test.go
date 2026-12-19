@@ -800,11 +800,48 @@ func TestShutdownWithoutAGraceUsesTheDefaultGrace(t *testing.T) {
 	}
 }
 
-// TestMediaCaptionGateConcurrentRegisterAndAbandon verifies linearizability of
-// competing StartPreCaptionCheck and Abandon calls. Under a split two-CAS
-// abandonment (Rechecking -> AbandonedNotSent, then None -> AbandonedEarly),
-// StartPreCaptionCheck interleaving between the two CAS calls leaves the gate
-// in Rechecking after Abandon returns, allowing allow() to return true.
+// TestMediaCaptionGateAbandonSerializesAgainstRegistration deterministically
+// proves that Abandon and StartPreCaptionCheck are mutually exclusive: a
+// registration launched at the abandonment decision boundary cannot complete
+// concurrently with Abandon (as it would between two split CAS operations) and
+// must observe a terminal abandoned state when it runs afterward.
+func TestMediaCaptionGateAbandonSerializesAgainstRegistration(t *testing.T) {
+	registered := make(chan struct{})
+	abandonedDone := make(chan struct{})
+	allowDone := make(chan bool, 1)
+	var gate mediaCaptionGate
+	gate.onAbandonLocked = func() {
+		go func() {
+			allow := gate.StartPreCaptionCheck()
+			close(registered)
+			<-abandonedDone
+			allowDone <- allow()
+		}()
+		select {
+		case <-registered:
+			t.Errorf("StartPreCaptionCheck completed concurrently with Abandon decision")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	gate.Abandon()
+	close(abandonedDone)
+
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartPreCaptionCheck after Abandon")
+	}
+	if allowed := <-allowDone; allowed {
+		t.Fatalf("allow() returned true after Abandon() completed (state=%d)", gate.State())
+	}
+	if state := gate.State(); state != captionGateAbandonedEarly {
+		t.Fatalf("final gate state = %d, want captionGateAbandonedEarly (%d)", state, captionGateAbandonedEarly)
+	}
+}
+
+// TestMediaCaptionGateConcurrentRegisterAndAbandon is supplementary concurrent
+// stress coverage over competing StartPreCaptionCheck and Abandon calls.
 func TestMediaCaptionGateConcurrentRegisterAndAbandon(t *testing.T) {
 	const iterations = 5000
 	for i := range iterations {
