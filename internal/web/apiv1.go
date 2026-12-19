@@ -887,8 +887,10 @@ func v1ErrorResponse(err error) (int, string) {
 	case errors.Is(err, messaging.ErrInvalidState):
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, sqlite.ErrConversationIdentityConflict):
-		// The legacy mirror refuses a thread a migrated v2 store already keys
-		// by hash; the message names that v2 conversation.
+		// Fires when the legacy mirror cannot safely adopt or mirror a thread
+		// (another account / changed platform, displaced Google binding, legacy
+		// ID differing from its normalized key, shadowing legacy-ID row,
+		// multiple candidate owners, or a concurrent delete).
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, v2wire.ErrPlatformNotSendable),
 		errors.Is(err, messaging.ErrUnsupported),

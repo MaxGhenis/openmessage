@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,6 +233,122 @@ func TestMirrorReplyTargetReturnsExistingNaturalKeyMessageID(t *testing.T) {
 	}
 	if got != existingLocalID {
 		t.Fatalf("MirrorReplyTarget() = %q, want existing %q", got, existingLocalID)
+	}
+}
+
+func TestMirrorReplyTargetSignalBareIDReuse(t *testing.T) {
+	const convID = "signal:+15551230000"
+	const senderID = "identity-signal-peer"
+
+	cases := []struct {
+		name         string
+		seedBare     bool
+		direction    sqlite.MessageDirection
+		withSender   bool
+		wantReused   bool
+		wantRemoteID string
+	}{
+		{
+			name:     "reuses existing outgoing bare-id target",
+			seedBare: true, direction: sqlite.MessageDirectionOutgoing, withSender: false,
+			wantReused: true, wantRemoteID: "1700000000501",
+		},
+		{
+			name:     "reuses existing incoming bare-id target with sender",
+			seedBare: true, direction: sqlite.MessageDirectionIncoming, withSender: true,
+			wantReused: true, wantRemoteID: "1700000000502",
+		},
+		{
+			name:     "keeps signal prefix when incoming bare-id target lacks sender",
+			seedBare: true, direction: sqlite.MessageDirectionIncoming, withSender: false,
+			wantReused: false, wantRemoteID: "signal:1700000000503",
+		},
+		{
+			name:       "keeps signal prefix when no bare-id target exists",
+			seedBare:   false,
+			wantReused: false, wantRemoteID: "signal:1700000000504",
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := openLegacyTestStore(t)
+			v2 := openV2TestStore(t)
+			seedLegacyConversation(t, legacy, convID, "signal", false)
+			if _, _, err := MirrorConversation(legacy, v2, convID); err != nil {
+				t.Fatalf("MirrorConversation(): %v", err)
+			}
+			ts := int64(1700000000501 + i)
+			bareID := strconv.FormatInt(ts, 10)
+			legacyMsg := &db.Message{
+				MessageID:      "signal:" + bareID,
+				ConversationID: convID,
+				SourcePlatform: "signal",
+				SourceID:       bareID,
+				IsFromMe:       tc.direction == sqlite.MessageDirectionOutgoing,
+				Body:           "quoted signal text",
+				TimestampMS:    ts,
+			}
+			if err := legacy.UpsertMessage(legacyMsg); err != nil {
+				t.Fatalf("legacy UpsertMessage(): %v", err)
+			}
+			const existingLocalID = "v2-migrated-signal-target"
+			if tc.seedBare {
+				var senderPtr *string
+				if tc.withSender {
+					if err := v2.UpsertIdentity(sqlite.Identity{
+						IdentityID:     senderID,
+						AccountID:      signalAccountID,
+						AddressKind:    sqlite.AddressKindPhone,
+						CanonicalValue: "+15551230000",
+						DisplayName:    "Peer",
+						CreatedAtMS:    ts,
+						UpdatedAtMS:    ts,
+					}); err != nil {
+						t.Fatalf("UpsertIdentity(): %v", err)
+					}
+					s := senderID
+					senderPtr = &s
+				}
+				projectV2TestMessage(t, v2, sqlite.Message{
+					MessageID:        existingLocalID,
+					ConversationID:   convID,
+					AccountID:        signalAccountID,
+					RemoteMessageID:  bareID,
+					SenderIdentityID: senderPtr,
+					Direction:        tc.direction,
+					Body:             legacyMsg.Body,
+					State:            sqlite.MessageStateActive,
+					OccurredAtMS:     ts,
+				})
+			}
+
+			gotID, err := MirrorReplyTarget(legacy, v2, legacyMsg.MessageID)
+			if err != nil {
+				t.Fatalf("MirrorReplyTarget(): %v", err)
+			}
+			repo, err := sqlite.NewMessageRepository(v2, nil)
+			if err != nil {
+				t.Fatalf("NewMessageRepository(): %v", err)
+			}
+			gotMsg, err := repo.GetMessage(context.Background(), gotID)
+			if err != nil {
+				t.Fatalf("GetMessage(%q): %v", gotID, err)
+			}
+			if tc.wantReused {
+				if gotID != existingLocalID {
+					t.Fatalf("MirrorReplyTarget() = %q, want reused %q", gotID, existingLocalID)
+				}
+				all, err := repo.ListMessagesByConversation(context.Background(), convID, 0, "", 10)
+				if err != nil || len(all) != 1 {
+					t.Fatalf("v2 messages in thread = %d, %v; want 1 (no legacy-reply copy)", len(all), err)
+				}
+			} else {
+				if !strings.HasPrefix(gotID, "legacy-reply:") || gotMsg.RemoteMessageID != tc.wantRemoteID {
+					t.Fatalf("MirrorReplyTarget() = %q (remote %q), want legacy-reply copy with remote %q", gotID, gotMsg.RemoteMessageID, tc.wantRemoteID)
+				}
+			}
+		})
 	}
 }
 

@@ -904,3 +904,93 @@ func TestProjectorRound2BareUpgradeAndEarlyExpectedRemote(t *testing.T) {
 		t.Fatalf("conversation LastMessageTS rewound unexpectedly: %+v, err=%v", convAfter, err)
 	}
 }
+
+func TestProjectorResolvesAdoptedMigratedThreadsAndPreservesStoredConversation(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	clock := &projectorTestClock{now: time.UnixMilli(1_920_000_000_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: clock.Now,
+	}
+
+	// 1. Confirmed send into an adopted WhatsApp migrated thread lands in the
+	// legacy thread and publishes the legacy conversation ID (not the v2 hash).
+	const waLegacyID = "whatsapp:15550002222@s.whatsapp.net"
+	_, waV2ID, err := MirrorConversation(legacy, v2, waLegacyID)
+	if err != nil || waV2ID == waLegacyID {
+		t.Fatalf("MirrorConversation(wa migrated) = (%q, %v), want derived v2 ID", waV2ID, err)
+	}
+	confirmedAtMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-wa-adopted", AccountID: whatsappAccountID, ConversationID: waV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-wa-adopted",
+		RequestID: "req-wa-adopted", RemoteID: "wa-adopted-remote", Body: "hello adopted thread",
+	})
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(adopted): %v", err)
+	}
+	got, err := legacy.GetMessageByID("whatsapp:wa-adopted-remote")
+	if err != nil || got == nil || got.ConversationID != waLegacyID {
+		t.Fatalf("projected message = %+v, %v; want conversation %q", got, err, waLegacyID)
+	}
+	if len(events.conversationIDs) != 1 || events.conversationIDs[0] != waLegacyID {
+		t.Fatalf("published conversationIDs = %v, want [%q]", events.conversationIDs, waLegacyID)
+	}
+
+	// 2. An already-stored legacy message in another conversation must NOT be moved.
+	const otherLegacyConv = "whatsapp:other-thread@s.whatsapp.net"
+	seedLegacyConversation(t, legacy, otherLegacyConv, "whatsapp", false)
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "whatsapp:wa-already-stored", ConversationID: otherLegacyConv,
+		Body: "existing row", TimestampMS: confirmedAtMS - 500, Status: "sent",
+		IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "wa-already-stored",
+	}); err != nil {
+		t.Fatalf("seed existing legacy message: %v", err)
+	}
+	clock.now = clock.now.Add(time.Second)
+	enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-wa-existing", AccountID: whatsappAccountID, ConversationID: waV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-wa-existing",
+		RequestID: "req-wa-existing", RemoteID: "wa-already-stored", Body: "existing row",
+	})
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(existing): %v", err)
+	}
+	kept, err := legacy.GetMessageByID("whatsapp:wa-already-stored")
+	if err != nil || kept == nil || kept.ConversationID != otherLegacyConv {
+		t.Fatalf("already-stored message = %+v, %v; want kept in %q", kept, err, otherLegacyConv)
+	}
+
+	// 3. Startup repair (RepairLegacyBareProjections) resolves an adopted Google thread.
+	const gmLegacyID = "google-migrated"
+	_, gmV2ID, err := MirrorConversation(legacy, v2, gmLegacyID)
+	if err != nil || gmV2ID == gmLegacyID {
+		t.Fatalf("MirrorConversation(google migrated) = (%q, %v), want derived v2 ID", gmV2ID, err)
+	}
+	const bareReqID = "req-gm-adopted-repair"
+	oldClock := &projectorTestClock{now: clock.now.Add(-48 * time.Hour)}
+	oldOutbox := newProjectorTestOutbox(t, v2, oldClock)
+	enqueueConfirmedProjectorMessage(t, v2, oldOutbox, oldClock, projectorMessageSeed{
+		OutboxID: "outbox-gm-adopted-repair", AccountID: googleAccountID, ConversationID: gmV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-gm-adopted-repair",
+		RequestID: bareReqID, RemoteID: "gm-adopted-canon", Body: "repaired adopted send",
+	})
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: bareReqID, ConversationID: gmLegacyID, Body: "repaired adopted send",
+		IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: oldClock.now.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed bare placeholder: %v", err)
+	}
+	if err := projector.RepairLegacyBareProjections(context.Background()); err != nil {
+		t.Fatalf("RepairLegacyBareProjections(adopted): %v", err)
+	}
+	if gone, _ := legacy.GetMessageByID(bareReqID); gone != nil {
+		t.Fatalf("bare placeholder %q survived adopted startup repair: %+v", bareReqID, gone)
+	}
+	upgraded, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(bareReqID))
+	if err != nil || upgraded == nil || upgraded.ConversationID != gmLegacyID {
+		t.Fatalf("upgraded placeholder = %+v, %v; want in %q", upgraded, err, gmLegacyID)
+	}
+}

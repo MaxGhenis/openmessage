@@ -120,6 +120,27 @@ func (p *Projector) Run(ctx context.Context) error {
 	}
 }
 
+func (p *Projector) legacyConversationID(v2ConversationID string) (string, error) {
+	if p == nil || p.V2Store == nil || p.Legacy == nil {
+		return v2ConversationID, nil
+	}
+	conv, err := p.V2Store.GetConversation(v2ConversationID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return v2ConversationID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	resolved, err := resolveLegacyConversationID(p.Legacy, conv)
+	if err != nil {
+		return "", err
+	}
+	if resolved == "" {
+		return v2ConversationID, nil
+	}
+	return resolved, nil
+}
+
 // RepairLegacyBareProjections scans legacy pending un-prefixed Google SMS/RCS
 // messages and reconciles any that correspond to confirmed V2 outbox entries,
 // even when older than the 24-hour projector replay window.
@@ -152,7 +173,15 @@ func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
 			repairErr = errors.Join(repairErr, err)
 			continue
 		}
-		if row.State != sqlite.OutboxConfirmed || row.ConversationID != bare.ConversationID {
+		if row.State != sqlite.OutboxConfirmed {
+			continue
+		}
+		targetConvID, err := p.legacyConversationID(row.ConversationID)
+		if err != nil {
+			repairErr = errors.Join(repairErr, err)
+			continue
+		}
+		if targetConvID != bare.ConversationID {
 			continue
 		}
 		if row.Kind != sqlite.OutboxKindText && row.Kind != sqlite.OutboxKindMedia {
@@ -276,7 +305,11 @@ func (p *Projector) projectMessageRow(
 		)
 	}
 
-	legacyMessage, err := legacyProjection(row, message)
+	legacyConvID, err := p.legacyConversationID(row.ConversationID)
+	if err != nil {
+		return fmt.Errorf("project confirmed outbox item %q: resolve legacy conversation: %w", row.OutboxID, err)
+	}
+	legacyMessage, err := legacyProjection(row, message, legacyConvID)
 	if err != nil {
 		return err
 	}
@@ -301,23 +334,32 @@ func (p *Projector) projectMessageRow(
 		if !res.NotifyEvents {
 			return nil
 		}
-	} else if err := p.Legacy.RecordConfirmedSend(legacyMessage); err != nil {
-		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+	} else {
+		// Legacy upsert replaces conversation_id on an ID conflict, so preserve
+		// the stored thread if this message ID already exists in legacy.
+		if existing, err := p.Legacy.GetMessageByID(legacyMessage.MessageID); err != nil {
+			return fmt.Errorf("project confirmed outbox item %q: check legacy message: %w", row.OutboxID, err)
+		} else if existing != nil && strings.TrimSpace(existing.ConversationID) != "" {
+			legacyMessage.ConversationID = existing.ConversationID
+		}
+		if err := p.Legacy.RecordConfirmedSend(legacyMessage); err != nil {
+			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+		}
 	}
 	if p.Events != nil {
-		p.Events.PublishMessages(row.ConversationID)
+		p.Events.PublishMessages(legacyMessage.ConversationID)
 		p.Events.PublishConversations()
 	}
 	return nil
 }
 
-func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Message, error) {
+func legacyProjection(row sqlite.PendingRow, message sqlite.Message, legacyConvID string) (*db.Message, error) {
 	resultRemoteID := ""
 	if row.ResultRemoteID != nil {
 		resultRemoteID = strings.TrimSpace(*row.ResultRemoteID)
 	}
 	projected := &db.Message{
-		ConversationID: row.ConversationID,
+		ConversationID: legacyConvID,
 		Body:           message.Body,
 		TimestampMS:    row.UpdatedAtMS,
 		IsFromMe:       true,

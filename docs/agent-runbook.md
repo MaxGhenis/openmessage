@@ -429,15 +429,22 @@ Three more cutover artifacts worth knowing:
 om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
 ```
 
-- **The legacy→v2 mirror never rewrites migrated rows.** A legacy-primary
+- **The legacy→v2 mirror adopts unambiguous migrated rows without rewriting them.** A legacy-primary
   daemon with `OPENMESSAGES_V2_SEND=1` (for example after rolling back from
   v2-primary) mirrors each `/api/v1/outbox` send and each `/api/mark-read`
   into the v2 store (`internal/v2wire/mirror.go`). On a migrated store it
   reuses the account's migrated local device, whose id is a derived hash
-  (`9bcc1343…` for Google), not `local-primary:<account>`. It also leaves the
-  account row alone. A thread the migration already keyed by hash fails with
-  `natural key belongs to v2 conversation <id>`, and the migrated row is left
-  unchanged. Before
+  (`9bcc1343…` for Google), not `local-primary:<account>`, and leaves the
+  account row alone. When a migrated or ingested v2 conversation already owns
+  the legacy thread under the routed account with an exact byte-for-byte
+  matching remote ID and no conflicting/shadowing row, the mirror adopts that
+  v2 conversation ID without altering its metadata, and the visibility
+  projector maps confirmed sends back into the legacy thread. Unsafe or
+  ambiguous cases still fail with HTTP 409 (`ErrConversationIdentityConflict`)
+  and leave existing rows untouched: another account or post-migration platform
+  change, a displaced Google binding (`displaced:…`), a legacy ID whose
+  normalized key differs from it (such as a Signal ID with stray whitespace),
+  a shadowing legacy-ID row, or multiple candidate owners. Before
   2026-10-09 every mirror call on a migrated store failed with
   `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
   account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a

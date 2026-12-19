@@ -22,6 +22,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
@@ -440,6 +441,46 @@ func TestMarkReadMirrorsOntoMigratedLocalDevice(t *testing.T) {
 	}
 	if got, err := v2Store.GetAccount("google-primary"); err != nil || !reflect.DeepEqual(got, account) {
 		t.Fatalf("account = %+v, %v; want unchanged %+v", got, err, account)
+	}
+}
+
+func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
+	h := newA3Harness(t, true)
+	const migratedLegacyID = a3GoogleConversationID
+	migratedV2ID := v2keys.DeriveID("conversation", "google-primary", migratedLegacyID)
+	if _, err := h.v2.EnsureAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: migratedV2ID, AccountID: "google-primary", RemoteConversationID: migratedLegacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Migrated Google Thread",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.request(
+		t,
+		http.MethodPost,
+		"/api/v1/outbox/messages",
+		fmt.Sprintf(`{"conversation_id":%q,"body":"hello migrated","idempotency_key":"migrated-http-send-1"}`, migratedLegacyID),
+		nil,
+	)
+	assertA3Status(t, resp, http.StatusAccepted)
+	var payload struct {
+		OutboxID       string `json:"outbox_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(resp.body, &payload); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, resp.body)
+	}
+	if payload.OutboxID == "" || payload.ConversationID != migratedV2ID {
+		t.Fatalf("response = %+v, want outbox_id and adopted conversation_id %q", payload, migratedV2ID)
 	}
 }
 

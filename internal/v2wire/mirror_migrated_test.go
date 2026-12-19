@@ -183,7 +183,7 @@ func TestMirrorOnMigratedStoreReusesMigratedLocalDevice(t *testing.T) {
 	}
 }
 
-func TestMirrorOnMigratedStoreRefusesMigratedConversationWithoutWriting(t *testing.T) {
+func TestMirrorOnMigratedStoreAdoptsSafeOwnersAndRefusesUnsafeOnes(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)
 	ctx := context.Background()
 	for _, conversation := range migratedFixtureConversations {
@@ -196,7 +196,7 @@ func TestMirrorOnMigratedStoreRefusesMigratedConversationWithoutWriting(t *testi
 			if owner.ConversationID == conversation.legacyID {
 				t.Fatalf("migrated conversation kept legacy ID %q; fixture no longer exercises a derived key", owner.ConversationID)
 			}
-			// Give the v2 row state the legacy mirror would overwrite.
+			// Give the v2 row state the legacy mirror would overwrite if it upserted.
 			archivedAt := owner.LastMessageAtMS + 1
 			owner.Title = "v2-owned title"
 			owner.Kind = sqlite.ConversationKindGroup
@@ -217,11 +217,38 @@ func TestMirrorOnMigratedStoreRefusesMigratedConversationWithoutWriting(t *testi
 			}
 			cursorBefore, cursorErrBefore := v2.GetReadCursor(device.DeviceID, owner.ConversationID)
 
-			_, _, mirrorErr := MirrorConversation(legacy, v2, conversation.legacyID)
-			cursorErr := MirrorReadCursor(ctx, legacy, v2, conversation.legacyID, 1_910_000_000_000)
-			for name, err := range map[string]error{"MirrorConversation": mirrorErr, "MirrorReadCursor": cursorErr} {
-				if !errors.Is(err, sqlite.ErrConversationIdentityConflict) || !strings.Contains(err.Error(), owner.ConversationID) {
-					t.Fatalf("%s error = %v, want ErrConversationIdentityConflict naming %q", name, err, owner.ConversationID)
+			routedAccount, err := AccountForConversation(legacy, conversation.legacyID)
+			if err != nil {
+				t.Fatalf("AccountForConversation(%q): %v", conversation.legacyID, err)
+			}
+			wantAdopt := owner.AccountID == routedAccount && owner.RemoteConversationID == conversation.legacyID
+
+			const readAtMS = int64(1_910_000_000_000)
+			gotAccount, gotConvID, mirrorErr := MirrorConversation(legacy, v2, conversation.legacyID)
+			cursorErr := MirrorReadCursor(ctx, legacy, v2, conversation.legacyID, readAtMS)
+			if wantAdopt {
+				if mirrorErr != nil {
+					t.Fatalf("MirrorConversation() error = %v, want adoption of %q", mirrorErr, owner.ConversationID)
+				}
+				if gotAccount != owner.AccountID || gotConvID != owner.ConversationID {
+					t.Fatalf("MirrorConversation() = (%q, %q), want (%q, %q)", gotAccount, gotConvID, owner.AccountID, owner.ConversationID)
+				}
+				if cursorErr != nil {
+					t.Fatalf("MirrorReadCursor() error = %v, want cursor advance on %q", cursorErr, owner.ConversationID)
+				}
+				cursorAfter, err := v2.GetReadCursor(device.DeviceID, owner.ConversationID)
+				if err != nil || cursorAfter.LastReadAtMS != readAtMS {
+					t.Fatalf("read cursor = (%+v, %v), want LastReadAtMS=%d", cursorAfter, err, readAtMS)
+				}
+			} else {
+				for name, err := range map[string]error{"MirrorConversation": mirrorErr, "MirrorReadCursor": cursorErr} {
+					if !errors.Is(err, sqlite.ErrConversationIdentityConflict) || !strings.Contains(err.Error(), owner.ConversationID) {
+						t.Fatalf("%s error = %v, want ErrConversationIdentityConflict naming %q", name, err, owner.ConversationID)
+					}
+				}
+				cursorAfter, cursorErrAfter := v2.GetReadCursor(device.DeviceID, owner.ConversationID)
+				if !reflect.DeepEqual(cursorAfter, cursorBefore) || (cursorErrAfter == nil) != (cursorErrBefore == nil) {
+					t.Fatalf("read cursor = (%+v, %v), want unchanged (%+v, %v)", cursorAfter, cursorErrAfter, cursorBefore, cursorErrBefore)
 				}
 			}
 
@@ -241,10 +268,6 @@ func TestMirrorOnMigratedStoreRefusesMigratedConversationWithoutWriting(t *testi
 			if got := mustListDevices(t, v2, conversation.accountID); !reflect.DeepEqual(got, devicesBefore) {
 				t.Fatalf("devices = %+v, want unchanged %+v", got, devicesBefore)
 			}
-			cursorAfter, cursorErrAfter := v2.GetReadCursor(device.DeviceID, owner.ConversationID)
-			if !reflect.DeepEqual(cursorAfter, cursorBefore) || (cursorErrAfter == nil) != (cursorErrBefore == nil) {
-				t.Fatalf("read cursor = (%+v, %v), want unchanged (%+v, %v)", cursorAfter, cursorErrAfter, cursorBefore, cursorErrBefore)
-			}
 		})
 	}
 }
@@ -253,6 +276,7 @@ func TestSubmitTextOnMigratedStoreUsesMirrorWithoutDeviceCollision(t *testing.T)
 	legacy, v2 := openMigratedTestStores(t)
 	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
 		googleAccountID: {TextSend: true},
+		signalAccountID: {TextSend: true},
 	}}
 	deps := Deps{Legacy: legacy, V2: v2, Service: newSubmitTestService(t, v2, registry, nil), Registry: registry}
 
@@ -268,13 +292,42 @@ func TestSubmitTextOnMigratedStoreUsesMirrorWithoutDeviceCollision(t *testing.T)
 		t.Fatalf("submission = %+v, want a queued local message", submission)
 	}
 
-	_, err = SubmitText(context.Background(), deps, TextInput{
+	migratedSub, err := SubmitText(context.Background(), deps, TextInput{
 		ConversationID: "google-migrated",
 		Body:           "sent to a migrated thread",
 		IdempotencyKey: "migrated-thread-send",
 	})
+	if err != nil {
+		t.Fatalf("SubmitText(migrated conversation): %v", err)
+	}
+	wantV2ID := v2keys.DeriveID("conversation", googleAccountID, "google-migrated")
+	repo, err := sqlite.NewMessageRepository(v2, nil)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	queued, err := repo.GetMessage(context.Background(), migratedSub.LocalMessageID)
+	if err != nil || queued.ConversationID != wantV2ID {
+		t.Fatalf("queued message = %+v, %v; want conversation %q", queued, err, wantV2ID)
+	}
+
+	// Spaced Signal ID normalizes differently from its legacy ID, so it keeps 409
+	// and writes no message under the v2 hash ID.
+	spacedOwnerID := v2keys.DeriveID("conversation", signalAccountID, "signal:  +16505550100")
+	beforeSpaced, err := repo.ListMessagesByConversation(context.Background(), spacedOwnerID, 0, "", 50)
+	if err != nil {
+		t.Fatalf("ListMessagesByConversation(spaced): %v", err)
+	}
+	_, err = SubmitText(context.Background(), deps, TextInput{
+		ConversationID: "signal:  +16505550100",
+		Body:           "must still refuse spaced signal",
+		IdempotencyKey: "migrated-spaced-signal-send",
+	})
 	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-		t.Fatalf("SubmitText(migrated conversation) error = %v, want ErrConversationIdentityConflict", err)
+		t.Fatalf("SubmitText(spaced signal) error = %v, want ErrConversationIdentityConflict", err)
+	}
+	afterSpaced, err := repo.ListMessagesByConversation(context.Background(), spacedOwnerID, 0, "", 50)
+	if err != nil || len(afterSpaced) != len(beforeSpaced) {
+		t.Fatalf("spaced signal v2 messages = %d, %v; want unchanged %d", len(afterSpaced), err, len(beforeSpaced))
 	}
 }
 
@@ -318,10 +371,21 @@ func TestMirrorNeverChangesLegacyIDReads(t *testing.T) {
 			if len(before) == 0 {
 				t.Fatalf("legacy ID %q reads no migrated history; the fixture no longer exercises shadowing", conversation.legacyID)
 			}
+			routedAccount, err := AccountForConversation(legacy, conversation.legacyID)
+			if err != nil {
+				t.Fatalf("AccountForConversation(%q): %v", conversation.legacyID, err)
+			}
+			remoteID := v2keys.NormalizeRemoteConversationID(conversation.platform, conversation.legacyID)
+			wantAdopt := conversation.accountID == routedAccount && remoteID == conversation.legacyID
+
 			_, _, mirrorErr := MirrorConversation(legacy, v2, conversation.legacyID)
 			cursorErr := MirrorReadCursor(context.Background(), legacy, v2, conversation.legacyID, 1_910_000_000_000)
 			for name, err := range map[string]error{"MirrorConversation": mirrorErr, "MirrorReadCursor": cursorErr} {
-				if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+				if wantAdopt {
+					if err != nil {
+						t.Fatalf("%s error = %v, want nil (adopted)", name, err)
+					}
+				} else if !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 					t.Fatalf("%s error = %v, want ErrConversationIdentityConflict", name, err)
 				}
 			}
@@ -636,10 +700,11 @@ func TestMirrorConversationKeepsEarlierRawRemoteID(t *testing.T) {
 func TestMirrorConversationRefusalWritesNothing(t *testing.T) {
 	legacy := openLegacyTestStore(t)
 	v2 := openV2TestStore(t)
-	seedLegacyConversation(t, legacy, "google-thread", "sms", false)
-	bridgeKey, displayName := accountBootstrap(googleAccountID)
+	const spaced = "signal:  +16505550199"
+	seedLegacyConversation(t, legacy, spaced, "signal", false)
+	bridgeKey, displayName := accountBootstrap(signalAccountID)
 	account, err := v2.EnsureAccount(sqlite.Account{
-		AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
+		AccountID: signalAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
 		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
 		CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
 	})
@@ -647,8 +712,8 @@ func TestMirrorConversationRefusalWritesNothing(t *testing.T) {
 		t.Fatalf("EnsureAccount(): %v", err)
 	}
 	owner := sqlite.Conversation{
-		ConversationID: v2keys.DeriveID("conversation", googleAccountID, "google-thread"),
-		AccountID:      googleAccountID, RemoteConversationID: "google-thread",
+		ConversationID: v2keys.DeriveID("conversation", signalAccountID, spaced),
+		AccountID:      signalAccountID, RemoteConversationID: "signal:+16505550199",
 		Kind: sqlite.ConversationKindDirect, Title: "ingested", NotificationMode: sqlite.NotificationModeMuted,
 		MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
 	}
@@ -656,19 +721,133 @@ func TestMirrorConversationRefusalWritesNothing(t *testing.T) {
 		t.Fatalf("UpsertConversation(owner): %v", err)
 	}
 
-	_, _, err = MirrorConversation(legacy, v2, "google-thread")
+	_, _, err = MirrorConversation(legacy, v2, spaced)
 	if !errors.Is(err, sqlite.ErrConversationIdentityConflict) || !strings.Contains(err.Error(), owner.ConversationID) {
 		t.Fatalf("MirrorConversation() error = %v, want ErrConversationIdentityConflict naming %q", err, owner.ConversationID)
 	}
-	if devices := mustListDevices(t, v2, googleAccountID); len(devices) != 0 {
+	if devices := mustListDevices(t, v2, signalAccountID); len(devices) != 0 {
 		t.Fatalf("devices = %+v, want none: the refused call bootstrapped a device", devices)
 	}
-	if got := mustGetAccount(t, v2, googleAccountID); !reflect.DeepEqual(got, account) {
+	if got := mustGetAccount(t, v2, signalAccountID); !reflect.DeepEqual(got, account) {
 		t.Fatalf("account = %+v, want unchanged %+v", got, account)
 	}
 	if got, err := v2.GetConversation(owner.ConversationID); err != nil || !reflect.DeepEqual(got, owner) {
 		t.Fatalf("owner = %+v, %v; want unchanged %+v", got, err, owner)
 	}
+}
+
+func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
+	t.Run("multiple candidate owners across placements refuse", func(t *testing.T) {
+		legacy := openLegacyTestStore(t)
+		v2 := openV2TestStore(t)
+		const legacyID = "signal:+15550004444"
+		seedLegacyConversation(t, legacy, legacyID, "signal", false)
+		for _, acct := range []string{signalAccountID, googleAccountID} {
+			bridgeKey, displayName := accountBootstrap(acct)
+			if _, err := v2.EnsureAccount(sqlite.Account{
+				AccountID: acct, BridgeKey: bridgeKey, DisplayName: displayName,
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+			}); err != nil {
+				t.Fatalf("EnsureAccount(%q): %v", acct, err)
+			}
+			if err := v2.UpsertConversation(sqlite.Conversation{
+				ConversationID: v2keys.DeriveID("conversation", acct, legacyID),
+				AccountID:      acct, RemoteConversationID: legacyID,
+				Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+				MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(%q): %v", acct, err)
+			}
+		}
+		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(multiple owners) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
+	t.Run("resolver collision where legacy owns v2 hash id refuses", func(t *testing.T) {
+		legacy := openLegacyTestStore(t)
+		v2 := openV2TestStore(t)
+		const legacyID = "google-thread-collision"
+		v2HashID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		seedLegacyConversation(t, legacy, legacyID, "sms", false)
+		seedLegacyConversation(t, legacy, v2HashID, "sms", false)
+		bridgeKey, displayName := accountBootstrap(googleAccountID)
+		if _, err := v2.EnsureAccount(sqlite.Account{
+			AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("EnsureAccount(): %v", err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: v2HashID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+			MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		if _, _, err := MirrorConversation(legacy, v2, legacyID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(resolver collision) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
+	t.Run("concurrent ingest race adopts qualifying owner and refuses non-qualifying owner", func(t *testing.T) {
+		legacy := openLegacyTestStore(t)
+		v2 := openV2TestStore(t)
+		const adoptID = "google-raced-adopt"
+		seedLegacyConversation(t, legacy, adoptID, "sms", false)
+		bridgeKey, displayName := accountBootstrap(googleAccountID)
+		if _, err := v2.EnsureAccount(sqlite.Account{
+			AccountID: googleAccountID, BridgeKey: bridgeKey, DisplayName: displayName,
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("EnsureAccount(): %v", err)
+		}
+		// Simulate ingest taking the natural key with a derived ID.
+		derived := sqlite.Conversation{
+			ConversationID: v2keys.DeriveID("conversation", googleAccountID, adoptID),
+			AccountID:      googleAccountID, RemoteConversationID: adoptID,
+			Kind: sqlite.ConversationKindDirect, Title: "ingested concurrently",
+			NotificationMode: sqlite.NotificationModeMuted, MetadataJSON: `{"ingested":true}`,
+			CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}
+		if err := v2.UpsertConversation(derived); err != nil {
+			t.Fatalf("UpsertConversation(derived): %v", err)
+		}
+		// Direct UpsertOwnedConversation sees ErrConversationIdentityConflict;
+		// mirrorNaturalKey re-check adopts derived without altering its metadata.
+		if err := v2.UpsertOwnedConversation(sqlite.Conversation{
+			ConversationID: adoptID, AccountID: googleAccountID, RemoteConversationID: adoptID,
+			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+			MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_001, UpdatedAtMS: 1_800_000_001_000,
+		}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("UpsertOwnedConversation precondition error = %v, want ErrConversationIdentityConflict", err)
+		}
+		_, gotID, err := MirrorConversation(legacy, v2, adoptID)
+		if err != nil || gotID != derived.ConversationID {
+			t.Fatalf("MirrorConversation(raced adopt) = (%q, %v), want (%q, nil)", gotID, err, derived.ConversationID)
+		}
+		if got, err := v2.GetConversation(derived.ConversationID); err != nil || !reflect.DeepEqual(got, derived) {
+			t.Fatalf("derived row = %+v, %v; want untouched %+v", got, err, derived)
+		}
+
+		// Non-qualifying concurrent owner (cross-account placement conflict) still refuses.
+		const refuseID = "signal:+15550008888"
+		seedLegacyConversation(t, legacy, refuseID, "signal", false)
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: v2keys.DeriveID("conversation", googleAccountID, refuseID),
+			AccountID:      googleAccountID, RemoteConversationID: refuseID,
+			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+			MetadataJSON: "{}", CreatedAtMS: 1_800_000_000_000, UpdatedAtMS: 1_800_000_000_000,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(cross-account): %v", err)
+		}
+		if _, _, err := MirrorConversation(legacy, v2, refuseID); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("MirrorConversation(cross-account) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
 }
 
 func TestMirrorConversationKeepsExistingAccountMetadata(t *testing.T) {
