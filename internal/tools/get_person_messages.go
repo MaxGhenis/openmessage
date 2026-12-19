@@ -23,8 +23,10 @@ const personNumberLookupLimit = 100
 //     when includeGroups is true, matching existing behavior).
 //  2. Direct (non-group) conversations whose non-self participant matches a
 //     number associated with name in the legacy store (address book, thread
-//     participants, and sender names), filtered through the same route-problem
-//     safety check resolve_contact_routes uses.
+//     participants, and sender names), never matching group chats or thread-ID
+//     only hits. Displaced direct conversations are retained for reads because
+//     they still hold that person's history (unlike send routes, which withhold
+//     them via ConversationRouteProblem).
 //
 // Results are deduplicated by conversation ID and sorted newest first.
 func findPersonConversationsForName(
@@ -54,7 +56,6 @@ func findPersonConversationsForName(
 	}
 
 	if people != nil {
-		problems, _ := reads.(routeProblemReader)
 		for _, number := range routeNumbersForName(people, name, personNumberLookupLimit) {
 			wantNorm := normalizePersonIdentifier(number)
 			if wantNorm == "" {
@@ -78,12 +79,6 @@ func findPersonConversationsForName(
 					}
 					if !directConversationHasOtherParticipant(c, wantNorm) {
 						continue
-					}
-					if problems != nil {
-						problem, probErr := problems.ConversationRouteProblem(c.ConversationID)
-						if probErr != nil || problem != "" {
-							continue
-						}
 					}
 					seen[c.ConversationID] = c
 				}

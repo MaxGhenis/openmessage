@@ -114,7 +114,7 @@ func TestPersonToolsFindNumberTitledV2DirectChatViaLegacyAddressBook(t *testing.
 	if err := a.Store.UpsertContact(&db.Contact{
 		ContactID: "contact-alex",
 		Name:      "Alex Example",
-		Number:    "+15550001111",
+		Number:    "+1 (555) 000-1111",
 	}); err != nil {
 		t.Fatalf("UpsertContact(): %v", err)
 	}
@@ -180,7 +180,8 @@ func TestPersonToolsFindNumberTitledV2DirectChatViaLegacyAddressBook(t *testing.
 		t.Fatalf("ReplaceConversationParticipants(group): %v", err)
 	}
 
-	// Displaced direct chat with Alex's number must be withheld by the route-problem guard.
+	// Displaced direct chat with Alex's number still holds Alex's history and
+	// must be returned by read tools (only sends withhold displaced routes).
 	if err := store.UpsertConversation(sqlite.Conversation{
 		ConversationID: "conv-alex-displaced", AccountID: "wa-account", RemoteConversationID: sqlite.DisplacedRemoteIDPrefix + "old-alex",
 		Kind: sqlite.ConversationKindDirect, Title: "+15550001111", NotificationMode: sqlite.NotificationModeAll,
@@ -288,8 +289,8 @@ func TestPersonToolsFindNumberTitledV2DirectChatViaLegacyAddressBook(t *testing.
 			if strings.Contains(text, "group secret should not match by number") || strings.Contains(text, "Weekend Crew") {
 				t.Fatalf("%s(Alex) leaked group chat via number match: %q", toolName, text)
 			}
-			if strings.Contains(text, "displaced thread message") {
-				t.Fatalf("%s(Alex) included displaced thread: %q", toolName, text)
+			if !strings.Contains(text, "displaced thread message") {
+				t.Fatalf("%s(Alex) dropped displaced thread history: %q", toolName, text)
 			}
 
 			if got := call("Nobody Here"); !strings.Contains(got, "No conversations found") {
