@@ -130,6 +130,7 @@ html, body {
 
 /* ─── Left Rail: Conversation List ─── */
 .sidebar {
+  grid-row: 2;
   background: var(--bg-surface);
   border-right: 1px solid var(--border);
   display: flex;
@@ -954,6 +955,7 @@ html, body {
 
 /* ─── Right Pane: Messages ─── */
 .chat-pane {
+  grid-row: 2;
   display: flex;
   flex-direction: column;
   background: var(--bg-deep);
@@ -5449,6 +5451,7 @@ html[data-theme="light"] .theme-icon-moon {
 
 .share-target-banner {
   grid-column: 1 / -1;
+  grid-row: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -7455,7 +7458,6 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingFileSeq = 0;
   let pendingSharePayload = null; // { id: string, files: File[], text: string, createdAt: number }
   let pendingShareError = '';
-  let shareTargetAttachInFlight = false;
   let composeSendInFlight = false;
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
@@ -18813,7 +18815,7 @@ html[data-theme="light"] .theme-icon-moon {
   function updateShareTargetAttachState() {
     if (!$shareTargetAttach || pendingShareError || !pendingSharePayload) return;
     const blockReason = shareTargetAttachBlockReason(pendingSharePayload, activeConversation);
-    $shareTargetAttach.disabled = shareTargetAttachInFlight || Boolean(blockReason);
+    $shareTargetAttach.disabled = Boolean(blockReason);
     $shareTargetAttach.title = blockReason || 'Attach shared content to this conversation';
   }
 
@@ -18888,22 +18890,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
-  async function restoreShareRecord(record) {
-    if (!record || typeof indexedDB === 'undefined') return;
-    const db = await openShareTargetDB();
-    try {
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(SHARE_TARGET_DB_STORE, 'readwrite');
-        tx.objectStore(SHARE_TARGET_DB_STORE).put(record);
-        tx.oncomplete = () => resolve();
-        tx.onabort = () => reject(tx.error || new Error('restore share target aborted'));
-        tx.onerror = () => reject(tx.error || new Error('restore share target failed'));
-      });
-    } finally {
-      db.close();
-    }
-  }
-
   async function loadAndPruneShareTarget(preferredID = '') {
     if (typeof indexedDB === 'undefined') return { status: 'none' };
     const db = await openShareTargetDB();
@@ -18967,45 +18953,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
-  async function takeSharePayloadByID(shareID) {
-    if (!shareID || typeof indexedDB === 'undefined') return { status: 'missing' };
-    const db = await openShareTargetDB();
-    try {
-      return await new Promise((resolve, reject) => {
-        const tx = db.transaction(SHARE_TARGET_DB_STORE, 'readwrite');
-        const store = tx.objectStore(SHARE_TARGET_DB_STORE);
-        const now = Date.now();
-        let outcome = { status: 'missing' };
-        const req = store.get(shareID);
-        req.onsuccess = () => {
-          const record = req.result;
-          if (!record) {
-            outcome = { status: 'missing' };
-            return;
-          }
-          if (isShareRecordExpired(record, now)) {
-            store.delete(shareID);
-            outcome = { status: 'expired' };
-            return;
-          }
-          const validated = validateShareRecord(record);
-          if (!validated.ok) {
-            store.delete(shareID);
-            outcome = { status: 'invalid', reason: validated.reason };
-            return;
-          }
-          store.delete(shareID);
-          outcome = { status: 'ok', payload: validated.payload, rawRecord: record };
-        };
-        tx.oncomplete = () => resolve(outcome);
-        tx.onabort = () => reject(tx.error || new Error('take share target aborted'));
-        tx.onerror = () => reject(tx.error || new Error('take share target failed'));
-      });
-    } finally {
-      db.close();
-    }
-  }
-
   async function cancelOrDismissShareTarget() {
     if (pendingShareError) {
       pendingShareError = '';
@@ -19026,72 +18973,53 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function attachPendingShareTarget() {
-    if (shareTargetAttachInFlight || !pendingSharePayload) return false;
+    if (!pendingSharePayload) return false;
     const blockReason = shareTargetAttachBlockReason(pendingSharePayload, activeConversation);
     if (blockReason) {
       if (activeConversation) showThreadFeedback(blockReason);
       updateShareTargetAttachState();
       return false;
     }
-    const targetID = pendingSharePayload.id;
-    if (isShareRecordExpired(pendingSharePayload)) {
+    const payload = pendingSharePayload;
+    const targetID = payload.id;
+    if (isShareRecordExpired(payload)) {
       pendingSharePayload = null;
-      await deleteSharePayloadByID(targetID).catch(() => {});
       showShareTargetError('This shared item has expired. Share it again to attach.');
+      if (targetID) {
+        try {
+          await deleteSharePayloadByID(targetID);
+        } catch (err) {
+          console.error('Failed to delete expired share payload:', err);
+        }
+      }
       return false;
     }
-    shareTargetAttachInFlight = true;
-    updateShareTargetAttachState();
-    try {
-      const taken = await takeSharePayloadByID(targetID);
-      if (!taken || taken.status === 'missing') {
-        pendingSharePayload = null;
-        showShareTargetError('Shared item is no longer available.');
-        return false;
-      }
-      if (taken.status === 'expired') {
-        pendingSharePayload = null;
-        showShareTargetError('This shared item has expired. Share it again to attach.');
-        return false;
-      }
-      if (taken.status === 'invalid') {
-        pendingSharePayload = null;
-        showShareTargetError('Could not load shared attachment. The shared item is invalid.');
-        return false;
-      }
-      const postAwaitBlockReason = shareTargetAttachBlockReason(taken.payload, activeConversation);
-      if (postAwaitBlockReason) {
-        await restoreShareRecord(taken.rawRecord).catch(() => {});
-        if (activeConversation) showThreadFeedback(postAwaitBlockReason);
-        updateShareTargetAttachState();
-        return false;
-      }
-      const { files, text } = taken.payload;
-      if (files.length) {
-        addAttachments(files);
-      }
-      if (text) {
-        $composeInput.value = $composeInput.value.trim()
-          ? `${$composeInput.value}\n${text}`
-          : text;
-        rememberActiveComposeText();
-        autoResize();
-      }
-      pendingSharePayload = null;
-      pendingShareError = '';
-      renderShareTargetBanner();
-      if ($composeInput && !$composeInput.disabled) {
-        $composeInput.focus();
-      }
-      return true;
-    } catch (err) {
-      console.error('Failed to attach shared payload:', err);
-      showShareTargetError('Could not load shared attachment.');
-      return false;
-    } finally {
-      shareTargetAttachInFlight = false;
-      updateShareTargetAttachState();
+    const files = Array.isArray(payload.files) ? payload.files : [];
+    const text = typeof payload.text === 'string' ? payload.text : '';
+    if (files.length) {
+      addAttachments(files);
     }
+    if (text) {
+      $composeInput.value = $composeInput.value.trim()
+        ? `${$composeInput.value}\n${text}`
+        : text;
+      rememberActiveComposeText();
+      autoResize();
+    }
+    pendingSharePayload = null;
+    pendingShareError = '';
+    renderShareTargetBanner();
+    if ($composeInput && !$composeInput.disabled) {
+      $composeInput.focus();
+    }
+    if (targetID) {
+      try {
+        await deleteSharePayloadByID(targetID);
+      } catch (err) {
+        console.error('Failed to delete attached share payload:', err);
+      }
+    }
+    return true;
   }
 
   async function loadInitialShareTarget() {

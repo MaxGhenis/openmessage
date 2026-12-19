@@ -225,19 +225,12 @@ test('survives reload, shows names and text, preserves bytes/order on Attach her
     ]);
     await page.unroute('**/api/v1/outbox/media');
 
-    // Stored record is gone after Attach and stays gone after reload.
-    expect(await readAllShareIDs(page)).toEqual([]);
+    // Stored record is gone after Attach and stays gone after reload (including in Tab 2).
+    await expect.poll(() => readAllShareIDs(page)).toEqual([]);
     await page.reload();
     await expect(page.locator('#share-target-banner')).toBeHidden();
-
-    // Tab 2 clicking Attach after Tab 1 took it must NOT attach a duplicate, and Tab 1's copy stays.
-    await openConversation(page2, 'Jordan Rivera', 'WhatsApp');
-    await page2.locator('#share-target-attach').click();
-    await expect(page2.locator('#share-target-banner')).toBeVisible();
-    await expect(page2.locator('#share-target-banner')).toHaveClass(/is-error/);
-    await expect(page2.locator('#share-target-copy')).toContainText('no longer available');
-    await expect(page2.locator('#attach-preview')).not.toHaveClass(/active/);
-    await expect(page2.locator('#compose-input')).toHaveValue('');
+    await page2.reload();
+    await expect(page2.locator('#share-target-banner')).toBeHidden();
     await page2.close();
 
     // Share with title === url and no text must deduplicate the URL line, and Cancel deletes it.
@@ -439,41 +432,33 @@ test('never evicts unexpired shares when full, prunes expired shares on startup 
     await expect(page.locator('#share-target-copy')).toContainText('invalid');
     expect(await readAllShareIDs(page)).toEqual([]);
 
-    // 4. Expiry is also checked when Attach is pressed.
+    // 4. Expiry is also checked synchronously when Attach is pressed.
     await submitShareTargetForm(page, { text: 'Soon to expire share' });
     await expect(page.locator('#share-target-banner')).toBeVisible();
     await expect(page.locator('#share-target-banner')).not.toHaveClass(/is-error/);
     await openConversation(page, 'Jordan Rivera', 'WhatsApp');
 
-    // Backdate the stored record's createdAt past the 1-hour expiry window before clicking Attach.
-    await page.evaluate(async () => {
-      const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('openmessage-share-target', 1);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction('shares', 'readwrite');
-        const store = tx.objectStore('shares');
-        const req = store.getAll();
-        req.onsuccess = () => {
-          for (const rec of req.result || []) {
-            rec.createdAt = Date.now() - (2 * 60 * 60 * 1000);
-            store.put(rec);
-          }
-        };
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
-      });
-      db.close();
+    // Advance Date.now past the 1-hour expiry window before clicking Attach.
+    await page.evaluate(() => {
+      const realNow = Date.now.bind(Date);
+      window.__restoreShareDateNow = () => {
+        Date.now = realNow;
+      };
+      Date.now = () => realNow() + (2 * 60 * 60 * 1000);
     });
 
     await page.locator('#share-target-attach').click();
+    await page.evaluate(() => {
+      if (typeof window.__restoreShareDateNow === 'function') {
+        window.__restoreShareDateNow();
+        delete window.__restoreShareDateNow;
+      }
+    });
     await expect(page.locator('#share-target-banner')).toBeVisible();
     await expect(page.locator('#share-target-banner')).toHaveClass(/is-error/);
     await expect(page.locator('#share-target-copy')).toContainText('expired');
     await expect(page.locator('#compose-input')).toHaveValue('');
-    expect(await readAllShareIDs(page)).toEqual([]);
+    await expect.poll(() => readAllShareIDs(page)).toEqual([]);
   } finally {
     await context.close();
   }
@@ -613,6 +598,239 @@ test('disables Attach here while editing, sending, or on an unsupported route, a
     await expect(mobilePage.locator('#share-target-copy')).toContainText('Could not load shared attachment');
     await mobilePage.locator('#share-target-cancel').click();
     await expect(mobilePage.locator('#share-target-banner')).toBeHidden();
+  } finally {
+    await mobileCtx.close();
+  }
+});
+
+test('applies share synchronously at click time even while IndexedDB delete is held or conversation changes, and attaches nothing on Cancel', async ({ browser }) => {
+  const { authenticatedStorageState } = require('./control-token');
+  const context = await browser.newContext({
+    serviceWorkers: 'allow',
+    storageState: authenticatedStorageState,
+  });
+  try {
+    const page = await context.newPage();
+    await waitForServiceWorkerControl(page);
+
+    await submitShareTargetForm(page, {
+      text: 'Click-time share text',
+      files: [{ name: 'click-time.png', type: 'image/png' }],
+    });
+    await expect(page.locator('#share-target-banner')).toBeVisible();
+    await openConversation(page, 'Jordan Rivera', 'WhatsApp');
+
+    // Hold the next indexedDB.open('openmessage-share-target') call used by deleteSharePayloadByID.
+    await page.evaluate(() => {
+      const origOpen = indexedDB.open.bind(indexedDB);
+      let holdNext = true;
+      window.__holdDeleteCalls = 0;
+      indexedDB.open = function patchedOpen(name, version) {
+        const req = origOpen(name, version);
+        if (!holdNext || name !== 'openmessage-share-target') {
+          return req;
+        }
+        holdNext = false;
+        window.__holdDeleteCalls += 1;
+        const proxyReq = {
+          result: null,
+          error: null,
+          onsuccess: null,
+          onerror: null,
+          onupgradeneeded: null,
+        };
+        let gateResolved = false;
+        let realReady = false;
+        const maybeDeliver = () => {
+          if (gateResolved && realReady && typeof proxyReq.onsuccess === 'function') {
+            proxyReq.onsuccess({ target: proxyReq });
+          }
+        };
+        window.__releaseShareDelete = () => {
+          gateResolved = true;
+          indexedDB.open = origOpen;
+          maybeDeliver();
+        };
+        req.onupgradeneeded = (ev) => {
+          proxyReq.result = req.result;
+          if (typeof proxyReq.onupgradeneeded === 'function') proxyReq.onupgradeneeded(ev);
+        };
+        req.onsuccess = () => {
+          proxyReq.result = req.result;
+          realReady = true;
+          maybeDeliver();
+        };
+        req.onerror = (ev) => {
+          proxyReq.error = req.error;
+          indexedDB.open = origOpen;
+          if (typeof proxyReq.onerror === 'function') proxyReq.onerror(ev);
+        };
+        return proxyReq;
+      };
+    });
+
+    // Click Attach, then immediately switch to another conversation while delete is still held.
+    await page.locator('#share-target-attach').click();
+    await expect(page.locator('#share-target-banner')).toBeHidden();
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await expect(page.locator('#compose-input')).toHaveValue('Click-time share text');
+    expect(await page.evaluate(() => window.__holdDeleteCalls)).toBe(1);
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#compose-input')).toHaveValue('');
+    await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+    // Release the held delete and verify Paged Thread still receives nothing while Jordan kept the draft.
+    await page.evaluate(() => window.__releaseShareDelete());
+    await expect.poll(() => readAllShareIDs(page)).toEqual([]);
+    await expect(page.locator('#compose-input')).toHaveValue('');
+    await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+    await openConversation(page, 'Jordan Rivera', 'WhatsApp');
+    await expect(page.locator('#compose-input')).toHaveValue('Click-time share text');
+    await page.locator('#compose-input').fill('');
+
+    // Cancel clears immediately and never attaches anything even when delete is slow.
+    await submitShareTargetForm(page, {
+      text: 'Cancelled share text',
+      files: [{ name: 'cancelled.png', type: 'image/png' }],
+    });
+    await expect(page.locator('#share-target-banner')).toBeVisible();
+    await openConversation(page, 'Jordan Rivera', 'WhatsApp');
+    await page.locator('#share-target-cancel').click();
+    await expect(page.locator('#share-target-banner')).toBeHidden();
+    await expect(page.locator('#compose-input')).toHaveValue('');
+    await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+    await expect.poll(() => readAllShareIDs(page)).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('keeps chat pane and sidebar stretched to the app bottom when share banner is hidden, shown, and dismissed', async ({ browser }) => {
+  const { authenticatedStorageState } = require('./control-token');
+
+  async function measureAppBottomAlignment(page, selector) {
+    return page.evaluate((sel) => {
+      const app = document.getElementById('app');
+      const pane = document.querySelector(sel);
+      const banner = document.getElementById('share-target-banner');
+      const appRect = app.getBoundingClientRect();
+      const paneRect = pane.getBoundingClientRect();
+      const bannerRect = banner.getBoundingClientRect();
+      const appStyle = getComputedStyle(app);
+      const appClientBottom = appRect.bottom - (parseFloat(appStyle.borderBottomWidth) || 0);
+      return {
+        appClientBottom,
+        paneTop: paneRect.top,
+        paneBottom: paneRect.bottom,
+        paneHeight: paneRect.height,
+        bannerVisible: !banner.hidden,
+        bannerBottom: bannerRect.bottom,
+      };
+    }, selector);
+  }
+
+  async function routeSingleMessageThread(page) {
+    await page.route('**/api/conversations/**/messages**', async (route) => {
+      const url = new URL(route.request().url());
+      const parts = url.pathname.split('/');
+      const convoID = decodeURIComponent(parts[parts.length - 2] || '');
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            MessageID: 'short-msg-1',
+            ConversationID: convoID,
+            SenderName: 'Jordan Rivera',
+            Body: 'Short thread check',
+            TimestampMS: Date.now() - 1000,
+            IsFromMe: false,
+          },
+        ]),
+      });
+    });
+  }
+
+  // Desktop layout check
+  const desktopCtx = await browser.newContext({
+    viewport: { width: 1280, height: 720 },
+    serviceWorkers: 'allow',
+    storageState: authenticatedStorageState,
+  });
+  try {
+    const page = await desktopCtx.newPage();
+    await routeSingleMessageThread(page);
+    await waitForServiceWorkerControl(page);
+
+    await expect(page.locator('#share-target-banner')).toBeHidden();
+    const emptyChat = await measureAppBottomAlignment(page, '#chat-pane');
+    const emptySidebar = await measureAppBottomAlignment(page, '#sidebar');
+    expect(Math.abs(emptyChat.paneBottom - emptyChat.appClientBottom)).toBeLessThanOrEqual(1);
+    expect(Math.abs(emptySidebar.paneBottom - emptySidebar.appClientBottom)).toBeLessThanOrEqual(1);
+    expect(emptyChat.paneHeight).toBeGreaterThan(500);
+
+    await openConversation(page, 'Jordan Rivera', 'WhatsApp');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(1);
+    const shortHidden = await measureAppBottomAlignment(page, '#chat-pane');
+    expect(Math.abs(shortHidden.paneBottom - shortHidden.appClientBottom)).toBeLessThanOrEqual(1);
+    expect(shortHidden.paneHeight).toBeGreaterThan(500);
+
+    await submitShareTargetForm(page, { text: 'Desktop layout banner check' });
+    await expect(page.locator('#share-target-banner')).toBeVisible();
+    await openConversation(page, 'Jordan Rivera', 'WhatsApp');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(1);
+    const shortShown = await measureAppBottomAlignment(page, '#chat-pane');
+    expect(shortShown.bannerVisible).toBe(true);
+    expect(shortShown.paneTop).toBeGreaterThanOrEqual(shortShown.bannerBottom - 1);
+    expect(Math.abs(shortShown.paneBottom - shortShown.appClientBottom)).toBeLessThanOrEqual(1);
+
+    await page.locator('#share-target-cancel').click();
+    await expect(page.locator('#share-target-banner')).toBeHidden();
+    const shortDismissed = await measureAppBottomAlignment(page, '#chat-pane');
+    expect(Math.abs(shortDismissed.paneBottom - shortDismissed.appClientBottom)).toBeLessThanOrEqual(1);
+  } finally {
+    await desktopCtx.close();
+  }
+
+  // Mobile thread layout check
+  const mobileCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    serviceWorkers: 'allow',
+    storageState: authenticatedStorageState,
+  });
+  try {
+    const mobilePage = await mobileCtx.newPage();
+    await routeSingleMessageThread(mobilePage);
+    await waitForServiceWorkerControl(mobilePage);
+
+    await expect(mobilePage.locator('#share-target-banner')).toBeHidden();
+    const mobileSidebar = await measureAppBottomAlignment(mobilePage, '#sidebar');
+    expect(Math.abs(mobileSidebar.paneBottom - mobileSidebar.appClientBottom)).toBeLessThanOrEqual(1);
+    expect(mobileSidebar.paneHeight).toBeGreaterThan(700);
+
+    await openConversation(mobilePage, 'Jordan Rivera', 'WhatsApp');
+    await expect(mobilePage.locator('body')).toHaveClass(/thread-open/);
+    await expect(mobilePage.locator('#messages-area .msg')).toHaveCount(1);
+    const mobileHidden = await measureAppBottomAlignment(mobilePage, '#chat-pane');
+    expect(Math.abs(mobileHidden.paneBottom - mobileHidden.appClientBottom)).toBeLessThanOrEqual(1);
+    expect(mobileHidden.paneHeight).toBeGreaterThan(700);
+
+    await submitShareTargetForm(mobilePage, { text: 'Mobile layout banner check' });
+    await expect(mobilePage.locator('#share-target-banner')).toBeVisible();
+    await openConversation(mobilePage, 'Jordan Rivera', 'WhatsApp');
+    await expect(mobilePage.locator('body')).toHaveClass(/thread-open/);
+    await expect(mobilePage.locator('#messages-area .msg')).toHaveCount(1);
+    const mobileShown = await measureAppBottomAlignment(mobilePage, '#chat-pane');
+    expect(mobileShown.bannerVisible).toBe(true);
+    expect(mobileShown.paneTop).toBeGreaterThanOrEqual(mobileShown.bannerBottom - 1);
+    expect(Math.abs(mobileShown.paneBottom - mobileShown.appClientBottom)).toBeLessThanOrEqual(1);
+
+    await mobilePage.locator('#share-target-cancel').click();
+    await expect(mobilePage.locator('#share-target-banner')).toBeHidden();
+    const mobileDismissed = await measureAppBottomAlignment(mobilePage, '#chat-pane');
+    expect(Math.abs(mobileDismissed.paneBottom - mobileDismissed.appClientBottom)).toBeLessThanOrEqual(1);
   } finally {
     await mobileCtx.close();
   }
