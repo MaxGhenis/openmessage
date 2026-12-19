@@ -45,6 +45,7 @@ type undecryptableBackfillState struct {
 type undecryptableBackfillAttempt struct {
 	Attempts        int
 	MissedCount     int
+	AnchorTS        int64
 	CoveredIDs      []string
 	UncappedCovered int
 }
@@ -59,14 +60,28 @@ func (s *undecryptableBackfillState) clone() *undecryptableBackfillState {
 		for id, ts := range s.Missed {
 			cp.Missed[id] = ts
 		}
+	} else {
+		cp.Missed = nil
 	}
 	return &cp
 }
 
 func (s *undecryptableBackfillState) recomputeTimestamps() {
+	prevEarliest := s.EarliestTSMS
+	prevLatest := s.LatestTSMS
+	if prevLatest == 0 {
+		prevLatest = prevEarliest
+	}
+	hasUntracked := s.MissedCount > len(s.Missed)
+
 	if len(s.Missed) == 0 {
-		s.EarliestTSMS = 0
-		s.LatestTSMS = 0
+		if hasUntracked {
+			s.EarliestTSMS = prevEarliest
+			s.LatestTSMS = prevLatest
+		} else {
+			s.EarliestTSMS = 0
+			s.LatestTSMS = 0
+		}
 		return
 	}
 	var earliest, latest int64
@@ -79,6 +94,14 @@ func (s *undecryptableBackfillState) recomputeTimestamps() {
 		}
 		if ts > latest {
 			latest = ts
+		}
+	}
+	if hasUntracked {
+		if prevEarliest > 0 && (earliest == 0 || prevEarliest < earliest) {
+			earliest = prevEarliest
+		}
+		if prevLatest > latest {
+			latest = prevLatest
 		}
 	}
 	s.EarliestTSMS = earliest
@@ -104,17 +127,21 @@ func (s *undecryptableBackfillState) evictOldestMissed() {
 	}
 }
 
-func (s *undecryptableBackfillState) selectCoveredMisses(anchorTS int64, count int) ([]string, int) {
-	if count <= 0 {
-		return nil, 0
-	}
+// selectCoveredMisses identifies all pending misses covered by a single capped
+// backfill request anchored at anchorTS. WhatsApp's HistorySyncOnDemandRequest
+// only accepts a live message anchor and returns up to undecryptableBackfillMaxCount
+// (50) messages immediately preceding it, so a subsequent live-message anchor
+// cannot reach misses older than that 50-message backward window. Misses strictly
+// older than anchorTS (or with unknown timestamp 0) and any untracked/evicted
+// misses are therefore marked covered by this anchor attempt.
+func (s *undecryptableBackfillState) selectCoveredMisses(anchorTS int64) ([]string, int) {
 	type missedItem struct {
 		id string
 		ts int64
 	}
 	items := make([]missedItem, 0, len(s.Missed))
 	for id, ts := range s.Missed {
-		if ts == 0 || ts <= anchorTS {
+		if ts == 0 || ts < anchorTS {
 			items = append(items, missedItem{id: id, ts: ts})
 		}
 	}
@@ -124,19 +151,13 @@ func (s *undecryptableBackfillState) selectCoveredMisses(anchorTS int64, count i
 		}
 		return items[i].id > items[j].id
 	})
-	if len(items) > count {
-		items = items[:count]
-	}
 	coveredIDs := make([]string, len(items))
 	for i, item := range items {
 		coveredIDs[i] = item.id
 	}
 	uncapped := 0
-	if extra := s.MissedCount - len(s.Missed); extra > 0 && len(coveredIDs) < count {
-		uncapped = count - len(coveredIDs)
-		if uncapped > extra {
-			uncapped = extra
-		}
+	if extra := s.MissedCount - len(s.Missed); extra > 0 {
+		uncapped = extra
 	}
 	return coveredIDs, uncapped
 }
@@ -251,10 +272,10 @@ func (b *Bridge) loadUndecryptableBackfillState() error {
 					Msg("Failed to decode persisted WhatsApp undecryptable missed IDs")
 			} else if len(decoded) > 0 {
 				st.Missed = decoded
-				st.recomputeTimestamps()
 				if st.MissedCount < len(st.Missed) {
 					st.MissedCount = len(st.Missed)
 				}
+				st.recomputeTimestamps()
 			}
 		}
 		if st.LatestTSMS == 0 && st.EarliestTSMS > 0 {
@@ -392,6 +413,10 @@ func isBackfillableWhatsAppChat(chatJID watypes.JID) bool {
 }
 
 func (b *Bridge) handleUndecryptableMessage(evt *waevents.UndecryptableMessage) {
+	b.handleUndecryptableMessageWithSource(nil, evt)
+}
+
+func (b *Bridge) handleUndecryptableMessageWithSource(source *whatsmeow.Client, evt *waevents.UndecryptableMessage) {
 	if evt == nil {
 		return
 	}
@@ -417,6 +442,10 @@ func (b *Bridge) handleUndecryptableMessage(evt *waevents.UndecryptableMessage) 
 	changed := false
 
 	b.mu.Lock()
+	if b.closed || (source != nil && b.client != source) {
+		b.mu.Unlock()
+		return
+	}
 	if b.pendingUndecryptableBackfill == nil {
 		b.pendingUndecryptableBackfill = map[string]*undecryptableBackfillState{}
 	}
@@ -556,7 +585,7 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 		if targetTS == 0 {
 			targetTS = st.EarliestTSMS
 		}
-		anchorAfterMisses := targetTS == 0 || (anchorTS >= targetTS && (!wasMissed || anchorTS > targetTS))
+		anchorAfterMisses := targetTS == 0 || anchorTS > targetTS
 		if anchorAfterMisses {
 			if st.Attempts >= undecryptableBackfillMaxAttempts {
 				delete(b.pendingUndecryptableBackfill, matchedKey)
@@ -571,10 +600,11 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 					st.LastAttemptMS = nowMS
 					st.Attempts++
 					count = st.requestCount()
-					coveredIDs, uncapped := st.selectCoveredMisses(anchorTS, count)
+					coveredIDs, uncapped := st.selectCoveredMisses(anchorTS)
 					attempt = undecryptableBackfillAttempt{
 						Attempts:        st.Attempts,
 						MissedCount:     st.MissedCount,
+						AnchorTS:        anchorTS,
 						CoveredIDs:      coveredIDs,
 						UncappedCovered: uncapped,
 					}
@@ -660,32 +690,39 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 	}()
 }
 
+func (s *undecryptableBackfillState) removeAttemptedMisses(attempt undecryptableBackfillAttempt) {
+	removed := 0
+	for _, id := range attempt.CoveredIDs {
+		if ts, ok := s.Missed[id]; ok {
+			if attempt.AnchorTS > 0 && ts >= attempt.AnchorTS {
+				continue
+			}
+			delete(s.Missed, id)
+			removed++
+		}
+	}
+	totalRemoved := removed + attempt.UncappedCovered
+	if totalRemoved > 0 {
+		if s.MissedCount >= totalRemoved {
+			s.MissedCount -= totalRemoved
+		} else {
+			s.MissedCount = 0
+		}
+	}
+	if s.MissedCount < len(s.Missed) {
+		s.MissedCount = len(s.Missed)
+	}
+	s.recomputeTimestamps()
+}
+
 func (b *Bridge) releaseUndecryptableBackfill(chatKey string, succeeded bool, attempt undecryptableBackfillAttempt) {
 	changed := false
 	b.mu.Lock()
 	st := b.pendingUndecryptableBackfill[chatKey]
 	if st != nil {
 		st.InFlight = false
-		if succeeded {
-			removed := 0
-			for _, id := range attempt.CoveredIDs {
-				if _, ok := st.Missed[id]; ok {
-					delete(st.Missed, id)
-					removed++
-				}
-			}
-			totalRemoved := removed + attempt.UncappedCovered
-			if totalRemoved > 0 {
-				if st.MissedCount >= totalRemoved {
-					st.MissedCount -= totalRemoved
-				} else {
-					st.MissedCount = 0
-				}
-			}
-			if st.MissedCount < len(st.Missed) {
-				st.MissedCount = len(st.Missed)
-			}
-			st.recomputeTimestamps()
+		if succeeded || st.Attempts >= undecryptableBackfillMaxAttempts {
+			st.removeAttemptedMisses(attempt)
 			if st.MissedCount <= 0 && len(st.Missed) == 0 {
 				delete(b.pendingUndecryptableBackfill, chatKey)
 			} else {
@@ -693,10 +730,10 @@ func (b *Bridge) releaseUndecryptableBackfill(chatKey string, succeeded bool, at
 				st.LastAttemptMS = 0
 			}
 			changed = true
-		} else if st.Attempts >= undecryptableBackfillMaxAttempts {
-			delete(b.pendingUndecryptableBackfill, chatKey)
-			changed = true
 		} else {
+			if st.MissedCount <= 0 && len(st.Missed) == 0 {
+				delete(b.pendingUndecryptableBackfill, chatKey)
+			}
 			changed = true
 		}
 	}

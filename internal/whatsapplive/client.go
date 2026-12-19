@@ -3016,7 +3016,7 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 	case *waevents.Message:
 		return b.handleMessageWithSource(source, evt)
 	case *waevents.UndecryptableMessage:
-		b.handleUndecryptableMessage(evt)
+		b.handleUndecryptableMessageWithSource(source, evt)
 	case *waevents.Receipt:
 		b.handleReceipt(evt)
 	case *waevents.ChatPresence:
@@ -3188,13 +3188,18 @@ func (b *Bridge) handleMessageWithSource(source *whatsmeow.Client, evt *waevents
 			Str("msg_id", string(evt.Info.ID)).
 			Msg("WhatsApp message not committed to ingress; leaving it for redelivery")
 	}
+	var legacyErr error
 	now := time.Now()
 	if b.legacyTakesDelivery(dedupeKey, committed, now) {
-		if err := b.handleLegacyMessageRecovering(evt, chatJID); err == nil && !committed {
+		legacyErr = b.handleLegacyMessageRecovering(evt, chatJID)
+		if legacyErr == nil && !committed {
 			b.legacyTook(dedupeKey, now)
 		}
 	}
-	if committed {
+	b.mu.RLock()
+	ingressOwned := b.ingressOwned
+	b.mu.RUnlock()
+	if committed && ((ingressOwned && dedupeKey != "") || legacyErr == nil) {
 		b.maybeTriggerUndecryptableBackfill(source, chatJID, evt)
 	}
 	return committed
