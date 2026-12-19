@@ -393,6 +393,69 @@ func TestGoogleReusedMessageIDKeepsAliasAndSendOrder(t *testing.T) {
 	}
 }
 
+func TestGoogleSavedReplayReportedBeforeRetirementGuards(t *testing.T) {
+	t.Run("retired watermark tagged outgoing replay returns SavedReplay", func(t *testing.T) {
+		store := newTestStore(t)
+		old, incoming := reusedGoogleMessages()
+		old.IsFromMe = true
+		old.Status = "OUTGOING_DELIVERED"
+
+		if _, err := store.ReserveGoogleTmpAlias("wire-saved-replay", "tmp_saved_replay", old.ConversationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&old, "wire-saved-replay", true); err != nil {
+			t.Fatal(err)
+		}
+		// Newer incoming message reuses 700, saving old and retiring wire-saved-replay's watermark.
+		if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+			t.Fatal(err)
+		}
+		res, err := store.StoreGoogleMessageAndReconcile(&old, "wire-saved-replay", true)
+		if err != nil {
+			t.Fatalf("tagged replay of displaced outgoing message: %v", err)
+		}
+		if !res.SavedReplay {
+			t.Fatal("retired-watermark tagged replay did not report SavedReplay=true")
+		}
+	})
+
+	t.Run("older incoming saved replay against newer exact outgoing owner returns SavedReplay", func(t *testing.T) {
+		store := newTestStore(t)
+		old, incoming := reusedGoogleMessages()
+		if err := store.UpsertMessage(&old); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+			t.Fatal(err)
+		}
+		// Replace 700 with a newer outgoing message owned by an exact alias.
+		newerOutgoing := Message{
+			MessageID:      "700",
+			ConversationID: "5200",
+			Body:           "newer outgoing",
+			TimestampMS:    incoming.TimestampMS + 10_000,
+			IsFromMe:       true,
+			Status:         "OUTGOING_DELIVERED",
+			SourcePlatform: "sms",
+		}
+		if _, err := store.ReserveGoogleTmpAlias("wire-newer", "tmp_newer", newerOutgoing.ConversationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&newerOutgoing, "wire-newer", true); err != nil {
+			t.Fatal(err)
+		}
+		// Replaying saved old incoming 700 must still report SavedReplay=true rather
+		// than exiting silently with SavedReplay=false at the older-backfill guard.
+		res, err := store.StoreGoogleMessageAndReconcile(&old, "", true)
+		if err != nil {
+			t.Fatalf("incoming saved replay: %v", err)
+		}
+		if !res.SavedReplay {
+			t.Fatal("incoming saved replay against newer exact owner did not report SavedReplay=true")
+		}
+	})
+}
+
 func TestMessageUpdatesKeepOneRow(t *testing.T) {
 	for _, tc := range []struct {
 		name, platform, thread, body, want string

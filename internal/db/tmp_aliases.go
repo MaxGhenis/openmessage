@@ -1445,6 +1445,15 @@ func loadMessageWithSeqTx(tx *sql.Tx, messageID string) (*Message, int64, error)
 
 func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmpID string, advanceRecency bool) (*GoogleReconcileResult, error) {
 	res := &GoogleReconcileResult{}
+	if googleTextForSavedID(m) {
+		_, _, saved, err := storedMessageBodyAndRowIDTx(tx, savedMessageID(m))
+		if err != nil {
+			return nil, err
+		}
+		if saved {
+			return &GoogleReconcileResult{SavedReplay: true}, nil
+		}
+	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	isCanonicalID := m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_")
 	checkReconcile := m.IsFromMe && isCanonicalID

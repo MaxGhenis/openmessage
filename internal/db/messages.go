@@ -159,11 +159,11 @@ func (s *Store) saveReusedGoogleMessageTx(tx *sql.Tx, m *Message) error {
 			return false, nil
 		}
 		_, err := tx.Exec(`
-			INSERT INTO messages (`+messageColumns+`, signal_edit_times, signal_reaction_server_ts)
+			INSERT INTO messages (`+messageColumns+`, thumbnail_media_id, signal_edit_times, signal_reaction_server_ts)
 			SELECT ?, conversation_id, sender_name, sender_number, body, timestamp_ms, status,
 				is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id,
 				source_platform, ?, transcript, transcribed_at, transcript_model, edited, replaced_by,
-				signal_edit_times, signal_reaction_server_ts
+				thumbnail_media_id, signal_edit_times, signal_reaction_server_ts
 			FROM messages WHERE message_id = ?`, id, id, m.MessageID)
 		return true, err
 	})

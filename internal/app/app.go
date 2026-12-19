@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -148,6 +149,7 @@ type App struct {
 	OnConversationsChange  func()
 	OnIncomingMessage      func(*db.Message)
 	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnGoogleConversation   func(any, *gmproto.Conversation)
 	OnMessagesChange       func(string)
 	OnStatusChange         func(bool)
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
@@ -638,6 +640,7 @@ func (a *App) newGoogleEventHandler(cli *client.Client) *client.EventHandler {
 			a.emitMessagesChange(conversationID)
 		},
 		OnTypingChange:           a.OnTypingChange,
+		OnGoogleConversation:     a.OnGoogleConversation,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
@@ -687,7 +690,8 @@ func (a *App) LoadAndConnect() error {
 		return fmt.Errorf("create client: %w", err)
 	}
 	a.setClient(cli)
-	a.EventHandler = a.newGoogleEventHandler(cli)
+	handler := a.newGoogleEventHandler(cli)
+	a.EventHandler = handler
 	// Wrap the handler so a panic on a malformed event can't kill libgm's
 	// single long-poll goroutine (it has no recover() of its own). A dead
 	// goroutine would freeze SMS while Connected stayed true — the zombie. On
@@ -705,7 +709,7 @@ func (a *App) LoadAndConnect() error {
 				a.emitStatusChange(false)
 			}
 		}()
-		a.EventHandler.Handle(evt)
+		handler.Handle(evt)
 	})
 
 	if err := cli.GM.Connect(context.Background()); err != nil {
