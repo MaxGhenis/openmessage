@@ -396,150 +396,203 @@ func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *t
 		}
 	})
 
-	t.Run("dispatcher marks uncertain and never resends delivered image", func(t *testing.T) {
-		ctx := context.Background()
-		clock := &reactionDispatchClock{now: time.UnixMilli(1_900_000_000_000)}
-		store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
-		if err != nil {
-			t.Fatalf("sqlite.Open(): %v", err)
-		}
-		t.Cleanup(func() { _ = store.Close() })
-		blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
-		if err != nil {
-			t.Fatalf("blob.New(): %v", err)
-		}
-		nowMS := clock.Now().UnixMilli()
-		if err := store.UpsertAccount(sqlite.Account{
-			AccountID: reactionDispatchAccountID, BridgeKey: "google", DisplayName: "Google Messages",
-			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
-			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
-		}); err != nil {
-			t.Fatalf("UpsertAccount(): %v", err)
-		}
-		convID := v2keys.DeriveID("conversation", reactionDispatchAccountID, "remote-conversation")
-		if err := store.UpsertConversation(sqlite.Conversation{
-			ConversationID: convID, AccountID: reactionDispatchAccountID,
-			RemoteConversationID: "remote-conversation", Kind: sqlite.ConversationKindGroup, Title: "Vic + Carol",
-			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
-			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
-		}); err != nil {
-			t.Fatalf("UpsertConversation(): %v", err)
-		}
-		addIdentity := func(number string, isSelf bool) string {
-			id := v2keys.DeriveID("identity", reactionDispatchAccountID, "e164\x1f"+number)
-			if err := store.UpsertIdentity(sqlite.Identity{
-				IdentityID: id, AccountID: reactionDispatchAccountID, Kind: "e164", CanonicalValue: number,
-				RawValue: number, IsSelf: isSelf, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	for _, bridgeKey := range []string{"google_messages", "google"} {
+		t.Run("dispatcher marks uncertain and never resends delivered image/"+bridgeKey, func(t *testing.T) {
+			ctx := context.Background()
+			clock := &reactionDispatchClock{now: time.UnixMilli(1_900_000_000_000)}
+			store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+			if err != nil {
+				t.Fatalf("sqlite.Open(): %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+			if err != nil {
+				t.Fatalf("blob.New(): %v", err)
+			}
+			nowMS := clock.Now().UnixMilli()
+			if err := store.UpsertAccount(sqlite.Account{
+				AccountID: reactionDispatchAccountID, BridgeKey: bridgeKey, DisplayName: "Google Messages",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
 			}); err != nil {
-				t.Fatalf("UpsertIdentity(%s): %v", number, err)
+				t.Fatalf("UpsertAccount(): %v", err)
 			}
-			return id
-		}
-		selfID := addIdentity(targetSelf, true)
-		vicID := addIdentity(targetVic, false)
-		carolID := addIdentity(targetCarol, false)
-		if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
-			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
-			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: vicID, Role: sqlite.ParticipantRoleMember, IsActive: true},
-			{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, IsActive: true},
-		}); err != nil {
-			t.Fatalf("ReplaceConversationParticipants(): %v", err)
-		}
+			convID := v2keys.DeriveID("conversation", reactionDispatchAccountID, "remote-conversation")
+			if err := store.UpsertConversation(sqlite.Conversation{
+				ConversationID: convID, AccountID: reactionDispatchAccountID,
+				RemoteConversationID: "remote-conversation", Kind: sqlite.ConversationKindGroup, Title: "Vic + Carol",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(): %v", err)
+			}
+			addIdentity := func(number string, isSelf bool) string {
+				id := v2keys.DeriveID("identity", reactionDispatchAccountID, "e164\x1f"+number)
+				if err := store.UpsertIdentity(sqlite.Identity{
+					IdentityID: id, AccountID: reactionDispatchAccountID, Kind: "e164", CanonicalValue: number,
+					RawValue: number, IsSelf: isSelf, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+				}); err != nil {
+					t.Fatalf("UpsertIdentity(%s): %v", number, err)
+				}
+				return id
+			}
+			selfID := addIdentity(targetSelf, true)
+			vicID := addIdentity(targetVic, false)
+			carolID := addIdentity(targetCarol, false)
+			if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+				{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+				{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: vicID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+				{AccountID: reactionDispatchAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+			}); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(): %v", err)
+			}
 
-		fake := &fakeMediaSendClient{
-			uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
-			conversationResult: phoneThread(true, targetVic, targetCarol),
-			sendResults: []*gmproto.SendMessageResponse{
-				{Status: gmproto.SendMessageResponse_SUCCESS},
-				{Status: gmproto.SendMessageResponse_SUCCESS},
-			},
-		}
-		fake.onSendMessage = func(call int) {
-			if call == 1 {
-				fake.conversationResult = phoneThread(true, targetLee, targetCarol)
-			}
-		}
-		adapter := newMediaSendTestAdapter(t, fake)
-		registry := reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: adapter}
-		service, err := messaging.NewMessageService(store, registry, blobs, clock, messaging.CryptoIDSource{})
-		if err != nil {
-			t.Fatalf("NewMessageService(): %v", err)
-		}
-		sub, err := service.SendMedia(ctx, messaging.SendMediaCommand{
-			CommonCommand: messaging.CommonCommand{
-				AccountID:                    reactionDispatchAccountID,
-				ConversationID:               convID,
-				ExpectedRemoteConversationID: "remote-conversation",
-				ExpectedTarget: &sqlite.ExpectedTarget{
-					Kind:                 sqlite.ConversationKindGroup,
-					RemoteConversationID: "remote-conversation",
-					PeerIdentityIDs:      []string{vicID, carolID},
-					PeerKeys:             []string{"e164\x1f" + targetVic, "e164\x1f" + targetCarol},
-					ExactPeers:           true,
+			fake := &fakeMediaSendClient{
+				uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+				conversationResult: phoneThread(true, targetVic, targetCarol),
+				sendResults: []*gmproto.SendMessageResponse{
+					{Status: gmproto.SendMessageResponse_SUCCESS},
+					{Status: gmproto.SendMessageResponse_SUCCESS},
 				},
-				IdempotencyKey: "caption-swap-dispatch-1",
-			},
-			Content:  bytes.NewBufferString("imgdata"),
-			Filename: "photo.png",
-			MIME:     "image/png",
-			Caption:  "caption blocked after swap",
+			}
+			fake.onSendMessage = func(call int) {
+				if call == 1 {
+					fake.conversationResult = phoneThread(true, targetLee, targetCarol)
+				}
+			}
+			adapter := newMediaSendTestAdapter(t, fake)
+			registry := reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: adapter}
+			service, err := messaging.NewMessageService(store, registry, blobs, clock, messaging.CryptoIDSource{})
+			if err != nil {
+				t.Fatalf("NewMessageService(): %v", err)
+			}
+			sub, err := service.SendMedia(ctx, messaging.SendMediaCommand{
+				CommonCommand: messaging.CommonCommand{
+					AccountID:                    reactionDispatchAccountID,
+					ConversationID:               convID,
+					ExpectedRemoteConversationID: "remote-conversation",
+					ExpectedTarget: &sqlite.ExpectedTarget{
+						Kind:                 sqlite.ConversationKindGroup,
+						RemoteConversationID: "remote-conversation",
+						PeerIdentityIDs:      []string{vicID, carolID},
+						PeerKeys:             []string{"e164\x1f" + targetVic, "e164\x1f" + targetCarol},
+						ExactPeers:           true,
+					},
+					IdempotencyKey: "caption-swap-dispatch-" + bridgeKey,
+				},
+				Content:  bytes.NewBufferString("imgdata"),
+				Filename: "photo.png",
+				MIME:     "image/png",
+				Caption:  "caption blocked after swap",
+			})
+			if err != nil {
+				t.Fatalf("SendMedia(): %v", err)
+			}
+			if _, err := service.DispatchDue(ctx, 10); err != nil {
+				t.Fatalf("DispatchDue(1): %v", err)
+			}
+			delivery, err := service.Get(ctx, sub.OutboxID)
+			if err != nil || delivery.State != messaging.OutboxUncertain {
+				t.Fatalf("delivery = (%+v, %v), want uncertain (delivered image preserved)", delivery, err)
+			}
+			outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			rowBeforeEcho, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+			if err != nil {
+				t.Fatalf("FindByID(before echo): %v", err)
+			}
+			if rowBeforeEcho.ErrorDetail == nil ||
+				!strings.Contains(*rowBeforeEcho.ErrorDetail, "image was sent") ||
+				!strings.Contains(*rowBeforeEcho.ErrorDetail, "withheld the caption") ||
+				strings.Contains(*rowBeforeEcho.ErrorDetail, "sent nothing") {
+				t.Fatalf("persisted error_detail = %v, want image-sent + caption-withheld diagnostic", rowBeforeEcho.ErrorDetail)
+			}
+			// A tagged image echo must bind the image's remote ID while keeping the
+			// row uncertain because the caption was deliberately withheld.
+			if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
+				AccountID:          reactionDispatchAccountID,
+				TransportRequestID: rowBeforeEcho.TransportRequestID,
+				RemoteMessageID:    "gm-img-tagged-echo",
+			}); err != nil {
+				t.Fatalf("ObserveTransportEcho(tagged image echo): %v", err)
+			}
+			deliveryAfterEcho, err := service.Get(ctx, sub.OutboxID)
+			if err != nil || deliveryAfterEcho.State != messaging.OutboxUncertain {
+				t.Fatalf("delivery after tagged image echo = (%+v, %v), want still uncertain", deliveryAfterEcho, err)
+			}
+			rowAfterEcho, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+			if err != nil {
+				t.Fatalf("FindByID(after echo): %v", err)
+			}
+			if rowAfterEcho.ResultRemoteID == nil || *rowAfterEcho.ResultRemoteID != "gm-img-tagged-echo" {
+				t.Fatalf("ResultRemoteID after tagged image echo = %v, want gm-img-tagged-echo", rowAfterEcho.ResultRemoteID)
+			}
+			if rowAfterEcho.ErrorDetail == nil || !strings.Contains(*rowAfterEcho.ErrorDetail, "withheld the caption") {
+				t.Fatalf("ErrorDetail after tagged image echo = %v, want caption-withheld diagnostic preserved", rowAfterEcho.ErrorDetail)
+			}
+
+			// An unrelated outgoing text with the same body as the withheld caption
+			// must NOT settle or confirm the uncertain media intent.
+			clock.Advance(time.Second)
+			msgRepo, err := sqlite.NewMessageRepository(store, clock.Now)
+			if err != nil {
+				t.Fatalf("NewMessageRepository(): %v", err)
+			}
+			if _, err := msgRepo.AppendInbox(ctx, sqlite.InboxRecord{
+				InboxID: "inbox-unrelated-text-" + bridgeKey, AccountID: reactionDispatchAccountID, Generation: 1,
+				DedupeKey: "unrelated-text-" + bridgeKey, Codec: "test", CodecVersion: 1, Payload: []byte("{}"),
+			}); err != nil {
+				t.Fatalf("AppendInbox(unrelated text): %v", err)
+			}
+			if err := msgRepo.ProjectMessage(ctx, sqlite.MessageProjection{
+				InboxID: "inbox-unrelated-text-" + bridgeKey,
+				Message: sqlite.Message{
+					MessageID: "msg-unrelated-text-" + bridgeKey, ConversationID: convID,
+					AccountID: reactionDispatchAccountID, RemoteMessageID: "gm-unrelated-text-echo",
+					Direction: sqlite.MessageDirectionOutgoing, Body: "caption blocked after swap",
+					State: sqlite.MessageStateActive, OccurredAtMS: clock.Now().UnixMilli(),
+				},
+			}); err != nil {
+				t.Fatalf("ProjectMessage(unrelated text): %v", err)
+			}
+			if _, err := service.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
+				AccountID:       reactionDispatchAccountID,
+				ConversationID:  convID,
+				RemoteMessageID: "gm-unrelated-text-echo",
+				Body:            "caption blocked after swap",
+				OccurredAtMS:    clock.Now().UnixMilli(),
+				SeenAtMS:        clock.Now().UnixMilli(),
+			}); err != nil {
+				t.Fatalf("ObserveUncorrelatedEcho(unrelated text): %v", err)
+			}
+			deliveryAfterText, err := service.Get(ctx, sub.OutboxID)
+			if err != nil || deliveryAfterText.State != messaging.OutboxUncertain {
+				t.Fatalf("delivery after unrelated text echo = (%+v, %v), want still uncertain", deliveryAfterText, err)
+			}
+			rowAfterText, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+			if err != nil {
+				t.Fatalf("FindByID(after unrelated text): %v", err)
+			}
+			if rowAfterText.ErrorDetail == nil || !strings.Contains(*rowAfterText.ErrorDetail, "withheld the caption") {
+				t.Fatalf("ErrorDetail after unrelated text = %v, want caption-withheld diagnostic preserved", rowAfterText.ErrorDetail)
+			}
+			unrelatedMsg, err := msgRepo.GetMessage(ctx, "msg-unrelated-text-"+bridgeKey)
+			if err != nil || unrelatedMsg.Body != "caption blocked after swap" {
+				t.Fatalf("unrelated outgoing message = (%+v, %v), want intact", unrelatedMsg, err)
+			}
+
+			// Advancing the clock must never resend the delivered image.
+			clock.Advance(time.Hour)
+			if _, err := service.DispatchDue(ctx, 10); err != nil {
+				t.Fatalf("DispatchDue(2): %v", err)
+			}
+			if len(fake.sent) != 1 {
+				t.Fatalf("SendMessage calls after retry window = %d, want 1", len(fake.sent))
+			}
 		})
-		if err != nil {
-			t.Fatalf("SendMedia(): %v", err)
-		}
-		if _, err := service.DispatchDue(ctx, 10); err != nil {
-			t.Fatalf("DispatchDue(1): %v", err)
-		}
-		delivery, err := service.Get(ctx, sub.OutboxID)
-		if err != nil || delivery.State != messaging.OutboxUncertain {
-			t.Fatalf("delivery = (%+v, %v), want uncertain (delivered image preserved)", delivery, err)
-		}
-		outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
-		if err != nil {
-			t.Fatalf("NewOutboxRepository(): %v", err)
-		}
-		rowBeforeEcho, err := outboxRepo.FindByID(ctx, sub.OutboxID)
-		if err != nil {
-			t.Fatalf("FindByID(before echo): %v", err)
-		}
-		if rowBeforeEcho.ErrorDetail == nil ||
-			!strings.Contains(*rowBeforeEcho.ErrorDetail, "image was sent") ||
-			!strings.Contains(*rowBeforeEcho.ErrorDetail, "withheld the caption") ||
-			strings.Contains(*rowBeforeEcho.ErrorDetail, "sent nothing") {
-			t.Fatalf("persisted error_detail = %v, want image-sent + caption-withheld diagnostic", rowBeforeEcho.ErrorDetail)
-		}
-		// A tagged image echo must bind the image's remote ID while keeping the
-		// row uncertain because the caption was deliberately withheld.
-		if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
-			AccountID:          reactionDispatchAccountID,
-			TransportRequestID: rowBeforeEcho.TransportRequestID,
-			RemoteMessageID:    "gm-img-tagged-echo",
-		}); err != nil {
-			t.Fatalf("ObserveTransportEcho(tagged image echo): %v", err)
-		}
-		deliveryAfterEcho, err := service.Get(ctx, sub.OutboxID)
-		if err != nil || deliveryAfterEcho.State != messaging.OutboxUncertain {
-			t.Fatalf("delivery after tagged image echo = (%+v, %v), want still uncertain", deliveryAfterEcho, err)
-		}
-		rowAfterEcho, err := outboxRepo.FindByID(ctx, sub.OutboxID)
-		if err != nil {
-			t.Fatalf("FindByID(after echo): %v", err)
-		}
-		if rowAfterEcho.ResultRemoteID == nil || *rowAfterEcho.ResultRemoteID != "gm-img-tagged-echo" {
-			t.Fatalf("ResultRemoteID after tagged image echo = %v, want gm-img-tagged-echo", rowAfterEcho.ResultRemoteID)
-		}
-		if rowAfterEcho.ErrorDetail == nil || !strings.Contains(*rowAfterEcho.ErrorDetail, "withheld the caption") {
-			t.Fatalf("ErrorDetail after tagged image echo = %v, want caption-withheld diagnostic preserved", rowAfterEcho.ErrorDetail)
-		}
-		// Advancing the clock must never resend the delivered image.
-		clock.Advance(time.Hour)
-		if _, err := service.DispatchDue(ctx, 10); err != nil {
-			t.Fatalf("DispatchDue(2): %v", err)
-		}
-		if len(fake.sent) != 1 {
-			t.Fatalf("SendMessage calls after retry window = %d, want 1", len(fake.sent))
-		}
-	})
+	}
 }
 
 func TestSendMediaPostUploadLookupTimeoutsReachStuckThreshold(t *testing.T) {

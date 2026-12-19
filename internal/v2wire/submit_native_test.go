@@ -432,8 +432,12 @@ func TestSubmitMediaV2NativeGroupOverlapDuringUploadSucceedsWhileReplacementFail
 					t.Fatalf("UpsertIdentity(%s): %v", name, err)
 				}
 			}
-			aliceID, carolID, bobID, daveID := "nat-alice", "nat-carol", "nat-bob", "nat-dave"
-			addPeer(aliceID, "+15550001111", "Alice")
+			alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+			if err != nil {
+				t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+			}
+			aliceID := alice.IdentityID
+			carolID, bobID, daveID := "nat-carol", "nat-bob", "nat-dave"
 			addPeer(carolID, "+15550003333", "Carol")
 			addPeer(bobID, "+15550002222", "Bob")
 			addPeer(daveID, "+15550004444", "Dave")

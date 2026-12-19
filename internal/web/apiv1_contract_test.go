@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestV1OutboxA3ContractMatrix(t *testing.T) {
@@ -659,4 +661,152 @@ func a3BlobFiles(t *testing.T, root string) []string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+func TestV1LegacySubmitReplayAfterDisplacementAndRosterReplacement(t *testing.T) {
+	h := newA3Harness(t, true)
+	const legacyID = "adopted-google-http-replay"
+	v2ConvID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+	nowMS := time.Now().UnixMilli()
+
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS:  nowMS,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertAccount(): %v", err)
+	}
+	if err := h.v2.UpsertDevice(sqlite.Device{
+		DeviceID: "migrated-local-dev", AccountID: "google-primary",
+		Kind: sqlite.DeviceKindLocalInstallation, DisplayName: "OpenMessage",
+		State: sqlite.DeviceStateActive, IsCurrent: true,
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertDevice(): %v", err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ConvID, AccountID: "google-primary", RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	const aliceID = "http-replay-alice"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(Alice): %v", err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: v2ConvID, IdentityID: aliceID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(Alice): %v", err)
+	}
+
+	postMedia := func(t *testing.T, key, caption string, payload []byte) a3HTTPResponse {
+		t.Helper()
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		if err := w.WriteField("conversation_id", legacyID); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteField("idempotency_key", key); err != nil {
+			t.Fatal(err)
+		}
+		if caption != "" {
+			if err := w.WriteField("caption", caption); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := w.CreateFormFile("file", "photo.jpg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return h.request(t, http.MethodPost, "/api/v1/outbox/media", w.FormDataContentType(), buf.Bytes())
+	}
+
+	// Commit initial legacy-primary text and media submissions on the adopted Google thread.
+	mediaPayload := []byte("committed-jpeg-bytes")
+	firstTextResp := h.postTextToConversation(t, legacyID, "http-replay-text-key", "hello adopted")
+	assertA3Status(t, firstTextResp, http.StatusOK)
+	firstText := decodeA3JSON[v1SubmissionResponse](t, firstTextResp.body)
+	if firstText.Deduplicated {
+		t.Fatalf("firstText = %+v, want Deduplicated=false", firstText)
+	}
+
+	firstMediaResp := postMedia(t, "http-replay-media-key", "pic caption", mediaPayload)
+	assertA3Status(t, firstMediaResp, http.StatusOK)
+	firstMedia := decodeA3JSON[v1SubmissionResponse](t, firstMediaResp.body)
+	if firstMedia.Deduplicated {
+		t.Fatalf("firstMedia = %+v, want Deduplicated=false", firstMedia)
+	}
+
+	verifyReplayAndConflicts := func(t *testing.T, label string) {
+		t.Helper()
+		// Identical text replay succeeds as deduplicated.
+		rt := h.postTextToConversation(t, legacyID, "http-replay-text-key", "hello adopted")
+		assertA3Status(t, rt, http.StatusOK)
+		rtSub := decodeA3JSON[v1SubmissionResponse](t, rt.body)
+		if !rtSub.Deduplicated || rtSub.OutboxID != firstText.OutboxID {
+			t.Fatalf("%s text replay = %+v, want deduplicated %q", label, rtSub, firstText.OutboxID)
+		}
+		// Identical media replay succeeds as deduplicated.
+		rm := postMedia(t, "http-replay-media-key", "pic caption", mediaPayload)
+		assertA3Status(t, rm, http.StatusOK)
+		rmSub := decodeA3JSON[v1SubmissionResponse](t, rm.body)
+		if !rmSub.Deduplicated || rmSub.OutboxID != firstMedia.OutboxID {
+			t.Fatalf("%s media replay = %+v, want deduplicated %q", label, rmSub, firstMedia.OutboxID)
+		}
+		// Changed payloads with committed keys conflict (409).
+		assertA3Status(t, h.postTextToConversation(t, legacyID, "http-replay-text-key", "mutated body"), http.StatusConflict)
+		assertA3Status(t, postMedia(t, "http-replay-media-key", "mutated caption", mediaPayload), http.StatusConflict)
+		// Fresh keys on displaced/replaced conversation conflict (409).
+		assertA3Status(t, h.postTextToConversation(t, legacyID, "fresh-text-"+label, "new blocked"), http.StatusConflict)
+		assertA3Status(t, postMedia(t, "fresh-media-"+label, "new blocked", mediaPayload), http.StatusConflict)
+	}
+
+	// 1. Displace the adopted conversation and verify replay vs conflict behavior.
+	if _, err := h.v2.DisplaceConversationRemoteID("google-primary", legacyID, nowMS+1000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+	verifyReplayAndConflicts(t, "displaced")
+
+	// 2. Rebind back to legacyID and replace Alice with Bob in v2; verify replay vs conflict behavior.
+	if err := h.v2.ReassignConversationRemoteID("google-primary", legacyID, v2ConvID, nowMS+2000); err != nil {
+		t.Fatalf("ReassignConversationRemoteID(): %v", err)
+	}
+	const bobID = "http-replay-bob"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: nowMS + 2000, UpdatedAtMS: nowMS + 2000,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(Bob): %v", err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: v2ConvID, IdentityID: bobID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(Bob): %v", err)
+	}
+	verifyReplayAndConflicts(t, "replaced")
 }

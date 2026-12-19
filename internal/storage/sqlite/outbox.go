@@ -147,6 +147,7 @@ type NewOutboxItem struct {
 	SendAgainOfOutboxID          string
 	ExpectedRemoteConversationID string
 	ExpectedTarget               *ExpectedTarget
+	ReplayOnly                   bool
 	ScheduledFor                 time.Time
 	ScheduledForMS               int64
 }
@@ -618,52 +619,55 @@ func (r *OutboxRepository) enqueue(
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `
-		INSERT INTO outbox (
-			outbox_id,
-			account_id,
-			conversation_id,
-			kind,
-			idempotency_key,
-			payload_hash,
-			operation,
-			state,
-			local_message_id,
-			transport_request_id,
-			send_again_of_outbox_id,
-			expected_target_json,
-			attempt_count,
-			scheduled_for_ms,
-			created_at_ms,
-			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?)
-		ON CONFLICT(account_id, idempotency_key) DO NOTHING
-	`,
-		item.OutboxID,
-		item.AccountID,
-		item.ConversationID,
-		item.Kind,
-		item.IdempotencyKey,
-		item.PayloadHash,
-		item.Operation,
-		nullableOutboxText(item.LocalMessageID),
-		item.TransportRequestID,
-		nullableOutboxText(item.SendAgainOfOutboxID),
-		expectedTargetJSON,
-		scheduledForMS,
-		nowMS,
-		nowMS,
-	)
-	if err != nil {
-		return OutboxItem{}, "", fmt.Errorf(
-			"enqueue outbox item %q: %w",
+	var affected int64
+	if !item.ReplayOnly {
+		result, err := tx.ExecContext(ctx, `
+			INSERT INTO outbox (
+				outbox_id,
+				account_id,
+				conversation_id,
+				kind,
+				idempotency_key,
+				payload_hash,
+				operation,
+				state,
+				local_message_id,
+				transport_request_id,
+				send_again_of_outbox_id,
+				expected_target_json,
+				attempt_count,
+				scheduled_for_ms,
+				created_at_ms,
+				updated_at_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?)
+			ON CONFLICT(account_id, idempotency_key) DO NOTHING
+		`,
 			item.OutboxID,
-			mapConstraintError(err),
+			item.AccountID,
+			item.ConversationID,
+			item.Kind,
+			item.IdempotencyKey,
+			item.PayloadHash,
+			item.Operation,
+			nullableOutboxText(item.LocalMessageID),
+			item.TransportRequestID,
+			nullableOutboxText(item.SendAgainOfOutboxID),
+			expectedTargetJSON,
+			scheduledForMS,
+			nowMS,
+			nowMS,
 		)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read rows affected: %w", item.OutboxID, err)
+		if err != nil {
+			return OutboxItem{}, "", fmt.Errorf(
+				"enqueue outbox item %q: %w",
+				item.OutboxID,
+				mapConstraintError(err),
+			)
+		}
+		affected, err = result.RowsAffected()
+		if err != nil {
+			return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read rows affected: %w", item.OutboxID, err)
+		}
 	}
 
 	disposition := EnqueueInserted
@@ -690,6 +694,8 @@ func (r *OutboxRepository) enqueue(
 				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
 			}
 			haveConv = true
+		}
+		if item.SendAgainOfOutboxID != "" && item.ExpectedTarget != nil {
 			if strings.HasPrefix(strings.TrimSpace(actualRemoteID), DisplacedRemoteIDPrefix) {
 				return OutboxItem{}, "", fmt.Errorf(
 					"enqueue outbox item %q for conversation %q (%s): %w",
@@ -699,8 +705,6 @@ func (r *OutboxRepository) enqueue(
 					ErrDisplacedConversation,
 				)
 			}
-		}
-		if item.SendAgainOfOutboxID != "" && item.ExpectedTarget != nil {
 			if item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind {
 				return OutboxItem{}, "", fmt.Errorf(
 					"enqueue outbox item %q: conversation %q kind changed from %q to %q: %w",
@@ -3503,6 +3507,25 @@ func (r *OutboxRepository) FindByID(
 	}
 	if err != nil {
 		return OutboxItem{}, fmt.Errorf("find outbox item %q: %w", outboxID, err)
+	}
+	return item, nil
+}
+
+// FindByIdempotencyKey returns an outbox row by its (account_id, idempotency_key).
+func (r *OutboxRepository) FindByIdempotencyKey(
+	ctx context.Context,
+	accountID, idempotencyKey string,
+) (OutboxItem, error) {
+	item, err := scanOutboxItem(r.store.db.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE account_id = ? AND idempotency_key = ?
+	`, accountID, idempotencyKey))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, notFound("outbox item", idempotencyKey)
+	}
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("find outbox item by key %q: %w", idempotencyKey, err)
 	}
 	return item, nil
 }

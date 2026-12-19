@@ -715,7 +715,7 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 	t.Run("adopted group preserves ExactPeers and rejects existing fresh row with ExactPeers false", func(t *testing.T) {
 		seedGroupEndpoint := func(t *testing.T, convID, aliceID, carolID string) Endpoint {
 			t.Helper()
-			ep := openCarryTestEndpoint(t, "group-"+convID)
+			ep := openCarryTestEndpoint(t, "group-"+convID, time.UnixMilli(carryTestNowMS))
 			if err := ep.Store.UpsertAccount(sqlite.Account{
 				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
 				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",

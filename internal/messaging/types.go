@@ -66,6 +66,7 @@ type CommonCommand struct {
 	ConversationID               string
 	ExpectedRemoteConversationID string
 	ExpectedTarget               *sqlite.ExpectedTarget
+	ReplayOnly                   bool
 	IdempotencyKey               string
 	NotBefore                    time.Time // zero means now
 }

@@ -643,8 +643,10 @@ func TestGoogleImageEchoLeavesRefusedCaptionUncertain(t *testing.T) {
 // off the sent image and settles nothing (the image may not be out), so the
 // image's echo that follows confirms the send as for any image. A caption
 // echo tagged with the image's request ID (bridge.CaptionRequestIDSuffix)
-// settles it the same way; a tagged image echo confirms the send on its own
-// (ReconcileConfirm), so the image's echo here is untagged.
+// settles it the same way; for Google captioned media sends left uncertain, a
+// tagged image echo binds the image while keeping the row uncertain until the
+// caption settles (so both tagged and untagged image echoes preserve
+// uncertainty when a caption is still outstanding or withheld).
 func TestGoogleCaptionEchoSettlesUncertainImageSend(t *testing.T) {
 	timedOut := bridge.OpError{
 		Class:       bridge.FailureTransient,
@@ -1231,5 +1233,51 @@ func TestUncorrelatedEchoOutranSendThenPhoneMessagePairsWithItsOwnEcho(t *testin
 				})
 			}
 		})
+	}
+}
+
+func TestGoogleTaggedImageEchoAndUnrelatedTextDoNotConfirmWithheldCaption(t *testing.T) {
+	withheld := bridge.OpError{
+		Class:       bridge.FailureRecipientMismatch,
+		Operation:   "send_media",
+		Fingerprint: "google_caption_conversation_roster_mismatch",
+		Dispatch:    bridge.DispatchUncertain,
+		Cause:       errors.New("the image was sent, but the phone's Google thread for this conversation now names other people, so the app withheld the caption"),
+	}
+	h := newGoogleEchoHarness(t, nil)
+	send := h.sendImageLeftUncertain(t, "caption-withheld-key", "OK", withheld)
+	requestID := h.transportRequestID(t, send.OutboxID)
+
+	// 1. Tagged image echo (TmpID == requestID) arrives through real Google ingest
+	// on the production google_messages account: must bind remote ID while preserving
+	// uncertainty because the caption was deliberately withheld.
+	h.clock.Set(googleEchoNow.Add(1400 * time.Millisecond))
+	taggedImg := untaggedImageEcho("97001", complete, googleEchoNow.Add(1400*time.Millisecond+phoneClockOffset))
+	taggedImg.TmpID = requestID
+	h.appendMessage(t, taggedImg)
+	h.waitDrained(t)
+
+	deliveryAfterImg := h.delivery(t, send.OutboxID)
+	if deliveryAfterImg.State != messaging.OutboxUncertain ||
+		deliveryAfterImg.RemoteMessageID != "97001" ||
+		deliveryAfterImg.ErrorClass != string(bridge.FailureRecipientMismatch) {
+		t.Fatalf("delivery after tagged image echo = %+v, want uncertain bound to 97001 with recipient_mismatch", deliveryAfterImg)
+	}
+
+	// 2. An unrelated outgoing text with the same body ("OK") arrives from the phone:
+	// must NOT split the withheld caption or confirm the uncertain media intent.
+	h.echo(t, "97002", "OK", complete, googleEchoNow.Add(1600*time.Millisecond))
+	deliveryAfterText := h.delivery(t, send.OutboxID)
+	if deliveryAfterText.State != messaging.OutboxUncertain ||
+		deliveryAfterText.RemoteMessageID != "97001" ||
+		deliveryAfterText.ErrorClass != string(bridge.FailureRecipientMismatch) {
+		t.Fatalf("delivery after unrelated text echo = %+v, want still uncertain bound to 97001", deliveryAfterText)
+	}
+	if got := h.captionEcho(t, send.OutboxID); got != "" {
+		t.Fatalf("caption_remote_id = %q, want empty for withheld caption", got)
+	}
+	assertShowsSentImage(t, h, send.LocalMessageID, "OK")
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages = %d (%v), want sent image + independent phone text", got, h.remoteIDs(t))
 	}
 }

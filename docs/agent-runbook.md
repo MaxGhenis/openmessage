@@ -643,11 +643,21 @@ pre-call at dispatch (`google_missing_peer_roster`), and clearing or replacing a
 Google thread's peer roster while a send is queued rejects the queued intent
 (`google_roster_changed`). On a contradiction nothing goes out:
 
-- the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
+- for pre-send contradictions (before text, reaction, or media payload dispatch),
+  the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
   `error_code` `send_text`, `send_media` or `send_reaction`. The dispatcher
-  never retries it, and the adapter refuses media before uploading it;
+  never retries it; pre-upload contradictions refuse media before uploading, and
+  for adopted (`ExactPeers`) media sends a post-upload contradiction refuses
+  before `SendMessage`;
+- for adopted (`ExactPeers`) captioned media sends whose phone roster changes
+  after the image `SendMessage` has already succeeded, the adapter withholds the
+  separate caption and surfaces `DispatchUncertain` (`error_class:
+  recipient_mismatch`), leaving the outbox row `uncertain` with a diagnostic
+  noting the image went out and the caption was withheld so the image is never
+  automatically resent;
 - the log says `Refused a Google send: the phone's thread for this conversation
-  now names other people`, with counts of each side's people;
+  now names other people` (or the caption-specific refusal message), with counts
+  of each side's people;
 - the refusal leaves the receive lifecycle alone, since the phone answered.
 
 While the app runs, only live traffic moves a thread to its new number. A
