@@ -47,8 +47,9 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 			a.emitMessagesChange(conversationID)
 		},
 		OnTypingChange:           a.OnTypingChange,
+		OnGoogleConversation:     a.OnGoogleConversation,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
-		GoogleReadCursorObserver: a.GoogleReadCursorObserver,
+		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
@@ -57,9 +58,6 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnSessionInvalid:        generation.SessionInvalid,
 	}
 
-	if a.GoogleReadCursorObserver != nil && cli != nil && cli.GM != nil {
-		a.GoogleReadCursorObserver.ObserveClientReady(cli.GM, nil)
-	}
 	a.clientMu.Lock()
 	a.Client = cli
 	a.EventHandler = generation.Handler
@@ -145,6 +143,7 @@ func (g *GoogleGeneration) SessionInvalid() {
 	if a.googleGeneration == g && a.Client == g.Client {
 		a.Client = nil
 		a.EventHandler = nil
+		a.PhoneProtocols.Reset()
 	}
 	a.clientMu.Unlock()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {

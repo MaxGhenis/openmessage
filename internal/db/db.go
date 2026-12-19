@@ -57,6 +57,10 @@ type Conversation struct {
 	IsFavorite         bool   `json:"is_favorite,omitempty"`
 	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
 	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+
+	// V2 reads can identify non-phone peers whose canonical address looks
+	// like a phone number. This flag is only for in-memory protocol matching.
+	HasNonPhonePeer bool `json:"-"`
 }
 
 type Message struct {
@@ -569,7 +573,8 @@ func (s *Store) migrate() error {
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
 		reply_to_id TEXT NOT NULL DEFAULT '',
-		edited INTEGER NOT NULL DEFAULT 0
+		edited INTEGER NOT NULL DEFAULT 0,
+		signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS db_sequences (
@@ -656,6 +661,8 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN signal_edit_times TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
@@ -677,6 +684,13 @@ func (s *Store) migrate() error {
 			s.db.Exec(col) // ignore "duplicate column" errors
 		}
 	}
+	// Storing a Signal edit needs this, so don't open without it.
+	if _, err := s.db.Exec(`SELECT signal_edit_times FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add the Signal edit times column: %w", err)
+	}
+	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts FROM messages LIMIT 0`); err != nil {
+		return fmt.Errorf("add the Signal reaction server timestamp column: %w", err)
+	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
 	}
@@ -697,6 +711,10 @@ func (s *Store) migrate() error {
 	// so its check on every open scans this index instead of sorting every
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
+	// Finds an edited message by the time of one of its edits.
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_edits ON messages(conversation_id) WHERE signal_edit_times != ''`)
+	// Finds the newest protocol notice in each conversation for conversationColumns.
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 	if hadAliasesTable {
 		var echoedIdxSQL string

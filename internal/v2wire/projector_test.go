@@ -88,6 +88,12 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				}
 				echo.Status = "echo-arrived-first"
 				echo.TimestampMS--
+				if test.accountID != googleAccountID {
+					// The echo has the row's ID, so its time and status stay. An
+					// imported copy doesn't say what the message replied to.
+					want.Status, want.TimestampMS = echo.Status, echo.TimestampMS
+					echo.ReplyToID = ""
+				}
 				if err := legacy.UpsertMessage(&echo); err != nil {
 					t.Fatalf("UpsertMessage(preinsert echo): %v", err)
 				}
@@ -202,6 +208,22 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 			}
 			if events.messages != 1 || events.conversations != 1 {
 				t.Fatalf("published events = %+v, want one each", events)
+			}
+			if test.accountID == googleAccountID {
+				return
+			}
+
+			// The photo was read, then OpenMessage restarted.
+			want.Status = "read"
+			if err := legacy.UpsertMessage(want); err != nil {
+				t.Fatal(err)
+			}
+			cursor = newProjectorCursor(confirmedAtMS - 1)
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := legacy.GetMessageByID(test.messageID); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("after the restart =\n%+v, %v\nwant =\n%+v", got, err, want)
 			}
 		})
 	}
@@ -577,6 +599,116 @@ func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
 	}
 	if len(msgs) != 1 || msgs[0].MessageID != "canon-replay-1" {
 		t.Fatalf("messages after 24h replay = %+v, want only canon-replay-1", msgs)
+	}
+}
+
+// The projector stores the last day's sends again after every restart. That
+// must not undo a receipt, an import, an edit or a newer message in the chat.
+func TestProjectorStartupReplayKeepsWhatHappenedSince(t *testing.T) {
+	const confirmedAtMS = int64(1_900_000_300_000)
+	for _, test := range []struct {
+		name, conversationID, platform, accountID, remoteID, messageID string
+		since                                                          func(*db.Message)
+	}{
+		{"a WhatsApp message was read", "whatsapp:chat", "whatsapp", whatsappAccountID, "wa-remote", "whatsapp:wa-remote",
+			func(m *db.Message) { m.Status = "read" }},
+		{"Signal Desktop gave its send time and sender", "signal:+15551230000", "signal", signalAccountID, "1899999990000", "signal:1899999990000",
+			func(m *db.Message) { m.TimestampMS, m.SenderNumber = 1_899_999_990_000, "+15550001111" }},
+		{"it was edited", "signal:+15551230000", "signal", signalAccountID, "1899999990000", "signal:1899999990000",
+			func(m *db.Message) { m.Body, m.Edited = "edited text", true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			legacy := openLegacyTestStore(t)
+			v2 := openV2TestStore(t)
+			seedLegacyConversation(t, legacy, test.conversationID, test.platform, false)
+			if _, _, err := MirrorConversation(legacy, v2, test.conversationID); err != nil {
+				t.Fatal(err)
+			}
+			clock := &projectorTestClock{now: time.UnixMilli(confirmedAtMS)}
+			outbox := newProjectorTestOutbox(t, v2, clock)
+			enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+				OutboxID: "outbox-send", AccountID: test.accountID, ConversationID: test.conversationID,
+				Kind: sqlite.OutboxKindText, LocalMessageID: "local-send", RequestID: "request-send",
+				RemoteID: test.remoteID, Body: "sent text",
+			})
+			project := func() (*db.Message, int64) {
+				t.Helper()
+				projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
+				cursor := newProjectorCursor(clock.Now().Add(-projectorReplayWindow).UnixMilli())
+				if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+					t.Fatal(err)
+				}
+				message, err := legacy.GetMessageByID(test.messageID)
+				if err != nil || message == nil {
+					t.Fatalf("GetMessageByID(%q) = %+v, %v", test.messageID, message, err)
+				}
+				conversation, err := legacy.GetConversation(test.conversationID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return message, conversation.LastMessageTS
+			}
+
+			sent, recency := project()
+			if sent.Status != "sent" || sent.TimestampMS != confirmedAtMS || recency != confirmedAtMS {
+				t.Fatalf("first projection = %+v, chat at %d, want sent at %d", sent, recency, confirmedAtMS)
+			}
+			test.since(sent)
+			if err := legacy.UpsertMessage(sent); err != nil {
+				t.Fatal(err)
+			}
+			if err := legacy.UpsertMessage(&db.Message{
+				MessageID: "reply", ConversationID: test.conversationID, Body: "their reply",
+				TimestampMS: confirmedAtMS + 60_000, SourcePlatform: test.platform,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := legacy.BumpConversationTimestamp(test.conversationID, confirmedAtMS+60_000); err != nil {
+				t.Fatal(err)
+			}
+
+			clock.now = clock.now.Add(time.Hour)
+			after, recency := project()
+			if !reflect.DeepEqual(after, sent) {
+				t.Errorf("after the restart =\n%+v\nwant\n%+v", after, sent)
+			}
+			if recency != confirmedAtMS+60_000 {
+				t.Errorf("chat at %d after the restart, want their reply's %d", recency, confirmedAtMS+60_000)
+			}
+		})
+	}
+}
+
+// If OpenMessage stops before it stores a confirmed send, the send is stored at
+// the next start, when the chat may have newer messages.
+func TestProjectorLateFirstProjectionKeepsTheChatsPlace(t *testing.T) {
+	const confirmedAtMS, replyAtMS = int64(1_900_000_300_000), int64(1_900_000_360_000)
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "whatsapp:chat", "whatsapp", false)
+	if _, _, err := MirrorConversation(legacy, v2, "whatsapp:chat"); err != nil {
+		t.Fatal(err)
+	}
+	clock := &projectorTestClock{now: time.UnixMilli(confirmedAtMS)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-send", AccountID: whatsappAccountID, ConversationID: "whatsapp:chat",
+		Kind: sqlite.OutboxKindText, LocalMessageID: "local-send", RequestID: "request-send",
+		RemoteID: "wa-remote", Body: "sent text",
+	})
+	if err := legacy.BumpConversationTimestamp("whatsapp:chat", replyAtMS); err != nil {
+		t.Fatal(err)
+	}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if sent, err := legacy.GetMessageByID("whatsapp:wa-remote"); err != nil || sent == nil || sent.Status != "sent" || sent.TimestampMS != confirmedAtMS {
+		t.Fatalf("projected = %+v, %v", sent, err)
+	}
+	if conversation, err := legacy.GetConversation("whatsapp:chat"); err != nil || conversation.LastMessageTS != replyAtMS {
+		t.Errorf("chat = %+v, %v, want it at %d", conversation, err, replyAtMS)
 	}
 }
 

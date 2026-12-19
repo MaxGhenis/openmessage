@@ -3,12 +3,8 @@ package app
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
-
-	"github.com/maxghenis/openmessage/internal/bridge"
-	"github.com/maxghenis/openmessage/internal/client"
 )
 
 var (
@@ -53,7 +49,6 @@ type googleCatchUp struct {
 	reason   string
 	history  GoogleHistoryIngress
 	progress *BackfillProgress
-	gapSeq   uint64
 
 	teed   int
 	failed int
@@ -69,10 +64,6 @@ type googleCatchUp struct {
 // The catch-up's client stops it after its first unanswered request
 // (failFastGMClient).
 func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
-	var gapSeq uint64
-	if a.GoogleReadCursorObserver != nil {
-		gapSeq = a.GoogleReadCursorObserver.GapSeq()
-	}
 	if a.gmClient != nil {
 		return &googleCatchUp{
 			app:     a,
@@ -80,7 +71,6 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 			token:   a.gmClient,
 			reason:  reason,
 			history: a.gmHistory,
-			gapSeq:  gapSeq,
 		}
 	}
 	a.clientMu.RLock()
@@ -99,7 +89,6 @@ func (a *App) beginGoogleCatchUp(reason string) *googleCatchUp {
 		token:   cli.GM,
 		reason:  reason,
 		history: history,
-		gapSeq:  gapSeq,
 	}
 }
 
@@ -134,11 +123,8 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 			return ErrGoogleHistoryClosed
 		}
 	}
-	if c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && conversation != nil && c.stillCurrent() {
-		if snap, ok := client.GoogleConversationBoundaryFromProto(c.token, conversation); ok {
-			snap.GapSeq = c.gapSeq
-			c.app.GoogleReadCursorObserver.ObserveConversationSnapshot(snap)
-		}
+	if c.app.OnGoogleConversation != nil && c.stillCurrent() {
+		c.app.OnGoogleConversation(c.token, conversation)
 	}
 	return c.app.storeConversation(conversation)
 }
@@ -159,24 +145,6 @@ func (c *googleCatchUp) storeMessage(
 		c.record(c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message))
 		if c.closed {
 			return
-		}
-	}
-	if c.reason != "pending_media_refresh" && c.app != nil && c.app.GoogleReadCursorObserver != nil && c.token != nil && message != nil && c.stillCurrent() {
-		if !client.MessageIsFromMe(message) && !client.IsEmptyGoogleStubMessage(message) {
-			convID := strings.TrimSpace(conversationID)
-			if convID == "" {
-				convID = client.GoogleMessageConversationID(message)
-			}
-			if convID != "" {
-				c.app.GoogleReadCursorObserver.ObserveConversationGap(bridge.GoogleConversationGap{
-					Client:               c.token,
-					RemoteConversationID: convID,
-					RemoteMessageID:      client.GoogleMessageID(message),
-					TimestampMS:          message.GetTimestamp() / 1000,
-					Reason:               c.reason + "_history_message",
-					FromHistory:          true,
-				})
-			}
 		}
 	}
 	c.app.storeMessage(message)

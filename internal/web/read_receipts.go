@@ -15,7 +15,6 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
-	googleadapter "github.com/maxghenis/openmessage/internal/bridgeadapters/google"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -207,11 +206,11 @@ type readReceiptDispatcher struct {
 	v2                      *V2Options
 	v2Primary               bool
 	tracker                 *ReadReceiptTracker
-	googleCursor            *GoogleReadCursorTracker
+	googleReceipts          *GoogleReadReceipts
+	googlePhone             GoogleReadPhone
 	logger                  zerolog.Logger
 	sendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	sendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
-	sendGoogleReadReceipt   func(ctx context.Context, client any, conversationID, messageID string) error
 }
 
 func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.Logger) *readReceiptDispatcher {
@@ -220,11 +219,11 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 		v2:                      opts.V2,
 		v2Primary:               opts.V2Primary,
 		tracker:                 opts.ReadReceiptTracker,
-		googleCursor:            opts.GoogleReadCursorTracker,
+		googleReceipts:          opts.GoogleReadReceipts,
+		googlePhone:             opts.GooglePhone,
 		logger:                  logger,
 		sendWhatsAppReadReceipt: opts.SendWhatsAppReadReceipt,
 		sendSignalReadReceipt:   opts.SendSignalReadReceipt,
-		sendGoogleReadReceipt:   opts.SendGoogleReadReceipt,
 	}
 }
 
@@ -263,11 +262,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		httpError(w, "load conversation: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if platform == "sms" {
-		d.handleGoogleReadReceipts(w, ctx, req.ConversationID, remoteConvID, req.Messages)
-		return
-	}
-	if platform != "whatsapp" && platform != "signal" {
+	if platform != "whatsapp" && platform != "signal" && platform != "sms" {
 		writeJSON(w, map[string]any{
 			"status":           "ok",
 			"skipped_platform": platform,
@@ -277,10 +272,26 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		return
 	}
 
-	doneIDs, markDone := newDoneIDTracker(len(req.Messages))
+	doneIDs := make([]string, 0, len(req.Messages))
+	doneSeen := make(map[string]struct{}, len(req.Messages))
+	markDone := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, exists := doneSeen[id]; exists {
+			return
+		}
+		doneSeen[id] = struct{}{}
+		doneIDs = append(doneIDs, id)
+	}
 
+	if platform == "sms" {
+		sent := d.googleReceipts.send(ctx, d.googlePhone, remoteConvID, req.Messages, markDone)
+		writeJSON(w, map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs})
+		return
+	}
 	if d.tracker == nil {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
 		return
 	}
 
@@ -305,7 +316,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 
 	if len(taken) == 0 {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
+		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
 		return
 	}
 
@@ -377,22 +388,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			Msg("Failed to dispatch outbound read receipt")
 	}
 
-	writeJSON(w, map[string]any{"status": "ok", "sent": sentCount, "done_ids": *doneIDs})
-}
-
-func newDoneIDTracker(capacity int) (*[]string, func(string)) {
-	doneIDs := make([]string, 0, capacity)
-	doneSeen := make(map[string]struct{}, capacity)
-	return &doneIDs, func(id string) {
-		if id == "" {
-			return
-		}
-		if _, exists := doneSeen[id]; exists {
-			return
-		}
-		doneSeen[id] = struct{}{}
-		doneIDs = append(doneIDs, id)
-	}
+	writeJSON(w, map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs})
 }
 
 func sameReadReceiptClient(a, b any) bool {
@@ -497,86 +493,22 @@ func (d *readReceiptDispatcher) dispatchBatch(
 	}
 }
 
-func (d *readReceiptDispatcher) handleGoogleReadReceipts(
-	w http.ResponseWriter,
-	ctx context.Context,
-	conversationID string,
-	remoteConvID string,
-	messages []readReceiptClaim,
-) {
-	doneIDs, markDone := newDoneIDTracker(len(messages))
-
-	if d.googleCursor == nil || d.sendGoogleReadReceipt == nil {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
-		return
-	}
-
-	claims := make([]googleCursorClaim, 0, len(messages))
-	for _, claim := range messages {
-		claimID := strings.TrimSpace(claim.MessageID)
-		if claimID == "" {
-			continue
-		}
-		sourceID := normalizeRemoteMessageID("sms", claim.SourceID)
-		if sourceID == "" {
-			sourceID = normalizeRemoteMessageID("sms", claim.MessageID)
-		}
-		if sourceID == "" {
-			continue
-		}
-		claims = append(claims, googleCursorClaim{
-			ClaimID:     claimID,
-			RemoteMsgID: sourceID,
-			TimestampMS: claim.TimestampMS,
-		})
-	}
-
-	plan := d.googleCursor.PlanCursor(remoteConvID, claims)
-	for _, id := range plan.AlreadyDoneIDs {
-		markDone(id)
-	}
-	if !plan.ShouldSend {
-		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
-		return
-	}
-
-	err := d.sendGoogleReadReceipt(ctx, plan.Client, remoteConvID, plan.TargetMsgID)
-	if err == nil {
-		d.googleCursor.FinishCursor(plan.Client, remoteConvID, plan.Epoch, plan.TargetMsgID, plan.TargetTS, true)
-		for _, item := range plan.Covered {
-			markDone(item.ClaimID)
-		}
-		writeJSON(w, map[string]any{"status": "ok", "sent": len(plan.Covered), "done_ids": *doneIDs})
-		return
-	}
-
-	d.googleCursor.FinishCursor(plan.Client, remoteConvID, plan.Epoch, plan.TargetMsgID, plan.TargetTS, false)
-	if isClientChangedOrUnsupportedErr(err) || !nothingWentOut(err) {
-		for _, item := range plan.Covered {
-			markDone(item.ClaimID)
-		}
-	}
-	if !isClientChangedOrUnsupportedErr(err) {
-		d.logger.Warn().
-			Err(err).
-			Str("platform", "sms").
-			Str("conversation_id", conversationID).
-			Bool("restored", nothingWentOut(err)).
-			Msg("Failed to dispatch Google outbound read receipt")
-	}
-	writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": *doneIDs})
-}
-
 func isClientChangedOrUnsupportedErr(err error) bool {
 	if errors.Is(err, whatsapplive.ErrReadReceiptClientChanged) ||
 		errors.Is(err, signallive.ErrReadReceiptClientChanged) ||
 		errors.Is(err, signallive.ErrReadReceiptTargetUnsupported) ||
-		errors.Is(err, googleadapter.ErrGoogleReadReceiptClientChanged) ||
 		errors.Is(err, whatsapplive.ErrReadReceiptSenderUnknown) {
 		return true
 	}
 	var opErr bridge.OpError
 	return errors.As(err, &opErr) && opErr.Class == bridge.FailureUnsupported
+}
+
+// signalSendNeverLeft reports whether a failed Signal send is known not to have
+// gone out. Signal's bridge wraps every failure from its daemon in a
+// CommandError, so any other error came before the daemon was asked.
+func signalSendNeverLeft(err error) bool {
+	return !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)
 }
 
 func nothingWentOut(err error) bool {

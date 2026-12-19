@@ -178,6 +178,15 @@ CREATE TABLE IF NOT EXISTS openmessage_whatsapp_runtime_state (
 );
 INSERT OR IGNORE INTO openmessage_whatsapp_runtime_state (singleton, blocked_until_ns)
 VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS openmessage_whatsapp_undecryptable_backfill (
+    chat_key TEXT PRIMARY KEY,
+    earliest_ts_ms INTEGER NOT NULL DEFAULT 0,
+    latest_ts_ms INTEGER NOT NULL DEFAULT 0,
+    missed_count INTEGER NOT NULL DEFAULT 0,
+    missed_json TEXT NOT NULL DEFAULT '',
+    last_attempt_ms INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
 `
 
 var sendTextMessage = func(cli *whatsmeow.Client, ctx context.Context, to watypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
@@ -446,6 +455,7 @@ type StatusSnapshot struct {
 	Connecting  bool   `json:"connecting"`
 	Paired      bool   `json:"paired"`
 	Pairing     bool   `json:"pairing"`
+	LoggedOut   bool   `json:"logged_out,omitempty"` // ended from outside, not by Unpair
 	AccountJID  string `json:"account_jid,omitempty"`
 	PushName    string `json:"push_name,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
@@ -542,47 +552,51 @@ type Bridge struct {
 	runtimeDB    *sql.DB
 	blockedUntil time.Time
 
-	connected                 bool
-	connecting                bool
-	pairing                   bool
-	lastError                 string
-	qr                        QRSnapshot
-	avatars                   map[string]avatarCacheEntry
-	unavailableRepairRequests map[string]time.Time
-	recentlyLeftGroups        map[string]time.Time
-	convWriteMu               sync.Mutex
-	groupReconcileMu          sync.Mutex
-	groupSyncTasksMu          sync.Mutex
-	groupSyncTasks            map[chan struct{}]struct{}
-	groupSyncCtx              context.Context
-	groupSyncCancel           context.CancelFunc
-	groupSyncPaused           int
-	v2SessionEpoch            int64
-	closed                    bool
-	groupEnrichMu             sync.Mutex
-	groupEnrichGen            uint64
-	groupEnrichInFlight       map[string]uint64
-	groupEnrichPendingRefresh map[string]groupPendingRefresh
-	groupEnrichRetryTimer     *time.Timer
-	groupEnrichCooldownUntil  map[string]time.Time
-	groupEnrichBlockedUntil   time.Time
-	groupEnrichBlockedCh      chan struct{}
-	groupEnrichNextAt         time.Time
-	groupEnrichLastDispatchAt time.Time
-	groupBulkLookupInFlight   bool
-	groupBulkLookupDoneCh     chan struct{}
-	groupRevision             map[string]uint64
-	joinedGroupsCache         map[string]joinedGroupCacheEntry
-	joinedGroupsCacheGen      uint64
-	lastJoinedGroupsSyncAt    time.Time
-	lastJoinedGroupsSyncGen   uint64
-	emptyParticipantsSynced   map[string]bool
-	emptyParticipantsAttempts map[string]int
-	v2GroupSyncedGen          map[string]uint64
-	v2GroupEmitSeq            map[string]uint64
-	v2GroupLastSuccessSeq     map[string]uint64
-	v2GroupNeedsEmit          map[string]bool
-	groupReconcileQueued      bool
+	connected                    bool
+	connecting                   bool
+	pairing                      bool
+	lastError                    string
+	loggedOut                    bool
+	qr                           QRSnapshot
+	avatars                      map[string]avatarCacheEntry
+	unavailableRepairRequests    map[string]time.Time
+	pendingUndecryptableBackfill map[string]*undecryptableBackfillState
+	undecryptableBackfillSeen    map[string]struct{}
+	undecryptableBackfillDBMu    sync.Mutex
+	recentlyLeftGroups           map[string]time.Time
+	convWriteMu                  sync.Mutex
+	groupReconcileMu             sync.Mutex
+	groupSyncTasksMu             sync.Mutex
+	groupSyncTasks               map[chan struct{}]struct{}
+	groupSyncCtx                 context.Context
+	groupSyncCancel              context.CancelFunc
+	groupSyncPaused              int
+	v2SessionEpoch               int64
+	closed                       bool
+	groupEnrichMu                sync.Mutex
+	groupEnrichGen               uint64
+	groupEnrichInFlight          map[string]uint64
+	groupEnrichPendingRefresh    map[string]groupPendingRefresh
+	groupEnrichRetryTimer        *time.Timer
+	groupEnrichCooldownUntil     map[string]time.Time
+	groupEnrichBlockedUntil      time.Time
+	groupEnrichBlockedCh         chan struct{}
+	groupEnrichNextAt            time.Time
+	groupEnrichLastDispatchAt    time.Time
+	groupBulkLookupInFlight      bool
+	groupBulkLookupDoneCh        chan struct{}
+	groupRevision                map[string]uint64
+	joinedGroupsCache            map[string]joinedGroupCacheEntry
+	joinedGroupsCacheGen         uint64
+	lastJoinedGroupsSyncAt       time.Time
+	lastJoinedGroupsSyncGen      uint64
+	emptyParticipantsSynced      map[string]bool
+	emptyParticipantsAttempts    map[string]int
+	v2GroupSyncedGen             map[string]uint64
+	v2GroupEmitSeq               map[string]uint64
+	v2GroupLastSuccessSeq        map[string]uint64
+	v2GroupNeedsEmit             map[string]bool
+	groupReconcileQueued         bool
 }
 
 func New(sessionPath string, store *db.Store, logger zerolog.Logger, callbacks Callbacks) (*Bridge, error) {
@@ -687,6 +701,9 @@ func (b *Bridge) initRuntimeState() error {
 		b.blockedUntil = time.Unix(0, blockedUntilNS)
 	}
 	b.runtimeMu.Unlock()
+	if err := b.loadUndecryptableBackfillState(); err != nil {
+		b.logger.Warn().Err(err).Msg("Failed to load WhatsApp undecryptable backfill markers")
+	}
 	return nil
 }
 
@@ -1456,12 +1473,16 @@ func (b *Bridge) Unpair() error {
 	b.connected = false
 	b.connecting = false
 	b.pairing = false
+	b.loggedOut = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
+	clear(b.pendingUndecryptableBackfill)
+	clear(b.undecryptableBackfillSeen)
 	err := b.resetClientLocked()
 	rem := b.snapshotGroupSyncTasks()
 	b.mu.Unlock()
 	waitGroupSyncTasks(rem)
+	b.clearUndecryptableBackfillDB()
 	b.emitStatusChange()
 	if err != nil {
 		return fmt.Errorf("reset WhatsApp bridge: %w", err)
@@ -1477,6 +1498,7 @@ func (b *Bridge) Status() StatusSnapshot {
 		Connected:  b.connected && clientIsConnected(b.client),
 		Connecting: b.connecting,
 		Pairing:    b.pairing,
+		LoggedOut:  b.loggedOut,
 		LastError:  b.lastError,
 	}
 	if deviceStore := b.pairedDeviceStoreLocked(); deviceStore != nil {
@@ -1620,7 +1642,7 @@ func (b *Bridge) SendTextRequest(conversationID, body, replyToID, requestID stri
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
 	// An empty ID preserves the legacy GenerateMessageID call at the pre-send
 	// boundary. The v2 request path supplies its stable derived ID instead.
-	result, err := b.sendTextRequest(conversationID, body, replyToID, "", false)
+	result, err := b.sendTextRequest(conversationID, body, replyToID, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1679,7 +1701,7 @@ func (b *Bridge) sendTextRequest(conversationID, body, replyToID string, request
 	})
 	if err != nil {
 		b.reportConnectionError(err)
-		return sendTextResult{}, fmt.Errorf("send WhatsApp message: %w", err)
+		return sendTextResult{}, MarkSendDispatched(string(requestID), fmt.Errorf("send WhatsApp message: %w", err))
 	}
 
 	acceptedAt := time.Now()
@@ -1756,7 +1778,7 @@ func (b *Bridge) SendMediaContext(ctx context.Context, conversationID string, da
 	// Both APIs share the rich core because the legacy wrapper must retain the
 	// upload metadata used to assemble its persisted db.Message. An empty ID
 	// preserves its single GenerateMessageID call at the pre-send boundary.
-	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", false)
+	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1886,7 +1908,7 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 	})
 	if err != nil {
 		b.reportConnectionError(err)
-		return sendMediaResult{}, fmt.Errorf("send WhatsApp media: %w", err)
+		return sendMediaResult{}, MarkSendDispatched(string(requestID), fmt.Errorf("send WhatsApp media: %w", err))
 	}
 
 	acceptedAt := time.Now()
@@ -1932,6 +1954,37 @@ func (e sendNotDispatchedError) Unwrap() error { return e.cause }
 
 func (e sendNotDispatchedError) Is(target error) bool {
 	return target == ErrSendNotDispatched
+}
+
+type sendDispatchedError struct {
+	messageID string
+	cause     error
+}
+
+// MarkSendDispatched attaches the transport request ID ("whatsapp:<requestID>")
+// to an error from a WhatsApp send that was already dispatched on the wire.
+func MarkSendDispatched(requestID string, cause error) error {
+	if cause == nil || requestID == "" {
+		return cause
+	}
+	return sendDispatchedError{
+		messageID: "whatsapp:" + requestID,
+		cause:     cause,
+	}
+}
+
+func (e sendDispatchedError) Error() string { return e.cause.Error() }
+
+func (e sendDispatchedError) Unwrap() error { return e.cause }
+
+// DispatchedMessageID returns the local message ID ("whatsapp:<requestID>")
+// when err came from a WhatsApp send that was already dispatched on the wire.
+func DispatchedMessageID(err error) string {
+	var dispatched sendDispatchedError
+	if errors.As(err, &dispatched) {
+		return dispatched.messageID
+	}
+	return ""
 }
 
 type preDispatchCancelError struct {
@@ -2925,6 +2978,13 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 	case *waevents.Disconnected:
 		b.handleDisconnected("")
 	case *waevents.LoggedOut:
+		b.mu.Lock()
+		// Only the current client's logout counts. Unlinking here replaces the
+		// client, and a logout from the old one can still be on its way.
+		if source == nil || b.client == source {
+			b.loggedOut = true
+		}
+		b.mu.Unlock()
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
 	case *waevents.StreamReplaced:
 		b.handleDisconnected("stream replaced")
@@ -2955,6 +3015,8 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 		b.handlePairError(fmt.Errorf("scan the QR code again after enabling multi-device support in WhatsApp"))
 	case *waevents.Message:
 		return b.handleMessageWithSource(source, evt)
+	case *waevents.UndecryptableMessage:
+		b.handleUndecryptableMessageWithSource(source, evt)
 	case *waevents.Receipt:
 		b.handleReceipt(evt)
 	case *waevents.ChatPresence:
@@ -3022,6 +3084,7 @@ func (b *Bridge) handleDisconnected(reason string) {
 func (b *Bridge) handlePairSuccess(_ *waevents.PairSuccess) {
 	b.mu.Lock()
 	b.pairing = false
+	b.loggedOut = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
 	b.mu.Unlock()
@@ -3125,11 +3188,19 @@ func (b *Bridge) handleMessageWithSource(source *whatsmeow.Client, evt *waevents
 			Str("msg_id", string(evt.Info.ID)).
 			Msg("WhatsApp message not committed to ingress; leaving it for redelivery")
 	}
+	var legacyErr error
 	now := time.Now()
 	if b.legacyTakesDelivery(dedupeKey, committed, now) {
-		if err := b.handleLegacyMessageRecovering(evt, chatJID); err == nil && !committed {
+		legacyErr = b.handleLegacyMessageRecovering(evt, chatJID)
+		if legacyErr == nil && !committed {
 			b.legacyTook(dedupeKey, now)
 		}
+	}
+	b.mu.RLock()
+	ingressOwned := b.ingressOwned
+	b.mu.RUnlock()
+	if committed && ((ingressOwned && dedupeKey != "") || legacyErr == nil) {
+		b.maybeTriggerUndecryptableBackfill(source, chatJID, evt)
 	}
 	return committed
 }
@@ -3613,6 +3684,9 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 	}
 	anyMetadataChanged := false
 	touchedGroups := make(map[string]watypes.JID)
+	totalMessages := 0
+	parsedMessages := 0
+	parseErrors := 0
 	for _, conversation := range evt.Data.GetConversations() {
 		if conversation == nil {
 			continue
@@ -3629,12 +3703,15 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 			if webMsg == nil {
 				continue
 			}
+			totalMessages++
 			msgEvt, err := cli.ParseWebMessage(watypes.EmptyJID, webMsg)
 			if err != nil {
+				parseErrors++
 				b.logger.Debug().Err(err).Msg("Failed to parse WhatsApp history sync message")
 				continue
 			}
 			b.handleMessageWithoutIngress(msgEvt)
+			parsedMessages++
 			hadParsedMessage = true
 		}
 		if hadParsedMessage {
@@ -3657,6 +3734,13 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 			}
 		}
 	}
+	b.logger.Info().
+		Str("sync_type", evt.Data.GetSyncType().String()).
+		Int("conversations", len(evt.Data.GetConversations())).
+		Int("messages", totalMessages).
+		Int("parsed", parsedMessages).
+		Int("parse_errors", parseErrors).
+		Msg("Processed WhatsApp history sync payload")
 	if anyMetadataChanged && b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
 	}

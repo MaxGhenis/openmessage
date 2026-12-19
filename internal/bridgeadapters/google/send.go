@@ -42,6 +42,7 @@ var reactionSendClientFor = func(cli *client.Client) reactionSendClient {
 }
 
 type readSendClient interface {
+	FetchMessages(ctx context.Context, conversationID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
 	MarkRead(ctx context.Context, conversationID, messageID string) error
 }
 
@@ -501,11 +502,9 @@ func (a *Adapter) SendReaction(
 	return bridge.SendResult{}, nil
 }
 
-// ErrGoogleReadReceiptClientChanged reports that the connected Google Messages
-// transport client was replaced before an outbound read receipt could be sent.
 var ErrGoogleReadReceiptClientChanged = errors.New("Google read receipt transport client changed")
 
-func (a *Adapter) connectedReadClient() (*client.Client, error) {
+func (a *Adapter) connectedReadClient(expected any, pinned bool) (*client.Client, error) {
 	if a == nil || a.host == nil || !a.host.Connected.Load() {
 		return nil, notConnectedReadError()
 	}
@@ -513,26 +512,49 @@ func (a *Adapter) connectedReadClient() (*client.Client, error) {
 	if cli == nil || cli.GM == nil {
 		return nil, notConnectedReadError()
 	}
+	if pinned && cli.GM != expected {
+		return nil, bridge.OpError{
+			Class: bridge.FailureUnsupported, Dispatch: bridge.DispatchNotCalled,
+			Operation: "mark_read", Fingerprint: "google_read_receipt_client_changed",
+			Cause: ErrGoogleReadReceiptClientChanged,
+		}
+	}
 	return cli, nil
 }
 
-// MarkReadWithClient advances the remote Google Messages read cursor strictly
-// when client matches the currently connected libgm client.
-func (a *Adapter) MarkReadWithClient(ctx context.Context, client any, conversationID, messageID string) error {
-	cli, err := a.connectedReadClient()
+func (a *Adapter) ListReadMessagesWithClient(ctx context.Context, expected any, conversationID string) ([]bridge.GoogleReadMessage, error) {
+	cli, err := a.connectedReadClient(expected, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if client == nil || cli.GM != client {
-		return bridge.OpError{
-			Class:       bridge.FailureUnsupported,
-			Operation:   "mark_read",
-			Fingerprint: "google_read_receipt_client_changed",
-			Dispatch:    bridge.DispatchNotCalled,
-			Cause:       ErrGoogleReadReceiptClientChanged,
+	if err := rejectDisplacedRemoteID("list_messages", conversationID); err != nil {
+		return nil, err
+	}
+	if held := a.holdIfPhoneSilent("list_messages"); held != nil {
+		return nil, *held
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancel()
+	// A speculative lookup must never hold outgoing texts or retire a connection.
+	resp, err := readSendClientFor(cli).FetchMessages(ctx, conversationID, 50, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("Google returned no message list")
+	}
+	messages := make([]bridge.GoogleReadMessage, len(resp.GetMessages()))
+	for i, m := range resp.GetMessages() {
+		messages[i] = bridge.GoogleReadMessage{
+			ID: m.GetMessageID(), TimestampUS: m.GetTimestamp(),
+			FromMe: client.MessageIsFromMe(m), System: strings.HasPrefix(client.MessageStatusString(m), "TOMBSTONE"),
 		}
 	}
-	return a.markReadWithResolvedClient(ctx, cli, bridge.ReadReceiptRequest{
+	return messages, nil
+}
+
+func (a *Adapter) MarkReadWithClient(ctx context.Context, client any, conversationID, messageID string) error {
+	return a.markRead(ctx, client, true, bridge.ReadReceiptRequest{
 		Conversation: bridge.ConversationRef{RemoteID: conversationID},
 		Messages:     []bridge.MessageRef{{RemoteID: messageID}},
 	})
@@ -541,14 +563,14 @@ func (a *Adapter) MarkReadWithClient(ctx context.Context, client any, conversati
 // MarkRead advances the remote Google Messages read cursor through the
 // connected libgm client retained by the lifecycle-owned App generation.
 func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
-	cli, err := a.connectedReadClient()
+	return a.markRead(ctx, nil, false, req)
+}
+
+func (a *Adapter) markRead(ctx context.Context, expected any, pinned bool, req bridge.ReadReceiptRequest) error {
+	cli, err := a.connectedReadClient(expected, pinned)
 	if err != nil {
 		return err
 	}
-	return a.markReadWithResolvedClient(ctx, cli, req)
-}
-
-func (a *Adapter) markReadWithResolvedClient(ctx context.Context, cli *client.Client, req bridge.ReadReceiptRequest) error {
 	transport := readSendClientFor(cli)
 	if transport == nil {
 		return notConnectedReadError()
@@ -583,7 +605,7 @@ func (a *Adapter) markReadWithResolvedClient(ctx context.Context, cli *client.Cl
 		if isPhoneWaitDeadline(readCtx, ctx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
 			err = fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
 		}
-		failure := a.classifyReadTransportError(
+		failure := a.classifyReadTransportError(cli,
 			fmt.Errorf("mark Google conversation read: %w", err),
 			"google_mark_read_failed",
 		)
@@ -591,12 +613,17 @@ func (a *Adapter) markReadWithResolvedClient(ctx context.Context, cli *client.Cl
 			// The receipt may have reached the phone, and retrying it would
 			// hold the dispatch loop for another full timeout, so it is not
 			// retried (the same call the dispatcher's own bound makes).
-			a.phoneUnanswered("mark_read", "")
+			// Automatic web receipts (pinned) never hold outgoing texts.
+			if !pinned {
+				a.phoneUnanswered("mark_read", "")
+			}
 			failure.Dispatch = bridge.DispatchUncertain
 		}
 		return failure
 	}
-	a.phoneAnswered("")
+	if !pinned {
+		a.phoneAnswered("")
+	}
 	return nil
 }
 
@@ -967,13 +994,13 @@ func preDispatchReadError(fingerprint string, cause error) bridge.OpError {
 	}
 }
 
-func (a *Adapter) classifyReadTransportError(err error, fingerprint string) bridge.OpError {
+func (a *Adapter) classifyReadTransportError(cli *client.Client, err error, fingerprint string) bridge.OpError {
 	failure := a.classifyTransportError(err, "mark_read", fingerprint)
 	// Deliberate idempotent-read divergence: even after libgm's transport call,
 	// repeating a read receipt is harmless, so failures stay retryable as
 	// DispatchNotCalled instead of becoming uncertain like text/media sends.
 	failure.Dispatch = bridge.DispatchNotCalled
-	a.reportIfAuthIndicting(failure)
+	a.reportAuthErrorForClient(cli, failure)
 	return failure
 }
 
@@ -1043,11 +1070,15 @@ func (a *Adapter) classifyMediaTransportError(
 // hiccup retrying every ~5s would otherwise bounce the Google connection
 // indefinitely — the over-reconnect throttle vector the runbook warns about.
 func (a *Adapter) reportIfAuthIndicting(failure bridge.OpError) {
+	a.reportAuthErrorForClient(nil, failure)
+}
+
+func (a *Adapter) reportAuthErrorForClient(cli *client.Client, failure bridge.OpError) {
 	switch failure.Class {
 	case bridge.FailureCredentialsExpired,
 		bridge.FailureReauthRequired,
 		bridge.FailureUpgradeRequired:
-		a.ReportError(failure)
+		a.reportErrorForClient(cli, failure)
 	}
 }
 

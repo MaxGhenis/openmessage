@@ -10,9 +10,9 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
-	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
@@ -1169,101 +1169,36 @@ func TestPendingMediaRefreshRetriesUntilMMSHydrates(t *testing.T) {
 	}
 }
 
-type recordingAppCursorObserver struct {
-	gapSeq    uint64
-	resolved  []string
-	snapshots []bridge.GoogleConversationBoundary
-}
-
-func (r *recordingAppCursorObserver) GapSeq() uint64 { return r.gapSeq }
-func (r *recordingAppCursorObserver) ObserveClientReady(any, []bridge.GoogleConversationBoundary) {}
-func (r *recordingAppCursorObserver) ObserveConversationSnapshot(snap bridge.GoogleConversationBoundary) {
-	r.snapshots = append(r.snapshots, snap)
-}
-func (r *recordingAppCursorObserver) ObserveLiveMessage(bridge.GoogleLiveMessageCandidate) {}
-func (r *recordingAppCursorObserver) ObservePendingMediaResolved(_ any, convID, msgID string) {
-	r.resolved = append(r.resolved, convID+":"+msgID)
-}
-func (r *recordingAppCursorObserver) ObserveConversationGap(bridge.GoogleConversationGap) {}
-func (r *recordingAppCursorObserver) ObserveRealtimeGap(any, string)                      {}
-
-func TestReconcilePassesObserverGapSeqUnaffectedByPhoneResponding(t *testing.T) {
-	mock := &mockGMClient{
-		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
-			gmproto.ListConversationsRequest_INBOX: {{
-				{
-					ConversationID:       "c1",
-					Unread:               false,
-					LatestMessageID:      "m1",
-					LastMessageTimestamp: 1000 * 1000,
-				},
-				{
-					ConversationID:       "c2",
-					Unread:               false,
-					LatestMessageID:      "m2",
-					LastMessageTimestamp: 2000 * 1000,
-				},
-			}},
-		},
-		fetchCalls: map[string]int{},
+func TestGoogleConversationCallbackUsesReportingClient(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
 	}
-	a := newTestApp(t, mock)
-	cli := &client.Client{GM: &libgm.Client{}}
-	gen := a.BeginGoogleGeneration(cli)
-	defer gen.Release()
-
-	obs := &recordingAppCursorObserver{gapSeq: 7}
-	a.GoogleReadCursorObserver = obs
-
-	// Simulate PhoneResponding(true) firing on a live message while reconcile runs.
-	mock.afterFetchMessages = func(convID string, _ int) {
-		if convID == "c1" {
-			gen.PhoneResponding(true)
+	defer store.Close()
+	a := &App{Store: store, Logger: zerolog.Nop()}
+	gm := &libgm.Client{}
+	var got []*gmproto.Conversation
+	a.OnGoogleConversation = func(source any, conv *gmproto.Conversation) {
+		if source != gm {
+			t.Fatalf("conversation reported by %p, want %p", source, gm)
 		}
+		got = append(got, conv)
 	}
-
-	a.reconcileRecentConversations("listen_recovered")
-
-	if len(obs.snapshots) != 2 {
-		t.Fatalf("snapshots = %d, want 2", len(obs.snapshots))
+	gen := a.BeginGoogleGeneration(&client.Client{GM: gm})
+	live := &gmproto.Conversation{ConversationID: "c", LatestMessageID: "1", LastMessageTimestamp: 1001}
+	history := &gmproto.Conversation{ConversationID: "c", LatestMessageID: "2", LastMessageTimestamp: 1002}
+	gen.Handler.Handle(&events.ClientReady{Conversations: []*gmproto.Conversation{history}})
+	gen.Handler.Handle(live)
+	catchUp := a.beginGoogleCatchUp("startup_backfill")
+	if err := catchUp.storeConversation(history); err != nil {
+		t.Fatal(err)
 	}
-	for i, snap := range obs.snapshots {
-		if snap.GapSeq != 7 {
-			t.Fatalf("snapshot[%d].GapSeq = %d, want 7", i, snap.GapSeq)
-		}
+	gen.Release()
+	if err := catchUp.storeConversation(live); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestPendingMediaRefreshNotifiesCursorObserverOnResolution(t *testing.T) {
-	hydrated := &gmproto.Message{
-		MessageID:      "m1",
-		ConversationID: "c1",
-		Timestamp:      500 * 1000,
-		Type:           2,
-		MessageInfo: []*gmproto.MessageInfo{{
-			Data: &gmproto.MessageInfo_MediaContent{
-				MediaContent: &gmproto.MediaContent{
-					MediaID:       "media-123",
-					MimeType:      "image/jpeg",
-					DecryptionKey: []byte{0x01, 0x02},
-				},
-			},
-		}},
-	}
-	mock := &mockGMClient{
-		messages: map[string][][]*gmproto.Message{
-			"c1": {{hydrated}},
-		},
-		fetchCalls: map[string]int{},
-	}
-	a := newTestApp(t, mock)
-	obs := &recordingAppCursorObserver{}
-	a.GoogleReadCursorObserver = obs
-
-	a.refreshPendingMediaMessageWithSchedule("c1", "m1", []time.Duration{0})
-
-	if len(obs.resolved) != 1 || obs.resolved[0] != "c1:m1" {
-		t.Fatalf("resolved = %v, want [c1:m1]", obs.resolved)
+	if len(got) != 2 || got[0] != live || got[1] != history {
+		t.Fatalf("got %v, want only the live event and the current catch-up", got)
 	}
 }
 

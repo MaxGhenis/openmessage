@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -143,17 +144,17 @@ type App struct {
 	// sendTextOverride lets tests substitute the scheduler's send. Nil in prod.
 	sendTextOverride func(conversationID, body, replyToID string) (*db.Message, error)
 	// sendMediaOverride lets tests substitute the scheduler's media send. Nil in prod.
-	sendMediaOverride        func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	Connected                atomic.Bool
-	OnConversationsChange    func()
-	OnIncomingMessage        func(*db.Message)
-	OnReadReceiptCandidate   func(bridge.ReadReceiptCandidate)
-	GoogleReadCursorObserver bridge.GoogleReadCursorObserver
-	OnMessagesChange         func(string)
-	OnStatusChange           func(bool)
-	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
-	OnWhatsAppStatusChange   func()
-	OnSignalStatusChange     func()
+	sendMediaOverride      func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	Connected              atomic.Bool
+	OnConversationsChange  func()
+	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
+	OnGoogleConversation   func(any, *gmproto.Conversation)
+	OnMessagesChange       func(string)
+	OnStatusChange         func(bool)
+	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
+	OnWhatsAppStatusChange func()
+	OnSignalStatusChange   func()
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
 	// Set this field directly in tests to inject a mock.
@@ -197,12 +198,14 @@ type App struct {
 	googleRepairPaceMu        sync.RWMutex
 	googlePull                googlePullHealth
 	googleRepairPaceCount     func() uint64
+	googleCanRepair           func() bool
 	googleSupervisorStatus    func() (GoogleSupervisorStatus, bool)
 	signalLifecycleMu         sync.RWMutex
 	signalLifecycleNotifier   SignalLifecycleNotifier
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
+	PhoneProtocols            client.PhoneProtocols
 }
 
 type GoogleStatusSnapshot struct {
@@ -629,12 +632,9 @@ func (a *App) LoadAndConnect() error {
 		a.setGoogleLastError(err.Error())
 		return fmt.Errorf("create client: %w", err)
 	}
-	if a.GoogleReadCursorObserver != nil && cli != nil && cli.GM != nil {
-		a.GoogleReadCursorObserver.ObserveClientReady(cli.GM, nil)
-	}
 	a.setClient(cli)
 
-	a.EventHandler = &client.EventHandler{
+	handler := &client.EventHandler{
 		Store:       a.Store,
 		Logger:      a.Logger,
 		SessionPath: a.SessionPath,
@@ -650,8 +650,9 @@ func (a *App) LoadAndConnect() error {
 			a.emitMessagesChange(conversationID)
 		},
 		OnTypingChange:           a.OnTypingChange,
+		OnGoogleConversation:     a.OnGoogleConversation,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
-		GoogleReadCursorObserver: a.GoogleReadCursorObserver,
+		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
@@ -675,6 +676,7 @@ func (a *App) LoadAndConnect() error {
 		OnSessionInvalid: func() {
 			a.Connected.Store(false)
 			a.setClient(nil)
+			a.PhoneProtocols.Reset()
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 			}
@@ -683,6 +685,7 @@ func (a *App) LoadAndConnect() error {
 			a.Logger.Warn().Msg("Disconnected from Google Messages")
 		},
 	}
+	a.EventHandler = handler
 	// Wrap the handler so a panic on a malformed event can't kill libgm's
 	// single long-poll goroutine (it has no recover() of its own). A dead
 	// goroutine would freeze SMS while Connected stayed true — the zombie. On
@@ -700,7 +703,7 @@ func (a *App) LoadAndConnect() error {
 				a.emitStatusChange(false)
 			}
 		}()
-		a.EventHandler.Handle(evt)
+		handler.Handle(evt)
 	})
 
 	if err := cli.GM.Connect(context.Background()); err != nil {
@@ -751,6 +754,7 @@ func (a *App) Unpair() error {
 		cli.GM.Disconnect()
 		a.setClient(nil)
 	}
+	a.PhoneProtocols.Reset()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove session: %w", err)
 	}
@@ -851,7 +855,16 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	blocked := supervisor != nil && supervisor.State == "blocked"
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
-	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing)
+	a.googleRepairPaceMu.RLock()
+	canRepair := a.googleCanRepair
+	a.googleRepairPaceMu.RUnlock()
+	cannotAutoRefresh := (canRepair != nil && !canRepair()) || blocked
+	rawAuthExpired := a.googleAuthExpired.Load()
+	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing || (rawAuthExpired && cannotAutoRefresh))
+	authExpired := rawAuthExpired && !cannotAutoRefresh
+	if cannotAutoRefresh {
+		lastError = googleExpiredLastError(lastError, supervisor)
+	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,
 		Paired:       paired,
@@ -866,7 +879,7 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		// it needs a person, though not a re-pair.
 		NeedsRepair:     needsRepair,
 		LastError:       lastError,
-		AuthExpired:     a.googleAuthExpired.Load(),
+		AuthExpired:     authExpired,
 		PhoneResponding: a.GooglePhoneResponding(),
 		RepairsPaced:    a.GoogleRepairsPaced(),
 		Reconnecting: paired && !connected && !needsRepair &&
@@ -875,6 +888,14 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		Supervisor:    supervisor,
 		PullHealth:    a.GooglePullHealth(),
 	}
+}
+
+// SetGoogleCanRepair installs the predicate reporting whether automatic Google
+// cookie refresh is configured on this host.
+func (a *App) SetGoogleCanRepair(canRepair func() bool) {
+	a.googleRepairPaceMu.Lock()
+	a.googleCanRepair = canRepair
+	a.googleRepairPaceMu.Unlock()
 }
 
 // SetGoogleSupervisorStatus installs the reader of the Google supervisor's
