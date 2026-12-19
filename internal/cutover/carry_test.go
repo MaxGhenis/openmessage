@@ -594,6 +594,7 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 				RemoteConversationID: "2873",
 				PeerIdentityIDs:      []string{aliceID},
 				PeerKeys:             []string{"e164\x1f+15550001111"},
+				ExactPeers:           true,
 			},
 			ScheduledForMS: carryTestNowMS,
 		}
@@ -628,9 +629,9 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 			t.Fatalf("FindByID(carried): %v", err)
 		}
 		expected, err := got.ExpectedTarget()
-		if err != nil || expected == nil || len(expected.PeerIdentityIDs) != 1 || expected.PeerIdentityIDs[0] != "fresh-id-alice" ||
+		if err != nil || expected == nil || !expected.ExactPeers || len(expected.PeerIdentityIDs) != 1 || expected.PeerIdentityIDs[0] != "fresh-id-alice" ||
 			len(expected.PeerKeys) != 1 || expected.PeerKeys[0] != "e164\x1f+15550001111" {
-			t.Fatalf("carried ExpectedTarget = (%+v, %v), want fresh-id-alice and Alice canonical key", expected, err)
+			t.Fatalf("carried ExpectedTarget = (%+v, %v), want ExactPeers=true, fresh-id-alice, and Alice canonical key", expected, err)
 		}
 	})
 
@@ -708,6 +709,115 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 		}
 		if len(report.Carried) != 0 || len(report.Uncarryable) != 1 || !strings.Contains(report.Uncarryable[0].Reason, "recipient snapshot") {
 			t.Fatalf("report = %+v, want 0 carried and 1 uncarryable naming recipient snapshot", report)
+		}
+	})
+
+	t.Run("adopted group preserves ExactPeers and rejects existing fresh row with ExactPeers false", func(t *testing.T) {
+		seedGroupEndpoint := func(t *testing.T, convID, aliceID, carolID string) Endpoint {
+			t.Helper()
+			ep := openCarryTestEndpoint(t, "group-"+convID)
+			if err := ep.Store.UpsertAccount(sqlite.Account{
+				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatalf("UpsertAccount(): %v", err)
+			}
+			if err := ep.Store.UpsertConversation(sqlite.Conversation{
+				ConversationID: convID, AccountID: "google-primary", RemoteConversationID: "2899",
+				Kind: sqlite.ConversationKindGroup, Title: "Alice + Carol",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(): %v", err)
+			}
+			for _, peer := range []struct{ id, num, name string }{
+				{aliceID, "+15550001111", "Alice"},
+				{carolID, "+15550003333", "Carol"},
+			} {
+				if err := ep.Store.UpsertIdentity(sqlite.Identity{
+					IdentityID: peer.id, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+					CanonicalValue: peer.num, RawValue: peer.num, DisplayName: peer.name,
+					MetadataJSON: "{}", CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+				}); err != nil {
+					t.Fatalf("UpsertIdentity(%s): %v", peer.name, err)
+				}
+			}
+			if err := ep.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+				{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: "google-primary", ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+			}); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(): %v", err)
+			}
+			return ep
+		}
+
+		old := seedGroupEndpoint(t, "old-grp-conv", "old-grp-alice", "old-grp-carol")
+		if _, _, err := old.OutboxRepository.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+			OutboxID: "outbox-grp-exact", AccountID: "google-primary", ConversationID: "old-grp-conv",
+			Kind: sqlite.OutboxKindText, IdempotencyKey: "key-grp-exact", PayloadHash: "hash-grp-exact",
+			Operation: "text.send", LocalMessageID: "msg-grp-exact", TransportRequestID: "req-grp-exact",
+			ExpectedTarget: &sqlite.ExpectedTarget{
+				Kind:                 sqlite.ConversationKindGroup,
+				RemoteConversationID: "2899",
+				PeerIdentityIDs:      []string{"old-grp-alice", "old-grp-carol"},
+				PeerKeys:             []string{"e164\x1f+15550001111", "e164\x1f+15550003333"},
+				ExactPeers:           true,
+			},
+			ScheduledForMS: carryTestNowMS,
+		}, sqlite.Message{
+			MessageID: "msg-grp-exact", ConversationID: "old-grp-conv", AccountID: "google-primary",
+			RemoteMessageID: "req-grp-exact", Direction: sqlite.MessageDirectionOutgoing,
+			Body: "adopted group send", State: sqlite.MessageStateActive, OccurredAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("seed old adopted group intent: %v", err)
+		}
+
+		// 1. Fresh carry preserves ExactPeers=true.
+		freshClean := seedGroupEndpoint(t, "fresh-grp-clean", "fresh-grp-alice", "fresh-grp-carol")
+		report, err := CarryPendingOutbox(ctx, old, freshClean)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(group exact): %v", err)
+		}
+		if len(report.Carried) != 1 || len(report.Uncarryable) != 0 {
+			t.Fatalf("report(group exact) = %+v, want 1 carried", report)
+		}
+		carriedRow, err := freshClean.OutboxRepository.FindByID(ctx, "outbox-grp-exact")
+		if err != nil {
+			t.Fatalf("FindByID(carried group): %v", err)
+		}
+		carriedTarget, err := carriedRow.ExpectedTarget()
+		if err != nil || carriedTarget == nil || !carriedTarget.ExactPeers || len(carriedTarget.PeerIdentityIDs) != 2 {
+			t.Fatalf("carried group ExpectedTarget = (%+v, %v), want ExactPeers=true with 2 peers", carriedTarget, err)
+		}
+
+		// 2. Otherwise identical existing fresh row with ExactPeers=false is rejected as uncarryable.
+		freshWeaker := seedGroupEndpoint(t, "fresh-grp-weaker", "fresh-w-alice", "fresh-w-carol")
+		if _, _, err := freshWeaker.OutboxRepository.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+			OutboxID: "fresh-grp-weaker-row", AccountID: "google-primary", ConversationID: "fresh-grp-weaker",
+			Kind: sqlite.OutboxKindText, IdempotencyKey: "key-grp-exact", PayloadHash: "hash-grp-exact",
+			Operation: "text.send", LocalMessageID: "fresh-grp-weaker-msg", TransportRequestID: "fresh-grp-weaker-req",
+			ExpectedTarget: &sqlite.ExpectedTarget{
+				Kind:                 sqlite.ConversationKindGroup,
+				RemoteConversationID: "2899",
+				PeerIdentityIDs:      []string{"fresh-w-alice", "fresh-w-carol"},
+				PeerKeys:             []string{"e164\x1f+15550001111", "e164\x1f+15550003333"},
+				ExactPeers:           false,
+			},
+			ScheduledForMS: carryTestNowMS,
+		}, sqlite.Message{
+			MessageID: "fresh-grp-weaker-msg", ConversationID: "fresh-grp-weaker", AccountID: "google-primary",
+			RemoteMessageID: "fresh-grp-weaker-req", Direction: sqlite.MessageDirectionOutgoing,
+			Body: "adopted group send", State: sqlite.MessageStateActive, OccurredAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("seed fresh weaker group intent: %v", err)
+		}
+		weakerReport, err := CarryPendingOutbox(ctx, old, freshWeaker)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(weaker ExactPeers=false): %v", err)
+		}
+		if len(weakerReport.Carried) != 0 || len(weakerReport.Uncarryable) != 1 || !strings.Contains(weakerReport.Uncarryable[0].Reason, "recipient snapshot") {
+			t.Fatalf("weakerReport = %+v, want 0 carried and 1 uncarryable naming recipient snapshot", weakerReport)
 		}
 	})
 }

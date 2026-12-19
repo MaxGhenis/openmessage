@@ -670,20 +670,81 @@ func (r *OutboxRepository) enqueue(
 	var row OutboxItem
 	switch affected {
 	case 1:
-		expectedRemoteID := item.ExpectedRemoteConversationID
-		if expectedRemoteID == "" && item.ExpectedTarget != nil {
-			expectedRemoteID = item.ExpectedTarget.RemoteConversationID
-		}
-		if expectedRemoteID != "" || item.ExpectedTarget != nil {
-			var actualRemoteID string
-			var actualKind ConversationKind
+		var actualRemoteID string
+		var actualKind ConversationKind
+		haveConv := false
+		if item.ExpectedRemoteConversationID != "" || item.ExpectedTarget != nil {
 			bindErr := tx.QueryRowContext(ctx, `
 				SELECT remote_conversation_id, kind FROM conversations
 				WHERE account_id = ? AND conversation_id = ?
 			`, item.AccountID, item.ConversationID).Scan(&actualRemoteID, &actualKind)
-			if errors.Is(bindErr, sql.ErrNoRows) ||
-				(bindErr == nil && expectedRemoteID != "" && actualRemoteID != expectedRemoteID) ||
-				(bindErr == nil && item.ExpectedTarget != nil && item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind) {
+			if errors.Is(bindErr, sql.ErrNoRows) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q missing before enqueue: %w",
+					item.OutboxID,
+					item.ConversationID,
+					ErrConversationIdentityConflict,
+				)
+			}
+			if bindErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
+			}
+			haveConv = true
+			if strings.HasPrefix(strings.TrimSpace(actualRemoteID), DisplacedRemoteIDPrefix) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q for conversation %q (%s): %w",
+					item.OutboxID,
+					item.ConversationID,
+					actualRemoteID,
+					ErrDisplacedConversation,
+				)
+			}
+		}
+		if item.SendAgainOfOutboxID != "" && item.ExpectedTarget != nil {
+			if item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q kind changed from %q to %q: %w",
+					item.OutboxID,
+					item.ConversationID,
+					item.ExpectedTarget.Kind,
+					actualKind,
+					ErrConversationIdentityConflict,
+				)
+			}
+			if len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
+				currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
+				if peerErr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
+				}
+				if !peerIDSetExactMatch(item.ExpectedTarget.PeerIdentityIDs, currentPeers) {
+					return OutboxItem{}, "", fmt.Errorf(
+						"enqueue outbox item %q: conversation %q peer roster changed before send again: %w",
+						item.OutboxID,
+						item.ConversationID,
+						ErrConversationIdentityConflict,
+					)
+				}
+			}
+			if actualRemoteID != item.ExpectedTarget.RemoteConversationID {
+				refreshed := *item.ExpectedTarget
+				refreshed.RemoteConversationID = actualRemoteID
+				refreshedJSON, merr := marshalExpectedTarget(&refreshed)
+				if merr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, merr)
+				}
+				if _, uerr := tx.ExecContext(ctx, `
+					UPDATE outbox SET expected_target_json = ? WHERE outbox_id = ?
+				`, refreshedJSON, item.OutboxID); uerr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: refresh rebound expected target: %w", item.OutboxID, uerr)
+				}
+			}
+		} else {
+			expectedRemoteID := item.ExpectedRemoteConversationID
+			if expectedRemoteID == "" && item.ExpectedTarget != nil {
+				expectedRemoteID = item.ExpectedTarget.RemoteConversationID
+			}
+			if haveConv && ((expectedRemoteID != "" && actualRemoteID != expectedRemoteID) ||
+				(item.ExpectedTarget != nil && item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind)) {
 				return OutboxItem{}, "", fmt.Errorf(
 					"enqueue outbox item %q: conversation %q binding/kind changed from (%q,%q) to (%q,%q): %w",
 					item.OutboxID,
@@ -695,22 +756,19 @@ func (r *OutboxRepository) enqueue(
 					ErrConversationIdentityConflict,
 				)
 			}
-			if bindErr != nil {
-				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
-			}
-		}
-		if item.ExpectedTarget != nil && len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
-			currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
-			if peerErr != nil {
-				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
-			}
-			if !peerIDSetExactMatch(item.ExpectedTarget.PeerIdentityIDs, currentPeers) {
-				return OutboxItem{}, "", fmt.Errorf(
-					"enqueue outbox item %q: conversation %q peer roster changed before enqueue: %w",
-					item.OutboxID,
-					item.ConversationID,
-					ErrConversationIdentityConflict,
-				)
+			if item.ExpectedTarget != nil && len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
+				currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
+				if peerErr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
+				}
+				if !expectedTargetMatchesCurrent(item.ExpectedTarget, actualKind, actualRemoteID, currentPeers) {
+					return OutboxItem{}, "", fmt.Errorf(
+						"enqueue outbox item %q: conversation %q peer roster changed before enqueue: %w",
+						item.OutboxID,
+						item.ConversationID,
+						ErrConversationIdentityConflict,
+					)
+				}
 			}
 		}
 		row, err = scanOutboxItem(tx.QueryRowContext(ctx, `
@@ -2777,26 +2835,36 @@ func (r *OutboxRepository) reconcileConfirmTx(
 	var (
 		outboxID                string
 		state                   OutboxState
+		kind                    OutboxKind
 		localMessageID          sql.NullString
 		persistedResultRemoteID sql.NullString
 		localRemoteMessageID    sql.NullString
+		localBody               string
+		bridgeKey               string
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT
 			o.outbox_id,
 			o.state,
+			o.kind,
 			o.local_message_id,
 			o.result_remote_id,
-			m.remote_message_id
+			m.remote_message_id,
+			COALESCE(m.body, ''),
+			COALESCE(a.bridge_key, '')
 		FROM outbox AS o
 		LEFT JOIN messages AS m ON m.message_id = o.local_message_id
+		LEFT JOIN accounts AS a ON a.account_id = o.account_id
 		WHERE o.account_id = ? AND o.transport_request_id = ?
 	`, req.AccountID, req.TransportRequestID).Scan(
 		&outboxID,
 		&state,
+		&kind,
 		&localMessageID,
 		&persistedResultRemoteID,
 		&localRemoteMessageID,
+		&localBody,
+		&bridgeKey,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
@@ -2807,6 +2875,23 @@ func (r *OutboxRepository) reconcileConfirmTx(
 
 	switch state {
 	case OutboxUncertain, OutboxStoreFailed:
+		// Google sends media captions in a separate transport call; if an
+		// uncertain captioned Google media send receives a tagged image echo,
+		// bind the image's remote ID while preserving uncertainty until the
+		// caption is separately settled (or kept uncertain when withheld).
+		if state == OutboxUncertain &&
+			kind == OutboxKindMedia &&
+			captionText(localBody) != "" &&
+			(bridgeKey == "google_messages" || bridgeKey == "google") {
+			bound, berr := r.bindUncertainMediaTx(ctx, tx, req.AccountID, req.TransportRequestID, req.ResultRemoteID)
+			if berr != nil {
+				return "", berr
+			}
+			if bound {
+				return ReconcileOutcomeEnriched, nil
+			}
+			return ReconcileOutcomeNoop, nil
+		}
 		nowMS, err := r.nowMS("reconcile transport result")
 		if err != nil {
 			return "", err

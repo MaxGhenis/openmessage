@@ -1539,7 +1539,6 @@ func missingDerivedGooglePeerRoster(
 		len(ref.Peers) == 0
 }
 
-// expectedTargetMismatch checks an intent's persisted immutable target snapshot
 // expectedTargetMismatch verifies a persisted expected_target_json snapshot
 // against the current conversation at dispatch time and reports whether the
 // transport should enforce ExactPeers (true for adopted legacy Google sends,

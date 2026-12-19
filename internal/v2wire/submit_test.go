@@ -1271,8 +1271,29 @@ func TestSendAgainAfterVerifiedSameRecipientRebindAndDisplacement(t *testing.T) 
 				t.Fatalf("dispatched requests = %+v, want 1 to rebound RemoteID %q", reqs, newRemoteID)
 			}
 
-			// 3. If the rebound thread's roster then changes to Bob, SendAgain refuses with ErrConversationIdentityConflict.
-			const bobID = "identity-bob-rebind-reject-" + mode
+			// 3. Displacing the conversation after the successor committed must STILL
+			// allow an identical idempotent replay of SendAgain(sub, key), while a
+			// brand-new key fails with ErrInvalidState.
+			if _, err := v2.DisplaceConversationRemoteID(googleAccountID, newRemoteID, nowMS+2500); err != nil {
+				t.Fatalf("DisplaceConversationRemoteID(after commit): %v", err)
+			}
+			replayDisplaced, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-rebound-"+mode)
+			if err != nil {
+				t.Fatalf("SendAgain(replay after displacement/%s): %v", mode, err)
+			}
+			if !replayDisplaced.Deduplicated || replayDisplaced.OutboxID != resent.OutboxID {
+				t.Fatalf("replayDisplaced = %+v, want deduplicated %q", replayDisplaced, resent.OutboxID)
+			}
+			if _, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-new-while-displaced-"+mode); !errors.Is(err, messaging.ErrInvalidState) {
+				t.Fatalf("SendAgain(new key while displaced/%s) error = %v, want ErrInvalidState", mode, err)
+			}
+
+			// 4. Rebind back and swap the roster to Bob: identical replay still returns
+			// the committed successor, while a brand-new key refuses with ErrConversationIdentityConflict.
+			if err := v2.ReassignConversationRemoteID(googleAccountID, "2656", v2ConvID, nowMS+2800); err != nil {
+				t.Fatalf("ReassignConversationRemoteID(2656): %v", err)
+			}
+			bobID := "identity-bob-rebind-reject-" + mode
 			if err := v2.UpsertIdentity(sqlite.Identity{
 				IdentityID: bobID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
 				CanonicalValue: "+15559998888", RawValue: "+15559998888", DisplayName: "Bob",
@@ -1285,6 +1306,13 @@ func TestSendAgainAfterVerifiedSameRecipientRebindAndDisplacement(t *testing.T) 
 				Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
 			}}); err != nil {
 				t.Fatalf("ReplaceConversationParticipants(Bob): %v", err)
+			}
+			replayReplaced, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-rebound-"+mode)
+			if err != nil {
+				t.Fatalf("SendAgain(replay after replacement/%s): %v", mode, err)
+			}
+			if !replayReplaced.Deduplicated || replayReplaced.OutboxID != resent.OutboxID {
+				t.Fatalf("replayReplaced = %+v, want deduplicated %q", replayReplaced, resent.OutboxID)
 			}
 			if _, err := service.SendAgain(context.Background(), sub.OutboxID, "send-again-replacement-"+mode); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 				t.Fatalf("SendAgain(after replacement/%s) error = %v, want ErrConversationIdentityConflict", mode, err)

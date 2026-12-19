@@ -377,8 +377,13 @@ func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *t
 		failure := requireMediaOpError(t, err)
 		if failure.Class != bridge.FailureRecipientMismatch ||
 			failure.Operation != "send_media" ||
+			failure.Fingerprint != "google_caption_conversation_roster_mismatch" ||
 			failure.Dispatch != bridge.DispatchUncertain {
-			t.Fatalf("failure = %+v, want recipient_mismatch send_media with DispatchUncertain", failure)
+			t.Fatalf("failure = %+v, want recipient_mismatch send_media google_caption_conversation_roster_mismatch with DispatchUncertain", failure)
+		}
+		msg := failure.Error()
+		if !strings.Contains(msg, "image was sent") || !strings.Contains(msg, "withheld the caption") || strings.Contains(msg, "sent nothing") {
+			t.Fatalf("caption refusal diagnostic = %q, want image-sent + caption-withheld without 'sent nothing'", msg)
 		}
 		if !mediaSentCalled {
 			t.Fatal("MediaSent callback did not run after image succeeded")
@@ -488,6 +493,43 @@ func TestSendMediaRechecksExactPeersBeforeCaptionAndPreservesDeliveredImage(t *t
 		delivery, err := service.Get(ctx, sub.OutboxID)
 		if err != nil || delivery.State != messaging.OutboxUncertain {
 			t.Fatalf("delivery = (%+v, %v), want uncertain (delivered image preserved)", delivery, err)
+		}
+		outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		rowBeforeEcho, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(before echo): %v", err)
+		}
+		if rowBeforeEcho.ErrorDetail == nil ||
+			!strings.Contains(*rowBeforeEcho.ErrorDetail, "image was sent") ||
+			!strings.Contains(*rowBeforeEcho.ErrorDetail, "withheld the caption") ||
+			strings.Contains(*rowBeforeEcho.ErrorDetail, "sent nothing") {
+			t.Fatalf("persisted error_detail = %v, want image-sent + caption-withheld diagnostic", rowBeforeEcho.ErrorDetail)
+		}
+		// A tagged image echo must bind the image's remote ID while keeping the
+		// row uncertain because the caption was deliberately withheld.
+		if _, err := service.ObserveTransportEcho(ctx, messaging.TransportEcho{
+			AccountID:          reactionDispatchAccountID,
+			TransportRequestID: rowBeforeEcho.TransportRequestID,
+			RemoteMessageID:    "gm-img-tagged-echo",
+		}); err != nil {
+			t.Fatalf("ObserveTransportEcho(tagged image echo): %v", err)
+		}
+		deliveryAfterEcho, err := service.Get(ctx, sub.OutboxID)
+		if err != nil || deliveryAfterEcho.State != messaging.OutboxUncertain {
+			t.Fatalf("delivery after tagged image echo = (%+v, %v), want still uncertain", deliveryAfterEcho, err)
+		}
+		rowAfterEcho, err := outboxRepo.FindByID(ctx, sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(after echo): %v", err)
+		}
+		if rowAfterEcho.ResultRemoteID == nil || *rowAfterEcho.ResultRemoteID != "gm-img-tagged-echo" {
+			t.Fatalf("ResultRemoteID after tagged image echo = %v, want gm-img-tagged-echo", rowAfterEcho.ResultRemoteID)
+		}
+		if rowAfterEcho.ErrorDetail == nil || !strings.Contains(*rowAfterEcho.ErrorDetail, "withheld the caption") {
+			t.Fatalf("ErrorDetail after tagged image echo = %v, want caption-withheld diagnostic preserved", rowAfterEcho.ErrorDetail)
 		}
 		// Advancing the clock must never resend the delivered image.
 		clock.Advance(time.Hour)

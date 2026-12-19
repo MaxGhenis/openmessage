@@ -241,6 +241,45 @@ func (a *Adapter) refuseMovedThread(
 	}
 }
 
+// refuseMovedThreadForCaption is the post-image counterpart to
+// refuseMovedThread: the media payload has already succeeded, so it surfaces
+// DispatchUncertain with a diagnostic stating the image went out and only the
+// caption was withheld.
+func (a *Adapter) refuseMovedThreadForCaption(
+	accountID string,
+	ref bridge.ConversationRef,
+	conversation *gmproto.Conversation,
+) *bridge.OpError {
+	check := ingest.CheckGoogleSendTarget(accountID, ref, conversation)
+	if !check.Contradicts {
+		return nil
+	}
+	if a.host != nil {
+		a.host.Logger.Warn().
+			Str("operation", "send_media").
+			Str("stored_kind", check.StoredKind).
+			Str("phone_kind", check.RemoteKind).
+			Int("stored_peers", check.StoredPeers).
+			Int("phone_peers", check.RemotePeers).
+			Int("shared_peers", check.Shared).
+			Msg("Refused a Google media caption after image send: the phone's thread for this conversation now names other people")
+	}
+	return &bridge.OpError{
+		Class:       bridge.FailureRecipientMismatch,
+		Operation:   "send_media",
+		Fingerprint: "google_caption_conversation_roster_mismatch",
+		Dispatch:    bridge.DispatchUncertain,
+		Cause: fmt.Errorf(
+			"the image was sent, but the phone's Google thread for this conversation now names other people "+
+				"(this conversation: %s, %d %s; the phone's thread: %s, %d %s; %d in common), "+
+				"so the app withheld the caption",
+			check.StoredKind, check.StoredPeers, peopleNoun(check.StoredPeers),
+			check.RemoteKind, check.RemotePeers, peopleNoun(check.RemotePeers),
+			check.Shared,
+		),
+	}
+}
+
 func rejectDisplacedRemoteID(operation, remoteID string) error {
 	trimmed := strings.TrimSpace(remoteID)
 	if !strings.HasPrefix(trimmed, sqlite.DisplacedRemoteIDPrefix) {
@@ -921,8 +960,7 @@ func (a *Adapter) SendMedia(
 				failure.Dispatch = bridge.DispatchUncertain
 				return bridge.SendResult{}, failure
 			}
-			if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed); refused != nil {
-				refused.Dispatch = bridge.DispatchUncertain
+			if refused := a.refuseMovedThreadForCaption(req.AccountID, req.Conversation, refreshed); refused != nil {
 				return bridge.SendResult{}, *refused
 			}
 			if err := ctx.Err(); err != nil {
