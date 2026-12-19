@@ -943,3 +943,31 @@ func TestConfigureServeEnvRestoresPreviousValue(t *testing.T) {
 		t.Fatalf("OPENMESSAGES_DEMO=%q, want existing after restore", got)
 	}
 }
+
+func TestProactiveGoogleCookieProfile(t *testing.T) {
+	originalGOOS := runtimeGOOS
+	t.Cleanup(func() { runtimeGOOS = originalGOOS })
+	for _, tt := range []struct {
+		name, platform, enabled, profile, script string
+		native                                   bool
+		want                                     string
+	}{
+		{name: "Linux", platform: "linux", enabled: "1", profile: " /profile ", native: true, want: "/profile"},
+		{name: "macOS", platform: "darwin", enabled: "1", profile: "/profile", native: true},
+		{name: "Windows", platform: "windows", enabled: "1", profile: "/profile", native: true},
+		{name: "off", platform: "linux", profile: "/profile", native: true},
+		{name: "no profile", platform: "linux", enabled: "1", native: true},
+		{name: "unreadable profile", platform: "linux", enabled: "1", profile: "/profile"},
+		{name: "custom script", platform: "linux", enabled: "1", profile: "/profile", script: "/refresh", native: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runtimeGOOS = func() string { return tt.platform }
+			t.Setenv("OPENMESSAGE_GOOGLE_PROACTIVE_COOKIE_REFRESH", tt.enabled)
+			t.Setenv("OPENMESSAGE_CHROME_PROFILE", tt.profile)
+			t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", tt.script)
+			if got := proactiveGoogleCookieProfile(zerolog.Nop(), func() bool { return tt.native }); got != tt.want {
+				t.Errorf("profile = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

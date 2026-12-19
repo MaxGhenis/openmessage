@@ -404,6 +404,8 @@ func (h *EventHandler) handleAuthRefresh() {
 	if h.Client == nil || h.SessionPath == "" {
 		return
 	}
+	h.cookieSaveMu.Lock()
+	defer h.cookieSaveMu.Unlock()
 	// SessionData takes CookiesLock itself. Holding it here as well deadlocks
 	// when a response is waiting to write new cookies between the two reads.
 	sessionData, err := h.Client.SessionData()
