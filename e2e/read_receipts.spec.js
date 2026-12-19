@@ -837,7 +837,7 @@ test('keeps all five 44px sidebar header buttons unclipped at 390px width and ga
 
 async function googleMessage(request, body, timestamp_ms, extra = {}) {
   return postSyntheticMessage(request, {
-    conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105',
+    conversation_id: 'conv6', sender_name: 'David Kim', sender_number: '+14085550108',
     body, timestamp_ms, ...extra,
   });
 }
@@ -846,7 +846,7 @@ async function setGooglePhone(request, startMS, ids, pause = false) {
   const messages = ids.map((ID, i) => ({ ID, TimestampUS: (startMS + i) * 1000 }));
   messages.push({ ID: `older-${startMS}`, TimestampUS: (startMS - 1) * 1000 });
   const response = await request.post('/_e2e/google-phone', {
-    data: { conversation_id: 'conv1', messages, pause },
+    data: { conversation_id: 'conv6', messages, pause },
   });
   expect(response.ok()).toBe(true);
 }
@@ -855,6 +855,13 @@ async function googleReceiptIDs(request) {
   const calls = await (await request.get('/_e2e/read-receipts')).json();
   return calls.filter(c => c.platform === 'google').flatMap(c => c.message_ids);
 }
+
+test.describe('Google read receipts', () => {
+  // Use conv6 (David Kim) so multi-message bursts do not push conv1's fixture
+  // messages past the 100-row latest page expected by later e2e/ui.spec.js tests.
+  test.beforeEach(async ({ page }) => {
+    await openConversation(page, 'David Kim');
+  });
 
 for (const body of ['[Photo]', 'Image from phone', 'Video FROM PHONE', null]) {
   test(`Google waits for the phone to mark ${body || 'a missing message'} read before sending a later receipt`, async ({ page, request }) => {
@@ -972,4 +979,5 @@ test('Google burst rule does not claim newer messages sitting below the viewport
   const sentIDs = await googleReceiptIDs(request);
   expect(sentIDs).not.toContain(burst[11].source_id);
   expect(sentIDs).not.toContain(burst[10].source_id);
+});
 });
