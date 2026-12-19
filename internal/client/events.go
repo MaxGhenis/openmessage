@@ -38,6 +38,7 @@ type EventHandler struct {
 	OnSessionInvalid         OnSessionInvalid
 	OnConnectionLost         OnConnectionLost
 	OnIncomingMessage        func(*db.Message)
+	OnGoogleEditCandidates   func(conversationID, messageID string, candidates []*db.Message)
 	OnPendingMedia           func(conversationID, messageID string)
 	OnMessagesChange         func(string)
 	OnRealtimeGapRecovered   func(string)
@@ -200,13 +201,16 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	replay, err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	replay, candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
 	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
 	}
 	if replay {
 		return
+	}
+	if !evt.IsOld && len(candidates) > 0 && h.OnGoogleEditCandidates != nil {
+		h.OnGoogleEditCandidates(dbMsg.ConversationID, dbMsg.MessageID, candidates)
 	}
 
 	h.Logger.Debug().
@@ -237,12 +241,17 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 // the same SQLite transaction. It reports replays of saved copies so callers
 // can skip notifications for them.
 func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (savedReplay bool, err error) {
+	savedReplay, _, err = storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
+	return savedReplay, err
+}
+
+func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (bool, []*db.Message, error) {
 	if store == nil || dbMsg == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	switch {
@@ -254,7 +263,7 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 	if res.RestoredPlaceholderID != "" {
 		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
 	}
-	return res.SavedReplay, nil
+	return res.SavedReplay, res.EditCandidates, nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
