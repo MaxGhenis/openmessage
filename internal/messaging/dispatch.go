@@ -12,6 +12,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // Run dispatches due durable intents in passes until ctx is canceled, and
@@ -332,6 +333,15 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if missingDerivedGooglePeerRoster(dispatchLease.Platform, conversation, conversationRef) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_missing_peer_roster",
+			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
+		)
+	}
 
 	if handled, err := s.markTransportCalledForConversation(
 		ctx,
@@ -504,6 +514,15 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			"load_roster",
 			err,
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if missingDerivedGooglePeerRoster(dispatchLease.Platform, conversation, conversationRef) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_missing_peer_roster",
+			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
 
@@ -774,6 +793,15 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			"load_roster",
 			err,
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if missingDerivedGooglePeerRoster(dispatchLease.Platform, conversation, conversationRef) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_missing_peer_roster",
+			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
 
@@ -1401,6 +1429,19 @@ func (s *MessageService) conversationRef(conversation sqlite.Conversation) (brid
 		Peers:    identityKeyRefs(peers),
 		Self:     identityKeyRefs(self),
 	}, nil
+}
+
+// missingDerivedGooglePeerRoster guards derived/adopted Google conversations
+// whose peer roster disappeared while an intent was queued: CheckSendTarget
+// cannot detect a moved device-local Google thread ID when Peers is empty.
+func missingDerivedGooglePeerRoster(
+	platform bridge.Platform,
+	conversation sqlite.Conversation,
+	ref bridge.ConversationRef,
+) bool {
+	return platform == bridge.PlatformGoogle &&
+		conversation.ConversationID == v2keys.DeriveID("conversation", conversation.AccountID, conversation.RemoteConversationID) &&
+		len(ref.Peers) == 0
 }
 
 // identityKeyRefs carries identities' natural keys only: an adapter compares

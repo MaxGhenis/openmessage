@@ -1045,3 +1045,60 @@ func TestProjectorSkipsReboundGoogleConversationTargetingAnotherLegacyThread(t *
 		t.Fatalf("published conversationIDs = %v, want none after rebound skip", events.conversationIDs)
 	}
 }
+
+func TestProjectorSkipsAdoptedGoogleSendWhenLegacyParticipantsChanged(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	_, aliceV2ID, err := MirrorConversation(legacy, v2, legacyID)
+	if err != nil || aliceV2ID == legacyID {
+		t.Fatalf("MirrorConversation(alice) = (%q, %v), want derived v2 ID", aliceV2ID, err)
+	}
+	beforeRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(before): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_920_000_200_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: clock.Now,
+	}
+
+	// Send confirms in Alice's adopted thread.
+	confirmedAtMS := enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-alice-legacy-swap", AccountID: googleAccountID, ConversationID: aliceV2ID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-alice-legacy-swap",
+		RequestID: "req-alice-legacy-swap", RemoteID: "gm-alice-legacy-swap-canon",
+		Body: "private note to Alice before legacy swap",
+	})
+
+	// Before projection runs, a replacement phone's legacy snapshot updates the
+	// numeric thread ID to Bob while v2's binding stays untouched.
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Bob Replacement",
+		Participants:   `[{"name":"Bob","number":"+15559998888"}]`,
+		LastMessageTS:  confirmedAtMS + 50,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(bob): %v", err)
+	}
+
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(legacy participant swap): %v", err)
+	}
+
+	afterRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil || len(afterRows) != len(beforeRows) {
+		t.Fatalf("Bob's reused legacy thread rows = %d, %v; want unchanged %d", len(afterRows), err, len(beforeRows))
+	}
+	if hashRows, err := legacy.GetMessagesByConversation(aliceV2ID, 10); err != nil || len(hashRows) != 0 {
+		t.Fatalf("stray rows under v2 hash %q: %+v, err=%v", aliceV2ID, hashRows, err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none after legacy recipient mismatch", events.conversationIDs)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
@@ -433,5 +434,97 @@ func TestSendTextAndMediaExpectedBindingPreservesReplayWhileBlockingNewSend(t *t
 	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
 	if err != nil || len(pending) != 2 {
 		t.Fatalf("pending outbox items = %d, %v; want only the 2 originally committed items", len(pending), err)
+	}
+}
+
+type scriptedDispatchRegistry struct {
+	adapter *scripted.Adapter
+	caps    bridge.CapabilitySet
+}
+
+func (r scriptedDispatchRegistry) Capabilities(accountID string) bridge.CapabilitySet {
+	if accountID == r.adapter.AccountID() {
+		return r.caps
+	}
+	return bridge.CapabilitySet{}
+}
+
+func (r scriptedDispatchRegistry) Acquire(
+	ctx context.Context,
+	accountID string,
+	cap bridge.Capability,
+) (*bridge.DispatchLease, error) {
+	if accountID != r.adapter.AccountID() {
+		return nil, bridge.ErrAccountNotFound
+	}
+	return &bridge.DispatchLease{
+		AccountID:  accountID,
+		Platform:   r.adapter.Platform(),
+		Generation: 1,
+		Ctx:        ctx,
+		Text:       r.adapter,
+		Media:      r.adapter,
+	}, nil
+}
+
+func TestAdoptedGoogleQueuedTextAndMediaRefuseDispatchWhenRosterCleared(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	registry := scriptedDispatchRegistry{
+		adapter: adapter,
+		caps:    bridge.CapabilitySet{TextSend: true, MediaSend: true},
+	}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	// Both text and media submissions succeed while Alice's migrated peer roster is present.
+	textSub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID,
+		Body:           "queued text to Alice",
+		IdempotencyKey: "queued-google-text-roster-clear",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	mediaSub, err := SubmitMedia(context.Background(), deps, MediaInput{
+		ConversationID: legacyID,
+		Content:        bytes.NewReader([]byte("queued image")),
+		Filename:       "alice.jpg",
+		MIME:           "image/jpeg",
+		Caption:        "queued photo to Alice",
+		IdempotencyKey: "queued-google-media-roster-clear",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMedia(): %v", err)
+	}
+
+	// Simulate an empty-participant live snapshot wiping the peer roster before dispatch.
+	if err := v2.ReplaceConversationParticipants(v2ConvID, nil); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(clear): %v", err)
+	}
+
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	if got := adapter.TextRequests(); len(got) != 0 {
+		t.Fatalf("scripted Google text sends = %+v, want 0 when peer roster cleared", got)
+	}
+	if got := adapter.MediaRequests(); len(got) != 0 {
+		t.Fatalf("scripted Google media sends = %+v, want 0 when peer roster cleared", got)
+	}
+	for _, outboxID := range []string{textSub.OutboxID, mediaSub.OutboxID} {
+		delivery, err := service.Get(context.Background(), outboxID)
+		if err != nil {
+			t.Fatalf("service.Get(%q): %v", outboxID, err)
+		}
+		if delivery.State != messaging.OutboxRejected || delivery.ErrorCode != "google_missing_peer_roster" {
+			t.Fatalf("delivery %q = %+v, want rejected/google_missing_peer_roster", outboxID, delivery)
+		}
 	}
 }

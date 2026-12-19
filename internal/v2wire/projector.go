@@ -137,6 +137,18 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 		return "", false, err
 	}
 	if resolved != "" {
+		// For adopted Google conversations (v2 ID != legacy ID), verify the
+		// legacy thread still names the same peer roster before projecting so a
+		// legacy-side phone-swap update cannot receive another person's send.
+		if conv.AccountID == googleAccountID && conv.ConversationID != conv.RemoteConversationID {
+			matches, merr := googleLegacyRosterMatchesV2(p.Legacy, p.V2Store, conv, resolved)
+			if merr != nil {
+				return "", false, merr
+			}
+			if !matches {
+				return "", false, nil
+			}
+		}
 		return resolved, true, nil
 	}
 	// Do not project a displaced or rebound Google conversation whose remote ID

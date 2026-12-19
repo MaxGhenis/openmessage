@@ -2734,10 +2734,12 @@ Rules worth knowing when a quote looks wrong:
   lookup. A delivery that fails with `signal reply target not found` is that
   case. Check the quoted message's own outbox row
   (`GET /api/v1/outbox/<outbox_id>`).
-- On legacy-primary with `OPENMESSAGES_V2_SEND=1`, the mirror reuses an
-  existing bare-ID Signal target in v2 when it is outgoing or has a stored
-  sender identity (so dispatch carries the quote author without adding a
-  `legacy-reply:` copy). Otherwise it keys the target by its legacy ID
+- On legacy-primary with `OPENMESSAGES_V2_SEND=1`, the mirror first reuses any
+  existing prefixed `signal:<ts>` copy (preserving idempotency keys across
+  retries if ingest later adds a bare-ID row). Otherwise it reuses an existing
+  bare-ID Signal target in v2 when it is outgoing or has a stored sender
+  identity (so dispatch carries the quote author without adding a
+  `legacy-reply:` copy). In all other cases it keys the target by its legacy ID
   (`signal:<ts>`) with no sender or attachment, which still quotes from its
   legacy row when that row exists; if the legacy lookup fails, the send fails
   before signal-cli runs rather than quoting the mirror's sender-less copy.

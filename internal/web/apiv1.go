@@ -528,9 +528,18 @@ func (a *v1API) listPending(w http.ResponseWriter, r *http.Request) {
 	if !a.enabled(w) || !a.serviceAvailable(w) {
 		return
 	}
+	conversationID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	if !a.primary && conversationID != "" && a.legacy != nil && a.v2 != nil && a.v2.V2Store != nil {
+		resolved, err := v2wire.ResolveConversationIDForRead(a.legacy, a.v2.V2Store, conversationID)
+		if err != nil {
+			a.writeError(w, err)
+			return
+		}
+		conversationID = resolved
+	}
 	deliveries, err := a.v2.Service.ListPending(r.Context(), messaging.ListPendingQuery{
 		AccountID:      strings.TrimSpace(r.URL.Query().Get("account_id")),
-		ConversationID: strings.TrimSpace(r.URL.Query().Get("conversation_id")),
+		ConversationID: conversationID,
 		Limit:          queryIntClamped(r, "limit", 100, 500),
 	})
 	if err != nil {

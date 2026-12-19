@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -245,6 +246,169 @@ func resolveLegacyConversationID(legacy *db.Store, conv sqlite.Conversation) (st
 		}
 	}
 	return "", nil
+}
+
+type legacyParticipantJSON struct {
+	Name      string `json:"name"`
+	Number    string `json:"number"`
+	Phone     string `json:"phone"`
+	Email     string `json:"email"`
+	ID        string `json:"id"`
+	ContactID string `json:"contact_id"`
+	IsMe      bool   `json:"is_me"`
+	IsMeCamel bool   `json:"isMe"`
+}
+
+func googleIdentityCanonicalKey(accountID string, kind sqlite.IdentityKind, canonical string) string {
+	if key, err := v2keys.IdentityKey(accountID, "sms", canonical); err == nil {
+		return key.Kind + "\x1f" + key.Canonical
+	}
+	return string(kind) + "\x1f" + strings.TrimSpace(canonical)
+}
+
+// googleLegacyRosterMatchesV2 checks whether an adopted Google v2 conversation
+// and its corresponding legacy conversation agree on kind and peer identities.
+// Returning false prevents sending into or projecting onto a device-local
+// Google thread ID that a phone swap or snapshot reassigned to another person.
+func googleLegacyRosterMatchesV2(
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	conv sqlite.Conversation,
+	legacyConvID string,
+) (bool, error) {
+	if legacy == nil || v2 == nil || conv.AccountID != googleAccountID {
+		return false, nil
+	}
+	legacyConv, err := legacy.GetConversation(legacyConvID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if legacyConv.IsGroup != (conv.Kind == sqlite.ConversationKindGroup) {
+		return false, nil
+	}
+	v2Peers, err := v2.ListConversationPeerIdentities(conv.AccountID, conv.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	if len(v2Peers) == 0 {
+		return false, nil
+	}
+	v2Self, err := v2.ListSelfIdentities(conv.AccountID)
+	if err != nil {
+		return false, err
+	}
+	selfKeys := make(map[string]struct{}, len(v2Self))
+	for _, id := range v2Self {
+		selfKeys[googleIdentityCanonicalKey(conv.AccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+	}
+	v2PeerKeys := make(map[string]struct{}, len(v2Peers))
+	for _, peer := range v2Peers {
+		key := googleIdentityCanonicalKey(conv.AccountID, peer.Kind, peer.CanonicalValue)
+		if _, isSelf := selfKeys[key]; !isSelf {
+			v2PeerKeys[key] = struct{}{}
+		}
+	}
+	if len(v2PeerKeys) == 0 {
+		return false, nil
+	}
+	trimmed := strings.TrimSpace(legacyConv.Participants)
+	if trimmed == "" {
+		return false, nil
+	}
+	var rawParticipants []legacyParticipantJSON
+	if err := json.Unmarshal([]byte(trimmed), &rawParticipants); err != nil {
+		return false, nil
+	}
+	legacyPeerKeys := make(map[string]struct{}, len(rawParticipants))
+	for _, p := range rawParticipants {
+		val := strings.TrimSpace(p.Number)
+		if val == "" {
+			val = strings.TrimSpace(p.Phone)
+		}
+		if val == "" {
+			val = strings.TrimSpace(p.Email)
+		}
+		if val == "" {
+			val = strings.TrimSpace(p.ID)
+		}
+		if val == "" {
+			val = strings.TrimSpace(p.ContactID)
+		}
+		if val == "" || p.IsMe || p.IsMeCamel || strings.EqualFold(val, "me") {
+			continue
+		}
+		key, kerr := v2keys.IdentityKey(conv.AccountID, "sms", val)
+		if kerr != nil {
+			continue
+		}
+		canon := key.Kind + "\x1f" + key.Canonical
+		if _, isSelf := selfKeys[canon]; isSelf {
+			continue
+		}
+		legacyPeerKeys[canon] = struct{}{}
+	}
+	if len(legacyPeerKeys) == 0 {
+		return false, nil
+	}
+	shared := 0
+	for k := range legacyPeerKeys {
+		if _, ok := v2PeerKeys[k]; ok {
+			shared++
+		}
+	}
+	if conv.Kind == sqlite.ConversationKindDirect {
+		return shared == len(v2PeerKeys) && len(legacyPeerKeys) == len(v2PeerKeys), nil
+	}
+	return shared > 0, nil
+}
+
+// ResolveConversationIDForRead maps a legacy conversation ID to its adopted v2
+// conversation ID without mutating either store. Unknown, unmigrated,
+// displaced, or ambiguous IDs return the input unchanged.
+func ResolveConversationIDForRead(
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	conversationID string,
+) (string, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" || legacy == nil || v2 == nil {
+		return conversationID, nil
+	}
+	accountID, err := AccountForConversation(legacy, conversationID)
+	if err != nil {
+		// Preserve direct v2 conversation-ID filters or unknown IDs.
+		return conversationID, nil
+	}
+	_, adoptedID, err := mirrorNaturalKey(legacy, v2, accountID, conversationID)
+	if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		return conversationID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if adoptedID == "" {
+		return conversationID, nil
+	}
+	if accountID == googleAccountID {
+		conv, gerr := v2.GetConversation(adoptedID)
+		if errors.Is(gerr, sqlite.ErrNotFound) {
+			return conversationID, nil
+		}
+		if gerr != nil {
+			return "", gerr
+		}
+		matches, merr := googleLegacyRosterMatchesV2(legacy, v2, conv, conversationID)
+		if merr != nil {
+			return "", merr
+		}
+		if !matches {
+			return conversationID, nil
+		}
+	}
+	return adoptedID, nil
 }
 
 // mirrorNaturalKey returns either (remoteID, adoptedID, nil) to adopt one

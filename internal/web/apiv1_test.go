@@ -445,8 +445,16 @@ func TestMarkReadMirrorsOntoMigratedLocalDevice(t *testing.T) {
 }
 
 func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
-	h := newA3Harness(t, true)
+	h := newA3Harness(t, false)
 	const migratedLegacyID = a3GoogleConversationID
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	migratedV2ID := v2keys.DeriveID("conversation", "google-primary", migratedLegacyID)
 	if _, err := h.v2.EnsureAccount(sqlite.Account{
 		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
@@ -495,6 +503,14 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 	queued, err := repo.GetMessage(context.Background(), submission.LocalMessageID)
 	if err != nil || queued.ConversationID != migratedV2ID {
 		t.Fatalf("queued v2 message = %+v, %v; want adopted conversation_id %q", queued, err, migratedV2ID)
+	}
+
+	// Filtering pending sends by the original legacy conversation_id must find the adopted intent.
+	pendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, pendingResp, http.StatusOK)
+	pending := decodeA3JSON[[]v1PendingResponse](t, pendingResp.body)
+	if len(pending) != 1 || pending[0].OutboxID != submission.OutboxID {
+		t.Fatalf("GET /api/v1/outbox?conversation_id=%s = %+v, want [%q]", migratedLegacyID, pending, submission.OutboxID)
 	}
 }
 
