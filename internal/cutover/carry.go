@@ -12,6 +12,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // CarrySource exposes the old-store reads needed to classify pending work and
@@ -192,6 +193,28 @@ func CarryPendingOutbox(
 			continue
 		}
 
+		var carriedExpectedTarget *sqlite.ExpectedTarget
+		if intent.ExpectedTargetJSON != nil {
+			expected, perr := sqlite.ParseExpectedTarget(intent.ExpectedTargetJSON)
+			if perr != nil {
+				entry.Reason = fmt.Sprintf("expected target snapshot is malformed: %v", perr)
+				report.Uncarryable = append(report.Uncarryable, entry)
+				continue
+			}
+			if expected != nil {
+				verified, reason, verr := verifyCarryExpectedTarget(fresh, intent.AccountID, conversation, expected)
+				if verr != nil {
+					return report, fmt.Errorf("carry pending outbox item %q: verify fresh recipient roster: %w", intent.OutboxID, verr)
+				}
+				if reason != "" {
+					entry.Reason = reason
+					report.Uncarryable = append(report.Uncarryable, entry)
+					continue
+				}
+				carriedExpectedTarget = verified
+			}
+		}
+
 		item := sqlite.NewOutboxItem{
 			OutboxID:           intent.OutboxID,
 			AccountID:          intent.AccountID,
@@ -202,6 +225,7 @@ func CarryPendingOutbox(
 			Operation:          intent.Operation,
 			LocalMessageID:     *intent.LocalMessageID,
 			TransportRequestID: intent.TransportRequestID,
+			ExpectedTarget:     carriedExpectedTarget,
 			ScheduledForMS:     intent.ScheduledForMS,
 		}
 		message := sqlite.Message{
@@ -294,6 +318,11 @@ func CarryPendingOutbox(
 				report.Uncarryable = append(report.Uncarryable, entry)
 				continue
 			}
+			if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+				entry.Reason = fmt.Sprintf("fresh conversation %q recipient or binding changed during carry", conversation.ConversationID)
+				report.Uncarryable = append(report.Uncarryable, entry)
+				continue
+			}
 			return report, fmt.Errorf(
 				"carry pending outbox item %q into conversation %q: %w",
 				intent.OutboxID,
@@ -364,3 +393,75 @@ func carryEntryFromReview(intent sqlite.CarryReviewIntent) CarryEntry {
 
 var _ CarrySource = Endpoint{}
 var _ CarryTarget = Endpoint{}
+
+type carryRosterLookup interface {
+	ListConversationPeerIdentities(accountID, conversationID string) ([]sqlite.Identity, error)
+	ListSelfIdentities(accountID string) ([]sqlite.Identity, error)
+}
+
+func carryIdentityCanonicalKey(accountID string, kind sqlite.IdentityKind, canonical string) string {
+	if key, err := v2keys.IdentityKey(accountID, "sms", canonical); err == nil {
+		return key.Kind + "\x1f" + key.Canonical
+	}
+	return string(kind) + "\x1f" + strings.TrimSpace(canonical)
+}
+
+func verifyCarryExpectedTarget(
+	fresh CarryTarget,
+	accountID string,
+	conversation sqlite.Conversation,
+	expected *sqlite.ExpectedTarget,
+) (*sqlite.ExpectedTarget, string, error) {
+	if expected.Kind != "" && conversation.Kind != expected.Kind {
+		return nil, fmt.Sprintf("fresh conversation kind %q does not match expected %q", conversation.Kind, expected.Kind), nil
+	}
+	if len(expected.PeerKeys) == 0 {
+		return nil, "expected target snapshot has no canonical peer keys", nil
+	}
+	roster, ok := fresh.(carryRosterLookup)
+	if !ok {
+		return nil, "fresh target cannot verify conversation peer roster", nil
+	}
+	peers, err := roster.ListConversationPeerIdentities(accountID, conversation.ConversationID)
+	if err != nil {
+		return nil, "", err
+	}
+	selfIDs, err := roster.ListSelfIdentities(accountID)
+	if err != nil {
+		return nil, "", err
+	}
+	selfKeys := make(map[string]struct{}, len(selfIDs))
+	for _, id := range selfIDs {
+		selfKeys[carryIdentityCanonicalKey(accountID, id.Kind, id.CanonicalValue)] = struct{}{}
+	}
+	freshPeerKeys := make(map[string]struct{}, len(peers))
+	freshPeerIDs := make([]string, 0, len(peers))
+	for _, peer := range peers {
+		key := carryIdentityCanonicalKey(accountID, peer.Kind, peer.CanonicalValue)
+		if _, isSelf := selfKeys[key]; !isSelf {
+			freshPeerKeys[key] = struct{}{}
+			freshPeerIDs = append(freshPeerIDs, peer.IdentityID)
+		}
+	}
+	if len(freshPeerKeys) == 0 {
+		return nil, "fresh conversation has no peer roster matching expected recipient", nil
+	}
+	want := make(map[string]struct{}, len(expected.PeerKeys))
+	for _, k := range expected.PeerKeys {
+		want[k] = struct{}{}
+	}
+	if len(freshPeerKeys) != len(want) {
+		return nil, "fresh conversation peer roster does not match expected recipient", nil
+	}
+	for k := range freshPeerKeys {
+		if _, exists := want[k]; !exists {
+			return nil, "fresh conversation peer roster does not match expected recipient", nil
+		}
+	}
+	return &sqlite.ExpectedTarget{
+		Kind:                 conversation.Kind,
+		RemoteConversationID: conversation.RemoteConversationID,
+		PeerIdentityIDs:      freshPeerIDs,
+		PeerKeys:             append([]string(nil), expected.PeerKeys...),
+	}, "", nil
+}

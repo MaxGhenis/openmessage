@@ -693,9 +693,22 @@ func (s *Store) RecordConfirmedSend(m *Message) error {
 // overwriting an unrelated conversation's content on a cross-conversation ID
 // conflict. It returns the conversation_id the row is stored under.
 func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, error) {
+	convID, _, err := s.RecordConfirmedSendPreservingConversationWithGuard(m, nil)
+	return convID, err
+}
+
+// RecordConfirmedSendPreservingConversationWithGuard atomically records a
+// confirmed send while optionally validating the target conversation's
+// (participants, is_group) inside the write transaction before inserting a new
+// row. Returns (storedConvID, wroteOrKept, err); wroteOrKept is false when the
+// guard permanently skips a confirmed recipient mismatch.
+func (s *Store) RecordConfirmedSendPreservingConversationWithGuard(
+	m *Message,
+	guard func(participants string, isGroup bool) (allow bool, retryable bool),
+) (string, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer tx.Rollback()
 	send := *m
@@ -707,25 +720,43 @@ func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, e
 		if strings.TrimSpace(existingConvID) != "" && existingConvID != m.ConversationID {
 			// A different conversation already owns this message ID: leave its
 			// stored row and content completely untouched.
-			return existingConvID, nil
+			return existingConvID, true, nil
 		}
 		if existingTS > 0 && existingStatus != "" {
 			send.TimestampMS = existingTS
 			send.Status = existingStatus
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return "", err
+		return "", false, err
+	}
+	if guard != nil {
+		var participants string
+		var isGroup bool
+		gerr := tx.QueryRow(`SELECT participants, is_group FROM conversations WHERE conversation_id = ?`, send.ConversationID).Scan(&participants, &isGroup)
+		if errors.Is(gerr, sql.ErrNoRows) {
+			return "", false, ErrLegacyConversationUnavailable
+		}
+		if gerr != nil {
+			return "", false, gerr
+		}
+		allow, retryable := guard(participants, isGroup)
+		if !allow {
+			if retryable {
+				return "", false, ErrLegacyConversationUnavailable
+			}
+			return "", false, nil
+		}
 	}
 	if err := s.upsertMessageAndIndexTx(tx, &send); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := bumpConversationTimestampExec(tx, send.ConversationID, send.TimestampMS); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return send.ConversationID, nil
+	return send.ConversationID, true, nil
 }
 
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {

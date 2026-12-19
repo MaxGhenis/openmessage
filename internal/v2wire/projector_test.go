@@ -1433,3 +1433,82 @@ func TestProjectorSkipsConfirmedAdoptedSendWhenBothV2AndLegacyMoveToBob(t *testi
 		t.Fatalf("published conversationIDs = %v, want none when both stores moved to Bob", events.conversationIDs)
 	}
 }
+
+func TestProjectorGuardBlocksConcurrentLegacySwapBeforePlaceholderWrite(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	beforeRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(before): %v", err)
+	}
+
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "gm-concurrent-legacy-swap-canon",
+		AcceptedAt:      time.Now(),
+		EchoExpected:    true,
+	})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID,
+		Body:           "must not land in Bob during concurrent legacy refresh",
+		IdempotencyKey: "proj-concurrent-legacy-swap-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+
+	swapped := false
+	beforeProjectLegacyWrite = func(outboxID, targetLegacyID string) {
+		if outboxID != sub.OutboxID || swapped {
+			return
+		}
+		swapped = true
+		// Replace Alice with Bob AFTER legacyConversationGuardForRow passed
+		// and right BEFORE ProjectGoogleV2OutgoingMessageWithGuard begins tx.
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Bob Concurrent Swap",
+			Participants:   `[{"name":"Bob","number":"+15559998888"}]`,
+			LastMessageTS:  time.Now().UnixMilli(),
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Errorf("legacy UpsertConversation(bob mid-project): %v", err)
+		}
+	}
+	t.Cleanup(func() { beforeProjectLegacyWrite = nil })
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	events := &projectorTestEvents{}
+	projector := Projector{
+		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+		Logger: zerolog.Nop(), Now: time.Now,
+	}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(concurrent legacy swap): %v", err)
+	}
+	if !swapped {
+		t.Fatal("beforeProjectLegacyWrite hook did not fire")
+	}
+	afterRows, err := legacy.GetMessagesByConversation(legacyID, 50)
+	if err != nil || len(afterRows) != len(beforeRows) {
+		t.Fatalf("Bob received Alice's placeholder during concurrent refresh: before=%d after=%d err=%v", len(beforeRows), len(afterRows), err)
+	}
+	if hashRows, err := legacy.GetMessagesByConversation(v2ConvID, 10); err != nil || len(hashRows) != 0 {
+		t.Fatalf("stray rows under v2 hash %q: %+v, err=%v", v2ConvID, hashRows, err)
+	}
+	if len(events.conversationIDs) != 0 {
+		t.Fatalf("published conversationIDs = %v, want none after in-tx guard refusal", events.conversationIDs)
+	}
+}

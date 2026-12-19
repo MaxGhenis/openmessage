@@ -140,30 +140,99 @@ func (p *Projector) Run(ctx context.Context) error {
 var (
 	errProjectionTargetUnverifiable = errors.New("projection target roster temporarily unavailable")
 	onStartupRepairAttempt          func(err error)
+	beforeProjectLegacyWrite        func(outboxID, legacyConvID string)
 )
 
-func (p *Projector) legacyConversationIDForRow(row sqlite.PendingRow) (string, bool, error) {
+func (p *Projector) legacyConversationGuardForRow(
+	row sqlite.PendingRow,
+) (string, func(participants string, isGroup bool) (allow bool, retryable bool), bool, error) {
 	if row.ExpectedTargetJSON != nil {
 		expected, err := sqlite.ParseExpectedTarget(row.ExpectedTargetJSON)
 		if err != nil {
-			return "", false, err
+			return "", nil, false, err
 		}
 		if expected != nil && row.AccountID == googleAccountID {
 			status, cerr := checkLegacyAgainstExpectedTarget(p.Legacy, p.V2Store, expected)
 			if cerr != nil {
-				return "", false, cerr
+				return "", nil, false, cerr
 			}
 			switch status {
 			case googleRosterMatch:
-				return expected.RemoteConversationID, true, nil
+				guard, gerr := p.buildLegacyExpectedTargetGuard(expected)
+				if gerr != nil {
+					return "", nil, false, gerr
+				}
+				return expected.RemoteConversationID, guard, true, nil
 			case googleRosterMismatch:
-				return "", false, nil
+				return "", nil, false, nil
 			default:
-				return "", false, fmt.Errorf("conversation %q: %w", row.ConversationID, errProjectionTargetUnverifiable)
+				return "", nil, false, fmt.Errorf("conversation %q: %w", row.ConversationID, errProjectionTargetUnverifiable)
 			}
 		}
 	}
-	return p.legacyConversationID(row.ConversationID)
+	convID, ok, err := p.legacyConversationID(row.ConversationID)
+	if err != nil || !ok {
+		return "", nil, ok, err
+	}
+	if row.AccountID == googleAccountID && convID != row.ConversationID && p.V2Store != nil {
+		conv, gerr := p.V2Store.GetConversation(row.ConversationID)
+		if gerr == nil && conv.ConversationID != conv.RemoteConversationID {
+			status, expected, cerr := checkGoogleLegacyRoster(p.Legacy, p.V2Store, conv, convID)
+			if cerr != nil {
+				return "", nil, false, cerr
+			}
+			if status == googleRosterMatch && expected != nil {
+				guard, berr := p.buildLegacyExpectedTargetGuard(expected)
+				if berr != nil {
+					return "", nil, false, berr
+				}
+				return convID, guard, true, nil
+			}
+		}
+	}
+	return convID, nil, true, nil
+}
+
+func (p *Projector) buildLegacyExpectedTargetGuard(
+	expected *sqlite.ExpectedTarget,
+) (func(participants string, isGroup bool) (allow bool, retryable bool), error) {
+	selfKeys := map[string]struct{}{}
+	if p.V2Store != nil {
+		v2Self, err := p.V2Store.ListSelfIdentities(googleAccountID)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range v2Self {
+			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+		}
+	}
+	want := make(map[string]struct{}, len(expected.PeerKeys))
+	for _, k := range expected.PeerKeys {
+		want[k] = struct{}{}
+	}
+	return func(participants string, isGroup bool) (bool, bool) {
+		if isGroup != (expected.Kind == sqlite.ConversationKindGroup) {
+			return false, false
+		}
+		legacyPeerKeys, ok := parseLegacyGooglePeerKeys(googleAccountID, participants, selfKeys)
+		if !ok {
+			return false, true
+		}
+		if len(legacyPeerKeys) != len(want) {
+			return false, false
+		}
+		for k := range legacyPeerKeys {
+			if _, exists := want[k]; !exists {
+				return false, false
+			}
+		}
+		return true, false
+	}, nil
+}
+
+func (p *Projector) legacyConversationIDForRow(row sqlite.PendingRow) (string, bool, error) {
+	convID, _, ok, err := p.legacyConversationGuardForRow(row)
+	return convID, ok, err
 }
 
 func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool, error) {
@@ -381,7 +450,7 @@ func (p *Projector) projectMessageRow(
 		)
 	}
 
-	legacyConvID, ok, err := p.legacyConversationIDForRow(row)
+	legacyConvID, legacyGuard, ok, err := p.legacyConversationGuardForRow(row)
 	if err != nil {
 		return fmt.Errorf("project confirmed outbox item %q: resolve legacy conversation: %w", row.OutboxID, err)
 	}
@@ -401,12 +470,18 @@ func (p *Projector) projectMessageRow(
 		legacyMessage.MimeType = attachment.MIME
 	}
 
+	if beforeProjectLegacyWrite != nil {
+		beforeProjectLegacyWrite(row.OutboxID, legacyConvID)
+	}
 	if row.AccountID == googleAccountID && legacyMessage.Status == "OUTGOING_SENDING" {
 		remoteID := ""
 		if row.ResultRemoteID != nil {
 			remoteID = strings.TrimSpace(*row.ResultRemoteID)
 		}
-		res, err := p.Legacy.ProjectGoogleV2OutgoingMessage(legacyMessage, row.TransportRequestID, remoteID)
+		res, err := p.Legacy.ProjectGoogleV2OutgoingMessageWithGuard(legacyMessage, row.TransportRequestID, remoteID, legacyGuard)
+		if errors.Is(err, db.ErrLegacyConversationUnavailable) {
+			return fmt.Errorf("project confirmed outbox item %q: %w", row.OutboxID, errProjectionTargetUnverifiable)
+		}
 		if err != nil {
 			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 		}
@@ -414,9 +489,15 @@ func (p *Projector) projectMessageRow(
 			return nil
 		}
 	} else {
-		storedConvID, err := p.Legacy.RecordConfirmedSendPreservingConversation(legacyMessage)
+		storedConvID, wrote, err := p.Legacy.RecordConfirmedSendPreservingConversationWithGuard(legacyMessage, legacyGuard)
+		if errors.Is(err, db.ErrLegacyConversationUnavailable) {
+			return fmt.Errorf("project confirmed outbox item %q: %w", row.OutboxID, errProjectionTargetUnverifiable)
+		}
 		if err != nil {
 			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+		}
+		if !wrote {
+			return nil
 		}
 		legacyMessage.ConversationID = storedConvID
 	}

@@ -540,3 +540,115 @@ func TestCarryPendingOutboxForeignCollisionReportsAndContinues(t *testing.T) {
 		t.Fatalf("foreign fresh row mutated: payload_hash = %q", got.PayloadHash)
 	}
 }
+
+func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t *testing.T) {
+	ctx := context.Background()
+	seedGoogleEndpoint := func(t *testing.T, convID, peerID, peerPhone, peerName string) Endpoint {
+		t.Helper()
+		ep := openCarryTestEndpoint(t, convID, time.UnixMilli(carryTestNowMS))
+		if _, err := ep.Store.EnsureAccount(sqlite.Account{
+			AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("EnsureAccount(): %v", err)
+		}
+		if err := ep.Store.UpsertConversation(sqlite.Conversation{
+			ConversationID: convID, AccountID: "google-primary", RemoteConversationID: "2873",
+			Kind: sqlite.ConversationKindDirect, Title: peerName,
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		if err := ep.Store.UpsertIdentity(sqlite.Identity{
+			IdentityID: peerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: peerPhone, RawValue: peerPhone, DisplayName: peerName,
+			MetadataJSON: "{}", CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", peerName, err)
+		}
+		if err := ep.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{{
+			AccountID: "google-primary", ConversationID: convID, IdentityID: peerID,
+			Role: sqlite.ParticipantRoleMember, DisplayName: peerName, IsActive: true,
+		}}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(%s): %v", peerName, err)
+		}
+		return ep
+	}
+
+	enqueueAliceIntent := func(t *testing.T, ep Endpoint, convID, aliceID string) {
+		t.Helper()
+		item := sqlite.NewOutboxItem{
+			OutboxID:           "outbox-alice-carry",
+			AccountID:          "google-primary",
+			ConversationID:     convID,
+			Kind:               sqlite.OutboxKindText,
+			IdempotencyKey:     "key-alice-carry",
+			PayloadHash:        "hash-alice-carry",
+			Operation:          "text.send",
+			LocalMessageID:     "msg-alice-carry",
+			TransportRequestID: "req-alice-carry",
+			ExpectedTarget: &sqlite.ExpectedTarget{
+				Kind:                 sqlite.ConversationKindDirect,
+				RemoteConversationID: "2873",
+				PeerIdentityIDs:      []string{aliceID},
+				PeerKeys:             []string{"e164\x1f+15550001111"},
+			},
+			ScheduledForMS: carryTestNowMS,
+		}
+		if _, _, err := ep.OutboxRepository.EnqueueOutgoingMessage(ctx, item, sqlite.Message{
+			MessageID:       item.LocalMessageID,
+			ConversationID:  convID,
+			AccountID:       "google-primary",
+			RemoteMessageID: item.TransportRequestID,
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "private note to Alice",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("EnqueueOutgoingMessage(Alice): %v", err)
+		}
+	}
+
+	t.Run("matching fresh roster carries and preserves expected_target_json", func(t *testing.T) {
+		old := seedGoogleEndpoint(t, "old-conv-alice", "old-id-alice", "+15550001111", "Alice")
+		enqueueAliceIntent(t, old, "old-conv-alice", "old-id-alice")
+		fresh := seedGoogleEndpoint(t, "fresh-conv-alice", "fresh-id-alice", "+15550001111", "Alice")
+
+		report, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(matching): %v", err)
+		}
+		if len(report.Carried) != 1 || len(report.Uncarryable) != 0 {
+			t.Fatalf("report = %+v, want 1 carried and 0 uncarryable", report)
+		}
+		got, err := fresh.OutboxRepository.FindByID(ctx, "outbox-alice-carry")
+		if err != nil {
+			t.Fatalf("FindByID(carried): %v", err)
+		}
+		expected, err := got.ExpectedTarget()
+		if err != nil || expected == nil || len(expected.PeerIdentityIDs) != 1 || expected.PeerIdentityIDs[0] != "fresh-id-alice" ||
+			len(expected.PeerKeys) != 1 || expected.PeerKeys[0] != "e164\x1f+15550001111" {
+			t.Fatalf("carried ExpectedTarget = (%+v, %v), want fresh-id-alice and Alice canonical key", expected, err)
+		}
+	})
+
+	t.Run("replacement fresh roster reports uncarryable and carries nothing", func(t *testing.T) {
+		old := seedGoogleEndpoint(t, "old-conv-alice", "old-id-alice", "+15550001111", "Alice")
+		enqueueAliceIntent(t, old, "old-conv-alice", "old-id-alice")
+		fresh := seedGoogleEndpoint(t, "fresh-conv-bob", "fresh-id-bob", "+15559998888", "Bob")
+
+		report, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(replacement): %v", err)
+		}
+		if len(report.Carried) != 0 || len(report.Uncarryable) != 1 || report.Uncarryable[0].OutboxID != "outbox-alice-carry" {
+			t.Fatalf("report = %+v, want 0 carried and 1 uncarryable", report)
+		}
+		pending, err := fresh.OutboxRepository.ListPending(ctx, sqlite.ListPendingParams{Limit: 10})
+		if err != nil || len(pending) != 0 {
+			t.Fatalf("fresh pending rows = %+v, %v; want 0", pending, err)
+		}
+	})
+}

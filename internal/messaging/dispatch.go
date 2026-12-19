@@ -351,6 +351,9 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			mismatchErr,
 		)
 	}
+	if item.ExpectedTargetJSON != nil {
+		conversationRef.ExactPeers = true
+	}
 	var googlePeerIDs []string
 	var googleKind sqlite.ConversationKind
 	if dispatchLease.Platform == bridge.PlatformGoogle {
@@ -548,6 +551,9 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			"google_roster_changed",
 			mismatchErr,
 		)
+	}
+	if item.ExpectedTargetJSON != nil {
+		conversationRef.ExactPeers = true
 	}
 	var googlePeerIDs []string
 	var googleKind sqlite.ConversationKind
@@ -842,6 +848,9 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			"google_roster_changed",
 			mismatchErr,
 		)
+	}
+	if item.ExpectedTargetJSON != nil {
+		conversationRef.ExactPeers = true
 	}
 	var googlePeerIDs []string
 	var googleKind sqlite.ConversationKind
@@ -1633,6 +1642,15 @@ func (s *MessageService) markTransportCalledForConversation(
 				item,
 				string(bridge.FailureRecipientMismatch),
 				"displaced_remote_conversation",
+				err,
+			)
+		}
+		if errors.Is(err, sqlite.ErrExpectedTargetChanged) {
+			return true, s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureRecipientMismatch),
+				"google_roster_changed",
 				err,
 			)
 		}

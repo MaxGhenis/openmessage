@@ -85,6 +85,9 @@ type ConversationRef struct {
 	// nothing about the remote conversation's roster.
 	Peers []IdentityRef
 	Self  []IdentityRef
+	// ExactPeers requires the remote conversation's peer set to equal Peers
+	// exactly (including for groups) rather than allowing partial overlap.
+	ExactPeers bool
 }
 
 // MessageRef names a stored message an operation refers to: a reaction or

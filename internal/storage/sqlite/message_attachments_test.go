@@ -83,7 +83,7 @@ func TestMessageAttachmentsMigrationAppliesToBlankAndExistingV7AndReopens(t *tes
 			}
 		})
 		after := readLedgerRows(t, store.db)
-		if len(after) != 13 {
+		if len(after) != 14 {
 			t.Fatalf("migrated ledger rows = %d, want 13", len(after))
 		}
 		if !slices.Equal(after[:7], before) {
@@ -252,10 +252,10 @@ func TestMessageAttachmentRowsCascadeWithMessageDeletion(t *testing.T) {
 
 func assertMessageAttachmentsMigration(t *testing.T, store *Store) {
 	t.Helper()
-	if len(embeddedMigrations) != 13 {
+	if len(embeddedMigrations) != 14 {
 		t.Fatalf("embedded migrations = %d, want 13", len(embeddedMigrations))
 	}
-	assertPragmaInt(t, store.db, "user_version", 13)
+	assertPragmaInt(t, store.db, "user_version", 14)
 	ledger := readLedgerRow(t, store.db, 8)
 	if ledger.name != "message_attachments" {
 		t.Fatalf("migration 0008 name = %q, want message_attachments", ledger.name)

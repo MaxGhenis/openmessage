@@ -976,7 +976,118 @@ func TestSendAgainRefusesAfterGoogleRosterChangedToReplacement(t *testing.T) {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
 	pending, err := outbox.ListPending(context.Background(), sqlite.ListPendingParams{Limit: 10})
-	if err != nil || len(pending) != 1 || pending[0].OutboxID != sub.OutboxID || pending[0].State != sqlite.OutboxRejected {
-		t.Fatalf("outbox rows after refused SendAgain = %+v, %v; want only rejected original", pending, err)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending outbox rows after refused SendAgain = %+v, %v; want 0", pending, err)
+	}
+	orig, err := outbox.FindByID(context.Background(), sub.OutboxID)
+	if err != nil || orig.State != sqlite.OutboxRejected || orig.ErrorCode == nil || *orig.ErrorCode != "google_roster_changed" {
+		t.Fatalf("original outbox item = (%+v, %v), want rejected/google_roster_changed", orig, err)
+	}
+}
+
+func TestMarkTransportCalledRejectsOverlappingGroupSwapBeforeTransport(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const grpLegacyID = "google-group-mtc-swap"
+	grpV2ID := v2keys.DeriveID("conversation", googleAccountID, grpLegacyID)
+	alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+	}
+	const carolID = "id-carol-mtc"
+	const bobID = "id-bob-mtc"
+	for _, peer := range []struct{ id, phone, name string }{
+		{carolID, "+15550003333", "Carol"},
+		{bobID, "+15550002222", "Bob"},
+	} {
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: peer.id, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: peer.phone, RawValue: peer.phone, DisplayName: peer.name,
+			MetadataJSON: "{}", CreatedAtMS: 1_900_000_000_000, UpdatedAtMS: 1_900_000_000_000,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", peer.name, err)
+		}
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: grpV2ID, AccountID: googleAccountID, RemoteConversationID: grpLegacyID,
+		Kind: sqlite.ConversationKindGroup, Title: "Alice + Carol",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: 1_900_000_000_000, UpdatedAtMS: 1_900_000_000_000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(group): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(grpV2ID, []sqlite.ConversationParticipant{
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(Alice+Carol): %v", err)
+	}
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: grpLegacyID, Name: "Alice + Carol", IsGroup: true,
+		Participants:  `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"}]`,
+		LastMessageTS: 1_900_000_000_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy UpsertConversation(group): %v", err)
+	}
+
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: grpLegacyID, Body: "for Alice+Carol only", IdempotencyKey: "grp-mtc-overlap-1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(group): %v", err)
+	}
+
+	// Claim the lease (simulating dispatch past expectedTargetMismatch), then
+	// swap {Alice, Carol} -> {Bob, Carol} before MarkTransportCalled runs.
+	// Carol overlaps so ReplaceConversationParticipants does not reject the lease,
+	// yet MarkTransportCalled MUST reject against expected_target_json!
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	leases, err := outbox.ClaimDue(context.Background(), "worker-test", time.Minute, 10)
+	if err != nil || len(leases) != 1 || leases[0].OutboxID != sub.OutboxID {
+		t.Fatalf("ClaimDue() = (%+v, %v), want 1 lease for %q", leases, err, sub.OutboxID)
+	}
+	if err := v2.ReplaceConversationParticipants(grpV2ID, []sqlite.ConversationParticipant{
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(Bob+Carol): %v", err)
+	}
+	err = outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID:                     sub.OutboxID,
+		LeaseToken:                   *leases[0].LeaseToken,
+		AttemptToken:                 sub.OutboxID + ":" + *leases[0].LeaseToken,
+		ConnectionGeneration:         1,
+		StartedAt:                    time.Now(),
+		ExpectedRemoteConversationID: grpLegacyID,
+	})
+	if !errors.Is(err, sqlite.ErrExpectedTargetChanged) {
+		t.Fatalf("MarkTransportCalled(overlapping group swap) error = %v, want ErrExpectedTargetChanged", err)
+	}
+	// Also verify a matching adopted group send carries ExactPeers=true to transport.
+	if err := v2.ReplaceConversationParticipants(grpV2ID, []sqlite.ConversationParticipant{
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: grpV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatalf("restore Alice+Carol: %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-grp-exact-ok", AcceptedAt: time.Now(), EchoExpected: true})
+	if _, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: grpLegacyID, Body: "exact peers flag check", IdempotencyKey: "grp-exact-flag-1",
+	}); err != nil {
+		t.Fatalf("SubmitText(exact flag): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(exact flag): %v", err)
+	}
+	reqs := adapter.TextRequests()
+	if len(reqs) != 1 || !reqs[0].Conversation.ExactPeers {
+		t.Fatalf("dispatched adopted group text requests = %+v, want 1 with ExactPeers=true", reqs)
 	}
 }

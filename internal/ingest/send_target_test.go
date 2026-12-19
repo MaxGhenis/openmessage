@@ -444,6 +444,42 @@ func TestCheckSendTargetAgreesWithHistoryStaleBindingCheck(t *testing.T) {
 	}
 }
 
+func TestCheckSendTargetExactPeersRejectsOverlappingReplacementGroup(t *testing.T) {
+	ref := bridge.ConversationRef{
+		RemoteID: "3001",
+		Kind:     string(sqlite.ConversationKindGroup),
+		Peers: []bridge.IdentityRef{
+			{Kind: "e164", Canonical: "+15550001111"},
+			{Kind: "e164", Canonical: "+15550003333"},
+		},
+		ExactPeers: true,
+	}
+	replacement := bridge.ConversationSnapshot{
+		RemoteID: "3001",
+		Kind:     string(sqlite.ConversationKindGroup),
+		Participants: []bridge.ParticipantSnapshot{
+			{Identity: bridge.IdentitySnapshot{Phone: "+15550002222"}, Active: true},
+			{Identity: bridge.IdentitySnapshot{Phone: "+15550003333"}, Active: true},
+		},
+	}
+	check := CheckSendTarget("google-primary", bridge.PlatformGoogle, ref, replacement)
+	if !check.Contradicts {
+		t.Fatalf("CheckSendTarget(ExactPeers, overlapping {Bob,Carol} vs {Alice,Carol}) = %+v, want Contradicts=true", check)
+	}
+	exact := bridge.ConversationSnapshot{
+		RemoteID: "3001",
+		Kind:     string(sqlite.ConversationKindGroup),
+		Participants: []bridge.ParticipantSnapshot{
+			{Identity: bridge.IdentitySnapshot{Phone: "+15550001111"}, Active: true},
+			{Identity: bridge.IdentitySnapshot{Phone: "+15550003333"}, Active: true},
+		},
+	}
+	okCheck := CheckSendTarget("google-primary", bridge.PlatformGoogle, ref, exact)
+	if okCheck.Contradicts {
+		t.Fatalf("CheckSendTarget(ExactPeers, matching {Alice,Carol}) = %+v, want Contradicts=false", okCheck)
+	}
+}
+
 func containsString(values []string, value string) bool {
 	for _, candidate := range values {
 		if candidate == value {

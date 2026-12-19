@@ -2242,9 +2242,26 @@ func (st messageSlotState) ownedByGoogleConversation(conversationID string) bool
 }
 
 // ProjectGoogleV2OutgoingMessage atomically projects a confirmed Google V2
+// ErrLegacyConversationUnavailable signals that a legacy conversation or its
+// participant roster was temporarily missing inside a guarded projection write
+// transaction so the caller can retry later.
+var ErrLegacyConversationUnavailable = errors.New("legacy conversation temporarily unavailable for guarded projection")
+
+// ProjectGoogleV2OutgoingMessage projects a confirmed Google V2 outgoing
 // outbox item into the legacy Store while reconciling pre-upgrade bare
 // TransportRequestID placeholders and existing ResultRemoteID canonical echoes.
 func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, resultRemoteID string) (GoogleV2ProjectionResult, error) {
+	return s.ProjectGoogleV2OutgoingMessageWithGuard(m, bareRequestID, resultRemoteID, nil)
+}
+
+// ProjectGoogleV2OutgoingMessageWithGuard runs ProjectGoogleV2OutgoingMessage
+// while validating the legacy conversation's (participants, is_group) inside
+// the same SQLite write transaction when guard is non-nil.
+func (s *Store) ProjectGoogleV2OutgoingMessageWithGuard(
+	m *Message,
+	bareRequestID, resultRemoteID string,
+	guard func(participants string, isGroup bool) (allow bool, retryable bool),
+) (GoogleV2ProjectionResult, error) {
 	if m == nil {
 		return GoogleV2ProjectionResult{}, errors.New("project google v2 outgoing message: nil message")
 	}
@@ -2259,6 +2276,25 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 		return GoogleV2ProjectionResult{}, err
 	}
 	defer tx.Rollback()
+
+	if guard != nil {
+		var participants string
+		var isGroup bool
+		err := tx.QueryRow(`SELECT participants, is_group FROM conversations WHERE conversation_id = ?`, m.ConversationID).Scan(&participants, &isGroup)
+		if errors.Is(err, sql.ErrNoRows) {
+			return GoogleV2ProjectionResult{}, ErrLegacyConversationUnavailable
+		}
+		if err != nil {
+			return GoogleV2ProjectionResult{}, err
+		}
+		allow, retryable := guard(participants, isGroup)
+		if !allow {
+			if retryable {
+				return GoogleV2ProjectionResult{}, ErrLegacyConversationUnavailable
+			}
+			return GoogleV2ProjectionResult{NotifyEvents: false}, nil
+		}
+	}
 
 	prefixedSlot, err := loadMessageSlotStateTx(tx, prefixedID)
 	if err != nil {

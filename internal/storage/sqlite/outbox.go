@@ -1872,6 +1872,42 @@ func (r *OutboxRepository) MarkTransportCalled(
 		return fmt.Errorf("mark transport called for outbox item %q: read rows affected: %w", attempt.OutboxID, err)
 	}
 	if affected == 1 {
+		var (
+			accountID, conversationID string
+			currentKind               ConversationKind
+			currentRemoteID           sql.NullString
+			expectedTargetRaw         *string
+		)
+		if qerr := tx.QueryRowContext(ctx, `
+			SELECT o.account_id, o.conversation_id, COALESCE(c.kind, 'direct'), c.remote_conversation_id, o.expected_target_json
+			FROM outbox o
+			LEFT JOIN conversations c
+			  ON c.account_id = o.account_id AND c.conversation_id = o.conversation_id
+			WHERE o.outbox_id = ?
+		`, attempt.OutboxID).Scan(&accountID, &conversationID, &currentKind, &currentRemoteID, &expectedTargetRaw); qerr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: verify expected target: %w", attempt.OutboxID, qerr)
+		}
+		expectedTarget, perr := ParseExpectedTarget(expectedTargetRaw)
+		if perr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, perr)
+		}
+		if expectedTarget != nil {
+			currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, accountID, conversationID)
+			if peerErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: read active peers: %w", attempt.OutboxID, peerErr)
+			}
+			if !currentRemoteID.Valid ||
+				(expectedTarget.RemoteConversationID != "" && currentRemoteID.String != expectedTarget.RemoteConversationID) ||
+				(expectedTarget.Kind != "" && currentKind != expectedTarget.Kind) ||
+				!peerIDSetExactMatch(expectedTarget.PeerIdentityIDs, currentPeers) {
+				return fmt.Errorf(
+					"mark transport called for outbox item %q: conversation %q kind/peers changed from expected target: %w",
+					attempt.OutboxID,
+					conversationID,
+					ErrExpectedTargetChanged,
+				)
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mark transport called for outbox item %q: commit: %w", attempt.OutboxID, err)
 		}
