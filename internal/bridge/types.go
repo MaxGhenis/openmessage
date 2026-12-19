@@ -223,6 +223,7 @@ const (
 const (
 	SendEvidenceNone      = ""
 	SendEvidenceSending   = "sending"
+	SendEvidenceRetrying  = "retrying"
 	SendEvidenceDelivered = "delivered"
 	SendEvidenceFailed    = "failed"
 )
@@ -233,6 +234,18 @@ func IsFailedSendStatus(status string) bool {
 	s := strings.ToUpper(strings.TrimSpace(status))
 	return strings.Contains(s, "FAIL") || strings.Contains(s, "ERROR") ||
 		strings.Contains(s, "CANCEL")
+}
+
+// IsRetryingSendStatus reports whether a message send status indicates an
+// active transport-level retry or fallback (rather than an initial SENDING
+// snapshot) that can supersede an earlier failed state.
+func IsRetryingSendStatus(status string) bool {
+	if IsFailedSendStatus(status) {
+		return false
+	}
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return strings.Contains(s, "RESENDING") || strings.Contains(s, "AWAITING_RETRY") ||
+		strings.Contains(s, "NOT_DELIVERED")
 }
 
 // IsSendingSendStatus reports whether a message send status indicates an

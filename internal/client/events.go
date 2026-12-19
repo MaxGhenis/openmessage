@@ -166,6 +166,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 	if media := ExtractMediaInfo(msg); media != nil {
 		dbMsg.MediaID = media.MediaID
+		dbMsg.ThumbnailMediaID = media.ThumbnailMediaID
 		dbMsg.MimeType = media.MimeType
 		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
 	}
@@ -193,11 +194,26 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	// Drop completed contentless stubs (e.g. an empty message that group
-	// activity leaks into a 1:1 thread). They would render as "Empty message"
-	// and wrongly surface the conversation in recents.
+	// Reconcile recognized outgoing status updates for known attempts/aliases
+	// before dropping unrelated empty stubs (e.g. an empty message that group
+	// activity leaks into a 1:1 thread).
 	if db.IsEmptyStubMessage(dbMsg) {
-		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
+		handled, err := h.Store.ReconcileGoogleEmptyStubStatus(dbMsg, msg.GetTmpID(), true)
+		if err != nil {
+			h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to reconcile outgoing status update")
+			return
+		}
+		if !handled {
+			h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
+			return
+		}
+		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Reconciled outgoing status update")
+		if h.OnMessagesChange != nil {
+			h.OnMessagesChange(dbMsg.ConversationID)
+		}
+		if h.OnConversationsChange != nil {
+			h.OnConversationsChange()
+		}
 		return
 	}
 

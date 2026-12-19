@@ -1,7 +1,9 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,6 +20,7 @@ const (
 
 	OutgoingSendDeliveryDelivered = bridge.SendEvidenceDelivered
 	OutgoingSendDeliveryFailed    = bridge.SendEvidenceFailed
+	OutgoingSendDeliveryRetrying  = bridge.SendEvidenceRetrying
 )
 
 type OutgoingSendKey struct {
@@ -27,8 +30,16 @@ type OutgoingSendKey struct {
 	Status         string
 	WireID         string
 	DeliveryStatus string
+	BodyHash       string
 	CreatedAtMS    int64
 	UpdatedAtMS    int64
+}
+
+// HashSendPayload returns a canonical SHA-256 hex digest for a draft/send
+// payload body so retries can verify the payload has not been edited.
+func HashSendPayload(body string) string {
+	sum := sha256.Sum256([]byte(body))
+	return hex.EncodeToString(sum[:])
 }
 
 // ClaimOutgoingSendKey reserves key for one send. If another send already has
@@ -36,6 +47,13 @@ type OutgoingSendKey struct {
 // a send that released the key between them would leave nothing to return, and
 // the caller would report a message that never went out as sent.
 func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *OutgoingSendKey, error) {
+	return s.ClaimOutgoingSendKeyWithBodyHash(key, conversationID, "")
+}
+
+// ClaimOutgoingSendKeyWithBodyHash reserves key for one send and records
+// bodyHash on initial insertion so callers such as draft sends can verify
+// whether a retry matches the originally dispatched payload.
+func (s *Store) ClaimOutgoingSendKeyWithBodyHash(key, conversationID, bodyHash string) (bool, *OutgoingSendKey, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, nil, err
@@ -44,9 +62,9 @@ func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *Outgoin
 	now := time.Now().UnixMilli()
 	res, err := tx.Exec(`
 		INSERT OR IGNORE INTO outgoing_send_keys
-			(idempotency_key, conversation_id, message_id, status, wire_id, delivery_status, created_at, updated_at)
-		VALUES (?, ?, '', ?, '', '', ?, ?)
-	`, key, conversationID, OutgoingSendStatusSending, now, now)
+			(idempotency_key, conversation_id, message_id, status, wire_id, delivery_status, body_hash, created_at, updated_at)
+		VALUES (?, ?, '', ?, '', '', ?, ?, ?)
+	`, key, conversationID, OutgoingSendStatusSending, bodyHash, now, now)
 	if err != nil {
 		return false, nil, err
 	}
@@ -63,12 +81,42 @@ func (s *Store) ClaimOutgoingSendKey(key, conversationID string) (bool, *Outgoin
 
 // ReclaimOutgoingSendKey takes over a send that never finished or that failed,
 // so it can be sent again. It reports false if the key has changed since
-// changedAtMS or if transport delivery evidence has already arrived, so one
-// decision to send again can't send twice and a delivered send can't be
-// repeated. Reclaiming clears wire_id, delivery_status, and message_id so late
-// frames from the superseded attempt cannot touch the new attempt.
+// changedAtMS, if transport delivery evidence has already arrived, or if the
+// phone is actively retrying delivery, so one decision to send again can't send
+// twice and a delivered or actively retrying send can't be repeated. Reclaiming
+// retires any prior wire_id and clears wire_id, delivery_status, and message_id
+// so late frames from the superseded attempt cannot touch the new attempt.
 func (s *Store) ReclaimOutgoingSendKey(key string, changedAtMS int64) (bool, error) {
-	res, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var oldWireID string
+	if err := tx.QueryRow(`
+		SELECT wire_id
+		FROM outgoing_send_keys
+		WHERE idempotency_key = ?
+			AND delivery_status NOT IN (?, ?)
+			AND (status IN (?, ?) OR delivery_status = ?)
+			AND updated_at = ?
+	`, key,
+		OutgoingSendDeliveryDelivered, OutgoingSendDeliveryRetrying,
+		OutgoingSendStatusSending, OutgoingSendStatusFailed, OutgoingSendDeliveryFailed,
+		changedAtMS).Scan(&oldWireID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	nowMS := time.Now().UnixMilli()
+	if err := markWireRetiredTx(tx, oldWireID, nowMS); err != nil {
+		return false, err
+	}
+
+	res, err := tx.Exec(`
 		UPDATE outgoing_send_keys
 		SET status = ?,
 			message_id = '',
@@ -76,18 +124,24 @@ func (s *Store) ReclaimOutgoingSendKey(key string, changedAtMS int64) (bool, err
 			delivery_status = '',
 			updated_at = MAX(?, updated_at + 1)
 		WHERE idempotency_key = ?
-			AND delivery_status != ?
+			AND delivery_status NOT IN (?, ?)
 			AND (status IN (?, ?) OR delivery_status = ?)
 			AND updated_at = ?
-	`, OutgoingSendStatusSending, time.Now().UnixMilli(), key,
-		OutgoingSendDeliveryDelivered,
+	`, OutgoingSendStatusSending, nowMS, key,
+		OutgoingSendDeliveryDelivered, OutgoingSendDeliveryRetrying,
 		OutgoingSendStatusSending, OutgoingSendStatusFailed, OutgoingSendDeliveryFailed,
 		changedAtMS)
 	if err != nil {
 		return false, err
 	}
 	rows, err := res.RowsAffected()
-	return rows > 0, err
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return rows > 0, nil
 }
 
 // BindOutgoingSendKeyWireID binds a unique per-attempt transport wire_id onto
@@ -129,7 +183,7 @@ func (s *Store) GetOutgoingSendKey(key string) (*OutgoingSendKey, error) {
 }
 
 const selectOutgoingSendKey = `
-		SELECT idempotency_key, conversation_id, message_id, status, wire_id, delivery_status, created_at, updated_at
+		SELECT idempotency_key, conversation_id, message_id, status, wire_id, delivery_status, body_hash, created_at, updated_at
 		FROM outgoing_send_keys
 		WHERE idempotency_key = ?
 	`
@@ -143,6 +197,7 @@ func scanOutgoingSendKey(row *sql.Row) (*OutgoingSendKey, error) {
 		&item.Status,
 		&item.WireID,
 		&item.DeliveryStatus,
+		&item.BodyHash,
 		&item.CreatedAtMS,
 		&item.UpdatedAtMS,
 	); err != nil {
@@ -259,24 +314,36 @@ func recordSendKeyDeliveryTx(exec sqlExecer, wireID, canonicalMessageID, message
 					WHEN (message_id = '' OR message_id GLOB 'tmp_*') AND ? != '' THEN ?
 					ELSE message_id
 				END
-			WHERE wire_id = ? AND wire_id != '' AND delivery_status = ''
-		`, OutgoingSendDeliveryFailed, canonicalMessageID, canonicalMessageID, wireID)
+			WHERE wire_id = ? AND wire_id != '' AND delivery_status NOT IN (?, ?)
+		`, OutgoingSendDeliveryFailed, canonicalMessageID, canonicalMessageID, wireID, OutgoingSendDeliveryDelivered, OutgoingSendDeliveryFailed)
 		return err
 	case bridge.SendEvidenceSending:
-		// If the transport/phone auto-retries or falls back (e.g. Google
-		// OUTGOING_RESENDING / OUTGOING_AWAITING_RETRY / OUTGOING_NOT_DELIVERED_YET)
-		// after an intermediate FAILED frame on the same wire_id, clear
-		// 'failed' back to '' so the attempt is not treated as terminally failed
-		// while still resending. Never clear 'delivered'.
+		// Only genuine transport retry/fallback statuses (OUTGOING_RESENDING,
+		// OUTGOING_AWAITING_RETRY, OUTGOING_NOT_DELIVERED_YET) supersede an
+		// earlier failure and mark delivery_status='retrying' so timed-out
+		// sends are not reclaimed while the phone is resending. A delayed
+		// initial OUTGOING_SENDING snapshot must never erase 'failed'.
+		if bridge.IsRetryingSendStatus(messageStatus) {
+			_, err := exec.Exec(`
+				UPDATE outgoing_send_keys
+				SET delivery_status = ?,
+					message_id = CASE
+						WHEN (message_id = '' OR message_id GLOB 'tmp_*') AND ? != '' THEN ?
+						ELSE message_id
+					END
+				WHERE wire_id = ? AND wire_id != '' AND delivery_status != ?
+			`, OutgoingSendDeliveryRetrying, canonicalMessageID, canonicalMessageID, wireID, OutgoingSendDeliveryDelivered)
+			return err
+		}
+		if canonicalMessageID == "" {
+			return nil
+		}
 		_, err := exec.Exec(`
 			UPDATE outgoing_send_keys
-			SET delivery_status = '',
-				message_id = CASE
-					WHEN (message_id = '' OR message_id GLOB 'tmp_*') AND ? != '' THEN ?
-					ELSE message_id
-				END
-			WHERE wire_id = ? AND wire_id != '' AND delivery_status = ?
-		`, canonicalMessageID, canonicalMessageID, wireID, OutgoingSendDeliveryFailed)
+			SET message_id = ?
+			WHERE wire_id = ? AND wire_id != '' AND delivery_status = ''
+				AND (message_id = '' OR message_id GLOB 'tmp_*')
+		`, canonicalMessageID, wireID)
 		return err
 	default:
 		return nil
@@ -294,6 +361,13 @@ func recordSendKeyDeliveryTx(exec sqlExecer, wireID, canonicalMessageID, message
 //   - Non-Google (WhatsApp / Signal) rows match outgoing_send_keys.message_id.
 func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 	if s == nil || len(msgs) == 0 {
+		return nil
+	}
+	return attachMessageIdempotencyKeysExec(s.db, msgs)
+}
+
+func attachMessageIdempotencyKeysExec(exec sqlExecer, msgs []*Message) error {
+	if len(msgs) == 0 {
 		return nil
 	}
 
@@ -327,12 +401,27 @@ func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 		}
 	}
 
+	matchesStoredIdentity := func(target *Message, storedConv, storedBody string, storedTS int64, storedMediaID string) bool {
+		if storedConv != "" && target.ConversationID != "" && storedConv != target.ConversationID {
+			return false
+		}
+		if target.TimestampMS > 0 && storedTS > 0 && target.TimestampMS != storedTS {
+			return false
+		}
+		if (target.Body != "" || target.MediaID != "") && (target.Body != storedBody || target.MediaID != storedMediaID) {
+			return false
+		}
+		return true
+	}
+
 	if len(googleIDs) > 0 {
 		if err := forEachStringBatch(googleIDs, tmpSQLBatchSize, func(placeholders string, args []any) error {
 			query := `
-				SELECT a.echoed_message_id, k.idempotency_key, k.conversation_id
+				SELECT a.echoed_message_id, k.idempotency_key, k.conversation_id,
+					COALESCE(m.body, ''), COALESCE(m.timestamp_ms, 0), COALESCE(m.media_id, '')
 				FROM outgoing_tmp_aliases a
 				JOIN outgoing_send_keys k ON k.wire_id = a.wire_tmp_id
+				LEFT JOIN messages m ON m.message_id = a.echoed_message_id
 				WHERE a.echoed_message_id IN (` + placeholders + `)
 					AND a.echoed_message_id != ''
 					AND a.match_kind = ?
@@ -340,29 +429,30 @@ func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 					AND NOT (k.idempotency_key GLOB 'internal/*')
 					AND (
 						k.delivery_status = ?
-						OR (k.status IN (?, ?) AND k.delivery_status != ?)
+						OR (k.status IN (?, ?) AND k.delivery_status NOT IN (?, ?))
 					)
 			`
 			fullArgs := append(append([]any{}, args...),
 				tmpMatchExact,
 				OutgoingSendDeliveryDelivered,
-				OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed,
+				OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying,
 			)
-			rows, err := s.db.Query(query, fullArgs...)
+			rows, err := exec.Query(query, fullArgs...)
 			if err != nil {
 				return err
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var msgID, key, convID string
-				if err := rows.Scan(&msgID, &key, &convID); err != nil {
+				var msgID, key, convID, storedBody, storedMediaID string
+				var storedTS int64
+				if err := rows.Scan(&msgID, &key, &convID, &storedBody, &storedTS, &storedMediaID); err != nil {
 					return err
 				}
 				for _, target := range googleByID[msgID] {
 					if target.IdempotencyKey != "" {
 						continue
 					}
-					if convID != "" && target.ConversationID != "" && convID != target.ConversationID {
+					if !matchesStoredIdentity(target, convID, storedBody, storedTS, storedMediaID) {
 						continue
 					}
 					target.IdempotencyKey = key
@@ -377,36 +467,39 @@ func (s *Store) AttachMessageIdempotencyKeys(msgs []*Message) error {
 	if len(otherIDs) > 0 {
 		if err := forEachStringBatch(otherIDs, tmpSQLBatchSize, func(placeholders string, args []any) error {
 			query := `
-				SELECT k.message_id, k.idempotency_key, k.conversation_id
+				SELECT k.message_id, k.idempotency_key, k.conversation_id,
+					COALESCE(m.body, ''), COALESCE(m.timestamp_ms, 0), COALESCE(m.media_id, '')
 				FROM outgoing_send_keys k
+				LEFT JOIN messages m ON m.message_id = k.message_id
 				WHERE k.message_id IN (` + placeholders + `)
 					AND k.message_id != ''
 					AND NOT (k.idempotency_key GLOB 'internal/*')
 					AND (
 						k.delivery_status = ?
-						OR (k.status IN (?, ?) AND k.delivery_status != ?)
+						OR (k.status IN (?, ?) AND k.delivery_status NOT IN (?, ?))
 					)
 				ORDER BY k.updated_at DESC, k.created_at DESC, k.rowid DESC
 			`
 			fullArgs := append(append([]any{}, args...),
 				OutgoingSendDeliveryDelivered,
-				OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed,
+				OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying,
 			)
-			rows, err := s.db.Query(query, fullArgs...)
+			rows, err := exec.Query(query, fullArgs...)
 			if err != nil {
 				return err
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var msgID, key, convID string
-				if err := rows.Scan(&msgID, &key, &convID); err != nil {
+				var msgID, key, convID, storedBody, storedMediaID string
+				var storedTS int64
+				if err := rows.Scan(&msgID, &key, &convID, &storedBody, &storedTS, &storedMediaID); err != nil {
 					return err
 				}
 				for _, target := range otherByID[msgID] {
 					if target.IdempotencyKey != "" {
 						continue
 					}
-					if convID != "" && target.ConversationID != "" && convID != target.ConversationID {
+					if !matchesStoredIdentity(target, convID, storedBody, storedTS, storedMediaID) {
 						continue
 					}
 					target.IdempotencyKey = key

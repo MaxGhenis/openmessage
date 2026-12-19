@@ -138,7 +138,7 @@ func (a *App) SendWhatsAppText(conversationID, body, replyToID string) (*db.Mess
 func (a *App) SendWhatsAppTextWithID(conversationID, body, replyToID, requestID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
-		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+		return nil, fmt.Errorf("%w: init WhatsApp bridge: %w", whatsapplive.ErrSendNotDispatched, err)
 	}
 	return bridge.SendTextWithID(conversationID, body, replyToID, requestID)
 }
@@ -154,7 +154,7 @@ func (a *App) SendWhatsAppMediaContext(ctx context.Context, conversationID strin
 func (a *App) SendWhatsAppMediaContextWithID(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
-		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+		return nil, fmt.Errorf("%w: init WhatsApp bridge: %w", whatsapplive.ErrSendNotDispatched, err)
 	}
 	return bridge.SendMediaContextWithID(ctx, conversationID, data, filename, mime, caption, replyToID, requestID)
 }

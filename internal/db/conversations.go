@@ -208,6 +208,7 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
 }
 
 func bumpConversationTimestampExec(exec sqlExecer, id string, ts int64) error {

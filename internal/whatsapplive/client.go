@@ -3412,14 +3412,9 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		msg.MimeType = mimeType
 	}
 
-	if err := b.store.UpsertMessage(msg); err != nil {
+	if err := b.store.StoreWhatsAppEchoAndDeliveryEvidence(msg); err != nil {
 		b.logger.Error().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to store WhatsApp message")
 		return err
-	}
-	if msg.IsFromMe {
-		if err := b.store.RecordOutgoingDeliveryEvidence(msg.MessageID, msg.MessageID, msg.Status); err != nil {
-			b.logger.Warn().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to record WhatsApp echo delivery evidence")
-		}
 	}
 	if msg.MediaID != "" {
 		if placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID); err != nil {

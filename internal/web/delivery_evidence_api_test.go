@@ -6,8 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
@@ -304,6 +310,175 @@ func TestHTTPDeliveryEvidenceLifecycleAndV2Boundary(t *testing.T) {
 		}
 		if len(msgs) != 1 || msgs[0].IdempotencyKey != "" {
 			t.Fatalf("V2Primary GET messages attached idempotency_key unexpectedly: %+v", msgs)
+		}
+	})
+
+	t.Run("P0 Google draft: edited retry after async delivery returns 409 and preserves draft; matching retry returns 200 and deletes draft", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "conv-draft-p0"
+		if err := store.UpsertConversation(&db.Conversation{ConversationID: convID, Name: "Draft P0", SourcePlatform: "sms"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertDraft(&db.Draft{
+			DraftID:        "draft-p0-1",
+			ConversationID: convID,
+			Body:           "Draft A",
+			CreatedAt:      time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		gmCli, _ := newMockGoogleWebClient(t, convID)
+		cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+		handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+		// Simulate Draft A claimed, dispatched on wire-draft-p0, timed out (status='failed'),
+		// and later asynchronously delivered (delivery_status='delivered').
+		const draftKey = "internal/draft/draft-p0-1"
+		if claimed, _, err := store.ClaimOutgoingSendKeyWithBodyHash(draftKey, convID, db.HashSendPayload("Draft A")); err != nil || !claimed {
+			t.Fatalf("ClaimOutgoingSendKeyWithBodyHash: %v %v", claimed, err)
+		}
+		localID, err := store.ReserveGoogleTmpAliasForSendKey("wire-draft-p0", "", draftKey, convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CompleteOutgoingSendKeyForWire(draftKey, "wire-draft-p0", localID, db.OutgoingSendStatusFailed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&db.Message{
+			MessageID: "canon-draft-p0", ConversationID: convID, Body: "Draft A", IsFromMe: true,
+			Status: "OUTGOING_DELIVERED", TimestampMS: 1000, SourcePlatform: "sms",
+		}, "wire-draft-p0", true); err != nil {
+			t.Fatal(err)
+		}
+
+		postDraft := func(body string) (int, map[string]any) {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]string{"draft_id": "draft-p0-1", "body": body})
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			var out map[string]any
+			_ = json.NewDecoder(rec.Body).Decode(&out)
+			return rec.Code, out
+		}
+
+		// User edited draft to "Draft B": MUST return 409 and NOT delete draft-p0-1!
+		code, out := postDraft("Draft B")
+		if code != http.StatusConflict || out["success"] != false {
+			t.Fatalf("edited draft retry = (%d, %+v), want 409 Conflict", code, out)
+		}
+		if d, err := store.GetDraft("draft-p0-1"); err != nil || d == nil {
+			t.Fatalf("draft-p0-1 was deleted on edit conflict: (%+v, %v)", d, err)
+		}
+
+		// Retry with matching original body "Draft A": returns 200 SUCCESS and cleans up draft-p0-1!
+		code, out = postDraft("Draft A")
+		if code != http.StatusOK || out["status"] != "SUCCESS" || out["message_id"] != "canon-draft-p0" {
+			t.Fatalf("matching draft retry = (%d, %+v), want 200 SUCCESS canon-draft-p0", code, out)
+		}
+		if d, err := store.GetDraft("draft-p0-1"); err != nil || d != nil {
+			t.Fatalf("draft-p0-1 should be deleted after verified match: (%+v, %v)", d, err)
+		}
+	})
+
+	t.Run("P1 #2 & #4 Google HTTP: auto-retry returns 409 SENDING and blocks reclaim; delayed SENDING never clears FAILED", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "conv-google-p1"
+		if err := store.UpsertConversation(&db.Conversation{ConversationID: convID, Name: "Google P1", SourcePlatform: "sms"}); err != nil {
+			t.Fatal(err)
+		}
+
+		gmCli, snapshotReqs := newMockGoogleWebClient(t, convID)
+		cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+		handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+		postSend := func(key, body string, sendAgain int64) (int, map[string]any) {
+			t.Helper()
+			payload := map[string]any{"conversation_id": convID, "message": body, "idempotency_key": key}
+			if sendAgain != 0 {
+				payload["send_again"] = sendAgain
+			}
+			raw, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			var out map[string]any
+			_ = json.NewDecoder(rec.Body).Decode(&out)
+			return rec.Code, out
+		}
+
+		// P1 #2: HTTP timed out (status='failed'), receives FAILED, then OUTGOING_AWAITING_RETRY.
+		if claimed, _, err := store.ClaimOutgoingSendKey("tmp_p1_retry", convID); err != nil || !claimed {
+			t.Fatal(err)
+		}
+		localRetry, err := store.ReserveGoogleTmpAliasForSendKey("wire-p1-retry", "tmp_p1_retry", "tmp_p1_retry", convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CompleteOutgoingSendKeyForWire("tmp_p1_retry", "wire-p1-retry", localRetry, db.OutgoingSendStatusFailed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&db.Message{
+			MessageID: "canon-p1-retry", ConversationID: convID, Body: "auto retry", IsFromMe: true,
+			Status: "OUTGOING_FAILED_RECIPIENT_LOST_RCS", TimestampMS: 1000, SourcePlatform: "sms",
+		}, "wire-p1-retry", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&db.Message{
+			MessageID: "canon-p1-retry", ConversationID: convID, Body: "auto retry", IsFromMe: true,
+			Status: "OUTGOING_AWAITING_RETRY", TimestampMS: 1100, SourcePlatform: "sms",
+		}, "wire-p1-retry", true); err != nil {
+			t.Fatal(err)
+		}
+		kRetry, _ := store.GetOutgoingSendKey("tmp_p1_retry")
+		for _, again := range []int64{0, kRetry.UpdatedAtMS} {
+			code, out := postSend("tmp_p1_retry", "auto retry", again)
+			if code != http.StatusConflict || out["status"] != "SENDING" {
+				t.Fatalf("retrying send (send_again=%d) = (%d, %+v), want 409 SENDING", again, code, out)
+			}
+		}
+		if len(snapshotReqs()) != 0 {
+			t.Fatalf("retrying send dispatched duplicate Google send: %d", len(snapshotReqs()))
+		}
+
+		// P1 #4: HTTP 200 -> OUTGOING_FAILED_GENERIC (ts 2100) -> delayed OUTGOING_SENDING (ts 2000) -> Retry MUST still return 409 FAILED!
+		code, out := postSend("tmp_p1_stale", "stale sending", 0)
+		if code != http.StatusOK || out["status"] != string(gmproto.SendMessageResponse_SUCCESS.String()) {
+			t.Fatalf("initial send = (%d, %+v), want 200 SUCCESS", code, out)
+		}
+		reqs := snapshotReqs()
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 Google send, got %d", len(reqs))
+		}
+		wireStale := reqs[0].GetTmpID()
+		if _, err := store.StoreGoogleMessageAndReconcile(&db.Message{
+			MessageID: "canon-p1-stale", ConversationID: convID, Body: "stale sending", IsFromMe: true,
+			Status: "OUTGOING_FAILED_GENERIC", TimestampMS: 2100, SourcePlatform: "sms",
+		}, wireStale, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&db.Message{
+			MessageID: "canon-p1-stale", ConversationID: convID, Body: "stale sending", IsFromMe: true,
+			Status: "OUTGOING_SENDING", TimestampMS: 2000, SourcePlatform: "sms",
+		}, wireStale, true); err != nil {
+			t.Fatal(err)
+		}
+		code, out = postSend("tmp_p1_stale", "stale sending", 0)
+		if code != http.StatusConflict || out["status"] != "FAILED" {
+			t.Fatalf("retry after delayed OUTGOING_SENDING = (%d, %+v), want 409 FAILED", code, out)
 		}
 	})
 }

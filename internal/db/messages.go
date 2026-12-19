@@ -226,8 +226,8 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
 	_, err := tx.Exec(`
-		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited, thumbnail_media_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
 			replaced_by='',
 			conversation_id=excluded.conversation_id,
@@ -245,8 +245,9 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
-			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
+			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
+			thumbnail_media_id=CASE WHEN excluded.thumbnail_media_id != '' THEN excluded.thumbnail_media_id ELSE messages.thumbnail_media_id END
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited, m.ThumbnailMediaID)
 	return err
 }
 
@@ -510,6 +511,23 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
+		if bridge.ClassifySendEvidence(toStore.Status) != bridge.SendEvidenceDelivered && !isGooglePlatform(toStore.SourcePlatform) {
+			var hasDeliveredEvidence bool
+			if err := tx.QueryRow(`
+				SELECT EXISTS(
+					SELECT 1 FROM outgoing_send_keys
+					WHERE wire_id = ?
+						AND wire_id != ''
+						AND delivery_status = ?
+						AND (conversation_id = '' OR conversation_id = ?)
+				)
+			`, toStore.MessageID, OutgoingSendDeliveryDelivered, toStore.ConversationID).Scan(&hasDeliveredEvidence); err != nil {
+				return "", err
+			}
+			if hasDeliveredEvidence {
+				toStore.Status = "delivered"
+			}
+		}
 	}
 
 	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
@@ -527,6 +545,47 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		return "", err
 	}
 	return m.MessageID, nil
+}
+
+// StoreWhatsAppEchoAndDeliveryEvidence atomically stores an incoming/self-echo
+// WhatsApp message and records outgoing delivery evidence in the same SQLite
+// transaction so a concurrent reclaim cannot slip between them, while
+// preserving any already-recorded read/delivered receipt status on the message row.
+func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
+	if m == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	toStore := *m
+	if toStore.IsFromMe {
+		var existingStatus string
+		if err := tx.QueryRow(`
+			SELECT status FROM messages
+			WHERE message_id = ? AND conversation_id = ? AND is_from_me = 1
+		`, toStore.MessageID, toStore.ConversationID).Scan(&existingStatus); err == nil {
+			if strings.EqualFold(strings.TrimSpace(existingStatus), "read") ||
+				strings.EqualFold(strings.TrimSpace(existingStatus), "OUTGOING_READ") {
+				toStore.Status = existingStatus
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+
+	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
+		return err
+	}
+	if toStore.IsFromMe {
+		if err := recordSendKeyDeliveryTx(tx, toStore.MessageID, toStore.MessageID, toStore.Status); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // RecordConfirmedSend stores a send that the v2 outbox has confirmed. The
@@ -600,7 +659,11 @@ func storedMessageStateTx(tx *sql.Tx, messageID string) (body, mime, status stri
 }
 
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
-	rows, err := s.db.Query(`
+	return getMessagesByConversationExec(s.db, conversationID, limit)
+}
+
+func getMessagesByConversationExec(exec sqlExecer, conversationID string, limit int) ([]*Message, error) {
+	rows, err := exec.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
@@ -615,6 +678,10 @@ func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*
 }
 
 func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS int64, beforeID string, limit int) ([]*Message, error) {
+	return getMessagesByConversationBeforeExec(s.db, conversationID, beforeMS, beforeID, limit)
+}
+
+func getMessagesByConversationBeforeExec(exec sqlExecer, conversationID string, beforeMS int64, beforeID string, limit int) ([]*Message, error) {
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
@@ -633,7 +700,7 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 	`
 		args = []any{conversationID, beforeMS, beforeMS, beforeID, limit}
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := exec.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -642,6 +709,10 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 }
 
 func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS int64, afterID string, limit int) ([]*Message, error) {
+	return getMessagesByConversationAfterExec(s.db, conversationID, afterMS, afterID, limit)
+}
+
+func getMessagesByConversationAfterExec(exec sqlExecer, conversationID string, afterMS int64, afterID string, limit int) ([]*Message, error) {
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
@@ -660,12 +731,43 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 	`
 		args = []any{conversationID, afterMS, afterMS, afterID, limit}
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := exec.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanMessages(rows)
+}
+
+// GetConversationMessagesWithIdempotencyKeys reads conversation messages and
+// attaches confirmed outgoing idempotency keys within a single SQLite read
+// snapshot so concurrent canonical ID reuse cannot pair a newer key with an
+// older message snapshot.
+func (s *Store) GetConversationMessagesWithIdempotencyKeys(conversationID string, afterMS int64, afterID string, beforeMS int64, beforeID string, limit int, attachKeys bool) ([]*Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var msgs []*Message
+	switch {
+	case afterMS > 0:
+		msgs, err = getMessagesByConversationAfterExec(tx, conversationID, afterMS, afterID, limit)
+	case beforeMS > 0:
+		msgs, err = getMessagesByConversationBeforeExec(tx, conversationID, beforeMS, beforeID, limit)
+	default:
+		msgs, err = getMessagesByConversationExec(tx, conversationID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if attachKeys && len(msgs) > 0 {
+		if err := attachMessageIdempotencyKeysExec(tx, msgs); err != nil {
+			return nil, err
+		}
+	}
+	return msgs, nil
 }
 
 func (s *Store) GetMessages(phoneNumber string, afterMS, beforeMS int64, limit int) ([]*Message, error) {

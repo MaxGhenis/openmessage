@@ -182,6 +182,9 @@ func DispatchGoogleForSendKey(
 ) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
 	const maxReserveAttempts = 3
 	var dispatch GoogleSendDispatch
+	if store == nil && strings.TrimSpace(sendKey) != "" {
+		return GoogleSendDispatch{}, nil, fmt.Errorf("%w: reserve google tmp alias: nil store for keyed send", ErrGooglePreDispatch)
+	}
 	if store != nil {
 		var reserveErr error
 		for attempt := 0; attempt < maxReserveAttempts; attempt++ {

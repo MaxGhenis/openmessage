@@ -617,6 +617,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			case item.DeliveryStatus == db.OutgoingSendDeliveryDelivered && item.Status != db.OutgoingSendStatusLocalStoreFailed:
 				// Transport already confirmed delivery (even if the original HTTP
 				// request timed out or was interrupted before completion).
+			case item.DeliveryStatus == db.OutgoingSendDeliveryRetrying && item.Status != db.OutgoingSendStatusLocalStoreFailed:
+				// Transport/phone is actively retrying or awaiting fallback; do not
+				// surface as FAILED or allow reclaim even if the initial HTTP call
+				// timed out.
+				payload["success"] = false
+				payload["status"] = "SENDING"
+				payload["error"] = "message send already in progress for this idempotency key"
+				w.WriteHeader(http.StatusConflict)
 			case item.Status == db.OutgoingSendStatusSending:
 				payload["success"] = false
 				payload["status"] = "SENDING"
@@ -654,9 +662,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
 		// A send this process is still working on can't be repeated, and a send
-		// with confirmed transport delivery evidence can never be reclaimed.
+		// with confirmed transport delivery or active transport retry evidence
+		// can never be reclaimed.
 		canReclaim := existing != nil &&
 			existing.DeliveryStatus != db.OutgoingSendDeliveryDelivered &&
+			existing.DeliveryStatus != db.OutgoingSendDeliveryRetrying &&
 			(existing.Status == db.OutgoingSendStatusFailed ||
 				(existing.Status != db.OutgoingSendStatusSending && existing.DeliveryStatus == db.OutgoingSendDeliveryFailed) ||
 				!claimedSends[key])
@@ -680,6 +690,51 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return false, true
 		}
 		return true, true
+	}
+	claimIdempotentDraftSend := func(w http.ResponseWriter, key, conversationID, draftID, body string) (bool, bool) {
+		bodyHash := db.HashSendPayload(body)
+		claimedSendsMu.Lock()
+		claimed, existing, err := store.ClaimOutgoingSendKeyWithBodyHash(key, conversationID, bodyHash)
+		if err == nil && claimed {
+			claimedSends[key] = true
+		}
+		interrupted := !claimedSends[key]
+		claimedSendsMu.Unlock()
+		if err != nil {
+			httpError(w, "claim idempotency key: "+err.Error(), 500)
+			return false, false
+		}
+		if claimed {
+			return true, true
+		}
+		if existing != nil {
+			wouldReturnSuccess := (existing.DeliveryStatus == db.OutgoingSendDeliveryDelivered && existing.Status != db.OutgoingSendStatusLocalStoreFailed) ||
+				(existing.Status == db.OutgoingSendStatusSent && existing.DeliveryStatus != db.OutgoingSendDeliveryFailed && existing.DeliveryStatus != db.OutgoingSendDeliveryRetrying) ||
+				existing.Status == db.OutgoingSendStatusLocalStoreFailed
+			if wouldReturnSuccess {
+				verifiedMatch := existing.ConversationID == conversationID &&
+					existing.BodyHash != "" &&
+					existing.BodyHash == bodyHash
+				if !verifiedMatch {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					writeJSON(w, map[string]any{
+						"deduplicated": true,
+						"success":      false,
+						"status":       "CONFLICT",
+						"error":        "This draft was edited after a prior send attempt that already sent; discard it or send as a new message.",
+					})
+					return false, true
+				}
+				if derr := store.DeleteDraft(draftID); derr != nil {
+					logger.Warn().Err(derr).Str("draft_id", draftID).Msg("Failed to delete matched deduplicated draft")
+				} else {
+					publishDrafts(conversationID)
+				}
+			}
+		}
+		writeIdempotentSendResponse(w, existing, interrupted)
+		return false, true
 	}
 	completeIdempotentSendForWire := func(key, wireID, messageID, status string) {
 		if key == "" {
@@ -1336,6 +1391,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var msgs []*db.Message
 		var err error
+		if opts.Reads == nil && !opts.V2Primary {
+			msgs, err = store.GetConversationMessagesWithIdempotencyKeys(convID, afterMS, afterID, beforeMS, beforeID, limit, true)
+			if err != nil {
+				httpError(w, "get messages: "+err.Error(), 500)
+				return
+			}
+			if msgs == nil {
+				msgs = []*db.Message{}
+			}
+			writeJSON(w, msgs)
+			return
+		}
 		switch {
 		case afterMS > 0:
 			msgs, err = reads.GetMessagesByConversationAfter(convID, afterMS, afterID, limit)
@@ -3105,6 +3172,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "draft not found", 404)
 			return
 		}
+		// WhatsApp and Signal draft sends remain unkeyed as on main; only
+		// Google draft sends participate in outgoing_send_keys idempotency.
 		if isWhatsAppConversation(draft.ConversationID) {
 			msg, _, err := sendWhatsAppText(draft.ConversationID, req.Body, "", req.DraftID, "")
 			switch {
@@ -3188,9 +3257,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		// Claim the draft immediately before dispatch so a retry while a
 		// detached send is in flight (or after an ambiguous timeout) gets
-		// 409 Conflict instead of sending twice.
+		// 409 Conflict instead of sending twice, and deduplicated 200 SUCCESS
+		// only fires when conversation and body match the original attempt.
 		draftSendKey := "internal/draft/" + req.DraftID
-		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID, 0)
+		proceed, handled := claimIdempotentDraftSend(w, draftSendKey, draft.ConversationID, req.DraftID, req.Body)
 		if !handled || !proceed {
 			return
 		}
