@@ -100,17 +100,8 @@ func (a *App) Backfill() error {
 			continue
 		}
 
-		msgResp, err := catchUp.gm.FetchMessages(conv.GetConversationID(), 20, nil)
-		if err != nil {
-			if a.HandleGoogleAuthExpiredError(err) {
-				return fmt.Errorf("fetch messages %s: %w", conv.GetConversationID(), err)
-			}
-			a.Logger.Warn().Err(err).Str("conv_id", conv.GetConversationID()).Msg("Failed to fetch messages")
-			continue
-		}
-
-		for _, msg := range oldestFirst(msgResp.GetMessages()) {
-			catchUp.storeMessage(conv.GetConversationID(), conv, msg)
+		if _, err := a.reconcileRecentConversationMessages(catchUp, conv); err != nil {
+			return fmt.Errorf("fetch messages %s: %w", conv.GetConversationID(), err)
 		}
 	}
 
@@ -678,6 +669,7 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 		if conv == nil {
 			continue
 		}
+		a.noteGooglePhoneProtocols(catchUp.token, conv)
 
 		convID := conv.GetConversationID()
 		if _, ok := seen[convID]; ok {
@@ -802,9 +794,9 @@ func (a *App) reconcileRecentConversations(reason string) {
 			changed = true
 		}
 
-		storedMessages, aborted := a.reconcileRecentConversationMessages(catchUp, conv)
-		if aborted {
-			a.Logger.Warn().Str("reason", reason).Str("conv_id", conv.GetConversationID()).Msg("Recent reconcile aborted while fetching messages")
+		storedMessages, err := a.reconcileRecentConversationMessages(catchUp, conv)
+		if err != nil {
+			a.Logger.Warn().Err(err).Str("reason", reason).Str("conv_id", conv.GetConversationID()).Msg("Recent reconcile aborted while fetching messages")
 			return
 		}
 		if storedMessages {
@@ -818,11 +810,11 @@ func (a *App) reconcileRecentConversations(reason string) {
 	}
 }
 
-func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation) (bool, bool) {
+func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation) (bool, error) {
 	convID := conv.GetConversationID()
 	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
 	if err != nil {
-		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Recent reconcile: read local boundary failed")
+		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Google catch-up: read local boundary failed")
 	}
 
 	var (
@@ -843,153 +835,144 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	// stored, where the next reconcile fetches it. Storing page by page, newest
 	// first, left a hole below the stored pages that no reconcile revisits.
 	var fetched []*gmproto.Message
+	seen := map[string]bool{}
 	for page := 0; page < recentReconcileMaxPages; page++ {
 		if !catchUp.stillCurrent() {
 			// Nothing stored: the next reconcile starts from the same boundary.
-			return false, true
+			return false, errors.New("client changed or disconnected")
 		}
 
 		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
 		if err != nil {
 			if a.HandleGoogleAuthExpiredError(err) {
-				return false, true
+				return false, err
 			}
 			// Store what was fetched, as before: a page the phone keeps
 			// failing would otherwise keep every newer message out too.
-			a.Logger.Warn().Err(err).Str("conv_id", convID).Int("page", page).Msg("Recent reconcile: fetch messages failed")
+			a.Logger.Warn().Err(err).Str("conv_id", convID).Int("page", page).Msg("Google catch-up: fetch messages failed")
 			break
 		}
 
 		msgs := msgResp.GetMessages()
-		if len(msgs) == 0 {
+		start := len(fetched)
+		for _, msg := range msgs {
+			id := msg.GetMessageID()
+			if msg == nil || (id != "" && seen[id]) {
+				continue
+			}
+			seen[id] = true
+			fetched = append(fetched, msg)
+		}
+		if len(fetched) == start {
 			break
 		}
-		fetched = append(fetched, msgs...)
-
-		if localLatestTS == 0 {
+		if len(localLatest) == 0 || reconcileBatchReachedLocalBoundary(msgs, localLatestTS, localLatestID) {
 			break
 		}
-		if reconcileBatchReachedLocalBoundary(msgs, localLatestTS, localLatestID) {
+		if page+1 == recentReconcileMaxPages {
+			a.Logger.Warn().Str("conv_id", convID).Int64("boundary_ms", localLatestTS).
+				Int64("oldest_fetched_ms", oldestOnPage(fetched).GetTimestamp()/1000).
+				Msg("Google catch-up reached the page limit before stored history. Messages may be missing")
 			break
 		}
 
 		cursor = msgResp.GetCursor()
-		if cursor == nil {
-			break
+		if cursor.GetLastItemID() == "" && cursor.GetLastItemTimestamp() == 0 {
+			oldest := oldestCursorAnchor(msgs, fetched[start:])
+			if oldest == nil {
+				break
+			}
+			cursor = &gmproto.Cursor{
+				LastItemID:        oldest.GetMessageID(),
+				LastItemTimestamp: oldest.GetTimestamp() / 1000,
+			}
 		}
 	}
 
-	if len(fetched) == 0 {
-		return false, false
-	}
 	for _, msg := range oldestFirst(fetched) {
 		catchUp.storeMessage(convID, conv, msg)
 	}
-	return true, false
+	return len(fetched) > 0, nil
 }
 
-func (a *App) reconcileEditReplacement(convID, messageID string, timestampMS int64, isFromMe bool) {
-	if timestampMS <= 0 || strings.TrimSpace(convID) == "" || strings.TrimSpace(messageID) == "" {
+func (a *App) startGoogleEditCheck(convID, messageID string, candidates []*db.Message) {
+	if !a.Connected.Load() {
 		return
 	}
-	catchUp := a.beginGoogleCatchUp("edit_replacement_reconcile")
+	catchUp := a.beginGoogleCatchUp("edit_check")
 	if catchUp == nil {
 		return
 	}
-	defer catchUp.finish()
+	a.googleEditMu.Lock()
+	if a.googleEditInFlight == nil {
+		a.googleEditInFlight = make(map[string]struct{})
+	}
+	if _, running := a.googleEditInFlight[convID]; running {
+		a.googleEditMu.Unlock()
+		return
+	}
+	a.googleEditInFlight[convID] = struct{}{}
+	a.googleEditMu.Unlock()
+	go func() {
+		defer func() {
+			a.googleEditMu.Lock()
+			delete(a.googleEditInFlight, convID)
+			a.googleEditMu.Unlock()
+		}()
+		catchUp.checkGoogleEdit(convID, messageID, candidates)
+	}()
+}
 
-	presentIDs := make([]string, 0, recentReconcileMessageLimit)
-	seen := make(map[string]struct{}, recentReconcileMessageLimit)
-	seenCursors := make(map[string]struct{})
-	var cursor *gmproto.Cursor
-	var minFetchedTS, maxFetchedTS int64
-	reachedEnd := false
-
-	for page := 0; page < recentReconcileMaxPages; page++ {
-		if !catchUp.stillCurrent() {
+func (c *googleCatchUp) checkGoogleEdit(convID, messageID string, candidates []*db.Message) {
+	resp, err := c.gm.FetchMessages(convID, recentReconcileMessageLimit, nil)
+	if !c.stillCurrent() || err != nil {
+		return
+	}
+	seen := make(map[string]bool)
+	var trigger *gmproto.Message
+	var others []*gmproto.Message
+	for _, msg := range resp.GetMessages() {
+		if msg.GetConversationID() != convID {
 			return
 		}
-		msgResp, err := catchUp.gm.FetchMessages(convID, recentReconcileMessageLimit, cursor)
-		if err != nil {
-			if a.HandleGoogleAuthExpiredError(err) {
+		id := msg.GetMessageID()
+		seen[id] = true
+		if id == messageID {
+			if trigger == nil {
+				trigger = msg
+			}
+		} else {
+			others = append(others, msg)
+		}
+	}
+	if trigger == nil {
+		return
+	}
+	var missing *db.Message
+	for _, candidate := range candidates {
+		if !seen[candidate.MessageID] {
+			if missing != nil {
 				return
 			}
-			a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Int("page", page).Msg("Edit replacement reconcile: fetch failed")
-			return
+			missing = candidate
 		}
-		msgs := msgResp.GetMessages()
-		if len(msgs) == 0 {
-			reachedEnd = true
-			break
-		}
-
-		fresh := make([]*gmproto.Message, 0, len(msgs))
-		for _, msg := range msgs {
-			if msg == nil {
-				continue
-			}
-			id := strings.TrimSpace(msg.GetMessageID())
-			if id == "" {
-				continue
-			}
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
-			fresh = append(fresh, msg)
-			presentIDs = append(presentIDs, id)
-			if ts := msg.GetTimestamp() / 1000; ts > 0 {
-				if minFetchedTS == 0 || ts < minFetchedTS {
-					minFetchedTS = ts
-				}
-				if ts > maxFetchedTS {
-					maxFetchedTS = ts
-				}
-			}
-		}
-		if len(fresh) == 0 {
-			break
-		}
-
-		if minFetchedTS > 0 && minFetchedTS < timestampMS-db.GoogleEditTimestampWindowMS {
-			break
-		}
-
-		nextCursor := msgResp.GetCursor()
-		if nextCursor != nil && nextCursor.GetLastItemID() == "" && nextCursor.GetLastItemTimestamp() == 0 {
-			nextCursor = nil
-		}
-		if nextCursor == nil {
-			if oldest := oldestCursorAnchor(msgs, fresh); oldest != nil {
-				nextCursor = &gmproto.Cursor{
-					LastItemID:        oldest.GetMessageID(),
-					LastItemTimestamp: oldest.GetTimestamp() / 1000,
-				}
-			}
-		}
-		if nextCursor == nil {
-			break
-		}
-		cursorKey := fmt.Sprintf("%s@%d", nextCursor.GetLastItemID(), nextCursor.GetLastItemTimestamp())
-		if _, dup := seenCursors[cursorKey]; dup {
-			break
-		}
-		seenCursors[cursorKey] = struct{}{}
-		cursor = nextCursor
 	}
-
-	if a.Store == nil || len(presentIDs) == 0 {
+	if missing == nil {
 		return
 	}
-	replacedID, err := a.Store.ReconcileGoogleEditReplacement(convID, messageID, timestampMS, isFromMe, presentIDs, minFetchedTS, maxFetchedTS, reachedEnd)
+	triggerTS := trigger.GetTimestamp() / 1000
+	if triggerTS < missing.TimestampMS+1 || triggerTS > missing.TimestampMS+10 {
+		return
+	}
+	oldest := oldestOnPage(others)
+	if oldest == nil || oldest.GetTimestamp()/1000 >= missing.TimestampMS {
+		return
+	}
+	changed, err := c.app.Store.MarkGoogleMessageReplaced(missing, messageID)
 	if err != nil {
-		a.Logger.Warn().Err(err).Str("conv_id", convID).Str("msg_id", messageID).Msg("Edit replacement reconcile: update failed")
-		return
-	}
-	if replacedID != "" {
-		a.Logger.Info().Str("conv_id", convID).Str("msg_id", messageID).Str("replaced_id", replacedID).Msg("Hid replaced Google message after edit")
-		a.emitMessagesChange(convID)
-		a.emitConversationsChange()
+		c.app.Logger.Warn().Err(err).Str("msg_id", missing.MessageID).Msg("Failed to label original Google message")
+	} else if changed {
+		c.app.emitMessagesChange(convID)
 	}
 }
 
@@ -1071,22 +1054,16 @@ func (a *App) pendingMediaRefreshResolved(msg *gmproto.Message) (bool, bool) {
 }
 
 func reconcileBatchReachedLocalBoundary(msgs []*gmproto.Message, localLatestTS int64, localLatestID string) bool {
-	if localLatestTS == 0 || len(msgs) == 0 {
-		return true
-	}
-
-	oldestTS := msgs[0].GetTimestamp() / 1000
 	for _, msg := range msgs {
 		ts := msg.GetTimestamp() / 1000
-		if ts < oldestTS {
-			oldestTS = ts
+		if ts <= 0 {
+			continue
 		}
-		if localLatestID != "" && msg.GetMessageID() == localLatestID {
+		if ts < localLatestTS || (localLatestID != "" && msg.GetMessageID() == localLatestID) {
 			return true
 		}
 	}
-
-	return oldestTS < localLatestTS
+	return false
 }
 
 func (a *App) storeConversation(conv *gmproto.Conversation) error {

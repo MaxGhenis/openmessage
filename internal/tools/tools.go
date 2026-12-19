@@ -19,11 +19,19 @@ import (
 )
 
 // Options selects the canonical read source and optional durable-send seam.
-// Zero-value options preserve the legacy-primary behavior.
+// Zero-value options preserve the legacy-primary behavior. Reads must be the
+// store whose conversation IDs the send tools take: the v2 store when
+// V2Primary is set, and the legacy store otherwise, mirror mode included.
+// RegisterWithOptions copies V2Primary into V2, but it can't check Reads.
 type Options struct {
 	Reads     readsource.ReadSource
 	V2Primary bool
 	V2        *V2Dependencies
+
+	// DataDir is the data directory this process reads. In client mode a
+	// conversation send refuses an app that serves another one. Empty
+	// means the app's DataDir.
+	DataDir string
 
 	// Daemon switches the send-path tools into transportless client mode:
 	// this process holds no live platform connections, and every send,
@@ -46,6 +54,9 @@ func Register(s *server.MCPServer, a *app.App, v2 ...*V2Dependencies) {
 func RegisterWithOptions(s *server.MCPServer, a *app.App, options Options) {
 	if options.Reads == nil {
 		options.Reads = a.Store
+	}
+	if options.DataDir == "" {
+		options.DataDir = a.DataDir
 	}
 	configuredV2 := activeV2([]*V2Dependencies{options.V2})
 	v2Primary := options.V2Primary
@@ -88,7 +99,7 @@ func RegisterWithOptions(s *server.MCPServer, a *app.App, options Options) {
 	s.AddTool(setMessageTranscriptTool(), setMessageTranscriptHandler(a, options))
 	s.AddTool(listConversationsTool(), listConversationsHandler(a, options))
 	s.AddTool(listContactsTool(), listContactsHandler(a))
-	s.AddTool(resolveContactRoutesTool(), resolveContactRoutesHandler(a))
+	s.AddTool(resolveContactRoutesTool(), resolveContactRoutesHandler(a, options))
 	if options.Daemon != nil {
 		s.AddTool(getStatusTool(), daemonGetStatusHandler(a, options))
 	} else {

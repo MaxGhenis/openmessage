@@ -10,7 +10,7 @@ import (
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
-const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited, hidden`
+const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited, replaced_by`
 
 var ErrMessageNotFound = errors.New("message not found")
 
@@ -227,6 +227,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
+			replaced_by='',
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
 			sender_number=CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,
@@ -244,29 +245,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
 			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
 	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
-	if err != nil {
-		return err
-	}
-	if protocol := DisplayProtocolFromStatus(m.Status); protocol != "" && strings.TrimSpace(m.ConversationID) != "" {
-		if _, err := tx.Exec(`UPDATE conversations SET display_protocol = ? WHERE conversation_id = ?`, protocol, m.ConversationID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func DisplayProtocolFromStatus(status string) string {
-	upper := strings.ToUpper(strings.TrimSpace(status))
-	if upper == "" {
-		return ""
-	}
-	if strings.Contains(upper, "RCS") {
-		return "RCS"
-	}
-	if strings.Contains(upper, "TEXT") || strings.Contains(upper, "SMS") {
-		return "Text"
-	}
-	return ""
+	return err
 }
 
 // UpdateMessageReactions replaces a message's reactions JSON with what change
@@ -281,6 +260,14 @@ func DisplayProtocolFromStatus(status string) string {
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
 func (s *Store) UpdateMessageReactions(messageID string, change func(stored string) (string, bool, error)) (bool, error) {
+	return s.UpdateMessageReactionsWithServerTS(messageID, 0, change)
+}
+
+// UpdateMessageReactionsWithServerTS updates a message's reactions via change
+// and records the highest Signal serverReceivedTimestamp seen on a live
+// reaction event (including idempotent deliveries where changed is false).
+// Passing serverTS <= 0 preserves the stored timestamp.
+func (s *Store) UpdateMessageReactionsWithServerTS(messageID string, serverTS int64, change func(stored string) (string, bool, error)) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -288,7 +275,8 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 	defer tx.Rollback()
 
 	var stored string
-	err = tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&stored)
+	var storedServerTS int64
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -296,8 +284,57 @@ func (s *Store) UpdateMessageReactions(messageID string, change func(stored stri
 		return false, err
 	}
 	reactions, changed, err := change(stored)
-	if err != nil || !changed {
+	if err != nil {
 		return false, err
+	}
+	nextServerTS := storedServerTS
+	if serverTS > nextServerTS {
+		nextServerTS = serverTS
+	}
+	if !changed {
+		if nextServerTS > storedServerTS {
+			if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, reactions, nextServerTS, messageID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ReplaceSignalDesktopReactions replaces a message's stored reactions with
+// Desktop's list if and only if desktopServerTS is strictly greater than the
+// message's latest live reaction serverReceivedTimestamp. An empty list never
+// replaces anything: Desktop reports the same empty value for a message whose
+// reactions it never saw or couldn't parse, so it isn't evidence of a removal.
+func (s *Store) ReplaceSignalDesktopReactions(messageID, reactions string, desktopServerTS int64) (bool, error) {
+	if strings.TrimSpace(reactions) == "" {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var stored string
+	var storedServerTS int64
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if desktopServerTS <= storedServerTS {
+		return false, nil
+	}
+	if reactions == stored {
+		return false, nil
 	}
 	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
 		return false, err
@@ -371,7 +408,7 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 			return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
 		}
 	}
-	if target == nil || target.Hidden || target.SourcePlatform != params.Platform {
+	if target == nil || target.SourcePlatform != params.Platform {
 		return nil, params.TargetNotFoundErr
 	}
 	if conversationID := strings.TrimSpace(params.ConversationID); conversationID != "" && target.ConversationID != conversationID {
@@ -475,6 +512,33 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	return m.MessageID, nil
 }
 
+// RecordConfirmedSend stores a send that the v2 outbox has confirmed. The
+// projector stores the last day's sends again after every restart, and by then
+// a receipt or an import may have updated the row. So a row stored in the same
+// conversation keeps its time and status if it has both, and the conversation
+// never moves back.
+func (s *Store) RecordConfirmedSend(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	send := *m
+	err = tx.QueryRow(`SELECT timestamp_ms, status FROM messages
+		WHERE message_id = ? AND conversation_id = ? AND timestamp_ms > 0 AND status != ''`,
+		m.MessageID, m.ConversationID).Scan(&send.TimestampMS, &send.Status)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, &send); err != nil {
+		return err
+	}
+	if err := bumpConversationTimestampExec(tx, send.ConversationID, send.TimestampMS); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
 	var rowID int64
 	var body string
@@ -522,7 +586,7 @@ func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*
 	rows, err := s.db.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0
+		WHERE conversation_id = ?
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`, conversationID, limit)
@@ -537,7 +601,7 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0 AND timestamp_ms < ?
+		WHERE conversation_id = ? AND timestamp_ms < ?
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -546,7 +610,7 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 		query = `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0 AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
+		WHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -564,7 +628,7 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0 AND timestamp_ms > ?
+		WHERE conversation_id = ? AND timestamp_ms > ?
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -573,7 +637,7 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 		query = `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0 AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
+		WHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -588,7 +652,7 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 }
 
 func (s *Store) GetMessages(phoneNumber string, afterMS, beforeMS int64, limit int) ([]*Message, error) {
-	conditions := []string{"hidden = 0"}
+	var conditions []string
 	var args []any
 
 	if phoneNumber != "" {
@@ -675,7 +739,7 @@ func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, time
 	rows, err := s.db.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0 AND timestamp_ms = ?
+		WHERE conversation_id = ? AND timestamp_ms = ?
 		ORDER BY message_id ASC
 		LIMIT ?
 	`, conversationID, timestampMS, limit)
@@ -697,7 +761,6 @@ func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS,
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND hidden = 0
 			AND timestamp_ms >= ?
 			AND timestamp_ms <= ?
 		ORDER BY timestamp_ms ASC, message_id ASC
@@ -727,7 +790,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 	if err != nil {
 		return nil, err
 	}
-	if anchor == nil || anchor.Hidden {
+	if anchor == nil {
 		return nil, ErrMessageNotFound
 	}
 	if anchor.ConversationID != conversationID {
@@ -737,7 +800,6 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND hidden = 0
 			AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
@@ -754,7 +816,6 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND hidden = 0
 			AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
@@ -839,7 +900,7 @@ func (s *Store) GetMessagesByConversations(conversationIDs []string, limit int) 
 		FROM (
 			SELECT `+messageColumns+`
 			FROM messages
-			WHERE conversation_id IN (`+strings.Join(placeholders, ",")+`) AND hidden = 0
+			WHERE conversation_id IN (`+strings.Join(placeholders, ",")+`)
 			ORDER BY timestamp_ms DESC, message_id DESC
 			LIMIT ?
 		)
@@ -865,7 +926,7 @@ func (s *Store) GetMessagesByConversationsRange(conversationIDs []string, afterM
 		args[i] = id
 	}
 
-	conditions := "conversation_id IN (" + strings.Join(placeholders, ",") + ") AND hidden = 0"
+	conditions := "conversation_id IN (" + strings.Join(placeholders, ",") + ")"
 	if afterMS > 0 {
 		conditions += " AND timestamp_ms >= ?"
 		args = append(args, afterMS)
@@ -926,181 +987,14 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 	return tx.Commit()
 }
 
-func isPendingGoogleMediaPlaceholderBody(body string) bool {
-	trimmed := strings.ToLower(strings.TrimSpace(body))
-	return trimmed != "" && strings.HasSuffix(trimmed, "from phone")
-}
-
-func isFailedOrSendingGoogleStatus(status string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(status))
-	if upper == "" {
-		return false
-	}
-	return strings.Contains(upper, "FAIL") ||
-		strings.Contains(upper, "SENDING") ||
-		strings.Contains(upper, "YET_TO_SEND") ||
-		strings.Contains(upper, "QUEUED") ||
-		strings.Contains(upper, "VALIDATING")
-}
-
-func isGoogleEditTextEligible(m *Message) bool {
-	if m == nil {
-		return false
-	}
-	plat := strings.TrimSpace(m.SourcePlatform)
-	if plat != "" && plat != "sms" {
-		return false
-	}
-	if strings.TrimSpace(m.Body) == "" || strings.TrimSpace(m.MediaID) != "" {
-		return false
-	}
-	if isPendingGoogleMediaPlaceholderBody(m.Body) || isFailedOrSendingGoogleStatus(m.Status) {
-		return false
-	}
-	return true
-}
-
-func sameGoogleEditSender(a, b *Message) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	if a.IsFromMe != b.IsFromMe {
-		return false
-	}
-	if a.IsFromMe {
-		return true
-	}
-	numA := strings.TrimSpace(a.SenderNumber)
-	numB := strings.TrimSpace(b.SenderNumber)
-	if numA != "" && numB != "" && numA != numB {
-		return false
-	}
-	return true
-}
-
-// ReconcileGoogleEditReplacement checks whether newMsgID (a newly arrived
-// Google sms message at newTimestampMS) replaced a single stored Google
-// message in conversationID within GoogleEditTimestampWindowMS on the same
-// side (newIsFromMe) that is absent from presentIDs and whose timestamp is
-// covered by [minFetchedTS, maxFetchedTS] (or reachedEnd).
-//
-// When there is exactly one such absent candidate and everything is
-// unambiguous, the original row is hidden (hidden = 1, row preserved), its
-// replies/scheduled references and reactions are transferred to newMsgID, and
-// newMsgID is marked edited = 1. When anything is uncertain, nothing changes.
-func (s *Store) ReconcileGoogleEditReplacement(
-	conversationID, newMsgID string,
-	newTimestampMS int64,
-	newIsFromMe bool,
-	presentIDs []string,
-	minFetchedTS, maxFetchedTS int64,
-	reachedEnd bool,
-) (string, error) {
-	conversationID = strings.TrimSpace(conversationID)
-	newMsgID = strings.TrimSpace(newMsgID)
-	if conversationID == "" || newMsgID == "" || newTimestampMS <= 0 || len(presentIDs) == 0 || minFetchedTS <= 0 || maxFetchedTS <= 0 || minFetchedTS > maxFetchedTS {
-		return "", nil
-	}
-
-	presentSet := make(map[string]struct{}, len(presentIDs))
-	for _, id := range presentIDs {
-		if id = strings.TrimSpace(id); id != "" {
-			presentSet[id] = struct{}{}
-		}
-	}
-	if _, hasNew := presentSet[newMsgID]; !hasNew {
-		return "", nil
-	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	newMsg, err := loadMessageByIDTx(tx, newMsgID)
-	if err != nil {
-		return "", err
-	}
-	if newMsg == nil || newMsg.Hidden || newMsg.ConversationID != conversationID || newMsg.IsFromMe != newIsFromMe || !isGoogleEditTextEligible(newMsg) {
-		return "", nil
-	}
-
-	isFromMeInt := 0
-	if newIsFromMe {
-		isFromMeInt = 1
-	}
-	rows, err := tx.Query(`
-		SELECT `+messageColumns+`
-		FROM messages
-		WHERE conversation_id = ?
-			AND message_id != ?
-			AND hidden = 0
-			AND message_id NOT LIKE 'tmp\_%' ESCAPE '\'
-			AND (source_platform = '' OR source_platform = 'sms')
-			AND is_from_me = ?
-			AND timestamp_ms BETWEEN ? AND ?
-	`, conversationID, newMsgID, isFromMeInt, newTimestampMS-GoogleEditTimestampWindowMS, newTimestampMS+GoogleEditTimestampWindowMS)
-	if err != nil {
-		return "", err
-	}
-	storedCandidates, err := scanMessages(rows)
-	rows.Close()
-	if err != nil {
-		return "", err
-	}
-
-	var absent []*Message
-	for _, cand := range storedCandidates {
-		if _, keep := presentSet[cand.MessageID]; !keep {
-			absent = append(absent, cand)
-		}
-	}
-	if len(absent) != 1 {
-		return "", nil
-	}
-
-	cand := absent[0]
-	if cand.TimestampMS <= 0 || cand.TimestampMS > maxFetchedTS || (minFetchedTS >= cand.TimestampMS && !reachedEnd) {
-		return "", nil
-	}
-	if !isGoogleEditTextEligible(cand) || !sameGoogleEditSender(newMsg, cand) {
-		return "", nil
-	}
-
-	if _, err := tx.Exec(`UPDATE messages SET hidden = 1 WHERE conversation_id = ? AND message_id = ?`, conversationID, cand.MessageID); err != nil {
-		return "", err
-	}
-	if err := migrateMessageReferencesTx(tx, cand.MessageID, newMsgID); err != nil {
-		return "", err
-	}
-	mergedReactions := mergeReactionsJSON(newMsg.Reactions, cand.Reactions)
-	if _, err := tx.Exec(`
-		UPDATE messages
-		SET edited = 1,
-			reactions = ?,
-			transcript = CASE WHEN transcript = '' THEN ? ELSE transcript END,
-			transcribed_at = CASE WHEN transcript = '' THEN ? ELSE transcribed_at END,
-			transcript_model = CASE WHEN transcript = '' THEN ? ELSE transcript_model END
-		WHERE message_id = ?
-	`, mergedReactions, cand.Transcript, cand.TranscribedAtMS, cand.TranscriptModel, newMsgID); err != nil {
-		return "", err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	return cand.MessageID, nil
-}
-
 // MessageCount returns the total number of messages, optionally filtered by source platform.
 func (s *Store) MessageCount(sourcePlatform string) (int, error) {
 	var count int
 	var err error
 	if sourcePlatform != "" {
-		err = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE source_platform = ? AND hidden = 0`, sourcePlatform).Scan(&count)
+		err = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE source_platform = ?`, sourcePlatform).Scan(&count)
 	} else {
-		err = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE hidden = 0`).Scan(&count)
+		err = s.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&count)
 	}
 	return count, err
 }
@@ -1110,7 +1004,7 @@ func (s *Store) MessageCount(sourcePlatform string) (int, error) {
 func (s *Store) LatestTimestamp(sourcePlatform string) (int64, error) {
 	var ts sql.NullInt64
 	err := s.db.QueryRow(
-		`SELECT MAX(timestamp_ms) FROM messages WHERE source_platform = ? AND hidden = 0`,
+		`SELECT MAX(timestamp_ms) FROM messages WHERE source_platform = ?`,
 		sourcePlatform,
 	).Scan(&ts)
 	if err != nil || !ts.Valid {
@@ -1128,7 +1022,7 @@ func (s *Store) LatestTimestamp(sourcePlatform string) (int64, error) {
 func (s *Store) LatestReceivedTimestamp(sourcePlatform string) (int64, error) {
 	var ts sql.NullInt64
 	err := s.db.QueryRow(
-		`SELECT MAX(timestamp_ms) FROM messages WHERE source_platform = ? AND is_from_me = 0 AND hidden = 0`,
+		`SELECT MAX(timestamp_ms) FROM messages WHERE source_platform = ? AND is_from_me = 0`,
 		sourcePlatform,
 	).Scan(&ts)
 	if err != nil || !ts.Valid {
@@ -1159,7 +1053,7 @@ func (s *Store) LatestConversationPreviews(conversationIDs []string) (map[string
 	stmt, err := s.db.Prepare(`
 		SELECT body, media_id, mime_type, is_from_me
 		FROM messages
-		WHERE conversation_id = ? AND hidden = 0
+		WHERE conversation_id = ?
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT 1
 	`)
@@ -1251,7 +1145,6 @@ func (s *Store) PlatformStats() ([]PlatformStat, error) {
 			COALESCE(MAX(timestamp_ms), 0),
 			COALESCE(MAX(CASE WHEN is_from_me = 0 THEN timestamp_ms END), 0)
 		FROM messages
-		WHERE hidden = 0
 		GROUP BY source_platform
 		ORDER BY 3 DESC
 	`)
@@ -1298,7 +1191,6 @@ func (s *Store) LatestIncomingMessageTimestamp(ctx context.Context, platforms []
 		SELECT timestamp_ms
 		FROM messages
 		WHERE timestamp_ms <= ?
-			AND hidden = 0
 			AND is_from_me = 0
 			AND source_platform IN (`+strings.TrimSuffix(strings.Repeat("?,", len(platforms)), ",")+`)
 		ORDER BY timestamp_ms DESC
@@ -1326,7 +1218,6 @@ func (s *Store) IncomingMessageTimestampsBetween(ctx context.Context, platforms 
 		SELECT timestamp_ms
 		FROM messages
 		WHERE timestamp_ms BETWEEN ? AND ?
-			AND hidden = 0
 			AND is_from_me = 0
 			AND source_platform IN (`+strings.TrimSuffix(strings.Repeat("?,", len(platforms)), ",")+`)
 		ORDER BY timestamp_ms
@@ -1350,7 +1241,7 @@ func scanMessageRow(row interface {
 	Scan(...any) error
 }) (*Message, error) {
 	m := &Message{}
-	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.Hidden); err != nil {
+	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.ReplacedBy); err != nil {
 		return nil, err
 	}
 	return m, nil

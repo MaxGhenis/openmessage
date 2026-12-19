@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -113,15 +114,14 @@ const (
 	`
 )
 
-// GoogleReconcileResult reports what StoreGoogleMessageAndReconcile removed,
-// claimed, or restored while reconciling an incoming Google message.
+// GoogleReconcileResult reports changes and possible edits from a Google delivery.
 type GoogleReconcileResult struct {
-	DeletedPlaceholderIDs   []string
-	MatchedAlias            bool
-	MatchedFallback         bool
-	RecordedEarlyAlias      bool
-	RestoredPlaceholderID   string
-	PossibleEditReplacement bool
+	EditCandidates        []*Message
+	DeletedPlaceholderIDs []string
+	MatchedAlias          bool
+	MatchedFallback       bool
+	RecordedEarlyAlias    bool
+	RestoredPlaceholderID string
 }
 
 // GoogleV2ProjectionResult summarizes an atomic V2 Google outbox projection
@@ -1054,6 +1054,15 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 		}
 	}
 
+	collectEditCandidates := func() {
+		if !advanceRecency || state.Existed || wireTmpID != "" || res.MatchedAlias || !isSettledGoogleText(m) {
+			return
+		}
+		if candidates, cerr := googleEditCandidatesTx(tx, m); cerr == nil {
+			res.EditCandidates = candidates
+		}
+	}
+
 	nowMS := time.Now().UnixMilli()
 	if checkReconcile {
 		if wireTmpID != "" && wireTmpID != m.MessageID {
@@ -1109,6 +1118,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 			res.DeletedPlaceholderIDs = deletedIDs
 			res.MatchedAlias = aliasMatched && claimed
 			res.RestoredPlaceholderID = restoredID
+			collectEditCandidates()
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -1144,63 +1154,52 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 		}
 	}
 
-	if !state.Existed && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_") &&
-		m.TimestampMS > 0 && (wireTmpID == "" || wireTmpID == m.MessageID) &&
-		len(res.DeletedPlaceholderIDs) == 0 && !res.MatchedAlias {
-		nearby, nerr := hasNearbyGoogleMessageTx(tx, m, GoogleEditTimestampWindowMS)
-		if nerr != nil {
-			return nil, nerr
-		}
-		res.PossibleEditReplacement = nearby
-	}
-
+	collectEditCandidates()
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return res, nil
 }
 
-// GoogleEditTimestampWindowMS is the +/- timestamp window (ms) used to detect
-// and reconcile Google Messages RCS edits that arrive with a new messageID.
-const GoogleEditTimestampWindowMS int64 = 10
-
-func hasNearbyGoogleMessageTx(tx *sql.Tx, m *Message, windowMS int64) (bool, error) {
-	if tx == nil || !isGoogleEditTextEligible(m) || strings.TrimSpace(m.ConversationID) == "" || m.TimestampMS <= 0 {
-		return false, nil
+func isSettledGoogleText(m *Message) bool {
+	if m.SourcePlatform != "sms" || m.ConversationID == "" || m.MessageID == "" || strings.HasPrefix(m.MessageID, "tmp_") ||
+		strings.TrimSpace(m.Body) == "" || m.MediaID != "" || m.MimeType != "" {
+		return false
 	}
-	isFromMeInt := 0
 	if m.IsFromMe {
-		isFromMeInt = 1
+		return isConfirmedGoogleOutgoingStatus(m.Status)
 	}
-	rows, err := tx.Query(`
-		SELECT body, media_id, status, sender_number, source_platform
-		FROM messages
-		WHERE conversation_id = ?
-			AND message_id != ?
-			AND hidden = 0
-			AND message_id NOT LIKE 'tmp\_%' ESCAPE '\'
-			AND (source_platform = '' OR source_platform = 'sms')
-			AND is_from_me = ?
-			AND timestamp_ms BETWEEN ? AND ?
-	`, m.ConversationID, m.MessageID, isFromMeInt, m.TimestampMS-windowMS, m.TimestampMS+windowMS)
+	return m.Status == "INCOMING_COMPLETE" && strings.TrimSpace(m.SenderNumber) != ""
+}
+
+// The phone gives an edit a fresh ID, usually one millisecond after the original.
+func googleEditCandidatesTx(tx *sql.Tx, m *Message) ([]*Message, error) {
+	rows, err := tx.Query(`SELECT `+messageColumns+` FROM messages
+		WHERE message_id IS NOT NULL AND message_id != ''
+		AND conversation_id = ? AND timestamp_ms BETWEEN ? AND ?
+		AND is_from_me = ? AND (is_from_me = 1 OR sender_number = ?) AND replaced_by = ''
+		AND NOT (`+unpairedTmpPlaceholderPredicate+`)`,
+		m.ConversationID, m.TimestampMS-10, m.TimestampMS-1, m.IsFromMe, m.SenderNumber)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	candidates, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(candidates, func(row *Message) bool { return !isSettledGoogleText(row) }), nil
+}
+
+func (s *Store) MarkGoogleMessageReplaced(original *Message, replacementID string) (bool, error) {
+	result, err := s.db.Exec(`UPDATE messages SET replaced_by = ?
+		WHERE message_id = ? AND conversation_id = ? AND timestamp_ms = ? AND body = ? AND replaced_by = ''`,
+		replacementID, original.MessageID, original.ConversationID, original.TimestampMS, original.Body)
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		cand := &Message{IsFromMe: m.IsFromMe}
-		if err := rows.Scan(&cand.Body, &cand.MediaID, &cand.Status, &cand.SenderNumber, &cand.SourcePlatform); err != nil {
-			return false, err
-		}
-		if !isGoogleEditTextEligible(cand) {
-			continue
-		}
-		if !sameGoogleEditSender(m, cand) {
-			continue
-		}
-		return true, nil
-	}
-	return false, rows.Err()
+	n, err := result.RowsAffected()
+	return n > 0, err
 }
 
 func loadMessageByIDTx(tx *sql.Tx, messageID string) (*Message, error) {

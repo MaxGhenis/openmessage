@@ -14,6 +14,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
@@ -146,6 +147,7 @@ type App struct {
 	Connected              atomic.Bool
 	OnConversationsChange  func()
 	OnIncomingMessage      func(*db.Message)
+	OnReadReceiptCandidate func(bridge.ReadReceiptCandidate)
 	OnMessagesChange       func(string)
 	OnStatusChange         func(bool)
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
@@ -194,14 +196,16 @@ type App struct {
 	googleRepairPaceMu        sync.RWMutex
 	googlePull                googlePullHealth
 	googleRepairPaceCount     func() uint64
+	googleCanRepair           func() bool
 	googleSupervisorStatus    func() (GoogleSupervisorStatus, bool)
 	signalLifecycleMu         sync.RWMutex
 	signalLifecycleNotifier   SignalLifecycleNotifier
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
-	editReconcileMu           sync.Mutex
-	editReconcile             map[string]struct{}
+	googleEditMu              sync.Mutex
+	googleEditInFlight        map[string]struct{}
+	PhoneProtocols            client.PhoneProtocols
 }
 
 type GoogleStatusSnapshot struct {
@@ -616,21 +620,8 @@ func (a *App) setClient(cli *client.Client) {
 	a.Client = cli
 }
 
-func (a *App) LoadAndConnect() error {
-	sessionData, err := client.LoadSession(a.SessionPath)
-	if err != nil {
-		a.setGoogleLastError(err.Error())
-		return fmt.Errorf("load session (run 'gmessages-mcp pair' first): %w", err)
-	}
-
-	cli, err := client.NewFromSession(sessionData, a.Logger)
-	if err != nil {
-		a.setGoogleLastError(err.Error())
-		return fmt.Errorf("create client: %w", err)
-	}
-	a.setClient(cli)
-
-	a.EventHandler = &client.EventHandler{
+func (a *App) newGoogleEventHandler(cli *client.Client) *client.EventHandler {
+	return &client.EventHandler{
 		Store:       a.Store,
 		Logger:      a.Logger,
 		SessionPath: a.SessionPath,
@@ -638,7 +629,8 @@ func (a *App) LoadAndConnect() error {
 		OnConversationsChange: func() {
 			a.emitConversationsChange()
 		},
-		OnIncomingMessage: a.OnIncomingMessage,
+		OnIncomingMessage:      a.OnIncomingMessage,
+		OnGoogleEditCandidates: a.startGoogleEditCheck,
 		OnPendingMedia: func(conversationID, messageID string) {
 			a.StartPendingMediaRefresh(conversationID, messageID)
 		},
@@ -647,11 +639,9 @@ func (a *App) LoadAndConnect() error {
 		},
 		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		PhoneProtocols:           &a.PhoneProtocols,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
-		},
-		OnPossibleEditReplacement: func(conversationID, messageID string, timestampMS int64, isFromMe bool) {
-			a.StartEditReplacementReconcile(conversationID, messageID, timestampMS, isFromMe)
 		},
 		OnPhoneRespondingChange: func(responding bool) {
 			a.RecordGooglePhoneResponding(responding)
@@ -673,6 +663,7 @@ func (a *App) LoadAndConnect() error {
 		OnSessionInvalid: func() {
 			a.Connected.Store(false)
 			a.setClient(nil)
+			a.PhoneProtocols.Reset()
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 			}
@@ -681,6 +672,22 @@ func (a *App) LoadAndConnect() error {
 			a.Logger.Warn().Msg("Disconnected from Google Messages")
 		},
 	}
+}
+
+func (a *App) LoadAndConnect() error {
+	sessionData, err := client.LoadSession(a.SessionPath)
+	if err != nil {
+		a.setGoogleLastError(err.Error())
+		return fmt.Errorf("load session (run 'gmessages-mcp pair' first): %w", err)
+	}
+
+	cli, err := client.NewFromSession(sessionData, a.Logger)
+	if err != nil {
+		a.setGoogleLastError(err.Error())
+		return fmt.Errorf("create client: %w", err)
+	}
+	a.setClient(cli)
+	a.EventHandler = a.newGoogleEventHandler(cli)
 	// Wrap the handler so a panic on a malformed event can't kill libgm's
 	// single long-poll goroutine (it has no recover() of its own). A dead
 	// goroutine would freeze SMS while Connected stayed true — the zombie. On
@@ -749,6 +756,7 @@ func (a *App) Unpair() error {
 		cli.GM.Disconnect()
 		a.setClient(nil)
 	}
+	a.PhoneProtocols.Reset()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove session: %w", err)
 	}
@@ -834,39 +842,6 @@ func (a *App) StartPendingMediaRefresh(conversationID, messageID string) bool {
 	return true
 }
 
-// StartEditReplacementReconcile schedules a targeted FetchMessages window
-// reconcile when an incoming Google message looks like an edit replacement
-// (untagged arrival within a few ms of an existing message).
-func (a *App) StartEditReplacementReconcile(conversationID, messageID string, timestampMS int64, isFromMe bool) bool {
-	conversationID = strings.TrimSpace(conversationID)
-	messageID = strings.TrimSpace(messageID)
-	if conversationID == "" || messageID == "" || a.backfillRunning.Load() {
-		return false
-	}
-
-	key := conversationID + "|" + messageID
-	a.editReconcileMu.Lock()
-	if a.editReconcile == nil {
-		a.editReconcile = make(map[string]struct{})
-	}
-	if _, exists := a.editReconcile[key]; exists {
-		a.editReconcileMu.Unlock()
-		return false
-	}
-	a.editReconcile[key] = struct{}{}
-	a.editReconcileMu.Unlock()
-
-	go func() {
-		defer func() {
-			a.editReconcileMu.Lock()
-			delete(a.editReconcile, key)
-			a.editReconcileMu.Unlock()
-		}()
-		a.reconcileEditReplacement(conversationID, messageID, timestampMS, isFromMe)
-	}()
-	return true
-}
-
 func (a *App) GooglePaired() bool {
 	_, err := os.Stat(a.SessionPath)
 	return err == nil
@@ -882,7 +857,16 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 	blocked := supervisor != nil && supervisor.State == "blocked"
 	repairFailing := paired && supervisor != nil && supervisor.State == "repairing_credentials" &&
 		supervisor.Repair.ConsecutiveFailures >= GoogleRepairAttentionAfter
-	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing)
+	a.googleRepairPaceMu.RLock()
+	canRepair := a.googleCanRepair
+	a.googleRepairPaceMu.RUnlock()
+	cannotAutoRefresh := (canRepair != nil && !canRepair()) || blocked
+	rawAuthExpired := a.googleAuthExpired.Load()
+	needsRepair := paired && (a.googleNeedsRepair.Load() || blocked || repairFailing || (rawAuthExpired && cannotAutoRefresh))
+	authExpired := rawAuthExpired && !cannotAutoRefresh
+	if cannotAutoRefresh {
+		lastError = googleExpiredLastError(lastError, supervisor)
+	}
 	return GoogleStatusSnapshot{
 		Connected:    connected,
 		Paired:       paired,
@@ -897,7 +881,7 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		// it needs a person, though not a re-pair.
 		NeedsRepair:     needsRepair,
 		LastError:       lastError,
-		AuthExpired:     a.googleAuthExpired.Load(),
+		AuthExpired:     authExpired,
 		PhoneResponding: a.GooglePhoneResponding(),
 		RepairsPaced:    a.GoogleRepairsPaced(),
 		Reconnecting: paired && !connected && !needsRepair &&
@@ -906,6 +890,14 @@ func (a *App) GoogleStatus() GoogleStatusSnapshot {
 		Supervisor:    supervisor,
 		PullHealth:    a.GooglePullHealth(),
 	}
+}
+
+// SetGoogleCanRepair installs the predicate reporting whether automatic Google
+// cookie refresh is configured on this host.
+func (a *App) SetGoogleCanRepair(canRepair func() bool) {
+	a.googleRepairPaceMu.Lock()
+	a.googleCanRepair = canRepair
+	a.googleRepairPaceMu.Unlock()
 }
 
 // SetGoogleSupervisorStatus installs the reader of the Google supervisor's

@@ -254,7 +254,7 @@ func (s *Store) searchedMessageCount() (int, error) {
 		return s.messageCount, nil
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT count(*) FROM messages WHERE hidden = 0`).Scan(&n); err != nil {
+	if err := s.db.QueryRow(`SELECT count(*) FROM messages`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count messages: %w", err)
 	}
 	s.messageCount, s.messageCountReadAt = n, time.Now()
@@ -335,9 +335,9 @@ func (s *Store) searchMessagesIndexedByTrigram(query, trigram string, f SearchFi
 				AND EXISTS (SELECT 1 FROM search_index_state WHERE id = 1 AND version = ? AND dirty = 0)
 		) f
 		CROSS JOIN messages m ON m.rowid = f.msg_rowid
-		WHERE ` + strings.Join(append([]string{"m.body LIKE ?", "m.hidden = 0"}, conditions...), " AND ") + `
+		WHERE ` + strings.Join(append([]string{"m.body LIKE ?"}, conditions...), " AND ") + `
 		UNION ALL
-		SELECT 1 AS dirty, '', '', '', '', '', 0, '', 0, 0, '', '', '', '', '', '', '', '', 0, '', 0, 0
+		SELECT 1 AS dirty, '', '', '', '', '', 0, '', 0, 0, '', '', '', '', '', '', '', '', 0, '', 0, ''
 		WHERE NOT EXISTS (SELECT 1 FROM search_index_state WHERE id = 1 AND version = ? AND dirty = 0)
 	)
 	ORDER BY dirty DESC, timestamp_ms DESC, message_id DESC
@@ -369,7 +369,7 @@ func scanMessagesWithDirtySentinel(rows interface {
 			&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body,
 			&m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID,
 			&m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID,
-			&m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.Hidden,
+			&m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.ReplacedBy,
 		); err != nil {
 			return nil, err
 		}
@@ -384,7 +384,7 @@ func scanMessagesWithDirtySentinel(rows interface {
 func (s *Store) searchMessagesLike(query string, f SearchFilter) ([]*Message, error) {
 	conditions, args := searchFilterConditions(f, "")
 	q := `SELECT ` + messageColumns + ` FROM messages WHERE ` +
-		strings.Join(append([]string{"body LIKE ?", "hidden = 0"}, conditions...), " AND ") +
+		strings.Join(append([]string{"body LIKE ?"}, conditions...), " AND ") +
 		` ORDER BY timestamp_ms DESC, message_id DESC LIMIT ?`
 	args = append(append([]any{searchLikePattern(query)}, args...), f.Limit)
 

@@ -76,13 +76,23 @@ func isTruncatedQuote(quoted string) bool {
 	return strings.HasSuffix(q, "…") || strings.HasSuffix(q, "...")
 }
 
+func isTapbackSourcePlatform(platform string) bool {
+	switch strings.TrimSpace(platform) {
+	case "", "sms", "imessage":
+		return true
+	default:
+		return false
+	}
+}
+
 // ApplyTapback detects whether m is a tapback and, if so, applies it as an
 // emoji reaction on the message it refers to (instead of a standalone text).
 // It returns true when handled — the caller should then NOT store m as a
 // regular message. It returns false (so the caller stores m normally) when m
-// isn't a tapback or no matching target message can be found.
+// isn't a tapback, isn't from an SMS/iMessage source platform, or no matching
+// target message can be found.
 func (s *Store) ApplyTapback(m *Message) (bool, error) {
-	if m == nil {
+	if m == nil || !isTapbackSourcePlatform(m.SourcePlatform) {
 		return false, nil
 	}
 	tb, ok := ParseTapback(m.Body)
@@ -132,7 +142,7 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	}
 	rows, err := s.db.Query(
 		`SELECT message_id, body, reactions FROM messages
-		 WHERE conversation_id = ? AND hidden = 0 AND timestamp_ms <= ? AND TRIM(body) != ''
+		 WHERE conversation_id = ? AND timestamp_ms <= ? AND TRIM(body) != ''
 		 ORDER BY timestamp_ms DESC LIMIT 200`,
 		conversationID, beforeTS,
 	)
@@ -224,65 +234,19 @@ func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool
 	return string(b), true, nil
 }
 
-// mergeReactionsJSON merges reactions from incomingJSON into existingJSON,
-// deduplicating actors per emoji and preserving order.
-func mergeReactionsJSON(existingJSON, incomingJSON string) string {
-	incomingJSON = strings.TrimSpace(incomingJSON)
-	if incomingJSON == "" || incomingJSON == "null" {
-		return existingJSON
-	}
-	var incoming []tapbackReaction
-	if err := json.Unmarshal([]byte(incomingJSON), &incoming); err != nil {
-		return existingJSON
-	}
-	merged := existingJSON
-	for _, r := range incoming {
-		emoji := strings.TrimSpace(r.Emoji)
-		if emoji == "" || r.Count <= 0 {
-			continue
-		}
-		if len(r.Actors) > 0 {
-			for _, actor := range r.Actors {
-				next, changed, err := mergeReaction(merged, emoji, actor, false)
-				if err == nil && changed {
-					merged = next
-				}
-			}
-			continue
-		}
-		var current []tapbackReaction
-		if trimmed := strings.TrimSpace(merged); trimmed != "" && trimmed != "null" {
-			_ = json.Unmarshal([]byte(trimmed), &current)
-		}
-		found := false
-		for _, cur := range current {
-			if cur.Emoji == emoji {
-				found = true
-				break
-			}
-		}
-		if !found {
-			current = append(current, tapbackReaction{Emoji: emoji, Count: r.Count})
-			if b, err := json.Marshal(current); err == nil {
-				merged = string(b)
-			}
-		}
-	}
-	return merged
-}
-
-// RepairTapbacks converts already-stored tapback text messages into reactions
-// on their referenced messages and removes the standalone tapback rows. Returns
+// RepairTapbacks converts already-stored SMS/iMessage tapback text messages
+// into reactions on their referenced messages and removes the standalone
+// tapback rows. Platforms with native reactions (Signal, WhatsApp, etc.) are
+// excluded so literal texts such as `Loved "..."` are never deleted. Returns
 // the number converted.
 func (s *Store) RepairTapbacks() (int, error) {
 	rows, err := s.db.Query(`
 		SELECT message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, is_from_me
 		FROM messages
-		WHERE hidden = 0 AND (
-		   body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
-		   OR body LIKE 'Laughed at %' OR body LIKE 'Emphasized %' OR body LIKE 'Questioned %'
-		   OR body LIKE 'Removed a %' OR body LIKE 'Reacted %'
-		)
+		WHERE source_platform IN ('', 'sms', 'imessage')
+		  AND (body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
+		       OR body LIKE 'Laughed at %' OR body LIKE 'Emphasized %' OR body LIKE 'Questioned %'
+		       OR body LIKE 'Removed a %' OR body LIKE 'Reacted %')
 	`)
 	if err != nil {
 		return 0, err

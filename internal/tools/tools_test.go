@@ -699,7 +699,7 @@ func TestResolveContactRoutesPrefersSMSThread(t *testing.T) {
 		signalStatus = originalSignalStatus
 	})
 
-	handler := resolveContactRoutesHandler(a)
+	handler := resolveContactRoutesHandler(a, Options{Reads: a.Store})
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "Leigh"}
 
@@ -731,6 +731,10 @@ func TestResolveContactRoutesPrefersSMSThread(t *testing.T) {
 	}
 	if match.Routes[0].Conversation.SourcePlatform != "sms" {
 		t.Fatalf("expected sms route first, got %#v", match.Routes)
+	}
+	// This process's WhatsApp bridge reports connected, so its route can send.
+	if route := match.Routes[1]; route.Conversation.SourcePlatform != "whatsapp" || !route.Sendable {
+		t.Fatalf("whatsapp route = %#v, want it sendable while the bridge is connected", route)
 	}
 }
 

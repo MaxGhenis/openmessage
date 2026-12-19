@@ -28,23 +28,24 @@ type OnSessionInvalid func()
 type OnConnectionLost func()
 
 type EventHandler struct {
-	Store                     *db.Store
-	Logger                    zerolog.Logger
-	SessionPath               string
-	Client                    *Client
-	Now                       func() time.Time
-	PersistCookiesEvery       time.Duration
-	OnConversationsChange     func()
-	OnSessionInvalid          OnSessionInvalid
-	OnConnectionLost          OnConnectionLost
-	OnIncomingMessage         func(*db.Message)
-	OnPendingMedia            func(conversationID, messageID string)
-	OnMessagesChange          func(string)
-	OnRealtimeGapRecovered    func(string)
-	OnTypingChange            func(conversationID, senderName, senderNumber string, typing bool)
-	OnGoogleAvatarCandidates  func([]db.ContactAvatarCandidate)
-	OnPhoneRespondingChange   func(bool)
-	OnPossibleEditReplacement func(conversationID, messageID string, timestampMS int64, isFromMe bool)
+	Store                    *db.Store
+	Logger                   zerolog.Logger
+	SessionPath              string
+	Client                   *Client
+	Now                      func() time.Time
+	PersistCookiesEvery      time.Duration
+	OnConversationsChange    func()
+	OnSessionInvalid         OnSessionInvalid
+	OnConnectionLost         OnConnectionLost
+	OnIncomingMessage        func(*db.Message)
+	OnGoogleEditCandidates   func(conversationID, messageID string, candidates []*db.Message)
+	OnPendingMedia           func(conversationID, messageID string)
+	OnMessagesChange         func(string)
+	OnRealtimeGapRecovered   func(string)
+	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
+	OnPhoneRespondingChange  func(bool)
+	PhoneProtocols           *PhoneProtocols
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -200,10 +201,13 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	res, err := storeAndReconcileGoogleMessageResult(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
 	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
+	}
+	if !evt.IsOld && len(candidates) > 0 && h.OnGoogleEditCandidates != nil {
+		h.OnGoogleEditCandidates(dbMsg.ConversationID, dbMsg.MessageID, candidates)
 	}
 
 	h.Logger.Debug().
@@ -211,10 +215,6 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Str("from", senderName).
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
-
-	if res != nil && res.PossibleEditReplacement && !evt.IsOld && !messageNeedsPendingMediaRefresh(msg, dbMsg) && h.OnPossibleEditReplacement != nil {
-		h.OnPossibleEditReplacement(dbMsg.ConversationID, dbMsg.MessageID, dbMsg.TimestampMS, dbMsg.IsFromMe)
-	}
 
 	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil {
 		h.OnIncomingMessage(dbMsg)
@@ -237,11 +237,11 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 // conversation recency, and reconciles any matching Google tmp_ placeholder in
 // the same SQLite transaction.
 func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) error {
-	_, err := storeAndReconcileGoogleMessageResult(store, logger, wireTmpID, dbMsg, advanceRecency)
+	_, err := storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
 	return err
 }
 
-func storeAndReconcileGoogleMessageResult(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (*db.GoogleReconcileResult, error) {
+func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) ([]*db.Message, error) {
 	if store == nil || dbMsg == nil {
 		return nil, nil
 	}
@@ -259,7 +259,7 @@ func storeAndReconcileGoogleMessageResult(store *db.Store, logger zerolog.Logger
 	if res.RestoredPlaceholderID != "" {
 		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
 	}
-	return res, nil
+	return res.EditCandidates, nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
@@ -272,6 +272,7 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	h.PhoneProtocols.Note(conv)
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
