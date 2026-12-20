@@ -1668,6 +1668,26 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	assertNoActiveReactions(t, harness.reactions, dmProvMsgA.MessageID)
 
+	// Durable v2 ingress carrying ResolvedConversationID="signal:<phone>" with
+	// ResolvedSource=A must project A's post-reuse DM reply into signal:<phone>
+	// (matching legacy/Desktop) rather than splitting into signal:<aciA>.
+	const dmUnifiedTS = int64(1_700_000_015_494)
+	dmUnifiedLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015494,"dataMessage":{"timestamp":1700000015494,"message":"v2 unified DM from A"}}}`)
+	recDMUnified, _, err := BuildSignalIngressWithConversation(signalDecoderAccountID, 1, signalSelf, dmUnifiedLine, upgACIA, "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithConversation(dmUnifiedLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMUnified); err != nil {
+		t.Fatalf("AppendIngress(dmUnifiedLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmUnifiedLine): %v", err)
+	}
+	wantDMUnifiedRemote := v2keys.SignalIncomingSourceID(dmProvRemoteP, upgACIA, dmUnifiedTS)
+	if gotUnified, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, wantDMUnifiedRemote); err != nil || gotUnified.Body != "v2 unified DM from A" {
+		t.Fatalf("v2 unified DM reply not projected into %q under %q: (%+v, %v)", dmProvConvP, wantDMUnifiedRemote, gotUnified, err)
+	}
+
 	// ACI-only incoming message resolved to phone P at capture (stored in inbox
 	// under key "env:<aci>:<ts>" and in messages under phone hash) must still
 	// be reachable by a later ACI-specific group reaction after ambiguity.

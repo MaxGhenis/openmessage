@@ -27,6 +27,7 @@ type signalJSONRPCFrame struct {
 	ResolvedSource         string          `json:"resolved_source"`
 	ResolvedDestination    string          `json:"resolved_destination"`
 	ResolvedReactionTarget string          `json:"resolved_reaction_target,omitempty"`
+	ResolvedConversationID string          `json:"resolved_conversation_id,omitempty"`
 	// AttachmentErrors maps an attachment id in Line to the download failure
 	// signal-cli logged for it while printing Line. Absent from frames whose
 	// attachments all downloaded and from every frame captured before it
@@ -118,6 +119,36 @@ func BuildSignalIngressWithMetadata(
 	attachmentErrors map[string]string,
 	receivedAt time.Time,
 ) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
+	return BuildSignalIngressWithConversation(
+		accountID,
+		generation,
+		signalAccount,
+		line,
+		resolvedSource,
+		resolvedDestination,
+		resolvedReactionTarget,
+		"",
+		attachmentErrors,
+		receivedAt,
+	)
+}
+
+// BuildSignalIngressWithConversation extends BuildSignalIngressWithMetadata
+// with an optional capture-selected direct conversation ID (preserving an
+// exclusive signal:<phone> thread when phone reuse switches the resolved sender
+// to an explicit ACI).
+func BuildSignalIngressWithConversation(
+	accountID string,
+	generation bridge.Generation,
+	signalAccount string,
+	line []byte,
+	resolvedSource string,
+	resolvedDestination string,
+	resolvedReactionTarget string,
+	resolvedConversationID string,
+	attachmentErrors map[string]string,
+	receivedAt time.Time,
+) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
 	resolvedAccount, env, err := signallive.ParseReceiveEnvelope(signalAccount, line)
 	if err != nil {
 		return nil, nil, fmt.Errorf("classify Signal ingress: %w", err)
@@ -132,11 +163,15 @@ func BuildSignalIngressWithMetadata(
 		if env.TypingMessage.GroupInfo != nil {
 			groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
 		}
+		convID := signallive.SignalConversationID(source, groupID)
+		if groupID == "" && strings.TrimSpace(resolvedConversationID) != "" {
+			convID = strings.TrimSpace(resolvedConversationID)
+		}
 		return nil, &bridge.EphemeralEvent{
 			AccountID:  accountID,
 			Generation: generation,
 			Typing: &bridge.TypingEvent{
-				RemoteConversationID: signallive.SignalConversationID(source, groupID),
+				RemoteConversationID: convID,
 				Actor: bridge.IdentityRef{
 					Raw:  source,
 					Name: strings.TrimSpace(env.SourceName),
@@ -153,6 +188,7 @@ func BuildSignalIngressWithMetadata(
 		resolvedSource,
 		resolvedDestination,
 		resolvedReactionTarget,
+		resolvedConversationID,
 		attachmentErrors,
 	)
 	if err != nil {
@@ -181,6 +217,7 @@ func marshalSignalJSONRPCFrame(
 	resolvedSource string,
 	resolvedDestination string,
 	resolvedReactionTarget string,
+	resolvedConversationID string,
 	attachmentErrors map[string]string,
 ) ([]byte, error) {
 	if !json.Valid(line) {
@@ -214,6 +251,14 @@ func marshalSignalJSONRPCFrame(
 		}
 		payload = append(payload, `,"resolved_reaction_target":`...)
 		payload = append(payload, encodedTarget...)
+	}
+	if trimmedConv := strings.TrimSpace(resolvedConversationID); trimmedConv != "" {
+		encodedConv, err := json.Marshal(trimmedConv)
+		if err != nil {
+			return nil, fmt.Errorf("encode Signal ingress resolved conversation id: %w", err)
+		}
+		payload = append(payload, `,"resolved_conversation_id":`...)
+		payload = append(payload, encodedConv...)
 	}
 	if len(attachmentErrors) > 0 {
 		// Only frames that carry failures change shape; every other frame
@@ -308,7 +353,7 @@ func (d *SignalDecoder) Decode(
 
 	events := make([]bridge.Event, 0, 3)
 	if env.EditMessage != nil {
-		event, err := decodeSignalEdit(account, &env, source)
+		event, err := decodeSignalEdit(account, &env, source, frame.ResolvedConversationID)
 		if err != nil {
 			return nil, err
 		}
@@ -317,7 +362,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.DataMessage != nil {
-		event, err := decodeSignalData(account, &env, source, frame.ResolvedReactionTarget, frame.AttachmentErrors)
+		event, err := decodeSignalData(account, &env, source, frame.ResolvedReactionTarget, frame.ResolvedConversationID, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -326,7 +371,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
-		event, err := decodeSignalSent(account, &env, destination, frame.ResolvedReactionTarget, frame.AttachmentErrors)
+		event, err := decodeSignalSent(account, &env, destination, frame.ResolvedReactionTarget, frame.ResolvedConversationID, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -342,6 +387,7 @@ func decodeSignalData(
 	env *signallive.Envelope,
 	source string,
 	resolvedReactionTarget string,
+	resolvedConversationID string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	message := env.DataMessage
@@ -354,6 +400,9 @@ func decodeSignalData(
 		groupID = strings.TrimSpace(message.GroupInfo.GroupID)
 	}
 	conversationID := signallive.SignalConversationID(source, groupID)
+	if groupID == "" && strings.TrimSpace(resolvedConversationID) != "" {
+		conversationID = strings.TrimSpace(resolvedConversationID)
+	}
 	if message.Reaction != nil {
 		occurredAt := env.Timestamp
 		if occurredAt == 0 {
@@ -396,6 +445,7 @@ func decodeSignalEdit(
 	account string,
 	env *signallive.Envelope,
 	source string,
+	resolvedConversationID string,
 ) (*bridge.Event, error) {
 	edit := env.EditMessage
 	if edit.DataMessage == nil {
@@ -410,6 +460,9 @@ func decodeSignalEdit(
 		groupID = strings.TrimSpace(edit.DataMessage.GroupInfo.GroupID)
 	}
 	conversationID := signallive.SignalConversationID(source, groupID)
+	if groupID == "" && strings.TrimSpace(resolvedConversationID) != "" {
+		conversationID = strings.TrimSpace(resolvedConversationID)
+	}
 	if edit.TargetSentTimestamp <= 0 {
 		return nil, fmt.Errorf("decode Signal edit message: target timestamp is not positive")
 	}
@@ -438,6 +491,7 @@ func decodeSignalSent(
 	env *signallive.Envelope,
 	target string,
 	resolvedReactionTarget string,
+	resolvedConversationID string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	sent := env.SyncMessage.SentMessage
@@ -456,6 +510,9 @@ func decodeSignalSent(
 		return nil, nil
 	}
 	conversationID := signallive.SignalConversationID(target, groupID)
+	if groupID == "" && strings.TrimSpace(resolvedConversationID) != "" {
+		conversationID = strings.TrimSpace(resolvedConversationID)
+	}
 	if sent.Reaction != nil {
 		occurredAt := env.Timestamp
 		if occurredAt == 0 {

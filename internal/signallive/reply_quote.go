@@ -206,9 +206,47 @@ func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, accoun
 
 // resolveQuoteSpecWithStore resolves quote parameters strictly against the
 // bridge's verified account aliases without overriding a failed composite hash
-// check.
+// check, and resolves or fails closed on ambiguous phone quote authors using
+// durable author-ACI provenance.
 func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTarget, account string) (signalQuoteSpec, error) {
-	return resolveQuoteSpecForAliases(conversationID, target, account, b.accountAliases(account), b.resolveUnambiguousContactAddress)
+	spec, err := resolveQuoteSpecForAliases(conversationID, target, account, b.accountAliases(account), b.resolveUnambiguousContactAddress)
+	if err != nil || b == nil || !strings.HasPrefix(spec.author, "+") {
+		return spec, err
+	}
+	ambiguous, ambErr := b.isAmbiguousPhoneNumberStrict(spec.author)
+	if ambErr != nil {
+		return signalQuoteSpec{}, fmt.Errorf("check Signal quote author ambiguity for %s: %w", spec.author, ambErr)
+	}
+	if !ambiguous {
+		return spec, nil
+	}
+	if b.store != nil {
+		if remoteID := strings.TrimSpace(target.RemoteID); remoteID != "" {
+			msgID := remoteID
+			if !strings.HasPrefix(msgID, "signal:") {
+				msgID = "signal:" + msgID
+			}
+			aci, aciErr := b.store.SignalMessageAuthorACI(msgID)
+			if aciErr != nil {
+				return signalQuoteSpec{}, fmt.Errorf("resolve ambiguous Signal quote author for %s: %w", msgID, aciErr)
+			}
+			if aci != "" {
+				spec.author = aci
+				return spec, nil
+			}
+		}
+		if !target.Outgoing && strings.HasPrefix(strings.TrimSpace(conversationID), "signal:") && !strings.HasPrefix(strings.TrimSpace(conversationID), "signal-group:") {
+			aci, ok, aciErr := b.store.ExclusiveSignalAuthorACIInConversation(conversationID)
+			if aciErr != nil {
+				return signalQuoteSpec{}, fmt.Errorf("resolve exclusive Signal quote author for %s: %w", conversationID, aciErr)
+			}
+			if ok && aci != "" {
+				spec.author = aci
+				return spec, nil
+			}
+		}
+	}
+	return signalQuoteSpec{}, fmt.Errorf("ambiguous Signal quote author %s maps to multiple accounts; cannot quote safely", spec.author)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message

@@ -643,6 +643,7 @@ type IngressLine struct {
 	ResolvedSource         string
 	ResolvedDestination    string
 	ResolvedReactionTarget string
+	ResolvedConversationID string
 	// AttachmentErrors maps an attachment id in Line to the failure signal-cli
 	// logged while downloading it during the receive call that printed Line.
 	// signal-cli prints and acknowledges the envelope after such a failure and
@@ -1674,6 +1675,33 @@ func (b *Bridge) SendReactionRequest(
 	if err != nil {
 		return err
 	}
+	if strings.HasPrefix(targetAuthor, "+") {
+		ambiguous, ambErr := b.isAmbiguousPhoneNumberStrict(targetAuthor)
+		if ambErr != nil {
+			return fmt.Errorf("check Signal reaction target author ambiguity for %s: %w", targetAuthor, ambErr)
+		}
+		if ambiguous {
+			resolvedACI := ""
+			if b.store != nil && strings.TrimSpace(target.RemoteID) != "" {
+				msgID := strings.TrimSpace(target.RemoteID)
+				if !strings.HasPrefix(msgID, "signal:") {
+					msgID = "signal:" + msgID
+				}
+				if aci, aciErr := b.store.SignalMessageAuthorACI(msgID); aciErr != nil {
+					return fmt.Errorf("resolve ambiguous Signal reaction target author for %s: %w", msgID, aciErr)
+				} else if aci != "" {
+					resolvedACI = aci
+				}
+			}
+			if resolvedACI == "" && !isGroup && !target.Outgoing && !strings.HasPrefix(recipient, "+") && strings.TrimSpace(recipient) != "" {
+				resolvedACI = recipient
+			}
+			if resolvedACI == "" {
+				return fmt.Errorf("ambiguous Signal reaction target author %s maps to multiple accounts; cannot target safely", targetAuthor)
+			}
+			targetAuthor = resolvedACI
+		}
+	}
 
 	params := map[string]any{
 		"account":         account,
@@ -2622,6 +2650,7 @@ func (b *Bridge) processReceiveLineWithOptions(
 	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && env.SyncMessage.SentMessage.Reaction != nil {
 		resolvedReactionTarget = b.resolveReactionTargetAtCapture(env.SyncMessage.SentMessage.Reaction)
 	}
+	resolvedConversationID := b.resolveDirectConversationAtCapture(&env, resolvedSource, resolvedDestination)
 	attachmentErrors := failures.forEnvelope(&env)
 	for attachmentID, cause := range attachmentErrors {
 		b.logger.Warn().
@@ -2636,6 +2665,7 @@ func (b *Bridge) processReceiveLineWithOptions(
 		ResolvedSource:         resolvedSource,
 		ResolvedDestination:    resolvedDestination,
 		ResolvedReactionTarget: resolvedReactionTarget,
+		ResolvedConversationID: resolvedConversationID,
 		AttachmentErrors:       attachmentErrors,
 	})
 	if reason := signalEnvelopeRecoveryReason(&env); reason != "" {
@@ -3903,6 +3933,26 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 			return target, signalTargetEdited, nil
 		}
+		if !strings.HasPrefix(targetAuthor, "+") {
+			var aciEdited *db.Message
+			for _, m := range edited {
+				if m == nil || m.ConversationID != conversationID || m.SourcePlatform != "signal" ||
+					strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
+					strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+					continue
+				}
+				if storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID); aErr == nil && storedACI != "" && strings.EqualFold(storedACI, targetAuthor) {
+					if aciEdited != nil {
+						aciEdited = nil
+						break
+					}
+					aciEdited = m
+				}
+			}
+			if aciEdited != nil {
+				return aciEdited, signalTargetEdited, nil
+			}
+		}
 		if isSelfAuthor {
 			for _, m := range edited {
 				if m != nil && m.ConversationID == conversationID && m.SourcePlatform == "signal" &&
@@ -4626,7 +4676,11 @@ func (b *Bridge) resolveOutboundConversationTarget(conversationID string) (targe
 	if err != nil || isGroup || !strings.HasPrefix(target, "+") || b == nil {
 		return target, isGroup, err
 	}
-	if !b.isAmbiguousPhoneNumber(target) {
+	ambiguous, ambErr := b.isAmbiguousPhoneNumberStrict(target)
+	if ambErr != nil {
+		return "", false, fmt.Errorf("check Signal recipient ambiguity for %s: %w", target, ambErr)
+	}
+	if !ambiguous {
 		return target, false, nil
 	}
 	if b.store != nil {
@@ -4639,6 +4693,39 @@ func (b *Bridge) resolveOutboundConversationTarget(conversationID string) (targe
 		}
 	}
 	return "", false, fmt.Errorf("ambiguous Signal phone recipient %s maps to multiple accounts; cannot route safely", target)
+}
+
+func (b *Bridge) resolveDirectConversationAtCapture(env *signalEnvelope, resolvedSource, resolvedDestination string) string {
+	if b == nil || env == nil {
+		return ""
+	}
+	hasGroup := (env.DataMessage != nil && env.DataMessage.GroupInfo != nil && strings.TrimSpace(env.DataMessage.GroupInfo.GroupID) != "") ||
+		(env.EditMessage != nil && signalEditGroupInfo(env.EditMessage) != nil && strings.TrimSpace(signalEditGroupInfo(env.EditMessage).GroupID) != "") ||
+		(env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && signalSentGroupInfo(env.SyncMessage.SentMessage) != nil && strings.TrimSpace(signalSentGroupInfo(env.SyncMessage.SentMessage).GroupID) != "") ||
+		(env.TypingMessage != nil && ((env.TypingMessage.GroupInfo != nil && strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID) != "") || strings.TrimSpace(env.TypingMessage.GroupID) != ""))
+	if hasGroup {
+		return ""
+	}
+	var resolvedAddr, rawPhone, explicitACI string
+	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
+		sent := env.SyncMessage.SentMessage
+		resolvedAddr = firstNonEmpty(strings.TrimSpace(resolvedDestination), signalSentTarget(sent))
+		rawPhone = firstNonEmpty(strings.TrimSpace(sent.DestinationNumber), strings.TrimSpace(sent.DestinationE164))
+		explicitACI = normalizeSignalAddress(firstNonEmpty(strings.TrimSpace(sent.DestinationServiceID), strings.TrimSpace(sent.DestinationUUID)))
+	} else {
+		resolvedAddr = firstNonEmpty(strings.TrimSpace(resolvedSource), signalEnvelopeSource(env))
+		rawPhone = strings.TrimSpace(env.SourceNumber)
+		explicitACI = normalizeSignalAddress(firstNonEmpty(strings.TrimSpace(env.SourceServiceID), strings.TrimSpace(env.SourceUUID)))
+	}
+	if strings.HasPrefix(explicitACI, "+") {
+		explicitACI = ""
+	}
+	selected := b.directConversationIDForPeer(resolvedAddr, rawPhone, explicitACI, "")
+	defaultConv := signalConversationID(resolvedAddr, "")
+	if selected != "" && selected != defaultConv {
+		return selected
+	}
+	return ""
 }
 
 func (b *Bridge) directConversationIDForPeer(resolvedAddr, rawPhone, explicitACI, groupID string) string {
@@ -5380,9 +5467,14 @@ func (b *Bridge) observeEnvelopeIdentities(env *signalEnvelope) {
 }
 
 func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
+	ambiguous, _ := b.isAmbiguousPhoneNumberStrict(phone)
+	return ambiguous
+}
+
+func (b *Bridge) isAmbiguousPhoneNumberStrict(phone string) (bool, error) {
 	normPhone := normalizeSignalAddress(phone)
 	if b == nil || normPhone == "" || !strings.HasPrefix(normPhone, "+") {
-		return false
+		return false, nil
 	}
 	acis := map[string]struct{}{}
 	b.mu.RLock()
@@ -5398,28 +5490,32 @@ func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 	}
 	b.mu.RUnlock()
 	if len(acis) > 1 {
-		return true
+		return true, nil
 	}
 	if b.store != nil {
-		if pairs, err := b.store.SignalObservedPhoneACIPairs(); err == nil {
-			for _, p := range pairs {
-				if addressesMatch(p[0], normPhone) && p[1] != "" && !strings.HasPrefix(p[1], "+") {
-					acis[strings.ToLower(p[1])] = struct{}{}
-				}
+		pairs, err := b.store.SignalObservedPhoneACIPairs()
+		if err != nil {
+			return false, err
+		}
+		for _, p := range pairs {
+			if addressesMatch(p[0], normPhone) && p[1] != "" && !strings.HasPrefix(p[1], "+") {
+				acis[strings.ToLower(p[1])] = struct{}{}
 			}
 		}
-		if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
-			for _, p := range pairs {
-				a, c := normalizeSignalAddress(p[0]), normalizeSignalAddress(p[1])
-				if addressesMatch(a, normPhone) && c != "" && !strings.HasPrefix(c, "+") {
-					acis[strings.ToLower(c)] = struct{}{}
-				} else if addressesMatch(c, normPhone) && a != "" && !strings.HasPrefix(a, "+") {
-					acis[strings.ToLower(a)] = struct{}{}
-				}
+		aliasPairs, err := b.store.SignalAccountAliasPairs()
+		if err != nil {
+			return false, err
+		}
+		for _, p := range aliasPairs {
+			a, c := normalizeSignalAddress(p[0]), normalizeSignalAddress(p[1])
+			if addressesMatch(a, normPhone) && c != "" && !strings.HasPrefix(c, "+") {
+				acis[strings.ToLower(c)] = struct{}{}
+			} else if addressesMatch(c, normPhone) && a != "" && !strings.HasPrefix(a, "+") {
+				acis[strings.ToLower(a)] = struct{}{}
 			}
 		}
 	}
-	return len(acis) > 1
+	return len(acis) > 1, nil
 }
 
 func (b *Bridge) resolveSentTarget(sent *signalSentMessage) string {
@@ -5964,6 +6060,13 @@ func (b *Bridge) DownloadMediaRef(
 		target = strings.TrimSpace(target)
 		if account == "" || attachmentID == "" || target == "" {
 			return nil, "", errors.New("Signal remote attachment account, id, and target are required")
+		}
+		if !isGroup && strings.HasPrefix(target, "+") {
+			resolvedTarget, _, err := b.resolveOutboundConversationTarget("signal:" + target)
+			if err != nil {
+				return nil, "", err
+			}
+			target = resolvedTarget
 		}
 		data, err := b.downloadSignalAttachment(account, attachmentID, target, isGroup)
 		if err != nil {
