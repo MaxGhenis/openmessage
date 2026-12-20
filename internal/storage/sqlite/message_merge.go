@@ -163,6 +163,8 @@ func mergeDuplicateRows(
 				SET legacy_send_status = ` + legacySendStatusMergeSQL(
 				"messages.legacy_send_status",
 				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+				"messages.updated_at_ms",
+				"(SELECT duplicate.updated_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
 			) + `,
 					updated_at_ms = MAX(updated_at_ms, :now_ms)
 				WHERE message_id = :survivor_id

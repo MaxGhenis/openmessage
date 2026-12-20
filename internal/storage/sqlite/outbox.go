@@ -3151,6 +3151,26 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		}
 		return ReconcileOutcomeEnriched, nil
 
+	case OutboxDispatching:
+		if !req.CorrelateOnly ||
+			!localMessageID.Valid ||
+			!localRemoteMessageID.Valid ||
+			localRemoteMessageID.String != req.TransportRequestID ||
+			req.ResultRemoteID == req.TransportRequestID {
+			return ReconcileOutcomeNoop, nil
+		}
+		if err := r.repointLocalMessage(
+			ctx,
+			tx,
+			req.AccountID,
+			localMessageID.String,
+			req.TransportRequestID,
+			req.ResultRemoteID,
+		); err != nil {
+			return "", fmt.Errorf("correlate dispatching outbox item %q: %w", outboxID, err)
+		}
+		return ReconcileOutcomeEnriched, nil
+
 	default:
 		return ReconcileOutcomeNoop, nil
 	}

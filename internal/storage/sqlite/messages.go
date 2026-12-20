@@ -663,17 +663,16 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	}
 	if affected == 0 {
 		if incomingStatus := nullableTrimmedString(message.LegacySendStatus); incomingStatus != nil {
-			merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status")
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE messages
-				SET legacy_send_status = `+merged+`,
+				SET legacy_send_status = `+legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")+`,
 					updated_at_ms = MAX(updated_at_ms, ?)
-				FROM (SELECT CAST(? AS TEXT) AS incoming_status) AS inc
+				FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
 				WHERE messages.account_id = ?
 				  AND messages.conversation_id = ?
 				  AND messages.remote_message_id = ?
-				  AND messages.legacy_send_status IS NOT (`+merged+`)
-			`, nowMS, *incomingStatus, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
+				  AND messages.legacy_send_status IS NOT (`+legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")+`)
+			`, nowMS, *incomingStatus, nowMS, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
 				return false, fmt.Errorf("insert historical message %q: preserve legacy send status: %w", message.MessageID, err)
 			}
 			if err := tx.Commit(); err != nil {
@@ -891,7 +890,7 @@ func (r *MessageRepository) upsertMessage(
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
-			legacy_send_status = ` + legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status") + `,
+			legacy_send_status = ` + legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status", "messages.updated_at_ms", "excluded.updated_at_ms") + `,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -1275,7 +1274,7 @@ func sqlIsFailedStatus(col string) string {
 }
 
 func sqlIsRetryStatus(col string) string {
-	return `(NOT ` + sqlIsFailedStatus(col) + ` AND (UPPER(` + col + `) LIKE '%AWAITING_RETRY%' OR UPPER(` + col + `) LIKE '%RESENDING%'))`
+	return `(NOT ` + sqlIsFailedStatus(col) + ` AND (UPPER(` + col + `) LIKE '%AWAITING_RETRY%' OR UPPER(` + col + `) LIKE '%RESENDING%' OR UPPER(` + col + `) LIKE '%NOT_DELIVERED_YET%'))`
 }
 
 func sqlIsSendingStatus(col string) string {
@@ -1296,18 +1295,52 @@ func sqlIsSendingStatus(col string) string {
 // incoming legacy_send_status onto an existing one monotonically:
 //   - Positive delivery statuses never regress to failed/sending/sent/unknown.
 //   - Read/displayed > delivered > complete within positive delivery statuses.
-//   - Failed statuses can transition to retry (AWAITING_RETRY/RESENDING) or delivered,
-//     but not to unconfirmed sent/sending/unknown.
+//   - Failed statuses can transition to retry (AWAITING_RETRY/RESENDING/NOT_DELIVERED_YET)
+//     or delivered, but not to unconfirmed sent/sending/unknown.
 //   - Unconfirmed sent/unknown cannot regress to delayed non-retry sending.
-func legacySendStatusMergeSQL(existingCol, incomingCol string) string {
+//   - Older non-delivered timestamps never overwrite newer non-delivered evidence.
+func legacySendStatusMergeSQL(existingCol, incomingCol, existingTSCol, incomingTSCol string) string {
+	olderNonDeliveredGuard := ""
+	if existingTSCol != "" && incomingTSCol != "" {
+		olderNonDeliveredGuard = `
+		WHEN NOT ` + sqlIsDeliveredStatus(incomingCol) + ` AND ` + incomingTSCol + ` > 0 AND ` + existingTSCol + ` > 0 AND ` + incomingTSCol + ` < ` + existingTSCol + ` THEN ` + existingCol
+	}
 	return `CASE
 		WHEN ` + incomingCol + ` IS NULL OR TRIM(` + incomingCol + `) = '' THEN ` + existingCol + `
 		WHEN ` + existingCol + ` IS NULL OR TRIM(` + existingCol + `) = '' THEN ` + incomingCol + `
 		WHEN ` + sqlIsDeliveredStatus(existingCol) + ` AND NOT ` + sqlIsDeliveredStatus(incomingCol) + ` THEN ` + existingCol + `
 		WHEN ` + sqlIsReadStatus(existingCol) + ` AND NOT ` + sqlIsReadStatus(incomingCol) + ` THEN ` + existingCol + `
-		WHEN UPPER(TRIM(` + existingCol + `)) IN ('OUTGOING_DELIVERED', 'DELIVERED') AND UPPER(TRIM(` + incomingCol + `)) = 'OUTGOING_COMPLETE' THEN ` + existingCol + `
+		WHEN UPPER(TRIM(` + existingCol + `)) IN ('OUTGOING_DELIVERED', 'DELIVERED') AND UPPER(TRIM(` + incomingCol + `)) = 'OUTGOING_COMPLETE' THEN ` + existingCol + olderNonDeliveredGuard + `
 		WHEN ` + sqlIsFailedStatus(existingCol) + ` AND NOT ` + sqlIsDeliveredStatus(incomingCol) + ` AND NOT ` + sqlIsRetryStatus(incomingCol) + ` AND NOT ` + sqlIsFailedStatus(incomingCol) + ` THEN ` + existingCol + `
 		WHEN NOT ` + sqlIsSendingStatus(existingCol) + ` AND NOT ` + sqlIsFailedStatus(existingCol) + ` AND ` + sqlIsSendingStatus(incomingCol) + ` AND NOT ` + sqlIsRetryStatus(incomingCol) + ` THEN ` + existingCol + `
 		ELSE ` + incomingCol + `
 	END`
+}
+
+// PreserveHistoricalSendStatus monotonically enriches legacy_send_status on an
+// existing historical message row without modifying body, edits, or deletion state.
+func (r *MessageRepository) PreserveHistoricalSendStatus(
+	ctx context.Context,
+	accountID, remoteMessageID, status string,
+) error {
+	trimmed := strings.TrimSpace(status)
+	if trimmed == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(remoteMessageID) == "" {
+		return nil
+	}
+	nowMS, err := r.nowMS("preserve historical send status")
+	if err != nil {
+		return err
+	}
+	merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")
+	_, err = r.store.db.ExecContext(ctx, `
+		UPDATE messages
+		SET legacy_send_status = `+merged+`,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
+		WHERE messages.account_id = ?
+		  AND messages.remote_message_id = ?
+		  AND messages.direction = 'outgoing'
+		  AND messages.legacy_send_status IS NOT (`+merged+`)
+	`, nowMS, trimmed, nowMS, accountID, remoteMessageID)
+	return err
 }

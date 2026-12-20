@@ -1045,6 +1045,7 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 		MIME:                 echo.MIME,
 		SeenAtMS:             echo.SeenAt.UnixMilli(),
 		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
+		Status:               echo.Status,
 	})
 	if err != nil {
 		return "", fmt.Errorf("observe uncorrelated echo: %w", err)

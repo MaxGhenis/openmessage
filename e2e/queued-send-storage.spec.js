@@ -655,6 +655,7 @@ test('a message two tabs hold is delivered once', async ({ page, context }) => {
   expect((await answered).ok()).toBe(true);
   await expect.poll(() => savedTexts(other)).toEqual([]);
   await expect.poll(() => savedTexts(page)).toEqual([]);
+  expect(pageSendCount).toBe(0);
   expect(await delivered(page, threadID, [text])).toEqual([1]);
   await expect(bubble(other, text)).toHaveCount(1);
 });
@@ -1217,14 +1218,20 @@ test('unconfirmed Google statuses keep failed media retry and failed Dismiss pre
     };
   });
   await failedBubble.locator('.msg-dismiss-send').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Unable to dismiss message in browser storage.');
+  await expect(page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') })).toHaveCount(1);
+  expect(await saved(page)).toHaveLength(1);
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+  await page.evaluate(() => {
+    if (window.__origSetItem) Storage.prototype.setItem = window.__origSetItem;
+  });
+  await page.reload();
+  await openThread(page);
   await expect(page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') })).toHaveCount(1);
   expect(await saved(page)).toHaveLength(1);
   expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
 
-  // Restore setItem and confirm affirmative OUTGOING_COMPLETE clears the failed retry.
-  await page.evaluate(() => {
-    if (window.__origSetItem) Storage.prototype.setItem = window.__origSetItem;
-  });
+  // Confirm affirmative OUTGOING_COMPLETE clears the failed retry.
   mockStatus = 'OUTGOING_COMPLETE';
   await openThread(page);
   await expect.poll(() => saved(page)).toEqual([]);

@@ -142,6 +142,7 @@ type UncorrelatedEcho struct {
 	SeenAt time.Time
 	// OccurredAt is the phone's stamp on the message.
 	OccurredAt time.Time
+	Status     string
 }
 
 // Timer is the one-shot timer seam used by Run and Wait.

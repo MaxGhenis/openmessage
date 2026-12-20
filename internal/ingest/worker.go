@@ -1585,6 +1585,12 @@ func (w *Worker) historyMessage(
 		return sqlite.Message{}, false, err
 	}
 	if exists {
+		if sqlite.MessageDirection(strings.TrimSpace(event.Direction)) == sqlite.MessageDirectionOutgoing &&
+			bridge.ClassifySendEvidence(event.Status) == bridge.SendEvidenceDelivered {
+			if err := w.messages.PreserveHistoricalSendStatus(ctx, accountID, strings.TrimSpace(event.RemoteMessageID), event.Status); err != nil {
+				return sqlite.Message{}, false, err
+			}
+		}
 		// Skip before projection so a re-fetch has no side effects: no
 		// identity rewrite, no echo reconcile.
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1992,6 +1998,7 @@ func (w *Worker) observeUncorrelatedEcho(
 		MIME:                 mime,
 		SeenAt:               w.echoSeenAt(receivedAt),
 		OccurredAt:           event.OccurredAt,
+		Status:               event.Status,
 	})
 	switch {
 	case err != nil:
@@ -2030,7 +2037,7 @@ func (w *Worker) messageProjection(
 			return nil
 		}
 		if strings.TrimSpace(event.ClientRequestID) == "" {
-			if bridge.IsNonEditableSendStatus(event.Status) {
+			if bridge.IsSendingSendStatus(event.Status) {
 				return nil
 			}
 			w.observeUncorrelatedEcho(ctx, accountID, platform, event, remoteMessageID, receivedAt)

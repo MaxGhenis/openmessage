@@ -81,6 +81,7 @@ type UncorrelatedEchoRequest struct {
 	MIME                 string
 	SeenAtMS             int64
 	OccurredAtMS         int64
+	Status               string
 }
 
 // Media sends pair the same way, with two differences that follow from how
@@ -229,7 +230,8 @@ type echoCandidate struct {
 	occurredAtMS int64
 	// class is the kind of media the echo's attachment is (mediaClass);
 	// empty when unknown, and for a text echo.
-	class string
+	class  string
+	status string
 }
 
 // stampFitsSeen reports whether a message's phone stamp is close enough to
@@ -506,6 +508,44 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		}
 	}
 
+	if incoming != nil && bridge.ClassifySendEvidence(incoming.status) == bridge.SendEvidenceDelivered {
+		var boundUncertainReqID string
+		err := tx.QueryRowContext(ctx, `
+			SELECT o.transport_request_id
+			FROM outbox AS o
+			JOIN messages AS m ON m.message_id = o.local_message_id
+			WHERE o.account_id = ?
+			  AND m.conversation_id = ?
+			  AND m.remote_message_id = ?
+			  AND o.state = 'uncertain'
+			  AND NOT EXISTS (
+				SELECT 1 FROM outbox AS again WHERE again.send_again_of_outbox_id = o.outbox_id
+			  )
+			LIMIT 1
+		`, accountID, group.conversationID, incoming.remoteMessageID).Scan(&boundUncertainReqID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, fmt.Errorf("read bound uncertain intent: %w", err)
+		}
+		if err == nil && boundUncertainReqID != "" {
+			confirmedAtMS := incoming.occurredAtMS
+			if confirmedAtMS <= 0 {
+				confirmedAtMS = incoming.seenAtMS
+			}
+			outcome, cerr := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
+				AccountID:          accountID,
+				TransportRequestID: boundUncertainReqID,
+				ResultRemoteID:     incoming.remoteMessageID,
+				ConfirmedAtMS:      confirmedAtMS,
+			})
+			if cerr != nil {
+				return 0, false, cerr
+			}
+			if outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched {
+				return 1, true, nil
+			}
+		}
+	}
+
 	changed := 0
 	incomingMatched := false
 	for _, pair := range pairEchoes(intents, echoes) {
@@ -552,6 +592,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 			TransportRequestID: pair.intent.transportRequestID,
 			ResultRemoteID:     pair.echo.remoteMessageID,
 			ConfirmedAtMS:      confirmedAtMS,
+			CorrelateOnly:      bridge.IsNonEditableSendStatus(pair.echo.status),
 		})
 		if err != nil {
 			return false, err
@@ -878,6 +919,7 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		seenAtMS:        req.SeenAtMS,
 		occurredAtMS:    req.OccurredAtMS,
 		class:           mediaClass(req.MIME),
+		status:          req.Status,
 	}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reconcile uncorrelated echo: %w", err)
