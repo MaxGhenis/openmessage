@@ -195,6 +195,7 @@ func (r *MessageRepository) ApplySignalEditMutation(
 	expectedSenderIdentityID string,
 	enforceSenderIdentity bool,
 	expectedAuthor string,
+	expectedAuthorAliases []string,
 	body string,
 	inboxID string,
 	editAtMS int64,
@@ -327,9 +328,68 @@ func (r *MessageRepository) ApplySignalEditMutation(
 				}
 				authorMatches = proven
 			}
-		} else if direction == string(MessageDirectionOutgoing) && trimmedExpectedAuthor != "" && !enforceSenderIdentity {
+		} else if direction == string(MessageDirectionOutgoing) && trimmedExpectedAuthor != "" {
+			allowed := map[string]bool{strings.ToLower(trimmedExpectedAuthor): true}
+			for _, alias := range expectedAuthorAliases {
+				if norm := strings.ToLower(strings.TrimSpace(alias)); norm != "" {
+					allowed[norm] = true
+				}
+			}
 			if senderCanonical.Valid && strings.TrimSpace(senderCanonical.String) != "" {
-				authorMatches = strings.EqualFold(strings.TrimSpace(senderCanonical.String), trimmedExpectedAuthor)
+				authorMatches = allowed[strings.ToLower(strings.TrimSpace(senderCanonical.String))]
+			} else {
+				// Senderless outgoing row: affirmatively revalidate active self
+				// account ownership inside the write transaction.
+				selfRows, sErr := tx.QueryContext(ctx, `
+					SELECT canonical_value
+					FROM identities
+					WHERE account_id = ? AND is_self = 1
+				`, accountID)
+				if sErr != nil {
+					return false, fmt.Errorf(
+						"apply signal edit mutation to message (%q, %q, %q): load self identities: %w",
+						accountID,
+						conversationID,
+						remoteMessageID,
+						sErr,
+					)
+				}
+				selfMatched := false
+				selfConflict := false
+				for selfRows.Next() {
+					var val string
+					if scanErr := selfRows.Scan(&val); scanErr != nil {
+						selfRows.Close()
+						return false, fmt.Errorf(
+							"apply signal edit mutation to message (%q, %q, %q): scan self identity: %w",
+							accountID,
+							conversationID,
+							remoteMessageID,
+							scanErr,
+						)
+					}
+					if norm := strings.ToLower(strings.TrimSpace(val)); norm != "" {
+						if allowed[norm] {
+							selfMatched = true
+						} else {
+							selfConflict = true
+						}
+					}
+				}
+				if rErr := selfRows.Err(); rErr != nil {
+					selfRows.Close()
+					return false, fmt.Errorf(
+						"apply signal edit mutation to message (%q, %q, %q): iterate self identities: %w",
+						accountID,
+						conversationID,
+						remoteMessageID,
+						rErr,
+					)
+				}
+				selfRows.Close()
+				if selfConflict || !selfMatched {
+					authorMatches = false
+				}
 			}
 		}
 	}
@@ -518,11 +578,12 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 		AdminDelete        json.RawMessage   `json:"adminDelete"`
 	}
 	// Matches production signallive (*signalDataMessage).DisplayBody semantics
-	// so removed captions and attachment-only edits recover their exact
-	// display placeholder alongside their edit timestamps.
+	// so removed captions and attachment-only/unsupported edits recover their
+	// exact display placeholder alongside their edit timestamps.
+	const unsupportedSignalPlaceholder = "[Unsupported Signal message]"
 	dataBlockDisplayBody := func(m *dataBlock) string {
 		if m == nil {
-			return "[Unsupported message]"
+			return unsupportedSignalPlaceholder
 		}
 		if body := strings.TrimSpace(m.Message); body != "" {
 			return body
@@ -572,7 +633,7 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 		case len(m.Previews) > 0:
 			return "[Link preview]"
 		default:
-			return "[Unsupported message]"
+			return unsupportedSignalPlaceholder
 		}
 	}
 	for rows.Next() {
@@ -676,10 +737,29 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 						remoteConv = "signal:" + candSource
 					}
 					if remoteConv != "" {
-						recordACIHint(hintLookupKey{accountID: accountID, remoteConvID: remoteConv, occurredAtMS: msgTS, authorVal: ""}, candACI)
 						recordACIHint(hintLookupKey{accountID: accountID, remoteConvID: remoteConv, occurredAtMS: msgTS, authorVal: candACI}, candACI)
+						recordACIHint(hintLookupKey{
+							accountID:    accountID,
+							remoteConvID: remoteConv,
+							occurredAtMS: msgTS,
+							authorVal:    "rid:" + v2keys.SignalIncomingSourceID(remoteConv, candACI, msgTS),
+						}, candACI)
+						if upperACI := strings.ToUpper(candACI); upperACI != candACI {
+							recordACIHint(hintLookupKey{
+								accountID:    accountID,
+								remoteConvID: remoteConv,
+								occurredAtMS: msgTS,
+								authorVal:    "rid:" + v2keys.SignalIncomingSourceID(remoteConv, upperACI, msgTS),
+							}, candACI)
+						}
 						if lowSrc := strings.ToLower(candSource); lowSrc != "" && lowSrc != candACI {
 							recordACIHint(hintLookupKey{accountID: accountID, remoteConvID: remoteConv, occurredAtMS: msgTS, authorVal: lowSrc}, candACI)
+							recordACIHint(hintLookupKey{
+								accountID:    accountID,
+								remoteConvID: remoteConv,
+								occurredAtMS: msgTS,
+								authorVal:    "rid:" + v2keys.SignalIncomingSourceID(remoteConv, candSource, msgTS),
+							}, candACI)
 						}
 					}
 				}
@@ -903,16 +983,26 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 	msgRows.Close()
 
 	// 1. Backfill signal_author_aci via O(1) author-keyed hash lookup.
+	// Senderless incoming rows require an author-derived remote_message_id
+	// match so unrelated group messages at the same timestamp never inherit
+	// another author's ACI.
 	for i := range msgs {
 		m := &msgs[i]
 		if m.direction != MessageDirectionIncoming || m.authorACI != "" {
 			continue
 		}
+		lookupAuthor := strings.ToLower(m.senderVal)
+		if lookupAuthor == "" {
+			if !v2keys.IsSignalIncomingSourceID(strings.TrimSpace(m.remoteMsgID)) {
+				continue
+			}
+			lookupAuthor = "rid:" + strings.TrimSpace(m.remoteMsgID)
+		}
 		hintACI := aciHintUnique[hintLookupKey{
 			accountID:    m.accountID,
 			remoteConvID: m.remoteConvID,
 			occurredAtMS: m.occurredAtMS,
-			authorVal:    strings.ToLower(m.senderVal),
+			authorVal:    lookupAuthor,
 		}]
 		if hintACI != "" && hintACI != ambiguousHintSentinel {
 			m.authorACI = hintACI
@@ -950,7 +1040,7 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 			if !v2keys.IsSignalIncomingSourceID(suffix) {
 				return 0, false
 			}
-			if ownerAcct != "" && v2keys.SignalCompositeSuffixMatchesAuthor(remoteConvID, ownerAcct, ts, suffix) {
+			if ownerAcct != "" && v2keys.SignalCompositeHashMatchesSeed(remoteConvID, ownerAcct, ts, suffix) {
 				return ts, true
 			}
 			return 0, false
@@ -1038,9 +1128,11 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 
-	// 3. Index edges by target nodeKey and run O(N + E) level-by-level
-	// single-visit multi-source BFS. Every edge is visited at most once, and
-	// authoritative original sends always preempt edit timestamps.
+	// 3. Index edges by target nodeKey and run strict O(N + E) bounded-state
+	// propagation. Each node's adjacency list is expanded at most twice total
+	// (once on first unique assignment, once on transition to ambiguous),
+	// propagating unequal-depth ambiguity to all descendants while preserving
+	// authoritative original-send precedence.
 	edgesByTarget := make(map[nodeKey][]int, len(allEdges))
 	for idx, e := range allEdges {
 		tk := nodeKey{
@@ -1053,16 +1145,88 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 		edgesByTarget[tk] = append(edgesByTarget[tk], idx)
 	}
 
-	type queueItem struct {
-		edgeIdx int
-		owner   int
-	}
-	edgeVisited := make([]bool, len(allEdges))
 	edgeOwner := make([]int, len(allEdges))
 	for i := range edgeOwner {
 		edgeOwner[i] = -1
 	}
-	var level []queueItem
+	editOwner := make(map[nodeKey]int)
+	expandedUnique := make(map[nodeKey]bool)
+	expandedAmbig := make(map[nodeKey]bool)
+	type nodeExpand struct {
+		key   nodeKey
+		owner int
+	}
+	var nodeQueue []nodeExpand
+	recordNodeOwner := func(k nodeKey, owner int) {
+		// Authoritative send-time precedence: never expand edits whose target
+		// timestamp belongs to an authoritative original send.
+		if _, isOrig := origOwner[k]; isOrig {
+			return
+		}
+		prev, exists := editOwner[k]
+		if !exists {
+			editOwner[k] = owner
+			if owner == ambiguousOwner {
+				if !expandedAmbig[k] {
+					expandedAmbig[k] = true
+					nodeQueue = append(nodeQueue, nodeExpand{key: k, owner: ambiguousOwner})
+				}
+			} else if !expandedUnique[k] {
+				expandedUnique[k] = true
+				nodeQueue = append(nodeQueue, nodeExpand{key: k, owner: owner})
+			}
+			return
+		}
+		if prev != owner && prev != ambiguousOwner {
+			editOwner[k] = ambiguousOwner
+			if !expandedAmbig[k] {
+				expandedAmbig[k] = true
+				nodeQueue = append(nodeQueue, nodeExpand{key: k, owner: ambiguousOwner})
+			}
+		}
+	}
+	applyEdgeOwner := func(edgeIdx int, owner int) {
+		prev := edgeOwner[edgeIdx]
+		if prev == ambiguousOwner || prev == owner {
+			return
+		}
+		nextOwner := owner
+		if prev >= 0 && prev != owner {
+			nextOwner = ambiguousOwner
+		}
+		edgeOwner[edgeIdx] = nextOwner
+		e := allEdges[edgeIdx]
+		if nextOwner >= 0 {
+			for _, ak := range msgAuthorKeys[nextOwner] {
+				recordNodeOwner(nodeKey{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    ak,
+					ts:           e.editTS,
+				}, nextOwner)
+			}
+		} else {
+			if prev >= 0 {
+				for _, ak := range msgAuthorKeys[prev] {
+					recordNodeOwner(nodeKey{
+						accountID:    e.accountID,
+						remoteConvID: e.remoteConvID,
+						direction:    e.direction,
+						authorKey:    ak,
+						ts:           e.editTS,
+					}, ambiguousOwner)
+				}
+			}
+			recordNodeOwner(nodeKey{
+				accountID:    e.accountID,
+				remoteConvID: e.remoteConvID,
+				direction:    e.direction,
+				authorKey:    e.authorKey,
+				ts:           e.editTS,
+			}, ambiguousOwner)
+		}
+	}
 	for idx, e := range allEdges {
 		tk := nodeKey{
 			accountID:    e.accountID,
@@ -1072,70 +1236,18 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 			ts:           e.targetTS,
 		}
 		if owner, isOrig := origOwner[tk]; isOrig {
-			edgeVisited[idx] = true
-			level = append(level, queueItem{edgeIdx: idx, owner: owner})
+			applyEdgeOwner(idx, owner)
 		}
 	}
-
-	editOwner := make(map[nodeKey]int)
-	setEditOwner := func(k nodeKey, owner int) {
-		prev, exists := editOwner[k]
-		if !exists {
-			editOwner[k] = owner
-		} else if prev != owner {
-			editOwner[k] = ambiguousOwner
+	for head := 0; head < len(nodeQueue); head++ {
+		item := nodeQueue[head]
+		owner := item.owner
+		if cur, ok := editOwner[item.key]; ok && cur == ambiguousOwner {
+			owner = ambiguousOwner
 		}
-	}
-	for len(level) > 0 {
-		touchedKeys := make([]nodeKey, 0, len(level))
-		seenTouched := make(map[nodeKey]bool, len(level))
-		touch := func(k nodeKey, owner int) {
-			setEditOwner(k, owner)
-			if !seenTouched[k] {
-				seenTouched[k] = true
-				touchedKeys = append(touchedKeys, k)
-			}
+		for _, nextEdgeIdx := range edgesByTarget[item.key] {
+			applyEdgeOwner(nextEdgeIdx, owner)
 		}
-		for _, item := range level {
-			edgeOwner[item.edgeIdx] = item.owner
-			e := allEdges[item.edgeIdx]
-			if item.owner >= 0 {
-				for _, ak := range msgAuthorKeys[item.owner] {
-					touch(nodeKey{
-						accountID:    e.accountID,
-						remoteConvID: e.remoteConvID,
-						direction:    e.direction,
-						authorKey:    ak,
-						ts:           e.editTS,
-					}, item.owner)
-				}
-			} else {
-				touch(nodeKey{
-					accountID:    e.accountID,
-					remoteConvID: e.remoteConvID,
-					direction:    e.direction,
-					authorKey:    e.authorKey,
-					ts:           e.editTS,
-				}, ambiguousOwner)
-			}
-		}
-		var nextLevel []queueItem
-		for _, outKey := range touchedKeys {
-			// Authoritative send-time precedence: never traverse edits whose
-			// target timestamp belongs to an authoritative original send.
-			if _, isOrig := origOwner[outKey]; isOrig {
-				continue
-			}
-			resolvedOwner := editOwner[outKey]
-			for _, nextEdgeIdx := range edgesByTarget[outKey] {
-				if edgeVisited[nextEdgeIdx] {
-					continue
-				}
-				edgeVisited[nextEdgeIdx] = true
-				nextLevel = append(nextLevel, queueItem{edgeIdx: nextEdgeIdx, owner: resolvedOwner})
-			}
-		}
-		level = nextLevel
 	}
 
 	// 4. Aggregate uniquely owned edits per message and apply monotonically.
@@ -1201,32 +1313,37 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 				}
 			}
 		} else if m.state == MessageStateEdited {
-			// If an already-edited row holds text from an older inbox edit in
-			// this chain (base revision lacked a monotonic edit guard), repair
-			// its body alongside its watermark so watermark never outruns stale
-			// content. Preserve non-inbox bodies (e.g. Desktop/outbound edits).
-			if !rec.bodyAmbiguous && rec.latestBody != "" && rec.inboxBodies[m.body] && m.body != rec.latestBody {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE messages
-					SET body = ?,
-						signal_last_edit_at_ms = CASE
+			// Only assign an applied-content watermark when the stored body is
+			// provably part of this recovered inbox edit chain (and the latest
+			// recovered body is unambiguous). Unknown-order bodies (e.g. a
+			// Desktop or local outbound edit not in inbox) keep their historical
+			// timestamps in signal_message_edits while leaving
+			// signal_last_edit_at_ms NULL so ApplySignalEditMutation protects
+			// them against equal-timestamp replays.
+			if !rec.bodyAmbiguous && rec.latestBody != "" && rec.inboxBodies[m.body] {
+				if m.body != rec.latestBody {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE messages
+						SET body = ?,
+							signal_last_edit_at_ms = CASE
+								WHEN signal_last_edit_at_ms IS NULL OR ? > signal_last_edit_at_ms THEN ?
+								ELSE signal_last_edit_at_ms
+							END
+						WHERE message_id = ? AND state = 'edited'
+					`, rec.latestBody, rec.maxEditTS, rec.maxEditTS, m.messageID); err != nil {
+						return fmt.Errorf("backfill stale edited signal body/watermark for %q: %w", m.messageID, err)
+					}
+				} else {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE messages
+						SET signal_last_edit_at_ms = CASE
 							WHEN signal_last_edit_at_ms IS NULL OR ? > signal_last_edit_at_ms THEN ?
 							ELSE signal_last_edit_at_ms
 						END
-					WHERE message_id = ? AND state = 'edited'
-				`, rec.latestBody, rec.maxEditTS, rec.maxEditTS, m.messageID); err != nil {
-					return fmt.Errorf("backfill stale edited signal body/watermark for %q: %w", m.messageID, err)
-				}
-			} else {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE messages
-					SET signal_last_edit_at_ms = CASE
-						WHEN signal_last_edit_at_ms IS NULL OR ? > signal_last_edit_at_ms THEN ?
-						ELSE signal_last_edit_at_ms
-					END
-					WHERE message_id = ?
-				`, rec.maxEditTS, rec.maxEditTS, m.messageID); err != nil {
-					return fmt.Errorf("backfill signal_last_edit_at_ms for %q: %w", m.messageID, err)
+						WHERE message_id = ?
+					`, rec.maxEditTS, rec.maxEditTS, m.messageID); err != nil {
+						return fmt.Errorf("backfill signal_last_edit_at_ms for %q: %w", m.messageID, err)
+					}
 				}
 			}
 		}

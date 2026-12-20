@@ -1094,6 +1094,21 @@ func (w *Worker) applyEvents(
 					if aciRemoteID != projection.Message.RemoteMessageID {
 						projection.Message.RemoteMessageID = aciRemoteID
 						projection.Message.MessageID = v2keys.DeriveID("message", accountID, remoteConv+"\x1f"+aciRemoteID)
+						if strings.TrimSpace(event.Message.ReplyToRemoteID) == "" {
+							// Never carry an inherited reply link from the
+							// conflicting author's phone-keyed row onto this
+							// author's distinct ACI-keyed row.
+							projection.Message.ReplyToRemoteID = nil
+							if existingACI, getErr := w.messages.GetMessageByRemote(ctx, accountID, projection.Message.ConversationID, aciRemoteID); getErr == nil && existingACI.ReplyToRemoteID != nil {
+								if preserved := strings.TrimSpace(*existingACI.ReplyToRemoteID); preserved != "" && preserved != aciRemoteID {
+									projection.Message.ReplyToRemoteID = &preserved
+								}
+							} else if getErr != nil && !errors.Is(getErr, sqlite.ErrNotFound) {
+								return false, getErr
+							}
+						} else if projection.Message.ReplyToRemoteID != nil && *projection.Message.ReplyToRemoteID == aciRemoteID {
+							projection.Message.ReplyToRemoteID = nil
+						}
 						err = projectOrImport(projection)
 					}
 				}
@@ -1309,6 +1324,7 @@ func (w *Worker) applyEvents(
 					expectedSenderID,
 					enforceSenderID,
 					explicitACI,
+					nil,
 					mutation.Body,
 					inboxID,
 					editAtMS,
@@ -1395,6 +1411,10 @@ func (w *Worker) applyEvents(
 					if target.SenderIdentityID != nil {
 						expectedOutSender = strings.TrimSpace(*target.SenderIdentityID)
 					}
+					outAliases, _, aliasErr := w.signalSenderAliases(accountID, seAccount)
+					if aliasErr != nil {
+						return false, aliasErr
+					}
 					updated, uErr := w.messages.ApplySignalEditMutation(
 						ctx,
 						accountID,
@@ -1405,6 +1425,7 @@ func (w *Worker) applyEvents(
 						expectedOutSender,
 						true,
 						seAccount,
+						outAliases,
 						seBody,
 						inboxID,
 						seEditAtMS,
@@ -2767,7 +2788,7 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 			}
 		}
 	}
-	matchedFallbacks := make(map[string]sqlite.Message)
+	matchedAuth := make(map[string]sqlite.Message)
 	for _, candidateAuthor := range authorCandidates {
 		spellings := []string{candidateAuthor}
 		if lower := strings.ToLower(candidateAuthor); lower != candidateAuthor {
@@ -2795,19 +2816,11 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 					return sqlite.Message{}, false, oerr
 				}
 				if owned {
-					matchedFallbacks[fallback.MessageID] = fallback
+					matchedAuth[fallback.MessageID] = fallback
 				}
 			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
 				return sqlite.Message{}, false, ferr
 			}
-		}
-	}
-	if len(matchedFallbacks) > 1 {
-		return sqlite.Message{}, false, sqlite.ErrAmbiguousSignalTarget
-	}
-	if len(matchedFallbacks) == 1 {
-		for _, fb := range matchedFallbacks {
-			return fb, true, nil
 		}
 	}
 	displacedNumeric := false
@@ -2826,12 +2839,23 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 				return sqlite.Message{}, false, derr
 			}
 			if owned {
-				return target, true, nil
+				matchedAuth[target.MessageID] = target
+			} else {
+				displacedNumeric = true
 			}
+		} else {
+			displacedNumeric = true
 		}
-		displacedNumeric = true
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
 		return sqlite.Message{}, false, err
+	}
+	if len(matchedAuth) > 1 {
+		return sqlite.Message{}, false, sqlite.ErrAmbiguousSignalTarget
+	}
+	if len(matchedAuth) == 1 {
+		for _, m := range matchedAuth {
+			return m, true, nil
+		}
 	}
 	alias := v2keys.SignalLocalAlias(remoteConversationID, ts)
 	target, err = w.messages.GetMessageByRemote(

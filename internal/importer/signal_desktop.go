@@ -1737,15 +1737,17 @@ func findSignalDesktopMissingEditPlaceholder(
 		if cand.IsFromMe != msg.IsFromMe {
 			continue
 		}
+		aciMatched := false
 		if phACI, aErr := store.SignalMessageAuthorACI(cand.MessageID); aErr != nil {
 			return nil
 		} else if phACI != "" {
 			if msg.IsFromMe || normTargetACI == "" || !strings.EqualFold(phACI, normTargetACI) {
 				continue
 			}
+			aciMatched = true
 		}
 		candSender := strings.TrimSpace(cand.SenderNumber)
-		if candSender != "" {
+		if !aciMatched && candSender != "" {
 			// Require positive ownership from the Desktop import's own sender
 			// (never a sender borrowed from an existing stored row) before
 			// consuming an identified placeholder.

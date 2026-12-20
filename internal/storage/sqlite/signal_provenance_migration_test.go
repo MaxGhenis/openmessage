@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const signalProvenanceChecksum = "19c6ee0602e6e1e72152282c8142557810a600886bc1b3690e58277ee1722781"
@@ -110,6 +113,8 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 		// photo message whose caption was removed in edit 420 -> "[Photo]", a
 		// multi-self account whose senderless outgoing row must be skipped, and
 		// other-DM / displaced-account edits.
+		validCompHash := v2keys.SignalIncomingSourceID("signal:+15559997777", "+15551230000", 700)
+		wrongCompHash := v2keys.SignalIncomingSourceID("signal:+15559997777", "+15550001111", 701)
 		for _, stmt := range []string{
 			`INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('sig', 'signal_cli', 1, 1)`,
 			`INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('sig-multi', 'signal_cli', 1, 1)`,
@@ -121,14 +126,22 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			`INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, title, notification_mode, is_favorite, last_message_at_ms, metadata_json, created_at_ms, updated_at_ms) VALUES ('conv-multi', 'sig-multi', 'signal:+15559997777', 'direct', 'Peer', 'all', 0, 300, '{}', 1, 1)`,
 			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-1', 'conv-dm', 'sig', 'remote-1', 'id-peer', 'incoming', 'body from edit 200', 'edited', 100, 100, 300)`,
 			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-overlap', 'conv-dm', 'sig', 'remote-200', 'id-peer', 'incoming', 'orig at 200', 'active', 200, 200, 200)`,
+			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-desktop-unknown', 'conv-dm', 'sig', 'remote-600', 'id-peer', 'incoming', 'desktop edited body not in inbox', 'edited', 600, 600, 650)`,
 			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, reply_to_remote_id, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-out-1', 'conv-dm', 'sig', '100', NULL, 'outgoing', 'original photo caption', 'remote-1', 'active', 90, 90, 90)`,
+			fmt.Sprintf(`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-out-comp-valid', 'conv-dm', 'sig', '700:%s', 'id-self', 'outgoing', 'valid composite orig', 'active', 690, 690, 690)`, validCompHash),
+			fmt.Sprintf(`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-out-comp-wrong', 'conv-dm', 'sig', '701:%s', 'id-self', 'outgoing', 'wrong owner composite orig', 'active', 691, 691, 691)`, wrongCompHash),
+			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-out-comp-bad', 'conv-dm', 'sig', '702:not-a-sha1', 'id-self', 'outgoing', 'malformed composite orig', 'active', 692, 692, 692)`,
 			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-out-multi', 'conv-multi', 'sig-multi', '100', NULL, 'outgoing', 'multi self orig', 'active', 90, 90, 90)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-e200', 'sig', 1, 'env:+15559997777:200', 'signal.jsonrpc', 1, 200, CAST('{"account":"+15551230000","resolved_source":"+15559997777","line":{"envelope":{"sourceNumber":"+15559997777","timestamp":200,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":200,"message":"body from edit 200"}}}}}' AS BLOB), 200)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-e300', 'sig', 1, 'env:+15559997777:300', 'signal.jsonrpc', 1, 300, CAST('{"account":"+15551230000","resolved_source":"+15559997777","line":{"envelope":{"sourceNumber":"+15559997777","timestamp":300,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":300,"message":"body from edit 300"}}}}}' AS BLOB), 300)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-overlap-350', 'sig', 1, 'env:+15559997777:350', 'signal.jsonrpc', 1, 350, CAST('{"account":"+15551230000","resolved_source":"+15559997777","line":{"envelope":{"sourceNumber":"+15559997777","timestamp":350,"editMessage":{"targetSentTimestamp":200,"dataMessage":{"timestamp":350,"message":"edit of 200 only"}}}}}' AS BLOB), 350)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-desktop-620', 'sig', 1, 'env:+15559997777:620', 'signal.jsonrpc', 1, 620, CAST('{"account":"+15551230000","resolved_source":"+15559997777","line":{"envelope":{"sourceNumber":"+15559997777","timestamp":620,"editMessage":{"targetSentTimestamp":600,"dataMessage":{"timestamp":620,"message":"older inbox edit 620"}}}}}' AS BLOB), 620)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-other-dm-out', 'sig', 1, 'env:+15551230000:450', 'signal.jsonrpc', 1, 450, CAST('{"account":"+15551230000","line":{"envelope":{"sourceNumber":"+15551230000","timestamp":450,"syncMessage":{"sentMessage":{"destinationNumber":"+15550009999","timestamp":450,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":450,"message":"other dm edit"}}}}}}}' AS BLOB), 450)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-displaced-out', 'sig', 1, 'env:+15550001111:460', 'signal.jsonrpc', 1, 460, CAST('{"account":"+15550001111","line":{"envelope":{"sourceNumber":"+15550001111","timestamp":460,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":460,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":460,"message":"displaced acct edit"}}}}}}}' AS BLOB), 460)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-self-dm-out', 'sig', 1, 'env:+15551230000:420', 'signal.jsonrpc', 1, 420, CAST('{"account":"+15551230000","line":{"envelope":{"sourceNumber":"+15551230000","timestamp":420,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":420,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":420,"message":"","attachments":[{"contentType":"image/jpeg"}]}}}}}}}' AS BLOB), 420)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-comp-valid', 'sig', 1, 'env:+15551230000:750', 'signal.jsonrpc', 1, 750, CAST('{"account":"+15551230000","line":{"envelope":{"sourceNumber":"+15551230000","timestamp":750,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":750,"editMessage":{"targetSentTimestamp":700,"dataMessage":{"timestamp":750,"message":""}}}}}}}' AS BLOB), 750)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-comp-wrong', 'sig', 1, 'env:+15551230000:751', 'signal.jsonrpc', 1, 751, CAST('{"account":"+15551230000","line":{"envelope":{"sourceNumber":"+15551230000","timestamp":751,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":751,"editMessage":{"targetSentTimestamp":701,"dataMessage":{"timestamp":751,"message":"must not apply wrong owner"}}}}}}}' AS BLOB), 751)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-comp-bad', 'sig', 1, 'env:+15551230000:752', 'signal.jsonrpc', 1, 752, CAST('{"account":"+15551230000","line":{"envelope":{"sourceNumber":"+15551230000","timestamp":752,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":752,"editMessage":{"targetSentTimestamp":702,"dataMessage":{"timestamp":752,"message":"must not apply malformed"}}}}}}}' AS BLOB), 752)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-multi-out', 'sig-multi', 1, 'env:+15551110001:420', 'signal.jsonrpc', 1, 420, CAST('{"account":"+15551110001","line":{"envelope":{"sourceNumber":"+15551110001","timestamp":420,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":420,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":420,"message":"ambiguous multi self edit"}}}}}}}' AS BLOB), 420)`,
 			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-undated', 'sig', 1, 'env:+15559997777:undated', 'signal.jsonrpc', 1, 350, CAST('{}' AS BLOB), NULL)`,
 		} {
@@ -172,6 +185,29 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 		if err != nil || upgradedMulti.Body != "multi self orig" || upgradedMulti.State != MessageStateActive || upgradedMulti.SignalLastEditAtMS != nil {
 			t.Fatalf("post-upgrade multi-self outgoing message = (%+v, %v), want untouched active", upgradedMulti, err)
 		}
+		// Valid owner-matched composite outgoing ID recovers unsupported-content
+		// display body ("[Unsupported Signal message]") + watermark 750;
+		// wrong-owner and malformed composite IDs stay untouched.
+		gotCompValid, err := repo.GetMessage(context.Background(), "msg-out-comp-valid")
+		if err != nil || gotCompValid.Body != "[Unsupported Signal message]" || gotCompValid.State != MessageStateEdited || gotCompValid.SignalLastEditAtMS == nil || *gotCompValid.SignalLastEditAtMS != 750 {
+			t.Fatalf("post-upgrade valid composite = (%+v, %v), want '[Unsupported Signal message]' watermark=750", gotCompValid, err)
+		}
+		for _, untouchedID := range []string{"msg-out-comp-wrong", "msg-out-comp-bad"} {
+			uMsg, uErr := repo.GetMessage(context.Background(), untouchedID)
+			if uErr != nil || uMsg.State != MessageStateActive || uMsg.SignalLastEditAtMS != nil {
+				t.Fatalf("post-upgrade %s = (%+v, %v), want untouched active", untouchedID, uMsg, uErr)
+			}
+		}
+		// Unknown-order Desktop edited body keeps its edit timestamp in
+		// signal_message_edits while leaving signal_last_edit_at_ms NULL so
+		// equal-timestamp inbox replay at 620 cannot overwrite it.
+		gotDesktopUnknown, err := repo.GetMessage(context.Background(), "msg-desktop-unknown")
+		if err != nil || gotDesktopUnknown.Body != "desktop edited body not in inbox" || gotDesktopUnknown.SignalLastEditAtMS != nil {
+			t.Fatalf("post-upgrade msg-desktop-unknown = (%+v, %v), want preserved body with NULL watermark", gotDesktopUnknown, err)
+		}
+		if updatedDesk, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-600", MessageDirectionIncoming, "msg-desktop-unknown", "id-peer", true, "", nil, "older inbox edit 620", "in-desktop-620", 620); err != nil || updatedDesk {
+			t.Fatalf("ApplySignalEditMutation(replay 620 on unknown-order Desktop edit) = (%v, %v), want (false, nil)", updatedDesk, err)
+		}
 		found300, ok300, err := repo.FindSignalTargetByEditTimestamp(context.Background(), "sig", "conv-dm", "signal:+15559997777", MessageDirectionIncoming, "+15559997777", "", 300, false, nil)
 		if err != nil || !ok300 || found300.MessageID != "msg-1" {
 			t.Fatalf("FindSignalTargetByEditTimestamp(immediately post-upgrade 300) = (%+v, %v, %v), want msg-1", found300, ok300, err)
@@ -181,7 +217,7 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			t.Fatalf("FindSignalTargetByEditTimestamp(outgoing filter on incoming row) = (%+v, %v, %v), want not found", foundOut, okOut, err)
 		}
 		// Replaying edit 200 after v14->v15 upgrade must refuse to overwrite body from edit 300.
-		updated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", "body from edit 200", "in-e200", 200)
+		updated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", nil, "body from edit 200", "in-e200", 200)
 		if err != nil || updated {
 			t.Fatalf("ApplySignalEditMutation(replayed edit 200) = (%v, %v), want (false, nil)", updated, err)
 		}
@@ -190,7 +226,7 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			t.Fatalf("post-replay message = (%+v, %v), want body='body from edit 300' watermark=300", got, err)
 		}
 		// Undated edit (editAtMS=0) must also be rejected once watermark 300 is established.
-		updatedUndated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", "undated overwrite", "in-undated", 0)
+		updatedUndated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", nil, "undated overwrite", "in-undated", 0)
 		if err != nil || updatedUndated {
 			t.Fatalf("ApplySignalEditMutation(undated edit) = (%v, %v), want (false, nil)", updatedUndated, err)
 		}

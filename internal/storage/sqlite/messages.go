@@ -1527,7 +1527,7 @@ func (r *MessageRepository) upsertMessage(
 				  AND excluded.state = 'edited'
 				  AND messages.signal_last_edit_at_ms IS NOT NULL
 				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
-				THEN COALESCE(messages.sender_identity_id, excluded.sender_identity_id)
+				THEN messages.sender_identity_id
 				ELSE excluded.sender_identity_id
 			END,
 			direction = CASE
@@ -1551,7 +1551,7 @@ func (r *MessageRepository) upsertMessage(
 				  AND excluded.state = 'edited'
 				  AND messages.signal_last_edit_at_ms IS NOT NULL
 				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
-				THEN COALESCE(messages.reply_to_remote_id, excluded.reply_to_remote_id)
+				THEN messages.reply_to_remote_id
 				ELSE excluded.reply_to_remote_id
 			END,
 			legacy_send_status = CASE
@@ -1559,7 +1559,7 @@ func (r *MessageRepository) upsertMessage(
 				  AND excluded.state = 'edited'
 				  AND messages.signal_last_edit_at_ms IS NOT NULL
 				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
-				THEN COALESCE(messages.legacy_send_status, excluded.legacy_send_status)
+				THEN messages.legacy_send_status
 				ELSE excluded.legacy_send_status
 			END,
 			signal_author_aci = COALESCE(messages.signal_author_aci, excluded.signal_author_aci),
@@ -1597,9 +1597,6 @@ func (r *MessageRepository) upsertMessage(
 					OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 				)
 			)
-			OR (messages.sender_identity_id IS NULL AND excluded.sender_identity_id IS NOT NULL)
-			OR (messages.reply_to_remote_id IS NULL AND excluded.reply_to_remote_id IS NOT NULL)
-			OR (messages.legacy_send_status IS NULL AND excluded.legacy_send_status IS NOT NULL)
 			OR (messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
 			OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
 		  )
@@ -1758,8 +1755,9 @@ func (r *MessageRepository) recordProjectionAttachments(
 	); err != nil {
 		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
 	}
-	if existingState == string(MessageStateEdited) && message.State == MessageStateEdited &&
-		existingEditAtMS.Valid && (message.SignalLastEditAtMS == nil || *message.SignalLastEditAtMS < existingEditAtMS.Int64) {
+	if existingState == string(MessageStateEdited) && (message.State == MessageStateActive ||
+		(message.State == MessageStateEdited && existingEditAtMS.Valid &&
+			(message.SignalLastEditAtMS == nil || *message.SignalLastEditAtMS < existingEditAtMS.Int64))) {
 		return nil
 	}
 	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}

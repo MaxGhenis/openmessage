@@ -3065,9 +3065,6 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		timestamp = env.Timestamp
 	}
 	body := env.DataMessage.displayBody()
-	if placeholder := b.findSignalMissingEditAliasWithACI(conversationID, timestamp, source, explicitACI, false); placeholder != nil {
-		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
-	}
 	name := firstNonEmpty(strings.TrimSpace(env.SourceName), source)
 	sourceID := signalIncomingSourceID(conversationID, source, timestamp, body)
 	messageID := "signal:" + sourceID
@@ -3739,14 +3736,16 @@ func (b *Bridge) findSignalMissingEditAliasWithACI(conversationID string, timest
 		if message.IsFromMe != isFromMe {
 			continue
 		}
+		aciMatched := false
 		if phACI, aErr := b.store.SignalMessageAuthorACI(message.MessageID); aErr != nil {
 			return nil
 		} else if phACI != "" {
 			if isFromMe || normTargetACI == "" || !strings.EqualFold(phACI, normTargetACI) {
 				continue
 			}
+			aciMatched = true
 		}
-		if senderNumber != "" && !addressesMatch(normalizeSignalAddress(message.SenderNumber), senderNumber) {
+		if !aciMatched && senderNumber != "" && !addressesMatch(normalizeSignalAddress(message.SenderNumber), senderNumber) {
 			continue
 		}
 		if alias != nil {
@@ -3934,33 +3933,34 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 		explicitACI = normalizeSignalAddress(targetAuthor)
 	}
 	isSelfAuthor := account != "" && targetAuthor != "" && b.ownsAddressForAccount(targetAuthor, account)
+	aliasSnap := b.newSignalAliasSnapshot()
 	var authCandidates []*db.Message
 	if useEditTimes && targetAuthor != "" && targetTimestamp > 0 {
 		// For edits, prioritize authoritative verified send IDs ("signal:<T>"
 		// and "signal:<T>:<aliasHash>") before timestamp proximity so a message
 		// whose stored confirmation TimestampMS drifted cannot be beaten by an
-		// unrelated nearby message. Collect ALL matching authoritative and
-		// composite-fallback candidates before deciding uniqueness so two
-		// verified phone/ACI alias fallbacks fail closed.
+		// unrelated nearby message. Collect ALL matching authoritative,
+		// composite-fallback, and eligible senderless self candidates into one
+		// union before deciding uniqueness so two verified candidates fail closed.
 		tsStr := strconv.FormatInt(targetTimestamp, 10)
 		authIDs := []string{"signal:" + tsStr}
 		seenAuthID := map[string]bool{"signal:" + tsStr: true}
-		for _, alias := range b.accountAliases(targetAuthor) {
+		for _, alias := range aliasSnap.aliases(targetAuthor) {
 			cid := "signal:" + tsStr + ":" + signalIncomingSourceID(conversationID, alias, targetTimestamp, "")
 			if !seenAuthID[cid] {
 				seenAuthID[cid] = true
 				authIDs = append(authIDs, cid)
 			}
 		}
-		var senderlessSelf *db.Message
+		var senderlessSelf []*db.Message
 		for _, id := range authIDs {
 			if m, gErr := b.store.GetMessageByID(id); gErr == nil && m != nil &&
 				m.ConversationID == conversationID &&
 				m.SourcePlatform == "signal" &&
 				!signalMessageSentAtConflicts(m, targetTimestamp) {
 				if strings.TrimSpace(m.SenderNumber) == "" {
-					if isSelfAuthor && m.IsFromMe && senderlessSelf == nil {
-						senderlessSelf = m
+					if isSelfAuthor && m.IsFromMe {
+						senderlessSelf = append(senderlessSelf, m)
 					}
 					continue
 				}
@@ -3978,9 +3978,16 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 				authCandidates = append(authCandidates, ownedFB)
 			}
 		}
-		resolvedTarget := normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(targetAuthor))
+		resolvedTarget := normalizeSignalAddress(aliasSnap.resolve(targetAuthor))
 		var matchedAuth []*db.Message
 		seenMatchedAuth := map[string]bool{}
+		addAuth := func(m *db.Message) {
+			if m == nil || seenMatchedAuth[m.MessageID] {
+				return
+			}
+			seenMatchedAuth[m.MessageID] = true
+			matchedAuth = append(matchedAuth, m)
+		}
 		for _, m := range authCandidates {
 			if m == nil || seenMatchedAuth[m.MessageID] {
 				continue
@@ -3988,22 +3995,21 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 			sender := normalizeSignalAddress(m.SenderNumber)
 			resolvedSender := ""
 			if sender != "" {
-				resolvedSender = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(sender))
+				resolvedSender = normalizeSignalAddress(aliasSnap.resolve(sender))
 			}
 			if addressesMatch(sender, targetAuthor) ||
 				(resolvedSender != "" && resolvedTarget != "" && addressesMatch(resolvedSender, resolvedTarget)) {
-				seenMatchedAuth[m.MessageID] = true
-				matchedAuth = append(matchedAuth, m)
+				addAuth(m)
 			}
+		}
+		for _, m := range senderlessSelf {
+			addAuth(m)
 		}
 		if len(matchedAuth) > 1 {
 			return nil, signalTargetNearby, nil
 		}
 		if len(matchedAuth) == 1 {
 			return matchedAuth[0], signalTargetSent, nil
-		}
-		if senderlessSelf != nil {
-			return senderlessSelf, signalTargetSent, nil
 		}
 	}
 	// Load every row at exact targetTimestamp without truncation so crowded
@@ -4033,7 +4039,7 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 	}
 	resolvedTargetExact := ""
 	if targetAuthor != "" {
-		resolvedTargetExact = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(targetAuthor))
+		resolvedTargetExact = normalizeSignalAddress(aliasSnap.resolve(targetAuthor))
 	}
 	if explicitACI != "" {
 		for _, m := range exactCandidates {
@@ -4061,7 +4067,7 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 				sender := normalizeSignalAddress(m.SenderNumber)
 				resolvedSender := ""
 				if sender != "" {
-					resolvedSender = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(sender))
+					resolvedSender = normalizeSignalAddress(aliasSnap.resolve(sender))
 				}
 				if addressesMatch(sender, targetAuthor) ||
 					(resolvedSender != "" && resolvedTargetExact != "" && addressesMatch(resolvedSender, resolvedTargetExact)) {
@@ -4095,7 +4101,7 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 				sender := normalizeSignalAddress(m.SenderNumber)
 				resolvedSender := ""
 				if sender != "" {
-					resolvedSender = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(sender))
+					resolvedSender = normalizeSignalAddress(aliasSnap.resolve(sender))
 				}
 				if addressesMatch(sender, targetAuthor) ||
 					(resolvedSender != "" && resolvedTargetExact != "" && addressesMatch(resolvedSender, resolvedTargetExact)) {
@@ -4119,7 +4125,8 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 		editedCandidates = edited
 		// Collect all matching edited messages across direct sender matching,
 		// durable SignalMessageAuthorACI matching, and eligible senderless self
-		// rows before checking cardinality, propagating provenance DB errors.
+		// rows before checking cardinality, applying the same affirmative
+		// explicit-ACI predicate as exact-send lookup.
 		var unionMatches []*db.Message
 		seenMatch := map[string]bool{}
 		addMatch := func(m *db.Message) {
@@ -4129,48 +4136,61 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 			seenMatch[m.MessageID] = true
 			unionMatches = append(unionMatches, m)
 		}
-		if targetAuthor == "" {
-			if directTarget := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); directTarget != nil {
-				addMatch(directTarget)
-			}
-		} else {
-			resolvedTarget := normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(targetAuthor))
+		if explicitACI != "" {
 			for _, m := range edited {
 				if m == nil {
 					continue
 				}
-				if explicitACI != "" && !m.IsFromMe {
+				if !m.IsFromMe {
+					if m.ConversationID != conversationID || m.SourcePlatform != "signal" ||
+						strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
+						strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+						continue
+					}
 					storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID)
 					if aErr != nil {
 						return nil, signalTargetNearby, aErr
 					}
-					if storedACI != "" && !strings.EqualFold(storedACI, explicitACI) {
+					if storedACI != "" {
+						if strings.EqualFold(storedACI, explicitACI) {
+							addMatch(m)
+						}
 						continue
 					}
+					sender := normalizeSignalAddress(m.SenderNumber)
+					if sender != "" && !strings.HasPrefix(sender, "+") && strings.EqualFold(sender, explicitACI) {
+						addMatch(m)
+					}
+					continue
+				}
+				if targetAuthor != "" {
+					sender := normalizeSignalAddress(m.SenderNumber)
+					resolvedSender := ""
+					if sender != "" {
+						resolvedSender = normalizeSignalAddress(aliasSnap.resolve(sender))
+					}
+					if addressesMatch(sender, targetAuthor) ||
+						(resolvedSender != "" && resolvedTargetExact != "" && addressesMatch(resolvedSender, resolvedTargetExact)) {
+						addMatch(m)
+					}
+				}
+			}
+		} else if targetAuthor == "" {
+			if directTarget := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, aliasSnap.resolve); directTarget != nil {
+				addMatch(directTarget)
+			}
+		} else {
+			for _, m := range edited {
+				if m == nil {
+					continue
 				}
 				sender := normalizeSignalAddress(m.SenderNumber)
 				resolvedSender := ""
 				if sender != "" {
-					resolvedSender = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(sender))
+					resolvedSender = normalizeSignalAddress(aliasSnap.resolve(sender))
 				}
 				if addressesMatch(sender, targetAuthor) ||
-					(resolvedSender != "" && resolvedTarget != "" && addressesMatch(resolvedSender, resolvedTarget)) {
-					addMatch(m)
-				}
-			}
-		}
-		if explicitACI != "" {
-			for _, m := range edited {
-				if m == nil || m.ConversationID != conversationID || m.SourcePlatform != "signal" ||
-					strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
-					strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
-					continue
-				}
-				storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID)
-				if aErr != nil {
-					return nil, signalTargetNearby, aErr
-				}
-				if storedACI != "" && strings.EqualFold(storedACI, explicitACI) {
+					(resolvedSender != "" && resolvedTargetExact != "" && addressesMatch(resolvedSender, resolvedTargetExact)) {
 					addMatch(m)
 				}
 			}
@@ -5133,76 +5153,145 @@ func hasUnresolvedExactEditCandidate(authCandidates, exactCandidates, editedCand
 	return checkUnresolved(exactCandidates) || checkUnresolved(editedCandidates) || checkUnresolved(compositeCandidates)
 }
 
-// accountAliases returns account along with any unambiguous verified ACI/phone
-// aliases known to the bridge (from the contact cache or persisted
-// signal_account_aliases) in deterministic order.
-func (b *Bridge) accountAliases(account string) []string {
+type signalAliasSnapshot struct {
+	edges           map[string]map[string]string
+	ambiguousPhones map[string]bool
+}
+
+// newSignalAliasSnapshot builds one immutable in-memory snapshot of verified
+// Signal aliases and ambiguous phone numbers so candidate loops resolve
+// addresses in O(1) without rescanning SQLite alias tables per candidate.
+func (b *Bridge) newSignalAliasSnapshot() *signalAliasSnapshot {
+	snap := &signalAliasSnapshot{
+		edges:           map[string]map[string]string{},
+		ambiguousPhones: map[string]bool{},
+	}
+	if b == nil {
+		return snap
+	}
+	phoneACIs := map[string]map[string]struct{}{}
+	recordPhoneACI := func(phone, aci string) {
+		normPhone := normalizeSignalAddress(phone)
+		normACI := strings.ToLower(normalizeSignalAddress(aci))
+		if normPhone == "" || !strings.HasPrefix(normPhone, "+") || normACI == "" || strings.HasPrefix(normACI, "+") {
+			return
+		}
+		pKey := strings.ToLower(normPhone)
+		if phoneACIs[pKey] == nil {
+			phoneACIs[pKey] = map[string]struct{}{}
+		}
+		phoneACIs[pKey][normACI] = struct{}{}
+	}
+	addEdge := func(a, c string) {
+		aNorm, cNorm := normalizeSignalAddress(a), normalizeSignalAddress(c)
+		if aNorm == "" || cNorm == "" || addressesMatch(aNorm, cNorm) {
+			return
+		}
+		aKey, cKey := strings.ToLower(aNorm), strings.ToLower(cNorm)
+		if snap.edges[aKey] == nil {
+			snap.edges[aKey] = map[string]string{}
+		}
+		snap.edges[aKey][cKey] = cNorm
+		if snap.edges[cKey] == nil {
+			snap.edges[cKey] = map[string]string{}
+		}
+		snap.edges[cKey][aKey] = aNorm
+		if strings.HasPrefix(aNorm, "+") {
+			recordPhoneACI(aNorm, cNorm)
+		} else if strings.HasPrefix(cNorm, "+") {
+			recordPhoneACI(cNorm, aNorm)
+		}
+	}
+	b.mu.RLock()
+	for aci, phone := range b.contactByACI {
+		addEdge(aci, phone)
+	}
+	for phoneKey, acis := range b.observedPhoneACIs {
+		for aci := range acis {
+			recordPhoneACI(phoneKey, aci)
+		}
+	}
+	b.mu.RUnlock()
+	if b.store != nil {
+		if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
+			for _, p := range pairs {
+				addEdge(p[0], p[1])
+			}
+		}
+		if obsPairs, err := b.store.SignalObservedPhoneACIPairs(); err == nil {
+			for _, p := range obsPairs {
+				recordPhoneACI(p[0], p[1])
+			}
+		}
+	}
+	for pKey, acis := range phoneACIs {
+		if len(acis) > 1 {
+			snap.ambiguousPhones[pKey] = true
+		}
+	}
+	return snap
+}
+
+func (s *signalAliasSnapshot) aliases(account string) []string {
 	normAccount := normalizeSignalAddress(account)
 	if normAccount == "" {
 		return nil
 	}
-	seen := map[string]bool{strings.ToLower(normAccount): true}
 	aliases := []string{normAccount}
-	addAlias := func(v string) {
-		norm := normalizeSignalAddress(v)
-		if norm == "" || seen[strings.ToLower(norm)] {
-			return
-		}
-		seen[strings.ToLower(norm)] = true
-		aliases = append(aliases, norm)
+	if s == nil {
+		return aliases
 	}
-	if b != nil {
-		// Combine live contactByACI and persisted signal_account_aliases under
-		// a single bidirectional 1:1 uniqueness check so ambiguous phone <-> ACI
-		// mappings never conflate distinct accounts.
-		edges := map[string]map[string]string{}
-		addEdge := func(a, c string) {
-			aNorm, cNorm := normalizeSignalAddress(a), normalizeSignalAddress(c)
-			if aNorm == "" || cNorm == "" || addressesMatch(aNorm, cNorm) {
-				return
-			}
-			aKey, cKey := strings.ToLower(aNorm), strings.ToLower(cNorm)
-			if edges[aKey] == nil {
-				edges[aKey] = map[string]string{}
-			}
-			edges[aKey][cKey] = cNorm
-			if edges[cKey] == nil {
-				edges[cKey] = map[string]string{}
-			}
-			edges[cKey][aKey] = aNorm
+	key := strings.ToLower(normAccount)
+	if peers := s.edges[key]; len(peers) == 1 {
+		var peerKey, peerVal string
+		for k, v := range peers {
+			peerKey, peerVal = k, v
 		}
-		b.mu.RLock()
-		for aci, phone := range b.contactByACI {
-			addEdge(aci, phone)
-		}
-		b.mu.RUnlock()
-		if b.store != nil {
-			if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
-				for _, p := range pairs {
-					addEdge(p[0], p[1])
-				}
+		if len(s.edges[peerKey]) == 1 {
+			phoneToCheck := ""
+			if strings.HasPrefix(normAccount, "+") {
+				phoneToCheck = normAccount
+			} else if strings.HasPrefix(peerVal, "+") {
+				phoneToCheck = peerVal
 			}
-		}
-		key := strings.ToLower(normAccount)
-		if peers := edges[key]; len(peers) == 1 {
-			var peerKey, peerVal string
-			for k, v := range peers {
-				peerKey, peerVal = k, v
-			}
-			if len(edges[peerKey]) == 1 {
-				phoneToCheck := ""
-				if strings.HasPrefix(normAccount, "+") {
-					phoneToCheck = normAccount
-				} else if strings.HasPrefix(peerVal, "+") {
-					phoneToCheck = peerVal
-				}
-				if phoneToCheck == "" || !b.isAmbiguousPhoneNumber(phoneToCheck) {
-					addAlias(peerVal)
+			if phoneToCheck == "" || !s.ambiguousPhones[strings.ToLower(phoneToCheck)] {
+				if !strings.EqualFold(peerVal, normAccount) {
+					aliases = append(aliases, peerVal)
 				}
 			}
 		}
 	}
 	return aliases
+}
+
+func (s *signalAliasSnapshot) resolve(addr string) string {
+	norm := normalizeSignalAddress(addr)
+	if norm == "" {
+		return ""
+	}
+	aliases := s.aliases(norm)
+	for _, a := range aliases {
+		if strings.HasPrefix(a, "+") {
+			return a
+		}
+	}
+	if len(aliases) > 1 {
+		best := aliases[0]
+		for _, a := range aliases[1:] {
+			if strings.ToLower(a) < strings.ToLower(best) {
+				best = a
+			}
+		}
+		return best
+	}
+	return norm
+}
+
+// accountAliases returns account along with any unambiguous verified ACI/phone
+// aliases known to the bridge (from the contact cache or persisted
+// signal_account_aliases) in deterministic order.
+func (b *Bridge) accountAliases(account string) []string {
+	return b.newSignalAliasSnapshot().aliases(account)
 }
 
 // resolveContactOrPersistedAddressAtCapture resolves addr using the contact

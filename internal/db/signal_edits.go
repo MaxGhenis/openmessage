@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // A Signal edit names the message it changes by a time: when the message was
@@ -836,43 +838,54 @@ type SignalDesktopUpsertResult struct {
 	Skipped        bool
 }
 
-func placeholderAuthorACICompatibleTx(tx *sql.Tx, placeholderID string, target *Message, targetAuthorACI string) (bool, error) {
+func placeholderAuthorACICompatibleTx(tx *sql.Tx, placeholderID string, target *Message, targetAuthorACI string) (compatible bool, aciMatched bool, err error) {
 	if tx == nil || strings.TrimSpace(placeholderID) == "" || target == nil {
-		return true, nil
+		return true, false, nil
 	}
 	var phACI string
-	err := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, placeholderID).Scan(&phACI)
+	err = tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, placeholderID).Scan(&phACI)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+		return true, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	phACI = strings.ToLower(strings.TrimSpace(phACI))
 	if phACI == "" {
-		return true, nil
+		return true, false, nil
 	}
 	if target.IsFromMe {
-		return false, nil
+		return false, false, nil
 	}
-	effectiveTargetACI := strings.ToLower(strings.TrimSpace(targetAuthorACI))
-	if effectiveTargetACI == "" || strings.HasPrefix(effectiveTargetACI, "+") {
+	normSuppliedACI := strings.ToLower(strings.TrimSpace(targetAuthorACI))
+	if strings.HasPrefix(normSuppliedACI, "+") {
+		normSuppliedACI = ""
+	}
+	var existingTargetACI string
+	if eErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, target.MessageID).Scan(&existingTargetACI); eErr == nil {
+		existingTargetACI = strings.ToLower(strings.TrimSpace(existingTargetACI))
+	} else if !errors.Is(eErr, sql.ErrNoRows) {
+		return false, false, eErr
+	}
+	if existingTargetACI != "" && normSuppliedACI != "" && !strings.EqualFold(existingTargetACI, normSuppliedACI) {
+		return false, false, nil
+	}
+	effectiveTargetACI := existingTargetACI
+	if effectiveTargetACI == "" {
+		effectiveTargetACI = normSuppliedACI
+	}
+	if effectiveTargetACI == "" {
 		if sender := strings.ToLower(strings.TrimSpace(target.SenderNumber)); sender != "" && !strings.HasPrefix(sender, "+") {
 			effectiveTargetACI = sender
 		}
 	}
 	if effectiveTargetACI == "" || strings.HasPrefix(effectiveTargetACI, "+") {
-		var existingACI string
-		if eErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, target.MessageID).Scan(&existingACI); eErr == nil {
-			effectiveTargetACI = strings.ToLower(strings.TrimSpace(existingACI))
-		} else if !errors.Is(eErr, sql.ErrNoRows) {
-			return false, eErr
-		}
+		return false, false, nil
 	}
-	if effectiveTargetACI == "" || strings.HasPrefix(effectiveTargetACI, "+") {
-		return false, nil
+	if strings.EqualFold(phACI, effectiveTargetACI) {
+		return true, true, nil
 	}
-	return strings.EqualFold(phACI, effectiveTargetACI), nil
+	return false, false, nil
 }
 
 func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string, copyReplyTo bool, existingEditTimes string, incomingEditTS int64, targetAuthorACI string) (merged bool, applied bool, phEditTimes string, phReactionServerTS int64, phReactions string, err error) {
@@ -901,7 +914,7 @@ func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string
 	if ph.SourcePlatform != "signal" || !strings.HasPrefix(ph.MessageID, "signal:missing-edit:") || ph.ConversationID != target.ConversationID {
 		return false, false, "", 0, "", nil
 	}
-	aciOK, aciErr := placeholderAuthorACICompatibleTx(tx, placeholderID, target, targetAuthorACI)
+	aciOK, _, aciErr := placeholderAuthorACICompatibleTx(tx, placeholderID, target, targetAuthorACI)
 	if aciErr != nil {
 		return false, false, "", 0, "", aciErr
 	}
@@ -1176,8 +1189,9 @@ func (s *Store) RecordSignalMessageAuthorACI(messageID, conversationID string, t
 }
 
 // ExclusiveSignalAuthorACIInConversation returns the sole durable author ACI
-// recorded in conversationID when at least one message in conversationID
-// carries an author ACI and every such record agrees on the same ACI.
+// recorded on genuine incoming Signal messages in conversationID when at least
+// one such message carries an author ACI and every such record agrees on the
+// same ACI. Missing-edit placeholders and received-only rows are excluded.
 func (s *Store) ExclusiveSignalAuthorACIInConversation(conversationID string) (string, bool, error) {
 	if s == nil || s.db == nil {
 		return "", false, nil
@@ -1187,11 +1201,18 @@ func (s *Store) ExclusiveSignalAuthorACIInConversation(conversationID string) (s
 		return "", false, nil
 	}
 	rows, err := s.db.Query(`
-		SELECT DISTINCT lower(author_aci)
-		FROM signal_message_author_acis
-		WHERE conversation_id = ?
+		SELECT DISTINCT lower(a.author_aci)
+		FROM signal_message_author_acis AS a
+		CROSS JOIN messages AS m
+			ON m.message_id = a.message_id
+		WHERE a.conversation_id = ?
+			AND +m.conversation_id = ?
+			AND m.source_platform = 'signal'
+			AND m.is_from_me = 0
+			AND m.message_id NOT LIKE 'signal:missing-edit:%'
+			AND trim(m.source_id) NOT LIKE 'received:%'
 		LIMIT 2`,
-		conversationID,
+		conversationID, conversationID,
 	)
 	if err != nil {
 		return "", false, err
@@ -1238,27 +1259,18 @@ func (s *Store) SignalMessageAuthorACI(messageID string) (string, error) {
 }
 
 // HasExclusiveSignalAuthorACIInConversation reports whether conversationID
-// already holds at least one durable author-ACI record for authorACI and ZERO
-// records for any other author ACI.
+// already holds at least one durable author-ACI record on a genuine incoming
+// Signal message for authorACI and ZERO records for any other author ACI.
 func (s *Store) HasExclusiveSignalAuthorACIInConversation(conversationID, authorACI string) (bool, error) {
-	if s == nil || s.db == nil {
-		return false, nil
-	}
-	conversationID = strings.TrimSpace(conversationID)
 	authorACI = strings.ToLower(strings.TrimSpace(authorACI))
-	if conversationID == "" || authorACI == "" || strings.HasPrefix(authorACI, "+") {
+	if authorACI == "" || strings.HasPrefix(authorACI, "+") {
 		return false, nil
 	}
-	var hasSelf, hasOther bool
-	if err := s.db.QueryRow(`
-		SELECT
-			EXISTS(SELECT 1 FROM signal_message_author_acis WHERE conversation_id = ? AND author_aci = ? AND message_id NOT LIKE 'signal:missing-edit:%'),
-			EXISTS(SELECT 1 FROM signal_message_author_acis WHERE conversation_id = ? AND author_aci <> ? AND message_id NOT LIKE 'signal:missing-edit:%')`,
-		conversationID, authorACI, conversationID, authorACI,
-	).Scan(&hasSelf, &hasOther); err != nil {
+	sole, ok, err := s.ExclusiveSignalAuthorACIInConversation(conversationID)
+	if err != nil {
 		return false, err
 	}
-	return hasSelf && !hasOther, nil
+	return ok && strings.EqualFold(sole, authorACI), nil
 }
 
 func recordSignalMessageAuthorACITx(tx *sql.Tx, m *Message, authorACI string) error {
@@ -1272,12 +1284,8 @@ func recordSignalMessageAuthorACITx(tx *sql.Tx, m *Message, authorACI string) er
 		return nil
 	}
 	_, err := tx.Exec(`
-		INSERT INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(message_id) DO UPDATE SET
-			conversation_id = excluded.conversation_id,
-			timestamp_ms = excluded.timestamp_ms,
-			author_aci = excluded.author_aci`,
+		INSERT OR IGNORE INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
+		VALUES (?, ?, ?, ?)`,
 		id, m.ConversationID, m.TimestampMS, authorACI,
 	)
 	return err
@@ -1476,7 +1484,7 @@ func findMatchingMissingEditPlaceholderTx(
 		if cand.id == target.MessageID || cand.isFromMe != target.IsFromMe {
 			continue
 		}
-		aciOK, aciErr := placeholderAuthorACICompatibleTx(tx, cand.id, target, targetAuthorACI)
+		aciOK, aciMatched, aciErr := placeholderAuthorACICompatibleTx(tx, cand.id, target, targetAuthorACI)
 		if aciErr != nil {
 			return "", aciErr
 		}
@@ -1484,7 +1492,7 @@ func findMatchingMissingEditPlaceholderTx(
 			continue
 		}
 		candSender := strings.TrimSpace(cand.sender)
-		if candSender != "" {
+		if !aciMatched && candSender != "" {
 			if requirePositiveOwner {
 				if ownerSender == "" || !signalSenderMatchesAliases(candSender, ownerSender, allowedAliases) {
 					continue
@@ -1551,6 +1559,23 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 			}
 		}
 	}
+	if !copyMsg.IsFromMe && copyMsg.TimestampMS > 0 {
+		if normACI := strings.ToLower(strings.TrimSpace(authorACI)); normACI != "" && !strings.HasPrefix(normACI, "+") {
+			var existingACI string
+			if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, copyMsg.MessageID).Scan(&existingACI); aErr == nil {
+				if existingACI = strings.ToLower(strings.TrimSpace(existingACI)); existingACI != "" && !strings.EqualFold(existingACI, normACI) {
+					// Another ACI already owns this phone-keyed slot: store this
+					// incoming message under its own ACI-specific ID so neither
+					// author's content nor author provenance is overwritten.
+					aciSourceID := v2keys.SignalIncomingSourceID(copyMsg.ConversationID, normACI, copyMsg.TimestampMS)
+					copyMsg.SourceID = aciSourceID
+					copyMsg.MessageID = "signal:" + aciSourceID
+				}
+			} else if !errors.Is(aErr, sql.ErrNoRows) {
+				return aErr
+			}
+		}
+	}
 	if _, err := s.relocateReceivedIncomingTx(tx, &copyMsg); err != nil {
 		return err
 	}
@@ -1575,13 +1600,14 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 			return deErr
 		}
 	}
-	if strings.TrimSpace(placeholderID) == "" {
-		discoveredPH, dErr := findMatchingMissingEditPlaceholderTx(tx, &copyMsg, copyMsg.SenderNumber, allowedAliases, false, authorACI)
-		if dErr != nil {
-			return dErr
-		}
-		placeholderID = discoveredPH
+	// Always resolve the complete eligible placeholder set inside the
+	// transaction so a concurrent second placeholder cannot be bypassed by a
+	// stale caller preselection hint.
+	discoveredPH, dErr := findMatchingMissingEditPlaceholderTx(tx, &copyMsg, copyMsg.SenderNumber, allowedAliases, false, authorACI)
+	if dErr != nil {
+		return dErr
 	}
+	placeholderID = discoveredPH
 	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, copyReplyTo, exEditTimes, exDesktopEditTS, authorACI)
 	if err != nil {
 		return err
@@ -1786,6 +1812,32 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 			Skipped:        true,
 		}, nil
 	}
+	if existedInTx && !copyMsg.IsFromMe && copyMsg.TimestampMS > 0 {
+		if normACI := strings.ToLower(strings.TrimSpace(authorACI)); normACI != "" && !strings.HasPrefix(normACI, "+") {
+			var existingACI string
+			if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, copyMsg.MessageID).Scan(&existingACI); aErr == nil {
+				if existingACI = strings.ToLower(strings.TrimSpace(existingACI)); existingACI != "" && !strings.EqualFold(existingACI, normACI) {
+					aciSourceID := v2keys.SignalIncomingSourceID(copyMsg.ConversationID, normACI, copyMsg.TimestampMS)
+					copyMsg.SourceID = aciSourceID
+					copyMsg.MessageID = "signal:" + aciSourceID
+					existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
+					if err != nil {
+						return SignalDesktopUpsertResult{}, err
+					}
+					if existedInTx && (exConversationID != copyMsg.ConversationID ||
+						exSourcePlatform != copyMsg.SourcePlatform || exIsFromMe) {
+						return SignalDesktopUpsertResult{
+							FinalMessageID: copyMsg.MessageID,
+							FinalSourceID:  copyMsg.SourceID,
+							Skipped:        true,
+						}, nil
+					}
+				}
+			} else if !errors.Is(aErr, sql.ErrNoRows) {
+				return SignalDesktopUpsertResult{}, aErr
+			}
+		}
+	}
 	outgoingReceivedCollision := isGenuine && existedInTx && copyMsg.IsFromMe && exIsFromMe &&
 		exConversationID == copyMsg.ConversationID && exSourcePlatform == copyMsg.SourcePlatform &&
 		strings.HasPrefix(strings.TrimSpace(exSourceID), "received:")
@@ -1824,12 +1876,14 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 			}, nil
 		}
 	}
-	if strings.TrimSpace(placeholderID) == "" && isGenuine {
+	if isGenuine {
 		discoveredPH, dErr := findMatchingMissingEditPlaceholderTx(tx, &copyMsg, importSender, allowedSenderAliases, true, authorACI)
 		if dErr != nil {
 			return SignalDesktopUpsertResult{}, dErr
 		}
 		placeholderID = discoveredPH
+	} else {
+		placeholderID = ""
 	}
 	var exDesktopEditTS int64
 	if existedInTx && !exEdited {
@@ -2338,7 +2392,13 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	m.MessageID = copyMsg.MessageID
+	m.SourceID = copyMsg.SourceID
+	m.Body = copyMsg.Body
+	return nil
 }
 
 // AddSignalEditTime remembers that a stored message was edited at editedMS.

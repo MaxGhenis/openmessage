@@ -2979,4 +2979,28 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	if gotAfterRace, err := store.GetMessageByID(live1ID); err != nil || gotAfterRace == nil || gotAfterRace.Body != "first live edited" {
 		t.Fatalf("reassigned row was mutated by stale A edit: (%+v, %v)", gotAfterRace, err)
 	}
+
+	// Missing-edit placeholder ACI provenance alone must NEVER authorize
+	// ExclusiveSignalAuthorACIInConversation or HasExclusiveSignalAuthorACIInConversation.
+	const phOnlyConv = "signal:+15550008888"
+	if existingID, err := store.UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(&Message{
+		MessageID:      "signal:missing-edit:ph-only-1",
+		ConversationID: phOnlyConv,
+		SenderNumber:   "+15550008888",
+		Body:           "missing edit only",
+		TimestampMS:    1_700_000_099_000,
+		Status:         "received",
+		IsFromMe:       false,
+		Edited:         true,
+		SourcePlatform: "signal",
+		SourceID:       "missing-edit:ph-only-1",
+	}, 1_700_000_099_500, true, nil, aciA, nil); err != nil || existingID != "" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth = (%q, %v), want (\"\", nil)", existingID, err)
+	}
+	if sole, ok, err := store.ExclusiveSignalAuthorACIInConversation(phOnlyConv); err != nil || ok || sole != "" {
+		t.Fatalf("ExclusiveSignalAuthorACIInConversation(placeholder-only) = (%q, %v, %v), want (\"\", false, nil)", sole, ok, err)
+	}
+	if hasExcl, err := store.HasExclusiveSignalAuthorACIInConversation(phOnlyConv, aciA); err != nil || hasExcl {
+		t.Fatalf("HasExclusiveSignalAuthorACIInConversation(placeholder-only) = (%v, %v), want (false, nil)", hasExcl, err)
+	}
 }
