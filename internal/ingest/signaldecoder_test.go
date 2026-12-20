@@ -1612,6 +1612,62 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	assertSingleActiveReaction(t, harness.reactions, incV2Msg.MessageID, "👏", "+16505550100", false)
 
+	// Direct-message provenance guard: when (P, A) was projected into signal:P
+	// (ResolvedSource=P) and (P, B) at the same timestamp was projected into
+	// signal:B (ResolvedSource=B), a B-targeted reaction in signal:P must NOT
+	// use B's ACI-resolved inbox envelope to match A's message in signal:P.
+	const dmProvTS = int64(1_700_000_015_495)
+	const dmProvConvP = "signal-dm-prov-p"
+	const dmProvRemoteP = "signal:" + upgPhone
+	const dmProvConvB = "signal-dm-prov-b"
+	const dmProvRemoteB = "signal:" + upgACIB
+	seedSignalConversation(t, harness.store, dmProvConvP, dmProvRemoteP)
+	seedSignalConversation(t, harness.store, dmProvConvB, dmProvRemoteB)
+	dmProvLineA := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015495,"dataMessage":{"timestamp":1700000015495,"message":"dm from A under phone"}}}`)
+	recDMProvA, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, dmProvLineA, upgPhone, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(dmProvLineA): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMProvA); err != nil {
+		t.Fatalf("AppendIngress(dmProvLineA): %v", err)
+	}
+	dmProvLineB := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"dddddddd-1111-2222-3333-444444444444","timestamp":1700000015495,"dataMessage":{"timestamp":1700000015495,"message":"dm from B under ACI"}}}`)
+	recDMProvB, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, dmProvLineB, upgACIB, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(dmProvLineB): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMProvB); err != nil {
+		t.Fatalf("AppendIngress(dmProvLineB): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmProv A & B): %v", err)
+	}
+	dmProvMsgA, err := harness.messages.GetMessageByRemote(
+		context.Background(),
+		signalDecoderAccountID,
+		dmProvConvP,
+		v2keys.SignalIncomingSourceID(dmProvRemoteP, upgPhone, dmProvTS),
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(dmProvMsgA): %v", err)
+	}
+	beforeDMProvOrphans := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
+	dmProvReactBInP := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","timestamp":1700000015496,"dataMessage":{"timestamp":1700000015496,"reaction":{"emoji":"🚫","target":{"timestamp":1700000015495,"authorNumber":"+15559997777","authorUuid":"dddddddd-1111-2222-3333-444444444444"}}}}}`)
+	recDMProvReactB, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 1, signalSelf, dmProvReactBInP, upgPhone, "", upgACIB, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithMetadata(dmProvReactBInP): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMProvReactB); err != nil {
+		t.Fatalf("AppendIngress(dmProvReactBInP): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmProvReactBInP): %v", err)
+	}
+	if got := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned; got != beforeDMProvOrphans+1 {
+		t.Fatalf("direct-message B-targeted reaction in signal:P did not orphan: got %d, want %d", got, beforeDMProvOrphans+1)
+	}
+	assertNoActiveReactions(t, harness.reactions, dmProvMsgA.MessageID)
+
 	// Stale outgoing sync from displaced account A must NOT overwrite a
 	// senderless outgoing outbox row owned by currently connected account B.
 	const senderlessOutTS = int64(1_700_000_015_490)
@@ -1926,6 +1982,41 @@ func TestSignalStartupRecoveryDoesNotPromoteStaleAccountOverSenderlessRow(t *tes
 	}); err != nil {
 		t.Fatalf("AppendInbox(startup-unprocessed-stale-a): %v", err)
 	}
+	// Also seed a pre-startup unprocessed stale A reaction targeting a second
+	// senderless outgoing B row (targetTS+500) where A has NO transcript yet:
+	// the stale A reaction must orphan instead of attaching to B's senderless
+	// outgoing row.
+	const staleReactTargetTS = targetTS + 500
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "startup-b-senderless-react-target",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: strconv.FormatInt(staleReactTargetTS, 10),
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "From B no A transcript",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    staleReactTargetTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(startup-b-senderless-react-target): %v", err)
+	}
+	staleAReactLine := []byte(`{"account":"+15551110000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000030600,"dataMessage":{"timestamp":1700000030600,"reaction":{"emoji":"🔥","target":{"timestamp":1700000030500,"authorNumber":"+15551110000"}}}}}`)
+	recStaleAReact, _, err := BuildSignalIngress(signalDecoderAccountID, 1, acctA, staleAReactLine, "", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(staleAReactLine): %v", err)
+	}
+	if _, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      "startup-unprocessed-stale-a-react",
+		AccountID:    signalDecoderAccountID,
+		Generation:   1,
+		DedupeKey:    recStaleAReact.DedupeKey,
+		Codec:        SignalJSONRPCCodec,
+		CodecVersion: int64(SignalJSONRPCCodecVersion),
+		Payload:      recStaleAReact.Payload,
+	}); err != nil {
+		t.Fatalf("AppendInbox(startup-unprocessed-stale-a-react): %v", err)
+	}
 	// Also seed a newer already-processed Signal frame (generation 2) AND an
 	// older pending same-account B transcript (generation 1) at targetTS+1000
 	// targeting B's own senderless numeric outbox row: same-account startup
@@ -2013,6 +2104,7 @@ func TestSignalStartupRecoveryDoesNotPromoteStaleAccountOverSenderlessRow(t *tes
 	if dupB, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, dupBFB); err == nil {
 		t.Fatalf("same-account B startup recovery created duplicate composite fallback %q: %+v", dupBFB, dupB)
 	}
+	assertNoActiveReactions(t, harness.reactions, "startup-b-senderless-react-target")
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

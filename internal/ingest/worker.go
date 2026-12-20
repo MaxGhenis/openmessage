@@ -254,13 +254,35 @@ func (w *Worker) Run(ctx context.Context) error {
 	// Snapshot any unprocessed Signal inbox rows already persisted before this
 	// worker started so startup recovery never lets a pre-existing stale frame
 	// self-promote over an established active Signal account before the live
-	// Signal adapter connects. Fail closed if the snapshot query fails so
-	// unmarked startup frames cannot drain past the guard.
-	if err := w.captureStartupSignalRecoveryIDs(ctx); err != nil {
+	// Signal adapter connects. Retry with cancellation-aware backoff until the
+	// snapshot succeeds so transient DB locks never permanently stop ingestion
+	// while still preserving the snapshot-before-drain invariant.
+	startupBackoff := 100 * time.Millisecond
+	for {
+		err := w.captureStartupSignalRecoveryIDs(ctx)
+		if err == nil {
+			break
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		return fmt.Errorf("ingest worker startup recovery snapshot: %w", err)
+		w.logger.Warn().
+			Err(err).
+			Dur("retry_in", startupBackoff).
+			Msg("Failed to snapshot unprocessed Signal inbox at startup; retrying before draining")
+		timer := time.NewTimer(startupBackoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		if startupBackoff < 2*time.Second {
+			startupBackoff *= 2
+			if startupBackoff > 2*time.Second {
+				startupBackoff = 2 * time.Second
+			}
+		}
 	}
 	w.drain(ctx)
 	for {
@@ -2177,8 +2199,32 @@ func (w *Worker) resolveReactionTarget(
 		}
 		// When signaldecoder preserved a non-self E.164 targetAuthor, it already
 		// proved targetAuthor != capturedAccount; never let a stale IsSelf flag
-		// match a senderless outgoing row.
-		allowSenderless := !requireKnownOwner || (targetAuthorIsSelf && !strings.HasPrefix(strings.TrimSpace(targetAuthor), "+"))
+		// match a senderless outgoing row. Also enforce the same active-account
+		// ownership guard as signalOutgoingRemoteID so a stale/recovered
+		// reaction from a displaced account cannot target the active account's
+		// senderless outgoing row before the displaced transcript arrives.
+		trimmedTargetAuthor := strings.TrimSpace(targetAuthor)
+		allowSenderless := false
+		if trimmedTargetAuthor == "" {
+			allowSenderless = !requireKnownOwner
+		} else if !w.isDisplacedByPinnedSignalAccount(accountID, trimmedTargetAuthor) {
+			if targetAuthorIsSelf {
+				allowSenderless = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+			} else if !requireKnownOwner {
+				allowSenderless = true
+				if !w.canReconcileSignalSelf(accountID, trimmedTargetAuthor, 0) {
+					allowSenderless = false
+				} else if w.store != nil {
+					selfIdents, sErr := w.store.ListSelfIdentities(accountID)
+					if sErr != nil {
+						return sqlite.Message{}, false, sErr
+					}
+					if len(selfIdents) > 0 {
+						allowSenderless = false
+					}
+				}
+			}
+		}
 		for _, candidateAuthor := range authorCandidates {
 			spellings := []string{candidateAuthor}
 			if lower := strings.ToLower(candidateAuthor); lower != candidateAuthor {

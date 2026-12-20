@@ -480,7 +480,8 @@ func storedSignalIncomingPayloadMatches(
 		return false
 	}
 	var frame struct {
-		Line json.RawMessage `json:"line"`
+		Line           json.RawMessage `json:"line"`
+		ResolvedSource string          `json:"resolved_source"`
 	}
 	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
 		return false
@@ -533,6 +534,17 @@ func storedSignalIncomingPayloadMatches(
 	if storedACI == "" || !strings.EqualFold(storedACI, strings.TrimSpace(targetACI)) {
 		return false
 	}
+	// Verify the effective decoded source of the durable frame matches the
+	// phone-keyed candidate message so an envelope resolved to an explicit ACI
+	// (projected into signal:<aci> or under an ACI hash) can never prove
+	// ownership of a phone-keyed row.
+	effectiveSource := strings.TrimSpace(frame.ResolvedSource)
+	if effectiveSource == "" {
+		effectiveSource = strings.TrimSpace(env.SourceNumber)
+	}
+	if effectiveSource == "" || !strings.EqualFold(effectiveSource, strings.TrimSpace(expectedPhone)) {
+		return false
+	}
 	storedGroupID := ""
 	if env.DataMessage.GroupInfo != nil {
 		storedGroupID = strings.TrimSpace(env.DataMessage.GroupInfo.GroupID)
@@ -544,8 +556,7 @@ func storedSignalIncomingPayloadMatches(
 		return false
 	}
 	wantDirectPeer := strings.TrimPrefix(strings.TrimSpace(remoteConversationID), "signal:")
-	storedPhone := strings.TrimSpace(env.SourceNumber)
-	return storedPhone != "" && strings.EqualFold(storedPhone, strings.TrimSpace(expectedPhone)) && strings.EqualFold(storedPhone, wantDirectPeer)
+	return strings.EqualFold(effectiveSource, wantDirectPeer)
 }
 
 // Unprocessed returns durable frames in receipt order. Multiple workers may
