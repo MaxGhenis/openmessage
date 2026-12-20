@@ -207,7 +207,7 @@ func (a *App) WhatsAppAvatar(conversationID string) ([]byte, string, error) {
 func (a *App) SendWhatsAppReadReceiptWithClient(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, err)
 		}
 	}
 	bridge := a.GetWhatsApp()

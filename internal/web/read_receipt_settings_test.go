@@ -624,3 +624,66 @@ func TestWhatsAppPostDispatchCancelDoesNotRestoreTracker(t *testing.T) {
 		t.Fatalf("after post-dispatch cancel: code=%d waCalls=%d, want 200 and 1 call (not restored)", rec.Code, waCalls)
 	}
 }
+
+func TestPreDispatchCancelRestoresTracker(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	settings, err := OpenReadReceiptSettingsStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = settings.Close() }()
+	if _, err := settings.SetGlobalDefault(true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker := NewReadReceiptTracker()
+	waClient := &testReceiptClient{name: "wa"}
+	const waConv = "whatsapp:15551119999@s.whatsapp.net"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: waConv, SourcePlatform: "whatsapp", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var waCalls int
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		ReadReceiptSettings: settings,
+		ReadReceiptTracker:  tracker,
+		IsConnected:         func() bool { return true },
+		SendWhatsAppReadReceipt: func(ctx context.Context, _ any, _ string, _ []string, _ string, _ time.Time) error {
+			waCalls++
+			if waCalls == 1 {
+				// Simulate App.SendWhatsAppReadReceiptWithClient pre-entry ctx.Err() check.
+				return fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, context.Canceled)
+			}
+			return nil
+		},
+	})
+
+	tracker.Add(bridge.ReadReceiptCandidate{
+		Platform: "whatsapp", RemoteConversationID: waConv, RemoteMessageID: "m-pre-cancel",
+		SenderID: "+15551119999", TimestampMS: 1001, Client: waClient,
+	})
+
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": waConv,
+		"messages":        []map[string]any{{"message_id": "id1", "source_id": "m-pre-cancel", "timestamp_ms": 1001}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/read-receipts code = %d, want 200", rec.Code)
+	}
+
+	// Because nothing went out, the receipt must be restored and sent on retry.
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": waConv,
+		"messages":        []map[string]any{{"message_id": "id1", "source_id": "m-pre-cancel", "timestamp_ms": 1001}},
+	})
+	if rec.Code != http.StatusOK || waCalls != 2 {
+		t.Fatalf("after pre-dispatch cancel: code=%d waCalls=%d, want 200 and 2 calls (restored)", rec.Code, waCalls)
+	}
+}
