@@ -72,13 +72,17 @@ func ReactionTargetArgsForConversation(conversationID string, target ReactionTar
 }
 
 func resolveReactionTarget(conversationID string, target ReactionTarget, account string) (string, int64, error) {
+	return resolveReactionTargetForAliases(conversationID, target, account, []string{account})
+}
+
+func resolveReactionTargetForAliases(conversationID string, target ReactionTarget, account string, aliases []string) (string, int64, error) {
 	author := normalizeSignalAddress(target.AuthorID)
 	var timestampMS int64
 	if target.Outgoing {
 		author = normalizeSignalAddress(account)
 		if ts, ok := signalTimestampID(target.RemoteID); ok {
 			timestampMS = ts
-		} else if ts, ok := signalEditableTimestampForAccount(conversationID, account, target.RemoteID); ok {
+		} else if ts, ok := signalEditableTimestampForAliases(conversationID, aliases, target.RemoteID); ok {
 			timestampMS = ts
 		}
 	} else if v2keys.IsSignalIncomingSourceID(strings.TrimSpace(target.RemoteID)) && !target.SentAt.IsZero() {

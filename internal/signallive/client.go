@@ -1271,7 +1271,7 @@ func (b *Bridge) sendEditRequestForAccount(account, conversationID, targetRemote
 	if newBody == "" {
 		return 0, errors.New("signal message body is required")
 	}
-	targetTS, ok := signalEditableTimestampForAccount(conversationID, account, targetRemoteID)
+	targetTS, ok := b.signalEditableTimestampForAccount(conversationID, account, targetRemoteID)
 	if !ok {
 		return 0, ErrEditNotEditable
 	}
@@ -1338,7 +1338,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 					msgSuffix := strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:")
 					if msgSuffix == composite {
 						if account != "" {
-							_, ok = signalEditableTimestampForAccount(target.ConversationID, account, composite)
+							_, ok = b.signalEditableTimestampForAccount(target.ConversationID, account, composite)
 						} else {
 							_, _, ok = signalFallbackTimestamp(composite)
 						}
@@ -1657,7 +1657,7 @@ func (b *Bridge) SendReactionRequest(
 	if err != nil {
 		return err
 	}
-	targetAuthor, targetTimestamp, err := resolveReactionTarget(conversationID, target, account)
+	targetAuthor, targetTimestamp, err := resolveReactionTargetForAliases(conversationID, target, account, b.accountAliases(account))
 	if err != nil {
 		return err
 	}
@@ -3553,7 +3553,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			exactCandidates = append(exactCandidates, m)
 		}
 	}
-	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp); target != nil {
+	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactAddress); target != nil {
 		return target, signalTargetSent, nil
 	}
 	if useEditTimes && targetAuthor != "" {
@@ -3561,7 +3561,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		if err != nil {
 			return nil, signalTargetNearby, err
 		}
-		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp); target != nil {
+		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactAddress); target != nil {
 			return target, signalTargetEdited, nil
 		}
 	}
@@ -3570,7 +3570,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, signalTargetNearby, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), signalTargetNearby, nil
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, b.resolveContactAddress), signalTargetNearby, nil
 }
 
 // signalMessageSentAtConflicts reports whether m cannot have been sent at
@@ -3591,9 +3591,13 @@ func signalMessageSentAtConflicts(m *db.Message, targetTimestamp int64) bool {
 	return false
 }
 
-func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {
+func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64, resolve func(string) string) *db.Message {
 	if len(messages) == 0 {
 		return nil
+	}
+	resolvedTarget := targetAuthor
+	if resolve != nil && targetAuthor != "" {
+		resolvedTarget = normalizeSignalAddress(resolve(targetAuthor))
 	}
 	var best *db.Message
 	bestDelta := int64(-1)
@@ -3602,7 +3606,13 @@ func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targ
 		if message == nil {
 			continue
 		}
-		authorMatch := targetAuthor != "" && addressesMatch(normalizeSignalAddress(message.SenderNumber), targetAuthor)
+		sender := normalizeSignalAddress(message.SenderNumber)
+		resolvedSender := sender
+		if resolve != nil && sender != "" {
+			resolvedSender = normalizeSignalAddress(resolve(sender))
+		}
+		authorMatch := targetAuthor != "" && (addressesMatch(sender, targetAuthor) ||
+			(resolvedSender != "" && resolvedTarget != "" && addressesMatch(resolvedSender, resolvedTarget)))
 		if targetAuthor != "" && !authorMatch {
 			continue
 		}
@@ -4305,25 +4315,74 @@ func signalFallbackTimestamp(raw string) (int64, string, bool) {
 	return ts, suffix, true
 }
 
-// signalEditableTimestampForAccount validates a numeric timestamp or verifies
+// accountAliases returns account along with any verified ACI/phone aliases
+// currently known to the bridge (deterministic order).
+func (b *Bridge) accountAliases(account string) []string {
+	normAccount := normalizeSignalAddress(account)
+	if normAccount == "" {
+		return nil
+	}
+	seen := map[string]bool{strings.ToLower(normAccount): true}
+	aliases := []string{normAccount}
+	if b != nil {
+		if resolved := normalizeSignalAddress(b.resolveContactAddress(normAccount)); resolved != "" {
+			if !seen[strings.ToLower(resolved)] {
+				seen[strings.ToLower(resolved)] = true
+				aliases = append(aliases, resolved)
+			}
+		}
+		b.mu.RLock()
+		var mapped []string
+		for aci, phone := range b.contactByACI {
+			if addressesMatch(phone, normAccount) || addressesMatch(aci, normAccount) {
+				mapped = append(mapped, aci)
+			}
+		}
+		b.mu.RUnlock()
+		sort.Strings(mapped)
+		for _, aci := range mapped {
+			if norm := normalizeSignalAddress(aci); norm != "" && !seen[strings.ToLower(norm)] {
+				seen[strings.ToLower(norm)] = true
+				aliases = append(aliases, norm)
+			}
+		}
+	}
+	return aliases
+}
+
+// signalEditableTimestampForAliases validates a numeric timestamp or verifies
 // that a "<ts>:<40-lowercase-hex>" collision-fallback source ID belongs to
-// (conversationID, account, ts). It does not strip "signal:" prefixes.
-func signalEditableTimestampForAccount(conversationID, account, raw string) (int64, bool) {
+// (conversationID, alias, ts) for one of the verified account aliases. It does
+// not strip "signal:" prefixes.
+func signalEditableTimestampForAliases(conversationID string, aliases []string, raw string) (int64, bool) {
 	if ts, ok := signalTimestampID(raw); ok {
 		return ts, true
 	}
 	ts, suffix, ok := signalFallbackTimestamp(raw)
-	if !ok {
+	if !ok || strings.TrimSpace(conversationID) == "" {
 		return 0, false
 	}
-	normAccount := normalizeSignalAddress(account)
-	if normAccount == "" || strings.TrimSpace(conversationID) == "" {
-		return 0, false
+	for _, alias := range aliases {
+		norm := normalizeSignalAddress(alias)
+		if norm == "" {
+			continue
+		}
+		if suffix == signalIncomingSourceID(conversationID, norm, ts, "") {
+			return ts, true
+		}
 	}
-	if suffix != signalIncomingSourceID(conversationID, normAccount, ts, "") {
-		return 0, false
-	}
-	return ts, true
+	return 0, false
+}
+
+// signalEditableTimestampForAccount validates a numeric timestamp or verifies
+// that a "<ts>:<40-lowercase-hex>" collision-fallback source ID belongs to
+// (conversationID, account, ts). It does not strip "signal:" prefixes.
+func signalEditableTimestampForAccount(conversationID, account, raw string) (int64, bool) {
+	return signalEditableTimestampForAliases(conversationID, []string{account}, raw)
+}
+
+func (b *Bridge) signalEditableTimestampForAccount(conversationID, account, raw string) (int64, bool) {
+	return signalEditableTimestampForAliases(conversationID, b.accountAliases(account), raw)
 }
 
 func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool {
@@ -4366,12 +4425,15 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 		}
 		numericConflict = true
 	}
-	if normAccount := normalizeSignalAddress(account); normAccount != "" && timestamp > 0 {
-		fallbackID := "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAccount, timestamp, "")
-		if exact, err := b.store.GetMessageByID(fallbackID); err == nil && exact != nil &&
-			exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
-			b.signalMessageOwnedByAccount(exact, account) {
-			return exact, true
+	if timestamp > 0 {
+		tsStr := strconv.FormatInt(timestamp, 10)
+		for _, alias := range b.accountAliases(account) {
+			fallbackID := "signal:" + tsStr + ":" + signalIncomingSourceID(conversationID, alias, timestamp, "")
+			if exact, err := b.store.GetMessageByID(fallbackID); err == nil && exact != nil &&
+				exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
+				b.signalMessageOwnedByAccount(exact, account) {
+				return exact, true
+			}
 		}
 	}
 	if numericConflict {
@@ -4475,10 +4537,15 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		// Prefer verified account-specific numeric and composite fallback IDs
 		// before falling back to senderless local:<hash> aliases.
 		ids = append(ids, "signal:"+tsStr)
-		for _, author := range append(authors, normalizeSignalAddress(account)) {
-			if author == "" {
+		candidates := append(append([]string{}, authors...), b.accountAliases(account)...)
+		seenFB := map[string]bool{}
+		for _, author := range candidates {
+			author = normalizeSignalAddress(author)
+			if author == "" || seenFB[strings.ToLower(author)] {
 				continue
 			}
+			seenFB[strings.ToLower(author)] = true
+			authors = append(authors, author)
 			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
 		}
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
@@ -5086,7 +5153,7 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 			replyTarget.RemoteID = ""
 		}
 	}
-	return resolveQuoteSpec(quoteConv, replyTarget, account, b.resolveContactAddress)
+	return resolveQuoteSpecForAliases(quoteConv, replyTarget, account, b.accountAliases(account), b.resolveContactAddress)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {

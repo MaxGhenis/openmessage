@@ -856,6 +856,88 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if dupFB, err := b.store.GetMessageByID(unwantedPhotoFB); err != nil || dupFB != nil {
 		t.Fatalf("unexpected duplicate composite fallback %q alongside verified Desktop local row: %+v, %v", unwantedPhotoFB, dupFB, err)
 	}
+
+	// Cross-chat numeric conflict must also reject a senderless local alias
+	// before the verified fallback arrives.
+	const crossChatTS = chainStart + 55_000
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: "signal:1700000055000", ConversationID: "signal:+15558887777", SenderNumber: oldMe,
+		Body: "other chat numeric", TimestampMS: crossChatTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000055000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crossChatLocalID := localOutgoingMessageID(thread, crossChatTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: crossChatLocalID, ConversationID: thread, SenderNumber: "",
+		Body: "senderless local on cross-chat conflict", TimestampMS: crossChatTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(crossChatLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 56_000, body: "early cross-chat reply", mine: true, quote: quoteOf(55_000, chainMe)}.receive(b)
+	if earlyCross, err := b.store.GetMessageByID("signal:1700000056000"); err != nil || earlyCross == nil || earlyCross.ReplyToID != "" {
+		t.Fatalf("earlyCross = %+v, %v; want empty ReplyToID on cross-chat numeric conflict", earlyCross, err)
+	}
+
+	// Verified ACI alias: live replay, outbound quotes, and live edits under
+	// chainMe (phone number) must match an existing ACI-hashed fallback and
+	// ACI-sender row without duplicating or mis-targeting a nearby message.
+	const myACI = "99999999-8888-7777-6666-555555555555"
+	b.mu.Lock()
+	if b.contactByACI == nil {
+		b.contactByACI = map[string]string{}
+	}
+	b.contactByACI[myACI] = chainMe
+	b.mu.Unlock()
+	const aciTS = chainStart + 70_000
+	aciHash := signalIncomingSourceID(thread, myACI, aciTS, "")
+	aciSource := "1700000070000:" + aciHash
+	aciFBID := "signal:" + aciSource
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: "signal:1700000070000", ConversationID: thread, SenderNumber: oldMe,
+		Body: "oldMe numeric at aciTS", TimestampMS: aciTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000070000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: aciFBID, ConversationID: thread, SenderNumber: myACI,
+		Body: "aci fallback original", TimestampMS: aciTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: aciSource,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nearbyID := "signal:1700000072000"
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: nearbyID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "nearby unrelated message", TimestampMS: aciTS + 2_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000072000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Live replay converges onto aciFBID without creating a phone-hashed duplicate.
+	chainStep{at: 70_000, body: "aci fallback replayed", mine: true}.receive(b)
+	phoneDup := "signal:1700000070000:" + signalIncomingSourceID(thread, chainMe, aciTS, "")
+	if dup, err := b.store.GetMessageByID(phoneDup); err != nil || dup != nil {
+		t.Fatalf("live replay created duplicate phone fallback %q alongside %q: %+v, %v", phoneDup, aciFBID, dup, err)
+	}
+	// Outbound quote of aciFBID succeeds under chainMe.
+	capturedQuoteTS, capturedQuoteAuthor = 0, ""
+	if _, err := b.SendTextRequest(thread, "quoting aci fallback", ReplyTarget{RemoteID: aciFBID}); err != nil {
+		t.Fatalf("SendTextRequest(ACI fallback quote) = %v, want nil", err)
+	}
+	if capturedQuoteTS != aciTS || capturedQuoteAuthor != chainMe {
+		t.Fatalf("ACI fallback quote = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, aciTS, chainMe)
+	}
+	// Live edit targeting aciTS under chainMe edits aciFBID, not nearbyID.
+	chainStep{at: 75_000, target: 70_000, kind: "edit", body: "aci fallback edited", mine: true}.receive(b)
+	if editedACI, err := b.store.GetMessageByID(aciFBID); err != nil || editedACI == nil || editedACI.Body != "aci fallback edited" {
+		t.Fatalf("ACI fallback after alias-aware edit = %+v, %v", editedACI, err)
+	}
+	if untouchedNearby, err := b.store.GetMessageByID(nearbyID); err != nil || untouchedNearby == nil || untouchedNearby.Body != "nearby unrelated message" {
+		t.Fatalf("nearby message was overwritten by edit of ACI row: %+v, %v", untouchedNearby, err)
+	}
 }
 
 // Same-account outgoing sends at the same timestamp in two different chats must

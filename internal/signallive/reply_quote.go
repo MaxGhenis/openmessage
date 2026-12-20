@@ -99,6 +99,10 @@ func applyQuoteRPCParams(params map[string]any, spec signalQuoteSpec) {
 }
 
 func resolveQuoteSpec(conversationID string, target ReplyTarget, account string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
+	return resolveQuoteSpecForAliases(conversationID, target, account, []string{account}, resolveAuthor)
+}
+
+func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, account string, aliases []string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
 	author := normalizeSignalAddress(target.AuthorID)
 	self := author == "" || addressesMatch(author, account)
 	if self {
@@ -114,7 +118,7 @@ func resolveQuoteSpec(conversationID string, target ReplyTarget, account string,
 	if remoteTimestamp, ok := signalTimestampID(target.RemoteID); ok && self {
 		timestampMS = remoteTimestamp
 	} else if _, _, isFallback := signalFallbackTimestamp(target.RemoteID); isFallback && self {
-		if verifiedTS, ok := signalEditableTimestampForAccount(conversationID, account, target.RemoteID); ok {
+		if verifiedTS, ok := signalEditableTimestampForAliases(conversationID, aliases, target.RemoteID); ok {
 			timestampMS = verifiedTS
 		} else {
 			return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
@@ -164,7 +168,7 @@ func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, accoun
 	if held {
 		return b.signalQuoteSpec(conversationID, reply.RemoteID, account)
 	}
-	return resolveQuoteSpec(conversationID, reply, account, b.resolveContactAddress)
+	return resolveQuoteSpecForAliases(conversationID, reply, account, b.accountAliases(account), b.resolveContactAddress)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message
