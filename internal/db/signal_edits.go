@@ -420,7 +420,14 @@ func (s *Store) setSignalReplyToIfUnresolvedChecked(
 				}
 			}
 			if !matched {
-				return false, nil
+				var aciMatched bool
+				aciMatched, err = messageMatchesAuthorACIQueryer(tx, replyToID, expectedAuthors)
+				if err != nil {
+					return false, err
+				}
+				if !aciMatched {
+					return false, nil
+				}
 			}
 		}
 	}

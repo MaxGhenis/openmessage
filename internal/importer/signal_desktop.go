@@ -203,11 +203,13 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	}
 
 	// Enforce bidirectional 1:1 uniqueness across Desktop private conversations,
-	// observed message-level (source, sourceServiceId) pairs, and persisted
-	// signal_account_aliases BEFORE recording any self alias or pruning
-	// ambiguous Desktop entries, so ambiguous mappings are neither persisted
-	// nor reconstructed during deferred quote resolution.
+	// observed message-level (source, sourceServiceId) pairs, persisted
+	// signal_account_aliases, and persisted live signal_observed_phone_acis
+	// BEFORE recording any self alias or pruning ambiguous Desktop entries, so
+	// ambiguous mappings are neither persisted nor reconstructed during
+	// deferred quote resolution.
 	persistedAliases, _ := store.SignalAccountAliasPairs()
+	persistedObserved, _ := store.SignalObservedPhoneACIPairs()
 	var msgObservedPairs [][2]string
 	for _, row := range exported.Messages {
 		src := strings.TrimSpace(row.Source)
@@ -216,7 +218,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			msgObservedPairs = append(msgObservedPairs, [2]string{src, sid})
 		}
 	}
-	uniqueAliases, ambiguousPhones := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases, msgObservedPairs)
+	uniqueAliases, ambiguousPhones := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases, msgObservedPairs, persistedObserved)
 	if myAddr := strings.TrimSpace(s.MyAddress); myAddr != "" {
 		for _, c := range exported.Conversations {
 			e164 := strings.TrimSpace(c.E164)
@@ -1177,50 +1179,60 @@ func signalDesktopPreferPhoneSender(existingSender, incomingSender string, alias
 // (e.g. two ACIs resolving to the same phone number), none of the ambiguous
 // endpoints are expanded.
 func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIdentity, persisted [][2]string, observed ...[][2]string) (map[string]string, map[string]bool) {
-	edges := map[string]map[string]string{}
-	addEdge := func(a, b string) {
+	verifiedEdges := map[string]map[string]string{}
+	allPeers := map[string]map[string]string{}
+	addTo := func(graph map[string]map[string]string, a, b string) {
 		aTrim, bTrim := strings.TrimSpace(a), strings.TrimSpace(b)
 		if aTrim == "" || bTrim == "" || strings.EqualFold(aTrim, bTrim) {
 			return
 		}
 		aKey, bKey := strings.ToLower(aTrim), strings.ToLower(bTrim)
-		if edges[aKey] == nil {
-			edges[aKey] = map[string]string{}
+		if graph[aKey] == nil {
+			graph[aKey] = map[string]string{}
 		}
-		edges[aKey][bKey] = bTrim
-		if edges[bKey] == nil {
-			edges[bKey] = map[string]string{}
+		graph[aKey][bKey] = bTrim
+		if graph[bKey] == nil {
+			graph[bKey] = map[string]string{}
 		}
-		edges[bKey][aKey] = aTrim
+		graph[bKey][aKey] = aTrim
+	}
+	addVerified := func(a, b string) {
+		addTo(verifiedEdges, a, b)
+		addTo(allPeers, a, b)
 	}
 	for sid, ident := range byServiceID {
-		addEdge(sid, ident.Address)
+		addVerified(sid, ident.Address)
 	}
 	for e164, ident := range byE164 {
-		addEdge(e164, ident.Address)
+		addVerified(e164, ident.Address)
 	}
 	for _, pair := range persisted {
-		addEdge(pair[0], pair[1])
+		addVerified(pair[0], pair[1])
 	}
+	// Observed pairs (Desktop message-level pairs and live
+	// signal_observed_phone_acis) participate in ambiguity detection without
+	// being promoted into verified aliases.
 	for _, group := range observed {
 		for _, pair := range group {
-			addEdge(pair[0], pair[1])
+			addTo(allPeers, pair[0], pair[1])
 		}
 	}
-	unique := make(map[string]string, len(edges))
 	ambiguousPhones := map[string]bool{}
-	for k, peers := range edges {
+	for k, peers := range allPeers {
 		if len(peers) > 1 && strings.HasPrefix(k, "+") {
 			ambiguousPhones[k] = true
 		}
-		if len(peers) != 1 {
+	}
+	unique := make(map[string]string, len(verifiedEdges))
+	for k, peers := range verifiedEdges {
+		if len(peers) != 1 || len(allPeers[k]) != 1 {
 			continue
 		}
 		var peerKey, peerVal string
 		for pk, pv := range peers {
 			peerKey, peerVal = pk, pv
 		}
-		if len(edges[peerKey]) == 1 {
+		if len(verifiedEdges[peerKey]) == 1 && len(allPeers[peerKey]) == 1 {
 			unique[k] = peerVal
 		}
 	}

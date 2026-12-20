@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestSignalDesktopImportFromDB(t *testing.T) {
@@ -337,5 +339,104 @@ func TestSignalDesktopImportKeepsLiveRecencyAndUnread(t *testing.T) {
 	}
 	if res2.ConversationsUpdated != 0 {
 		t.Errorf("second import ConversationsUpdated = %d, want 0", res2.ConversationsUpdated)
+	}
+}
+
+func TestSignalDesktopImportRespectsLiveObservedPhoneAmbiguityAndAuthorACI(t *testing.T) {
+	const (
+		sharedPhone = "+15558887777"
+		aciA        = "11111111-aaaa-4444-8888-111111111111"
+		aciB        = "22222222-bbbb-4444-8888-222222222222"
+		groupID     = "ZGVza3RvcC1hbWJpZy1ncm91cA=="
+		groupConvID = "signal-group:" + groupID
+		origTS      = int64(1_700_000_050_000)
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Live ingestion previously stored A's phone-keyed group message with
+	// durable explicit author ACI A, and observed BOTH (sharedPhone, aciA) and
+	// (sharedPhone, aciB).
+	origSourceID := v2keys.SignalIncomingSourceID(groupConvID, sharedPhone, origTS)
+	origMsgID := "signal:" + origSourceID
+	if err := store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(
+		&db.Message{
+			MessageID:      origMsgID,
+			ConversationID: groupConvID,
+			SenderName:     "A",
+			SenderNumber:   sharedPhone,
+			Body:           "A phone-keyed message",
+			TimestampMS:    origTS,
+			Status:         "received",
+			IsFromMe:       false,
+			SourcePlatform: "signal",
+			SourceID:       origSourceID,
+		},
+		&db.Conversation{
+			ConversationID: groupConvID,
+			Name:           "Ambig Group",
+			IsGroup:        true,
+			LastMessageTS:  origTS,
+			SourcePlatform: "signal",
+			Participants:   "[]",
+		},
+		"",
+		true,
+		nil,
+		aciA,
+	); err != nil {
+		t.Fatalf("seed A message with author ACI: %v", err)
+	}
+	if err := store.RecordSignalObservedPhoneACI(sharedPhone, aciA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSignalObservedPhoneACI(sharedPhone, aciB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental Desktop export only carries a private conversation for B -> P,
+	// plus two replies in the group: one quoting (P, B) and one quoting (P, A).
+	// B's quote must NOT link to A's message, while A's quote MUST link to A's
+	// phone-keyed message (verified via signal_message_author_acis inside the
+	// checked update transaction).
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer-b", Type: "private", ProfileFullName: "Peer B", E164: sharedPhone, ServiceID: aciB},
+			{ID: "grp", Type: "group", Name: "Ambig Group", GroupID: groupID},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "reply-quoting-b",
+				ConversationID: "grp",
+				Type:           "incoming",
+				Source:         "+15551110001",
+				Body:           "reply quoting B",
+				SentAt:         origTS + 1_000,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"author":%q,"authorAci":%q,"text":"A phone-keyed message"}`, origTS, sharedPhone, aciB),
+			},
+			{
+				ID:             "reply-quoting-a",
+				ConversationID: "grp",
+				Type:           "incoming",
+				Source:         "+15551110002",
+				Body:           "reply quoting A",
+				SentAt:         origTS + 2_000,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"author":%q,"authorAci":%q,"text":"A phone-keyed message"}`, origTS, sharedPhone, aciA),
+			},
+		},
+	})
+	if _, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(): %v", err)
+	}
+	replyBID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, "+15551110001", origTS+1_000)
+	if gotB, err := store.GetMessageByID(replyBID); err != nil || gotB == nil || gotB.ReplyToID != "" {
+		t.Fatalf("B quote wrongly linked to A's phone-keyed message: %+v, err=%v", gotB, err)
+	}
+	replyAID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, "+15551110002", origTS+2_000)
+	if gotA, err := store.GetMessageByID(replyAID); err != nil || gotA == nil || gotA.ReplyToID != origMsgID {
+		t.Fatalf("A quote did not link to A's ACI-proven phone-keyed message: %+v, want ReplyToID=%q, err=%v", gotA, origMsgID, err)
 	}
 }

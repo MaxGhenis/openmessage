@@ -1552,12 +1552,33 @@ func isSignalACI(value string) bool {
 // hashes alone are never sufficient to establish an alias.
 func verifiedSignalAliasMap(dataset legacyDataset) map[string][]string {
 	edges := map[string]map[string]string{}
+	observedPeers := map[string]map[string]struct{}{}
 	canonicalPeer := func(val string) string {
 		val = strings.TrimSpace(val)
 		if isSignalACI(val) {
 			return strings.ToLower(val)
 		}
 		return val
+	}
+	addObserved := func(a, b string) {
+		aTrim := strings.TrimSpace(a)
+		bTrim := strings.TrimSpace(b)
+		if aTrim == "" || bTrim == "" {
+			return
+		}
+		if !(isE164(aTrim) && isSignalACI(bTrim)) && !(isSignalACI(aTrim) && isE164(bTrim)) {
+			return
+		}
+		aLower := strings.ToLower(aTrim)
+		bLower := strings.ToLower(bTrim)
+		if observedPeers[aLower] == nil {
+			observedPeers[aLower] = map[string]struct{}{}
+		}
+		observedPeers[aLower][bLower] = struct{}{}
+		if observedPeers[bLower] == nil {
+			observedPeers[bLower] = map[string]struct{}{}
+		}
+		observedPeers[bLower][aLower] = struct{}{}
 	}
 	addPair := func(a, b string) {
 		aTrim := strings.TrimSpace(a)
@@ -1578,6 +1599,7 @@ func verifiedSignalAliasMap(dataset legacyDataset) map[string][]string {
 			edges[bLower] = map[string]string{}
 		}
 		edges[bLower][aLower] = canonicalPeer(aTrim)
+		addObserved(aTrim, bTrim)
 	}
 	for _, pair := range dataset.signalAccountAliases {
 		addPair(pair[0], pair[1])
@@ -1614,18 +1636,25 @@ func verifiedSignalAliasMap(dataset legacyDataset) map[string][]string {
 			addPair(phone, aci)
 		}
 	}
+	// Incorporate persisted live phone/ACI observations strictly as ambiguity
+	// evidence so a conflicting (phone, ACI B) observation suppresses a
+	// historical verified (phone, ACI A) alias without ever promoting unverified
+	// observations into verified aliases.
+	for _, pair := range dataset.signalObservedPhoneACIs {
+		addObserved(pair[0], pair[1])
+	}
 	// Drop any ambiguous fan-out where one normalized identifier maps to
-	// multiple distinct normalized peers.
+	// multiple distinct normalized peers across verified or observed evidence.
 	out := make(map[string][]string, len(edges))
 	for key, set := range edges {
-		if len(set) != 1 {
+		if len(set) != 1 || len(observedPeers[key]) != 1 {
 			continue
 		}
 		var peerKey, peerVal string
 		for k, v := range set {
 			peerKey, peerVal = k, v
 		}
-		if len(edges[peerKey]) != 1 {
+		if len(edges[peerKey]) != 1 || len(observedPeers[peerKey]) != 1 {
 			continue
 		}
 		out[key] = []string{peerVal}

@@ -120,3 +120,34 @@ func reactionPlannerState(conversations map[string]accountSpec) *transformState 
 	}
 	return &transformState{accounts: map[string]accountSpec{}, identities: map[identityKey]*identityCandidate{}, conversations: plans}
 }
+
+func TestVerifiedSignalAliasMapSuppressesConflictingObservationsWithoutPromoting(t *testing.T) {
+	const (
+		phone1 = "+15551112222"
+		aciA   = "11111111-2222-3333-4444-555555555555"
+		aciB   = "22222222-3333-4444-5555-666666666666"
+		phone2 = "+15553334444"
+		aciC   = "33333333-4444-5555-6666-777777777777"
+		phone3 = "+15555556666"
+		aciD   = "44444444-5555-6666-7777-888888888888"
+	)
+	got := verifiedSignalAliasMap(legacyDataset{
+		signalAccountAliases: [][2]string{
+			{phone1, aciA},
+			{phone3, aciD},
+		},
+		signalObservedPhoneACIs: [][2]string{
+			{phone1, aciB}, // conflicts with verified (phone1, aciA)
+			{phone2, aciC}, // unverified observation only; must NOT promote
+		},
+	})
+	if len(got[phone1]) != 0 || len(got[aciA]) != 0 || len(got[aciB]) != 0 {
+		t.Fatalf("conflicting observation did not suppress verified alias for %s: %+v", phone1, got)
+	}
+	if len(got[phone2]) != 0 || len(got[aciC]) != 0 {
+		t.Fatalf("standalone observation was wrongly promoted to verified alias: %+v", got)
+	}
+	if len(got[phone3]) != 1 || got[phone3][0] != aciD || len(got[aciD]) != 1 || got[aciD][0] != phone3 {
+		t.Fatalf("unconflicted verified alias was lost: %+v", got)
+	}
+}

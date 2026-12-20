@@ -92,6 +92,7 @@ type legacyDataset struct {
 	scheduled                 []legacyScheduledMessage
 	signalDesktopEdited       map[string]bool
 	signalAccountAliases      [][2]string
+	signalObservedPhoneACIs   [][2]string
 
 	tableCounts              map[string]int64
 	scheduleByStatus         map[string]int64
@@ -477,6 +478,24 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		}
 		if err := closeRows(alRows); err != nil {
 			return fmt.Errorf("read signal_account_aliases: %w", err)
+		}
+	}
+	var hasSignalObserved int
+	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_observed_phone_acis'`).Scan(&hasSignalObserved); err == nil && hasSignalObserved > 0 {
+		obsRows, err := database.QueryContext(ctx, `SELECT phone, aci FROM signal_observed_phone_acis ORDER BY phone, aci`)
+		if err != nil {
+			return fmt.Errorf("read signal_observed_phone_acis: %w", err)
+		}
+		for obsRows.Next() {
+			var phone, aci string
+			if err := obsRows.Scan(&phone, &aci); err != nil {
+				obsRows.Close()
+				return fmt.Errorf("scan signal_observed_phone_acis: %w", err)
+			}
+			dataset.signalObservedPhoneACIs = append(dataset.signalObservedPhoneACIs, [2]string{phone, aci})
+		}
+		if err := closeRows(obsRows); err != nil {
+			return fmt.Errorf("read signal_observed_phone_acis: %w", err)
 		}
 	}
 	return nil
