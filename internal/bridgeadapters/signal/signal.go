@@ -64,9 +64,47 @@ type Adapter struct {
 	now             func() time.Time
 	ingressFailures atomic.Uint64
 
-	mu       sync.Mutex
-	current  *run
-	starting bool
+	mu              sync.Mutex
+	current         *run
+	starting        bool
+	onActiveAccount func(accountID, connectedAccount string)
+}
+
+// SetActiveAccountObserver registers a callback invoked synchronously whenever
+// the Signal poller reports a connected account (before Ready() closes) so v2
+// self-identity and reaction ownership are reconciled before immediate
+// post-connect dispatch.
+func (a *Adapter) SetActiveAccountObserver(observer func(accountID, connectedAccount string)) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onActiveAccount = observer
+	poller := a.poller
+	accountID := a.accountID
+	a.mu.Unlock()
+	if observer != nil && poller != nil {
+		if status := poller.Status(); status.Connected && strings.TrimSpace(status.Account) != "" {
+			observer(accountID, strings.TrimSpace(status.Account))
+		}
+	}
+}
+
+func (a *Adapter) notifyActiveAccount(connectedAccount string) {
+	if a == nil {
+		return
+	}
+	connectedAccount = strings.TrimSpace(connectedAccount)
+	if connectedAccount == "" {
+		return
+	}
+	a.mu.Lock()
+	observer := a.onActiveAccount
+	accountID := a.accountID
+	a.mu.Unlock()
+	if observer != nil {
+		observer(accountID, connectedAccount)
+	}
 }
 
 func New(accountID string, live *signallive.Bridge) *Adapter {
@@ -742,13 +780,26 @@ func (a *Adapter) Start(
 		}
 	}
 
+	readyCh := make(chan struct{})
+	pollerReady := pollerRun.Ready()
+	select {
+	case <-pollerReady:
+		if status := a.poller.Status(); strings.TrimSpace(status.Account) != "" {
+			a.notifyActiveAccount(status.Account)
+		}
+		close(readyCh)
+		pollerReady = nil
+	default:
+	}
+
 	r := &run{
 		adapter:      a,
 		request:      req,
 		sink:         sink,
 		poller:       pollerRun,
 		unregister:   unregisterIngress,
-		ready:        pollerRun.Ready(),
+		pollerReady:  pollerReady,
+		ready:        readyCh,
 		done:         make(chan error, 1),
 		stopped:      make(chan struct{}),
 		finish:       make(chan struct{}, 1),
@@ -921,15 +972,16 @@ func classifyPollerExit(exit signallive.PollerExit) error {
 }
 
 type run struct {
-	adapter    *Adapter
-	request    bridge.StartRequest
-	sink       bridge.ConnectionSink
-	poller     signallive.PollerRun
-	unregister func()
-	ready      <-chan struct{}
-	done       chan error
-	stopped    chan struct{}
-	finish     chan struct{}
+	adapter     *Adapter
+	request     bridge.StartRequest
+	sink        bridge.ConnectionSink
+	poller      signallive.PollerRun
+	unregister  func()
+	pollerReady <-chan struct{}
+	ready       chan struct{}
+	done        chan error
+	stopped     chan struct{}
+	finish      chan struct{}
 
 	finishOnce sync.Once
 	terminalMu sync.Mutex
@@ -987,11 +1039,18 @@ func (r *run) Stop(ctx context.Context) error {
 func (r *run) coordinate(ctx context.Context) {
 	activities := r.poller.Activity()
 	pollerDone := r.poller.Done()
+	pollerReady := r.pollerReady
 	var terminal terminalCandidate
 	selected := false
 	pollerResolved := false
 	for !selected {
 		select {
+		case <-pollerReady:
+			pollerReady = nil
+			if status := r.adapter.poller.Status(); strings.TrimSpace(status.Account) != "" {
+				r.adapter.notifyActiveAccount(status.Account)
+			}
+			close(r.ready)
 		case activity, ok := <-activities:
 			if !ok {
 				activities = nil

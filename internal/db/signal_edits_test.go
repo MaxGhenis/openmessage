@@ -2003,6 +2003,75 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if err := store.db.QueryRow(`SELECT message_id, emoji, last_server_ts FROM signal_nearby_reaction_targets WHERE conversation_id='signal:+1' AND target_timestamp=24800 AND target_author='+1' AND actor_id='+25'`).Scan(&recMsg, &recEmoji, &recTS); err != nil || recMsg != "signal:other-copy-24800" || recEmoji != "🎉" || recTS != 950 {
 			t.Fatalf("older Desktop baseline overwrote newer record: (%q, %q, %d), err=%v", recMsg, recEmoji, recTS, err)
 		}
+		// 7) Older Desktop snapshot (300) must NOT resurrect a reaction removed
+		// at newer server time (400) via a tombstone parked on nearby X.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:old-snap-x-24820", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "nearby X for older Desktop snap", TimestampMS: 24_820, SourcePlatform: "signal", SourceID: "old-snap-x-24820",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:old-snap-x-24820", 400, "signal:+1", 24_830, "+1", "+27", "👍", false, false, false,
+			func(stored string) (string, bool, error) { return stored, false, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:old-snap-t-24830", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "T from older Desktop snap", TimestampMS: 24_830, SourcePlatform: "signal", SourceID: "old-snap-t-24830",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍","count":1,"actors":["+27"]}]`, 300, 0); err != nil {
+			t.Fatal(err)
+		}
+		if gotOldT, err := store.GetMessageByID("signal:old-snap-t-24830"); err != nil || gotOldT == nil || gotOldT.Reactions != "" {
+			t.Fatalf("older Desktop snapshot resurrected removed reaction on T: %+v, %v", gotOldT, err)
+		}
+		// 8) Received-only Desktop row at receipt time T=24860 must NOT steal a
+		// parked guessed redirect for T or mark it is_exact=1.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:rec-only-x-24850", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "nearby X before received-only", TimestampMS: 24_850, SourcePlatform: "signal", SourceID: "rec-only-x-24850",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:rec-only-x-24850", 100, "signal:+1", 24_860, "+1", "+28", "👏", true, false, false,
+			func(string) (string, bool, error) { return `[{"emoji":"👏","count":1,"actors":["+28"]}]`, true, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:rec-only-row-24860", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "received-only row at receipt T", TimestampMS: 24_860, SourcePlatform: "signal", SourceID: "received:rec-only-row-24860",
+		}, "+1", nil, false, "", "", "", "", `[{"emoji":"👏","count":1,"actors":["+28"]}]`, 200, 0); err != nil {
+			t.Fatal(err)
+		}
+		var recTargetID string
+		var recIsExact int
+		if err := store.db.QueryRow(`SELECT message_id, is_exact FROM signal_nearby_reaction_targets WHERE conversation_id='signal:+1' AND target_timestamp=24860 AND target_author='+1' AND actor_id='+28'`).Scan(&recTargetID, &recIsExact); err != nil || recTargetID != "signal:rec-only-x-24850" || recIsExact != 0 {
+			t.Fatalf("received-only Desktop row stole parked redirect: target=%q is_exact=%d err=%v", recTargetID, recIsExact, err)
+		}
+		// 9) DeleteMessageByID on a Signal target must invalidate dependent
+		// Signal reply_to_id links so a reassigned numeric ID is never targeted
+		// silently and Desktop repair can relink once the original returns.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:24900", ConversationID: "signal:+1", SenderNumber: "+15551110000",
+			Body: "A numeric original", TimestampMS: 24_900, IsFromMe: true, SourcePlatform: "signal", SourceID: "24900",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:reply-to-24900", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "reply to A", TimestampMS: 24_910, ReplyToID: "signal:24900", SourcePlatform: "signal", SourceID: "reply-to-24900",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DeleteMessageByID("signal:24900"); err != nil {
+			t.Fatal(err)
+		}
+		if gotRep, err := store.GetMessageByID("signal:reply-to-24900"); err != nil || gotRep == nil || gotRep.ReplyToID != "" {
+			t.Fatalf("DeleteMessageByID left stale Signal reply_to_id pointing to deleted numeric target: %+v, %v", gotRep, err)
+		}
 	})
 
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns

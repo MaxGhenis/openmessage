@@ -65,7 +65,7 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 		{"my edited reply whose first version never arrived", nil, []chainStep{theirs,
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", mine: true, quote: quoteOf(0, chainTaylor)}}, "theirs"},
 		{"an edited reply that never arrived, sent seconds after the message it quotes", nil, []chainStep{theirs,
-			{at: m, target: 5_000, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)}}, ""},
+			{at: m, target: 5_000, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)}}, "theirs"},
 		{"theirs, named only by author", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "author": chainTaylor})}, "theirs"},
 		{"theirs, named only by number", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorNumber": chainTaylor})}, "theirs"},
 		{"theirs, named only by account ID", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorUuid": taylorACI})}, "theirs"},
@@ -129,6 +129,9 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 				}
 				if quoted.Body != tc.want {
 					t.Errorf("the reply points at %q, want %q", quoted.Body, tc.want)
+				}
+				if tc.name == "an edited reply that never arrived, sent seconds after the message it quotes" && quoted.Edited {
+					t.Errorf("quoted original was overwritten/marked edited: %+v", quoted)
 				}
 				return
 			}
@@ -2329,5 +2332,51 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	}
 	if gotA, err := b.store.GetMessageByID(rxGrpAMsgID); err != nil || gotA == nil || !strings.Contains(gotA.Reactions, conflictACIA) || strings.Contains(gotA.Reactions, conflictACIB) {
 		t.Fatalf("ambiguous ACI B removal erased A's reaction or left B behind: %+v, %v", gotA, err)
+	}
+
+	// Combined phone + ACI payloads with ambiguous phone P (A & B both mapped
+	// to P) must preserve explicit ACIs for quotes, reaction targets, and actor
+	// removals instead of collapsing onto P.
+	const combGrpTS = chainStart + 220_000
+	combPMsgID := "signal:" + signalIncomingSourceID(grpConv, conflictPhone, combGrpTS, "")
+	combAMsgID := "signal:" + signalIncomingSourceID(grpConv, conflictACIA, combGrpTS, "")
+	for _, m := range []*db.Message{
+		{
+			MessageID: combPMsgID, ConversationID: grpConv, SenderName: "PhonePeer", SenderNumber: conflictPhone,
+			Body: "P combined msg", TimestampMS: combGrpTS, Status: "received", IsFromMe: false,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(combPMsgID, "signal:"),
+		},
+		{
+			MessageID: combAMsgID, ConversationID: grpConv, SenderName: "ACIA", SenderNumber: conflictACIA,
+			Body: "A combined msg", TimestampMS: combGrpTS, Status: "received", IsFromMe: false,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(combAMsgID, "signal:"),
+		},
+	} {
+		if err := b.store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	combQuoteLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"combined quote reply","groupInfo":{"groupId":%q},"quote":{"id":%d,"author":%q,"authorNumber":%q,"authorUuid":%q,"text":"A combined msg"}}}}`,
+		conflictPhone, conflictACIB, combGrpTS+1_000, combGrpTS+1_000, grpID, combGrpTS, conflictPhone, conflictPhone, conflictACIA)
+	combReactALine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"serverReceivedTimestamp":%d,"dataMessage":{"timestamp":%d,"groupInfo":{"groupId":%q},"reaction":{"emoji":"🔥","targetAuthorNumber":%q,"targetAuthorUuid":%q,"targetSentTimestamp":%d,"isRemove":false}}}}`,
+		conflictPhone, conflictACIA, combGrpTS+2_000, combGrpTS+2_000, combGrpTS+2_000, grpID, conflictPhone, conflictACIA, combGrpTS)
+	combReactBLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"serverReceivedTimestamp":%d,"dataMessage":{"timestamp":%d,"groupInfo":{"groupId":%q},"reaction":{"emoji":"🔥","targetAuthorNumber":%q,"targetAuthorUuid":%q,"targetSentTimestamp":%d,"isRemove":false}}}}`,
+		conflictPhone, conflictACIB, combGrpTS+3_000, combGrpTS+3_000, combGrpTS+3_000, grpID, conflictPhone, conflictACIA, combGrpTS)
+	combRemoveBLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"serverReceivedTimestamp":%d,"dataMessage":{"timestamp":%d,"groupInfo":{"groupId":%q},"reaction":{"emoji":"🔥","targetAuthorNumber":%q,"targetAuthorUuid":%q,"targetSentTimestamp":%d,"isRemove":true}}}}`,
+		conflictPhone, conflictACIB, combGrpTS+4_000, combGrpTS+4_000, combGrpTS+4_000, grpID, conflictPhone, conflictACIA, combGrpTS)
+	for _, rawLine := range []string{combQuoteLine, combReactALine, combReactBLine, combRemoveBLine} {
+		if _, err := b.processReceiveLine(chainMe, []byte(rawLine), false); err != nil {
+			t.Fatalf("processReceiveLine(combined ambiguous phone+ACI) = %v", err)
+		}
+	}
+	combReplyID := "signal:" + signalIncomingSourceID(grpConv, conflictACIB, combGrpTS+1_000, "")
+	if gotReply, err := b.store.GetMessageByID(combReplyID); err != nil || gotReply == nil || gotReply.ReplyToID != combAMsgID {
+		t.Fatalf("combined phone+ACI quote linked to %+v, want ReplyToID=%q (not P=%q), err=%v", gotReply, combAMsgID, combPMsgID, err)
+	}
+	if gotCombP, err := b.store.GetMessageByID(combPMsgID); err != nil || gotCombP == nil || gotCombP.Reactions != "" {
+		t.Fatalf("combined phone+ACI reaction leaked onto P's group message: %+v, %v", gotCombP, err)
+	}
+	if gotCombA, err := b.store.GetMessageByID(combAMsgID); err != nil || gotCombA == nil || !strings.Contains(gotCombA.Reactions, conflictACIA) || strings.Contains(gotCombA.Reactions, conflictACIB) {
+		t.Fatalf("combined phone+ACI B removal erased A's reaction or left B behind: %+v, %v", gotCombA, err)
 	}
 }

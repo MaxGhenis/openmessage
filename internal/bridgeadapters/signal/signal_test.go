@@ -2282,6 +2282,47 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_reply_target_missing")
 }
 
+func TestSignalAdapterNotifiesActiveAccountBeforeReady(t *testing.T) {
+	poller := newFakePoller()
+	adapter := &Adapter{
+		accountID: "signal-primary",
+		poller:    poller,
+		now:       func() time.Time { return signalAdapterTestEpoch },
+	}
+	var gotAccountID, gotConnected string
+	adapter.SetActiveAccountObserver(func(accountID, connectedAccount string) {
+		gotAccountID = accountID
+		gotConnected = connectedAccount
+	})
+
+	run, err := adapter.Start(context.Background(), bridge.StartRequest{
+		AccountID:  "signal-primary",
+		Generation: 1,
+	}, &recordingSink{})
+	if err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	defer stopAdapterRun(t, run)
+
+	pollerRun := receiveValue(t, poller.started, "poller start")
+	poller.mu.Lock()
+	poller.status = signallive.StatusSnapshot{
+		Connected: true,
+		Account:   "+15552220000",
+	}
+	poller.mu.Unlock()
+	pollerRun.readyOnce.Do(func() { close(pollerRun.ready) })
+
+	select {
+	case <-run.Ready():
+	case <-time.After(signalAdapterTestTimeout):
+		t.Fatal("timed out waiting for adapter Ready()")
+	}
+	if gotAccountID != "signal-primary" || gotConnected != "+15552220000" {
+		t.Fatalf("active account observer before Ready() = (%q, %q), want (%q, %q)", gotAccountID, gotConnected, "signal-primary", "+15552220000")
+	}
+}
+
 var (
 	_ poller                = (*fakePoller)(nil)
 	_ signallive.PollerRun  = (*fakePollerRun)(nil)

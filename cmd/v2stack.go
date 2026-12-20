@@ -206,6 +206,13 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 	if err := s.Registry.Register(adapter); err != nil {
 		return fmt.Errorf("register v2 adapter %q after preflight: %w", accountID, err)
 	}
+	if observable, ok := adapter.(interface {
+		SetActiveAccountObserver(func(accountID, connectedAccount string))
+	}); ok && platform == bridge.PlatformSignal {
+		observable.SetActiveAccountObserver(func(acctID, connectedAccount string) {
+			_ = s.Store.ReconcileActiveSignalSelf(acctID, connectedAccount)
+		})
+	}
 	return nil
 }
 

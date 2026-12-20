@@ -1387,6 +1387,9 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 	if _, err := s.deleteMessages(tx, `message_id = ?`, messageID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE messages SET reply_to_id = '' WHERE reply_to_id = ? AND source_platform = 'signal'`, messageID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); err != nil {
 		return err
 	}

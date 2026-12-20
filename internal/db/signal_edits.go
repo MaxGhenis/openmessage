@@ -1203,6 +1203,17 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		}
 		copyMsg.ReplyToID = validReply
 	}
+	effectiveDesktopReactions := desktopReactions
+	if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > 0 {
+		filteredDesktop, fErr := filterDesktopReactionsByNewerRecordsTx(
+			tx, copyMsg.MessageID, copyMsg.ConversationID, copyMsg.TimestampMS, copyMsg.SenderNumber, copyMsg.SourceID,
+			desktopReactions, desktopServerTS,
+		)
+		if fErr != nil {
+			return SignalDesktopUpsertResult{}, fErr
+		}
+		effectiveDesktopReactions = filteredDesktop
+	}
 	if existedInTx {
 		// Never let upsertMessageTx overwrite existing live reactions even if
 		// the caller classified this row as a fresh insert before tx began.
@@ -1213,7 +1224,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			// (e.g. a live reaction was added and subsequently removed).
 			copyMsg.Reactions = phReactions
 		} else if strings.TrimSpace(desktopReactions) != "" {
-			copyMsg.Reactions = desktopReactions
+			copyMsg.Reactions = effectiveDesktopReactions
 		} else if phMerged && phReactions != "" {
 			copyMsg.Reactions = phReactions
 		}
@@ -1228,6 +1239,22 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	if phMerged {
 		if err := s.finishPlaceholderCompletionTx(tx, placeholderID, copyMsg.MessageID, phEditTimes); err != nil {
 			return SignalDesktopUpsertResult{}, err
+		}
+		// Re-filter after placeholder reaction target rows move onto copyMsg.MessageID.
+		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > 0 {
+			filteredDesktop, fErr := filterDesktopReactionsByNewerRecordsTx(
+				tx, copyMsg.MessageID, copyMsg.ConversationID, copyMsg.TimestampMS, copyMsg.SenderNumber, copyMsg.SourceID,
+				desktopReactions, desktopServerTS,
+			)
+			if fErr != nil {
+				return SignalDesktopUpsertResult{}, fErr
+			}
+			if !existedInTx && !(phReactionServerTS > 0 && phReactionServerTS >= desktopServerTS) && filteredDesktop != effectiveDesktopReactions {
+				if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, filteredDesktop, copyMsg.MessageID); err != nil {
+					return SignalDesktopUpsertResult{}, err
+				}
+			}
+			effectiveDesktopReactions = filteredDesktop
 		}
 	}
 	if existedInTx {
@@ -1246,8 +1273,8 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			}
 		}
 		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > curServerTS && desktopServerTS >= exDesktopReactionServerTS {
-			if desktopReactions != curReactions {
-				if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopReactions, desktopServerTS, copyMsg.MessageID); err != nil {
+			if effectiveDesktopReactions != curReactions {
+				if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, effectiveDesktopReactions, desktopServerTS, copyMsg.MessageID); err != nil {
 					return SignalDesktopUpsertResult{}, err
 				}
 			} else if desktopServerTS > exDesktopReactionServerTS {
@@ -1255,7 +1282,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 					return SignalDesktopUpsertResult{}, err
 				}
 			}
-			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, desktopReactions, desktopServerTS); err != nil {
+			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, effectiveDesktopReactions, desktopServerTS); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
 		}
@@ -1269,7 +1296,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			if _, err := tx.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopServerTS, copyMsg.MessageID); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
-			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, desktopReactions, desktopServerTS); err != nil {
+			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, effectiveDesktopReactions, desktopServerTS); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
 		}
@@ -1810,6 +1837,14 @@ func (s *Store) updateSignalMessageReactionsAndRedirect(
 			// with incompatible direction or sender ownership; fail closed.
 			return false, nil
 		}
+	} else if checkOwner && messageID != origMessageID && strings.TrimSpace(targetAuthor) != "" && strings.TrimSpace(msgSender) != "" {
+		compatible, cErr := signalReactionAuthorCompatibleTx(tx, targetAuthor, msgSender)
+		if cErr != nil {
+			return false, cErr
+		}
+		if !compatible {
+			return false, nil
+		}
 	}
 	// If a guessed nearby reaction is about to overwrite a Desktop-only (or
 	// pre-existing) exact reaction on messageID that has no durable ownership
@@ -2209,33 +2244,166 @@ func parseSignalEditTimes(stored string) []int64 {
 	return times
 }
 
+func filterDesktopReactionsByNewerRecordsTx(
+	tx *sql.Tx,
+	messageID, msgConv string,
+	msgTS int64,
+	msgSender, msgSourceID, desktopReactions string,
+	desktopServerTS int64,
+) (string, error) {
+	if desktopServerTS <= 0 || strings.TrimSpace(desktopReactions) == "" {
+		return desktopReactions, nil
+	}
+	isReceivedOnly := strings.HasPrefix(strings.TrimSpace(msgSourceID), "received:")
+	if authTS, ok := signalAuthoritativeSendTSFromID(messageID); ok && authTS > 0 {
+		msgTS = authTS
+	}
+	type newerRec struct {
+		msgID    string
+		targetTS int64
+		author   string
+		actorID  string
+		emoji    string
+		removed  int
+		isExact  int
+	}
+	var rows *sql.Rows
+	var err error
+	if !isReceivedOnly && msgConv != "" && msgTS > 0 {
+		rows, err = tx.Query(`
+			SELECT message_id, target_timestamp, target_author, actor_id, emoji, removed, is_exact
+			FROM signal_nearby_reaction_targets
+			WHERE (message_id = ? OR (conversation_id = ? AND target_timestamp = ?))
+				AND last_server_ts > ?
+			ORDER BY last_server_ts ASC`,
+			messageID, msgConv, msgTS, desktopServerTS,
+		)
+	} else {
+		rows, err = tx.Query(`
+			SELECT message_id, target_timestamp, target_author, actor_id, emoji, removed, is_exact
+			FROM signal_nearby_reaction_targets
+			WHERE message_id = ? AND last_server_ts > ?
+			ORDER BY last_server_ts ASC`,
+			messageID, desktopServerTS,
+		)
+	}
+	if err != nil {
+		return "", err
+	}
+	var recs []newerRec
+	for rows.Next() {
+		var r newerRec
+		if err := rows.Scan(&r.msgID, &r.targetTS, &r.author, &r.actorID, &r.emoji, &r.removed, &r.isExact); err != nil {
+			rows.Close()
+			return "", err
+		}
+		recs = append(recs, r)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	filtered := desktopReactions
+	for _, r := range recs {
+		if r.msgID != messageID {
+			compatible, cErr := signalReactionAuthorCompatibleTx(tx, r.author, msgSender)
+			if cErr != nil {
+				return "", cErr
+			}
+			if !compatible {
+				continue
+			}
+		} else if r.isExact == 0 && (isReceivedOnly || (msgTS > 0 && r.targetTS != msgTS)) {
+			// Unrelated guessed redirect for another timestamp parked on messageID.
+			continue
+		}
+		if r.removed != 0 {
+			next, _, rErr := signalRemoveStoredReactionActor(filtered, r.actorID, "")
+			if rErr != nil {
+				return "", rErr
+			}
+			filtered = next
+		} else if strings.TrimSpace(r.emoji) != "" {
+			preferred := signalStoredReactionActorSpelling(filtered, r.actorID)
+			next, rErr := restoreSignalReactionActor(filtered, preferred, r.actorID, r.emoji)
+			if rErr != nil {
+				return "", rErr
+			}
+			filtered = next
+			// If this newer active reaction was a guessed redirect parked on a
+			// nearby message before Desktop imported messageID, relocate the
+			// redirect onto messageID (preserving its newer emoji and timestamp)
+			// and clear it from the original nearby message so later removals
+			// clear messageID without leaving a duplicate on the nearby row.
+			if r.msgID != messageID && r.isExact == 0 && !isReceivedOnly {
+				if _, uErr := tx.Exec(`
+					UPDATE signal_nearby_reaction_targets
+					SET message_id = ?, is_exact = 1
+					WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+					messageID, msgConv, r.targetTS, r.author, r.actorID,
+				); uErr != nil {
+					return "", uErr
+				}
+				var prevStored string
+				if qErr := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, r.msgID).Scan(&prevStored); qErr == nil {
+					nextPrev, prevChanged, rmErr := signalRemoveStoredReactionActor(prevStored, r.actorID, r.emoji)
+					if rmErr != nil {
+						return "", rmErr
+					}
+					if prevChanged {
+						nextPrev, prevChanged, rmErr = applySurvivingReactionRestoreTx(
+							tx, r.msgID, msgConv, r.targetTS, r.author, r.actorID, r.emoji, prevStored, nextPrev, prevChanged,
+						)
+						if rmErr != nil {
+							return "", rmErr
+						}
+					}
+					if prevChanged {
+						if _, pErr := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextPrev, r.msgID); pErr != nil {
+							return "", pErr
+						}
+					}
+				} else if !errors.Is(qErr, sql.ErrNoRows) {
+					return "", qErr
+				}
+			}
+		}
+	}
+	return filtered, nil
+}
+
 func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions string, desktopServerTS int64) error {
 	if desktopServerTS <= 0 {
 		return nil
 	}
-	var items []struct {
-		Emoji  string   `json:"emoji"`
-		Actors []string `json:"actors"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(desktopReactions)), &items); err != nil {
-		return nil
-	}
 	desktopByActor := map[string]string{}
-	for _, item := range items {
-		emoji := strings.TrimSpace(item.Emoji)
-		if emoji == "" {
-			continue
+	if trimmed := strings.TrimSpace(desktopReactions); trimmed != "" {
+		var items []struct {
+			Emoji  string   `json:"emoji"`
+			Actors []string `json:"actors"`
 		}
-		for _, actor := range item.Actors {
-			key := strings.ToLower(strings.TrimSpace(actor))
-			if key != "" {
-				desktopByActor[key] = emoji
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil
+		}
+		for _, item := range items {
+			emoji := strings.TrimSpace(item.Emoji)
+			if emoji == "" {
+				continue
+			}
+			for _, actor := range item.Actors {
+				key := strings.ToLower(strings.TrimSpace(actor))
+				if key != "" {
+					desktopByActor[key] = emoji
+				}
 			}
 		}
 	}
-	var msgConv, msgSender string
+	var msgConv, msgSender, msgSourceID string
 	var msgTS int64
-	_ = tx.QueryRow(`SELECT conversation_id, timestamp_ms, sender_number FROM messages WHERE message_id = ?`, messageID).Scan(&msgConv, &msgTS, &msgSender)
+	_ = tx.QueryRow(`SELECT conversation_id, timestamp_ms, sender_number, source_id FROM messages WHERE message_id = ?`, messageID).Scan(&msgConv, &msgTS, &msgSender, &msgSourceID)
+	isReceivedOnly := strings.HasPrefix(strings.TrimSpace(msgSourceID), "received:")
 	if authTS, ok := signalAuthoritativeSendTSFromID(messageID); ok && authTS > 0 {
 		msgTS = authTS
 	}
@@ -2273,7 +2441,7 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 	hasExactForActor := map[string]bool{}
 	hasActiveGuessedForActor := map[string]bool{}
 	for _, r := range targets {
-		isExactTarget := r.isExact != 0 || (msgTS > 0 && r.targetTS == msgTS)
+		isExactTarget := !isReceivedOnly && (r.isExact != 0 || (msgTS > 0 && r.targetTS == msgTS))
 		key := strings.ToLower(strings.TrimSpace(r.actorID))
 		if isExactTarget {
 			hasExactForActor[key] = true
@@ -2319,7 +2487,9 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 	// message before Desktop imported messageID, atomically clearing any moved
 	// or retired guessed reaction from its original nearby message while
 	// preserving independent reactions on that nearby message.
-	if msgConv != "" && msgTS > 0 {
+	// Received-only Desktop rows carry receipt times rather than sent times and
+	// must NEVER claim sent-time reaction ownership.
+	if !isReceivedOnly && msgConv != "" && msgTS > 0 {
 		type parkedRow struct {
 			msgID    string
 			convID   string
@@ -2428,8 +2598,9 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 	// represented ONLY by active guessed redirect(s), establish an independent
 	// exact ownership record (without overwriting any newer record on conflict)
 	// so later removing or relocating the guessed redirect preserves Desktop's
-	// reaction on messageID.
-	if msgConv != "" && msgTS > 0 {
+	// reaction on messageID. Exclude received-only rows whose timestamp is a
+	// receipt time rather than a Signal send time.
+	if !isReceivedOnly && msgConv != "" && msgTS > 0 {
 		msgAuthor := strings.ToLower(strings.TrimSpace(msgSender))
 		for actorKey, newEmoji := range desktopByActor {
 			if !hasActiveGuessedForActor[actorKey] || hasExactForActor[actorKey] {

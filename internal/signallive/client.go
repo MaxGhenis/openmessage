@@ -2948,7 +2948,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		return nil
 	}
 
-	source := b.resolveUnambiguousContactAddress(signalEnvelopeSource(env))
+	source := b.resolveEnvelopeActor(env)
 	groupID := ""
 	groupTitle := ""
 	if env.DataMessage.GroupInfo != nil {
@@ -2964,7 +2964,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 
 	conversationID := signalConversationID(source, groupID)
 	if env.DataMessage.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveUnambiguousContactAddress(signalReactionActorID(env)), account, env.ServerReceivedTimestamp)
+		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveEnvelopeActor(env), account, env.ServerReceivedTimestamp)
 	}
 
 	isFromMe := source != "" && addressesMatch(source, account)
@@ -3084,7 +3084,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		return nil
 	}
 
-	source := b.resolveUnambiguousContactAddress(signalEnvelopeSource(env))
+	source := b.resolveEnvelopeActor(env)
 	groupID := ""
 	groupTitle := ""
 	if info := signalEditGroupInfo(env.EditMessage); info != nil {
@@ -3419,6 +3419,14 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		if targetMessage == nil {
 			return errSignalEditTargetNotFound
 		}
+		replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account)
+		if match == signalTargetNearby && replyToID != "" && replyToID == targetMessage.MessageID {
+			// The nearby heuristic selected the very message this edit quotes;
+			// a reply cannot quote itself, so fail closed and let the caller
+			// preserve the edit in a separate placeholder without overwriting
+			// the quoted original.
+			return errSignalEditTargetNotFound
+		}
 		updated := *targetMessage
 		// Leave Reactions empty on edit upserts so ON CONFLICT preserves the live
 		// reactions column inside the transaction rather than resurrecting a
@@ -3430,7 +3438,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		// A guess at the nearest message keeps its link: it can be the very message
 		// that the edit quotes. Also reject self-links (e.g. an earlier send whose
 		// confirmation time collided with a missing reply's sent timestamp).
-		if replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account); replyToID != "" && replyToID != updated.MessageID && match != signalTargetNearby {
+		if replyToID != "" && replyToID != updated.MessageID && match != signalTargetNearby {
 			updated.ReplyToID = replyToID
 		}
 		if len(dataMessage.Attachments) > 0 {
@@ -3573,7 +3581,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if targetTimestamp == 0 {
 		return nil
 	}
-	targetAuthor := b.resolveUnambiguousContactAddress(signalReactionTargetAuthor(reaction, account))
+	targetAuthor := b.resolveReactionTargetAuthor(reaction, account)
 	normTargetAuthor := strings.ToLower(normalizeSignalAddress(targetAuthor))
 	normActorID := strings.ToLower(strings.TrimSpace(actorID))
 
@@ -3629,19 +3637,10 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	// and a durable redirect was already recorded for this key, apply it to the
 	// recorded target rather than planting a duplicate reaction on a newly
 	// arrived nearer message.
-	targetMsgID := targetMessage.MessageID
-	checkTargetOwner := true
-	if !reaction.IsRemove && match == signalTargetNearby {
-		recordedID, rErr := b.store.GetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID)
-		if rErr != nil {
-			return rErr
-		}
-		if recordedID != "" {
-			targetMsgID = recordedID
-			checkTargetOwner = recordedID == targetMessage.MessageID
-		}
-	}
-
+	// Resolve any existing nearby redirect inside the SQLite transaction while
+	// always revalidating ownership (is_from_me + sender_number on direct hits,
+	// author compatibility on transactional redirects) so a concurrently deleted
+	// and reassigned numeric row can never receive another account's reaction.
 	changeFn := func(stored string) (string, bool, error) {
 		if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
 			!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
@@ -3660,40 +3659,22 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		}
 		return updateStoredReactions(prevStored, actorID, "")
 	}
-	var changed bool
-	if checkTargetOwner {
-		changed, err = b.store.UpdateSignalMessageReactionsAndRedirectForTarget(
-			targetMsgID,
-			targetMessage.IsFromMe,
-			targetMessage.SenderNumber,
-			serverReceivedTS,
-			conversationID,
-			targetTimestamp,
-			normTargetAuthor,
-			normActorID,
-			reaction.Emoji,
-			!reaction.IsRemove && match == signalTargetNearby,
-			!reaction.IsRemove && match != signalTargetNearby,
-			match != signalTargetNearby,
-			changeFn,
-			removePrevFn,
-		)
-	} else {
-		changed, err = b.store.UpdateSignalMessageReactionsAndRedirect(
-			targetMsgID,
-			serverReceivedTS,
-			conversationID,
-			targetTimestamp,
-			normTargetAuthor,
-			normActorID,
-			reaction.Emoji,
-			!reaction.IsRemove && match == signalTargetNearby,
-			!reaction.IsRemove && match != signalTargetNearby,
-			match != signalTargetNearby,
-			changeFn,
-			removePrevFn,
-		)
-	}
+	changed, err := b.store.UpdateSignalMessageReactionsAndRedirectForTarget(
+		targetMessage.MessageID,
+		targetMessage.IsFromMe,
+		targetMessage.SenderNumber,
+		serverReceivedTS,
+		conversationID,
+		targetTimestamp,
+		normTargetAuthor,
+		normActorID,
+		reaction.Emoji,
+		!reaction.IsRemove && match == signalTargetNearby,
+		!reaction.IsRemove && match != signalTargetNearby,
+		match != signalTargetNearby,
+		changeFn,
+		removePrevFn,
+	)
 	if err != nil {
 		return err
 	}
@@ -3735,7 +3716,7 @@ func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReact
 	if reaction == nil || targetTimestamp == 0 {
 		return nil, nil
 	}
-	targetAuthor := b.resolveUnambiguousContactAddress(signalReactionTargetAuthor(reaction, account))
+	targetAuthor := b.resolveReactionTargetAuthor(reaction, account)
 	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, account, false)
 	return target, err
 }
@@ -5089,10 +5070,31 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		return ""
 	}
 	// The author's messages can be stored under a number or an account ID.
-	known := b.resolveContactOrPersistedAddressAtCapture(firstNonEmpty(quote.AuthorUUID, quote.Author))
+	// When both a phone number and an explicit ACI are present and the phone
+	// maps ambiguously to multiple ACIs, preserve only the explicit ACI so the
+	// quote never selects another contact's message stored under that phone.
+	explicitACI := normalizeSignalAddress(quote.AuthorUUID)
+	if explicitACI == "" {
+		if candidate := normalizeSignalAddress(quote.Author); candidate != "" && !strings.HasPrefix(candidate, "+") {
+			explicitACI = candidate
+		}
+	}
+	quotePhone := normalizeSignalAddress(quote.AuthorNumber)
+	if quotePhone == "" {
+		if candidate := normalizeSignalAddress(quote.Author); strings.HasPrefix(candidate, "+") {
+			quotePhone = candidate
+		}
+	}
+	var rawAuthors []string
+	if explicitACI != "" && quotePhone != "" && b.isAmbiguousPhoneNumber(quotePhone) {
+		rawAuthors = []string{explicitACI}
+	} else {
+		known := b.resolveContactOrPersistedAddressAtCapture(firstNonEmpty(quote.AuthorUUID, quote.Author))
+		rawAuthors = []string{quote.AuthorNumber, quote.AuthorUUID, quote.Author, known}
+	}
 	var authors, ids []string
 	mine := false
-	for _, author := range []string{quote.AuthorNumber, quote.AuthorUUID, quote.Author, known} {
+	for _, author := range rawAuthors {
 		if author = normalizeSignalAddress(author); author == "" {
 			continue
 		}
@@ -5171,6 +5173,76 @@ func signalMentionsMe(mentions []signalMention, account string) bool {
 		}
 	}
 	return false
+}
+
+func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
+	normPhone := normalizeSignalAddress(phone)
+	if b == nil || normPhone == "" || !strings.HasPrefix(normPhone, "+") {
+		return false
+	}
+	acis := map[string]struct{}{}
+	b.mu.RLock()
+	for aci, mapped := range b.contactByACI {
+		if addressesMatch(mapped, normPhone) {
+			if normACI := strings.ToLower(normalizeSignalAddress(aci)); normACI != "" && !strings.HasPrefix(normACI, "+") {
+				acis[normACI] = struct{}{}
+			}
+		}
+	}
+	b.mu.RUnlock()
+	if len(acis) > 1 {
+		return true
+	}
+	if b.store != nil {
+		if pairs, err := b.store.ListSignalAccountAliases(); err == nil {
+			for _, p := range pairs {
+				a, c := normalizeSignalAddress(p[0]), normalizeSignalAddress(p[1])
+				if addressesMatch(a, normPhone) && c != "" && !strings.HasPrefix(c, "+") {
+					acis[strings.ToLower(c)] = struct{}{}
+				} else if addressesMatch(c, normPhone) && a != "" && !strings.HasPrefix(a, "+") {
+					acis[strings.ToLower(a)] = struct{}{}
+				}
+			}
+		}
+	}
+	return len(acis) > 1
+}
+
+func (b *Bridge) resolveEnvelopeActor(env *signalEnvelope) string {
+	if env == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(env.SourceNumber)
+	aci := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(env.SourceServiceID),
+		strings.TrimSpace(env.SourceUUID),
+	))
+	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
+		return aci
+	}
+	return b.resolveUnambiguousContactAddress(signalEnvelopeSource(env))
+}
+
+func (b *Bridge) resolveReactionTargetAuthor(reaction *signalReaction, account string) string {
+	if reaction == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(firstNonEmpty(
+		reaction.Target.AuthorNumber,
+		reaction.TargetAuthorNumber,
+	))
+	aci := normalizeSignalAddress(firstNonEmpty(
+		reaction.Target.AuthorACI,
+		reaction.Target.AuthorServiceID,
+		reaction.Target.AuthorUUID,
+		reaction.TargetAuthorACI,
+		reaction.TargetAuthorServiceID,
+		reaction.TargetAuthorUUID,
+	))
+	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
+		return aci
+	}
+	return b.resolveUnambiguousContactAddress(signalReactionTargetAuthor(reaction, account))
 }
 
 func signalReactionActorID(env *signalEnvelope) string {

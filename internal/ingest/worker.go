@@ -1782,88 +1782,10 @@ func signalCapturedAccountFromPayload(payload []byte) string {
 }
 
 func (w *Worker) reconcileActiveSignalSelf(accountID, activeRaw string, keepIdentityIDs ...string) error {
-	activeRaw = strings.TrimSpace(activeRaw)
-	if activeRaw == "" {
+	if w == nil || w.store == nil {
 		return nil
 	}
-	keepIDs := map[string]bool{}
-	for _, id := range keepIdentityIDs {
-		if trimmed := strings.TrimSpace(id); trimmed != "" {
-			keepIDs[trimmed] = true
-		}
-	}
-	allIdentities, err := w.store.ListIdentities(accountID)
-	if err != nil {
-		return err
-	}
-	keepCanon := map[string]bool{}
-	activeKey, activeKeyErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), activeRaw)
-	if activeKeyErr == nil {
-		activeLower := strings.ToLower(activeKey.Canonical)
-		keepCanon[activeLower] = true
-		// Build a strict 1:1 cross-kind (e164 <-> signal_aci) verified alias
-		// graph across all stored Signal identities so reconnecting an account
-		// restores IsSelf=true on its verified aliases even after both were
-		// previously demoted, without ever conflating ambiguous links.
-		edges := map[string]map[string]struct{}{}
-		addEdge := func(a, b string) {
-			aLower := strings.ToLower(strings.TrimSpace(a))
-			bLower := strings.ToLower(strings.TrimSpace(b))
-			if aLower == "" || bLower == "" || aLower == bLower {
-				return
-			}
-			if edges[aLower] == nil {
-				edges[aLower] = map[string]struct{}{}
-			}
-			edges[aLower][bLower] = struct{}{}
-			if edges[bLower] == nil {
-				edges[bLower] = map[string]struct{}{}
-			}
-			edges[bLower][aLower] = struct{}{}
-		}
-		for _, ident := range allIdentities {
-			if ident.Kind != sqlite.IdentityKind("e164") && ident.Kind != sqlite.IdentityKind("signal_aci") {
-				continue
-			}
-			var meta struct {
-				SignalAliases []string `json:"signal_aliases"`
-			}
-			if json.Unmarshal([]byte(ident.MetadataJSON), &meta) != nil {
-				continue
-			}
-			for _, alias := range meta.SignalAliases {
-				aKey, aErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), alias)
-				if aErr != nil {
-					continue
-				}
-				crossKind := (ident.Kind == sqlite.IdentityKind("e164") && aKey.Kind == "signal_aci") ||
-					(ident.Kind == sqlite.IdentityKind("signal_aci") && aKey.Kind == "e164")
-				if crossKind {
-					addEdge(ident.CanonicalValue, aKey.Canonical)
-				}
-			}
-		}
-		if len(edges[activeLower]) == 1 {
-			for peer := range edges[activeLower] {
-				if len(edges[peer]) == 1 {
-					keepCanon[peer] = true
-				}
-			}
-		}
-	}
-	nowMS := time.Now().UTC().UnixMilli()
-	for _, ident := range allIdentities {
-		shouldBeSelf := keepIDs[ident.IdentityID] || keepCanon[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))]
-		if ident.IsSelf == shouldBeSelf {
-			continue
-		}
-		ident.IsSelf = shouldBeSelf
-		ident.UpdatedAtMS = nowMS
-		if err := w.store.UpsertIdentity(ident); err != nil {
-			return err
-		}
-	}
-	return nil
+	return w.store.ReconcileActiveSignalSelf(accountID, activeRaw, keepIdentityIDs...)
 }
 
 func identityRaw(reference bridge.IdentityRef) string {
