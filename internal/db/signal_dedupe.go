@@ -319,6 +319,38 @@ func (s *Store) dedupeSignalMessages() error {
 		WHERE copy.rn > 1`); err != nil {
 		return err
 	}
+	// Transfer consistent durable author ACI evidence from losing duplicates to
+	// their survivor before deleting duplicates, while rejecting conflicting
+	// author ACI claims across any copies in the same deduped group.
+	if _, err := tx.Exec(`
+		DELETE FROM signal_message_author_acis
+		WHERE message_id IN (
+			SELECT grp.message_id
+			FROM _signal_dedupe_ranks AS grp
+			WHERE grp.kept_id IN (
+				SELECT copy.kept_id
+				FROM _signal_dedupe_ranks AS copy
+				INNER JOIN signal_message_author_acis AS a ON a.message_id = copy.message_id
+				GROUP BY copy.kept_id
+				HAVING COUNT(DISTINCT lower(a.author_aci)) > 1
+			)
+		)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
+		SELECT
+			kept.message_id,
+			kept.conversation_id,
+			kept.timestamp_ms,
+			MIN(lower(a.author_aci))
+		FROM _signal_dedupe_ranks AS copy
+		INNER JOIN signal_message_author_acis AS a ON a.message_id = copy.message_id
+		INNER JOIN messages AS kept ON kept.message_id = copy.kept_id
+		GROUP BY copy.kept_id
+		HAVING COUNT(DISTINCT lower(a.author_aci)) = 1`); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`
 		UPDATE messages
 		SET signal_desktop_reaction_server_ts = MAX(

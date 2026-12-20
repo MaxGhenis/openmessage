@@ -409,6 +409,15 @@ func TestSignalDesktopImportRespectsLiveObservedPhoneAmbiguityAndAuthorACI(t *te
 		},
 		Messages: []signalDesktopMessageRow{
 			{
+				ID:              "orig-a-rescan",
+				ConversationID:  "grp",
+				Type:            "incoming",
+				Source:          sharedPhone,
+				SourceServiceID: aciA,
+				Body:            "A phone-keyed message",
+				SentAt:          origTS,
+			},
+			{
 				ID:             "reply-quoting-b",
 				ConversationID: "grp",
 				Type:           "incoming",
@@ -438,5 +447,82 @@ func TestSignalDesktopImportRespectsLiveObservedPhoneAmbiguityAndAuthorACI(t *te
 	replyAID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, "+15551110002", origTS+2_000)
 	if gotA, err := store.GetMessageByID(replyAID); err != nil || gotA == nil || gotA.ReplyToID != origMsgID {
 		t.Fatalf("A quote did not link to A's ACI-proven phone-keyed message: %+v, want ReplyToID=%q, err=%v", gotA, origMsgID, err)
+	}
+	// Rescanning A's original message under phone ambiguity must reuse the
+	// existing phone-keyed row rather than duplicating an ACI-keyed copy.
+	grpMsgs, err := store.GetMessagesByConversation(groupConvID, 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(groupConvID): %v", err)
+	}
+	if len(grpMsgs) != 3 {
+		t.Fatalf("group message count after Desktop rescan = %d, want 3 (no duplicate for A)", len(grpMsgs))
+	}
+
+	// Desktop-originated group message carrying (phone, ACI A) without any
+	// private contact record must persist BOTH signal_message_author_acis AND
+	// signal_observed_phone_acis so a later incremental export with B -> phone
+	// resolves ACI-only quotes of A while blocking B's quote from linking to A.
+	const (
+		deskPhone = "+15558886666"
+		deskACIA  = "33333333-aaaa-4444-8888-333333333333"
+		deskACIB  = "44444444-bbbb-4444-8888-444444444444"
+		deskTS    = int64(1_700_000_055_000)
+	)
+	export1Dir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "grp", Type: "group", Name: "Ambig Group", GroupID: groupID},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:              "desk-orig-a",
+				ConversationID:  "grp",
+				Type:            "incoming",
+				Source:          deskPhone,
+				SourceServiceID: deskACIA,
+				Body:            "Desktop A message without contact",
+				SentAt:          deskTS,
+			},
+		},
+	})
+	if _, err := (&SignalDesktop{SupportDir: export1Dir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(export1): %v", err)
+	}
+	deskOrigID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, deskPhone, deskTS)
+	export2Dir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer-b2", Type: "private", ProfileFullName: "Peer B2", E164: deskPhone, ServiceID: deskACIB},
+			{ID: "grp", Type: "group", Name: "Ambig Group", GroupID: groupID},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "desk-quote-a-only",
+				ConversationID: "grp",
+				Type:           "incoming",
+				Source:         "+15551110003",
+				Body:           "aci-only quote of A",
+				SentAt:         deskTS + 1_000,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q,"text":"Desktop A message without contact"}`, deskTS, deskACIA),
+			},
+			{
+				ID:             "desk-quote-b",
+				ConversationID: "grp",
+				Type:           "incoming",
+				Source:         "+15551110004",
+				Body:           "quote of B must not match A",
+				SentAt:         deskTS + 2_000,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"author":%q,"authorAci":%q,"text":"Desktop A message without contact"}`, deskTS, deskPhone, deskACIB),
+			},
+		},
+	})
+	if _, err := (&SignalDesktop{SupportDir: export2Dir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(export2): %v", err)
+	}
+	deskQuoteAID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, "+15551110003", deskTS+1_000)
+	if gotQA, err := store.GetMessageByID(deskQuoteAID); err != nil || gotQA == nil || gotQA.ReplyToID != deskOrigID {
+		t.Fatalf("ACI-only quote of Desktop A message = %+v, want ReplyToID=%q, err=%v", gotQA, deskOrigID, err)
+	}
+	deskQuoteBID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, "+15551110004", deskTS+2_000)
+	if gotQB, err := store.GetMessageByID(deskQuoteBID); err != nil || gotQB == nil || gotQB.ReplyToID != "" {
+		t.Fatalf("B quote in export2 wrongly matched Desktop A message: %+v, err=%v", gotQB, err)
 	}
 }

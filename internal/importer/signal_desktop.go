@@ -219,6 +219,24 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 	uniqueAliases, ambiguousPhones := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases, msgObservedPairs, persistedObserved)
+	// Persist observed (phone, ACI) pairs from Desktop messages and private
+	// conversations into signal_observed_phone_acis (strictly as ambiguity
+	// evidence, never promoted into signal_account_aliases) so subsequent
+	// incremental exports or live frames detect phone reuse across imports.
+	recordObserved := func(a, b string) {
+		a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+		if strings.HasPrefix(a, "+") && b != "" && !strings.HasPrefix(b, "+") {
+			_ = store.RecordSignalObservedPhoneACI(a, b)
+		} else if strings.HasPrefix(b, "+") && a != "" && !strings.HasPrefix(a, "+") {
+			_ = store.RecordSignalObservedPhoneACI(b, a)
+		}
+	}
+	for _, pair := range msgObservedPairs {
+		recordObserved(pair[0], pair[1])
+	}
+	for _, c := range exported.Conversations {
+		recordObserved(c.E164, c.ServiceID)
+	}
 	if myAddr := strings.TrimSpace(s.MyAddress); myAddr != "" {
 		for _, c := range exported.Conversations {
 			e164 := strings.TrimSpace(c.E164)
@@ -364,11 +382,43 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		// row's sender is copied in, so a senderless import never borrows
 		// another account's identity to consume an identified placeholder.
 		importSender := strings.TrimSpace(msg.SenderNumber)
+		isGroupConvo := strings.EqualFold(strings.TrimSpace(rawConvo.Type), "group")
+		explicitACI := strings.TrimSpace(row.SourceServiceID)
+		if explicitACI == "" && !isGroupConvo {
+			explicitACI = strings.TrimSpace(rawConvo.ServiceID)
+		}
+		if strings.HasPrefix(explicitACI, "+") {
+			explicitACI = ""
+		}
 		existing, _ := store.GetMessageByID(msg.MessageID)
+		incomingReceived := row.SentAt <= 0 || strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
+		if existing == nil && !msg.IsFromMe && !incomingReceived && explicitACI != "" && msg.TimestampMS > 0 {
+			// If this incoming message was previously stored under a phone hash
+			// before phone ambiguity emerged, reuse the unique durable author
+			// ACI match so Desktop rescans update in place instead of creating
+			// a duplicate ACI-keyed copy.
+			byACI, aciErr := store.FindSignalMessageByAuthorACI(msg.ConversationID, explicitACI, msg.TimestampMS)
+			if aciErr == nil && byACI == nil && !isGroupConvo {
+				rawPhone := strings.TrimSpace(row.Source)
+				if rawPhone == "" {
+					rawPhone = strings.TrimSpace(rawConvo.E164)
+				}
+				if strings.HasPrefix(rawPhone, "+") {
+					if phoneConv := "signal:" + rawPhone; phoneConv != msg.ConversationID {
+						byACI, aciErr = store.FindSignalMessageByAuthorACI(phoneConv, explicitACI, msg.TimestampMS)
+					}
+				}
+			}
+			if aciErr == nil && byACI != nil {
+				msg.ConversationID = byACI.ConversationID
+				msg.MessageID = byACI.MessageID
+				msg.SourceID = byACI.SourceID
+				existing = byACI
+			}
+		}
 		sameAccount := existing != nil && existing.IsFromMe && msg.IsFromMe &&
 			signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, aliasIdx)
 		existingReceived := existing != nil && strings.HasPrefix(strings.TrimSpace(existing.SourceID), "received:")
-		incomingReceived := row.SentAt <= 0 || strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
 		durableGenuine, provErr := store.IsSignalGenuineSend(msg.MessageID)
 		if provErr != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s provenance lookup: %v", row.ID, provErr))
@@ -611,7 +661,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS)
+			upsertRes, err = store.UpsertSignalDesktopMessageWithAuthorACI(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS, explicitACI)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -636,7 +686,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			var err error
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS)
+			upsertRes, err = store.UpsertSignalDesktopMessageWithAuthorACI(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS, explicitACI)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue

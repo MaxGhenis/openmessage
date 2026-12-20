@@ -806,6 +806,7 @@ func (s *Store) migrate() error {
 		return fmt.Errorf("create signal_desktop_edited table: %w", err)
 	}
 	s.db.Exec(`ALTER TABLE signal_desktop_edited ADD COLUMN edit_ts INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_desktop_edited_edit_ts ON signal_desktop_edited(edit_ts)`)
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS signal_account_aliases (
 			account TEXT NOT NULL,

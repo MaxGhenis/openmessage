@@ -203,6 +203,57 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 			return m.MessageID, nil
 		}
 	}
+	// Quotes naming a Desktop-only edit timestamp (persisted in
+	// signal_desktop_edited.edit_ts rather than live signal_edit_times) still
+	// resolve through the same eligibility and author checks.
+	if timeMS > 0 {
+		rows, dErr := s.db.Query(`
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE message_id IN (
+				SELECT message_id
+				FROM signal_desktop_edited
+				WHERE edit_ts = ?
+			)
+				AND conversation_id = ?
+				AND `+signalDuplicateEligible+`
+			ORDER BY message_id ASC`,
+			timeMS, conversationID,
+		)
+		if dErr != nil {
+			return "", dErr
+		}
+		desktopEdited, scanErr := scanMessages(rows)
+		rows.Close()
+		if scanErr != nil {
+			return "", scanErr
+		}
+		var desktopMatch string
+		for _, m := range desktopEdited {
+			if strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+				continue
+			}
+			ok := quoted(m)
+			if !ok {
+				var aciErr error
+				ok, aciErr = s.messageMatchesAuthorACI(s.db, m.MessageID, authors)
+				if aciErr != nil {
+					return "", aciErr
+				}
+			}
+			if !ok {
+				continue
+			}
+			if desktopMatch != "" {
+				desktopMatch = ""
+				break
+			}
+			desktopMatch = m.MessageID
+		}
+		if desktopMatch != "" {
+			return desktopMatch, nil
+		}
+	}
 	return "", nil
 }
 
@@ -1456,6 +1507,17 @@ func signalSenderMatchesAliases(storedSender, importSender string, allowedAliase
 //   - Records genuine-send provenance when isGenuine, and clears replies pointing
 //     to a received-only row inside the same transaction.
 func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, placeholderID, desktopReactions string, desktopServerTS int64, desktopEditTS int64) (SignalDesktopUpsertResult, error) {
+	return s.upsertSignalDesktopMessage(m, importSender, allowedSenderAliases, isGenuine, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, placeholderID, desktopReactions, desktopServerTS, desktopEditTS, "")
+}
+
+// UpsertSignalDesktopMessageWithAuthorACI behaves like
+// UpsertSignalDesktopMessage while atomically persisting an explicit incoming
+// author ACI association in signal_message_author_acis.
+func (s *Store) UpsertSignalDesktopMessageWithAuthorACI(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, placeholderID, desktopReactions string, desktopServerTS int64, desktopEditTS int64, authorACI string) (SignalDesktopUpsertResult, error) {
+	return s.upsertSignalDesktopMessage(m, importSender, allowedSenderAliases, isGenuine, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, placeholderID, desktopReactions, desktopServerTS, desktopEditTS, authorACI)
+}
+
+func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, placeholderID, desktopReactions string, desktopServerTS int64, desktopEditTS int64, authorACI string) (SignalDesktopUpsertResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
@@ -1712,6 +1774,11 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	if isGenuine {
 		if err := markSignalGenuineSendTx(tx, &copyMsg); err != nil {
 			return SignalDesktopUpsertResult{}, err
+		}
+		if !copyMsg.IsFromMe && strings.TrimSpace(authorACI) != "" {
+			if err := recordSignalMessageAuthorACITx(tx, &copyMsg, authorACI); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
 		}
 	}
 	// Persist Desktop edit provenance and timestamp in signal_desktop_edited
