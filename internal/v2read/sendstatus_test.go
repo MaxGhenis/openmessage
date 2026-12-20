@@ -121,6 +121,38 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		t.Fatalf("confirmed DTO = %+v, want Status=sent IdempotencyKey=key-confirmed-msg", got)
 	}
 
+	// confirmed outbox + OUTGOING_FAILED* legacy_send_status → failed with suppressed IdempotencyKey
+	enqueue(t, "confirmed-then-failed-msg")
+	cfl := lease(t, "confirmed-then-failed-msg")
+	if err := outbox.MarkTransportCalled(ctx, sqlite.Attempt{
+		OutboxID:   "outbox-confirmed-then-failed-msg",
+		LeaseToken: *cfl.LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(confirmed-then-failed): %v", err)
+	}
+	if err := outbox.Confirm(ctx, sqlite.Confirmation{
+		OutboxID:       "outbox-confirmed-then-failed-msg",
+		LeaseToken:     *cfl.LeaseToken,
+		ResultRemoteID: "permanent-confirmed-then-failed",
+	}); err != nil {
+		t.Fatalf("Confirm(confirmed-then-failed): %v", err)
+	}
+	failedStatus := "OUTGOING_FAILED_GENERIC"
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:        "confirmed-then-failed-msg",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "permanent-confirmed-then-failed",
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             "body-confirmed-then-failed-msg",
+		LegacySendStatus: &failedStatus,
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     sourceTestTimeMS,
+	})
+	if got := statusFor(t, "confirmed-then-failed-msg"); got.Status != db.OutgoingSendStatusFailed || got.IdempotencyKey != "" {
+		t.Fatalf("confirmed+failed DTO = %+v, want Status=failed IdempotencyKey=\"\"", got)
+	}
+
 	// store_failed → sent, repaired SourceID from result_remote_id, and later SentAtMS
 	enqueue(t, "storefailed-msg")
 	sfLease := lease(t, "storefailed-msg")

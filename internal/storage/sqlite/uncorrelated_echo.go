@@ -469,11 +469,12 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 			rows.Close()
 			return 0, false, fmt.Errorf("scan echo row: %w", err)
 		}
-		if bridge.IsNonEditableSendStatus(legacySendStatus) {
+		isCurrentIncoming := incoming != nil && echo.remoteMessageID == incoming.remoteMessageID
+		if !isCurrentIncoming && bridge.IsNonEditableSendStatus(legacySendStatus) {
 			continue
 		}
 		echo.class = mediaClass(mime)
-		if incoming != nil && echo.remoteMessageID == incoming.remoteMessageID {
+		if isCurrentIncoming {
 			incomingIsRow = true
 		}
 		echoes = append(echoes, echo)

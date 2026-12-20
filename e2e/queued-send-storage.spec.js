@@ -325,6 +325,7 @@ test('a confirmed retry is removed after its sending tab closes even without a m
   await page.locator('#conversation-list .convo-name').getByText('Weekend Hiking Group', { exact: true }).first().click();
   await expect(page.locator('#chat-header-name')).toHaveText('Weekend Hiking Group');
   await unrelatedFetch;
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
   expect(await savedTexts(page)).toEqual([text]);
 
   await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
@@ -1032,28 +1033,8 @@ test('without Web Locks query, another tab does not prune an active sending atta
   await inFlight;
   await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
 
-  // Finish the held upload, then simulate an abandoned sending entry without
-  // Web Locks (aged lease_at, sender closed) and verify other prunes it on confirm.
-  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
-  release();
-  expect((await answered).ok()).toBe(true);
-  await expect.poll(() => saved(page)).toEqual([]);
-
-  await page.evaluate(({ targetID, convoID }) => {
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-      id: targetID,
-      conversation_id: convoID,
-      platform: 'sms',
-      type: 'media',
-      file_name: 'nolock-media.png',
-      mime_type: 'image/png',
-      file_size: 91,
-      timestamp_ms: Date.now() - 120_000,
-      sending_at: Date.now() - 120_000,
-      lease_at: Date.now() - 120_000,
-      status: 'sending',
-    }]));
-  }, { targetID: id, convoID: threadID });
+  // While held is still active and lease_at is fresh (even without navigator.locks.query),
+  // other tab must not prune the active upload or its attachment bytes.
   await request.post('/_e2e/messages', {
     data: {
       body: '[Photo]',
@@ -1064,6 +1045,55 @@ test('without Web Locks query, another tab does not prune an active sending atta
       timestamp_ms: Date.now(),
       status: 'OUTGOING_DELIVERED',
       idempotency_key: id,
+    },
+  });
+  await expect(other.locator('#messages-area .msg .msg-retry-send')).toHaveCount(0);
+  expect(await savedStatuses(page)).toEqual(['sending']);
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  // Finish the held upload, then simulate an abandoned sending entry without
+  // Web Locks (aged lease_at, sender closed) with stored bytes present before
+  // cleanup, and verify other prunes both the entry and its IDB attachment bytes.
+  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
+  release();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+
+  // Now queue a second photo that fails, confirm it on the server, and mark it
+  // abandoned (aged lease_at, no sender); verify other prunes both entry and IDB bytes.
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'abandoned-nolock.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  await expect(failedBubble).toHaveCount(1);
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+  const [{ id: abandonedID }] = await saved(page);
+  expect(await storedFiles(other)).toEqual([photo.toString('base64')]);
+  await page.evaluate(({ targetID, convoID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: targetID,
+      conversation_id: convoID,
+      platform: 'sms',
+      type: 'media',
+      file_name: 'abandoned-nolock.png',
+      mime_type: 'image/png',
+      file_size: 91,
+      timestamp_ms: Date.now() - 120_000,
+      sending_at: Date.now() - 120_000,
+      lease_at: Date.now() - 120_000,
+      status: 'sending',
+    }]));
+  }, { targetID: abandonedID, convoID: threadID });
+  await request.post('/_e2e/messages', {
+    data: {
+      body: '[Photo]',
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: Date.now(),
+      status: 'OUTGOING_DELIVERED',
+      idempotency_key: abandonedID,
     },
   });
   await openThread(other);

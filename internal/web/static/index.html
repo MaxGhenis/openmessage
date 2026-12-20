@@ -12325,13 +12325,76 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   const queuedSendFallbackSerial = new Map();
+  const PENDING_SEND_TOMBSTONES_KEY = 'openmessage.dismissedPendingSends.v1';
+  const PENDING_SEND_MUTEX_PREFIX = 'openmessage.pendingSendMutex:';
+  const queuedSendTabID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+  function readQueuedSendTombstones() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(PENDING_SEND_TOMBSTONES_KEY) || '[]');
+      return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordQueuedSendTombstones(ids) {
+    if (!ids || !ids.length) return;
+    try {
+      const existing = readQueuedSendTombstones();
+      const merged = [...new Set([...existing, ...ids])].slice(-50);
+      localStorage.setItem(PENDING_SEND_TOMBSTONES_KEY, JSON.stringify(merged));
+    } catch {}
+  }
+
+  function isQueuedSendTombstoned(id) {
+    return !!id && readQueuedSendTombstones().includes(id);
+  }
+
+  async function acquireCrossTabMutex(id) {
+    const key = `${PENDING_SEND_MUTEX_PREFIX}${id}`;
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      let cur = null;
+      try {
+        cur = JSON.parse(localStorage.getItem(key) || 'null');
+      } catch {
+        cur = null;
+      }
+      if (!cur || Number(cur.expires_at || 0) <= Date.now() || cur.owner === queuedSendTabID) {
+        try {
+          localStorage.setItem(key, JSON.stringify({ owner: queuedSendTabID, expires_at: Date.now() + 2500 }));
+          const check = JSON.parse(localStorage.getItem(key) || 'null');
+          if (check && check.owner === queuedSendTabID) {
+            return () => {
+              try {
+                const held = JSON.parse(localStorage.getItem(key) || 'null');
+                if (held && held.owner === queuedSendTabID) localStorage.removeItem(key);
+              } catch {}
+            };
+          }
+        } catch {
+          return () => {};
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    return () => {};
+  }
 
   function withQueuedSendLock(id, fn, mode = 'exclusive') {
     if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
       return navigator.locks.request(queuedSendLockName(id), { mode }, fn);
     }
     const prev = queuedSendFallbackSerial.get(id) || Promise.resolve();
-    const next = prev.catch(() => {}).then(fn);
+    const next = prev.catch(() => {}).then(async () => {
+      const release = mode === 'exclusive' ? await acquireCrossTabMutex(id) : () => {};
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    });
     queuedSendFallbackSerial.set(id, next);
     next.finally(() => {
       if (queuedSendFallbackSerial.get(id) === next) {
@@ -12676,6 +12739,7 @@ html[data-theme="light"] .theme-icon-moon {
 
   function removePrunedQueuedSends(toRemove) {
     if (!toRemove || !toRemove.length) return;
+    recordQueuedSendTombstones(toRemove);
     saveQueuedSends(...toRemove);
     toRemove.forEach(id => {
       deletePendingSendFile(id).catch(err => console.warn('Failed to delete confirmed queued send attachment:', err));
@@ -12822,7 +12886,10 @@ html[data-theme="light"] .theme-icon-moon {
       : null;
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item) {
-        settlingQueuedSends.delete(id);
+        if (!preserveVisible) {
+      recordQueuedSendTombstones([id]);
+    }
+    settlingQueuedSends.delete(id);
         continue;
       }
       if (
@@ -12872,10 +12939,14 @@ html[data-theme="light"] .theme-icon-moon {
     const item = findQueuedSend(id);
     if (!item) return null;
     const prevSnapshot = requirePersist ? { ...item } : null;
+    const wasUnsaved = requirePersist ? unsavedQueuedSendIDs.has(id) : false;
     Object.assign(item, patch);
     if (!saveQueuedSends(id) && requirePersist) {
       Object.keys(item).forEach(k => { delete item[k]; });
       Object.assign(item, prevSnapshot);
+      if (!wasUnsaved) {
+        unsavedQueuedSendIDs.delete(id);
+      }
       return null;
     }
     if (!persistOnly && activeConvoId === item.conversation_id) {
@@ -12919,6 +12990,9 @@ html[data-theme="light"] .theme-icon-moon {
         console.warn('Failed to delete accepted pending attachment:', err);
       });
       return;
+    }
+    if (!preserveVisible) {
+      recordQueuedSendTombstones([id]);
     }
     settlingQueuedSends.delete(id);
     const threadToken = activeThreadToken;
@@ -13218,10 +13292,29 @@ html[data-theme="light"] .theme-icon-moon {
         if (!item) break;
         attemptedIDs.add(item.id);
         await withQueuedSendLock(item.id, async () => {
-          const stored = storedQueuedSends().find(candidate => candidate && candidate.id === item.id);
           const liveItem = findQueuedSend(item.id);
           if (!liveItem || !queuedSendCanFlush(liveItem)) return;
-          if (stored && String(stored.status || '').trim() === 'failed') return;
+          if (isQueuedSendTombstoned(item.id)) {
+            pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== item.id);
+            if (activeConvoId === liveItem.conversation_id) {
+              syncQueuedSendsForActiveConversation();
+            }
+            return;
+          }
+          const stored = storedQueuedSends().find(candidate => candidate && candidate.id === item.id);
+          if (stored && (
+            String(stored.status || '').trim() === 'failed'
+            || queuedSendEffectiveKey(stored) !== queuedSendEffectiveKey(liveItem)
+          )) {
+            const normalized = normalizeQueuedSend(stored);
+            if (normalized) {
+              pendingSendQueue = pendingSendQueue.map(c => (c.id === item.id ? normalized : c));
+            }
+            if (activeConvoId === liveItem.conversation_id) {
+              syncQueuedSendsForActiveConversation();
+            }
+            return;
+          }
           const googleGenerationAtSend = googleConnectionGeneration();
           const nowMS = Date.now();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: nowMS, lease_at: nowMS, last_error: '' });
@@ -13309,6 +13402,26 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+  function exclusiveLockStateForID(id, stored) {
+    const canQueryLocks = typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.query === 'function';
+    if (!canQueryLocks) return null;
+    return {
+      liveIDs: new Set(),
+      checkedIDs: new Map([[id, Number((stored && stored.sending_at) || 0)]]),
+    };
+  }
+
+  function effectiveStoredQueuedSendStatus(stored, lockState) {
+    const rawStatus = String((stored && stored.status) || '').trim();
+    if (rawStatus === 'sending' && storedSendingQueuedSendIsLive(stored, lockState) === false) {
+      return 'failed';
+    }
+    if (rawStatus === 'pending' && Date.now() - Number((stored && stored.timestamp_ms) || 0) > PENDING_SEND_MAX_AGE_MS) {
+      return 'failed';
+    }
+    return rawStatus;
+  }
+
   function recoverAbandonedOrExpiredStoredQueuedSend(id, stored, lockState) {
     if (!stored) return stored;
     const rawStatus = String(stored.status || '').trim();
@@ -13338,9 +13451,8 @@ html[data-theme="light"] .theme-icon-moon {
     let updated = null;
     let blockedReason = '';
     await withQueuedSendLock(id, async () => {
-      const lockState = await queryLiveQueuedSendLockState().catch(() => null);
       let stored = storedQueuedSends().find(candidate => candidate && candidate.id === id);
-      if (!stored) {
+      if (!stored || isQueuedSendTombstoned(id)) {
         if (expectedItem) {
           pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
           if (activeConvoId === expectedItem.conversation_id) {
@@ -13350,11 +13462,11 @@ html[data-theme="light"] .theme-icon-moon {
         blockedReason = 'Queued message is no longer available.';
         return;
       }
-      stored = recoverAbandonedOrExpiredStoredQueuedSend(id, stored, lockState);
-      const storedStatus = String(stored.status || '').trim();
-      const storedRetryable = storedStatus === 'failed' || (storedStatus === 'pending' && !!stored.wait_for_reconnect);
+      const lockState = exclusiveLockStateForID(id, stored);
+      const effectiveStatus = effectiveStoredQueuedSendStatus(stored, lockState);
+      const storedRetryable = effectiveStatus === 'failed' || (effectiveStatus === 'pending' && !!stored.wait_for_reconnect);
       const sameAttempt = !expectedItem || (
-        storedStatus === expectedItem.status
+        effectiveStatus === expectedItem.status
         && Number(stored.attempts || 0) === Number(expectedItem.attempts || 0)
         && Number(stored.interrupted_at || 0) === Number(expectedItem.interrupted_at || 0)
         && queuedSendEffectiveKey(stored) === queuedSendEffectiveKey(expectedItem)
@@ -13372,6 +13484,7 @@ html[data-theme="light"] .theme-icon-moon {
         blockedReason = 'This message is already being retried.';
         return;
       }
+      stored = recoverAbandonedOrExpiredStoredQueuedSend(id, stored, lockState);
       const patch = {
         status: 'pending',
         sending_at: 0,
@@ -13411,9 +13524,8 @@ html[data-theme="light"] .theme-icon-moon {
     const expectedItem = findQueuedSend(id);
     let feedback = '';
     await withQueuedSendLock(id, async () => {
-      const lockState = await queryLiveQueuedSendLockState().catch(() => null);
       let stored = storedQueuedSends().find(candidate => candidate && candidate.id === id);
-      if (!stored) {
+      if (!stored || isQueuedSendTombstoned(id)) {
         if (expectedItem) {
           pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
           if (activeConvoId === expectedItem.conversation_id) {
@@ -13423,15 +13535,15 @@ html[data-theme="light"] .theme-icon-moon {
         feedback = 'Queued message is no longer available.';
         return;
       }
-      stored = recoverAbandonedOrExpiredStoredQueuedSend(id, stored, lockState);
-      const storedStatus = String(stored.status || '').trim();
+      const lockState = exclusiveLockStateForID(id, stored);
+      const effectiveStatus = effectiveStoredQueuedSendStatus(stored, lockState);
       const sameAttempt = !expectedItem || (
-        storedStatus === expectedItem.status
+        effectiveStatus === expectedItem.status
         && Number(stored.attempts || 0) === Number(expectedItem.attempts || 0)
         && Number(stored.interrupted_at || 0) === Number(expectedItem.interrupted_at || 0)
         && queuedSendEffectiveKey(stored) === queuedSendEffectiveKey(expectedItem)
       );
-      if (storedStatus !== 'failed' || !sameAttempt) {
+      if (effectiveStatus !== 'failed' || !sameAttempt) {
         const normalized = normalizeQueuedSend(stored);
         if (normalized) {
           pendingSendQueue = pendingSendQueue.some(c => c.id === id)
@@ -13444,6 +13556,7 @@ html[data-theme="light"] .theme-icon-moon {
         feedback = 'This message is already being retried.';
         return;
       }
+      stored = recoverAbandonedOrExpiredStoredQueuedSend(id, stored, lockState);
       await removeQueuedSend(id, { preserveScroll: true });
       feedback = 'Failed message dismissed.';
     }, 'exclusive');
@@ -16059,7 +16172,8 @@ html[data-theme="light"] .theme-icon-moon {
         const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
         if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
-        loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
+        pruneQueuedSendsConfirmedByMessages(msgs, convoId, queuedSendLockState);
+        loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
@@ -20732,9 +20846,11 @@ html[data-theme="light"] .theme-icon-moon {
           syncOutboxMode();
           if (activeConvoId && lastLatestThreadMessages.length) {
             const targetConvoID = activeConvoId;
+            const targetToken = activeThreadToken;
+            const targetGen = activeThreadCommittedGeneration;
             const snapshot = lastLatestThreadMessages;
             const finalizeV2Prune = (lockState) => {
-              if (activeConvoId !== targetConvoID) return;
+              if (activeConvoId !== targetConvoID || activeThreadToken !== targetToken || activeThreadCommittedGeneration !== targetGen) return;
               pruneQueuedSendsConfirmedByMessages(snapshot, targetConvoID, lockState);
               syncQueuedSendsForActiveConversation();
             };
