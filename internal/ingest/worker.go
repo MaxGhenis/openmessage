@@ -254,8 +254,14 @@ func (w *Worker) Run(ctx context.Context) error {
 	// Snapshot any unprocessed Signal inbox rows already persisted before this
 	// worker started so startup recovery never lets a pre-existing stale frame
 	// self-promote over an established active Signal account before the live
-	// Signal adapter connects.
-	w.captureStartupSignalRecoveryIDs(ctx)
+	// Signal adapter connects. Fail closed if the snapshot query fails so
+	// unmarked startup frames cannot drain past the guard.
+	if err := w.captureStartupSignalRecoveryIDs(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("ingest worker startup recovery snapshot: %w", err)
+	}
 	w.drain(ctx)
 	for {
 		select {
@@ -729,13 +735,20 @@ func (w *Worker) SetActiveSignalAccount(accountID, connectedAccount string) {
 	w.signalActiveMu.Unlock()
 }
 
-func (w *Worker) captureStartupSignalRecoveryIDs(ctx context.Context) {
+func (w *Worker) captureStartupSignalRecoveryIDs(ctx context.Context) error {
 	if w == nil || w.messages == nil {
-		return
+		return nil
 	}
-	records, err := w.messages.Unprocessed(ctx)
-	if err != nil || len(records) == 0 {
-		return
+	var records []sqlite.InboxRecord
+	if err := retryTransient(ctx, func() error {
+		var err error
+		records, err = w.messages.Unprocessed(ctx)
+		return err
+	}); err != nil {
+		return err
+	}
+	if len(records) == 0 {
+		return nil
 	}
 	w.signalActiveMu.Lock()
 	if w.signalStartupRecoveryIDs == nil {
@@ -747,6 +760,17 @@ func (w *Worker) captureStartupSignalRecoveryIDs(ctx context.Context) {
 		}
 	}
 	w.signalActiveMu.Unlock()
+	return nil
+}
+
+func (w *Worker) isDisplacedByPinnedSignalAccount(accountID, candidateAccount string) bool {
+	if w == nil || strings.TrimSpace(candidateAccount) == "" {
+		return false
+	}
+	w.signalActiveMu.Lock()
+	connected := strings.TrimSpace(w.signalConnectedAccount[accountID])
+	w.signalActiveMu.Unlock()
+	return connected != "" && !signallive.AddressesMatch(candidateAccount, connected)
 }
 
 // ReconcileActiveSignalAccount atomically serializes connection-time Signal
@@ -797,23 +821,21 @@ func (w *Worker) canReconcileSignalSelf(accountID, candidateAccount string, gene
 		if w.store != nil {
 			// Pre-startup unprocessed Signal frames drained before the Signal
 			// adapter connects must never demote an already-established active
-			// self account or self-promote an old account over it.
+			// self account or self-promote an old account over it. Conversely,
+			// if the recovered frame already matches the established active
+			// self account, allow it even when a newer Signal frame exists.
 			selfIdents, err := w.store.ListSelfIdentities(accountID)
 			if err != nil {
 				return false
 			}
 			if len(selfIdents) > 0 {
-				matchesActiveSelf := false
 				for _, ident := range selfIdents {
 					if signallive.AddressesMatch(ident.CanonicalValue, candidateAccount) ||
 						signalIdentityMetadataHasAlias(ident.MetadataJSON, candidateAccount) {
-						matchesActiveSelf = true
-						break
+						return true
 					}
 				}
-				if !matchesActiveSelf {
-					return false
-				}
+				return false
 			}
 		}
 		if w.messages != nil && (generation > 0 || receivedAtMS > 0) {
@@ -2266,6 +2288,7 @@ func (w *Worker) resolveReactionTarget(
 					ctx,
 					accountID,
 					conversation.ConversationID,
+					remoteConversationID,
 					targetAuthor,
 					reaction.TargetTimestampMS,
 				); incErr != nil {
@@ -2800,16 +2823,23 @@ func (w *Worker) signalOutgoingRemoteID(
 			return "", nil, aliasErr
 		}
 		// Require positive ownership before allowing a stale/displaced account
-		// to claim a senderless outgoing outbox or Desktop row.
-		if !w.canReconcileSignalSelf(accountID, sender, 0) {
+		// to claim a senderless outgoing outbox or Desktop row, while always
+		// allowing the positively established active self account (unless
+		// explicitly displaced by a pinned connected account) to claim its own
+		// senderless row even during startup recovery of older frames.
+		if w.isDisplacedByPinnedSignalAccount(accountID, sender) {
 			allowSenderlessClaim = false
-		} else if !senderIsSelf && w.store != nil {
-			selfIdents, sErr := w.store.ListSelfIdentities(accountID)
-			if sErr != nil {
-				return "", nil, sErr
-			}
-			if len(selfIdents) > 0 {
+		} else if !senderIsSelf {
+			if !w.canReconcileSignalSelf(accountID, sender, 0) {
 				allowSenderlessClaim = false
+			} else if w.store != nil {
+				selfIdents, sErr := w.store.ListSelfIdentities(accountID)
+				if sErr != nil {
+					return "", nil, sErr
+				}
+				if len(selfIdents) > 0 {
+					allowSenderlessClaim = false
+				}
 			}
 		}
 		var ownedFallbacks []sqlite.Message

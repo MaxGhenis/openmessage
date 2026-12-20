@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // MessageDirection is the persisted direction of a normalized message.
@@ -295,18 +297,21 @@ func (r *MessageRepository) HasNewerProcessedSignalInbox(
 }
 
 // FindSignalIncomingTargetByAuthorACI locates a unique incoming Signal message
-// in conversationID at occurredAtMS that was originally stored under an E.164
-// sender identity (before phone ambiguity arose) when durable inbox provenance
-// proves the original envelope carried authorACI.
+// in conversationID (matching remoteConversationID) at occurredAtMS that was
+// originally stored under an E.164 sender identity (before phone ambiguity
+// arose) when durable inbox provenance proves the original incoming data
+// message envelope belonged to remoteConversationID and carried authorACI.
 func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 	ctx context.Context,
 	accountID string,
 	conversationID string,
+	remoteConversationID string,
 	authorACI string,
 	occurredAtMS int64,
 ) (Message, bool, error) {
 	authorACI = strings.TrimSpace(authorACI)
-	if authorACI == "" || strings.HasPrefix(authorACI, "+") || occurredAtMS <= 0 {
+	remoteConversationID = strings.TrimSpace(remoteConversationID)
+	if authorACI == "" || strings.HasPrefix(authorACI, "+") || remoteConversationID == "" || occurredAtMS <= 0 {
 		return Message{}, false, nil
 	}
 	rows, err := r.store.db.QueryContext(ctx, `
@@ -412,17 +417,21 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 		if cand.phone == "" {
 			continue
 		}
+		expectedPhoneRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, cand.phone, occurredAtMS)
+		if cand.msg.RemoteMessageID != expectedPhoneRemoteID {
+			continue
+		}
 		proven := false
 		for _, aciVal := range aciSpellings {
 			combinedKey := fmt.Sprintf("env:%s:%s:%d", cand.phone, aciVal, occurredAtMS)
-			var existingID string
+			var payload []byte
 			qErr := r.store.db.QueryRowContext(
 				ctx,
-				inboxByDedupeKeyQuery,
+				`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
 				accountID,
 				combinedKey,
-			).Scan(&existingID)
-			if qErr == nil && existingID != "" {
+			).Scan(&payload)
+			if qErr == nil && storedSignalIncomingPayloadMatches(payload, remoteConversationID, cand.phone, authorACI, occurredAtMS) {
 				proven = true
 				break
 			}
@@ -439,7 +448,7 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 				accountID,
 				legacyKey,
 			).Scan(&legacyPayload)
-			if qErr == nil && storedSignalPayloadMatchesACI(legacyPayload, authorACI) {
+			if qErr == nil && storedSignalIncomingPayloadMatches(legacyPayload, remoteConversationID, cand.phone, authorACI, occurredAtMS) {
 				proven = true
 			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 				return Message{}, false, fmt.Errorf("probe legacy signal inbox provenance: %w", qErr)
@@ -458,6 +467,85 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 		return Message{}, false, nil
 	}
 	return *matched, true, nil
+}
+
+func storedSignalIncomingPayloadMatches(
+	payload []byte,
+	remoteConversationID string,
+	expectedPhone string,
+	targetACI string,
+	occurredAtMS int64,
+) bool {
+	if len(payload) == 0 || strings.TrimSpace(targetACI) == "" || occurredAtMS <= 0 {
+		return false
+	}
+	var frame struct {
+		Line json.RawMessage `json:"line"`
+	}
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
+		return false
+	}
+	type signalEnvelopeProbe struct {
+		SourceNumber    string `json:"sourceNumber"`
+		SourceServiceID string `json:"sourceServiceId"`
+		SourceUUID      string `json:"sourceUuid"`
+		Timestamp       int64  `json:"timestamp"`
+		DataMessage     *struct {
+			Timestamp int64           `json:"timestamp"`
+			Reaction  json.RawMessage `json:"reaction"`
+			GroupInfo *struct {
+				GroupID string `json:"groupId"`
+			} `json:"groupInfo"`
+		} `json:"dataMessage"`
+	}
+	var probe struct {
+		Envelope signalEnvelopeProbe `json:"envelope"`
+		Result   *struct {
+			Envelope signalEnvelopeProbe `json:"envelope"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(frame.Line, &probe); err != nil {
+		return false
+	}
+	env := probe.Envelope
+	if env.DataMessage == nil && probe.Result != nil {
+		env = probe.Result.Envelope
+	}
+	if env.DataMessage == nil {
+		return false
+	}
+	// Reject reaction-only envelopes; provenance must come from the incoming
+	// data message itself.
+	if trimmedReaction := strings.TrimSpace(string(env.DataMessage.Reaction)); trimmedReaction != "" && trimmedReaction != "null" {
+		return false
+	}
+	msgTS := env.DataMessage.Timestamp
+	if msgTS == 0 {
+		msgTS = env.Timestamp
+	}
+	if msgTS != occurredAtMS {
+		return false
+	}
+	storedACI := strings.TrimSpace(env.SourceServiceID)
+	if storedACI == "" {
+		storedACI = strings.TrimSpace(env.SourceUUID)
+	}
+	if storedACI == "" || !strings.EqualFold(storedACI, strings.TrimSpace(targetACI)) {
+		return false
+	}
+	storedGroupID := ""
+	if env.DataMessage.GroupInfo != nil {
+		storedGroupID = strings.TrimSpace(env.DataMessage.GroupInfo.GroupID)
+	}
+	if wantGroupID, isGroup := strings.CutPrefix(strings.TrimSpace(remoteConversationID), "signal-group:"); isGroup {
+		return storedGroupID != "" && storedGroupID == strings.TrimSpace(wantGroupID)
+	}
+	if storedGroupID != "" {
+		return false
+	}
+	wantDirectPeer := strings.TrimPrefix(strings.TrimSpace(remoteConversationID), "signal:")
+	storedPhone := strings.TrimSpace(env.SourceNumber)
+	return storedPhone != "" && strings.EqualFold(storedPhone, strings.TrimSpace(expectedPhone)) && strings.EqualFold(storedPhone, wantDirectPeer)
 }
 
 // Unprocessed returns durable frames in receipt order. Multiple workers may
