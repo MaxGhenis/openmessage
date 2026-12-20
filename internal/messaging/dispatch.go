@@ -313,6 +313,15 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
+		if errors.Is(err, errReplyTargetUnreconciled) {
+			return s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureInvalidRequest),
+				code,
+				err,
+			)
+		}
 		return s.markPreCallFailure(
 			ctx,
 			item,
@@ -515,6 +524,15 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
+		if errors.Is(err, errReplyTargetUnreconciled) {
+			return s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureInvalidRequest),
+				code,
+				err,
+			)
+		}
 		return s.markPreCallFailure(
 			ctx,
 			item,

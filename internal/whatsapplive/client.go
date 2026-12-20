@@ -2376,7 +2376,8 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			return id, id != ""
 		},
 		SendEdit: func(target *db.Message, remoteID, body string) error {
-			_, err := b.sendEditRequest(target.ConversationID, remoteID, target.ReplyToID, body, "", false)
+			replyToID := b.resolveWhatsAppReplyStanzaID(target.ConversationID, target.ReplyToID)
+			_, err := b.sendEditRequest(target.ConversationID, remoteID, replyToID, body, "", false)
 			return err
 		},
 		OnMessagesChange:      onMessages,
@@ -6970,6 +6971,24 @@ func optionalProtoString(value string) *string {
 		return nil
 	}
 	return proto.String(value)
+}
+
+// resolveWhatsAppReplyStanzaID maps a stored legacy reply_to_id (which may be a
+// migrated message_id distinct from "whatsapp:<source_id>") back to the
+// authoritative WhatsApp stanza ID stored in the parent's source_id column.
+func (b *Bridge) resolveWhatsAppReplyStanzaID(conversationID, replyToID string) string {
+	replyToID = strings.TrimSpace(replyToID)
+	if replyToID == "" {
+		return ""
+	}
+	if b != nil && b.store != nil {
+		if parent, err := b.store.GetMessageByID(replyToID); err == nil && parent != nil && parent.ConversationID == conversationID {
+			if src := strings.TrimSpace(parent.SourceID); src != "" {
+				return strings.TrimPrefix(src, "whatsapp:")
+			}
+		}
+	}
+	return strings.TrimPrefix(replyToID, "whatsapp:")
 }
 
 func outgoingReplyContext(replyToID string) *waE2E.ContextInfo {

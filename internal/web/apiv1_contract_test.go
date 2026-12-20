@@ -1269,6 +1269,103 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		assertA3Status(t, h.postTextToConversation(t, aliceV2Hash, "shadow-hash-text-key", "alice secret text"), http.StatusConflict)
 		assertA3Status(t, postShadowMedia(t, aliceV2Hash), http.StatusConflict)
 	})
+
+	// 5. WhatsApp changed-target replay with colliding legacy/prefixed-source IDs:
+	// Parent A (whatsapp:original, SourceID "whatsapp:remote-1") requires a synthetic
+	// mirror copy while Parent B (whatsapp:remote-1, SourceID "remote-2") already
+	// exists in v2. Replaying A's submission with the same key & body targeting B
+	// must return 409 Conflict (never match A's synthetic legacy-reply ID).
+	t.Run("whatsapp changed-target replay with colliding legacy and prefixed source IDs returns 409", func(t *testing.T) {
+		h := newA3Harness(t, true)
+		h.registry.accountID = "whatsapp-primary"
+		h.registry.platform = bridge.PlatformWhatsApp
+		nowMS := time.Now().UnixMilli()
+		const waLegacyID = "whatsapp:15550007777@s.whatsapp.net"
+		waV2ID := v2keys.DeriveID("conversation", "whatsapp-primary", waLegacyID)
+
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: waLegacyID, Name: "WA Peer",
+			Participants:  `[{"name":"WA Peer","number":"+15550007777"}]`,
+			LastMessageTS: nowMS, SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(): %v", err)
+		}
+		if err := h.v2.UpsertAccount(sqlite.Account{
+			AccountID: "whatsapp-primary", BridgeKey: "whatsmeow", DisplayName: "WhatsApp",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := h.v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: waV2ID, AccountID: "whatsapp-primary", RemoteConversationID: waLegacyID,
+			Kind: sqlite.ConversationKindDirect, Title: "WA Peer",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		for _, m := range []*db.Message{
+			{
+				MessageID: "whatsapp:original", ConversationID: waLegacyID,
+				Body: "parent A", TimestampMS: nowMS - 2000,
+				Status: "delivered", SourcePlatform: "whatsapp", SourceID: "whatsapp:remote-1",
+			},
+			{
+				MessageID: "whatsapp:remote-1", ConversationID: waLegacyID,
+				Body: "parent B", TimestampMS: nowMS - 1000,
+				Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
+			},
+		} {
+			if err := h.legacy.UpsertMessage(m); err != nil {
+				t.Fatalf("legacy.UpsertMessage(%s): %v", m.MessageID, err)
+			}
+		}
+		// Seed Parent B directly in v2 under its SourceID "remote-2" (while Parent A
+		// is absent from v2 so replying to A creates a synthetic legacy-reply copy).
+		msgRepo, err := sqlite.NewMessageRepository(h.v2, time.Now)
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{
+			Message: sqlite.Message{
+				MessageID: "v2-wa-parent-b", AccountID: "whatsapp-primary", ConversationID: waV2ID,
+				RemoteMessageID: "remote-2", Direction: sqlite.MessageDirectionIncoming,
+				State: sqlite.MessageStateActive, Body: "parent B",
+				OccurredAtMS: nowMS - 1000, CreatedAtMS: nowMS - 1000, UpdatedAtMS: nowMS - 1000,
+			},
+		}); err != nil {
+			t.Fatalf("ImportMessage(parent B): %v", err)
+		}
+
+		postWAReply := func(t *testing.T, replyToID string) a3HTTPResponse {
+			t.Helper()
+			payload, err := json.Marshal(map[string]any{
+				"conversation_id": waLegacyID,
+				"body":            "wa collision reply body",
+				"reply_to_id":     replyToID,
+				"idempotency_key": "wa-colliding-reply-target-key",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return h.request(t, http.MethodPost, "/api/v1/outbox/text", "application/json", payload)
+		}
+
+		firstResp := postWAReply(t, "whatsapp:original")
+		assertA3Status(t, firstResp, http.StatusOK)
+		firstSub := decodeA3JSON[v1SubmissionResponse](t, firstResp.body)
+
+		// Exact replay targeting Parent A deduplicates cleanly.
+		replayA := postWAReply(t, "whatsapp:original")
+		assertA3Status(t, replayA, http.StatusOK)
+		if got := decodeA3JSON[v1SubmissionResponse](t, replayA.body); !got.Deduplicated || got.OutboxID != firstSub.OutboxID {
+			t.Fatalf("replay targeting Parent A = %+v, want deduplicated %q", got, firstSub.OutboxID)
+		}
+
+		// Changed-target replay targeting Parent B (whatsapp:remote-1) MUST return 409 Conflict.
+		assertA3Status(t, postWAReply(t, "whatsapp:remote-1"), http.StatusConflict)
+	})
 }
 
 func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {

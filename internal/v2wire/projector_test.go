@@ -1,6 +1,7 @@
 package v2wire
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -2437,6 +2439,22 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	if err != nil || afterPrefixedEcho == nil || afterPrefixedEcho.ReplyToID != "whatsapp:wa-r5-lid" {
 		t.Fatalf("afterPrefixedEcho ReplyToID = (%+v, %v), want %q", afterPrefixedEcho, err, "whatsapp:wa-r5-lid")
 	}
+
+	// Echo-first case with a brand-new message ID (no previously projected row):
+	// proves resolveWhatsAppReplyToIDTx itself resolves prefixed source_id without
+	// relying on existingVerifiedReplyToIDTx preserving an earlier projection.
+	if err := legacy.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
+		MessageID: "whatsapp:wa-echo-first-prefixed-1", ConversationID: waLegacyID,
+		Body: "echo-first prefixed reply", TimestampMS: nowMS + 300,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:wa-r5-explicit-source",
+		SourcePlatform: "whatsapp", SourceID: "wa-echo-first-prefixed-1",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(echo-first): %v", err)
+	}
+	echoFirst, err := legacy.GetMessageByID("whatsapp:wa-echo-first-prefixed-1")
+	if err != nil || echoFirst == nil || echoFirst.ReplyToID != "whatsapp:wa-r5-lid" {
+		t.Fatalf("echo-first ReplyToID = (%+v, %v), want %q", echoFirst, err, "whatsapp:wa-r5-lid")
+	}
 }
 
 func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarget(t *testing.T) {
@@ -2675,6 +2693,127 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 	}
 	if target, err := legacy.GetMessageByID(projectedReply2.ReplyToID); err != nil || target == nil || target.ConversationID != legacyID {
 		t.Fatalf("projected reply2 target %q = (%+v, %v), want existing message in %q", projectedReply2.ReplyToID, target, err, legacyID)
+	}
+}
+
+func TestGoogleProvisionalReplyExpiresAndRejectsTextAndCaptionedMedia(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-provisional-expiry"
+	v2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	nowMS := time.Now().UnixMilli()
+	clock := &projectorTestClock{now: time.UnixMilli(nowMS)}
+
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID, Name: "Alice",
+		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS: nowMS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{{
+		AccountID: googleAccountID, ConversationID: v2ID, IdentityID: alice.IdentityID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(): %v", err)
+	}
+
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true, MediaSend: true}}
+	service, err := messaging.NewMessageService(v2, registry, blobs, clock, messaging.CryptoIDSource{})
+	if err != nil {
+		t.Fatalf("NewMessageService(): %v", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, clock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	// 1. Confirm parent provisionally (never reconciled) and project its tmp_v2_ placeholder.
+	parentSub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "parent never reconciles", IdempotencyKey: "parent-never-reconciles",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(parent): %v", err)
+	}
+	parentQueued, err := outbox.FindByID(context.Background(), parentSub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(parent): %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: parentQueued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
+	})
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(parent): %v", err)
+	}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(parent): %v", err)
+	}
+	tmpParentID := db.GoogleV2PlaceholderID(parentQueued.TransportRequestID)
+
+	// 2. Queue both a text reply and a captioned media reply against tmp_v2_.
+	textReplySub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "text reply to unreconciled parent",
+		ReplyToID: tmpParentID, IdempotencyKey: "text-reply-expiry",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(reply): %v", err)
+	}
+	mediaReplySub, err := SubmitMedia(context.Background(), deps, MediaInput{
+		ConversationID: legacyID, Caption: "captioned media reply to unreconciled parent",
+		ReplyToID: tmpParentID, IdempotencyKey: "media-reply-expiry",
+		Filename: "photo.jpg", MIME: "image/jpeg", Content: bytes.NewReader([]byte("jpeg-bytes")),
+	})
+	if err != nil {
+		t.Fatalf("SubmitMedia(reply): %v", err)
+	}
+
+	// 3. Before EchoMaxLag expires, both replies defer cleanly without calling transport.
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(within window): %v", err)
+	}
+	for name, outboxID := range map[string]string{"text": textReplySub.OutboxID, "media": mediaReplySub.OutboxID} {
+		row, err := outbox.FindByID(context.Background(), outboxID)
+		if err != nil || row.State != sqlite.OutboxNotDispatched {
+			t.Fatalf("%s reply within window = (%+v, %v), want not_dispatched", name, row, err)
+		}
+	}
+
+	// 4. Advance clock past sqlite.EchoMaxLag: both text and captioned media replies
+	// must be rejected cleanly with reply_target_unreconciled and zero transport calls.
+	clock.now = clock.now.Add(sqlite.EchoMaxLag + 5*time.Second)
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(past window): %v", err)
+	}
+	for name, outboxID := range map[string]string{"text": textReplySub.OutboxID, "media": mediaReplySub.OutboxID} {
+		row, err := outbox.FindByID(context.Background(), outboxID)
+		if err != nil || row.State != sqlite.OutboxRejected || row.ErrorCode == nil || *row.ErrorCode != "reply_target_unreconciled" {
+			t.Fatalf("%s reply past window = (%+v, %v), want rejected (reply_target_unreconciled)", name, row, err)
+		}
+	}
+	if reqs := adapter.TextRequests(); len(reqs) != 1 {
+		t.Fatalf("text transport requests = %d, want 1 (parent only)", len(reqs))
+	}
+	if reqs := adapter.MediaRequests(); len(reqs) != 0 {
+		t.Fatalf("media transport requests = %d, want 0", len(reqs))
 	}
 }
 

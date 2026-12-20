@@ -820,4 +820,90 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 			t.Fatalf("weakerReport = %+v, want 0 carried and 1 uncarryable naming recipient snapshot", weakerReport)
 		}
 	})
+
+	t.Run("provisional google reply is uncarryable until parent reconciles", func(t *testing.T) {
+		old := seedGroupEndpoint(t, "old-prov-conv", "old-p-alice", "old-p-carol")
+		fresh := seedGroupEndpoint(t, "fresh-prov-conv", "fresh-p-alice", "fresh-p-carol")
+		const parentReqID = "req-parent-provisional-1"
+
+		// Enqueue and provisionally confirm parent in old store (result_remote_id == transport_request_id).
+		if _, _, err := old.OutboxRepository.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+			OutboxID: "old-parent-row", AccountID: "google-primary", ConversationID: "old-prov-conv",
+			Kind: sqlite.OutboxKindText, IdempotencyKey: "key-parent-prov", PayloadHash: "hash-parent-prov",
+			Operation: "text.send", LocalMessageID: "old-parent-msg", TransportRequestID: parentReqID,
+			ScheduledForMS: carryTestNowMS,
+		}, sqlite.Message{
+			MessageID: "old-parent-msg", ConversationID: "old-prov-conv", AccountID: "google-primary",
+			RemoteMessageID: parentReqID, Direction: sqlite.MessageDirectionOutgoing,
+			Body: "parent provisional", State: sqlite.MessageStateActive, OccurredAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("seed parent: %v", err)
+		}
+		leases, err := old.OutboxRepository.LeaseDue(ctx, sqlite.LeaseRequest{
+			Owner: "cutover-test", Limit: 5, Duration: time.Minute, Now: time.UnixMilli(carryTestNowMS),
+		})
+		if err != nil || len(leases) != 1 {
+			t.Fatalf("LeaseDue(parent) = (%+v, %v), want 1", leases, err)
+		}
+		if err := old.OutboxRepository.MarkTransportCalled(ctx, sqlite.Attempt{
+			OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken,
+			AttemptToken: "att-p1", StartedAt: time.UnixMilli(carryTestNowMS),
+		}); err != nil {
+			t.Fatalf("MarkTransportCalled(parent): %v", err)
+		}
+		if err := old.OutboxRepository.MarkConfirmed(ctx, sqlite.Confirmation{
+			OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken,
+			ResultRemoteID: parentReqID,
+		}); err != nil {
+			t.Fatalf("MarkConfirmed(parent): %v", err)
+		}
+
+		// Queue a reply referencing parentReqID.
+		replyTarget := parentReqID
+		if _, _, err := old.OutboxRepository.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+			OutboxID: "old-reply-row", AccountID: "google-primary", ConversationID: "old-prov-conv",
+			Kind: sqlite.OutboxKindText, IdempotencyKey: "key-reply-prov", PayloadHash: "hash-reply-prov",
+			Operation: "text.send", LocalMessageID: "old-reply-msg", TransportRequestID: "req-reply-1",
+			ScheduledForMS: carryTestNowMS + 1000,
+		}, sqlite.Message{
+			MessageID: "old-reply-msg", ConversationID: "old-prov-conv", AccountID: "google-primary",
+			RemoteMessageID: "req-reply-1", Direction: sqlite.MessageDirectionOutgoing,
+			Body: "reply to provisional parent", ReplyToRemoteID: &replyTarget,
+			State: sqlite.MessageStateActive, OccurredAtMS: carryTestNowMS + 1000,
+		}); err != nil {
+			t.Fatalf("seed reply: %v", err)
+		}
+
+		// While parent is still provisional, cutover must report the reply as uncarryable.
+		rep1, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(provisional): %v", err)
+		}
+		if len(rep1.Carried) != 0 || len(rep1.Uncarryable) != 1 || !strings.Contains(rep1.Uncarryable[0].Reason, "permanent Google message id") {
+			t.Fatalf("rep1 = %+v, want 0 carried and 1 uncarryable naming permanent Google message id", rep1)
+		}
+
+		// Once parent reconciles to a permanent ID, cutover carries the reply with the permanent quote ID.
+		const permID = "gm-parent-perm-999"
+		if _, err := old.OutboxRepository.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+			AccountID: "google-primary", TransportRequestID: parentReqID, ResultRemoteID: permID,
+		}); err != nil {
+			t.Fatalf("ReconcileConfirm(parent): %v", err)
+		}
+		rep2, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(reconciled): %v", err)
+		}
+		if len(rep2.Carried) != 1 || len(rep2.Uncarryable) != 0 {
+			t.Fatalf("rep2 = %+v, want 1 carried and 0 uncarryable", rep2)
+		}
+		freshMsgs, err := sqlite.NewMessageRepository(fresh.Store, func() time.Time { return time.UnixMilli(carryTestNowMS) })
+		if err != nil {
+			t.Fatalf("NewMessageRepository(fresh): %v", err)
+		}
+		carriedMsg, err := freshMsgs.GetMessage(ctx, "old-reply-msg")
+		if err != nil || carriedMsg.ReplyToRemoteID == nil || *carriedMsg.ReplyToRemoteID != permID {
+			t.Fatalf("carried reply message = (%+v, %v), want ReplyToRemoteID=%q", carriedMsg, err, permID)
+		}
+	})
 }

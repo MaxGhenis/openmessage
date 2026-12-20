@@ -216,6 +216,31 @@ func CarryPendingOutbox(
 			}
 		}
 
+		carriedReplyTo := intent.ReplyToRemoteID
+		if intent.ReplyParentState != nil {
+			parentState := *intent.ReplyParentState
+			resolvedParentID := ""
+			if intent.ReplyParentResultRemoteID != nil {
+				resolvedParentID = strings.TrimSpace(*intent.ReplyParentResultRemoteID)
+			}
+			provisionalID := ""
+			if intent.ReplyToRemoteID != nil {
+				provisionalID = strings.TrimSpace(*intent.ReplyToRemoteID)
+			}
+			if resolvedParentID != "" && resolvedParentID != provisionalID {
+				carriedReplyTo = &resolvedParentID
+			} else if intent.AccountID == "google-primary" &&
+				parentState != sqlite.OutboxCanceled &&
+				parentState != sqlite.OutboxRejected {
+				entry.Reason = fmt.Sprintf(
+					"reply target %q still awaits a permanent Google message id",
+					provisionalID,
+				)
+				report.Uncarryable = append(report.Uncarryable, entry)
+				continue
+			}
+		}
+
 		item := sqlite.NewOutboxItem{
 			OutboxID:           intent.OutboxID,
 			AccountID:          intent.AccountID,
@@ -236,7 +261,7 @@ func CarryPendingOutbox(
 			RemoteMessageID: intent.TransportRequestID,
 			Direction:       sqlite.MessageDirectionOutgoing,
 			Body:            intent.Body,
-			ReplyToRemoteID: intent.ReplyToRemoteID,
+			ReplyToRemoteID: carriedReplyTo,
 			State:           sqlite.MessageStateActive,
 			OccurredAtMS:    intent.MessageOccurredAtMS,
 		}

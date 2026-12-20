@@ -204,3 +204,48 @@ func TestLegacyEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "wa-edit-reply.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const convoID = "whatsapp:15550004444@s.whatsapp.net"
+	for _, m := range []*db.Message{
+		{
+			MessageID: "whatsapp:original", ConversationID: convoID,
+			Body: "bare source parent", TimestampMS: 1_700_000_000_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-1",
+		},
+		{
+			MessageID: "whatsapp:wa-r5-lid", ConversationID: convoID,
+			Body: "prefixed source parent", TimestampMS: 1_700_000_001_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "whatsapp:wa-r5-explicit-source",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("UpsertMessage(%s): %v", m.MessageID, err)
+		}
+	}
+
+	b := &Bridge{store: store}
+	cases := []struct {
+		name         string
+		storedReply  string
+		wantStanzaID string
+	}{
+		{name: "bare source_id parent", storedReply: "whatsapp:original", wantStanzaID: "remote-1"},
+		{name: "prefixed source_id parent", storedReply: "whatsapp:wa-r5-lid", wantStanzaID: "wa-r5-explicit-source"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := b.resolveWhatsAppReplyStanzaID(convoID, tc.storedReply)
+			ctxInfo := outgoingReplyContext(resolved)
+			if ctxInfo == nil || ctxInfo.GetStanzaID() != tc.wantStanzaID {
+				t.Fatalf("outgoingReplyContext(resolve(%q)) = %+v, want StanzaID=%q", tc.storedReply, ctxInfo, tc.wantStanzaID)
+			}
+		})
+	}
+}

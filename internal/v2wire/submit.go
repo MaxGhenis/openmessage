@@ -398,7 +398,9 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 			appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, remoteMessageID))
 			appendCandidate(v2keys.DeriveID("message", accountID, strings.TrimSpace(legacyConversationID)+"\x1f"+remoteMessageID))
 		}
-		appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID))
+		if accountID == googleAccountID && strings.HasPrefix(legacyMessageID, "tmp_") {
+			appendCandidate(legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID))
+		}
 	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("replay reply target %q does not match committed intent: %w", legacyMessageID, sqlite.ErrIdempotencyConflict)

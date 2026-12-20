@@ -87,6 +87,8 @@ func (s *MessageService) resolveProvisionalReplyAlias(
 	return resolver(ctx, accountID, conversationID, provisionalRemoteID)
 }
 
+var errReplyTargetUnreconciled = errors.New("reply target never received a permanent message id")
+
 func (s *MessageService) replyRefForLease(
 	ctx context.Context,
 	item sqlite.OutboxItem,
@@ -114,13 +116,32 @@ func (s *MessageService) replyRefForLease(
 			return nil, "load_reply_target", rerr
 		}
 		if aliasID == "" || aliasID == target.RemoteMessageID {
-			// Defer adopted Google replies while the parent still carries only
-			// its provisional transport request ID so neither text nor captioned
-			// media replies dispatch a temporary ID into Google's quote payload.
+			// Bound deferral for adopted Google replies while the parent still
+			// carries only its provisional transport request ID: defer while
+			// the parent is unsent or within provisionalTargetWindow after it
+			// went out, and reject with a clear diagnostic once that window
+			// expires without reconciliation.
 			if item.AccountID == "google-primary" &&
 				parentRow.State != sqlite.OutboxCanceled &&
 				parentRow.State != sqlite.OutboxRejected {
 				if expected, eerr := item.ExpectedTarget(); eerr == nil && expected != nil {
+					if parentRow.State == sqlite.OutboxQueued ||
+						parentRow.State == sqlite.OutboxDispatching ||
+						parentRow.State == sqlite.OutboxNotDispatched {
+						return nil, "reply_target_provisional", fmt.Errorf(
+							"reply target %q still awaits permanent Google message id",
+							target.RemoteMessageID,
+						)
+					}
+					if s.clock != nil && parentRow.UpdatedAtMS > 0 &&
+						s.clock.Now().UnixMilli()-parentRow.UpdatedAtMS >= provisionalTargetWindow.Milliseconds() {
+						return nil, "reply_target_unreconciled", fmt.Errorf(
+							"%w: Google reply target %q did not reconcile within %s",
+							errReplyTargetUnreconciled,
+							target.RemoteMessageID,
+							provisionalTargetWindow,
+						)
+					}
 					return nil, "reply_target_provisional", fmt.Errorf(
 						"reply target %q still awaits permanent Google message id",
 						target.RemoteMessageID,

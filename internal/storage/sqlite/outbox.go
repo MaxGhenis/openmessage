@@ -212,15 +212,17 @@ type PendingRow struct {
 // empty body, while empty blob fields identify a missing media carrier.
 type CarryableIntent struct {
 	OutboxItem
-	RemoteConversationID string
-	Body                 string
-	ReplyToRemoteID      *string
-	MessageOccurredAtMS  int64
-	MessagePresent       bool
-	BlobHash             string
-	BlobSizeBytes        int64
-	MIME                 string
-	Filename             string
+	RemoteConversationID      string
+	Body                      string
+	ReplyToRemoteID           *string
+	ReplyParentState          *OutboxState
+	ReplyParentResultRemoteID *string
+	MessageOccurredAtMS       int64
+	MessagePresent            bool
+	BlobHash                  string
+	BlobSizeBytes             int64
+	MIME                      string
+	Filename                  string
 }
 
 // CarryReviewIntent identifies a maybe-sent row that cutover must report and
@@ -1343,6 +1345,8 @@ func (r *OutboxRepository) ListCarryable(ctx context.Context) ([]CarryableIntent
 			m.message_id,
 			m.body,
 			m.reply_to_remote_id,
+			p.state,
+			p.result_remote_id,
 			m.occurred_at_ms,
 			oa.blob_hash,
 			oa.size_bytes,
@@ -1355,6 +1359,10 @@ func (r *OutboxRepository) ListCarryable(ctx context.Context) ([]CarryableIntent
 			ON m.message_id = o.local_message_id
 			AND m.account_id = o.account_id
 			AND m.conversation_id = o.conversation_id
+		LEFT JOIN outbox p
+			ON p.account_id = o.account_id
+			AND p.conversation_id = o.conversation_id
+			AND p.transport_request_id = m.reply_to_remote_id
 		LEFT JOIN outbox_attachments oa
 			ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
 		WHERE o.state IN ('queued', 'not_dispatched')
@@ -3794,16 +3802,18 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 
 func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 	var (
-		intent               CarryableIntent
-		remoteConversationID sql.NullString
-		messageID            sql.NullString
-		body                 sql.NullString
-		replyToRemoteID      sql.NullString
-		messageOccurredAtMS  sql.NullInt64
-		blobHash             sql.NullString
-		blobSizeBytes        sql.NullInt64
-		mime                 sql.NullString
-		filename             sql.NullString
+		intent                    CarryableIntent
+		remoteConversationID      sql.NullString
+		messageID                 sql.NullString
+		body                      sql.NullString
+		replyToRemoteID           sql.NullString
+		replyParentState          sql.NullString
+		replyParentResultRemoteID sql.NullString
+		messageOccurredAtMS       sql.NullInt64
+		blobHash                  sql.NullString
+		blobSizeBytes             sql.NullInt64
+		mime                      sql.NullString
+		filename                  sql.NullString
 	)
 	err := row.Scan(
 		&intent.OutboxID,
@@ -3835,6 +3845,8 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&messageID,
 		&body,
 		&replyToRemoteID,
+		&replyParentState,
+		&replyParentResultRemoteID,
 		&messageOccurredAtMS,
 		&blobHash,
 		&blobSizeBytes,
@@ -3849,6 +3861,13 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 	intent.Body = body.String
 	if replyToRemoteID.Valid {
 		intent.ReplyToRemoteID = &replyToRemoteID.String
+	}
+	if replyParentState.Valid {
+		ps := OutboxState(replyParentState.String)
+		intent.ReplyParentState = &ps
+	}
+	if replyParentResultRemoteID.Valid {
+		intent.ReplyParentResultRemoteID = &replyParentResultRemoteID.String
 	}
 	intent.MessageOccurredAtMS = messageOccurredAtMS.Int64
 	intent.BlobHash = blobHash.String
