@@ -3219,7 +3219,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		return err
 	}
 	editedMS := cmp.Or(env.EditMessage.DataMessage.Timestamp, env.Timestamp)
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editedMS, source, env.EditMessage.DataMessage, account)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editedMS, source, editACI, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3230,6 +3230,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		EditedMS:       editedMS,
 		SenderName:     firstNonEmpty(strings.TrimSpace(env.SourceName), source),
 		SenderNumber:   source,
+		AuthorACI:      editACI,
 		Body:           env.EditMessage.DataMessage.displayBody(),
 		ReplyToID:      replyID,
 		ReplyAuth:      replyAuth,
@@ -3478,7 +3479,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 		return nil
 	}
 	editedMS := cmp.Or(sent.EditMessage.DataMessage.Timestamp, env.Timestamp)
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveUnambiguousContactAddress(account), sent.EditMessage.DataMessage, account)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveUnambiguousContactAddress(account), "", sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3540,13 +3541,17 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversationDelta(convo, unreadDelta)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedMS int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedMS int64, targetAuthor, explicitAuthorACI string, dataMessage *signalDataMessage, account string) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
 	resolvedAuthor := b.resolveUnambiguousContactAddress(targetAuthor)
+	explicitAuthorACI = normalizeSignalAddress(explicitAuthorACI)
+	if strings.HasPrefix(explicitAuthorACI, "+") {
+		explicitAuthorACI = ""
+	}
 	for attempt := 0; attempt < 2; attempt++ {
-		targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, resolvedAuthor, account, true)
+		targetMessage, match, err := b.findTimestampTargetWithACI(conversationID, targetTimestamp, resolvedAuthor, explicitAuthorACI, account, true)
 		if err != nil {
 			return err
 		}
@@ -3595,7 +3600,9 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		// never overwrites another author's row.
 		expectedAuthorACI := ""
 		if !updated.IsFromMe {
-			if cand := normalizeSignalAddress(resolvedAuthor); cand != "" && !strings.HasPrefix(cand, "+") {
+			if explicitAuthorACI != "" {
+				expectedAuthorACI = explicitAuthorACI
+			} else if cand := normalizeSignalAddress(resolvedAuthor); cand != "" && !strings.HasPrefix(cand, "+") {
 				expectedAuthorACI = cand
 			} else if cand := normalizeSignalAddress(targetAuthor); cand != "" && !strings.HasPrefix(cand, "+") {
 				expectedAuthorACI = cand
@@ -3630,6 +3637,7 @@ type signalMissingEditArgs struct {
 	EditedMS       int64
 	SenderName     string
 	SenderNumber   string
+	AuthorACI      string
 	Body           string
 	ReplyToID      string
 	ReplyAuth      *db.SignalReplyTargetAuth
@@ -3686,7 +3694,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 	if existingTargetID != "" {
 		// Original message arrived concurrently before placeholder creation;
 		// apply the edit directly to the original instead.
-		return b.applySignalEdit(args.ConversationID, timestamp, args.EditedMS, args.SenderNumber, args.DataMessage, args.Account)
+		return b.applySignalEdit(args.ConversationID, timestamp, args.EditedMS, args.SenderNumber, args.AuthorACI, args.DataMessage, args.Account)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(args.ConversationID)
@@ -3887,8 +3895,19 @@ const (
 // author's message edited then, else the author's nearest message. A payload
 // that names no author can't use edit times, which could be anyone's in a group.
 func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor, account string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
+	return b.findTimestampTargetWithACI(conversationID, targetTimestamp, targetAuthor, "", account, useEditTimes)
+}
+
+func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimestamp int64, targetAuthor, explicitACI, account string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, signalTargetNearby, nil
+	}
+	explicitACI = normalizeSignalAddress(explicitACI)
+	if strings.HasPrefix(explicitACI, "+") {
+		explicitACI = ""
+	}
+	if explicitACI == "" && targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
+		explicitACI = normalizeSignalAddress(targetAuthor)
 	}
 	isSelfAuthor := account != "" && targetAuthor != "" && b.ownsAddressForAccount(targetAuthor, account)
 	var authCandidates []*db.Message
@@ -3896,15 +3915,18 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		// For edits, prioritize authoritative verified send IDs ("signal:<T>"
 		// and "signal:<T>:<aliasHash>") before timestamp proximity so a message
 		// whose stored confirmation TimestampMS drifted cannot be beaten by an
-		// unrelated nearby message. Reactions keep timestamp/proximity lookup
-		// so add/remove stay consistent even when a reaction arrives before an
-		// outbox row or its sync transcript. Verified senderless outgoing
-		// outbox rows ("signal:<T>" with IsFromMe && SenderNumber=="") also
-		// match when targetAuthor is this account.
+		// unrelated nearby message. Collect ALL matching authoritative and
+		// composite-fallback candidates before deciding uniqueness so two
+		// verified phone/ACI alias fallbacks fail closed.
 		tsStr := strconv.FormatInt(targetTimestamp, 10)
 		authIDs := []string{"signal:" + tsStr}
+		seenAuthID := map[string]bool{"signal:" + tsStr: true}
 		for _, alias := range b.accountAliases(targetAuthor) {
-			authIDs = append(authIDs, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, alias, targetTimestamp, ""))
+			cid := "signal:" + tsStr + ":" + signalIncomingSourceID(conversationID, alias, targetTimestamp, "")
+			if !seenAuthID[cid] {
+				seenAuthID[cid] = true
+				authIDs = append(authIDs, cid)
+			}
 		}
 		var senderlessSelf *db.Message
 		for _, id := range authIDs {
@@ -3921,20 +3943,40 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 				authCandidates = append(authCandidates, m)
 			}
 		}
-		if target := pickReactionTargetMessage(authCandidates, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
-			return target, signalTargetSent, nil
-		}
 		if isSelfAuthor {
 			ownedFB, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, targetTimestamp)
-			if fbCount == 1 && ownedFB != nil && !signalMessageSentAtConflicts(ownedFB, targetTimestamp) {
-				return ownedFB, signalTargetSent, nil
-			}
 			if fbCount > 1 {
 				// Multiple composite fallbacks owned by this account exist at
-				// targetTimestamp: fail closed instead of falling through to
-				// speculative nearby editing of an unrelated send.
+				// targetTimestamp: fail closed instead of picking the first.
 				return nil, signalTargetNearby, nil
 			}
+			if fbCount == 1 && ownedFB != nil && !signalMessageSentAtConflicts(ownedFB, targetTimestamp) && !seenAuthID[ownedFB.MessageID] {
+				authCandidates = append(authCandidates, ownedFB)
+			}
+		}
+		resolvedTarget := normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(targetAuthor))
+		var matchedAuth []*db.Message
+		seenMatchedAuth := map[string]bool{}
+		for _, m := range authCandidates {
+			if m == nil || seenMatchedAuth[m.MessageID] {
+				continue
+			}
+			sender := normalizeSignalAddress(m.SenderNumber)
+			resolvedSender := ""
+			if sender != "" {
+				resolvedSender = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(sender))
+			}
+			if addressesMatch(sender, targetAuthor) ||
+				(resolvedSender != "" && resolvedTarget != "" && addressesMatch(resolvedSender, resolvedTarget)) {
+				seenMatchedAuth[m.MessageID] = true
+				matchedAuth = append(matchedAuth, m)
+			}
+		}
+		if len(matchedAuth) > 1 {
+			return nil, signalTargetNearby, nil
+		}
+		if len(matchedAuth) == 1 {
+			return matchedAuth[0], signalTargetSent, nil
 		}
 		if senderlessSelf != nil {
 			return senderlessSelf, signalTargetSent, nil
@@ -3960,16 +4002,37 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			exactCandidates = append(exactCandidates, m)
 		}
 	}
+	if explicitACI != "" {
+		// Reject candidates whose durable SignalMessageAuthorACI contradicts explicitACI.
+		filtered := make([]*db.Message, 0, len(exactCandidates))
+		for _, m := range exactCandidates {
+			if m != nil && !m.IsFromMe {
+				storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID)
+				if aErr != nil {
+					return nil, signalTargetNearby, aErr
+				}
+				if storedACI != "" && !strings.EqualFold(storedACI, explicitACI) {
+					continue
+				}
+			}
+			filtered = append(filtered, m)
+		}
+		exactCandidates = filtered
+	}
 	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 		return target, signalTargetSent, nil
 	}
-	if targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
-		if byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, targetAuthor, targetTimestamp); aciErr == nil && byACI != nil && !signalMessageSentAtConflicts(byACI, targetTimestamp) {
+	if explicitACI != "" {
+		byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, explicitACI, targetTimestamp)
+		if aciErr != nil {
+			return nil, signalTargetNearby, aciErr
+		}
+		if byACI != nil && !signalMessageSentAtConflicts(byACI, targetTimestamp) {
 			return byACI, signalTargetSent, nil
 		}
 	}
 	var editedCandidates []*db.Message
-	if useEditTimes && targetAuthor != "" {
+	if useEditTimes && (targetAuthor != "" || explicitACI != "") {
 		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
 		if err != nil {
 			return nil, signalTargetNearby, err
@@ -3997,6 +4060,15 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 				if m == nil {
 					continue
 				}
+				if explicitACI != "" && !m.IsFromMe {
+					storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID)
+					if aErr != nil {
+						return nil, signalTargetNearby, aErr
+					}
+					if storedACI != "" && !strings.EqualFold(storedACI, explicitACI) {
+						continue
+					}
+				}
 				sender := normalizeSignalAddress(m.SenderNumber)
 				resolvedSender := ""
 				if sender != "" {
@@ -4008,7 +4080,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 				}
 			}
 		}
-		if !strings.HasPrefix(targetAuthor, "+") {
+		if explicitACI != "" {
 			for _, m := range edited {
 				if m == nil || m.ConversationID != conversationID || m.SourcePlatform != "signal" ||
 					strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
@@ -4019,7 +4091,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 				if aErr != nil {
 					return nil, signalTargetNearby, aErr
 				}
-				if storedACI != "" && strings.EqualFold(storedACI, targetAuthor) {
+				if storedACI != "" && strings.EqualFold(storedACI, explicitACI) {
 					addMatch(m)
 				}
 			}
@@ -4031,11 +4103,20 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			return nil, signalTargetNearby, nil
 		}
 		if isSelfAuthor {
+			var senderlessMatches []*db.Message
+			seenSenderless := map[string]bool{}
 			for _, m := range edited {
-				if m != nil && m.ConversationID == conversationID && m.SourcePlatform == "signal" &&
+				if m != nil && !seenSenderless[m.MessageID] && m.ConversationID == conversationID && m.SourcePlatform == "signal" &&
 					m.IsFromMe && strings.TrimSpace(m.SenderNumber) == "" {
-					return m, signalTargetEdited, nil
+					seenSenderless[m.MessageID] = true
+					senderlessMatches = append(senderlessMatches, m)
 				}
+			}
+			if len(senderlessMatches) == 1 {
+				return senderlessMatches[0], signalTargetEdited, nil
+			}
+			if len(senderlessMatches) > 1 {
+				return nil, signalTargetNearby, nil
 			}
 		}
 	}

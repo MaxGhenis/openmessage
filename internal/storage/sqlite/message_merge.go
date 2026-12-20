@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // mergeDuplicateMessage merges duplicateID into survivorID, two rows holding
@@ -108,6 +109,25 @@ func mergeDuplicateRows(
 				survivorConversationID,
 			)
 		}
+	}
+	var survivorSender, duplicateSender sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT sender_identity_id FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorSender); err != nil {
+		return fmt.Errorf("read survivor sender ownership %q: %w", survivorID, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT sender_identity_id FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateSender); err != nil {
+		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
+	}
+	if survivorSender.Valid && duplicateSender.Valid &&
+		strings.TrimSpace(survivorSender.String) != "" &&
+		strings.TrimSpace(duplicateSender.String) != "" &&
+		survivorSender.String != duplicateSender.String {
+		return fmt.Errorf(
+			"cannot merge duplicate message %q (sender %q) into survivor %q (conflicting sender %q)",
+			duplicateID,
+			duplicateSender.String,
+			survivorID,
+			survivorSender.String,
+		)
 	}
 	if err := retargetMessageIntents(ctx, tx, duplicateID, survivorConversationID, nowMS); err != nil {
 		return err
@@ -226,6 +246,9 @@ func mergeDuplicateRows(
 						) THEN 'edited'
 						ELSE state
 					END,
+					sender_identity_id = COALESCE(sender_identity_id, (
+						SELECT d.sender_identity_id FROM messages AS d WHERE d.message_id = :duplicate_id
+					)),
 					signal_author_aci = COALESCE(signal_author_aci, (
 						SELECT d.signal_author_aci FROM messages AS d WHERE d.message_id = :duplicate_id
 					)),

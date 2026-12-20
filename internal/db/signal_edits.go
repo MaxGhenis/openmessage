@@ -2062,8 +2062,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithReplyAuth(placeholder *Mes
 					OR message_id = ?
 					OR message_id LIKE ?
 					OR (signal_edit_times != '' AND instr(signal_edit_times, ?) > 0))
-			ORDER BY message_id ASC
-			LIMIT 20`,
+			ORDER BY message_id ASC`,
 			placeholder.ConversationID, placeholder.TimestampMS, exactNumID, compPrefix, editToken,
 		)
 		if err != nil {
@@ -2093,10 +2092,11 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithReplyAuth(placeholder *Mes
 		}
 	}
 	var stored string
-	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, placeholder.MessageID).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var exEdited bool
+	if err := tx.QueryRow(`SELECT signal_edit_times, edited FROM messages WHERE message_id = ?`, placeholder.MessageID).Scan(&stored, &exEdited); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	if times := parseSignalEditTimes(stored); len(times) == 0 || (editedMS > 0 && times[0] <= editedMS) {
+	if times := parseSignalEditTimes(stored); (len(times) == 0 && (!exEdited || editedMS > 0)) || (editedMS > 0 && len(times) > 0 && times[0] <= editedMS) {
 		copyMsg := *placeholder
 		if copyMsg.ReplyToID != "" {
 			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)

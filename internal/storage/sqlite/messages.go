@@ -1509,10 +1509,17 @@ func (r *MessageRepository) upsertMessage(
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
-			body = excluded.body,
+			body = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NOT NULL
+				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				THEN messages.body
+				ELSE excluded.body
+			END,
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = excluded.legacy_send_status,
-			signal_author_aci = COALESCE(excluded.signal_author_aci, messages.signal_author_aci),
+			signal_author_aci = COALESCE(messages.signal_author_aci, excluded.signal_author_aci),
 			signal_last_edit_at_ms = CASE
 				WHEN excluded.signal_last_edit_at_ms IS NULL THEN messages.signal_last_edit_at_ms
 				WHEN messages.signal_last_edit_at_ms IS NULL THEN excluded.signal_last_edit_at_ms
@@ -1525,10 +1532,18 @@ func (r *MessageRepository) upsertMessage(
 		  AND (
 			messages.sender_identity_id IS NOT excluded.sender_identity_id
 			OR messages.direction IS NOT excluded.direction
-			OR messages.body IS NOT excluded.body
+			OR (
+				messages.body IS NOT excluded.body
+				AND NOT (
+					messages.state = 'edited'
+					AND excluded.state = 'edited'
+					AND messages.signal_last_edit_at_ms IS NOT NULL
+					AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				)
+			)
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
-			OR (excluded.signal_author_aci IS NOT NULL AND messages.signal_author_aci IS NOT excluded.signal_author_aci)
+			OR (messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
 			OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
