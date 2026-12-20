@@ -346,6 +346,60 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				if err != nil || repairedLive == nil || repairedLive.ReplyToID != wantFallbackID {
 					t.Fatalf("live composite fallback after Desktop rescan = %+v, %v; want ReplyToID=%q", repairedLive, err, wantFallbackID)
 				}
+
+				// Reverse collision order: oldMe owns signal:local:<hash> while
+				// me owns signal:<ts> with empty ReplyToID. Rescanning with
+				// MyAddress set to myACI must resolve me's numeric row, keep
+				// me's canonical E.164 SenderNumber, and repair ReplyToID.
+				const revTS = sent + 90_000
+				revLocalID, revLocalSource := signalDesktopMessageIDs(thread, oldMe, revTS, "", true)
+				revNumericID := fmt.Sprintf("signal:%d", revTS)
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      revLocalID,
+					ConversationID: thread,
+					Body:           "oldMe local at revTS",
+					TimestampMS:    revTS,
+					SenderNumber:   oldMe,
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       revLocalSource,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      revNumericID,
+					ConversationID: thread,
+					Body:           "my numeric reply at revTS",
+					TimestampMS:    revTS,
+					SenderNumber:   me,
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       fmt.Sprintf("%d", revTS),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				revDir := stubSignalDesktopExport(t, signalDesktopExport{
+					Conversations: []signalDesktopConversationRow{
+						{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: revTS},
+						{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+					},
+					Messages: []signalDesktopMessageRow{{
+						ID:             "rev-numeric-reply",
+						ConversationID: "peer",
+						Type:           "outgoing",
+						Body:           "my numeric reply at revTS",
+						SentAt:         revTS,
+						QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+					}},
+				})
+				revResult, err := (&SignalDesktop{SupportDir: revDir, MyAddress: myACI, SinceMS: -1}).ImportFromDB(store)
+				if err != nil || len(revResult.Errors) != 0 {
+					t.Fatalf("ImportFromDB(reverse collision rescan) = %+v, %v", revResult, err)
+				}
+				repairedNumeric, err := store.GetMessageByID(revNumericID)
+				if err != nil || repairedNumeric == nil || repairedNumeric.ReplyToID != wantFallbackID || repairedNumeric.SenderNumber != me {
+					t.Fatalf("numeric row after reverse collision rescan = %+v, %v; want ReplyToID=%q SenderNumber=%q", repairedNumeric, err, wantFallbackID, me)
+				}
 			}
 		})
 	}

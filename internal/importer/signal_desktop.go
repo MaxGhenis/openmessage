@@ -288,7 +288,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 && row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
+		conflictingLocal := existing != nil && existing.IsFromMe && msg.IsFromMe &&
+			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+		if (existing == nil || conflictingLocal) && msg.IsFromMe && msg.TimestampMS > 0 && row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
 			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
 			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
 				canon.ConversationID == msg.ConversationID &&
@@ -296,10 +298,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				canon.IsFromMe &&
 				signalDesktopSameAccount(canon.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
 				existing = canon
+				conflictingLocal = false
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
+				if strings.TrimSpace(canon.SenderNumber) != "" {
+					msg.SenderNumber = canon.SenderNumber
+				}
 			}
-			if existing == nil {
+			if existing == nil || conflictingLocal {
 				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
 				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
 				if fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr); fallbackAddr != "" {
@@ -310,8 +316,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 						fb.IsFromMe &&
 						signalDesktopSameAccount(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
 						existing = fb
+						conflictingLocal = false
 						msg.MessageID = fb.MessageID
 						msg.SourceID = fb.SourceID
+						if strings.TrimSpace(fb.SenderNumber) != "" {
+							msg.SenderNumber = fb.SenderNumber
+						}
 					}
 				}
 			}
@@ -322,8 +332,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		// account's distinct message under an account-specific collision fallback
 		// ID in a namespace disjoint from incoming "signal:<hash>" rows while
 		// treating aliases (ACI vs phone number) of the same account as compatible.
-		if existing != nil && existing.IsFromMe && msg.IsFromMe &&
-			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+		if conflictingLocal {
 			rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
 			resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
 			fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr)
@@ -331,6 +340,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.MessagesDuplicate++
 				continue
 			}
+			msg.SenderNumber = fallbackAddr
 			fallbackHash := v2keys.SignalIncomingSourceID(msg.ConversationID, fallbackAddr, msg.TimestampMS)
 			if row.SentAt > 0 {
 				sourceID := strconv.FormatInt(msg.TimestampMS, 10) + ":" + fallbackHash
@@ -346,6 +356,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)) {
 				result.MessagesDuplicate++
 				continue
+			}
+			if existing != nil && strings.TrimSpace(existing.SenderNumber) != "" {
+				msg.SenderNumber = existing.SenderNumber
 			}
 		}
 		if existing == nil {
@@ -905,23 +918,27 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 	if mine {
 		// Some Note to Self messages are stored as received, and outgoing rows
 		// may carry either the phone number or ACI alias of myAddress.
+		// Prefer verified account-specific numeric and composite fallback IDs
+		// before senderless local:<hash> aliases.
 		myResolved := strings.TrimSpace(signalDesktopResolveIdentity(myAddress, byServiceID, byE164).Address)
 		authors = append(authors, strings.TrimSpace(myAddress), myResolved)
 		received, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", false)
 		tsStr := strconv.FormatInt(quote.ID, 10)
 		ids = []string{
 			"signal:" + tsStr,
-			id,
 			"signal:" + tsStr + ":" + v2keys.SignalIncomingSourceID(conversationID, author, quote.ID),
-			received,
 		}
+		var altReceivedIDs []string
 		for _, candidate := range []string{strings.TrimSpace(myAddress), myResolved} {
 			if candidate == "" || strings.EqualFold(candidate, author) {
 				continue
 			}
+			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
 			altReceived, _ := signalDesktopMessageIDs(conversationID, candidate, quote.ID, "", false)
-			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID), altReceived)
+			altReceivedIDs = append(altReceivedIDs, altReceived)
 		}
+		ids = append(ids, id, received)
+		ids = append(ids, altReceivedIDs...)
 	}
 	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)
 	if err != nil {

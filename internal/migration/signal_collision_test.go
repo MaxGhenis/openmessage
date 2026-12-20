@@ -322,3 +322,65 @@ func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testi
 		})
 	}
 }
+
+// Same-account cross-chat collision where the numeric row stores E.164 and the
+// composite fallback stores the account's ACI (while hashing the E.164) must
+// NOT be mistaken for two competing accounts or displace the E.164 identity.
+func TestMigratedSignalSameAccountACIAliasFallbackDoesNotDisplacePhone(t *testing.T) {
+	const (
+		me     = "+15551230000"
+		meACI  = "99999999-8888-7777-6666-555555555555"
+		taylor = "+15551234567"
+		other  = "+15558887777"
+		thread = "signal:" + taylor
+		chat2  = "signal:" + other
+		ts     = int64(1700000020000)
+	)
+	root := t.TempDir()
+	legacyPath := filepath.Join(root, "messages.db")
+	legacy, err := legacydb.New(legacyPath)
+	mustNoError(t, err)
+	for _, c := range []*legacydb.Conversation{
+		{ConversationID: thread, Name: "Taylor", SourcePlatform: "signal", LastMessageTS: ts, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`},
+		{ConversationID: chat2, Name: "Other", SourcePlatform: "signal", LastMessageTS: ts, Participants: `[{"name":"Other","number":"` + other + `"}]`},
+	} {
+		mustNoError(t, legacy.UpsertConversation(c))
+	}
+	fbHash := v2keys.SignalIncomingSourceID(chat2, me, ts)
+	fbSource := "1700000020000:" + fbHash
+	for _, msg := range []legacydb.Message{
+		{
+			MessageID: "signal:1700000020000", ConversationID: thread,
+			SenderName: "Me", SenderNumber: me, Body: "sent in chat 1",
+			TimestampMS: ts, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000020000",
+		},
+		{
+			MessageID: "signal:" + fbSource, ConversationID: chat2,
+			SenderName: "Me", SenderNumber: meACI, Body: "sent in chat 2",
+			TimestampMS: ts, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fbSource,
+		},
+	} {
+		mustNoError(t, legacy.UpsertMessage(&msg))
+	}
+	mustNoError(t, legacy.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath, TempStorePath: staged,
+		TempBlobPath: filepath.Join(root, "blobs.tmp"),
+		TargetPath: filepath.Join(root, "canonical"), TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target := openReadOnlyTestDB(t, staged)
+	for _, remoteID := range []string{"1700000020000", fbSource} {
+		var senderID sql.NullString
+		mustNoError(t, target.QueryRow(
+			`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
+			remoteID,
+		).Scan(&senderID))
+		if senderID.Valid {
+			t.Fatalf("same-account alias row %q got sender_identity_id=%q, want NULL", remoteID, senderID.String)
+		}
+	}
+}

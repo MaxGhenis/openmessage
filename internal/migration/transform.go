@@ -1184,11 +1184,63 @@ func signalOutgoingCollisionTimestamp(m legacyMessage) (tsStr string, isComposit
 // fallbacks or account activity recency using authoritative send timestamps
 // (failing closed on ambiguous ties).
 func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
+	// First, detect provable same-account aliases (e.g. a composite fallback
+	// whose hash was computed from a phone number while its stored SenderNumber
+	// was updated to the account's ACI) so one account's aliases never appear as
+	// competing accounts at the same timestamp.
+	rawSenders := map[string]string{}
+	for _, m := range messages {
+		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
+			continue
+		}
+		raw := strings.TrimSpace(m.SenderNumber)
+		if raw != "" {
+			rawSenders[strings.ToLower(raw)] = raw
+		}
+	}
+	aliasToCanon := map[string]string{}
+	for _, m := range messages {
+		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
+		if !ok || !isFallback {
+			continue
+		}
+		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
+		if sender == "" {
+			continue
+		}
+		_, suffix, hasSep := strings.Cut(strings.TrimSpace(deriveRemoteMessageID(m)), ":")
+		parsedTS, parseErr := strconv.ParseInt(tsStr, 10, 64)
+		if !hasSep || parseErr != nil || parsedTS <= 0 {
+			continue
+		}
+		for candidateLower, candidateRaw := range rawSenders {
+			if candidateLower == sender {
+				continue
+			}
+			if v2keys.SignalIncomingSourceID(m.ConversationID, candidateRaw, parsedTS) == suffix {
+				aliasToCanon[sender] = candidateLower
+				break
+			}
+		}
+	}
+	canonicalSender := func(s string) string {
+		cur := strings.ToLower(strings.TrimSpace(s))
+		for hops := 0; hops < 4; hops++ {
+			next, ok := aliasToCanon[cur]
+			if !ok || next == cur {
+				break
+			}
+			cur = next
+		}
+		return cur
+	}
+
 	maxTSBySender := map[string]int64{}
 	sendersByTS := map[string]map[string]struct{}{}
 	fallbackSendersByTS := map[string]map[string]struct{}{}
 	establishedFallbackOwners := map[string]struct{}{}
 	msgIDsByTS := map[string][]string{}
+	rawSendersByCanon := map[string]map[string]struct{}{}
 
 	for _, m := range messages {
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
@@ -1197,10 +1249,15 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		if strings.HasPrefix(strings.TrimSpace(deriveRemoteMessageID(m)), "received:") {
 			continue
 		}
-		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
-		if sender == "" {
+		rawLower := strings.ToLower(strings.TrimSpace(m.SenderNumber))
+		if rawLower == "" {
 			continue
 		}
+		sender := canonicalSender(rawLower)
+		if rawSendersByCanon[sender] == nil {
+			rawSendersByCanon[sender] = map[string]struct{}{}
+		}
+		rawSendersByCanon[sender][rawLower] = struct{}{}
 		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
 		activityTS := m.TimestampMS
 		if ok {
@@ -1239,6 +1296,12 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 	}
 
 	displacedSenders := map[string]struct{}{}
+	markDisplaced := func(canon string) {
+		displacedSenders[canon] = struct{}{}
+		for raw := range rawSendersByCanon[canon] {
+			displacedSenders[raw] = struct{}{}
+		}
+	}
 	preserveMsgIDs := map[string]struct{}{}
 	for tsStr, senders := range sendersByTS {
 		if len(senders) < 2 {
@@ -1250,7 +1313,7 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		if fbOwners := fallbackSendersByTS[tsStr]; len(fbOwners) > 0 {
 			for sender := range senders {
 				if _, ownsFallback := fbOwners[sender]; !ownsFallback {
-					displacedSenders[sender] = struct{}{}
+					markDisplaced(sender)
 				}
 			}
 			continue
@@ -1270,7 +1333,7 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 			}
 			for sender := range senders {
 				if _, ok := establishedSet[sender]; !ok {
-					displacedSenders[sender] = struct{}{}
+					markDisplaced(sender)
 				}
 			}
 			continue
@@ -1293,12 +1356,12 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 			winner := winners[0]
 			for sender := range senders {
 				if sender != winner {
-					displacedSenders[sender] = struct{}{}
+					markDisplaced(sender)
 				}
 			}
 		} else {
 			for sender := range senders {
-				displacedSenders[sender] = struct{}{}
+				markDisplaced(sender)
 			}
 		}
 	}

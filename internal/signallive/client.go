@@ -4358,10 +4358,13 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 	// It's looked up directly, so a transcript replayed after newer messages
 	// still finds its message and the photo kept for it.
 	timestampID := "signal:" + strconv.FormatInt(timestamp, 10)
-	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
-		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
-		b.signalMessageOwnedByAccount(exact, account) {
-		return exact, true
+	numericConflict := false
+	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil {
+		if exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
+			b.signalMessageOwnedByAccount(exact, account) {
+			return exact, true
+		}
+		numericConflict = true
 	}
 	if normAccount := normalizeSignalAddress(account); normAccount != "" && timestamp > 0 {
 		fallbackID := "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAccount, timestamp, "")
@@ -4370,6 +4373,13 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			b.signalMessageOwnedByAccount(exact, account) {
 			return exact, true
 		}
+	}
+	if numericConflict {
+		// Another account or conversation already owns the numeric timestamp
+		// slot and no account-specific fallback exists yet. Skip the 15-second
+		// body+drift heuristic so a replay (e.g. "[Photo]") never overwrites an
+		// unrelated senderless local row instead of creating its own fallback.
+		return nil, false
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
@@ -4450,13 +4460,16 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 	}
 	if mine {
 		tsStr := strconv.FormatInt(quote.SentAtMS, 10)
-		ids = append(ids, "signal:"+tsStr, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
+		// Prefer verified account-specific numeric and composite fallback IDs
+		// before falling back to senderless local:<hash> aliases.
+		ids = append(ids, "signal:"+tsStr)
 		for _, author := range append(authors, normalizeSignalAddress(account)) {
 			if author == "" {
 				continue
 			}
 			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
 		}
+		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	}
 	id, err := b.store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.SentAtMS)
 	if err != nil {

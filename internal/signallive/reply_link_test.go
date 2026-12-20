@@ -736,6 +736,62 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if repaired.ReplyToID != parentID {
 		t.Fatalf("exact live replay did not repair dangling ReplyToID: got %q, want %q", repaired.ReplyToID, parentID)
 	}
+
+	// P0: After a numeric ownership conflict (e.g. unresolvable ACI), live sync
+	// must bypass the 15-second body heuristic so an unrelated senderless local
+	// "[Photo]" row never has its attachment overwritten.
+	const photoTS = chainStart + 30_000
+	photoNumericID := "signal:1700000030000"
+	photoLocalID := localOutgoingMessageID(thread, photoTS-2_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: photoNumericID, ConversationID: thread, SenderNumber: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		Body: "[Photo]", TimestampMS: photoTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000030000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: photoLocalID, ConversationID: thread, SenderNumber: "",
+		Body: "[Photo]", MediaID: "signalatt:keep-photo-1", TimestampMS: photoTS - 2_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(photoLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 30_000, body: "[Photo]", mine: true}.receive(b)
+	keptLocalPhoto, err := b.store.GetMessageByID(photoLocalID)
+	if err != nil || keptLocalPhoto == nil || keptLocalPhoto.MediaID != "signalatt:keep-photo-1" {
+		t.Fatalf("senderless local [Photo] row was overwritten after numeric conflict: %+v, %v", keptLocalPhoto, err)
+	}
+	wantPhotoFallbackID := "signal:1700000030000:" + signalIncomingSourceID(thread, chainMe, photoTS, "")
+	if gotFB, err := b.store.GetMessageByID(wantPhotoFallbackID); err != nil || gotFB == nil {
+		t.Fatalf("expected account-specific fallback %q after numeric conflict, got %+v, %v", wantPhotoFallbackID, gotFB, err)
+	}
+
+	// Quote resolution must prefer the verified account-specific composite
+	// fallback over a senderless local:<hash> alias at the same timestamp.
+	senderlessLocalAtPhoto := localOutgoingMessageID(thread, photoTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: senderlessLocalAtPhoto, ConversationID: thread, SenderNumber: "",
+		Body: "senderless local at same ts", TimestampMS: photoTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(senderlessLocalAtPhoto, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 35_000, body: "reply to fallback not senderless local", quote: quoteOf(30_000, chainMe)}.receive(b)
+	var replyToFB *db.Message
+	allMsgs, err := b.store.GetMessagesByConversation(thread, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range allMsgs {
+		if msg.Body == "reply to fallback not senderless local" {
+			replyToFB = msg
+			break
+		}
+	}
+	if replyToFB == nil || replyToFB.ReplyToID != wantPhotoFallbackID {
+		t.Fatalf("quote picked %+v, want ReplyToID=%q (not senderless local %q)", replyToFB, wantPhotoFallbackID, senderlessLocalAtPhoto)
+	}
 }
 
 // Same-account outgoing sends at the same timestamp in two different chats must
