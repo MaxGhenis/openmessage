@@ -303,6 +303,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if msg == nil {
 			continue
 		}
+		// Retain the original sender imported from Desktop before any existing
+		// row's sender is copied in, so a senderless import never borrows
+		// another account's identity to consume an identified placeholder.
+		importSender := strings.TrimSpace(msg.SenderNumber)
 		existing, _ := store.GetMessageByID(msg.MessageID)
 		sameAccount := existing != nil && existing.IsFromMe && msg.IsFromMe &&
 			signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
@@ -471,25 +475,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		var mergedPlaceholderID string
 		if isGenuineRow && msg.TimestampMS > 0 {
-			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, byServiceID, byE164); placeholder != nil && placeholder.MessageID != msg.MessageID {
-				if strings.TrimSpace(placeholder.Body) != "" {
-					msg.Body = placeholder.Body
-				}
-				if placeholder.Edited {
-					msg.Edited = true
-				}
-				if strings.TrimSpace(msg.MediaID) == "" && strings.TrimSpace(placeholder.MediaID) != "" {
-					msg.MediaID = placeholder.MediaID
-					msg.MimeType = placeholder.MimeType
-					msg.DecryptionKey = placeholder.DecryptionKey
-				}
-				if strings.TrimSpace(msg.ReplyToID) == "" && strings.TrimSpace(placeholder.ReplyToID) != "" && placeholder.ReplyToID != msg.MessageID {
-					msg.ReplyToID = placeholder.ReplyToID
-				}
+			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, importSender, byServiceID, byE164); placeholder != nil && placeholder.MessageID != msg.MessageID {
 				mergedPlaceholderID = placeholder.MessageID
 			}
 		}
-		var relocatedTo string
+		desktopReactions := msg.Reactions
+		var upsertRes db.SignalDesktopUpsertResult
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {
@@ -501,18 +492,16 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			var finalID, finalSource string
-			finalID, finalSource, relocatedTo, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
-			msg.MessageID = finalID
-			msg.SourceID = finalSource
+			msg.MessageID = upsertRes.FinalMessageID
+			msg.SourceID = upsertRes.FinalSourceID
 			insertedIDs[msg.MessageID] = true
 		} else {
 			result.MessagesDuplicate++
-			desktopReactions := msg.Reactions
 			msg.Reactions = ""
 			if !insertedIDs[msg.MessageID] {
 				if _, seen := textBefore[msg.MessageID]; !seen {
@@ -522,45 +511,30 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 					replyBefore[msg.MessageID] = existing.ReplyToID
 				}
 			}
-			finalID, finalSource, reloc, err := store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID)
+			var err error
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
-			relocatedTo = reloc
-			msg.MessageID = finalID
-			msg.SourceID = finalSource
-			if _, err := store.ReplaceSignalDesktopReactions(msg.MessageID, desktopReactions, desktopServerTS); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
-			}
+			msg.MessageID = upsertRes.FinalMessageID
+			msg.SourceID = upsertRes.FinalSourceID
 		}
-		if relocatedTo != "" {
+		if upsertRes.RelocatedTo != "" {
 			for i := range deferredReplies {
 				if deferredReplies[i].messageID == msg.MessageID &&
 					strings.HasPrefix(deferredReplies[i].expectedSourceID, "received:") {
-					deferredReplies[i].messageID = relocatedTo
+					deferredReplies[i].messageID = upsertRes.RelocatedTo
 				}
-			}
-		}
-		if mergedPlaceholderID != "" {
-			if err := store.CompleteSignalMissingEditPlaceholder(mergedPlaceholderID, msg.MessageID); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s placeholder: %v", row.ID, err))
 			}
 		}
 		if isGenuineRow {
 			genuineSentIDs[msg.MessageID] = true
 		}
-		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
-			clearedIDs, err := store.ClearSignalRepliesTo(msg.MessageID)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s clear received replies: %v", row.ID, err))
-			} else {
-				for _, id := range clearedIDs {
-					if !insertedIDs[id] {
-						if _, seen := replyBefore[id]; !seen {
-							replyBefore[id] = msg.MessageID
-						}
-					}
+		for _, id := range upsertRes.ClearedReplies {
+			if !insertedIDs[id] {
+				if _, seen := replyBefore[id]; !seen {
+					replyBefore[id] = msg.MessageID
 				}
 			}
 		}
@@ -1274,6 +1248,7 @@ func appendUnique(items []string, value string) []string {
 func findSignalDesktopMissingEditPlaceholder(
 	store *db.Store,
 	msg *db.Message,
+	importSender string,
 	byServiceID map[string]signalDesktopIdentity,
 	byE164 map[string]signalDesktopIdentity,
 ) *db.Message {
@@ -1284,7 +1259,7 @@ func findSignalDesktopMissingEditPlaceholder(
 	if err != nil {
 		return nil
 	}
-	msgSender := strings.TrimSpace(msg.SenderNumber)
+	importSender = strings.TrimSpace(importSender)
 	var matched *db.Message
 	for _, cand := range candidates {
 		if cand == nil || !strings.HasPrefix(strings.TrimSpace(cand.MessageID), "signal:missing-edit:") {
@@ -1295,9 +1270,10 @@ func findSignalDesktopMissingEditPlaceholder(
 		}
 		candSender := strings.TrimSpace(cand.SenderNumber)
 		if candSender != "" {
-			// Never let a senderless Desktop original absorb an identified
-			// placeholder that may belong to another Signal account.
-			if msgSender == "" || !signalDesktopSameAccount(candSender, msgSender, byServiceID, byE164) {
+			// Require positive ownership from the Desktop import's own sender
+			// (never a sender borrowed from an existing stored row) before
+			// consuming an identified placeholder.
+			if importSender == "" || !signalDesktopSameAccount(candSender, importSender, byServiceID, byE164) {
 				continue
 			}
 		}

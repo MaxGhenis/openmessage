@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -392,15 +393,30 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 	if newID == oldID {
 		return "", nil
 	}
+	var destSourceID string
+	destErr := tx.QueryRow(`SELECT source_id FROM messages WHERE message_id = ?`, newID).Scan(&destSourceID)
+	if destErr != nil && !errors.Is(destErr, sql.ErrNoRows) {
+		return "", destErr
+	}
+	if destErr == nil && strings.TrimSpace(destSourceID) != strings.TrimSpace(cur.SourceID) {
+		return "", fmt.Errorf("cannot relocate received incoming message %s to %s: destination occupied by source %q", oldID, newID, destSourceID)
+	}
 	var thumbID string
 	if err := tx.QueryRow(`SELECT thumbnail_media_id FROM messages WHERE message_id = ?`, oldID).Scan(&thumbID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	cur.MessageID = newID
-	cur.ThumbnailMediaID = thumbID
-	if _, err := s.deleteMessages(tx, `message_id = ?`, newID); err != nil {
+	// Delete oldID first to release UNIQUE (source_platform, source_id) before
+	// inserting the relocated copy at newID.
+	if _, err := s.deleteMessages(tx, `message_id = ?`, oldID); err != nil {
 		return "", err
 	}
+	if destErr == nil {
+		if _, err := s.deleteMessages(tx, `message_id = ?`, newID); err != nil {
+			return "", err
+		}
+	}
+	cur.MessageID = newID
+	cur.ThumbnailMediaID = thumbID
 	if err := s.upsertMessageAndIndexTx(tx, &cur); err != nil {
 		return "", err
 	}
@@ -412,10 +428,103 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 			return "", err
 		}
 	}
-	if _, err := s.deleteMessages(tx, `message_id = ?`, oldID); err != nil {
+	if _, err := tx.Exec(`UPDATE signal_nearby_reaction_targets SET message_id = ? WHERE message_id = ?`, newID, oldID); err != nil {
 		return "", err
 	}
 	return newID, nil
+}
+
+// SignalDesktopUpsertResult reports the final identity and side effects of an
+// atomic UpsertSignalDesktopMessage transaction.
+type SignalDesktopUpsertResult struct {
+	FinalMessageID string
+	FinalSourceID  string
+	RelocatedTo    string
+	ClearedReplies []string
+}
+
+func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string, copyReplyTo bool, existingEditTimes string) (merged bool, applied bool, phEditTimes string, phReactionServerTS int64, phReactions string, err error) {
+	placeholderID = strings.TrimSpace(placeholderID)
+	if target == nil || placeholderID == "" || placeholderID == strings.TrimSpace(target.MessageID) {
+		return false, false, "", 0, "", nil
+	}
+	var ph Message
+	err = tx.QueryRow(
+		`SELECT `+messageColumns+`, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		placeholderID,
+	).Scan(
+		&ph.MessageID, &ph.ConversationID, &ph.SenderName, &ph.SenderNumber,
+		&ph.Body, &ph.TimestampMS, &ph.Status, &ph.IsFromMe, &ph.MentionsMe,
+		&ph.MediaID, &ph.MimeType, &ph.DecryptionKey, &ph.Reactions, &ph.ReplyToID,
+		&ph.SourcePlatform, &ph.SourceID, &ph.Transcript, &ph.TranscribedAtMS,
+		&ph.TranscriptModel, &ph.Edited, &ph.ReplacedBy,
+		&phEditTimes, &phReactionServerTS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, "", 0, "", nil
+	}
+	if err != nil {
+		return false, false, "", 0, "", err
+	}
+	if ph.SourcePlatform != "signal" || !strings.HasPrefix(ph.MessageID, "signal:missing-edit:") || ph.ConversationID != target.ConversationID {
+		return false, false, "", 0, "", nil
+	}
+	exTimes := parseSignalEditTimes(existingEditTimes)
+	phTimes := parseSignalEditTimes(phEditTimes)
+	applyEdits := len(exTimes) == 0 || (len(phTimes) > 0 && phTimes[0] >= exTimes[0])
+	if applyEdits {
+		if body := strings.TrimSpace(ph.Body); body != "" {
+			target.Body = body
+		}
+		if copyReplyTo {
+			phReply := strings.TrimSpace(ph.ReplyToID)
+			if phReply == strings.TrimSpace(target.MessageID) {
+				phReply = ""
+			}
+			if phReply != "" {
+				target.ReplyToID = phReply
+			}
+		}
+		if strings.TrimSpace(target.ReplyToID) == strings.TrimSpace(target.MessageID) {
+			target.ReplyToID = ""
+		}
+		if ph.Edited {
+			target.Edited = true
+		}
+		target.MentionsMe = ph.MentionsMe
+	}
+	if strings.TrimSpace(target.MediaID) == "" && strings.TrimSpace(ph.MediaID) != "" {
+		target.MediaID = strings.TrimSpace(ph.MediaID)
+		target.MimeType = strings.TrimSpace(ph.MimeType)
+		target.DecryptionKey = strings.TrimSpace(ph.DecryptionKey)
+	}
+	return true, applyEdits, phEditTimes, phReactionServerTS, strings.TrimSpace(ph.Reactions), nil
+}
+
+func (s *Store) finishPlaceholderCompletionTx(tx *sql.Tx, placeholderID, targetID, phEditTimes string) error {
+	placeholderID = strings.TrimSpace(placeholderID)
+	targetID = strings.TrimSpace(targetID)
+	if placeholderID == "" || targetID == "" || placeholderID == targetID {
+		return nil
+	}
+	var toStored string
+	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, targetID).Scan(&toStored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMessageNotFound
+		}
+		return err
+	}
+	if fromTimes := parseSignalEditTimes(phEditTimes); len(fromTimes) > 0 {
+		combined := append(parseSignalEditTimes(toStored), fromTimes...)
+		if _, err := tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`, formatSignalEditTimes(combined), targetID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE signal_nearby_reaction_targets SET message_id = ? WHERE message_id = ?`, targetID, placeholderID); err != nil {
+		return err
+	}
+	_, err := s.deleteMessages(tx, `message_id = ?`, placeholderID)
+	return err
 }
 
 // UpsertSignalMessage stores a live Signal message while atomically relocating
@@ -423,6 +532,15 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 // and validating that any ReplyToID still points to an existing, eligible
 // target message in the same conversation.
 func (s *Store) UpsertSignalMessage(m *Message) error {
+	return s.UpsertSignalMessageCompletingPlaceholder(m, "", false)
+}
+
+// UpsertSignalMessageCompletingPlaceholder atomically relocates any colliding
+// received-only incoming row, reads and merges the live state of placeholderID
+// (when non-empty), validates ReplyToID, writes the message, records
+// genuine-send provenance, transfers placeholder edit history, and deletes
+// placeholderID in one SQLite transaction.
+func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholderID string, copyReplyTo bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -431,6 +549,18 @@ func (s *Store) UpsertSignalMessage(m *Message) error {
 	copyMsg := *m
 	if _, err := s.relocateReceivedIncomingTx(tx, &copyMsg); err != nil {
 		return err
+	}
+	var exEditTimes string
+	var exReactionServerTS int64
+	if err := tx.QueryRow(`SELECT signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`, copyMsg.MessageID).Scan(&exEditTimes, &exReactionServerTS); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	phMerged, _, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, copyReplyTo, exEditTimes)
+	if err != nil {
+		return err
+	}
+	if phMerged && strings.TrimSpace(copyMsg.Reactions) == "" && phReactions != "" {
+		copyMsg.Reactions = phReactions
 	}
 	if copyMsg.ReplyToID != "" {
 		validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
@@ -447,10 +577,24 @@ func (s *Store) UpsertSignalMessage(m *Message) error {
 			return err
 		}
 	}
+	if phMerged && phReactionServerTS > exReactionServerTS {
+		if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, phReactionServerTS, copyMsg.MessageID); err != nil {
+			return err
+		}
+	}
 	if err := markSignalGenuineSendTx(tx, &copyMsg); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if phMerged {
+		if err := s.finishPlaceholderCompletionTx(tx, placeholderID, copyMsg.MessageID, phEditTimes); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*m = copyMsg
+	return nil
 }
 
 // UpsertSignalDesktopMessage atomically writes a Signal Desktop message:
@@ -460,14 +604,19 @@ func (s *Store) UpsertSignalMessage(m *Message) error {
 //     receivedCollisionID instead of overwriting it.
 //   - When isGenuine, relocates any colliding received-only incoming row using
 //     its live DB state inside tx.
-//   - Preserves archived mention-flag reconciliation (matching UpsertArchivedMessage).
-//   - Records genuine-send provenance inside the same transaction when isGenuine.
-//
-// Returns (finalMessageID, finalSourceID, relocatedTo, err).
-func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedCollisionID string) (string, string, string, error) {
+//   - When placeholderID is set, reads and merges the live placeholder inside
+//     tx (preserving concurrent edits and MentionsMe changes), transfers edit
+//     history, and deletes the placeholder atomically.
+//   - Preserves archived mention-flag reconciliation (matching UpsertArchivedMessage)
+//     when no placeholder edit superseded MentionsMe.
+//   - Reconciles Desktop reactions against live signal_reaction_server_ts inside
+//     tx even if the row arrived concurrently before the transaction began.
+//   - Records genuine-send provenance when isGenuine, and clears replies pointing
+//     to a received-only row inside the same transaction.
+func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedCollisionID, placeholderID, desktopReactions string, desktopServerTS int64) (SignalDesktopUpsertResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", "", "", err
+		return SignalDesktopUpsertResult{}, err
 	}
 	defer tx.Rollback()
 	copyMsg := *m
@@ -480,13 +629,13 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedC
 			copyMsg.MessageID,
 		).Scan(&exSourceID, &exBody, &exMediaID, &exEdited)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", "", "", err
+			return SignalDesktopUpsertResult{}, err
 		}
 		if err == nil && !strings.HasPrefix(strings.TrimSpace(exSourceID), "received:") {
 			var isProven int
 			provErr := tx.QueryRow(`SELECT 1 FROM signal_genuine_sends WHERE message_id = ?`, copyMsg.MessageID).Scan(&isProven)
 			if provErr != nil && !errors.Is(provErr, sql.ErrNoRows) {
-				return "", "", "", provErr
+				return SignalDesktopUpsertResult{}, provErr
 			}
 			distinct := provErr == nil ||
 				exEdited ||
@@ -503,27 +652,127 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedC
 	}
 	relocatedTo, err := s.relocateReceivedIncomingTx(tx, &copyMsg)
 	if err != nil {
-		return "", "", "", err
+		return SignalDesktopUpsertResult{}, err
 	}
-	var mentionsMe, edited bool
-	err = tx.QueryRow(`SELECT mentions_me, edited FROM messages WHERE message_id = ?`, copyMsg.MessageID).Scan(&mentionsMe, &edited)
-	if err == nil {
-		copyMsg.MentionsMe = mentionsMe || (copyMsg.MentionsMe && !edited)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", err
+	var exMentionsMe, exEdited bool
+	var exReactions, exEditTimes string
+	var exReactionServerTS int64
+	exErr := tx.QueryRow(
+		`SELECT mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		copyMsg.MessageID,
+	).Scan(&exMentionsMe, &exEdited, &exReactions, &exEditTimes, &exReactionServerTS)
+	if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
+		return SignalDesktopUpsertResult{}, exErr
+	}
+	existedInTx := exErr == nil
+	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, true, exEditTimes)
+	if err != nil {
+		return SignalDesktopUpsertResult{}, err
+	}
+	if !phApplied && existedInTx {
+		copyMsg.MentionsMe = exMentionsMe || (copyMsg.MentionsMe && !exEdited)
+	}
+	if copyMsg.ReplyToID != "" {
+		validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
+		if err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
+		copyMsg.ReplyToID = validReply
+	}
+	if existedInTx {
+		// Never let upsertMessageTx overwrite existing live reactions even if
+		// the caller classified this row as a fresh insert before tx began.
+		copyMsg.Reactions = ""
+	} else {
+		if phMerged && phReactions != "" && phReactionServerTS >= desktopServerTS {
+			copyMsg.Reactions = phReactions
+		} else if strings.TrimSpace(desktopReactions) != "" {
+			copyMsg.Reactions = desktopReactions
+		} else if phMerged && phReactions != "" {
+			copyMsg.Reactions = phReactions
+		}
 	}
 	if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
-		return "", "", "", err
+		return SignalDesktopUpsertResult{}, err
+	}
+	if existedInTx {
+		curReactions := exReactions
+		curServerTS := exReactionServerTS
+		if strings.TrimSpace(curReactions) == "" && phMerged && phReactions != "" {
+			curReactions = phReactions
+			if phReactionServerTS > curServerTS {
+				curServerTS = phReactionServerTS
+			}
+			if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, curReactions, curServerTS, copyMsg.MessageID); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
+		} else if phMerged && phReactionServerTS > curServerTS {
+			curServerTS = phReactionServerTS
+			if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, curServerTS, copyMsg.MessageID); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
+		}
+		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > curServerTS && desktopReactions != curReactions {
+			if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, desktopReactions, copyMsg.MessageID); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
+		}
+	} else if phMerged && phReactionServerTS > 0 {
+		if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, phReactionServerTS, copyMsg.MessageID); err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
 	}
 	if isGenuine {
 		if err := markSignalGenuineSendTx(tx, &copyMsg); err != nil {
-			return "", "", "", err
+			return SignalDesktopUpsertResult{}, err
+		}
+	}
+	if phMerged {
+		if err := s.finishPlaceholderCompletionTx(tx, placeholderID, copyMsg.MessageID, phEditTimes); err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
+	}
+	var clearedReplies []string
+	if strings.HasPrefix(strings.TrimSpace(copyMsg.SourceID), "received:") {
+		rows, err := tx.Query(
+			`SELECT message_id FROM messages WHERE source_platform = 'signal' AND reply_to_id = ?`,
+			copyMsg.MessageID,
+		)
+		if err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return SignalDesktopUpsertResult{}, err
+			}
+			clearedReplies = append(clearedReplies, id)
+		}
+		if err := rows.Close(); err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
+		if err := rows.Err(); err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
+		if len(clearedReplies) > 0 {
+			if _, err := tx.Exec(
+				`UPDATE messages SET reply_to_id = '' WHERE source_platform = 'signal' AND reply_to_id = ?`,
+				copyMsg.MessageID,
+			); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return "", "", "", err
+		return SignalDesktopUpsertResult{}, err
 	}
-	return copyMsg.MessageID, copyMsg.SourceID, relocatedTo, nil
+	return SignalDesktopUpsertResult{
+		FinalMessageID: copyMsg.MessageID,
+		FinalSourceID:  copyMsg.SourceID,
+		RelocatedTo:    relocatedTo,
+		ClearedReplies: clearedReplies,
+	}, nil
 }
 
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if

@@ -420,6 +420,61 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = 'signal:received:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111'`).Scan(&relServerTS); err != nil || relServerTS != 5200 {
 		t.Fatalf("relocated signal_reaction_server_ts = (%d, %v), want 5200", relServerTS, err)
 	}
+
+	// UpsertSignalDesktopMessage must atomically read and merge the live
+	// placeholder state (preserving concurrent edits and MentionsMe removal),
+	// transfer edit history, delete the placeholder, and never let a fresh-insert
+	// Desktop call overwrite newer live reactions.
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:missing-edit:concurrent-ph", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "latest concurrent edit without mention", TimestampMS: 6_000, Edited: true, MentionsMe: false,
+		Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:concurrent-ph",
+	}, 6_200, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddSignalEditTime("signal:missing-edit:concurrent-ph", 6_100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:desktop-orig-6000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "original with @me", TimestampMS: 6_000, MentionsMe: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-6000",
+	}, true, "", "signal:missing-edit:concurrent-ph", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	gotMerged, err := store.GetMessageByID("signal:desktop-orig-6000")
+	if err != nil || gotMerged == nil || gotMerged.Body != "latest concurrent edit without mention" || !gotMerged.Edited || gotMerged.MentionsMe {
+		t.Fatalf("UpsertSignalDesktopMessage placeholder merge = %+v, %v; want edited body with MentionsMe=false", gotMerged, err)
+	}
+	if gonePH, err := store.GetMessageByID("signal:missing-edit:concurrent-ph"); err != nil || gonePH != nil {
+		t.Fatalf("concurrent placeholder not deleted: %+v, %v", gonePH, err)
+	}
+	if byEdit, err := store.SignalMessagesEditedAt("signal:+1", 6_200); err != nil || len(byEdit) != 1 || byEdit[0].MessageID != "signal:desktop-orig-6000" {
+		t.Fatalf("SignalMessagesEditedAt(6200) = %+v, %v", byEdit, err)
+	}
+
+	// Concurrent live row with newer reaction timestamp must not be overwritten
+	// by a Desktop call that passed non-empty msg.Reactions as a fresh insert.
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:race-rx-7000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "hello", TimestampMS: 7_000, Reactions: `[{"emoji":"🔥"}]`,
+		Status: "received", SourcePlatform: "signal", SourceID: "race-rx-7000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 9000 WHERE message_id = 'signal:race-rx-7000'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:race-rx-7000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "hello", TimestampMS: 7_000, Reactions: `[{"emoji":"👍"}]`,
+		Status: "received", SourcePlatform: "signal", SourceID: "race-rx-7000",
+	}, true, "", "", `[{"emoji":"👍"}]`, 8000); err != nil {
+		t.Fatal(err)
+	}
+	if gotRx, err := store.GetMessageByID("signal:race-rx-7000"); err != nil || gotRx == nil || gotRx.Reactions != `[{"emoji":"🔥"}]` {
+		t.Fatalf("fresh-insert Desktop upsert overwrote newer live reactions: %+v, %v", gotRx, err)
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup

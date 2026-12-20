@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1197,18 +1198,29 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}
 
 	// Live incoming message arriving over a Desktop received-only row must
-	// relocate the received-only row cleanly without inheriting its media/reply,
-	// and must still fire OnIncomingMessage.
+	// relocate the received-only row cleanly without inheriting its real local
+	// media file or reply, must increment unread count, and must fire
+	// OnIncomingMessage.
 	const liveRelocTS = chainStart + 165_000
 	liveRelocID := "signal:" + signalIncomingSourceID(thread, chainTaylor, liveRelocTS, "")
 	liveRelocRecSource := "received:" + signalIncomingSourceID(thread, chainTaylor, liveRelocTS, "")
+	recFile := filepath.Join(t.TempDir(), "rec-only.jpg")
+	if err := os.WriteFile(recFile, []byte("fake-jpg-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recMediaID := encodeSignalLocalAttachmentRef(recFile)
 	if err := b.store.UpsertMessage(&db.Message{
 		MessageID: liveRelocID, ConversationID: thread, SenderNumber: chainTaylor,
-		Body: "[Photo]", MediaID: "signallocal:/tmp/rec-only.jpg", ReplyToID: "signal:old-parent",
+		Body: "[Photo]", MimeType: "image/jpeg", MediaID: recMediaID, ReplyToID: "signal:old-parent",
 		TimestampMS: liveRelocTS, Status: "received", SourcePlatform: "signal", SourceID: liveRelocRecSource,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	beforeConvo, err := b.store.GetConversation(thread)
+	if err != nil || beforeConvo == nil {
+		t.Fatalf("GetConversation(%q) before live reloc = (%+v, %v)", thread, beforeConvo, err)
+	}
+	beforeUnread := beforeConvo.UnreadCount
 	incomingFired := false
 	origOnIncoming := b.callbacks.OnIncomingMessage
 	b.callbacks.OnIncomingMessage = func(m *db.Message) {
@@ -1216,20 +1228,80 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 			incomingFired = true
 		}
 	}
-	chainStep{at: liveRelocTS - chainStart, body: "live genuine incoming text"}.receive(b)
+	liveAttLine, err := json.Marshal(map[string]any{
+		"account": chainMe,
+		"envelope": map[string]any{
+			"source":     chainTaylor,
+			"sourceName": "Taylor",
+			"timestamp":  liveRelocTS,
+			"dataMessage": map[string]any{
+				"timestamp": liveRelocTS,
+				"message":   "live genuine incoming photo",
+				"attachments": []map[string]any{{
+					"id":          "missing-live-att",
+					"contentType": "image/jpeg",
+					"size":        512,
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.handleReceiveOutput(chainMe, append(liveAttLine, '\n')); err != nil {
+		t.Fatal(err)
+	}
 	b.callbacks.OnIncomingMessage = origOnIncoming
 	if !incomingFired {
 		t.Fatalf("OnIncomingMessage did not fire for genuine live message colliding with received-only row")
 	}
-	if gotLive, err := b.store.GetMessageByID(liveRelocID); err != nil || gotLive == nil ||
-		gotLive.Body != "live genuine incoming text" || gotLive.MediaID != "" || gotLive.ReplyToID != "" {
-		t.Fatalf("live incoming message contaminated by received-only row: %+v, %v", gotLive, err)
+	if afterConvo, err := b.store.GetConversation(thread); err != nil || afterConvo == nil || afterConvo.UnreadCount != beforeUnread+1 {
+		t.Fatalf("UnreadCount after genuine live arrival over received-only row = (%+v, %v), want %d", afterConvo, err, beforeUnread+1)
 	}
-	if gotReloc, err := b.store.GetMessageByID("signal:" + liveRelocRecSource); err != nil || gotReloc == nil || gotReloc.MediaID != "signallocal:/tmp/rec-only.jpg" {
+	wantLiveMediaID := encodeSignalAttachmentRef("missing-live-att")
+	if gotLive, err := b.store.GetMessageByID(liveRelocID); err != nil || gotLive == nil ||
+		gotLive.Body != "live genuine incoming photo" || gotLive.MediaID != wantLiveMediaID || gotLive.ReplyToID != "" {
+		t.Fatalf("live incoming message contaminated by received-only row: %+v, %v (want MediaID %q)", gotLive, err, wantLiveMediaID)
+	}
+	if gotReloc, err := b.store.GetMessageByID("signal:" + liveRelocRecSource); err != nil || gotReloc == nil || gotReloc.MediaID != recMediaID {
 		t.Fatalf("relocated received-only row after live arrival = %+v, %v", gotReloc, err)
 	}
 	if genuine, err := b.store.IsSignalGenuineSend(liveRelocID); err != nil || !genuine {
 		t.Fatalf("IsSignalGenuineSend(%q) after live arrival = (%v, %v), want (true, nil)", liveRelocID, genuine, err)
+	}
+
+	// Legacy signalQuoteSpec must preserve the recorded sender on a displaced
+	// composite fallback row (where legacyReplyTarget clears outgoing AuthorID).
+	const dispCompTS = chainStart + 170_000
+	dispCompSrc := fmt.Sprintf("%d:%s", dispCompTS, signalIncomingSourceID(thread, oldMe, dispCompTS, ""))
+	dispCompID := "signal:" + dispCompSrc
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: dispCompID, ConversationID: thread, SenderNumber: oldMe,
+		Body: "legacy displaced composite", TimestampMS: dispCompTS + 9_000,
+		Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: dispCompSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if spec, err := b.signalQuoteSpec(thread, dispCompID, chainMe); err != nil || spec.timestampMS != dispCompTS || spec.author != oldMe {
+		t.Fatalf("signalQuoteSpec(displaced composite) = (%+v, %v), want ts=%d author=%q", spec, err, dispCompTS, oldMe)
+	}
+
+	// Exact owned Desktop local outgoing row ("signal:local:<hash>") must match
+	// deterministically (preserving a valid replayed quote) even when the numeric
+	// slot is unoccupied and the 15s body heuristic would otherwise discard quotes.
+	const exactLocalTS = chainStart + 175_000
+	exactLocalID := localOutgoingMessageID(thread, exactLocalTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: exactLocalID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "desktop local reply", TimestampMS: exactLocalTS,
+		Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+		SourceID: strings.TrimPrefix(exactLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: exactLocalTS - chainStart, body: "desktop local reply", mine: true, quote: quoteOf(10_000, chainMe)}.receive(b)
+	if gotLocal, err := b.store.GetMessageByID(exactLocalID); err != nil || gotLocal == nil || gotLocal.ReplyToID != parentID {
+		t.Fatalf("exact owned Desktop local row lost valid replayed quote: %+v, %v (want ReplyToID=%q)", gotLocal, err, parentID)
 	}
 
 	// Drifted composite fallback (sent at T1, confirmed at T2) must not be

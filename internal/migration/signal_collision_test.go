@@ -645,10 +645,16 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	for _, msg := range []legacydb.Message{
 		{MessageID: "signal:" + aci1, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "first aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aci1},
 		{MessageID: "signal:" + aci2, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "second aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aci2},
+		{MessageID: "signal:1700000091000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "reply to first", TimestampMS: ambigTS + 1000, Status: "sent", IsFromMe: true, ReplyToID: "signal:" + aci1, SourcePlatform: "signal", SourceID: "1700000091000"},
+		{MessageID: "signal:1700000092000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "reply to second", TimestampMS: ambigTS + 2000, Status: "sent", IsFromMe: true, ReplyToID: "signal:" + aci2, SourcePlatform: "signal", SourceID: "1700000092000"},
 	} {
 		mustNoError(t, legacy5.UpsertMessage(&msg))
 	}
 	mustNoError(t, legacy5.Close())
+	// Reopen legacy store to run startup dedupeSignalMessages before migration.
+	legacy5Reopen, err := legacydb.New(legacyPath5)
+	mustNoError(t, err)
+	mustNoError(t, legacy5Reopen.Close())
 
 	staged5 := filepath.Join(root5, "store.sqlite3.tmp")
 	_, err = Transform(context.Background(), Options{
@@ -663,5 +669,11 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mustNoError(t, target5.QueryRow(`SELECT COUNT(*) FROM messages WHERE remote_message_id IN (?, ?)`, aci1, aci2).Scan(&msgCount5))
 	if msgCount5 != 2 {
 		t.Fatalf("ambiguous normalized ACI fallbacks migrated count = %d, want 2 disjoint rows", msgCount5)
+	}
+	var rep1Target, rep2Target string
+	mustNoError(t, target5.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE remote_message_id = '1700000091000'`).Scan(&rep1Target))
+	mustNoError(t, target5.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE remote_message_id = '1700000092000'`).Scan(&rep2Target))
+	if rep1Target != aci1 || rep2Target != aci2 {
+		t.Fatalf("migrated reply targets after reopen = (%q, %q), want (%q, %q)", rep1Target, rep2Target, aci1, aci2)
 	}
 }

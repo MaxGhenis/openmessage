@@ -1687,5 +1687,38 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if editedRows, err := store.SignalMessagesEditedAt(thread, tMissEdit); err != nil || len(editedRows) != 1 || editedRows[0].MessageID != missOrigID {
 			t.Fatalf("SignalMessagesEditedAt after Desktop placeholder merge = %+v, %v; want %q", editedRows, err, missOrigID)
 		}
+
+		// Senderless Desktop import (MyAddress == "") must not borrow an existing
+		// previous-account row's sender to consume an identified placeholder.
+		const tBorrow = ts + 60_000
+		const otherAcct = "+15559990000"
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:%d", tBorrow), ConversationID: thread, SenderNumber: otherAcct,
+			Body: "previous account msg", TimestampMS: tBorrow, IsFromMe: true, Status: "sent",
+			SourcePlatform: "signal", SourceID: fmt.Sprint(tBorrow),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertSignalEdit(&db.Message{
+			MessageID: "signal:missing-edit:other-acct", ConversationID: thread, SenderNumber: otherAcct,
+			Body: "other account edited placeholder", TimestampMS: tBorrow, IsFromMe: true, Edited: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: "missing-edit:other-acct",
+		}, tBorrow+5_000, true); err != nil {
+			t.Fatal(err)
+		}
+		support4 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tBorrow},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "senderless-out", ConversationID: "peer", Type: "outgoing", Body: "senderless desktop out", SentAt: tBorrow, ReceivedAt: tBorrow},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support4, MyAddress: "", SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("senderless ImportFromDB = %+v, %v", res, err)
+		}
+		if keptPH, err := store.GetMessageByID("signal:missing-edit:other-acct"); err != nil || keptPH == nil {
+			t.Fatalf("senderless Desktop import consumed another account's identified placeholder: %+v, %v", keptPH, err)
+		}
 	})
 }

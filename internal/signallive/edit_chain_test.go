@@ -440,4 +440,19 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	if got, want := chainThread(t, b4), []string{"X", "Y 👍1"}; !slices.Equal(got, want) {
 		t.Errorf("redirected duplicate remove = %q, want %q", got, want)
 	}
+
+	// Replayed nearby reaction ADD after a nearer message Y arrives must consult
+	// the recorded redirect and never plant a duplicate reaction on Y.
+	b5 := openChainBridge(t, t.TempDir())
+	chainStep{at: -2 * s, body: "X", mine: true}.receive(b5)
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b5)
+	chainStep{at: 1 * s, body: "Y", mine: true}.receive(b5)
+	chainStep{at: 12 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b5)
+	if got, want := chainThread(t, b5), []string{"X 👍1", "Y"}; !slices.Equal(got, want) {
+		t.Errorf("replayed nearby add planted reaction on nearer Y: %q, want %q", got, want)
+	}
+	chainStep{at: 13 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b5)
+	if got, want := chainThread(t, b5), []string{"X", "Y"}; !slices.Equal(got, want) {
+		t.Errorf("after removing replayed nearby reaction = %q, want %q", got, want)
+	}
 }

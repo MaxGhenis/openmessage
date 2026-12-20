@@ -3039,16 +3039,12 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		SourceID:       sourceID,
 	}
 	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder, true)
-	}
-	if err := b.store.UpsertSignalMessage(msg); err != nil {
-		return err
-	}
+	placeholderID := ""
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
-		if err := b.store.CompleteSignalMissingEditPlaceholder(placeholder.MessageID, msg.MessageID); err != nil {
-			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to complete Signal missing-edit placeholder")
-		}
+		placeholderID = placeholder.MessageID
+	}
+	if err := b.store.UpsertSignalMessageCompletingPlaceholder(msg, placeholderID, true); err != nil {
+		return err
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
 	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
@@ -3246,19 +3242,15 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		SourceID:       sourceID,
 	}
 	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil || exactMatch)
+	placeholderID := ""
+	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
+		placeholderID = placeholder.MessageID
 	}
-	if err := b.store.UpsertSignalMessage(msg); err != nil {
+	if err := b.store.UpsertSignalMessageCompletingPlaceholder(msg, placeholderID, existingMsg == nil || exactMatch); err != nil {
 		return err
 	}
 	if len(sent.Attachments) > 0 {
 		b.cleanupReplacedSignalAttachment(existingMsg)
-	}
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
-		if err := b.store.CompleteSignalMissingEditPlaceholder(placeholder.MessageID, msg.MessageID); err != nil {
-			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to complete Signal missing-edit placeholder")
-		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
 	if b.callbacks.OnMessagesChange != nil {
@@ -3491,39 +3483,6 @@ func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS i
 	return alias
 }
 
-func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message, copyReplyTo bool) {
-	if target == nil || placeholder == nil {
-		return
-	}
-	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
-	if copyReplyTo {
-		placeholderReply := strings.TrimSpace(placeholder.ReplyToID)
-		if placeholderReply == strings.TrimSpace(target.MessageID) {
-			placeholderReply = ""
-		}
-		target.ReplyToID = firstNonEmpty(placeholderReply, strings.TrimSpace(target.ReplyToID))
-	}
-	if strings.TrimSpace(target.ReplyToID) == strings.TrimSpace(target.MessageID) {
-		target.ReplyToID = ""
-	}
-	if placeholder.Edited {
-		target.Edited = true
-	}
-	target.MentionsMe = placeholder.MentionsMe // the edited text's, like Body
-	if strings.TrimSpace(target.MediaID) == "" {
-		target.MediaID = strings.TrimSpace(placeholder.MediaID)
-	}
-	if strings.TrimSpace(target.MimeType) == "" {
-		target.MimeType = strings.TrimSpace(placeholder.MimeType)
-	}
-	if strings.TrimSpace(target.DecryptionKey) == "" {
-		target.DecryptionKey = strings.TrimSpace(placeholder.DecryptionKey)
-	}
-	if strings.TrimSpace(target.Reactions) == "" {
-		target.Reactions = strings.TrimSpace(placeholder.Reactions)
-	}
-}
-
 func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string, serverReceivedTS int64) error {
 	if reaction == nil || b == nil || b.store == nil {
 		return nil
@@ -3577,9 +3536,23 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if targetMessage == nil {
 		return nil
 	}
+	// If a replayed or updated reaction add still only matches via nearby guess
+	// and a durable redirect was already recorded for this key, apply it to the
+	// recorded target rather than planting a duplicate reaction on a newly
+	// arrived nearer message.
+	targetMsgID := targetMessage.MessageID
+	if !reaction.IsRemove && match == signalTargetNearby {
+		recordedID, rErr := b.store.GetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID)
+		if rErr != nil {
+			return rErr
+		}
+		if recordedID != "" {
+			targetMsgID = recordedID
+		}
+	}
 
 	changed, err := b.store.UpdateSignalMessageReactionsAndRedirect(
-		targetMessage.MessageID,
+		targetMsgID,
 		serverReceivedTS,
 		conversationID,
 		targetTimestamp,
@@ -4744,23 +4717,22 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			return ownedFallback, true
 		}
 	}
-	if numericConflict {
-		// Another account or conversation already owns the numeric timestamp
-		// slot and no account-specific fallback exists yet. Still match an
-		// exact deterministic Desktop local row when its stored SenderNumber
-		// positively proves ownership by this account (preserving e.g. a
-		// usable signallocal: photo reference), but skip the 15-second
-		// body+drift heuristic so senderless local rows are never overwritten.
-		if timestamp > 0 {
-			localID := localOutgoingMessageID(conversationID, timestamp, "")
-			if exact, err := b.store.GetMessageByID(localID); err == nil && exact != nil &&
-				exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
-				!strings.HasPrefix(strings.TrimSpace(exact.SourceID), "received:") &&
-				strings.TrimSpace(exact.SenderNumber) != "" &&
-				b.signalMessageOwnedByAccountAtCapture(exact, account) {
-				return exact, true
-			}
+	// Check exact deterministic Desktop local row ("signal:local:<hash>") before
+	// falling through to the 15-second body+drift heuristic so exact owned local
+	// rows are matched deterministically (preserving valid replayed quotes).
+	// When the numeric slot had a cross-account/chat conflict, require a positive
+	// stored SenderNumber so senderless local rows are never overwritten.
+	if timestamp > 0 {
+		localID := localOutgoingMessageID(conversationID, timestamp, "")
+		if exact, err := b.store.GetMessageByID(localID); err == nil && exact != nil &&
+			exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
+			!strings.HasPrefix(strings.TrimSpace(exact.SourceID), "received:") &&
+			(!numericConflict || strings.TrimSpace(exact.SenderNumber) != "") &&
+			b.signalMessageOwnedByAccountAtCapture(exact, account) {
+			return exact, true
 		}
+	}
+	if numericConflict {
 		return nil, false
 	}
 	body = strings.TrimSpace(body)
@@ -5462,6 +5434,8 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""
 			replyTarget.SentAt = time.UnixMilli(numericTS)
+		} else if _, _, isFB := signalFallbackTimestamp(target.SourceID); isFB {
+			replyTarget.AuthorID = target.SenderNumber
 		} else if strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:local:") {
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""

@@ -6,21 +6,19 @@ import (
 )
 
 // signalDuplicateEligible selects Signal rows eligible for sent-time
-// deduplication: rows with a positive timestamp, not marked "received:", and
-// not carrying an authoritative numeric ("signal:<T1>") or composite
-// ("signal:<T1>:<hash>") send ID whose send timestamp disagrees with the stored
-// confirmation timestamp_ms (which identifies a distinct send confirmed at
-// another time, not a duplicate of a message sent then).
+// deduplication: rows with a positive timestamp, not missing-edit placeholders,
+// not marked "received:", not distinct composite collision fallbacks
+// ("signal:<T>:<hash>"), and not carrying an authoritative numeric send ID
+// ("signal:<T1>") that disagrees with the stored confirmation timestamp_ms.
 const signalDuplicateEligible = `source_platform = 'signal'
 	AND timestamp_ms > 0
 	AND message_id NOT LIKE 'signal:missing-edit:%'
 	AND trim(source_id) NOT LIKE 'received:%'
 	AND (NOT (message_id GLOB 'signal:[0-9]*' AND substr(message_id, 8) NOT GLOB '*[^0-9]*')
 		OR message_id = 'signal:' || timestamp_ms)
-	AND (NOT (message_id GLOB 'signal:[0-9]*:*'
-			AND length(substr(message_id, 8, instr(substr(message_id, 8), ':') - 1)) > 0
-			AND substr(message_id, 8, instr(substr(message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
-		OR substr(message_id, 8, instr(substr(message_id, 8), ':') - 1) = CAST(timestamp_ms AS TEXT))`
+	AND NOT (message_id GLOB 'signal:[0-9]*:*'
+		AND length(substr(message_id, 8, instr(substr(message_id, 8), ':') - 1)) > 0
+		AND substr(message_id, 8, instr(substr(message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')`
 
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: edited rows first, then most reactions, then
@@ -43,19 +41,25 @@ func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int
 	if !ok || raw == "" {
 		return false
 	}
-	tsPart := raw
 	if before, after, hasSep := strings.Cut(raw, ":"); hasSep {
 		if before == "" || after == "" {
 			return false
 		}
-		tsPart = before
+		for i := 0; i < len(before); i++ {
+			if before[i] < '0' || before[i] > '9' {
+				return false
+			}
+		}
+		// Distinct composite collision fallbacks ("signal:<ts>:<hash>") are
+		// never eligible for sent-time deduplication against other rows.
+		return true
 	}
-	for i := 0; i < len(tsPart); i++ {
-		if tsPart[i] < '0' || tsPart[i] > '9' {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
 			return false
 		}
 	}
-	return tsPart != strconv.FormatInt(timestampMS, 10)
+	return raw != strconv.FormatInt(timestampMS, 10)
 }
 
 // dedupeSignalMessages keeps the best-ranked row of each group of Signal rows
@@ -96,13 +100,13 @@ func (s *Store) dedupeSignalMessages() error {
 		FROM attachment
 		WHERE messages.source_platform = 'signal'
 			AND messages.timestamp_ms > 0
+			AND messages.message_id NOT LIKE 'signal:missing-edit:%'
 			AND trim(messages.source_id) NOT LIKE 'received:%'
 			AND (NOT (messages.message_id GLOB 'signal:[0-9]*' AND substr(messages.message_id, 8) NOT GLOB '*[^0-9]*')
 				OR messages.message_id = 'signal:' || messages.timestamp_ms)
-			AND (NOT (messages.message_id GLOB 'signal:[0-9]*:*'
-					AND length(substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1)) > 0
-					AND substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
-				OR substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1) = CAST(messages.timestamp_ms AS TEXT))
+			AND NOT (messages.message_id GLOB 'signal:[0-9]*:*'
+				AND length(substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1)) > 0
+				AND substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
 			AND messages.media_id = ''
 			AND messages.conversation_id = attachment.conversation_id
 			AND messages.sender_number = attachment.sender_number
@@ -122,16 +126,14 @@ func (s *Store) dedupeSignalMessages() error {
 			AND trim(copy.kept_source_id) NOT LIKE 'received:%'
 			AND (NOT (copy.message_id GLOB 'signal:[0-9]*' AND substr(copy.message_id, 8) NOT GLOB '*[^0-9]*')
 				OR copy.message_id = 'signal:' || copy.timestamp_ms)
-			AND (NOT (copy.message_id GLOB 'signal:[0-9]*:*'
-					AND length(substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1)) > 0
-					AND substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
-				OR substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1) = CAST(copy.timestamp_ms AS TEXT))
+			AND NOT (copy.message_id GLOB 'signal:[0-9]*:*'
+				AND length(substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1)) > 0
+				AND substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
 			AND (NOT (copy.kept_id GLOB 'signal:[0-9]*' AND substr(copy.kept_id, 8) NOT GLOB '*[^0-9]*')
 				OR copy.kept_id = 'signal:' || copy.timestamp_ms)
-			AND (NOT (copy.kept_id GLOB 'signal:[0-9]*:*'
-					AND length(substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1)) > 0
-					AND substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
-				OR substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1) = CAST(copy.timestamp_ms AS TEXT))`); err != nil {
+			AND NOT (copy.kept_id GLOB 'signal:[0-9]*:*'
+				AND length(substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1)) > 0
+				AND substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`
