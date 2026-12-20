@@ -368,7 +368,7 @@ func TestMigratedSignalSameAccountACIAliasFallbackDoesNotDisplacePhone(t *testin
 	_, err = Transform(context.Background(), Options{
 		SourcePath: legacyPath, TempStorePath: staged,
 		TempBlobPath: filepath.Join(root, "blobs.tmp"),
-		TargetPath: filepath.Join(root, "canonical"), TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		TargetPath:   filepath.Join(root, "canonical"), TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
 		Check: true,
 	})
 	mustNoError(t, err)
