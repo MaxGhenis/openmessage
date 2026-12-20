@@ -27,11 +27,12 @@ type Deps struct {
 }
 
 type TextInput struct {
-	ConversationID string
-	Body           string
-	ReplyToID      string
-	IdempotencyKey string
-	NotBefore      time.Time
+	ConversationID            string
+	InitialLegacyConversation *db.Conversation
+	Body                      string
+	ReplyToID                 string
+	IdempotencyKey            string
+	NotBefore                 time.Time
 }
 
 type MediaInput struct {
@@ -53,7 +54,7 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	initialAccountID, initialConv, initialErr := loadLegacyConversationForMirror(deps.Legacy, input.ConversationID)
+	initialAccountID, initialConv, initialErr := resolveInitialLegacyConversation(deps.Legacy, input.ConversationID, input.InitialLegacyConversation)
 	if sub, handled, replayErr := replayCommittedLegacyTextWithAccount(ctx, deps, input, initialAccountID); handled {
 		return sub, replayErr
 	}

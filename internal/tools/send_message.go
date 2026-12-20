@@ -201,18 +201,23 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			}
 			if v2 != nil {
 				targetID := conv.GetConversationID()
+				var persistedConv *db.Conversation
 				if v2.V2Primary {
 					ensured, err := ensureV2GoogleConversation(ctx, v2, conv, recipient)
 					if err != nil {
 						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 					}
 					targetID = ensured
-				} else if err := upsertGoogleConversation(a, conv); err != nil {
-					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+				} else {
+					var err error
+					persistedConv, err = upsertGoogleConversation(a, conv)
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
 				}
-				return submitV2Text(ctx, a, v2, args, targetID, message), nil
+				return submitV2TextWithSnapshot(ctx, a, v2, args, targetID, message, persistedConv), nil
 			}
-			if err := upsertGoogleConversation(a, conv); err != nil {
+			if _, err := upsertGoogleConversation(a, conv); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
@@ -363,9 +368,9 @@ func ensureDirectConversationExists(a *app.App, conversationID, platform, name, 
 	})
 }
 
-func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
+func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) (*db.Conversation, error) {
 	if conv == nil {
-		return fmt.Errorf("conversation is nil")
+		return nil, fmt.Errorf("conversation is nil")
 	}
 	type participantInfo struct {
 		Name   string `json:"name"`
@@ -396,14 +401,18 @@ func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
 	if lastTS == 0 {
 		lastTS = time.Now().UnixMilli()
 	}
-	return a.Store.UpsertConversation(&db.Conversation{
+	record := &db.Conversation{
 		ConversationID: conv.GetConversationID(),
 		Name:           firstNonEmpty(conv.GetName(), conv.GetConversationID()),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,
 		LastMessageTS:  lastTS,
 		SourcePlatform: "sms",
-	})
+	}
+	if err := a.Store.UpsertConversation(record); err != nil {
+		return nil, err
+	}
+	return record, nil
 }
 
 func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
