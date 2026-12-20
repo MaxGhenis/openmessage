@@ -28,10 +28,10 @@ const signalDuplicateEligible = `source_platform = 'signal'
 const signalDuplicateEditRankExpr = `CASE WHEN edited != 0 THEN 2 WHEN EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id) THEN 1 ELSE 0 END`
 
 // signalDuplicateMaxEditTSExpr extracts the latest known edit timestamp for a
-// row from either messages.signal_edit_times (stored latest-first, comma-wrapped)
-// or signal_desktop_edited.edit_ts so newer shorter edits beat older longer edits
-// within the same edit tier.
-const signalDuplicateMaxEditTSExpr = `MAX(CASE WHEN signal_edit_times LIKE ',%,%' THEN CAST(substr(signal_edit_times, 2, instr(substr(signal_edit_times, 2), ',') - 1) AS INTEGER) ELSE 0 END, COALESCE((SELECT d.edit_ts FROM signal_desktop_edited d WHERE d.message_id = messages.message_id), 0))`
+// row within its edit tier: live-edited rows (edited != 0) use only their
+// applied live signal_edit_times (never unapplied Desktop edit timestamps),
+// while Desktop-only edited rows use signal_desktop_edited.edit_ts.
+const signalDuplicateMaxEditTSExpr = `CASE WHEN edited != 0 THEN (CASE WHEN signal_edit_times LIKE ',%,%' THEN CAST(substr(signal_edit_times, 2, instr(substr(signal_edit_times, 2), ',') - 1) AS INTEGER) ELSE 0 END) ELSE COALESCE((SELECT d.edit_ts FROM signal_desktop_edited d WHERE d.message_id = messages.message_id), 0) END`
 
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: live-edited rows first, then Desktop-edited rows,
@@ -173,16 +173,17 @@ func (s *Store) dedupeSignalMessages() error {
 		WITH parent_link AS (
 			SELECT
 				copy.kept_id,
-				MIN(copy.reply_to_id) AS reply_to_id
+				MIN(m.reply_to_id) AS reply_to_id
 			FROM _signal_dedupe_ranks AS copy
+			JOIN messages AS m ON m.message_id = copy.message_id
 			WHERE copy.rn > 1
-				AND copy.reply_to_id != ''
-				AND copy.reply_to_id != copy.kept_id
+				AND m.reply_to_id != ''
+				AND m.reply_to_id != copy.kept_id
 				AND copy.message_id NOT LIKE 'signal:missing-edit:%'
 				AND copy.kept_id NOT LIKE 'signal:missing-edit:%'
 				AND EXISTS (
 					SELECT 1 FROM messages AS target
-					WHERE target.message_id = copy.reply_to_id
+					WHERE target.message_id = m.reply_to_id
 						AND target.source_platform = 'signal'
 						AND target.conversation_id = copy.conversation_id
 						AND trim(target.source_id) NOT LIKE 'received:%'
@@ -190,7 +191,7 @@ func (s *Store) dedupeSignalMessages() error {
 						AND target.message_id NOT IN (SELECT message_id FROM _signal_dedupe_ranks WHERE rn > 1)
 				)
 			GROUP BY copy.kept_id
-			HAVING COUNT(DISTINCT copy.reply_to_id) = 1
+			HAVING COUNT(DISTINCT m.reply_to_id) = 1
 		)
 		UPDATE messages SET reply_to_id = parent_link.reply_to_id
 		FROM parent_link

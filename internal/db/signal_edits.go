@@ -1144,13 +1144,14 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		}
 	}
 	// Persist Desktop edit provenance and timestamp in signal_desktop_edited
-	// (without setting messages.edited or polluting messages.signal_edit_times)
-	// so migration marks the v2 row edited, startup dedupe ranks it ahead of
-	// unedited copies, older snapshots/placeholders cannot revert it, and live
+	// only when Desktop's edit is actually represented on the row (never when
+	// an already live-edited row rejected Desktop's body) so migration marks
+	// the v2 row edited, startup dedupe ranks it accurately, and live
 	// SignalMessagesEditedAt lookups remain unchanged.
-	if desktopEditTS > 0 || (existedInTx && !exEdited &&
-		strings.TrimSpace(exBody) != "" && strings.TrimSpace(copyMsg.Body) != "" &&
-		!isSignalPlaceholderBody(exBody) && strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body)) {
+	if !(existedInTx && exEdited) && !copyMsg.Edited &&
+		(desktopEditTS > 0 || (existedInTx &&
+			strings.TrimSpace(exBody) != "" && strings.TrimSpace(copyMsg.Body) != "" &&
+			!isSignalPlaceholderBody(exBody) && strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body))) {
 		if _, err := tx.Exec(`
 			INSERT INTO signal_desktop_edited (message_id, edit_ts) VALUES (?, ?)
 			ON CONFLICT(message_id) DO UPDATE SET edit_ts = MAX(signal_desktop_edited.edit_ts, excluded.edit_ts)`,
@@ -1342,9 +1343,9 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 	}
 	defer tx.Rollback()
 	var stored, exConv, exSender, exSourceID string
-	var exIsFromMe bool
-	err = tx.QueryRow(`SELECT signal_edit_times, conversation_id, sender_number, is_from_me, source_id FROM messages WHERE message_id = ?`, m.MessageID).
-		Scan(&stored, &exConv, &exSender, &exIsFromMe, &exSourceID)
+	var exIsFromMe, exEdited bool
+	err = tx.QueryRow(`SELECT signal_edit_times, conversation_id, sender_number, is_from_me, source_id, edited FROM messages WHERE message_id = ?`, m.MessageID).
+		Scan(&stored, &exConv, &exSender, &exIsFromMe, &exSourceID, &exEdited)
 	if errors.Is(err, sql.ErrNoRows) {
 		if requireExisting {
 			return ErrMessageNotFound
@@ -1363,8 +1364,10 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 		}
 	}
 	var exDesktopEditTS int64
-	if deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, m.MessageID).Scan(&exDesktopEditTS); deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
-		return deErr
+	if !exEdited {
+		if deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, m.MessageID).Scan(&exDesktopEditTS); deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
+			return deErr
+		}
 	}
 	var maxExistingEditTS int64
 	if times := parseSignalEditTimes(stored); len(times) > 0 {
@@ -1711,6 +1714,21 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 		return false, false, qErr
 	}
 	if removed != 0 || strings.TrimSpace(messageID) == "" {
+		// Advance the tombstone timestamp when a newer removal arrives on an
+		// already-retired record without touching messages.reactions.
+		if removed != 0 && serverTS > prevLastTS {
+			if _, err := tx.Exec(`
+				UPDATE signal_nearby_reaction_targets
+				SET last_server_ts = MAX(last_server_ts, ?)
+				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+				serverTS, conversationID, targetTS, targetAuthor, actorID,
+			); err != nil {
+				return false, false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return false, false, err
+			}
+		}
 		return true, false, nil
 	}
 	if prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {

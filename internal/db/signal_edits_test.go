@@ -1043,6 +1043,32 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if gotRmFirst, err := store.GetMessageByID("signal:rm-before-add-target"); err != nil || gotRmFirst == nil || gotRmFirst.Reactions != "" {
 		t.Fatalf("delayed add resurrected reaction after prior removal: %+v, %v", gotRmFirst, err)
 	}
+	// A second newer removal on an already-retired record (100 -> 300) must
+	// advance last_server_ts so a delayed add at 200 is still rejected.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:rm-advance-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "rm advance", TimestampMS: 19_600, SourcePlatform: "signal", SourceID: "rm-advance-target",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-advance-target", 100, "signal:+1", 19_600, "+1", "+5", "👍", false, false,
+		func(string) (string, bool, error) { return "", false, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 19_600, "+1", "+5", 300,
+		func(string, string) (string, bool, bool, error) { return "", false, true, nil },
+	); err != nil || !handled || changed {
+		t.Fatalf("second removal advancing tombstone = (%v, %v, %v), want (true, false, nil)", handled, changed, err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-advance-target", 200, "signal:+1", 19_600, "+1", "+5", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
+	); err != nil || changed {
+		t.Fatalf("delayed add at 200 after second removal at 300 = (%v, %v), want (false, nil)", changed, err)
+	}
 
 	// Live placeholder completion must compare against signal_desktop_edited.edit_ts
 	// and preserve Desktop's newer body and MentionsMe=false when the placeholder
@@ -1273,5 +1299,56 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	}
 	if byOlderEdit, err := store.SignalMessagesEditedAt("signal:+1", 4_100); err != nil || len(byOlderEdit) != 1 || byOlderEdit[0].MessageID != "signal:cccc0000cccc0000cccc0000cccc0000cccc0000" {
 		t.Fatalf("older live edit timestamp not unioned onto newer survivor: %+v, %v", byOlderEdit, err)
+	}
+
+	// Duplicate pairs for BOTH parent and child: when the discarded child was
+	// the only copy carrying reply_to_id pointing at the discarded parent, the
+	// surviving child must inherit the redirected link to the surviving parent.
+	// Also, an unapplied Desktop edit (editTS=6400) against an already-live-edited
+	// row (6200) must NOT promote the older live body over a newer live duplicate (6300).
+	for _, m := range []*Message{
+		{MessageID: "signal:5000", ConversationID: "signal:+1", SenderNumber: "+1", Body: "longer surviving parent", TimestampMS: 5_000, SourcePlatform: "signal", SourceID: "5000"},
+		{MessageID: "signal:dddd0000dddd0000dddd0000dddd0000dddd0000", ConversationID: "signal:+1", SenderNumber: "+1", Body: "short parent", TimestampMS: 5_000, SourcePlatform: "signal", SourceID: "dddd0000dddd0000dddd0000dddd0000dddd0000"},
+		{MessageID: "signal:5100", ConversationID: "signal:+1", SenderNumber: "+1", Body: "longer surviving child", TimestampMS: 5_100, SourcePlatform: "signal", SourceID: "5100"},
+		{MessageID: "signal:eeee0000eeee0000eeee0000eeee0000eeee0000", ConversationID: "signal:+1", SenderNumber: "+1", Body: "short child", TimestampMS: 5_100, ReplyToID: "signal:dddd0000dddd0000dddd0000dddd0000dddd0000", SourcePlatform: "signal", SourceID: "eeee0000eeee0000eeee0000eeee0000eeee0000"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:6000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "older live edit 6200", TimestampMS: 6_000, Edited: true,
+		SourcePlatform: "signal", SourceID: "6000",
+	}, 6_200, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:6000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "rejected desktop edit 6400", TimestampMS: 6_000,
+		SourcePlatform: "signal", SourceID: "6000",
+	}, "+1", nil, true, "", "", "", "", "", 0, 6_400); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:ffff0000ffff0000ffff0000ffff0000ffff0000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "new", TimestampMS: 6_000, Edited: true,
+		SourcePlatform: "signal", SourceID: "ffff0000ffff0000ffff0000ffff0000ffff0000",
+	}, 6_300, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if gotChild, err := store.GetMessageByID("signal:5100"); err != nil || gotChild == nil || gotChild.ReplyToID != "signal:5000" {
+		t.Fatalf("duplicate parent+child survivor ReplyToID = %+v, %v; want signal:5000", gotChild, err)
+	}
+	if gotLiveNewer, err := store.GetMessageByID("signal:ffff0000ffff0000ffff0000ffff0000ffff0000"); err != nil || gotLiveNewer == nil || gotLiveNewer.Body != "new" {
+		t.Fatalf("unapplied Desktop timestamp promoted older live edit: %+v, %v", gotLiveNewer, err)
 	}
 }

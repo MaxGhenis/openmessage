@@ -606,6 +606,11 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if _, err := b.SendEditRequest(thread, currentMsg.SourceID, "wrong account", ReplyTarget{}); !errors.Is(err, ErrEditNotEditable) {
 		t.Fatalf("SendEditRequest(wrong account) = %v, want ErrEditNotEditable", err)
 	}
+	// Even for a bare numeric target, SendEditRequestForAuthor must reject when
+	// the active bridge account switched away from the validated expectedAuthor.
+	if _, err := b.SendEditRequestForAuthor(thread, fmt.Sprintf("%d", chainStart), chainMe, "switched account numeric", ReplyTarget{}); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("SendEditRequestForAuthor(switched account) = %v, want ErrEditNotEditable", err)
+	}
 	if capturedEditTS != 0 {
 		t.Fatalf("rejected fallback SendEditRequest dispatched RPC editTimestamp=%d", capturedEditTS)
 	}

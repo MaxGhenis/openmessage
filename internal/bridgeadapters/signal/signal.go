@@ -315,12 +315,32 @@ func (a *Adapter) EditMessage(
 		}
 	}
 
-	timestampMS, err := a.poller.SendEditRequest(
-		req.Conversation.RemoteID,
-		req.Target.RemoteID,
-		req.Body,
-		ReplyTarget(req.ReplyTo),
+	expectedAuthor := strings.TrimSpace(req.Target.AuthorID)
+	if expectedAuthor == "" {
+		expectedAuthor = strings.TrimSpace(status.Account)
+	}
+	var (
+		timestampMS int64
+		err         error
 	)
+	if authorSender, ok := a.poller.(interface {
+		SendEditRequestForAuthor(string, string, string, string, signallive.ReplyTarget) (int64, error)
+	}); ok {
+		timestampMS, err = authorSender.SendEditRequestForAuthor(
+			req.Conversation.RemoteID,
+			req.Target.RemoteID,
+			expectedAuthor,
+			req.Body,
+			ReplyTarget(req.ReplyTo),
+		)
+	} else {
+		timestampMS, err = a.poller.SendEditRequest(
+			req.Conversation.RemoteID,
+			req.Target.RemoteID,
+			req.Body,
+			ReplyTarget(req.ReplyTo),
+		)
+	}
 	if errors.Is(err, signallive.ErrEditNotEditable) {
 		return bridge.SendResult{}, bridge.OpError{
 			Class:       bridge.FailureUnsupported,

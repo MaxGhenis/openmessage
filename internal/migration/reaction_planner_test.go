@@ -18,7 +18,7 @@ func TestPlanLegacyReactionsNormalizesPlatformActorsAndSelf(t *testing.T) {
 		{ID: "signal-e164", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"😂","count":1,"actors":["+15551234567"]}]`, TimestampMS: 500},
 	}}
 	report := &Report{}
-	planLegacyReactions(dataset, state, report)
+	planLegacyReactions(dataset, state, nil, report)
 	if len(state.reactions) != 4 {
 		t.Fatalf("rows = %d, want 4", len(state.reactions))
 	}
@@ -42,7 +42,7 @@ func TestPlanLegacyReactionDegradationsAndOrdering(t *testing.T) {
 	dataset := legacyDataset{messages: []legacyMessage{{ID: "m", ConversationID: "sms", Platform: "sms", TimestampMS: 100,
 		Reactions: `[{"emoji":"🔥","count":3},{"emoji":"👍","count":3,"actors":["+1","+2"]},{"emoji":"❤️","count":1,"actors":["+3"]}]`}}}
 	report := &Report{}
-	planLegacyReactions(dataset, state, report)
+	planLegacyReactions(dataset, state, nil, report)
 	if report.Reactions.ActorlessCountCollapsed != 2 || report.Reactions.ActorCountSurplusDropped != 1 || report.Reactions.RowsPlannable != 4 {
 		t.Fatalf("reaction accounting = %+v", report.Reactions)
 	}
@@ -64,9 +64,35 @@ func TestPlanLegacyReactionMalformedAndUnmappableBranches(t *testing.T) {
 		{ID: "bad-identity", ConversationID: "sms", Platform: "sms", TimestampMS: 101, Reactions: `[{"emoji":"🔥","count":1,"actors":["+"]}]`},
 	}}
 	report := &Report{}
-	planLegacyReactions(dataset, state, report)
+	planLegacyReactions(dataset, state, nil, report)
 	if report.Dropped.MalformedReactions != 1 || report.Dropped.UnmappableReactions != 1 || len(state.reactions) != 0 {
 		t.Fatalf("report/state = %+v / %d rows", report.Dropped, len(state.reactions))
+	}
+}
+
+func TestPlanLegacyReactionsMatchesMixedCaseSignalSelfACI(t *testing.T) {
+	signal := platformAccounts["signal"]
+	state := reactionPlannerState(map[string]accountSpec{"signal": signal})
+	state.signalVerifiedAliases = map[string][]string{
+		"11111111-2222-3333-4444-555555555555": {"+15551112222"},
+		"+15551112222":                         {"11111111-2222-3333-4444-555555555555"},
+	}
+	dataset := legacyDataset{messages: []legacyMessage{
+		{ID: "own-aci", ConversationID: "signal", Platform: "signal", SenderNumber: "11111111-2222-3333-4444-555555555555", IsFromMe: true, TimestampMS: 100},
+		{ID: "rx-upper-aci", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"🔥","count":1,"actors":["11111111-2222-3333-4444-555555555555"]}]`, TimestampMS: 200},
+		{ID: "rx-mixed-aci", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"👍","count":1,"actors":["11111111-2222-3333-4444-555555555555"]}]`, TimestampMS: 250},
+		{ID: "rx-upper-hex", ConversationID: "signal", Platform: "signal", SenderNumber: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", IsFromMe: true, TimestampMS: 280},
+		{ID: "rx-upper-actor", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"🎉","count":1,"actors":["AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"]}]`, TimestampMS: 300},
+	}}
+	report := &Report{}
+	planLegacyReactions(dataset, state, nil, report)
+	if len(state.reactions) != 3 {
+		t.Fatalf("rows = %d, want 3", len(state.reactions))
+	}
+	for i, r := range state.reactions {
+		if !r.Row.ReactorIsSelf || r.Row.ReactorKey != "self" {
+			t.Errorf("row %d = %+v, want self reaction", i, r.Row)
+		}
 	}
 }
 

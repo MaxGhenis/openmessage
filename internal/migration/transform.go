@@ -493,7 +493,11 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, displaced
 		if ownNumbers[platform] == nil {
 			ownNumbers[platform] = map[string]struct{}{}
 		}
-		ownNumbers[platform][normalizeLegacyReactionActor(platform, actor)] = struct{}{}
+		norm := normalizeLegacyReactionActor(platform, actor)
+		if platform == "signal" {
+			norm = strings.ToLower(norm)
+		}
+		ownNumbers[platform][norm] = struct{}{}
 	}
 	for _, message := range dataset.messages {
 		platform, number := normalizeLegacyPlatform(message.Platform), strings.TrimSpace(message.SenderNumber)
@@ -645,6 +649,9 @@ func normalizeLegacyReactionActor(platform, actor string) string {
 }
 
 func isOwnReactionActor(platform, raw, normalized string, own map[string]struct{}) bool {
+	if platform == "signal" {
+		normalized = strings.ToLower(normalized)
+	}
 	if _, ok := own[normalized]; ok {
 		return true
 	}

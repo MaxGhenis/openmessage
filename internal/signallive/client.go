@@ -1259,9 +1259,19 @@ func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr 
 // SendEditRequest edits an existing Signal message via the Signal daemon
 // JSON-RPC send path without reading or mutating legacy stored state.
 func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string, quote ReplyTarget) (int64, error) {
+	return b.SendEditRequestForAuthor(conversationID, targetRemoteID, "", newBody, quote)
+}
+
+// SendEditRequestForAuthor validates that expectedAuthor (when non-empty)
+// belongs to the exact account resolved for dispatch before sending the edit
+// RPC, preventing a concurrent account switch between pre-check and send.
+func (b *Bridge) SendEditRequestForAuthor(conversationID, targetRemoteID, expectedAuthor, newBody string, quote ReplyTarget) (int64, error) {
 	account, err := b.usableAccount()
 	if err != nil {
 		return 0, err
+	}
+	if expectedAuthor = strings.TrimSpace(expectedAuthor); expectedAuthor != "" && !b.ownsAddressForAccount(expectedAuthor, account) {
+		return 0, ErrEditNotEditable
 	}
 	return b.sendEditRequestForAccount(account, conversationID, targetRemoteID, newBody, quote)
 }
@@ -4673,12 +4683,17 @@ func (b *Bridge) OwnsAccountAddress(addr string) bool {
 	if b == nil {
 		return false
 	}
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
+	account := strings.TrimSpace(b.Status().Account)
+	return b.ownsAddressForAccount(addr, account)
+}
+
+func (b *Bridge) ownsAddressForAccount(addr, account string) bool {
+	if b == nil {
 		return false
 	}
-	account := strings.TrimSpace(b.Status().Account)
-	if account == "" {
+	addr = strings.TrimSpace(addr)
+	account = strings.TrimSpace(account)
+	if addr == "" || account == "" {
 		return false
 	}
 	resolved := firstNonEmpty(b.resolveContactAddressAtCapture(addr), normalizeSignalAddress(addr))
