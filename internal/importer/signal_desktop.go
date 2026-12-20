@@ -258,9 +258,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	}
 
 	type deferredReply struct {
-		messageID      string
-		conversationID string
-		quoteJSON      string
+		messageID        string
+		expectedSourceID string
+		conversationID   string
+		quoteJSON        string
 	}
 	var deferredReplies []deferredReply
 
@@ -457,6 +458,17 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 		isGenuineRow := row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
+		receivedCollisionID := ""
+		if !isGenuineRow && msg.TimestampMS > 0 {
+			if msg.IsFromMe {
+				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
+				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
+				seed := firstNonEmpty(resolvedAddr, rawAddr, "me")
+				receivedCollisionID = "signal:received:sent:" + v2keys.SignalIncomingSourceID(msg.ConversationID, seed, msg.TimestampMS)
+			} else if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
+				receivedCollisionID = "signal:" + strings.TrimSpace(msg.SourceID)
+			}
+		}
 		var mergedPlaceholderID string
 		if isGenuineRow && msg.TimestampMS > 0 {
 			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, byServiceID, byE164); placeholder != nil && placeholder.MessageID != msg.MessageID {
@@ -489,11 +501,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			relocatedTo, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow)
+			var finalID, finalSource string
+			finalID, finalSource, relocatedTo, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
+			msg.MessageID = finalID
+			msg.SourceID = finalSource
 			insertedIDs[msg.MessageID] = true
 		} else {
 			result.MessagesDuplicate++
@@ -507,19 +522,22 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 					replyBefore[msg.MessageID] = existing.ReplyToID
 				}
 			}
-			var err error
-			relocatedTo, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow)
+			finalID, finalSource, reloc, err := store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
+			relocatedTo = reloc
+			msg.MessageID = finalID
+			msg.SourceID = finalSource
 			if _, err := store.ReplaceSignalDesktopReactions(msg.MessageID, desktopReactions, desktopServerTS); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
 			}
 		}
 		if relocatedTo != "" {
 			for i := range deferredReplies {
-				if deferredReplies[i].messageID == msg.MessageID {
+				if deferredReplies[i].messageID == msg.MessageID &&
+					strings.HasPrefix(deferredReplies[i].expectedSourceID, "received:") {
 					deferredReplies[i].messageID = relocatedTo
 				}
 			}
@@ -548,9 +566,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
 			deferredReplies = append(deferredReplies, deferredReply{
-				messageID:      msg.MessageID,
-				conversationID: msg.ConversationID,
-				quoteJSON:      row.QuoteJSON,
+				messageID:        msg.MessageID,
+				expectedSourceID: strings.TrimSpace(msg.SourceID),
+				conversationID:   msg.ConversationID,
+				quoteJSON:        row.QuoteJSON,
 			})
 		}
 	}
@@ -565,7 +584,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
-		if _, err := store.SetSignalReplyToIfUnresolved(pending.messageID, replyToID); err != nil {
+		if _, err := store.SetSignalReplyToIfUnresolvedForSource(pending.messageID, pending.expectedSourceID, replyToID); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s reply link: %v", pending.messageID, err))
 		}
 	}
@@ -1255,8 +1274,8 @@ func appendUnique(items []string, value string) []string {
 func findSignalDesktopMissingEditPlaceholder(
 	store *db.Store,
 	msg *db.Message,
-	byServiceID map[string]signalDesktopContact,
-	byE164 map[string]signalDesktopContact,
+	byServiceID map[string]signalDesktopIdentity,
+	byE164 map[string]signalDesktopIdentity,
 ) *db.Message {
 	if store == nil || msg == nil || msg.TimestampMS <= 0 || strings.TrimSpace(msg.ConversationID) == "" {
 		return nil
@@ -1265,6 +1284,7 @@ func findSignalDesktopMissingEditPlaceholder(
 	if err != nil {
 		return nil
 	}
+	msgSender := strings.TrimSpace(msg.SenderNumber)
 	var matched *db.Message
 	for _, cand := range candidates {
 		if cand == nil || !strings.HasPrefix(strings.TrimSpace(cand.MessageID), "signal:missing-edit:") {
@@ -1273,8 +1293,13 @@ func findSignalDesktopMissingEditPlaceholder(
 		if cand.IsFromMe != msg.IsFromMe {
 			continue
 		}
-		if !signalDesktopSameAccount(cand.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
-			continue
+		candSender := strings.TrimSpace(cand.SenderNumber)
+		if candSender != "" {
+			// Never let a senderless Desktop original absorb an identified
+			// placeholder that may belong to another Signal account.
+			if msgSender == "" || !signalDesktopSameAccount(candSender, msgSender, byServiceID, byE164) {
+				continue
+			}
 		}
 		if matched != nil {
 			return nil

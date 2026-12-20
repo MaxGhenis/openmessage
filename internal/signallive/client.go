@@ -2972,6 +2972,12 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	sourceID := signalIncomingSourceID(conversationID, source, timestamp, body)
 	messageID := "signal:" + sourceID
 	existingMsg, _ := b.store.GetMessageByID(messageID)
+	if existingMsg != nil && strings.HasPrefix(strings.TrimSpace(existingMsg.SourceID), "received:") {
+		// A colliding received-only row is a separate message that
+		// UpsertSignalMessage will relocate; never inherit its attachment or
+		// suppress unread count / incoming callbacks for the genuine message.
+		existingMsg = nil
+	}
 
 	existing, _ := b.store.GetConversation(conversationID)
 	convo := &db.Conversation{
@@ -3572,20 +3578,25 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		return nil
 	}
 
-	changed, err := applyUpdate(targetMessage.MessageID)
+	changed, err := b.store.UpdateSignalMessageReactionsAndRedirect(
+		targetMessage.MessageID,
+		serverReceivedTS,
+		conversationID,
+		targetTimestamp,
+		normTargetAuthor,
+		normActorID,
+		!reaction.IsRemove && match == signalTargetNearby,
+		!reaction.IsRemove && match != signalTargetNearby,
+		func(stored string) (string, bool, error) {
+			if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
+				!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
+				return stored, false, nil
+			}
+			return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+		},
+	)
 	if err != nil {
 		return err
-	}
-	if !reaction.IsRemove {
-		if match == signalTargetNearby {
-			if err := b.store.SetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID, targetMessage.MessageID); err != nil {
-				return err
-			}
-		} else {
-			if err := b.store.DeleteSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID); err != nil {
-				return err
-			}
-		}
 	}
 	if !changed {
 		return nil

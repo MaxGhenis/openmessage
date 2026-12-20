@@ -1176,9 +1176,29 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}, chainMe, []string{chainMe, uncachedACI}, nil); err != nil || spec.timestampMS != soleBeyondTS || spec.author != chainMe {
 		t.Fatalf("resolveQuoteSpecForAliases(verified ACI) = (%+v, %v), want ts=%d author=%q", spec, err, soleBeyondTS, chainMe)
 	}
+	// Displaced composite quote (non-self author) must verify against the
+	// recorded author and use the authoritative timestamp, or fail when unverified.
+	oldCompSrc := fmt.Sprintf("%d:%s", soleBeyondTS, signalIncomingSourceID(thread, oldMe, soleBeyondTS, ""))
+	if spec, err := resolveQuoteSpecForAliases(thread, ReplyTarget{
+		RemoteID: oldCompSrc,
+		AuthorID: oldMe,
+		SentAt:   time.UnixMilli(soleBeyondTS + 9_000),
+		Text:     "displaced composite quote",
+	}, chainMe, []string{chainMe}, nil); err != nil || spec.timestampMS != soleBeyondTS || spec.author != oldMe {
+		t.Fatalf("resolveQuoteSpecForAliases(displaced composite) = (%+v, %v), want ts=%d author=%q", spec, err, soleBeyondTS, oldMe)
+	}
+	if _, err := resolveQuoteSpecForAliases(thread, ReplyTarget{
+		RemoteID: fmt.Sprintf("%d:0000000000000000000000000000000000000000", soleBeyondTS),
+		AuthorID: oldMe,
+		SentAt:   time.UnixMilli(soleBeyondTS + 9_000),
+		Text:     "unverifiable displaced composite",
+	}, chainMe, []string{chainMe}, nil); err == nil {
+		t.Fatal("resolveQuoteSpecForAliases accepted unverifiable displaced composite")
+	}
 
 	// Live incoming message arriving over a Desktop received-only row must
-	// relocate the received-only row cleanly without inheriting its media/reply.
+	// relocate the received-only row cleanly without inheriting its media/reply,
+	// and must still fire OnIncomingMessage.
 	const liveRelocTS = chainStart + 165_000
 	liveRelocID := "signal:" + signalIncomingSourceID(thread, chainTaylor, liveRelocTS, "")
 	liveRelocRecSource := "received:" + signalIncomingSourceID(thread, chainTaylor, liveRelocTS, "")
@@ -1189,7 +1209,18 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
+	incomingFired := false
+	origOnIncoming := b.callbacks.OnIncomingMessage
+	b.callbacks.OnIncomingMessage = func(m *db.Message) {
+		if m != nil && m.MessageID == liveRelocID {
+			incomingFired = true
+		}
+	}
 	chainStep{at: liveRelocTS - chainStart, body: "live genuine incoming text"}.receive(b)
+	b.callbacks.OnIncomingMessage = origOnIncoming
+	if !incomingFired {
+		t.Fatalf("OnIncomingMessage did not fire for genuine live message colliding with received-only row")
+	}
 	if gotLive, err := b.store.GetMessageByID(liveRelocID); err != nil || gotLive == nil ||
 		gotLive.Body != "live genuine incoming text" || gotLive.MediaID != "" || gotLive.ReplyToID != "" {
 		t.Fatalf("live incoming message contaminated by received-only row: %+v, %v", gotLive, err)

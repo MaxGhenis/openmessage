@@ -360,6 +360,66 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if clearedEdit, err := store.GetMessageByID("signal:live-edit-conflict"); err != nil || clearedEdit == nil || clearedEdit.ReplyToID != "" {
 		t.Fatalf("UpsertSignalEdit conflict after target deleted = %+v, %v; want empty ReplyToID", clearedEdit, err)
 	}
+
+	// CompleteSignalMissingEditPlaceholder must reject a missing target without
+	// deleting the placeholder.
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:missing-edit:keep-me", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "edit history only", TimestampMS: 4_000, Edited: true, SourcePlatform: "signal", SourceID: "missing-edit:keep-me",
+	}, 4_500, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteSignalMissingEditPlaceholder("signal:missing-edit:keep-me", "signal:does-not-exist"); err == nil {
+		t.Fatal("CompleteSignalMissingEditPlaceholder(missing target) = nil, want error")
+	}
+	if keptPH, err := store.GetMessageByID("signal:missing-edit:keep-me"); err != nil || keptPH == nil {
+		t.Fatalf("placeholder was deleted despite missing target: %+v, %v", keptPH, err)
+	}
+
+	// Incoming received-only relocation must preserve transcript metadata and
+	// live signal_reaction_server_ts, and SetSignalReplyToIfUnresolvedForSource
+	// must route deferred received-only quotes to the relocated row.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:parent-for-reloc", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "parent", TimestampMS: 5_000, SourcePlatform: "signal", SourceID: "parent-for-reloc",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "voice note", TimestampMS: 5_100, SourcePlatform: "signal", SourceID: "received:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET transcript = 'hello world', transcribed_at = 5150, transcript_model = 'whisper', signal_reaction_server_ts = 5200 WHERE message_id = 'signal:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "genuine live text", TimestampMS: 5_100, SourcePlatform: "signal", SourceID: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Deferred received-only quote targeting the original ID after concurrent
+	// live relocation must attach to the relocated row, never the genuine row.
+	if changed, err := store.SetSignalReplyToIfUnresolvedForSource(
+		"signal:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+		"received:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+		"signal:parent-for-reloc",
+	); err != nil || !changed {
+		t.Fatalf("SetSignalReplyToIfUnresolvedForSource(relocated) = (%v, %v), want (true, nil)", changed, err)
+	}
+	if genRow, err := store.GetMessageByID("signal:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"); err != nil || genRow == nil || genRow.ReplyToID != "" {
+		t.Fatalf("genuine row after deferred received-only quote = %+v, %v; want empty ReplyToID", genRow, err)
+	}
+	relRow, err := store.GetMessageByID("signal:received:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111")
+	if err != nil || relRow == nil || relRow.Transcript != "hello world" || relRow.TranscribedAtMS != 5150 || relRow.TranscriptModel != "whisper" || relRow.ReplyToID != "signal:parent-for-reloc" {
+		t.Fatalf("relocated row metadata/reply = %+v, %v", relRow, err)
+	}
+	var relServerTS int64
+	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = 'signal:received:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111'`).Scan(&relServerTS); err != nil || relServerTS != 5200 {
+		t.Fatalf("relocated signal_reaction_server_ts = (%d, %v), want 5200", relServerTS, err)
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup

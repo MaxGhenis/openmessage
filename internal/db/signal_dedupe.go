@@ -13,6 +13,7 @@ import (
 // another time, not a duplicate of a message sent then).
 const signalDuplicateEligible = `source_platform = 'signal'
 	AND timestamp_ms > 0
+	AND message_id NOT LIKE 'signal:missing-edit:%'
 	AND trim(source_id) NOT LIKE 'received:%'
 	AND (NOT (message_id GLOB 'signal:[0-9]*' AND substr(message_id, 8) NOT GLOB '*[^0-9]*')
 		OR message_id = 'signal:' || timestamp_ms)

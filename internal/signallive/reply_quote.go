@@ -137,6 +137,16 @@ func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, accou
 		} else {
 			return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 		}
+	} else if _, _, isFallback := signalFallbackTimestamp(target.RemoteID); isFallback && !self {
+		nonSelfAliases := []string{author}
+		if rawTargetAuthor := normalizeSignalAddress(target.AuthorID); rawTargetAuthor != "" && !addressesMatch(rawTargetAuthor, author) {
+			nonSelfAliases = append(nonSelfAliases, rawTargetAuthor)
+		}
+		if verifiedTS, ok := signalEditableTimestampForAliases(conversationID, nonSelfAliases, target.RemoteID); ok {
+			timestampMS = verifiedTS
+		} else {
+			return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
+		}
 	} else if !target.SentAt.IsZero() {
 		timestampMS = target.SentAt.UnixMilli()
 	}

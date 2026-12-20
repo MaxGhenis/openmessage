@@ -627,4 +627,41 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if nonSelfCount != 0 {
 		t.Fatalf("reciprocal alias migration marked %d self aliases as non-self, want 0", nonSelfCount)
 	}
+
+	// Two distinct ACI-hashed composite fallbacks with the same normalized E.164
+	// sender and timestamp must retain disjoint remote IDs instead of collapsing
+	// and failing migration validation.
+	const ambigTS = int64(1700000090000)
+	root5 := t.TempDir()
+	legacyPath5 := filepath.Join(root5, "messages.db")
+	legacy5, err := legacydb.New(legacyPath5)
+	mustNoError(t, err)
+	mustNoError(t, legacy5.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: ambigTS, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	aci1 := "1700000090000:" + v2keys.SignalIncomingSourceID(thread, "11111111-1111-1111-1111-111111111111", ambigTS)
+	aci2 := "1700000090000:" + v2keys.SignalIncomingSourceID(thread, "22222222-2222-2222-2222-222222222222", ambigTS)
+	for _, msg := range []legacydb.Message{
+		{MessageID: "signal:" + aci1, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "first aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aci1},
+		{MessageID: "signal:" + aci2, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "second aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aci2},
+	} {
+		mustNoError(t, legacy5.UpsertMessage(&msg))
+	}
+	mustNoError(t, legacy5.Close())
+
+	staged5 := filepath.Join(root5, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath5, TempStorePath: staged5,
+		TempBlobPath: filepath.Join(root5, "blobs.tmp"),
+		TargetPath:   filepath.Join(root5, "canonical"), TargetStorePath: filepath.Join(root5, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target5 := openReadOnlyTestDB(t, staged5)
+	var msgCount5 int
+	mustNoError(t, target5.QueryRow(`SELECT COUNT(*) FROM messages WHERE remote_message_id IN (?, ?)`, aci1, aci2).Scan(&msgCount5))
+	if msgCount5 != 2 {
+		t.Fatalf("ambiguous normalized ACI fallbacks migrated count = %d, want 2 disjoint rows", msgCount5)
+	}
 }

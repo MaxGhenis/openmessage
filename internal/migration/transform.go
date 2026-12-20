@@ -739,14 +739,11 @@ func writeHistory(
 	clockMS *int64,
 	report *Report,
 ) error {
-	remoteByLegacyID := make(map[string]string, len(dataset.messages))
-	for _, message := range dataset.messages {
-		remoteByLegacyID[message.ID] = deriveRemoteMessageID(message)
-	}
+	remoteByLegacyID := buildLegacyRemoteIDMap(dataset.messages)
 	collisionGroups := map[string][]string{}
 	for _, legacy := range dataset.messages {
 		conversation := state.conversations[legacy.ConversationID]
-		remoteID := deriveRemoteMessageID(legacy)
+		remoteID := remoteByLegacyID[legacy.ID]
 		messageID := v2keys.DeriveID(
 			"message", conversation.Account.AccountID,
 			legacy.ConversationID+"\x1f"+remoteID,
@@ -1451,6 +1448,37 @@ func rawRemoteMessageID(message legacyMessage) string {
 		return message.SourceID
 	}
 	return stripPlatformPrefix(message.ID)
+}
+
+// buildLegacyRemoteIDMap computes each legacy message's migrated
+// remote_message_id while ensuring that canonicalizing ACI-hashed composite
+// fallbacks to an E.164 hash never collapses two distinct messages into one
+// remote ID within the same (platform, conversation).
+func buildLegacyRemoteIDMap(messages []legacyMessage) map[string]string {
+	rawByID := make(map[string]string, len(messages))
+	derivedByID := make(map[string]string, len(messages))
+	counts := map[string]int{}
+	keyFor := func(m legacyMessage, remoteID string) string {
+		return normalizeLegacyPlatform(m.Platform) + "\x1f" + m.ConversationID + "\x1f" + remoteID
+	}
+	for _, m := range messages {
+		raw := rawRemoteMessageID(m)
+		derived := deriveRemoteMessageID(m)
+		rawByID[m.ID] = raw
+		derivedByID[m.ID] = derived
+		counts[keyFor(m, derived)]++
+	}
+	result := make(map[string]string, len(messages))
+	for _, m := range messages {
+		derived := derivedByID[m.ID]
+		raw := rawByID[m.ID]
+		if derived != raw && counts[keyFor(m, derived)] > 1 {
+			result[m.ID] = raw
+		} else {
+			result[m.ID] = derived
+		}
+	}
+	return result
 }
 
 func deriveRemoteMessageID(message legacyMessage) string {
