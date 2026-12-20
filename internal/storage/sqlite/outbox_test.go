@@ -2539,8 +2539,8 @@ func TestOutboxMigrationIsChecksummedAndStrict(t *testing.T) {
 	store, _ := openOutboxTestRepository(t, func() time.Time {
 		return time.UnixMilli(outboxTestTimeMS)
 	})
-	if len(embeddedMigrations) != 14 {
-		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
+	if len(embeddedMigrations) != 15 {
+		t.Fatalf("embedded migrations = %d, want 15", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", 14)
 	ledger := readLedgerRow(t, store.db, 5)

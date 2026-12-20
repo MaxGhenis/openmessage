@@ -1773,9 +1773,27 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return errors.New("signal reaction target timestamp is unavailable")
 	}
 	targetAuthor := b.resolveUnambiguousContactAddress(target.SenderNumber)
-	if strings.HasPrefix(targetAuthor, "+") && b.isAmbiguousPhoneNumber(targetAuthor) && b.store != nil {
-		if aci, aciErr := b.store.SignalMessageAuthorACI(target.MessageID); aciErr == nil && aci != "" {
-			targetAuthor = aci
+	if strings.HasPrefix(targetAuthor, "+") {
+		ambiguous, ambErr := b.isAmbiguousPhoneNumberStrict(targetAuthor)
+		if ambErr != nil {
+			return fmt.Errorf("check Signal reaction target author ambiguity for %s: %w", targetAuthor, ambErr)
+		}
+		if ambiguous {
+			resolvedACI := ""
+			if b.store != nil {
+				if aci, aciErr := b.store.SignalMessageAuthorACI(target.MessageID); aciErr != nil {
+					return fmt.Errorf("resolve ambiguous Signal reaction target author for %s: %w", target.MessageID, aciErr)
+				} else if aci != "" {
+					resolvedACI = aci
+				}
+			}
+			if resolvedACI == "" && !isGroup && !target.IsFromMe && !strings.HasPrefix(recipient, "+") && strings.TrimSpace(recipient) != "" {
+				resolvedACI = recipient
+			}
+			if resolvedACI == "" {
+				return fmt.Errorf("ambiguous Signal reaction target author %s maps to multiple accounts; cannot target safely", targetAuthor)
+			}
+			targetAuthor = resolvedACI
 		}
 	}
 	targetTimestamp := target.TimestampMS
@@ -6290,12 +6308,24 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
 	replyTarget := legacyReplyTarget(target)
-	if !target.IsFromMe && strings.HasPrefix(strings.TrimSpace(replyTarget.AuthorID), "+") && b.isAmbiguousPhoneNumber(replyTarget.AuthorID) {
-		if aci, aciErr := b.store.SignalMessageAuthorACI(target.MessageID); aciErr == nil && aci != "" {
-			replyTarget.AuthorID = aci
+	if !target.IsFromMe && strings.HasPrefix(strings.TrimSpace(replyTarget.AuthorID), "+") {
+		ambiguous, ambErr := b.isAmbiguousPhoneNumberStrict(replyTarget.AuthorID)
+		if ambErr != nil {
+			return signalQuoteSpec{}, fmt.Errorf("check Signal quote author ambiguity for %s: %w", replyTarget.AuthorID, ambErr)
+		}
+		if ambiguous && b.store != nil {
+			aci, aciErr := b.store.SignalMessageAuthorACI(target.MessageID)
+			if aciErr != nil {
+				return signalQuoteSpec{}, fmt.Errorf("resolve ambiguous Signal quote author for %s: %w", target.MessageID, aciErr)
+			}
+			if aci != "" {
+				replyTarget.AuthorID = aci
+			}
 		}
 	}
 	if target.IsFromMe && !b.signalMessageOwnedByAccount(target, account) {
+		replyTarget.Outgoing = false
+		replyTarget.DisplacedOutgoing = true
 		if numericTS, _, isNumeric := legacySignalOutgoingTimestamp(target); isNumeric {
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""

@@ -1705,6 +1705,73 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("v2 edit on phone-keyed DM after reuse = (%+v, %v), want Body=%q", gotEditedDM, err, "v2 edited phone-keyed DM")
 	}
 
+	// Chained v2 edit targeting Edit #1's timestamp (1700000015502) must update
+	// the original phone-keyed row; replaying older Edit #1 afterwards must NOT
+	// revert the newer body; and a v2 reply quoting Edit #2's timestamp
+	// (1700000015503) must link back to the original phone-keyed row.
+	dmEdit2Line := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015503,"editMessage":{"targetSentTimestamp":1700000015502,"dataMessage":{"timestamp":1700000015503,"message":"v2 chained edit 2 on phone-keyed DM"}}}}`)
+	recDMEdit2, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, dmEdit2Line, upgACIA, "", "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(dmEdit2Line): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMEdit2); err != nil {
+		t.Fatalf("AppendIngress(dmEdit2Line): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmEdit2Line): %v", err)
+	}
+	if gotEditedDM2, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, dmProvMsgA.RemoteMessageID); err != nil || gotEditedDM2.Body != "v2 chained edit 2 on phone-keyed DM" {
+		t.Fatalf("v2 chained edit 2 = (%+v, %v), want Body=%q", gotEditedDM2, err, "v2 chained edit 2 on phone-keyed DM")
+	}
+	// Replaying older Edit #1 (same dedupe key reprocessed through worker) must
+	// keep Edit #2's body.
+	if err := harness.sink.AppendIngress(context.Background(), *recDMEdit); err != nil {
+		t.Fatalf("AppendIngress(replay dmEditLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(replay dmEditLine): %v", err)
+	}
+	if gotAfterReplay, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, dmProvMsgA.RemoteMessageID); err != nil || gotAfterReplay.Body != "v2 chained edit 2 on phone-keyed DM" {
+		t.Fatalf("v2 older edit replay overwrote newer body: (%+v, %v)", gotAfterReplay, err)
+	}
+	// A reply quoting Edit #2's timestamp (1700000015503) must resolve to the
+	// original phone-keyed DM row.
+	const dmReplyEditTS = int64(1_700_000_015_504)
+	dmReplyEditLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015504,"dataMessage":{"timestamp":1700000015504,"message":"v2 reply quoting edit 2","quote":{"id":1700000015503,"author":"+15559997777","authorNumber":"+15559997777","authorUuid":"cccccccc-1111-2222-3333-444444444444"}}}}`)
+	recDMReplyEdit, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, dmReplyEditLine, upgACIA, "", "", upgACIA, dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(dmReplyEditLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMReplyEdit); err != nil {
+		t.Fatalf("AppendIngress(dmReplyEditLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmReplyEditLine): %v", err)
+	}
+	wantDMReplyEditRemote := v2keys.SignalIncomingSourceID(dmProvRemoteP, upgACIA, dmReplyEditTS)
+	if gotReplyEdit, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, wantDMReplyEditRemote); err != nil || gotReplyEdit.ReplyToRemoteID == nil || *gotReplyEdit.ReplyToRemoteID != dmProvMsgA.RemoteMessageID {
+		t.Fatalf("v2 reply quoting edit 2 = (%+v, %v), want ReplyToRemoteID=%q", gotReplyEdit, err, dmProvMsgA.RemoteMessageID)
+	}
+	// Quoting an absent self outgoing numeric timestamp must leave
+	// ReplyToRemoteID unset rather than persisting a bare timestamp that a
+	// different account could later claim.
+	const missingSelfQuoteTS = int64(1_700_000_015_505)
+	dmMissingSelfQuoteLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015505,"dataMessage":{"timestamp":1700000015505,"message":"quote absent self send","quote":{"id":1700000015599,"author":"+15551230000","authorNumber":"+15551230000"}}}}`)
+	recDMMissingSelfQuote, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, dmMissingSelfQuoteLine, upgACIA, "", "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(dmMissingSelfQuoteLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMMissingSelfQuote); err != nil {
+		t.Fatalf("AppendIngress(dmMissingSelfQuoteLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmMissingSelfQuoteLine): %v", err)
+	}
+	wantMissingSelfQuoteRemote := v2keys.SignalIncomingSourceID(dmProvRemoteP, upgACIA, missingSelfQuoteTS)
+	if gotMissingSelf, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, wantMissingSelfQuoteRemote); err != nil || gotMissingSelf.ReplyToRemoteID != nil {
+		t.Fatalf("v2 quote to absent self send = (%+v, %v), want ReplyToRemoteID=nil", gotMissingSelf, err)
+	}
+
 	// ACI-only incoming message resolved to phone P at capture (stored in inbox
 	// under key "env:<aci>:<ts>" and in messages under phone hash) must still
 	// be reachable by a later ACI-specific group reaction after ambiguity.

@@ -53,6 +53,7 @@ type legacyMessage struct {
 	TranscribedAtMS int64
 	TranscriptModel string
 	Edited          bool
+	SignalEditTimes string
 }
 
 type legacyContact struct {
@@ -91,6 +92,8 @@ type legacyDataset struct {
 	unified                   []legacyUnifiedContact
 	scheduled                 []legacyScheduledMessage
 	signalDesktopEdited       map[string]bool
+	signalDesktopEditTS       map[string]int64
+	signalMessageAuthorACIs   map[string]string
 	signalAccountAliases      [][2]string
 	signalObservedPhoneACIs   [][2]string
 
@@ -257,6 +260,10 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	if msgCols["edited"] {
 		editedExpr = "COALESCE(edited, 0)"
 	}
+	editTimesExpr := "''"
+	if msgCols["signal_edit_times"] {
+		editTimesExpr = "COALESCE(signal_edit_times, '')"
+	}
 
 	// COALESCE every scanned column: a real legacy store can carry NULLs in
 	// columns the clean-slate schema treats as non-null (observed: SMS rows with
@@ -271,7 +278,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(decryption_key, ''), COALESCE(reactions, ''), COALESCE(reply_to_id, ''),
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
 		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
-		       `+editedExpr+`
+		       `+editedExpr+`, `+editTimesExpr+`
 		FROM messages
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
@@ -285,7 +292,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 			&row.Body, &row.TimestampMS, &row.Status, &row.IsFromMe, &row.MentionsMe,
 			&row.MediaID, &row.MIME, &row.DecryptionKey, &row.Reactions, &row.ReplyToID,
 			&row.Platform, &row.SourceID, &row.Transcript, &row.TranscribedAtMS,
-			&row.TranscriptModel, &row.Edited,
+			&row.TranscriptModel, &row.Edited, &row.SignalEditTimes,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan message: %w", err)
@@ -444,22 +451,60 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	dataset.dropped.Tabs = dataset.tableCounts["tabs"]
 
 	dataset.signalDesktopEdited = map[string]bool{}
+	dataset.signalDesktopEditTS = map[string]int64{}
+	dataset.signalMessageAuthorACIs = map[string]string{}
 	var hasDesktopEdited int
 	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_desktop_edited'`).Scan(&hasDesktopEdited); err == nil && hasDesktopEdited > 0 {
-		edRows, err := database.QueryContext(ctx, `SELECT message_id FROM signal_desktop_edited`)
+		edCols, err := legacyTableColumns(ctx, database, "signal_desktop_edited")
+		if err != nil {
+			return fmt.Errorf("inspect signal_desktop_edited columns: %w", err)
+		}
+		editTSExpr := "0"
+		if edCols["edit_ts"] {
+			editTSExpr = "COALESCE(edit_ts, 0)"
+		}
+		edRows, err := database.QueryContext(ctx, `SELECT message_id, `+editTSExpr+` FROM signal_desktop_edited`)
 		if err != nil {
 			return fmt.Errorf("read signal_desktop_edited: %w", err)
 		}
 		for edRows.Next() {
-			var id string
-			if err := edRows.Scan(&id); err != nil {
+			var (
+				id     string
+				editTS int64
+			)
+			if err := edRows.Scan(&id, &editTS); err != nil {
 				edRows.Close()
 				return fmt.Errorf("scan signal_desktop_edited: %w", err)
 			}
 			dataset.signalDesktopEdited[id] = true
+			if editTS > 0 {
+				dataset.signalDesktopEditTS[id] = editTS
+			}
 		}
 		if err := closeRows(edRows); err != nil {
 			return fmt.Errorf("read signal_desktop_edited: %w", err)
+		}
+	}
+	var hasSignalAuthorACIs int
+	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_message_author_acis'`).Scan(&hasSignalAuthorACIs); err == nil && hasSignalAuthorACIs > 0 {
+		aciRows, err := database.QueryContext(ctx, `SELECT message_id, author_aci FROM signal_message_author_acis ORDER BY message_id`)
+		if err != nil {
+			return fmt.Errorf("read signal_message_author_acis: %w", err)
+		}
+		for aciRows.Next() {
+			var msgID, authorACI string
+			if err := aciRows.Scan(&msgID, &authorACI); err != nil {
+				aciRows.Close()
+				return fmt.Errorf("scan signal_message_author_acis: %w", err)
+			}
+			msgID = strings.TrimSpace(msgID)
+			authorACI = strings.ToLower(strings.TrimSpace(authorACI))
+			if msgID != "" && authorACI != "" && !strings.HasPrefix(authorACI, "+") {
+				dataset.signalMessageAuthorACIs[msgID] = authorACI
+			}
+		}
+		if err := closeRows(aciRows); err != nil {
+			return fmt.Errorf("read signal_message_author_acis: %w", err)
 		}
 	}
 	var hasSignalAliases int

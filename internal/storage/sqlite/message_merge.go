@@ -195,6 +195,15 @@ func mergeDuplicateRows(
 			`,
 		},
 		{
+			name: "merge signal edit timestamps",
+			query: `
+				INSERT OR IGNORE INTO signal_message_edits (account_id, conversation_id, message_id, edit_at_ms)
+				SELECT account_id, :survivor_conversation_id, :survivor_id, edit_at_ms
+				FROM signal_message_edits
+				WHERE message_id = :duplicate_id
+			`,
+		},
+		{
 			name: "merge reaction snapshot fence",
 			query: `
 				INSERT INTO reaction_snapshot_fences (message_id, source_seq_ms, updated_at_ms)

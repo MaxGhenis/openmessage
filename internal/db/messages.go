@@ -1139,7 +1139,7 @@ func (s *Store) GetSignalCompositeFallbacksBySentTimestamp(conversationID string
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE message_id >= ? AND message_id < ?
-			AND conversation_id = ?
+			AND +conversation_id = ?
 			AND source_platform = 'signal'
 			AND is_from_me != 0
 			AND trim(sender_number) != ''

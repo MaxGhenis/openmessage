@@ -1062,6 +1062,11 @@ func (w *Worker) applyEvents(
 				}
 				continue
 			}
+			if platform == bridge.PlatformSignal && projection.Message.Direction == sqlite.MessageDirectionIncoming && len(record.Payload) > 0 {
+				if authorACI := signalIncomingAuthorACIFromPayload(record.Payload); authorACI != "" {
+					projection.Message.SignalAuthorACI = &authorACI
+				}
+			}
 			if messageCount == 0 {
 				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
 					return false, err
@@ -1140,45 +1145,95 @@ func (w *Worker) applyEvents(
 		} else if err != nil {
 			return false, err
 		}
-		updated, err := w.messages.ApplyMessageMutation(
-			ctx,
-			accountID,
-			conversationID,
-			strings.TrimSpace(mutation.RemoteMessageID),
-			mutation.Kind,
-			mutation.Body,
-			inboxID,
-		)
-		if err != nil {
-			return false, err
-		}
-		if !updated && platform == bridge.PlatformSignal &&
-			mutation.TargetTimestampMS > 0 &&
-			strings.TrimSpace(mutation.TargetAuthor) != "" &&
-			!strings.HasPrefix(strings.TrimSpace(mutation.TargetAuthor), "+") &&
-			conversation.ConversationID != "" {
-			if incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+		targetRemoteID := strings.TrimSpace(mutation.RemoteMessageID)
+		var updated bool
+		if platform == bridge.PlatformSignal && mutation.Kind == "edit" {
+			// Resolve the target row BEFORE calling ApplySignalEditMutation so
+			// the mutation update, signal_message_edits insert, monotonic edit
+			// guard, and inbox acknowledgment all commit in one transaction.
+			if conversation.ConversationID != "" {
+				if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, targetRemoteID); errors.Is(getErr, sqlite.ErrNotFound) {
+					targetAuthor := strings.TrimSpace(mutation.TargetAuthor)
+					targetTS := mutation.TargetTimestampMS
+					if (targetAuthor == "" || targetTS <= 0) && len(record.Payload) > 0 {
+						pAuthor, pTargetTS, _ := signalEditInfoFromPayload(record.Payload)
+						if targetAuthor == "" {
+							targetAuthor = pAuthor
+						}
+						if targetTS <= 0 {
+							targetTS = pTargetTS
+						}
+					}
+					foundTarget := false
+					if targetTS > 0 && targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
+						incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+							ctx,
+							accountID,
+							conversation.ConversationID,
+							remoteConversationID,
+							targetAuthor,
+							targetTS,
+						)
+						if incErr != nil {
+							return false, incErr
+						}
+						if found {
+							targetRemoteID = incomingTarget.RemoteMessageID
+							foundTarget = true
+						}
+					}
+					if !foundTarget && targetTS > 0 && targetAuthor != "" {
+						editedTarget, found, editErr := w.messages.FindSignalTargetByEditTimestamp(
+							ctx,
+							accountID,
+							conversation.ConversationID,
+							remoteConversationID,
+							targetAuthor,
+							targetTS,
+							false,
+							false,
+							nil,
+						)
+						if editErr != nil {
+							return false, editErr
+						}
+						if found {
+							targetRemoteID = editedTarget.RemoteMessageID
+						}
+					}
+				} else if getErr != nil {
+					return false, getErr
+				}
+			}
+			editAtMS := mutation.OccurredAt.UnixMilli()
+			if editAtMS <= 0 && len(record.Payload) > 0 {
+				_, _, pEditAtMS := signalEditInfoFromPayload(record.Payload)
+				editAtMS = pEditAtMS
+			}
+			updated, err = w.messages.ApplySignalEditMutation(
 				ctx,
 				accountID,
-				conversation.ConversationID,
-				remoteConversationID,
-				mutation.TargetAuthor,
-				mutation.TargetTimestampMS,
-			); incErr != nil {
-				return false, incErr
-			} else if found {
-				updated, err = w.messages.ApplyMessageMutation(
-					ctx,
-					accountID,
-					conversation.ConversationID,
-					incomingTarget.RemoteMessageID,
-					mutation.Kind,
-					mutation.Body,
-					inboxID,
-				)
-				if err != nil {
-					return false, err
-				}
+				conversationID,
+				targetRemoteID,
+				mutation.Body,
+				inboxID,
+				editAtMS,
+			)
+			if err != nil {
+				return false, err
+			}
+		} else {
+			updated, err = w.messages.ApplyMessageMutation(
+				ctx,
+				accountID,
+				conversationID,
+				targetRemoteID,
+				mutation.Kind,
+				mutation.Body,
+				inboxID,
+			)
+			if err != nil {
+				return false, err
 			}
 		}
 		if updated {
@@ -2073,6 +2128,40 @@ func signalCapturedAccountFromPayload(payload []byte) string {
 	return strings.TrimSpace(frame.Account)
 }
 
+func signalIncomingAuthorACIFromPayload(payload []byte) string {
+	var frame signalJSONRPCFrame
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
+		return ""
+	}
+	_, env, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line)
+	if err != nil || env.DataMessage == nil {
+		return ""
+	}
+	aci := strings.ToLower(strings.TrimSpace(env.SourceUUID))
+	if aci == "" || strings.HasPrefix(aci, "+") {
+		return ""
+	}
+	return aci
+}
+
+func signalEditInfoFromPayload(payload []byte) (targetAuthor string, targetSentTS int64, editAtMS int64) {
+	var frame signalJSONRPCFrame
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
+		return "", 0, 0
+	}
+	_, env, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line)
+	if err != nil || env.EditMessage == nil || env.EditMessage.DataMessage == nil {
+		return "", 0, 0
+	}
+	targetAuthor = resolvedSignalAddress(frame.ResolvedSource, signallive.EnvelopeSource(&env))
+	targetSentTS = env.EditMessage.TargetSentTimestamp
+	editAtMS = env.EditMessage.DataMessage.Timestamp
+	if editAtMS <= 0 {
+		editAtMS = env.Timestamp
+	}
+	return targetAuthor, targetSentTS, editAtMS
+}
+
 func (w *Worker) reconcileActiveSignalSelf(accountID, activeRaw string, keepIdentityIDs ...string) error {
 	if w == nil || w.store == nil {
 		return nil
@@ -2416,6 +2505,54 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 	return sqlite.Message{}, false, err
 }
 
+func (w *Worker) resolveSignalEditedOutgoingTarget(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	editAtMS int64,
+	targetAuthor string,
+	requireKnownOwner bool,
+) (sqlite.Message, bool, error) {
+	authorCandidates, targetAuthorIsSelf, aErr := w.signalSenderAliases(accountID, targetAuthor)
+	if aErr != nil {
+		return sqlite.Message{}, false, aErr
+	}
+	trimmedTargetAuthor := strings.TrimSpace(targetAuthor)
+	allowSenderless := false
+	if trimmedTargetAuthor == "" {
+		allowSenderless = !requireKnownOwner
+	} else if !w.isDisplacedByPinnedSignalAccount(accountID, trimmedTargetAuthor) {
+		if targetAuthorIsSelf {
+			allowSenderless = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+		} else if !requireKnownOwner {
+			allowSenderless = true
+			if !w.canReconcileSignalSelf(accountID, trimmedTargetAuthor, 0) {
+				allowSenderless = false
+			} else if w.store != nil {
+				selfIdents, sErr := w.store.ListSelfIdentities(accountID)
+				if sErr != nil {
+					return sqlite.Message{}, false, sErr
+				}
+				if len(selfIdents) > 0 {
+					allowSenderless = false
+				}
+			}
+		}
+	}
+	return w.messages.FindSignalTargetByEditTimestamp(
+		ctx,
+		accountID,
+		conversationID,
+		remoteConversationID,
+		trimmedTargetAuthor,
+		editAtMS,
+		true,
+		allowSenderless,
+		authorCandidates,
+	)
+}
+
 func (w *Worker) countOrphanReaction(
 	accountID string,
 	inboxID string,
@@ -2751,12 +2888,24 @@ func (w *Worker) messageProjection(
 					} else {
 						resolvedReply = ""
 					}
-				} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, tsStr); getErr == nil {
-					// A displaced row occupies tsStr and failed ownership checks;
-					// do not cross-link to another account's message.
+				} else if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					remoteConversationID,
+					event.ReplyToTimestampMS,
+					replyAuthor,
+					false,
+				); eErr != nil {
+					return sqlite.MessageProjection{}, nil, eErr
+				} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
+					resolvedReply = editedOut.RemoteMessageID
+				} else {
+					// Never persist an unresolved bare numeric timestamp: a
+					// later account switch could claim tsStr via
+					// signalOutgoingRemoteID and cross-link this quote to a
+					// different account's message.
 					resolvedReply = ""
-				} else if !errors.Is(getErr, sqlite.ErrNotFound) {
-					return sqlite.MessageProjection{}, nil, getErr
 				}
 			} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
 				if !strings.HasPrefix(replyAuthor, "+") && w.messages != nil {
@@ -2774,6 +2923,23 @@ func (w *Worker) messageProjection(
 					}
 				}
 				if resolvedReply == reply {
+					if editedIn, eFound, eErr := w.messages.FindSignalTargetByEditTimestamp(
+						ctx,
+						accountID,
+						conversation.ConversationID,
+						remoteConversationID,
+						replyAuthor,
+						event.ReplyToTimestampMS,
+						false,
+						false,
+						nil,
+					); eErr != nil {
+						return sqlite.MessageProjection{}, nil, eErr
+					} else if eFound && editedIn.RemoteMessageID != remoteMessageID {
+						resolvedReply = editedIn.RemoteMessageID
+					}
+				}
+				if resolvedReply == reply {
 					if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
 						ctx,
 						accountID,
@@ -2787,6 +2953,21 @@ func (w *Worker) messageProjection(
 						return sqlite.MessageProjection{}, nil, outErr
 					} else if found && outTarget.RemoteMessageID != remoteMessageID {
 						resolvedReply = outTarget.RemoteMessageID
+					}
+				}
+				if resolvedReply == reply {
+					if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
+						ctx,
+						accountID,
+						conversation.ConversationID,
+						remoteConversationID,
+						event.ReplyToTimestampMS,
+						replyAuthor,
+						true,
+					); eErr != nil {
+						return sqlite.MessageProjection{}, nil, eErr
+					} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
+						resolvedReply = editedOut.RemoteMessageID
 					}
 				}
 			} else if getErr != nil {

@@ -2699,6 +2699,37 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if gotRecips, _ := sentReactionParams["recipients"].([]string); len(gotRecips) != 1 || !strings.EqualFold(gotRecips[0], freshACIA) {
 		t.Fatalf("SendReactionRequest recipients = %v, want [%q]", gotRecips, freshACIA)
 	}
+	// Legacy signalQuoteSpec and SendReaction must enforce the same displaced
+	// outgoing exclusion and strict ambiguous-phone fail-closed guard.
+	displacedLegacyID := fmt.Sprintf("signal:%d", freshTS+12_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: displacedLegacyID, ConversationID: "signal:" + freshPhone,
+		SenderName: "OldAccount", SenderNumber: freshPhone,
+		Body: "displaced previous-account send", TimestampMS: freshTS + 12_000,
+		Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+		SourceID: fmt.Sprintf("%d", freshTS+12_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if spec, err := restartedDM.signalQuoteSpec("signal:"+freshPhone, displacedLegacyID, chainMe); err == nil {
+		t.Fatalf("legacy signalQuoteSpec(displaced outgoing ambiguous phone) = (%+v, nil), want fail-closed error", spec)
+	}
+	if err := restartedDM.SendReaction("signal:"+freshPhone, displacedLegacyID, "👍", "add"); err == nil {
+		t.Fatalf("legacy SendReaction(displaced outgoing ambiguous phone) = nil, want fail-closed error")
+	}
+	ambigGroupNoProvID := "signal:" + signalIncomingSourceID(editAmbConv, editAmbPhone, editAmbTS+5_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: ambigGroupNoProvID, ConversationID: editAmbConv,
+		SenderName: "Ambig", SenderNumber: editAmbPhone,
+		Body: "group msg without ACI provenance", TimestampMS: editAmbTS + 5_000,
+		Status: "received", IsFromMe: false, SourcePlatform: "signal",
+		SourceID: strings.TrimPrefix(ambigGroupNoProvID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restartedDM.SendReaction(editAmbConv, ambigGroupNoProvID, "👍", "add"); err == nil {
+		t.Fatalf("legacy SendReaction(ambiguous phone without provenance) = nil, want fail-closed error")
+	}
 	// Outbound recipient resolution must fail closed when DB reads error.
 	closedStore, err := db.New(filepath.Join(t.TempDir(), "closed.db"))
 	if err != nil {

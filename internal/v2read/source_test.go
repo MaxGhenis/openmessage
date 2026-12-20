@@ -681,3 +681,104 @@ func TestSourceMarksAttachmentsThePlatformNeverDelivered(t *testing.T) {
 		t.Fatalf("MediaUnavailable after the mark's window = %#v, want %#v", got, want)
 	}
 }
+
+func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
+	store := openSourceTestStore(t)
+	source := New(store)
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(sourceTestTimeMS) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: "signal-account", BridgeKey: "signal_cli", DisplayName: "Signal",
+		CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID: "conv-signal-dm", AccountID: "signal-account",
+		RemoteConversationID: "signal:+15559997777", Kind: sqlite.ConversationKindDirect,
+		Title: "Peer", LastMessageAtMS: 300, CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	parent := sqlite.Message{
+		MessageID:       "msg-local-parent",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-hash-parent",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "original parent body",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    100,
+	}
+	replyRemote := parent.RemoteMessageID
+	reply := sqlite.Message{
+		MessageID:       "msg-local-reply",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-hash-reply",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "reply referencing parent",
+		ReplyToRemoteID: &replyRemote,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    200,
+	}
+	missingRemote := "remote-parent-not-stored"
+	dangling := sqlite.Message{
+		MessageID:       "msg-local-dangling",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-hash-dangling",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "reply whose parent is absent",
+		ReplyToRemoteID: &missingRemote,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    300,
+	}
+	importSourceMessage(t, messages, parent)
+	importSourceMessage(t, messages, reply)
+	importSourceMessage(t, messages, dangling)
+
+	// Full page: batch map resolves ReplyToID to the parent's local MessageID
+	// (matching web UI messagesByID lookup).
+	rows, err := source.GetMessagesByConversation("conv-signal-dm", 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(): %v", err)
+	}
+	byID := map[string]*db.Message{}
+	for _, row := range rows {
+		byID[row.MessageID] = row
+	}
+	if got := byID[reply.MessageID].ReplyToID; got != parent.MessageID {
+		t.Fatalf("batch ReplyToID = %q, want parent local MessageID %q", got, parent.MessageID)
+	}
+	if got := byID[dangling.MessageID].ReplyToID; got != missingRemote {
+		t.Fatalf("dangling ReplyToID = %q, want raw remote %q", got, missingRemote)
+	}
+
+	// Narrow page excluding the parent: DB fallback still resolves ReplyToID to
+	// the parent's local MessageID.
+	latestTwo, err := source.GetMessagesByConversation("conv-signal-dm", 2)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(limit=2): %v", err)
+	}
+	var foundReply *db.Message
+	for _, row := range latestTwo {
+		if row.MessageID == reply.MessageID {
+			foundReply = row
+		}
+	}
+	if foundReply == nil || foundReply.ReplyToID != parent.MessageID {
+		t.Fatalf("narrow-page ReplyToID = %+v, want %q", foundReply, parent.MessageID)
+	}
+
+	// Single-message lookup also resolves ReplyToID to the local parent ID.
+	single, err := source.GetMessageByID(reply.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(): %v", err)
+	}
+	if single.ReplyToID != parent.MessageID {
+		t.Fatalf("GetMessageByID ReplyToID = %q, want %q", single.ReplyToID, parent.MessageID)
+	}
+}

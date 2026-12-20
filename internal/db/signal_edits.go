@@ -184,77 +184,110 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 			return legacyMatch, nil
 		}
 	}
+	// Collect all matching edited parents across BOTH live signal_edit_times
+	// and Desktop signal_desktop_edited (and across both direct author matches
+	// and durable signal_message_author_acis provenance), failing closed when
+	// more than one distinct message matches.
+	editMatches := make(map[string]struct{})
+	checkEditedCandidate := func(m *Message) error {
+		if m == nil || strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+			return nil
+		}
+		if _, already := editMatches[m.MessageID]; already {
+			return nil
+		}
+		ok := quoted(m)
+		if !ok {
+			var aciErr error
+			ok, aciErr = s.messageMatchesAuthorACI(s.db, m.MessageID, authors)
+			if aciErr != nil {
+				return aciErr
+			}
+		}
+		if ok {
+			editMatches[m.MessageID] = struct{}{}
+		}
+		return nil
+	}
 	edited, err := s.SignalMessagesEditedAt(conversationID, timeMS)
 	if err != nil {
 		return "", err
 	}
 	for _, m := range edited {
-		// An edit whose message hasn't arrived is stored under an ID of its own,
-		// which goes away when the message does arrive.
-		if strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
-			continue
+		if err := checkEditedCandidate(m); err != nil {
+			return "", err
 		}
-		if quoted(m) {
-			return m.MessageID, nil
-		}
-		if matched, aciErr := s.messageMatchesAuthorACI(s.db, m.MessageID, authors); aciErr != nil {
-			return "", aciErr
-		} else if matched {
-			return m.MessageID, nil
+		if len(editMatches) > 1 {
+			return "", nil
 		}
 	}
 	// Quotes naming a Desktop-only edit timestamp (persisted in
 	// signal_desktop_edited.edit_ts rather than live signal_edit_times) still
 	// resolve through the same eligibility (including validated composite
-	// outgoing fallbacks) and author checks.
+	// outgoing fallbacks) and author checks, using an indexed edit_ts probe
+	// followed by bounded primary-key lookups on messages.
 	if timeMS > 0 {
-		rows, dErr := s.db.Query(`
-			SELECT `+messageColumns+`
-			FROM messages
-			WHERE message_id IN (
-				SELECT message_id
-				FROM signal_desktop_edited
-				WHERE edit_ts = ?
-			)
-				AND conversation_id = ?
-				AND source_platform = 'signal'
-				AND trim(source_id) NOT LIKE 'received:%'
-				AND message_id NOT LIKE 'signal:missing-edit:%'
+		idRows, dErr := s.db.Query(`
+			SELECT message_id
+			FROM signal_desktop_edited
+			WHERE edit_ts = ?
 			ORDER BY message_id ASC`,
-			timeMS, conversationID,
+			timeMS,
 		)
 		if dErr != nil {
 			return "", dErr
 		}
-		desktopEdited, scanErr := scanMessages(rows)
-		rows.Close()
-		if scanErr != nil {
-			return "", scanErr
+		var desktopIDs []string
+		for idRows.Next() {
+			var id string
+			if scanErr := idRows.Scan(&id); scanErr != nil {
+				idRows.Close()
+				return "", scanErr
+			}
+			if !strings.HasPrefix(id, "signal:missing-edit:") {
+				desktopIDs = append(desktopIDs, id)
+			}
 		}
-		var desktopMatch string
-		for _, m := range desktopEdited {
-			if strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+		if rowErr := idRows.Err(); rowErr != nil {
+			idRows.Close()
+			return "", rowErr
+		}
+		idRows.Close()
+		for _, id := range desktopIDs {
+			if _, already := editMatches[id]; already {
 				continue
 			}
-			ok := quoted(m)
-			if !ok {
-				var aciErr error
-				ok, aciErr = s.messageMatchesAuthorACI(s.db, m.MessageID, authors)
-				if aciErr != nil {
-					return "", aciErr
+			mRows, mErr := s.db.Query(`
+				SELECT `+messageColumns+`
+				FROM messages
+				WHERE message_id = ?
+					AND +conversation_id = ?
+					AND source_platform = 'signal'
+					AND trim(source_id) NOT LIKE 'received:%'
+					AND message_id NOT LIKE 'signal:missing-edit:%'`,
+				id, conversationID,
+			)
+			if mErr != nil {
+				return "", mErr
+			}
+			foundMsgs, scanErr := scanMessages(mRows)
+			mRows.Close()
+			if scanErr != nil {
+				return "", scanErr
+			}
+			for _, m := range foundMsgs {
+				if err := checkEditedCandidate(m); err != nil {
+					return "", err
+				}
+				if len(editMatches) > 1 {
+					return "", nil
 				}
 			}
-			if !ok {
-				continue
-			}
-			if desktopMatch != "" {
-				desktopMatch = ""
-				break
-			}
-			desktopMatch = m.MessageID
 		}
-		if desktopMatch != "" {
-			return desktopMatch, nil
+	}
+	if len(editMatches) == 1 {
+		for id := range editMatches {
+			return id, nil
 		}
 	}
 	return "", nil
@@ -1028,32 +1061,59 @@ func (s *Store) FindSignalMessageByAuthorACI(conversationID, authorACI string, t
 	if s == nil || s.db == nil || conversationID == "" || authorACI == "" || strings.HasPrefix(authorACI, "+") || timestampMS <= 0 {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`
-		SELECT `+messageColumns+`
-		FROM messages
-		WHERE message_id IN (
-			SELECT message_id
-			FROM signal_message_author_acis
-			WHERE conversation_id = ? AND author_aci = ? AND timestamp_ms = ?
-		)
-			AND conversation_id = ?
-			AND `+signalDuplicateEligible+`
-		ORDER BY message_id ASC
-		LIMIT 2`,
-		conversationID, authorACI, timestampMS, conversationID,
+	idRows, err := s.db.Query(`
+		SELECT message_id
+		FROM signal_message_author_acis
+		WHERE conversation_id = ? AND author_aci = ? AND timestamp_ms = ?
+		ORDER BY message_id ASC`,
+		conversationID, authorACI, timestampMS,
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	matches, err := scanMessages(rows)
-	if err != nil {
-		return nil, err
+	var candidateIDs []string
+	for idRows.Next() {
+		var id string
+		if scanErr := idRows.Scan(&id); scanErr != nil {
+			idRows.Close()
+			return nil, scanErr
+		}
+		candidateIDs = append(candidateIDs, id)
 	}
-	if len(matches) != 1 {
+	if rowErr := idRows.Err(); rowErr != nil {
+		idRows.Close()
+		return nil, rowErr
+	}
+	idRows.Close()
+	if len(candidateIDs) == 0 {
 		return nil, nil
 	}
-	return matches[0], nil
+	var matched *Message
+	for _, id := range candidateIDs {
+		rows, qErr := s.db.Query(`
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE message_id = ?
+				AND +conversation_id = ?
+				AND `+signalDuplicateEligible,
+			id, conversationID,
+		)
+		if qErr != nil {
+			return nil, qErr
+		}
+		msgs, scanErr := scanMessages(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		for _, m := range msgs {
+			if matched != nil {
+				return nil, nil
+			}
+			matched = m
+		}
+	}
+	return matched, nil
 }
 
 func (s *Store) messageMatchesAuthorACI(q signalReplyTargetQuerier, messageID string, authors []string) (bool, error) {

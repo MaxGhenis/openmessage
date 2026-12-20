@@ -171,6 +171,169 @@ func (r *MessageRepository) ApplyMessageMutation(
 	return affected == 1, nil
 }
 
+// ApplySignalEditMutation atomically records editAtMS in signal_message_edits,
+// updates the target message body/state only when editAtMS is at least as new
+// as signal_last_edit_at_ms (preventing stale replays from overwriting newer
+// edits), and marks inboxID processed in the same transaction.
+func (r *MessageRepository) ApplySignalEditMutation(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteMessageID string,
+	body string,
+	inboxID string,
+	editAtMS int64,
+) (bool, error) {
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf(
+			"apply signal edit mutation to message (%q, %q, %q): begin transaction: %w",
+			accountID,
+			conversationID,
+			remoteMessageID,
+			err,
+		)
+	}
+	defer tx.Rollback()
+
+	var inboxAccountID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT account_id
+		FROM inbox
+		WHERE inbox_id = ?
+	`, inboxID).Scan(&inboxAccountID); errors.Is(err, sql.ErrNoRows) {
+		return false, invalidMessageError(
+			ErrOrphanMessage,
+			"signal edit source inbox %q does not exist",
+			inboxID,
+		)
+	} else if err != nil {
+		return false, fmt.Errorf(
+			"apply signal edit mutation to message (%q, %q, %q): load inbox %q: %w",
+			accountID,
+			conversationID,
+			remoteMessageID,
+			inboxID,
+			err,
+		)
+	}
+	if inboxAccountID != accountID {
+		return false, invalidMessageError(
+			ErrCrossAccountMessage,
+			"signal edit source inbox %q account %q does not match message account %q",
+			inboxID,
+			inboxAccountID,
+			accountID,
+		)
+	}
+
+	nowMS, err := r.nowMS("apply signal edit mutation")
+	if err != nil {
+		return false, err
+	}
+
+	var (
+		messageID    string
+		state        string
+		lastEditAtMS sql.NullInt64
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT message_id, state, signal_last_edit_at_ms
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND remote_message_id = ?
+	`, accountID, conversationID, remoteMessageID).Scan(&messageID, &state, &lastEditAtMS)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf(
+			"apply signal edit mutation to message (%q, %q, %q): load target: %w",
+			accountID,
+			conversationID,
+			remoteMessageID,
+			err,
+		)
+	}
+
+	updated := false
+	if err == nil && state != string(MessageStateDeleted) {
+		if editAtMS > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO signal_message_edits (
+					account_id,
+					conversation_id,
+					message_id,
+					edit_at_ms
+				) VALUES (?, ?, ?, ?)
+			`, accountID, conversationID, messageID, editAtMS); err != nil {
+				return false, fmt.Errorf(
+					"apply signal edit mutation to message (%q, %q, %q): record edit timestamp: %w",
+					accountID,
+					conversationID,
+					remoteMessageID,
+					err,
+				)
+			}
+		}
+		if editAtMS <= 0 || !lastEditAtMS.Valid || editAtMS >= lastEditAtMS.Int64 {
+			var nextLastEdit any
+			if editAtMS > 0 {
+				nextLastEdit = editAtMS
+			} else if lastEditAtMS.Valid {
+				nextLastEdit = lastEditAtMS.Int64
+			}
+			result, uErr := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET body = ?,
+					state = 'edited',
+					signal_last_edit_at_ms = ?,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE message_id = ?
+				  AND state != 'deleted'
+			`, body, nextLastEdit, nowMS, messageID)
+			if uErr != nil {
+				return false, fmt.Errorf(
+					"apply signal edit mutation to message (%q, %q, %q): update target: %w",
+					accountID,
+					conversationID,
+					remoteMessageID,
+					uErr,
+				)
+			}
+			affected, rErr := result.RowsAffected()
+			if rErr != nil {
+				return false, fmt.Errorf(
+					"apply signal edit mutation to message (%q, %q, %q): rows affected: %w",
+					accountID,
+					conversationID,
+					remoteMessageID,
+					rErr,
+				)
+			}
+			updated = affected == 1
+		}
+	}
+
+	if err := markInboxProcessed(ctx, tx, inboxID, accountID, nowMS); err != nil {
+		return false, fmt.Errorf(
+			"apply signal edit mutation to message (%q, %q, %q): %w",
+			accountID,
+			conversationID,
+			remoteMessageID,
+			err,
+		)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf(
+			"apply signal edit mutation to message (%q, %q, %q): commit: %w",
+			accountID,
+			conversationID,
+			remoteMessageID,
+			err,
+		)
+	}
+	return updated, nil
+}
+
 // ErrMessageDeleted reports that a message cannot be edited because it has already been deleted.
 var ErrMessageDeleted = errors.New("message was deleted")
 

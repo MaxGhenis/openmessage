@@ -186,8 +186,12 @@ func (s *Source) mapMessages(
 		return nil, fmt.Errorf("map messages: %w", err)
 	}
 	messageIDs := make([]string, 0, len(messages))
+	localIDByRemote := make(map[string]string, len(messages))
 	for _, message := range messages {
 		messageIDs = append(messageIDs, message.MessageID)
+		if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, message.RemoteMessageID); key != "" {
+			localIDByRemote[key] = message.MessageID
+		}
 	}
 	reactions, err := s.reactions.ReactionsForMessages(context.Background(), messageIDs)
 	if err != nil {
@@ -195,7 +199,7 @@ func (s *Source) mapMessages(
 	}
 	mapped := make([]*db.Message, 0, len(messages))
 	for _, message := range messages {
-		dto, err := s.mapMessage(message, accounts, reactions[message.MessageID])
+		dto, err := s.mapMessage(message, accounts, reactions[message.MessageID], localIDByRemote)
 		if err != nil {
 			return nil, err
 		}
@@ -204,10 +208,21 @@ func (s *Source) mapMessages(
 	return mapped, nil
 }
 
+func replyRemoteLookupKey(accountID, conversationID, remoteMessageID string) string {
+	accountID = strings.TrimSpace(accountID)
+	conversationID = strings.TrimSpace(conversationID)
+	remoteMessageID = strings.TrimSpace(remoteMessageID)
+	if accountID == "" || conversationID == "" || remoteMessageID == "" {
+		return ""
+	}
+	return accountID + "\x1f" + conversationID + "\x1f" + remoteMessageID
+}
+
 func (s *Source) mapMessage(
 	message sqlite.Message,
 	accounts map[string]sqlite.Account,
 	reactionRows []sqlite.ReactionRow,
+	localIDByRemote map[string]string,
 ) (*db.Message, error) {
 	account, ok := accounts[message.AccountID]
 	if !ok {
@@ -246,7 +261,28 @@ func (s *Source) mapMessage(
 		dto.SenderName = identity.DisplayName
 	}
 	if message.ReplyToRemoteID != nil {
-		dto.ReplyToID = *message.ReplyToRemoteID
+		replyRemote := *message.ReplyToRemoteID
+		dto.ReplyToID = replyRemote
+		if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, replyRemote); key != "" {
+			if localID, ok := localIDByRemote[key]; ok {
+				dto.ReplyToID = localID
+			} else if s.messages != nil {
+				parent, err := s.messages.GetMessageByRemote(
+					context.Background(),
+					message.AccountID,
+					message.ConversationID,
+					strings.TrimSpace(replyRemote),
+				)
+				if err == nil {
+					dto.ReplyToID = parent.MessageID
+					if localIDByRemote != nil {
+						localIDByRemote[key] = parent.MessageID
+					}
+				} else if !errors.Is(err, sqlite.ErrNotFound) {
+					return nil, fmt.Errorf("map message %q reply parent %q: %w", message.MessageID, replyRemote, err)
+				}
+			}
+		}
 	}
 	if dto.IsFromMe {
 		status, sentAtMS, repairedRemoteID, err := s.sendInfoForMessage(message)

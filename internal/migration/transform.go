@@ -939,13 +939,34 @@ func writeHistory(
 				legacySendStatus = &status
 			}
 		}
-		projection := sqlite.MessageProjection{Message: sqlite.Message{
-			MessageID: messageID, ConversationID: conversation.V2ID,
-			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
-			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
-			ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus, State: msgState,
-			OccurredAtMS: legacy.TimestampMS,
-		}}
+		var signalAuthorACI *string
+		if conversation.Platform == "signal" && !legacy.IsFromMe {
+			if aci := strings.ToLower(strings.TrimSpace(dataset.signalMessageAuthorACIs[legacy.ID])); aci != "" && !strings.HasPrefix(aci, "+") {
+				signalAuthorACI = &aci
+			}
+		}
+		var (
+			signalEditTimesMS  []int64
+			signalLastEditAtMS *int64
+		)
+		if conversation.Platform == "signal" {
+			signalEditTimesMS = collectLegacySignalEditTimes(legacy.SignalEditTimes, dataset.signalDesktopEditTS[legacy.ID])
+			if len(signalEditTimesMS) > 0 {
+				last := signalEditTimesMS[len(signalEditTimesMS)-1]
+				signalLastEditAtMS = &last
+			}
+		}
+		projection := sqlite.MessageProjection{
+			Message: sqlite.Message{
+				MessageID: messageID, ConversationID: conversation.V2ID,
+				AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
+				SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
+				ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus,
+				SignalAuthorACI: signalAuthorACI, SignalLastEditAtMS: signalLastEditAtMS,
+				State: msgState, OccurredAtMS: legacy.TimestampMS,
+			},
+			SignalEditTimesMS: signalEditTimesMS,
+		}
 		if strings.TrimSpace(legacy.MediaID) != "" {
 			attachment, err := packLegacyAttachment(legacy, report)
 			if err != nil {
@@ -976,6 +997,34 @@ func writeHistory(
 			right.AccountID+right.ConversationID+right.RemoteMessageID
 	})
 	return nil
+}
+
+func collectLegacySignalEditTimes(rawCSV string, desktopEditTS int64) []int64 {
+	seen := make(map[int64]struct{})
+	add := func(ts int64) {
+		if ts > 0 {
+			seen[ts] = struct{}{}
+		}
+	}
+	for _, part := range strings.Split(rawCSV, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if ts, err := strconv.ParseInt(part, 10, 64); err == nil {
+			add(ts)
+		}
+	}
+	add(desktopEditTS)
+	if len(seen) == 0 {
+		return nil
+	}
+	times := make([]int64, 0, len(seen))
+	for ts := range seen {
+		times = append(times, ts)
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	return times
 }
 
 func writeScheduled(

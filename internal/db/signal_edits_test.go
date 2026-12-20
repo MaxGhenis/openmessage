@@ -2817,3 +2817,132 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 		t.Fatalf("FindSignalMessageByAuthorACI(conflicting B) = (%+v, %v), want nil", foundConfB, err)
 	}
 }
+
+func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "tied-edits-and-plans.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const (
+		convID     = "signal-group:dGllZC1lZGl0cy10ZXN0"
+		phone      = "+15558887654"
+		aciA       = "aaaaaaaa-3333-4444-8888-333333333333"
+		sent1TS    = int64(1_700_000_080_000)
+		sent2TS    = int64(1_700_000_081_000)
+		liveEditTS = int64(1_700_000_085_000)
+		deskEditTS = int64(1_700_000_086_000)
+	)
+	// Seed two distinct messages from aciA: one phone-keyed (with durable ACI
+	// provenance) and one ACI-keyed, both sharing liveEditTS and deskEditTS.
+	live1ID := "signal:300000000000000000000000000000000000a001"
+	live2ID := "signal:300000000000000000000000000000000000a002"
+	for _, m := range []*Message{
+		{
+			MessageID: live1ID, ConversationID: convID, SenderNumber: phone,
+			Body: "first phone-keyed", TimestampMS: sent1TS, Status: "received",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(live1ID, "signal:"),
+		},
+		{
+			MessageID: live2ID, ConversationID: convID, SenderNumber: aciA,
+			Body: "second aci-keyed", TimestampMS: sent2TS, Status: "received",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(live2ID, "signal:"),
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordSignalMessageAuthorACI(live1ID, convID, sent1TS, aciA); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{
+			MessageID: live1ID, ConversationID: convID, SenderNumber: phone,
+			Body: "first live edited", TimestampMS: sent1TS, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(live1ID, "signal:"),
+		},
+		{
+			MessageID: live2ID, ConversationID: convID, SenderNumber: aciA,
+			Body: "second live edited", TimestampMS: sent2TS, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(live2ID, "signal:"),
+		},
+	} {
+		if err := store.UpdateExistingSignalEditWithReplyAuth(m, liveEditTS, true, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gotLiveTie, err := store.SignalQuotedMessageID(convID, nil, []string{aciA}, false, liveEditTS); err != nil || gotLiveTie != "" {
+		t.Fatalf("SignalQuotedMessageID(tied live edit_ts) = (%q, %v), want empty fail-closed", gotLiveTie, err)
+	}
+
+	// Desktop-only tied edit_ts across two distinct messages must also fail closed.
+	if _, err := store.db.Exec(
+		`INSERT OR REPLACE INTO signal_desktop_edited (message_id, edit_ts) VALUES (?, ?), (?, ?)`,
+		live1ID, deskEditTS, live2ID, deskEditTS,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if gotDeskTie, err := store.SignalQuotedMessageID(convID, nil, []string{aciA}, false, deskEditTS); err != nil || gotDeskTie != "" {
+		t.Fatalf("SignalQuotedMessageID(tied desktop edit_ts) = (%q, %v), want empty fail-closed", gotDeskTie, err)
+	}
+
+	// Verify bounded indexed query plans (no conversation-wide scans or temp B-trees).
+	readPlan := func(query string, args ...any) string {
+		t.Helper()
+		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+		}
+		defer rows.Close()
+		var parts []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan plan: %v", err)
+			}
+			parts = append(parts, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("plan rows.Err(): %v", err)
+		}
+		return strings.Join(parts, " | ")
+	}
+
+	compPlan := readPlan(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE message_id >= ? AND message_id < ?
+			AND +conversation_id = ?
+			AND source_platform = 'signal'
+			AND is_from_me != 0
+			AND trim(sender_number) != ''
+			AND trim(source_id) NOT LIKE 'received:%'
+		ORDER BY message_id ASC
+	`, "signal:1700000080000:", "signal:1700000080000;", convID)
+	if !strings.Contains(compPlan, "sqlite_autoindex_messages_1") || strings.Contains(compPlan, "TEMP B-TREE") || strings.Contains(compPlan, "idx_messages_conv_ts") {
+		t.Fatalf("composite fallback plan = %q, want PK range scan without temp B-tree or idx_messages_conv_ts", compPlan)
+	}
+
+	aciLookupPlan := readPlan(`
+		SELECT message_id
+		FROM signal_message_author_acis
+		WHERE conversation_id = ? AND author_aci = ? AND timestamp_ms = ?
+		ORDER BY message_id ASC
+	`, convID, aciA, sent1TS)
+	if !strings.Contains(aciLookupPlan, "idx_signal_message_author_acis_lookup") {
+		t.Fatalf("author ACI probe plan = %q, want idx_signal_message_author_acis_lookup", aciLookupPlan)
+	}
+
+	deskLookupPlan := readPlan(`
+		SELECT message_id
+		FROM signal_desktop_edited
+		WHERE edit_ts = ?
+		ORDER BY message_id ASC
+	`, deskEditTS)
+	if !strings.Contains(deskLookupPlan, "idx_signal_desktop_edited_edit_ts") {
+		t.Fatalf("desktop edit_ts probe plan = %q, want idx_signal_desktop_edited_edit_ts", deskLookupPlan)
+	}
+}

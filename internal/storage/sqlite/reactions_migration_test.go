@@ -77,8 +77,8 @@ func TestReactionsMigrationAppliesToBlankAndExistingV9Database(t *testing.T) {
 
 func assertReactionsMigration(t *testing.T, store *Store) {
 	t.Helper()
-	if len(embeddedMigrations) != 14 {
-		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
+	if len(embeddedMigrations) != 15 {
+		t.Fatalf("embedded migrations = %d, want 15", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", 14)
 	ledger := readLedgerRow(t, store.db, 10)

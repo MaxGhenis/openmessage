@@ -305,6 +305,7 @@ func legacyReplyTarget(target *db.Message) ReplyTarget {
 	return ReplyTarget{
 		RemoteID:       remoteID,
 		AuthorID:       authorID,
+		Outgoing:       target.IsFromMe,
 		SentAt:         sentAt,
 		Text:           target.Body,
 		HasAttachment:  target.MediaID != "",

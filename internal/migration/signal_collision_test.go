@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	legacydb "github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -984,5 +985,81 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mustNoError(t, target10.QueryRow(`SELECT COUNT(*) FROM reactions WHERE state = 'active'`).Scan(&postSwitchRxCount))
 	if postSwitchRxCount != 2 {
 		t.Fatalf("unverified phone+ACI reactions after third account connect = %d, want 2", postSwitchRxCount)
+	}
+}
+
+// TestMigratedSignalDesktopAuthorACIAndEditTimesResolveWithoutInbox verifies
+// that migration carries signal_message_author_acis and edit timestamps into v2
+// so a Desktop-imported phone-keyed Signal row (with zero v2 inbox frames)
+// resolves post-reuse ACI lookups and edit-timestamp lookups in v2.
+func TestMigratedSignalDesktopAuthorACIAndEditTimesResolveWithoutInbox(t *testing.T) {
+	const (
+		me     = "+15551230000"
+		phone  = "+15558881234"
+		aciA   = "aaaaaaaa-1111-4444-8888-111111111111"
+		aciB   = "bbbbbbbb-2222-4444-8888-222222222222"
+		thread = "signal:" + phone
+		sentTS = int64(1700000200000)
+		editTS = int64(1700000205000)
+	)
+	root := t.TempDir()
+	legacyPath := filepath.Join(root, "messages.db")
+	legacy, err := legacydb.New(legacyPath)
+	mustNoError(t, err)
+	mustNoError(t, legacy.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread,
+		Name:           "Peer",
+		SourcePlatform: "signal",
+		LastMessageTS:  editTS,
+		Participants:   `[{"name":"Peer","number":"` + phone + `"}]`,
+	}))
+	srcID := v2keys.SignalIncomingSourceID(thread, phone, sentTS)
+	_, err = legacy.UpsertSignalDesktopMessageWithAuthorACI(
+		&legacydb.Message{
+			MessageID:      "signal:" + srcID,
+			ConversationID: thread,
+			SenderName:     "Peer",
+			SenderNumber:   phone,
+			Body:           "desktop phone-keyed edited body",
+			TimestampMS:    sentTS,
+			Status:         "received",
+			IsFromMe:       false,
+			SourcePlatform: "signal",
+			SourceID:       srcID,
+		},
+		me, []string{me}, true, "", "", "", "", "", 0, editTS, aciA,
+	)
+	mustNoError(t, err)
+	mustNoError(t, legacy.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath, TempStorePath: staged,
+		TempBlobPath: filepath.Join(root, "blobs.tmp"),
+		TargetPath:   filepath.Join(root, "canonical"), TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+
+	v2Store, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2Store.Close()
+	msgRepo, err := sqlite.NewMessageRepository(v2Store, time.Now)
+	mustNoError(t, err)
+
+	convID := v2keys.DeriveID("conversation", "signal-primary", thread)
+	foundA, ok, err := msgRepo.FindSignalIncomingTargetByAuthorACI(context.Background(), "signal-primary", convID, thread, aciA, sentTS)
+	if err != nil || !ok || foundA.RemoteMessageID != srcID {
+		t.Fatalf("FindSignalIncomingTargetByAuthorACI(migrated Desktop row, A) = (%+v, %v, %v), want remote=%q", foundA, ok, err, srcID)
+	}
+	if foundB, okB, err := msgRepo.FindSignalIncomingTargetByAuthorACI(context.Background(), "signal-primary", convID, thread, aciB, sentTS); err != nil || okB {
+		t.Fatalf("FindSignalIncomingTargetByAuthorACI(migrated Desktop row, B) = (%+v, %v, %v), want not found", foundB, okB, err)
+	}
+	foundByEdit, okEdit, err := msgRepo.FindSignalTargetByEditTimestamp(context.Background(), "signal-primary", convID, thread, aciA, editTS, false, false, nil)
+	if err != nil || !okEdit || foundByEdit.RemoteMessageID != srcID {
+		t.Fatalf("FindSignalTargetByEditTimestamp(migrated Desktop edit_ts, A) = (%+v, %v, %v), want remote=%q", foundByEdit, okEdit, err, srcID)
+	}
+	if foundByEditB, okEditB, err := msgRepo.FindSignalTargetByEditTimestamp(context.Background(), "signal-primary", convID, thread, aciB, editTS, false, false, nil); err != nil || okEditB {
+		t.Fatalf("FindSignalTargetByEditTimestamp(migrated Desktop edit_ts, B) = (%+v, %v, %v), want not found", foundByEditB, okEditB, err)
 	}
 }

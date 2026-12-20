@@ -91,6 +91,7 @@ func TestOpenInitializesBlankDatabase(t *testing.T) {
 		"reactions",
 		"read_cursors",
 		"schema_migrations",
+		"signal_message_edits",
 		"store_metadata",
 	}
 	if !slices.Equal(tables, wantTables) {

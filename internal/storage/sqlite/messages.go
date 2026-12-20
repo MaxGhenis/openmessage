@@ -47,19 +47,21 @@ type InboxRecord struct {
 // Message is one normalized projected message. CreatedAtMS and UpdatedAtMS are
 // populated on reads; ProjectMessage stamps them with the injected clock.
 type Message struct {
-	MessageID        string
-	ConversationID   string
-	AccountID        string
-	RemoteMessageID  string
-	SenderIdentityID *string
-	Direction        MessageDirection
-	Body             string
-	ReplyToRemoteID  *string
-	LegacySendStatus *string
-	State            MessageState
-	OccurredAtMS     int64
-	CreatedAtMS      int64
-	UpdatedAtMS      int64
+	MessageID          string
+	ConversationID     string
+	AccountID          string
+	RemoteMessageID    string
+	SenderIdentityID   *string
+	Direction          MessageDirection
+	Body               string
+	ReplyToRemoteID    *string
+	LegacySendStatus   *string
+	SignalAuthorACI    *string
+	SignalLastEditAtMS *int64
+	State              MessageState
+	OccurredAtMS       int64
+	CreatedAtMS        int64
+	UpdatedAtMS        int64
 }
 
 // SearchQuery narrows a bounded message-body LIKE query. Zero values leave a
@@ -78,9 +80,10 @@ type SearchQuery struct {
 // ProjectMessage requires InboxID to identify the durable frame from which the
 // message was decoded; ImportMessage ignores InboxID for historical imports.
 type MessageProjection struct {
-	InboxID     string
-	Message     Message
-	Attachments []MessageAttachment
+	InboxID           string
+	Message           Message
+	Attachments       []MessageAttachment
+	SignalEditTimesMS []int64
 }
 
 // MessageRepository owns durable inbox ingestion and normalized projection.
@@ -309,100 +312,150 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 	authorACI string,
 	occurredAtMS int64,
 ) (Message, bool, error) {
-	authorACI = strings.TrimSpace(authorACI)
+	accountID = strings.TrimSpace(accountID)
+	conversationID = strings.TrimSpace(conversationID)
 	remoteConversationID = strings.TrimSpace(remoteConversationID)
-	if authorACI == "" || strings.HasPrefix(authorACI, "+") || remoteConversationID == "" || occurredAtMS <= 0 {
+	authorACI = strings.ToLower(strings.TrimSpace(authorACI))
+	if r == nil || r.store == nil || r.store.db == nil || accountID == "" || conversationID == "" || authorACI == "" || strings.HasPrefix(authorACI, "+") || occurredAtMS <= 0 {
 		return Message{}, false, nil
 	}
-	rows, err := r.store.db.QueryContext(ctx, `
-		SELECT
-			m.message_id,
-			m.conversation_id,
-			m.account_id,
-			m.remote_message_id,
-			m.sender_identity_id,
-			m.direction,
-			m.body,
-			m.reply_to_remote_id,
-			m.legacy_send_status,
-			m.state,
-			m.occurred_at_ms,
-			m.created_at_ms,
-			m.updated_at_ms,
-			i.canonical_value
-		FROM messages AS m
-		JOIN identities AS i
-			ON i.identity_id = m.sender_identity_id
-			AND i.account_id = m.account_id
-		WHERE m.account_id = ?
-			AND m.conversation_id = ?
-			AND m.occurred_at_ms = ?
-			AND m.direction = 'incoming'
-			AND i.kind = 'e164'
-		ORDER BY m.message_id ASC
-	`, accountID, conversationID, occurredAtMS)
+	matchedByID := make(map[string]Message)
+	// 1. Indexed direct lookup via messages.signal_author_aci (covers both live
+	//    and migrated Desktop phone-keyed rows without needing inbox frames).
+	directRows, err := r.store.db.QueryContext(ctx, `
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE account_id = ?
+			AND conversation_id = ?
+			AND signal_author_aci IS NOT NULL
+			AND signal_author_aci = ?
+			AND occurred_at_ms = ?
+			AND direction = 'incoming'
+		ORDER BY message_id ASC
+		LIMIT 2
+	`, accountID, conversationID, authorACI, occurredAtMS)
 	if err != nil {
-		return Message{}, false, fmt.Errorf("find signal incoming target by author ACI: %w", err)
+		return Message{}, false, fmt.Errorf("find signal incoming target by signal_author_aci: %w", err)
 	}
-	type candidate struct {
-		msg   Message
-		phone string
+	for directRows.Next() {
+		msg, scanErr := scanMessage(directRows)
+		if scanErr != nil {
+			directRows.Close()
+			return Message{}, false, fmt.Errorf("scan signal incoming target by signal_author_aci: %w", scanErr)
+		}
+		matchedByID[msg.MessageID] = msg
 	}
-	var candidates []candidate
-	for rows.Next() {
-		var (
-			msg             Message
-			senderID        sql.NullString
-			direction       string
-			replyToRemoteID sql.NullString
-			legacyStatus    sql.NullString
-			state           string
-			phone           string
-		)
-		if err := rows.Scan(
-			&msg.MessageID,
-			&msg.ConversationID,
-			&msg.AccountID,
-			&msg.RemoteMessageID,
-			&senderID,
-			&direction,
-			&msg.Body,
-			&replyToRemoteID,
-			&legacyStatus,
-			&state,
-			&msg.OccurredAtMS,
-			&msg.CreatedAtMS,
-			&msg.UpdatedAtMS,
-			&phone,
-		); err != nil {
-			rows.Close()
-			return Message{}, false, fmt.Errorf("scan signal incoming target candidate: %w", err)
-		}
-		msg.Direction = MessageDirection(direction)
-		msg.State = MessageState(state)
-		if senderID.Valid {
-			v := senderID.String
-			msg.SenderIdentityID = &v
-		}
-		if replyToRemoteID.Valid {
-			v := replyToRemoteID.String
-			msg.ReplyToRemoteID = &v
-		}
-		if legacyStatus.Valid {
-			v := legacyStatus.String
-			msg.LegacySendStatus = &v
-		}
-		candidates = append(candidates, candidate{msg: msg, phone: strings.TrimSpace(phone)})
+	if err := directRows.Err(); err != nil {
+		directRows.Close()
+		return Message{}, false, fmt.Errorf("iterate signal incoming target by signal_author_aci: %w", err)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return Message{}, false, fmt.Errorf("iterate signal incoming target candidates: %w", err)
-	}
-	rows.Close()
-	if len(candidates) == 0 {
+	directRows.Close()
+	if len(matchedByID) > 1 {
 		return Message{}, false, nil
 	}
 
+	// 2. Fallback for pre-0015 phone-keyed incoming rows whose durable
+	//    signal_author_aci column is still NULL: check durable inbox frames.
+	if remoteConversationID != "" {
+		rows, err := r.store.db.QueryContext(ctx, `
+			SELECT
+				`+prefixedMessageColumns("m")+`,
+				i.canonical_value
+			FROM messages AS m
+			JOIN identities AS i
+				ON i.identity_id = m.sender_identity_id
+				AND i.account_id = m.account_id
+			WHERE m.account_id = ?
+				AND m.conversation_id = ?
+				AND m.occurred_at_ms = ?
+				AND m.direction = 'incoming'
+				AND m.signal_author_aci IS NULL
+				AND i.kind = 'e164'
+			ORDER BY m.message_id ASC
+		`, accountID, conversationID, occurredAtMS)
+		if err != nil {
+			return Message{}, false, fmt.Errorf("find signal incoming target by author ACI: %w", err)
+		}
+		type candidate struct {
+			msg   Message
+			phone string
+		}
+		var candidates []candidate
+		for rows.Next() {
+			var (
+				msg   Message
+				phone string
+			)
+			if err := rows.Scan(
+				&msg.MessageID,
+				&msg.ConversationID,
+				&msg.AccountID,
+				&msg.RemoteMessageID,
+				&msg.SenderIdentityID,
+				&msg.Direction,
+				&msg.Body,
+				&msg.ReplyToRemoteID,
+				&msg.LegacySendStatus,
+				&msg.SignalAuthorACI,
+				&msg.SignalLastEditAtMS,
+				&msg.State,
+				&msg.OccurredAtMS,
+				&msg.CreatedAtMS,
+				&msg.UpdatedAtMS,
+				&phone,
+			); err != nil {
+				rows.Close()
+				return Message{}, false, fmt.Errorf("scan signal incoming target candidate: %w", err)
+			}
+			candidates = append(candidates, candidate{msg: msg, phone: strings.TrimSpace(phone)})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return Message{}, false, fmt.Errorf("iterate signal incoming target candidates: %w", err)
+		}
+		rows.Close()
+
+		for i := range candidates {
+			cand := &candidates[i]
+			if _, already := matchedByID[cand.msg.MessageID]; already {
+				continue
+			}
+			if cand.phone == "" {
+				continue
+			}
+			expectedPhoneRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, cand.phone, occurredAtMS)
+			if cand.msg.RemoteMessageID != expectedPhoneRemoteID {
+				continue
+			}
+			proven, pErr := r.signalInboxProvesAuthorACI(ctx, accountID, remoteConversationID, cand.phone, authorACI, occurredAtMS)
+			if pErr != nil {
+				return Message{}, false, pErr
+			}
+			if proven {
+				matchedByID[cand.msg.MessageID] = cand.msg
+				if len(matchedByID) > 1 {
+					return Message{}, false, nil
+				}
+			}
+		}
+	}
+	if len(matchedByID) != 1 {
+		return Message{}, false, nil
+	}
+	for _, msg := range matchedByID {
+		return msg, true, nil
+	}
+	return Message{}, false, nil
+}
+
+func (r *MessageRepository) signalInboxProvesAuthorACI(
+	ctx context.Context,
+	accountID string,
+	remoteConversationID string,
+	phone string,
+	authorACI string,
+	occurredAtMS int64,
+) (bool, error) {
 	aciSpellings := []string{authorACI}
 	if lower := strings.ToLower(authorACI); lower != authorACI {
 		aciSpellings = append(aciSpellings, lower)
@@ -410,62 +463,178 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 	if upper := strings.ToUpper(authorACI); upper != authorACI {
 		aciSpellings = append(aciSpellings, upper)
 	}
-
-	var matched *Message
-	for i := range candidates {
-		cand := &candidates[i]
-		if cand.phone == "" {
-			continue
-		}
-		expectedPhoneRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, cand.phone, occurredAtMS)
-		if cand.msg.RemoteMessageID != expectedPhoneRemoteID {
-			continue
-		}
-		proven := false
-		for _, aciVal := range aciSpellings {
-			for _, candidateKey := range []string{
-				fmt.Sprintf("env:%s:%s:%d", cand.phone, aciVal, occurredAtMS),
-				fmt.Sprintf("env:%s:%d", aciVal, occurredAtMS),
-			} {
-				var payload []byte
-				qErr := r.store.db.QueryRowContext(
-					ctx,
-					`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
-					accountID,
-					candidateKey,
-				).Scan(&payload)
-				if qErr == nil && storedSignalIncomingPayloadMatches(payload, remoteConversationID, cand.phone, authorACI, occurredAtMS) {
-					proven = true
-					break
-				}
-				if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-					return Message{}, false, fmt.Errorf("probe signal inbox provenance: %w", qErr)
-				}
-			}
-			if proven {
-				break
-			}
-		}
-		if !proven {
-			legacyKey := fmt.Sprintf("env:%s:%d", cand.phone, occurredAtMS)
-			var legacyPayload []byte
+	for _, aciVal := range aciSpellings {
+		for _, candidateKey := range []string{
+			fmt.Sprintf("env:%s:%s:%d", phone, aciVal, occurredAtMS),
+			fmt.Sprintf("env:%s:%d", aciVal, occurredAtMS),
+		} {
+			var payload []byte
 			qErr := r.store.db.QueryRowContext(
 				ctx,
 				`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
 				accountID,
-				legacyKey,
-			).Scan(&legacyPayload)
-			if qErr == nil && storedSignalIncomingPayloadMatches(legacyPayload, remoteConversationID, cand.phone, authorACI, occurredAtMS) {
-				proven = true
-			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-				return Message{}, false, fmt.Errorf("probe legacy signal inbox provenance: %w", qErr)
+				candidateKey,
+			).Scan(&payload)
+			if qErr == nil && storedSignalIncomingPayloadMatches(payload, remoteConversationID, phone, authorACI, occurredAtMS) {
+				return true, nil
+			}
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return false, fmt.Errorf("probe signal inbox provenance: %w", qErr)
 			}
 		}
-		if !proven {
+	}
+	legacyKey := fmt.Sprintf("env:%s:%d", phone, occurredAtMS)
+	var legacyPayload []byte
+	qErr := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
+		accountID,
+		legacyKey,
+	).Scan(&legacyPayload)
+	if qErr == nil && storedSignalIncomingPayloadMatches(legacyPayload, remoteConversationID, phone, authorACI, occurredAtMS) {
+		return true, nil
+	}
+	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return false, fmt.Errorf("probe legacy signal inbox provenance: %w", qErr)
+	}
+	return false, nil
+}
+
+// FindSignalTargetByEditTimestamp resolves a Signal message in
+// (accountID, conversationID) that has a recorded edit at editAtMS and whose
+// author matches targetAuthor (or outgoing self aliases when allowOutgoing is
+// true). Returns (zero, false, nil) when zero or multiple messages match.
+func (r *MessageRepository) FindSignalTargetByEditTimestamp(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	targetAuthor string,
+	editAtMS int64,
+	allowOutgoing bool,
+	allowSenderlessOutgoing bool,
+	outgoingAuthors []string,
+) (Message, bool, error) {
+	accountID = strings.TrimSpace(accountID)
+	conversationID = strings.TrimSpace(conversationID)
+	remoteConversationID = strings.TrimSpace(remoteConversationID)
+	targetAuthor = strings.TrimSpace(targetAuthor)
+	if r == nil || r.store == nil || r.store.db == nil || accountID == "" || conversationID == "" || editAtMS <= 0 {
+		return Message{}, false, nil
+	}
+	if targetAuthor == "" && !allowOutgoing {
+		return Message{}, false, nil
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT
+			`+prefixedMessageColumns("m")+`,
+			COALESCE(i.kind, ''),
+			COALESCE(i.canonical_value, '')
+		FROM signal_message_edits AS e
+		CROSS JOIN messages AS m
+			ON m.message_id = e.message_id
+		LEFT JOIN identities AS i
+			ON i.identity_id = m.sender_identity_id
+			AND i.account_id = m.account_id
+		WHERE e.account_id = ?
+			AND e.conversation_id = ?
+			AND e.edit_at_ms = ?
+		ORDER BY e.message_id ASC
+	`, accountID, conversationID, editAtMS)
+	if err != nil {
+		return Message{}, false, fmt.Errorf("find signal target by edit timestamp: %w", err)
+	}
+	type candidate struct {
+		msg       Message
+		identKind string
+		identVal  string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var (
+			msg       Message
+			identKind string
+			identVal  string
+		)
+		if err := rows.Scan(
+			&msg.MessageID,
+			&msg.ConversationID,
+			&msg.AccountID,
+			&msg.RemoteMessageID,
+			&msg.SenderIdentityID,
+			&msg.Direction,
+			&msg.Body,
+			&msg.ReplyToRemoteID,
+			&msg.LegacySendStatus,
+			&msg.SignalAuthorACI,
+			&msg.SignalLastEditAtMS,
+			&msg.State,
+			&msg.OccurredAtMS,
+			&msg.CreatedAtMS,
+			&msg.UpdatedAtMS,
+			&identKind,
+			&identVal,
+		); err != nil {
+			rows.Close()
+			return Message{}, false, fmt.Errorf("scan signal edit target candidate: %w", err)
+		}
+		candidates = append(candidates, candidate{
+			msg:       msg,
+			identKind: strings.TrimSpace(identKind),
+			identVal:  strings.TrimSpace(identVal),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Message{}, false, fmt.Errorf("iterate signal edit target candidates: %w", err)
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return Message{}, false, nil
+	}
+
+	var matched *Message
+	for i := range candidates {
+		cand := &candidates[i]
+		isMatch := false
+		if cand.msg.Direction == MessageDirectionOutgoing {
+			if allowOutgoing {
+				if cand.msg.SenderIdentityID == nil || strings.TrimSpace(*cand.msg.SenderIdentityID) == "" {
+					isMatch = allowSenderlessOutgoing
+				} else if cand.identVal != "" {
+					if targetAuthor != "" && strings.EqualFold(cand.identVal, targetAuthor) {
+						isMatch = true
+					}
+					if !isMatch {
+						for _, oa := range outgoingAuthors {
+							if oa = strings.TrimSpace(oa); oa != "" && strings.EqualFold(cand.identVal, oa) {
+								isMatch = true
+								break
+							}
+						}
+					}
+				}
+			}
+		} else if targetAuthor != "" {
+			if cand.msg.SignalAuthorACI != nil && strings.EqualFold(*cand.msg.SignalAuthorACI, targetAuthor) {
+				isMatch = true
+			} else if cand.identVal != "" && strings.EqualFold(cand.identVal, targetAuthor) {
+				isMatch = true
+			} else if !strings.HasPrefix(targetAuthor, "+") && cand.identKind == "e164" && cand.identVal != "" && cand.msg.SignalAuthorACI == nil && remoteConversationID != "" {
+				expectedPhoneRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, cand.identVal, cand.msg.OccurredAtMS)
+				if cand.msg.RemoteMessageID == expectedPhoneRemoteID {
+					proven, pErr := r.signalInboxProvesAuthorACI(ctx, accountID, remoteConversationID, cand.identVal, targetAuthor, cand.msg.OccurredAtMS)
+					if pErr != nil {
+						return Message{}, false, pErr
+					}
+					isMatch = proven
+				}
+			}
+		}
+		if !isMatch {
 			continue
 		}
-		if matched != nil {
-			// Ambiguous: more than one candidate matched; fail closed.
+		if matched != nil && matched.MessageID != cand.msg.MessageID {
 			return Message{}, false, nil
 		}
 		matched = &cand.msg
@@ -977,6 +1146,9 @@ func (r *MessageRepository) ImportMessage(
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
+	if err := r.recordSignalEditTimes(ctx, tx, message, projection.SignalEditTimesMS); err != nil {
+		return fmt.Errorf("import message %q: %w", message.MessageID, err)
+	}
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
 		return err
 	}
@@ -1025,11 +1197,13 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			signal_author_aci,
+			signal_last_edit_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -1041,6 +1215,8 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		nullableLowerTrimmedString(message.SignalAuthorACI),
+		nullablePositiveInt64(message.SignalLastEditAtMS),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -1255,17 +1431,25 @@ func (r *MessageRepository) upsertMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			signal_author_aci,
+			signal_last_edit_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = excluded.legacy_send_status,
+			signal_author_aci = COALESCE(excluded.signal_author_aci, messages.signal_author_aci),
+			signal_last_edit_at_ms = CASE
+				WHEN excluded.signal_last_edit_at_ms IS NULL THEN messages.signal_last_edit_at_ms
+				WHEN messages.signal_last_edit_at_ms IS NULL THEN excluded.signal_last_edit_at_ms
+				ELSE MAX(messages.signal_last_edit_at_ms, excluded.signal_last_edit_at_ms)
+			END,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -1276,6 +1460,8 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.body IS NOT excluded.body
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR (excluded.signal_author_aci IS NOT NULL AND messages.signal_author_aci IS NOT excluded.signal_author_aci)
+			OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
@@ -1289,6 +1475,8 @@ func (r *MessageRepository) upsertMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		nullableLowerTrimmedString(message.SignalAuthorACI),
+		nullablePositiveInt64(message.SignalLastEditAtMS),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -1297,6 +1485,61 @@ func (r *MessageRepository) upsertMessage(
 		return r.mapMessageWriteError(ctx, tx, message, err)
 	}
 	return nil
+}
+
+func (r *MessageRepository) recordSignalEditTimes(
+	ctx context.Context,
+	tx *sql.Tx,
+	message Message,
+	editTimesMS []int64,
+) error {
+	if len(editTimesMS) == 0 {
+		return nil
+	}
+	var actualMessageID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT message_id
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND remote_message_id = ?
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&actualMessageID); err != nil {
+		return fmt.Errorf("lookup message for signal edit times: %w", err)
+	}
+	for _, editAtMS := range editTimesMS {
+		if editAtMS <= 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO signal_message_edits (
+				account_id,
+				conversation_id,
+				message_id,
+				edit_at_ms
+			) VALUES (?, ?, ?, ?)
+		`, message.AccountID, message.ConversationID, actualMessageID, editAtMS); err != nil {
+			return fmt.Errorf("record signal edit timestamp %d: %w", editAtMS, err)
+		}
+	}
+	return nil
+}
+
+func nullableLowerTrimmedString(value *string) any {
+	if value == nil {
+		return nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(*value))
+	if trimmed == "" {
+		return nil
+	}
+	return trimmed
+}
+
+func nullablePositiveInt64(value *int64) any {
+	if value == nil || *value <= 0 {
+		return nil
+	}
+	return *value
 }
 
 // keepSentCaption keeps the caption and quote of a Google media send's own
@@ -1424,6 +1667,8 @@ const messageColumns = `
 	body,
 	reply_to_remote_id,
 	legacy_send_status,
+	signal_author_aci,
+	signal_last_edit_at_ms,
 	state,
 	occurred_at_ms,
 	created_at_ms,
@@ -1439,6 +1684,8 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.body,
 	` + alias + `.reply_to_remote_id,
 	` + alias + `.legacy_send_status,
+	` + alias + `.signal_author_aci,
+	` + alias + `.signal_last_edit_at_ms,
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
@@ -1457,6 +1704,8 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.Body,
 		&message.ReplyToRemoteID,
 		&message.LegacySendStatus,
+		&message.SignalAuthorACI,
+		&message.SignalLastEditAtMS,
 		&message.State,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
