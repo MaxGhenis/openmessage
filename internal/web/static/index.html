@@ -22710,9 +22710,12 @@ html[data-theme="light"] .theme-icon-moon {
       await loadMessages(activeConvoId, {poll: true});
     }
     autoResize();
-    showThreadFeedback(browserIsOffline()
-      ? offlineFeedbackMessage()
-      : 'Connection check complete.');
+    const offline = browserIsOffline();
+    showThreadFeedback(
+      offline ? offlineFeedbackMessage() : 'Connection check complete.',
+      'request',
+      offline ? 'error' : 'info',
+    );
   }
 
   async function startNewConversation() {

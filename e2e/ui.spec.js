@@ -16307,36 +16307,51 @@ test('thread feedback uses neutral info tone for confirmations and red error ton
   await openConversation(page, 'Sarah Chen');
   const feedback = page.locator('#thread-feedback');
   const readReceiptsBtn = page.locator('#read-receipts-btn');
+  const favBtn = page.locator('#chat-header-favorite-btn');
   await expect(readReceiptsBtn).toBeVisible();
+  await expect(favBtn).toBeVisible();
 
-  await readReceiptsBtn.click();
-  await expect(feedback).toHaveClass(/active/);
-  await expect(feedback).toContainText('Read receipts enabled.');
-  await expect(feedback).toHaveAttribute('data-tone', 'info');
-  const infoStyle = await feedback.evaluate(el => {
-    const s = getComputedStyle(el);
-    return { bg: s.backgroundColor, color: s.color };
-  });
-
-  await readReceiptsBtn.click();
-  await expect(feedback).toContainText('Read receipts paused.');
-  await expect(feedback).toHaveAttribute('data-tone', 'info');
-
-  // Force a real error (failed favorite update) and verify error tone stays distinct/red.
   await page.route('**/api/conversations/*/favorite', route => route.fulfill({
     status: 500,
     contentType: 'application/json',
     body: JSON.stringify({ error: 'database busy' }),
   }));
-  const favBtn = page.locator('#chat-header-favorite-btn');
-  await expect(favBtn).toBeVisible();
-  await favBtn.click();
-  await expect(feedback).toHaveClass(/active/);
-  await expect(feedback).toHaveAttribute('data-tone', 'error');
-  const errorStyle = await feedback.evaluate(el => {
-    const s = getComputedStyle(el);
-    return { bg: s.backgroundColor, color: s.color };
-  });
-  expect(errorStyle.bg).not.toBe(infoStyle.bg);
-  expect(errorStyle.color).not.toBe(infoStyle.color);
+
+  const expectedByTheme = {
+    dark: {
+      info: { color: 'rgb(237, 242, 251)', bg: 'rgba(92, 124, 255, 0.08)' },
+      error: { color: 'rgb(255, 155, 140)', bg: 'rgba(220, 80, 60, 0.08)' },
+    },
+    light: {
+      info: { color: 'rgb(17, 24, 39)', bg: 'rgba(49, 92, 255, 0.05)' },
+      error: { color: 'rgb(168, 63, 48)', bg: 'rgba(220, 80, 60, 0.08)' },
+    },
+  };
+
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+
+    await readReceiptsBtn.click();
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toContainText('Read receipts enabled.');
+    await expect(feedback).toHaveAttribute('data-tone', 'info');
+    const infoStyle = await feedback.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color };
+    });
+    expect(infoStyle).toEqual(expectedByTheme[theme].info);
+
+    await readReceiptsBtn.click();
+    await expect(feedback).toContainText('Read receipts paused.');
+    await expect(feedback).toHaveAttribute('data-tone', 'info');
+
+    await favBtn.click();
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toHaveAttribute('data-tone', 'error');
+    const errorStyle = await feedback.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color };
+    });
+    expect(errorStyle).toEqual(expectedByTheme[theme].error);
+  }
 });
