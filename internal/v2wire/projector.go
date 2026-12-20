@@ -102,8 +102,9 @@ func (p *Projector) Run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pendingStartupRepair := false
-	startupRepairErr := p.RepairLegacyBareProjections(ctx)
+	cursor := newProjectorCursor(p.now().Add(-projectorReplayWindow).UnixMilli())
+	startup := newStartupRepairState()
+	startupRepairErr := p.stepStartupRepair(ctx, &startup, &cursor)
 	if onStartupRepairAttempt != nil {
 		onStartupRepairAttempt(startupRepairErr)
 	}
@@ -111,10 +112,8 @@ func (p *Projector) Run(ctx context.Context) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		pendingStartupRepair = true
 		p.Logger.Warn().Err(startupRepairErr).Msg("V2 legacy bare projection startup repair had errors")
 	}
-	cursor := newProjectorCursor(p.now().Add(-projectorReplayWindow).UnixMilli())
 	ticker := time.NewTicker(projectorFallbackInterval)
 	defer ticker.Stop()
 
@@ -122,14 +121,12 @@ func (p *Projector) Run(ctx context.Context) error {
 		// Capture the broadcast channel before scanning so a change concurrent
 		// with the query remains observable after the scan finishes.
 		changes := p.Service.Changes()
-		if pendingStartupRepair {
-			if err := p.RepairLegacyBareProjections(ctx); err != nil {
+		if startup.hasPending() {
+			if err := p.stepStartupRepair(ctx, &startup, &cursor); err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
 				}
 				p.Logger.Warn().Err(err).Msg("V2 legacy bare projection startup repair retry had errors")
-			} else {
-				pendingStartupRepair = false
 			}
 		}
 		if err := p.projectConfirmedSince(ctx, &cursor); err != nil {
@@ -151,6 +148,7 @@ func (p *Projector) Run(ctx context.Context) error {
 var (
 	errProjectionTargetUnverifiable  = errors.New("projection target roster temporarily unavailable")
 	onStartupRepairAttempt           func(err error)
+	onStartupRepairListScan          func()
 	afterResolveLegacyConversationID func(v2ConvID, legacyConvID string)
 	beforeProjectLegacyWrite         func(outboxID, legacyConvID string)
 )
@@ -314,18 +312,47 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 	return v2ConversationID, true, nil
 }
 
+type startupRepairState struct {
+	needsInitialScan bool
+	pending          map[string]db.Message
+	order            []string
+}
+
+func newStartupRepairState() startupRepairState {
+	return startupRepairState{needsInitialScan: true}
+}
+
+func (s *startupRepairState) hasPending() bool {
+	return s.needsInitialScan || len(s.order) > 0
+}
+
+func (s *startupRepairState) enqueue(bare db.Message) {
+	if s.pending == nil {
+		s.pending = make(map[string]db.Message)
+	}
+	if _, exists := s.pending[bare.MessageID]; !exists {
+		s.order = append(s.order, bare.MessageID)
+	}
+	s.pending[bare.MessageID] = bare
+}
+
 // RepairLegacyBareProjections scans legacy pending un-prefixed Google SMS/RCS
 // messages and reconciles any that correspond to confirmed V2 outbox entries,
 // even when older than the 24-hour projector replay window.
 func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
-	if p == nil || p.Legacy == nil || p.Outbox == nil || p.V2Store == nil {
+	state := newStartupRepairState()
+	return p.stepStartupRepair(ctx, &state, nil)
+}
+
+func (p *Projector) stepStartupRepair(
+	ctx context.Context,
+	state *startupRepairState,
+	cursor *projectorCursor,
+) error {
+	if p == nil || p.Legacy == nil || p.Outbox == nil || p.V2Store == nil || state == nil {
 		return nil
 	}
-	bareRows, err := p.Legacy.ListPendingGoogleBarePlaceholders()
-	if err != nil {
-		return fmt.Errorf("repair bare v2 projections: list candidates: %w", err)
-	}
-	if len(bareRows) == 0 {
+	if !state.hasPending() {
 		return nil
 	}
 	repository, err := sqlite.NewMessageRepository(p.V2Store, time.Now)
@@ -333,38 +360,109 @@ func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
 		return fmt.Errorf("repair bare v2 projections: create message repository: %w", err)
 	}
 
+	if state.needsInitialScan {
+		if onStartupRepairListScan != nil {
+			onStartupRepairListScan()
+		}
+		bareRows, err := p.Legacy.ListPendingGoogleBarePlaceholders()
+		if err != nil {
+			return fmt.Errorf("repair bare v2 projections: list candidates: %w", err)
+		}
+		var repairErr error
+		for _, bare := range bareRows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			repairedRow, err := p.repairBareCandidate(ctx, repository, bare)
+			if err != nil {
+				repairErr = errors.Join(repairErr, err)
+				state.enqueue(bare)
+				continue
+			}
+			if repairedRow != nil && cursor != nil {
+				delete(cursor.deferred, repairedRow.OutboxID)
+				cursor.markProcessed(*repairedRow)
+			}
+		}
+		state.needsInitialScan = false
+		return repairErr
+	}
+
+	budget := max(projectorMaxDeferredPerScan, 1)
+	remaining := len(state.order)
+	retried := 0
 	var repairErr error
-	for _, bare := range bareRows {
+	for remaining > 0 && retried < budget {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		row, err := p.Outbox.FindPendingRowByTransportRequestID(ctx, googleAccountID, bare.MessageID)
-		if errors.Is(err, sqlite.ErrNotFound) {
+		id := state.order[0]
+		state.order[0] = ""
+		state.order = state.order[1:]
+		remaining--
+		bare, ok := state.pending[id]
+		if !ok {
 			continue
 		}
+		curBare, err := p.Legacy.GetMessageByID(bare.MessageID)
+		if err != nil {
+			retried++
+			repairErr = errors.Join(repairErr, err)
+			state.order = append(state.order, id)
+			continue
+		}
+		if curBare == nil {
+			delete(state.pending, id)
+			continue
+		}
+		retried++
+		repairedRow, err := p.repairBareCandidate(ctx, repository, bare)
 		if err != nil {
 			repairErr = errors.Join(repairErr, err)
+			state.order = append(state.order, id)
 			continue
 		}
-		if row.State != sqlite.OutboxConfirmed {
-			continue
-		}
-		targetConvID, ok, err := p.legacyConversationIDForRow(row)
-		if err != nil {
-			repairErr = errors.Join(repairErr, err)
-			continue
-		}
-		if !ok || targetConvID != bare.ConversationID {
-			continue
-		}
-		if row.Kind != sqlite.OutboxKindText && row.Kind != sqlite.OutboxKindMedia {
-			continue
-		}
-		if err := p.projectMessageRow(ctx, repository, row); err != nil {
-			repairErr = errors.Join(repairErr, err)
+		delete(state.pending, id)
+		if repairedRow != nil && cursor != nil {
+			delete(cursor.deferred, repairedRow.OutboxID)
+			cursor.markProcessed(*repairedRow)
 		}
 	}
+	if len(state.order) == 0 {
+		state.order = nil
+	}
 	return repairErr
+}
+
+func (p *Projector) repairBareCandidate(
+	ctx context.Context,
+	repository *sqlite.MessageRepository,
+	bare db.Message,
+) (*sqlite.PendingRow, error) {
+	row, err := p.Outbox.FindPendingRowByTransportRequestID(ctx, googleAccountID, bare.MessageID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if row.State != sqlite.OutboxConfirmed {
+		return nil, nil
+	}
+	targetConvID, ok, err := p.legacyConversationIDForRow(row)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || targetConvID != bare.ConversationID {
+		return nil, nil
+	}
+	if row.Kind != sqlite.OutboxKindText && row.Kind != sqlite.OutboxKindMedia {
+		return nil, nil
+	}
+	if err := p.projectMessageRow(ctx, repository, row); err != nil {
+		return nil, err
+	}
+	return &row, nil
 }
 
 func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projectorCursor) error {
@@ -385,6 +483,25 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 		earliestFailedMS int64
 		hasFailure       bool
 	)
+	// Reconcile any newly scanned updates (for example, Google echo enrichment
+	// updating result_remote_id and updated_at_ms) into cursor.deferred BEFORE
+	// retrying so stale pre-enrichment copies can never replay or revert newer
+	// placeholder timestamps.
+	if len(cursor.deferred) > 0 {
+		for _, row := range rows {
+			existing, inDeferred := cursor.deferred[row.OutboxID]
+			if !inDeferred {
+				continue
+			}
+			if row.State != sqlite.OutboxConfirmed {
+				delete(cursor.deferred, row.OutboxID)
+				continue
+			}
+			if row.UpdatedAtMS >= existing.UpdatedAtMS {
+				cursor.deferred[row.OutboxID] = row
+			}
+		}
+	}
 	// Retry previously deferred unverifiable-target confirmations round-robin
 	// with a per-scan budget, independently of the main scan watermark, so an
 	// unresolved roster or temporarily absent legacy thread never pins later
@@ -408,6 +525,25 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 				delete(cursor.deferred, id)
 				continue
 			}
+			fresh, err := p.Outbox.FindPendingRowByTransportRequestID(ctx, row.AccountID, row.TransportRequestID)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				delete(cursor.deferred, id)
+				continue
+			}
+			if err != nil {
+				retried++
+				batchErr = errors.Join(batchErr, err)
+				cursor.deferredOrder = append(cursor.deferredOrder, id)
+				continue
+			}
+			if fresh.State != sqlite.OutboxConfirmed {
+				delete(cursor.deferred, id)
+				continue
+			}
+			if fresh.UpdatedAtMS >= row.UpdatedAtMS {
+				row = fresh
+				cursor.deferred[id] = fresh
+			}
 			retried++
 			if err := p.projectMessageRow(ctx, repository, row); err != nil {
 				batchErr = errors.Join(batchErr, err)
@@ -415,6 +551,7 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 				continue
 			}
 			delete(cursor.deferred, id)
+			cursor.markProcessed(row)
 		}
 		if len(cursor.deferredOrder) == 0 {
 			cursor.deferredOrder = nil
@@ -425,6 +562,13 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 			maxSeenMS = row.UpdatedAtMS
 		}
 		if cursor.alreadyProcessed(row) {
+			continue
+		}
+		// Any outbox row still pending in cursor.deferred was already refreshed
+		// above; keep it under the bounded round-robin deferred queue rather
+		// than projecting or retrying it a second time in the same scan.
+		if _, inDeferred := cursor.deferred[row.OutboxID]; inDeferred {
+			cursor.markProcessed(row)
 			continue
 		}
 		if row.State != sqlite.OutboxConfirmed {
@@ -656,6 +800,9 @@ func (c *projectorCursor) alreadyProcessed(row sqlite.PendingRow) bool {
 }
 
 func (c *projectorCursor) markProcessed(row sqlite.PendingRow) {
+	if row.UpdatedAtMS < c.updatedAtMS {
+		return
+	}
 	if c.processedRows == nil {
 		c.processedRows = make(map[projectorRowKey]struct{})
 	}

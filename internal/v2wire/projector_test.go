@@ -2154,11 +2154,14 @@ func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRo
 
 	legacy, v2 := openMigratedTestStores(t)
 	nowMS := time.Now().UnixMilli()
-	// Seed 4 adopted Google threads: 3 will be deferred (sharing tied timestamps
-	// at a fixed clock) alongside 1 healthy thread in the middle so we verify:
-	// (1) multi-scan delayed recovery never forgets earlier deferred items,
-	// (2) tied timestamps are never skipped, and
-	// (3) healthy confirmations are published exactly once (never republished).
+	// Seed 5 adopted Google threads: 4 deferred (A, B, C, D) sharing tied
+	// timestamps at a fixed clock alongside 1 healthy thread, using a
+	// deterministic IDSource so queue order is 100% deterministic. This verifies:
+	// (1) exact per-scan budget=2 round-robin rotation across tied timestamps,
+	// (2) a nil-error scan when all budgeted retries succeed while blocked rows
+	//     remain queued,
+	// (3) multi-scan delayed recovery never forgets deferred items, and
+	// (4) every healthy/recovered confirmation publishes exactly once.
 	threads := []struct {
 		legacyID string
 		name     string
@@ -2170,6 +2173,7 @@ func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRo
 		{legacyID: "google-rr-healthy", name: "RRHealthy", phone: "+15550010002", remoteID: "gm-rr-h", healthy: true},
 		{legacyID: "google-rr-b", name: "RRB", phone: "+15550010003", remoteID: "gm-rr-b", healthy: false},
 		{legacyID: "google-rr-c", name: "RRC", phone: "+15550010004", remoteID: "gm-rr-c", healthy: false},
+		{legacyID: "google-rr-d", name: "RRD", phone: "+15550010005", remoteID: "gm-rr-d", healthy: false},
 	}
 	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
 	fixedClock := &projectorTestClock{now: time.UnixMilli(nowMS)}
@@ -2208,8 +2212,13 @@ func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRo
 			RemoteMessageID: th.remoteID, AcceptedAt: fixedClock.Now(), EchoExpected: true,
 		})
 	}
+	seq := 0
+	detIDs := messaging.IDSourceFunc(func() (string, error) {
+		seq++
+		return fmt.Sprintf("rr-id-%04d", seq), nil
+	})
 	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
-	service, err := messaging.NewMessageService(v2, registry, nil, fixedClock, messaging.CryptoIDSource{})
+	service, err := messaging.NewMessageService(v2, registry, nil, fixedClock, detIDs)
 	if err != nil {
 		t.Fatalf("NewMessageService(): %v", err)
 	}
@@ -2217,8 +2226,7 @@ func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRo
 
 	subs := make([]messaging.Submission, 0, len(threads))
 	for _, th := range threads {
-		// Intentionally do NOT advance fixedClock so all 4 confirmations share
-		// the exact same UpdatedAtMS timestamp (testing tied-timestamp pagination).
+		// Do not advance fixedClock so all 5 confirmations share identical UpdatedAtMS.
 		sub, err := SubmitText(context.Background(), deps, TextInput{
 			ConversationID: th.legacyID,
 			Body:           "rr body " + th.legacyID,
@@ -2256,35 +2264,45 @@ func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRo
 		}
 		rows[i] = r
 	}
-	if rows[0].UpdatedAtMS != rows[2].UpdatedAtMS || rows[2].UpdatedAtMS != rows[3].UpdatedAtMS {
-		t.Fatalf("expected tied timestamps across deferred rows, got %d, %d, %d", rows[0].UpdatedAtMS, rows[2].UpdatedAtMS, rows[3].UpdatedAtMS)
+	idA, idB, idC, idD := rows[0].OutboxID, rows[2].OutboxID, rows[3].OutboxID, rows[4].OutboxID
+	if !(idA < idB && idB < idC && idC < idD) {
+		t.Fatalf("expected strictly ascending deterministic outbox IDs, got %q, %q, %q, %q", idA, idB, idC, idD)
+	}
+	if rows[0].UpdatedAtMS != rows[2].UpdatedAtMS || rows[2].UpdatedAtMS != rows[3].UpdatedAtMS || rows[3].UpdatedAtMS != rows[4].UpdatedAtMS {
+		t.Fatalf("expected tied timestamps across deferred rows, got %d, %d, %d, %d",
+			rows[0].UpdatedAtMS, rows[2].UpdatedAtMS, rows[3].UpdatedAtMS, rows[4].UpdatedAtMS)
 	}
 
 	events := &projectorTestEvents{}
 	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop(), Now: fixedClock.Now}
 	cursor := newProjectorCursor(0)
 
-	// Scan 1: healthy row projects once; 3 tied rows defer.
+	// Scan 1: healthy row projects once; A, B, C, D defer in deterministic order.
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
 		t.Fatalf("scan 1 error = %v, want errProjectionTargetUnverifiable", err)
 	}
-	if len(cursor.deferred) != 3 {
-		t.Fatalf("len(cursor.deferred) = %d, want 3", len(cursor.deferred))
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{idA, idB, idC, idD}) {
+		t.Fatalf("scan 1 deferredOrder = %v, want [%s %s %s %s]", cursor.deferredOrder, idA, idB, idC, idD)
 	}
 
-	// Run multiple unsuccessful scans (budget=2 per scan) BEFORE restoring any roster.
-	for scan := 2; scan <= 4; scan++ {
-		if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
-			t.Fatalf("scan %d error = %v, want errProjectionTargetUnverifiable", scan, err)
-		}
-		if len(cursor.deferred) != 3 {
-			t.Fatalf("scan %d len(cursor.deferred) = %d, want 3 retained across scans", scan, len(cursor.deferred))
-		}
+	// Scan 2 (budget=2): retries A and B, rotating queue to [C, D, A, B].
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 2 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{idC, idD, idA, idB}) {
+		t.Fatalf("scan 2 deferredOrder = %v, want [%s %s %s %s]", cursor.deferredOrder, idC, idD, idA, idB)
 	}
 
-	// Restore A (index 0) and C (index 3) after multiple failed scans; round-robin
-	// scans must project both cleanly while leaving healthy published exactly once.
-	for _, idx := range []int{0, 3} {
+	// Scan 3 (budget=2): retries C and D, rotating queue back to [A, B, C, D].
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 3 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{idA, idB, idC, idD}) {
+		t.Fatalf("scan 3 deferredOrder = %v, want [%s %s %s %s]", cursor.deferredOrder, idA, idB, idC, idD)
+	}
+
+	// Restore A (0), B (2), and D (4) while leaving C (3) blocked.
+	for _, idx := range []int{0, 2, 4} {
 		th := threads[idx]
 		if err := legacy.UpsertConversation(&db.Conversation{
 			ConversationID: th.legacyID, Name: th.name,
@@ -2294,34 +2312,423 @@ func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRo
 			t.Fatalf("restore roster(%s): %v", th.legacyID, err)
 		}
 	}
-	for scan := 5; scan <= 6; scan++ {
-		if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
-			t.Fatalf("scan %d error = %v, want errProjectionTargetUnverifiable (B still blocked)", scan, err)
-		}
+
+	// Scan 4 (budget=2, queue [A, B, C, D]): retries ONLY A and B; both succeed,
+	// so the scan returns nil while C and D remain queued (proving budget=2 is enforced).
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("scan 4 error = %v, want nil (budgeted retries A & B both succeeded)", err)
 	}
-	if len(cursor.deferred) != 1 {
-		t.Fatalf("len(cursor.deferred) after A&C recovery = %d, want 1 (only B remaining)", len(cursor.deferred))
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{idC, idD}) {
+		t.Fatalf("scan 4 deferredOrder = %v, want [%s %s]", cursor.deferredOrder, idC, idD)
 	}
-	for _, idx := range []int{0, 1, 3} {
+	if msgD, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(rows[4].TransportRequestID)); err != nil || msgD != nil {
+		t.Fatalf("scan 4 projected D prematurely (bypassed budget=2): (%+v, %v)", msgD, err)
+	}
+
+	// Scan 5 (budget=2, queue [C, D]): retries C (fails) and D (succeeds);
+	// returns errProjectionTargetUnverifiable with only C remaining queued.
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 5 error = %v, want errProjectionTargetUnverifiable (C still blocked)", err)
+	}
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{idC}) || len(cursor.deferred) != 1 {
+		t.Fatalf("scan 5 deferredOrder = %v (len=%d), want [%s]", cursor.deferredOrder, len(cursor.deferred), idC)
+	}
+	for _, idx := range []int{0, 1, 2, 4} {
 		msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(rows[idx].TransportRequestID))
 		if err != nil || msg == nil || msg.ConversationID != threads[idx].legacyID {
 			t.Fatalf("row %d (%s) = (%+v, %v), want projected", idx, threads[idx].legacyID, msg, err)
 		}
 	}
 
-	// Verify exact publication counts: healthy, A, and C each published EXACTLY once,
+	// Verify exact publication counts: healthy, A, B, and D each published EXACTLY once,
 	// never republished across subsequent round-robin scans.
 	pubCounts := map[string]int{}
 	for _, cid := range events.conversationIDs {
 		pubCounts[cid]++
 	}
-	for _, idx := range []int{0, 1, 3} {
+	for _, idx := range []int{0, 1, 2, 4} {
 		if pubCounts[threads[idx].legacyID] != 1 {
 			t.Fatalf("publish count for %q = %d, want exactly 1 (events=%v)", threads[idx].legacyID, pubCounts[threads[idx].legacyID], events.conversationIDs)
 		}
 	}
-	if pubCounts[threads[2].legacyID] != 0 {
-		t.Fatalf("blocked thread %q publish count = %d, want 0", threads[2].legacyID, pubCounts[threads[2].legacyID])
+	if pubCounts[threads[3].legacyID] != 0 {
+		t.Fatalf("blocked thread %q publish count = %d, want 0", threads[3].legacyID, pubCounts[threads[3].legacyID])
+	}
+}
+
+func TestProjectorEchoEnrichmentDuringDeferralProjectsFreshRowOnce(t *testing.T) {
+	prevBudget := projectorMaxDeferredPerScan
+	projectorMaxDeferredPerScan = 2
+	t.Cleanup(func() { projectorMaxDeferredPerScan = prevBudget })
+
+	legacy, v2 := openMigratedTestStores(t)
+	startMS := time.Now().UnixMilli()
+	fixedClock := &projectorTestClock{now: time.UnixMilli(startMS)}
+
+	threads := []struct {
+		legacyID   string
+		name       string
+		phone      string
+		enrichedID string
+	}{
+		{legacyID: "google-enrich-a", name: "EnrichA", phone: "+15550020001", enrichedID: "gm-enriched-a"},
+		{legacyID: "google-enrich-b", name: "EnrichB", phone: "+15550020002", enrichedID: ""},
+		{legacyID: "google-enrich-c", name: "EnrichC", phone: "+15550020003", enrichedID: "gm-enriched-c"},
+	}
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	for _, th := range threads {
+		v2ID := v2keys.DeriveID("conversation", googleAccountID, th.legacyID)
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name,
+			Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, th.name, th.phone),
+			LastMessageTS: startMS, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(%s): %v", th.legacyID, err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: th.legacyID,
+			Kind: sqlite.ConversationKindDirect, Title: th.name,
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: startMS, UpdatedAtMS: startMS,
+		}); err != nil {
+			t.Fatalf("v2.UpsertConversation(%s): %v", th.legacyID, err)
+		}
+		idKey := "id-" + th.legacyID
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: idKey, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: th.phone, RawValue: th.phone, DisplayName: th.name,
+			MetadataJSON: "{}", CreatedAtMS: startMS, UpdatedAtMS: startMS,
+		}); err != nil {
+			t.Fatalf("v2.UpsertIdentity(%s): %v", th.legacyID, err)
+		}
+		if err := v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{{
+			AccountID: googleAccountID, ConversationID: v2ID, IdentityID: idKey,
+			Role: sqlite.ParticipantRoleMember, DisplayName: th.name, IsActive: true,
+		}}); err != nil {
+			t.Fatalf("v2.ReplaceConversationParticipants(%s): %v", th.legacyID, err)
+		}
+	}
+
+	seq := 0
+	detIDs := messaging.IDSourceFunc(func() (string, error) {
+		seq++
+		return fmt.Sprintf("enrich-id-%04d", seq), nil
+	})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service, err := messaging.NewMessageService(v2, registry, nil, fixedClock, detIDs)
+	if err != nil {
+		t.Fatalf("NewMessageService(): %v", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, fixedClock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	rows := make([]sqlite.OutboxItem, len(threads))
+	for i, th := range threads {
+		sub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: th.legacyID,
+			Body:           "enrich body " + th.legacyID,
+			IdempotencyKey: "enrich-key-" + th.legacyID,
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(%s): %v", th.legacyID, err)
+		}
+		queued, err := outbox.FindByID(context.Background(), sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", th.legacyID, err)
+		}
+		// Google text acceptance initially confirms with result_remote_id == transport_request_id.
+		adapter.EnqueueTextResult(bridge.SendResult{
+			RemoteMessageID: queued.TransportRequestID, AcceptedAt: fixedClock.Now(), EchoExpected: true,
+		})
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(%s): %v", th.legacyID, err)
+		}
+		confirmed, err := outbox.FindByID(context.Background(), sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID confirmed(%s): %v", th.legacyID, err)
+		}
+		rows[i] = confirmed
+	}
+	// Clear rosters on all 3 threads so [A, B, C] defer on scan 1.
+	for _, th := range threads {
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name, Participants: `[]`,
+			LastMessageTS: startMS + 100, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("clear roster(%s): %v", th.legacyID, err)
+		}
+	}
+
+	events := &projectorTestEvents{}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop(), Now: fixedClock.Now}
+	cursor := newProjectorCursor(0)
+
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 1 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{rows[0].OutboxID, rows[1].OutboxID, rows[2].OutboxID}) {
+		t.Fatalf("scan 1 deferredOrder = %v, want [A B C]", cursor.deferredOrder)
+	}
+
+	// Advance clock by 5s and enrich BOTH A (in-budget on scan 2) and C (out-of-budget on scan 2).
+	enrichedTS := startMS + 5_000
+	fixedClock.now = time.UnixMilli(enrichedTS)
+	for _, idx := range []int{0, 2} {
+		outcome, err := outbox.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+			AccountID:          googleAccountID,
+			TransportRequestID: rows[idx].TransportRequestID,
+			ResultRemoteID:     threads[idx].enrichedID,
+		})
+		if err != nil || outcome != sqlite.ReconcileOutcomeReconciled {
+			t.Fatalf("ReconcileConfirm(%s) = (%q, %v), want reconciled", threads[idx].legacyID, outcome, err)
+		}
+		// Restore rosters for A and C while keeping B blocked.
+		th := threads[idx]
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name,
+			Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, th.name, th.phone),
+			LastMessageTS: enrichedTS, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("restore roster(%s): %v", th.legacyID, err)
+		}
+	}
+
+	// Scan 2 (budget=2, queue [A, B, C]):
+	// - A is in-budget and enriched: must project ONCE with enrichedTS (never twice in the same scan).
+	// - B is in-budget and still blocked.
+	// - C is out-of-budget and enriched: must refresh in cursor.deferred without bypassing budget.
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 2 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{rows[2].OutboxID, rows[1].OutboxID}) {
+		t.Fatalf("scan 2 deferredOrder = %v, want [C B]", cursor.deferredOrder)
+	}
+	if msgC, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(rows[2].TransportRequestID)); err != nil || msgC != nil {
+		t.Fatalf("scan 2 projected out-of-budget C prematurely: (%+v, %v)", msgC, err)
+	}
+
+	// Scan 3 (budget=2, queue [C, B]): C projects with enrichedTS; B remains blocked.
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 3 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if !reflect.DeepEqual(cursor.deferredOrder, []string{rows[1].OutboxID}) {
+		t.Fatalf("scan 3 deferredOrder = %v, want [B]", cursor.deferredOrder)
+	}
+
+	// Scan 4: verify neither A nor C replays, reverts timestamp, or republishes.
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("scan 4 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+
+	pubCounts := map[string]int{}
+	for _, cid := range events.conversationIDs {
+		pubCounts[cid]++
+	}
+	for _, idx := range []int{0, 2} {
+		phID := db.GoogleV2PlaceholderID(rows[idx].TransportRequestID)
+		msg, err := legacy.GetMessageByID(phID)
+		if err != nil || msg == nil {
+			t.Fatalf("placeholder %q = (%+v, %v), want present", phID, msg, err)
+		}
+		if msg.TimestampMS != enrichedTS {
+			t.Fatalf("%s placeholder TimestampMS = %d, want enriched %d (stale copy reverted it)", threads[idx].legacyID, msg.TimestampMS, enrichedTS)
+		}
+		if pubCounts[threads[idx].legacyID] != 1 {
+			t.Fatalf("publish count for %q = %d, want exactly 1 (events=%v)", threads[idx].legacyID, pubCounts[threads[idx].legacyID], events.conversationIDs)
+		}
+	}
+}
+
+func TestProjectorStartupRepairRetainsOnlyUnresolvedCandidatesAndBoundsRetries(t *testing.T) {
+	prevBudget := projectorMaxDeferredPerScan
+	projectorMaxDeferredPerScan = 2
+	t.Cleanup(func() { projectorMaxDeferredPerScan = prevBudget })
+
+	legacy, v2 := openMigratedTestStores(t)
+	now := time.Now()
+	oldTime := now.Add(-48 * time.Hour)
+	oldMS := oldTime.UnixMilli()
+	oldClock := &projectorTestClock{now: oldTime}
+
+	// Seed 2 unrelated historical OUTGOING_SENT rows that have no V2 outbox entries.
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: "google-hist-conv", Name: "Historical",
+		Participants:  `[{"name":"Hist","number":"+15550039999"}]`,
+		LastMessageTS: oldMS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(hist): %v", err)
+	}
+	for _, histID := range []string{"hist-outgoing-1", "hist-outgoing-2"} {
+		if err := legacy.UpsertMessage(&db.Message{
+			MessageID: histID, ConversationID: "google-hist-conv",
+			Body: "historical sms", TimestampMS: oldMS - 10_000,
+			IsFromMe: true, Status: "OUTGOING_SENT", SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(%s): %v", histID, err)
+		}
+	}
+
+	// Seed 3 48h-old V2 bare placeholders (beyond the 24h projectorReplayWindow).
+	threads := []struct {
+		legacyID string
+		name     string
+		phone    string
+		remoteID string
+	}{
+		{legacyID: "google-sr-1", name: "SR1", phone: "+15550030001", remoteID: "gm-sr-1"},
+		{legacyID: "google-sr-2", name: "SR2", phone: "+15550030002", remoteID: "gm-sr-2"},
+		{legacyID: "google-sr-3", name: "SR3", phone: "+15550030003", remoteID: "gm-sr-3"},
+	}
+	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	for _, th := range threads {
+		v2ID := v2keys.DeriveID("conversation", googleAccountID, th.legacyID)
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name,
+			Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, th.name, th.phone),
+			LastMessageTS: oldMS, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(%s): %v", th.legacyID, err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: th.legacyID,
+			Kind: sqlite.ConversationKindDirect, Title: th.name,
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: oldMS, UpdatedAtMS: oldMS,
+		}); err != nil {
+			t.Fatalf("v2.UpsertConversation(%s): %v", th.legacyID, err)
+		}
+		idKey := "id-" + th.legacyID
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: idKey, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: th.phone, RawValue: th.phone, DisplayName: th.name,
+			MetadataJSON: "{}", CreatedAtMS: oldMS, UpdatedAtMS: oldMS,
+		}); err != nil {
+			t.Fatalf("v2.UpsertIdentity(%s): %v", th.legacyID, err)
+		}
+		if err := v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{{
+			AccountID: googleAccountID, ConversationID: v2ID, IdentityID: idKey,
+			Role: sqlite.ParticipantRoleMember, DisplayName: th.name, IsActive: true,
+		}}); err != nil {
+			t.Fatalf("v2.ReplaceConversationParticipants(%s): %v", th.legacyID, err)
+		}
+		adapter.EnqueueTextResult(bridge.SendResult{
+			RemoteMessageID: th.remoteID, AcceptedAt: oldTime, EchoExpected: true,
+		})
+	}
+	seq := 0
+	detIDs := messaging.IDSourceFunc(func() (string, error) {
+		seq++
+		return fmt.Sprintf("sr-id-%04d", seq), nil
+	})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service, err := messaging.NewMessageService(v2, registry, nil, oldClock, detIDs)
+	if err != nil {
+		t.Fatalf("NewMessageService(): %v", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, oldClock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	reqIDs := make([]string, len(threads))
+	for i, th := range threads {
+		sub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: th.legacyID,
+			Body:           "startup repair " + th.legacyID,
+			IdempotencyKey: "sr-key-" + th.legacyID,
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(%s): %v", th.legacyID, err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(%s): %v", th.legacyID, err)
+		}
+		item, err := outbox.FindByID(context.Background(), sub.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", th.legacyID, err)
+		}
+		reqIDs[i] = item.TransportRequestID
+		// Seed pre-upgrade bare placeholder at 48h ago and clear roster to force deferral.
+		if err := legacy.UpsertMessage(&db.Message{
+			MessageID: item.TransportRequestID, ConversationID: th.legacyID,
+			Body: "startup repair " + th.legacyID, TimestampMS: oldMS + int64(i),
+			IsFromMe: true, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed bare(%s): %v", th.legacyID, err)
+		}
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name, Participants: `[]`,
+			LastMessageTS: oldMS + 100, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("clear roster(%s): %v", th.legacyID, err)
+		}
+	}
+
+	listScans := 0
+	onStartupRepairListScan = func() { listScans++ }
+	t.Cleanup(func() { onStartupRepairListScan = nil })
+
+	nowClock := &projectorTestClock{now: now}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: nowClock.Now}
+	state := newStartupRepairState()
+	cursor := newProjectorCursor(now.Add(-projectorReplayWindow).UnixMilli())
+
+	// Initial startup scan: scans legacy history ONCE, discards unrelated historical rows,
+	// and retains ONLY the 3 unresolved V2 bare placeholders.
+	if err := projector.stepStartupRepair(context.Background(), &state, &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("initial stepStartupRepair error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if listScans != 1 {
+		t.Fatalf("listScans after initial scan = %d, want 1", listScans)
+	}
+	if !reflect.DeepEqual(state.order, reqIDs) || len(state.pending) != 3 {
+		t.Fatalf("retained startup candidates = %v (len=%d), want %v (must drop unrelated historical rows)", state.order, len(state.pending), reqIDs)
+	}
+
+	// Retry scan 2 (budget=2): rotates [1, 2, 3] -> [3, 1, 2] WITHOUT rescanning legacy history.
+	if err := projector.stepStartupRepair(context.Background(), &state, &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+		t.Fatalf("retry scan 2 error = %v, want errProjectionTargetUnverifiable", err)
+	}
+	if listScans != 1 {
+		t.Fatalf("listScans after retry scan 2 = %d, want 1 (must not rescan legacy history)", listScans)
+	}
+	if !reflect.DeepEqual(state.order, []string{reqIDs[2], reqIDs[0], reqIDs[1]}) {
+		t.Fatalf("retry scan 2 order = %v, want [%s %s %s]", state.order, reqIDs[2], reqIDs[0], reqIDs[1])
+	}
+
+	// Restore rosters for SR1 (0) and SR3 (2) while keeping SR2 (1) blocked; both are >48h old.
+	for _, idx := range []int{0, 2} {
+		th := threads[idx]
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name,
+			Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, th.name, th.phone),
+			LastMessageTS: now.UnixMilli(), SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("restore roster(%s): %v", th.legacyID, err)
+		}
+	}
+
+	// Retry scan 3 (budget=2, order [3, 1, 2]): repairs SR3 and SR1 cleanly (returns nil while SR2 remains queued).
+	if err := projector.stepStartupRepair(context.Background(), &state, &cursor); err != nil {
+		t.Fatalf("retry scan 3 error = %v, want nil (budgeted SR3 & SR1 both repaired)", err)
+	}
+	if listScans != 1 {
+		t.Fatalf("listScans after retry scan 3 = %d, want 1", listScans)
+	}
+	if !reflect.DeepEqual(state.order, []string{reqIDs[1]}) || len(state.pending) != 1 {
+		t.Fatalf("retry scan 3 remaining = %v (len=%d), want [%s]", state.order, len(state.pending), reqIDs[1])
+	}
+	for _, idx := range []int{0, 2} {
+		if bare, err := legacy.GetMessageByID(reqIDs[idx]); err != nil || bare != nil {
+			t.Fatalf("48h bare row %s still present after startup repair: (%+v, %v)", reqIDs[idx], bare, err)
+		}
+		if upgraded, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(reqIDs[idx])); err != nil || upgraded == nil {
+			t.Fatalf("48h upgraded placeholder %s missing after startup repair: (%+v, %v)", reqIDs[idx], upgraded, err)
+		}
 	}
 }
 
