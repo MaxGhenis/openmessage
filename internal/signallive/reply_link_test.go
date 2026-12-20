@@ -3,6 +3,7 @@ package signallive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -499,21 +500,46 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatal("reply not stored")
 	}
 
-	// The fallback outgoing message must remain editable via its "<ts>:<hash>" SourceID.
+	// The fallback outgoing message must remain editable via its "<ts>:<hash>" SourceID
+	// (both through legacy EditMessage and through v2 SendEditRequest), while
+	// attempting to edit the previous account's retained numeric row must be rejected.
 	origNow := now
 	defer func() { now = origNow }()
 	now = func() time.Time { return time.UnixMilli(chainStart + 60_000) }
 	b.account = chainMe
 	b.connected = true
+	var capturedEditTS int64
 	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if ts, ok := params["editTimestamp"].(int64); ok {
+			capturedEditTS = ts
+		}
 		return json.RawMessage(`{"timestamp":1700000060000,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
 	})
+	if _, err := b.EditMessage(thread, numericID, "hijack previous account"); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("EditMessage on previous account row = %v, want ErrEditNotEditable", err)
+	}
+	if prevAfter, err := b.store.GetMessageByID(numericID); err != nil || prevAfter == nil || prevAfter.Body != "previous account edited body" {
+		t.Fatalf("previous account row after rejected edit = %+v, %v", prevAfter, err)
+	}
+	if capturedEditTS != 0 {
+		t.Fatalf("rejected cross-account edit dispatched RPC editTimestamp=%d", capturedEditTS)
+	}
+
 	updated, err := b.EditMessage(thread, currentMsg.MessageID, "current account edited")
 	if err != nil {
 		t.Fatalf("EditMessage on fallback outgoing message = %v, want nil", err)
 	}
-	if updated.Body != "current account edited" || !updated.Edited {
-		t.Fatalf("updated fallback message = %+v", updated)
+	if updated.Body != "current account edited" || !updated.Edited || capturedEditTS != chainStart {
+		t.Fatalf("updated fallback message = %+v, capturedEditTS=%d", updated, capturedEditTS)
+	}
+
+	// Migrated v2 path forwards the composite SourceID directly to SendEditRequest.
+	capturedEditTS = 0
+	if _, err := b.SendEditRequest(thread, currentMsg.SourceID, "edited via v2", ReplyTarget{}); err != nil {
+		t.Fatalf("SendEditRequest(fallback SourceID=%q) = %v, want nil", currentMsg.SourceID, err)
+	}
+	if capturedEditTS != chainStart {
+		t.Fatalf("v2 SendEditRequest editTimestamp = %d, want %d", capturedEditTS, chainStart)
 	}
 }
 
@@ -575,5 +601,35 @@ func TestSignalMissingEditPlaceholderDropsDeletedReplyTarget(t *testing.T) {
 	}
 	if msgs[0].ReplyToID != "" {
 		t.Fatalf("placeholder persisted deleted ReplyToID = %q, want empty", msgs[0].ReplyToID)
+	}
+}
+
+// Replaying an exact outgoing sync transcript after its quoted target arrives
+// must repair an initially empty ReplyToID (unlike heuristic text matches).
+func TestSignalExactOutgoingSyncReplayRepairsEmptyReplyLink(t *testing.T) {
+	const (
+		thread = "signal:" + chainTaylor
+		m      = int64(60_000)
+	)
+	b := openChainBridge(t, t.TempDir())
+	// Reply arrives before quoted target -> initially unlinked.
+	chainStep{at: m, body: "my reply", mine: true, quote: quoteOf(0, chainTaylor)}.receive(b)
+	replyID := "signal:1700000060000"
+	before, err := b.store.GetMessageByID(replyID)
+	if err != nil || before == nil || before.ReplyToID != "" {
+		t.Fatalf("initial reply = %+v, %v; want empty ReplyToID", before, err)
+	}
+
+	// Quoted target arrives, then the exact outgoing sync replays.
+	chainStep{body: "theirs"}.receive(b)
+	chainStep{at: m, body: "my reply", mine: true, quote: quoteOf(0, chainTaylor)}.receive(b)
+
+	after, err := b.store.GetMessageByID(replyID)
+	if err != nil || after == nil {
+		t.Fatalf("replayed reply = %+v, %v", after, err)
+	}
+	quoted, err := b.store.GetMessageByID(after.ReplyToID)
+	if err != nil || quoted == nil || quoted.Body != "theirs" {
+		t.Fatalf("replayed reply ReplyToID = %q (%+v), want \"theirs\"", after.ReplyToID, quoted)
 	}
 }

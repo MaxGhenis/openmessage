@@ -8988,7 +8988,14 @@ html[data-theme="light"] .theme-icon-moon {
       const sourceID = String(message.source_id || message.SourceID || '').trim();
       const msgTS = msgID.startsWith('signal:') ? msgID.slice('signal:'.length) : msgID;
       const isSignalTimestamp = value => /^[1-9]\d*$/.test(value);
-      if (!isSignalTimestamp(msgTS) && !isSignalTimestamp(sourceID)) {
+      const isSignalFallbackSource = value => {
+        const sep = value.indexOf(':');
+        if (sep <= 0) return false;
+        const tsPart = value.slice(0, sep);
+        const hashPart = value.slice(sep + 1);
+        return isSignalTimestamp(tsPart) && /^[0-9a-f]{40}$/.test(hashPart) && (!msgID.startsWith('signal:') || msgTS === hashPart);
+      };
+      if (!isSignalTimestamp(msgTS) && !isSignalTimestamp(sourceID) && !isSignalFallbackSource(sourceID)) {
         return false;
       }
     }

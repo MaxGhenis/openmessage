@@ -16301,3 +16301,46 @@ test('the viewer says why a video could not be converted', async ({ page }) => {
     await expect(viewer).toHaveCount(0);
   }
 });
+
+test('allows editing Signal collision-fallback messages while excluding local and received-only rows', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Marcus Johnson');
+  const conversationID = await conversationIDNamed(page, 'Taylor Price');
+  const now = Date.now();
+  const hashA = '0123456789abcdef0123456789abcdef01234567';
+  const hashB = 'fedcba9876543210fedcba9876543210fedcba98';
+  const messages = [
+    {
+      ...syntheticOutgoingMessage({
+        id: `signal:${hashA}`, conversationID, timestampMS: now - 4000, status: 'sent', body: 'legacy fallback', platform: 'signal',
+      }),
+      source_id: `${now - 4000}:${hashA}`,
+    },
+    {
+      ...syntheticOutgoingMessage({
+        id: 'msg_v2_signal_fallback', conversationID, timestampMS: now - 3000, status: 'sent', body: 'v2 fallback', platform: 'signal',
+      }),
+      source_id: `${now - 3000}:${hashB}`,
+    },
+    {
+      ...syntheticOutgoingMessage({
+        id: `signal:${hashB}`, conversationID, timestampMS: now - 2000, status: 'sent', body: 'mismatched hash', platform: 'signal',
+      }),
+      source_id: `${now - 2000}:${hashA}`,
+    },
+    {
+      ...syntheticOutgoingMessage({
+        id: `signal:local:${hashA}`, conversationID, timestampMS: now - 1000, status: 'sent', body: 'received only', platform: 'signal',
+      }),
+      source_id: `received:local:${hashA}`,
+    },
+  ];
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
+  await openConversation(page, 'Taylor Price');
+
+  const row = id => page.locator(`#messages-area .msg.sent[data-msg-id="${id}"]`);
+  await expect(row(`signal:${hashA}`).locator('.action-edit')).toHaveCount(1);
+  await expect(row('msg_v2_signal_fallback').locator('.action-edit')).toHaveCount(1);
+  await expect(row(`signal:${hashB}`).locator('.action-edit')).toHaveCount(0);
+  await expect(row(`signal:local:${hashA}`).locator('.action-edit')).toHaveCount(0);
+});

@@ -1263,7 +1263,7 @@ func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string,
 	if newBody == "" {
 		return 0, errors.New("signal message body is required")
 	}
-	targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(targetRemoteID), "signal:"))
+	targetTS, ok := signalEditableTimestamp(targetRemoteID)
 	if !ok {
 		return 0, ErrEditNotEditable
 	}
@@ -1316,6 +1316,9 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		NotEditableErr:        ErrEditNotEditable,
 		WindowExpiredErr:      ErrEditWindowExpired,
 		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			if !b.signalMessageOwnedByAccount(target, b.account) {
+				return "", false
+			}
 			targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
 			if !ok {
 				targetTS, ok = signalTimestampID(target.SourceID)
@@ -1325,7 +1328,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 				// and SourceID="<ts>:<hash>" to satisfy idx_messages_source
 				// uniqueness while keeping the send timestamp editable.
 				if rawTS, suffix, hasSep := strings.Cut(strings.TrimSpace(target.SourceID), ":"); hasSep &&
-					suffix != "" && suffix == strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:") {
+					isLowerHexSHA1(suffix) && suffix == strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:") {
 					targetTS, ok = signalTimestampID(rawTS)
 				}
 			}
@@ -3094,7 +3097,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
 	}
 
-	existingMsg := b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
+	existingMsg, exactMatch := b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
 	sourceID := strings.TrimPrefix(messageID, "signal:")
 	if existingMsg == nil && timestamp > 0 {
@@ -3115,8 +3118,16 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		if existingMsg.TimestampMS > 0 {
 			messageTimestamp = existingMsg.TimestampMS
 		}
-		// The match can be a guess by text, so the quote may be another send's.
-		replyToID = existingMsg.ReplyToID
+		if exactMatch {
+			// Deterministic matches keep any existing link, and can repair an
+			// initially empty link once the quoted target has arrived.
+			if strings.TrimSpace(existingMsg.ReplyToID) != "" {
+				replyToID = existingMsg.ReplyToID
+			}
+		} else {
+			// The match can be a guess by text, so the quote may be another send's.
+			replyToID = existingMsg.ReplyToID
+		}
 	}
 	if replyToID == messageID {
 		replyToID = ""
@@ -3175,7 +3186,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	}
 	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil)
+		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil || exactMatch)
 	}
 	if err := b.store.UpsertSignalMessage(msg); err != nil {
 		return err
@@ -4230,6 +4241,32 @@ func signalMissingEditSourceID(conversationID, sender string, timestamp int64) s
 	return signalMissingEditSourcePrefix + hex.EncodeToString(sum[:])
 }
 
+func isLowerHexSHA1(s string) bool {
+	if len(s) != sha1.Size*2 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// signalEditableTimestamp parses a numeric Signal send timestamp or a validated
+// "<ts>:<40-lowercase-hex>" collision-fallback source ID (used by both legacy
+// and migrated v2 edit requests).
+func signalEditableTimestamp(raw string) (int64, bool) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "signal:")
+	if ts, ok := signalTimestampID(trimmed); ok {
+		return ts, true
+	}
+	if rawTS, suffix, hasSep := strings.Cut(trimmed, ":"); hasSep && isLowerHexSHA1(suffix) {
+		return signalTimestampID(rawTS)
+	}
+	return 0, false
+}
+
 func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool {
 	if m == nil {
 		return false
@@ -4246,12 +4283,13 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if b == nil {
 		return nil
 	}
-	return b.matchLocalOutgoingMessageForAccount(conversationID, body, b.account, timestamp)
+	msg, _ := b.matchLocalOutgoingMessageForAccount(conversationID, body, b.account, timestamp)
+	return msg
 }
 
-func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, account string, timestamp int64) *db.Message {
+func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, account string, timestamp int64) (*db.Message, bool) {
 	if b == nil || b.store == nil {
-		return nil
+		return nil, false
 	}
 	// Exact identity first: web-sent media rows persist the transport timestamp
 	// as their MessageID ("signal:<ts>"), and a SentMessage sync transcript
@@ -4264,23 +4302,23 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
 		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
 		b.signalMessageOwnedByAccount(exact, account) {
-		return exact
+		return exact, true
 	}
 	if normAccount := normalizeSignalAddress(account); normAccount != "" && timestamp > 0 {
 		fallbackID := "signal:" + signalIncomingSourceID(conversationID, normAccount, timestamp, "")
 		if exact, err := b.store.GetMessageByID(fallbackID); err == nil && exact != nil &&
 			exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
 			b.signalMessageOwnedByAccount(exact, account) {
-			return exact
+			return exact, true
 		}
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return nil
+		return nil, false
 	}
 	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var nearestDriftMS int64 = -1
 	bodyMismatchSample := ""
@@ -4311,7 +4349,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			}
 			continue
 		}
-		return msg
+		return msg, false
 	}
 	if nearestDriftMS > 0 || bodyMismatchSample != "" {
 		b.logger.Warn().
@@ -4322,7 +4360,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			Str("local_body_preview", truncateForLog(bodyMismatchSample, 80)).
 			Msg("Signal outgoing dedup missed — may produce duplicate media/text row")
 	}
-	return nil
+	return nil, false
 }
 
 func truncateForLog(s string, n int) string {
