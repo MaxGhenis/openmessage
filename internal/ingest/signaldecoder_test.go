@@ -875,14 +875,41 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}); err != nil {
 		t.Fatalf("ImportMessage(b-senderless-numeric): %v", err)
 	}
-	beforeOrphanCount := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
+	beforeWrongOwnerOrphans := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
 	wrongOwnerReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006950,"dataMessage":{"timestamp":1700000006950,"reaction":{"emoji":"😮","target":{"timestamp":1700000006900,"authorNumber":"+15559990000"}}}}}`)
 	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, wrongOwnerReact)); err != nil {
 		t.Fatalf("AppendIngress(wrongOwnerReact): %v", err)
 	}
 	waitSignalCondition(t, "Signal non-current E.164 reaction orphaned instead of hitting B senderless row", func() bool {
-		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == beforeOrphanCount+1
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == beforeWrongOwnerOrphans+1
 	})
+	assertNoActiveReactions(t, harness.reactions, "b-senderless-numeric")
+
+	// Account-switch BEFORE any outgoing transcript from the new account:
+	// mark +15559990000 IsSelf=true, then deliver a live peer reaction captured
+	// under +15551230000 targeting +15559990000 at a senderless outgoing row.
+	// The live frame's captured account must immediately demote +15559990000
+	// and orphan the reaction instead of hitting the senderless row.
+	if oldIdent, gErr := harness.store.GetIdentity(displacedIdentityID); gErr == nil {
+		oldIdent.IsSelf = true
+		if uErr := harness.store.UpsertIdentity(oldIdent); uErr != nil {
+			t.Fatalf("UpsertIdentity(re-mark old self): %v", uErr)
+		}
+	} else {
+		t.Fatalf("GetIdentity(displacedIdentityID): %v", gErr)
+	}
+	beforeSwitchOrphans := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
+	switchPeerReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006960,"dataMessage":{"timestamp":1700000006960,"reaction":{"emoji":"😢","target":{"timestamp":1700000006900,"authorNumber":"+15559990000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, switchPeerReact)); err != nil {
+		t.Fatalf("AppendIngress(switchPeerReact): %v", err)
+	}
+	waitSignalCondition(t, "Signal pre-sync peer reaction demotes previous account and orphans", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == beforeSwitchOrphans+1
+	})
+	assertNoActiveReactions(t, harness.reactions, "b-senderless-numeric")
+	if oldAfter, gErr := harness.store.GetIdentity(displacedIdentityID); gErr != nil || oldAfter.IsSelf {
+		t.Fatalf("previous Signal account remained IsSelf=true after live frame on new account: %+v, %v", oldAfter, gErr)
+	}
 
 	// A displaced previous-account local:<hash> row must never be overwritten
 	// by the current account's replay at the same timestamp.
@@ -1046,12 +1073,13 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	// Inbound reaction before fallback exists must orphan rather than attach to
 	// either the conflicting ACI numeric row or the senderless local alias.
+	beforeSenderlessOrphans := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
 	senderlessReact := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000009100,"dataMessage":{"timestamp":1700000009100,"reaction":{"emoji":"😮","target":{"timestamp":1700000009000,"authorNumber":"+15559990000"}}}}}`)
 	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, senderlessReact)); err != nil {
 		t.Fatalf("AppendIngress(senderless collision reaction): %v", err)
 	}
 	waitSignalCondition(t, "Signal inbound reaction orphans instead of hitting senderless local alias", func() bool {
-		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == 1
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == beforeSenderlessOrphans+1
 	})
 	assertNoActiveReactions(t, harness.reactions, "migrated-old-aci-numeric-2")
 	assertNoActiveReactions(t, harness.reactions, "migrated-senderless-local")
@@ -1208,6 +1236,14 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if err != nil || firstAfter.Body != "first account fresh sync" {
 		t.Fatalf("first fresh Signal sync row was overwritten: %+v, %v", firstAfter, err)
 	}
+	// Switching from +15551230000 (with verified ACI alias 88888888-...) to
+	// +15552220000 must have demoted BOTH +15551230000 and its ACI alias.
+	if demotedPhone, gErr := harness.store.GetIdentity(resolvedSelfIdentityID); gErr != nil || demotedPhone.IsSelf {
+		t.Fatalf("+15551230000 remained IsSelf=true after switching to +15552220000: %+v, %v", demotedPhone, gErr)
+	}
+	if demotedACI, gErr := harness.store.GetIdentity(selfACIID); gErr != nil || demotedACI.IsSelf {
+		t.Fatalf("verified ACI alias remained IsSelf=true after switching to +15552220000: %+v, %v", demotedACI, gErr)
+	}
 
 	// Mismatched-author composite fallback (hashed under +15551230000 but owned
 	// by oldMe +15559990000) must NOT be selected ahead of +15551230000's
@@ -1252,6 +1288,15 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000015000")
 		return err == nil && msg.Body == "legit me replay"
 	})
+	// Reconnecting back to +15551230000 (phone -> +15552220000 -> phone) must
+	// restore IsSelf=true on BOTH +15551230000 AND its verified ACI alias
+	// (88888888-...) so historical ACI-owned messages remain editable.
+	if restoredPhone, gErr := harness.store.GetIdentity(resolvedSelfIdentityID); gErr != nil || !restoredPhone.IsSelf {
+		t.Fatalf("reconnecting to +15551230000 did not restore phone IsSelf=true: %+v, %v", restoredPhone, gErr)
+	}
+	if restoredACI, gErr := harness.store.GetIdentity(selfACIID); gErr != nil || !restoredACI.IsSelf {
+		t.Fatalf("reconnecting to +15551230000 did not restore verified ACI alias IsSelf=true: %+v, %v", restoredACI, gErr)
+	}
 	if mmAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, mmFallbackID); err != nil || mmAfter.Body != "mismatched oldMe fallback" {
 		t.Fatalf("mismatched composite row was overwritten by replay: %+v, %v", mmAfter, err)
 	}

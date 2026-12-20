@@ -1839,7 +1839,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		}
 	})
 
-	t.Run("reaction_rejects_cross_conversation_reassignment", func(t *testing.T) {
+	t.Run("reaction_rejects_cross_conversation_and_same_conversation_owner_reassignment", func(t *testing.T) {
 		if err := store.UpsertMessage(&Message{
 			MessageID: "signal:24600", ConversationID: "signal:+convY", SenderNumber: "+1",
 			Body: "conv Y row", TimestampMS: 24_600, SourcePlatform: "signal", SourceID: "24600",
@@ -1855,30 +1855,58 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if gotY, err := store.GetMessageByID("signal:24600"); err != nil || gotY == nil || gotY.Reactions != "" {
 			t.Fatalf("cross-conversation reaction mutated conv Y row: %+v, %v", gotY, err)
 		}
-	})
-
-	t.Run("desktop_arrival_reconciles_parked_redirect_and_respects_newer_record", func(t *testing.T) {
+		// Same-conversation ownership reassignment: row was replaced by B
+		// (+15552220000) before the transaction targeting A (+15551110000).
 		if err := store.UpsertMessage(&Message{
-			MessageID: "signal:park-x-24700", ConversationID: "signal:+1", SenderNumber: "+1",
-			Body: "nearby X", TimestampMS: 24_700, SourcePlatform: "signal", SourceID: "park-x-24700",
+			MessageID: "signal:24650", ConversationID: "signal:+convX", SenderNumber: "+15552220000",
+			Body: "account B numeric row", TimestampMS: 24_650, IsFromMe: true, SourcePlatform: "signal", SourceID: "24650",
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// 1) Guessed reaction for missing T=24750 parks on X.
+		if changed, err := store.UpdateSignalMessageReactionsAndRedirectForTarget(
+			"signal:24650", true, "+15551110000", 150, "signal:+convX", 24_650, "+15551110000", "+23", "👍", false, true, true,
+			func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+23"]}]`, true, nil }, nil,
+		); err != nil || changed {
+			t.Fatalf("same-conversation owner mismatch update = (%v, %v), want (false, nil)", changed, err)
+		}
+		if gotB, err := store.GetMessageByID("signal:24650"); err != nil || gotB == nil || gotB.Reactions != "" {
+			t.Fatalf("same-conversation owner mismatch mutated B row: %+v, %v", gotB, err)
+		}
+		var bogusRows int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_nearby_reaction_targets WHERE message_id = 'signal:24650'`).Scan(&bogusRows); err != nil || bogusRows != 0 {
+			t.Fatalf("same-conversation owner mismatch wrote redirect row: count=%d err=%v", bogusRows, err)
+		}
+	})
+
+	t.Run("desktop_arrival_reconciles_parked_redirect_and_respects_newer_record", func(t *testing.T) {
+		// Seed X with an independent exact reaction ❤️ from +24 before a guessed
+		// reaction 👍 for missing T=24750 parks on X.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:park-x-24700", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "nearby X", TimestampMS: 24_700, SourcePlatform: "signal", SourceID: "park-x-24700",
+			Reactions: `[{"emoji":"❤️","count":1,"actors":["+24"]}]`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// 1) Guessed reaction 👍 for missing T=24750 parks on X (overwriting X's ❤️).
 		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
 			"signal:park-x-24700", 100, "signal:+1", 24_750, "+1", "+24", "👍", true, false, false,
 			func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+24"]}]`, true, nil }, nil,
 		); err != nil {
 			t.Fatal(err)
 		}
-		// 2) Desktop imports actual T=24750 with 👍 at 200 -> must retarget redirect to T.
+		// 2) Desktop imports actual T=24750 with 👍 at 200 -> must retarget redirect
+		// to T AND clear the moved guessed reaction from X while restoring X's ❤️!
 		if _, err := store.UpsertSignalDesktopMessage(&Message{
 			MessageID: "signal:actual-t-24750", ConversationID: "signal:+1", SenderNumber: "+1",
 			Body: "actual T", TimestampMS: 24_750, SourcePlatform: "signal", SourceID: "actual-t-24750",
 		}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍","count":1,"actors":["+24"]}]`, 200, 0); err != nil {
 			t.Fatal(err)
 		}
-		// 3) Live removal of 👍 on T=24750 at 300 must remove from T (not stay stuck on X).
+		if gotX, err := store.GetMessageByID("signal:park-x-24700"); err != nil || gotX == nil || !strings.Contains(gotX.Reactions, "❤️") || strings.Contains(gotX.Reactions, "👍") {
+			t.Fatalf("moving parked guessed reaction did not clear 👍 / restore ❤️ on X: %+v, %v", gotX, err)
+		}
+		// 3) Live removal of 👍 on T=24750 at 300 must remove from T (leaving X's ❤️ intact).
 		if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
 			"signal:+1", 24_750, "+1", "+24", 300,
 			func(stored, prevEmoji string) (string, bool, bool, error) { return "", true, true, nil },
@@ -1888,7 +1916,64 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if gotT, err := store.GetMessageByID("signal:actual-t-24750"); err != nil || gotT == nil || gotT.Reactions != "" {
 			t.Fatalf("reaction remained visible on Desktop-imported T after removal: %+v, %v", gotT, err)
 		}
-		// 4) Older Desktop baseline at 900 must not overwrite a newer record at 950.
+		// 4) Two group authors A and B at same T=24780: B's Desktop import must
+		// NOT steal or retire A's exact reaction record.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:grp-author-a-24780", ConversationID: "signal-group:g-same-t", SenderNumber: "+15550000011",
+			Body: "A at T", TimestampMS: 24_780, SourcePlatform: "signal", SourceID: "grp-author-a-24780",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:grp-author-a-24780", 100, "signal-group:g-same-t", 24_780, "+15550000011", "+15550000033", "🔥", false, true, true,
+			func(string) (string, bool, error) {
+				return `[{"emoji":"🔥","count":1,"actors":["+15550000033"]}]`, true, nil
+			}, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:grp-author-b-24780", ConversationID: "signal-group:g-same-t", SenderNumber: "+15550000022",
+			Body: "B at T", TimestampMS: 24_780, SourcePlatform: "signal", SourceID: "grp-author-b-24780",
+		}, "+15550000022", nil, true, "", "", "", "", `[{"emoji":"😂","count":1,"actors":["+15550000033"]}]`, 200, 0); err != nil {
+			t.Fatal(err)
+		}
+		var aTargetMsg string
+		var aRemoved int
+		if err := store.db.QueryRow(`SELECT message_id, removed FROM signal_nearby_reaction_targets WHERE conversation_id='signal-group:g-same-t' AND target_timestamp=24780 AND target_author='+15550000011' AND actor_id='+15550000033'`).Scan(&aTargetMsg, &aRemoved); err != nil || aTargetMsg != "signal:grp-author-a-24780" || aRemoved != 0 {
+			t.Fatalf("B Desktop import stole or retired A's exact reaction record: msg=%q removed=%d err=%v", aTargetMsg, aRemoved, err)
+		}
+		// 5) Retired guessed tombstone (removal-before-add) for missing T=24790
+		// must be reconciled onto T when Desktop imports T with a newer active
+		// reaction so a subsequent live removal clears T.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:tomb-x-24785", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "nearby X for tombstone", TimestampMS: 24_785, SourcePlatform: "signal", SourceID: "tomb-x-24785",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:tomb-x-24785", 100, "signal:+1", 24_790, "+1", "+26", "🎉", false, false, false,
+			func(stored string) (string, bool, error) { return stored, false, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:actual-t-24790", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "actual T after tombstone", TimestampMS: 24_790, SourcePlatform: "signal", SourceID: "actual-t-24790",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"🎉","count":1,"actors":["+26"]}]`, 200, 0); err != nil {
+			t.Fatal(err)
+		}
+		if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+			"signal:+1", 24_790, "+1", "+26", 300,
+			func(stored, prevEmoji string) (string, bool, bool, error) { return "", true, true, nil },
+		); err != nil || !handled || !changed {
+			t.Fatalf("removal after Desktop reactivated retired guessed tombstone = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+		}
+		if gotT2, err := store.GetMessageByID("signal:actual-t-24790"); err != nil || gotT2 == nil || gotT2.Reactions != "" {
+			t.Fatalf("reaction remained on T after removal following tombstone reconciliation: %+v, %v", gotT2, err)
+		}
+		// 6) Older Desktop baseline at 900 must not overwrite a newer record at 950.
 		if err := store.UpsertMessage(&Message{
 			MessageID: "signal:baseline-guard-24800", ConversationID: "signal:+1", SenderNumber: "+1",
 			Body: "baseline guard", TimestampMS: 24_800, SourcePlatform: "signal", SourceID: "baseline-guard-24800",

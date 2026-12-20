@@ -672,6 +672,13 @@ func (w *Worker) applyEvents(
 	progress *historyFrameProgress,
 ) (bool, error) {
 	accountID := record.AccountID
+	if !history && platform == bridge.PlatformSignal && len(record.Payload) > 0 {
+		if capturedAccount := signalCapturedAccountFromPayload(record.Payload); capturedAccount != "" {
+			if err := w.reconcileActiveSignalSelf(accountID, capturedAccount); err != nil {
+				return false, err
+			}
+		}
+	}
 	changed := false
 	googleSnapshots := make(map[string]*googleReactionSnapshot)
 	googleSnapshotOrder := make([]string, 0)
@@ -1759,6 +1766,21 @@ func (w *Worker) resolveIdentityFor(
 	return w.store.GetIdentityByCanonical(accountID, kind, key.Canonical)
 }
 
+func signalCapturedAccountFromPayload(payload []byte) string {
+	var frame signalJSONRPCFrame
+	if err := json.Unmarshal(payload, &frame); err != nil {
+		return ""
+	}
+	if len(frame.Line) > 0 {
+		if resolvedAccount, _, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line); err == nil {
+			if trimmed := strings.TrimSpace(resolvedAccount); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return strings.TrimSpace(frame.Account)
+}
+
 func (w *Worker) reconcileActiveSignalSelf(accountID, activeRaw string, keepIdentityIDs ...string) error {
 	activeRaw = strings.TrimSpace(activeRaw)
 	if activeRaw == "" {
@@ -1770,27 +1792,72 @@ func (w *Worker) reconcileActiveSignalSelf(accountID, activeRaw string, keepIden
 			keepIDs[trimmed] = true
 		}
 	}
-	keepCanon := map[string]bool{}
-	if aliases, _, err := w.signalSenderAliases(accountID, activeRaw); err == nil {
-		for _, a := range aliases {
-			if key, kErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), a); kErr == nil {
-				keepCanon[strings.ToLower(key.Canonical)] = true
-			}
-		}
-	}
-	if key, kErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), activeRaw); kErr == nil {
-		keepCanon[strings.ToLower(key.Canonical)] = true
-	}
-	selfIdentities, err := w.store.ListSelfIdentities(accountID)
+	allIdentities, err := w.store.ListIdentities(accountID)
 	if err != nil {
 		return err
 	}
+	keepCanon := map[string]bool{}
+	activeKey, activeKeyErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), activeRaw)
+	if activeKeyErr == nil {
+		activeLower := strings.ToLower(activeKey.Canonical)
+		keepCanon[activeLower] = true
+		// Build a strict 1:1 cross-kind (e164 <-> signal_aci) verified alias
+		// graph across all stored Signal identities so reconnecting an account
+		// restores IsSelf=true on its verified aliases even after both were
+		// previously demoted, without ever conflating ambiguous links.
+		edges := map[string]map[string]struct{}{}
+		addEdge := func(a, b string) {
+			aLower := strings.ToLower(strings.TrimSpace(a))
+			bLower := strings.ToLower(strings.TrimSpace(b))
+			if aLower == "" || bLower == "" || aLower == bLower {
+				return
+			}
+			if edges[aLower] == nil {
+				edges[aLower] = map[string]struct{}{}
+			}
+			edges[aLower][bLower] = struct{}{}
+			if edges[bLower] == nil {
+				edges[bLower] = map[string]struct{}{}
+			}
+			edges[bLower][aLower] = struct{}{}
+		}
+		for _, ident := range allIdentities {
+			if ident.Kind != sqlite.IdentityKind("e164") && ident.Kind != sqlite.IdentityKind("signal_aci") {
+				continue
+			}
+			var meta struct {
+				SignalAliases []string `json:"signal_aliases"`
+			}
+			if json.Unmarshal([]byte(ident.MetadataJSON), &meta) != nil {
+				continue
+			}
+			for _, alias := range meta.SignalAliases {
+				aKey, aErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), alias)
+				if aErr != nil {
+					continue
+				}
+				crossKind := (ident.Kind == sqlite.IdentityKind("e164") && aKey.Kind == "signal_aci") ||
+					(ident.Kind == sqlite.IdentityKind("signal_aci") && aKey.Kind == "e164")
+				if crossKind {
+					addEdge(ident.CanonicalValue, aKey.Canonical)
+				}
+			}
+		}
+		if len(edges[activeLower]) == 1 {
+			for peer := range edges[activeLower] {
+				if len(edges[peer]) == 1 {
+					keepCanon[peer] = true
+				}
+			}
+		}
+	}
 	nowMS := time.Now().UTC().UnixMilli()
-	for _, ident := range selfIdentities {
-		if keepIDs[ident.IdentityID] || keepCanon[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))] {
+	for _, ident := range allIdentities {
+		shouldBeSelf := keepIDs[ident.IdentityID] || keepCanon[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))]
+		if ident.IsSelf == shouldBeSelf {
 			continue
 		}
-		ident.IsSelf = false
+		ident.IsSelf = shouldBeSelf
 		ident.UpdatedAtMS = nowMS
 		if err := w.store.UpsertIdentity(ident); err != nil {
 			return err
@@ -1935,6 +2002,10 @@ func (w *Worker) resolveReactionTarget(
 		if aErr != nil {
 			return sqlite.Message{}, false, aErr
 		}
+		// When signaldecoder preserved a non-self E.164 targetAuthor, it already
+		// proved targetAuthor != capturedAccount; never let a stale IsSelf flag
+		// match a senderless outgoing row.
+		allowSenderless := !requireKnownOwner || (targetAuthorIsSelf && !strings.HasPrefix(strings.TrimSpace(targetAuthor), "+"))
 		for _, candidateAuthor := range authorCandidates {
 			spellings := []string{candidateAuthor}
 			if lower := strings.ToLower(candidateAuthor); lower != candidateAuthor {
@@ -1954,7 +2025,7 @@ func (w *Worker) resolveReactionTarget(
 					if fallback.Direction != sqlite.MessageDirectionOutgoing {
 						continue
 					}
-					if requireKnownOwner && !targetAuthorIsSelf && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
+					if !allowSenderless && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
 						continue
 					}
 					owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
@@ -1978,7 +2049,7 @@ func (w *Worker) resolveReactionTarget(
 		)
 		if err == nil {
 			allowRow := target.Direction == sqlite.MessageDirectionOutgoing &&
-				(!requireKnownOwner || targetAuthorIsSelf || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
+				(allowSenderless || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
 			if allowRow {
 				owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
 				if derr != nil {
@@ -2007,7 +2078,7 @@ func (w *Worker) resolveReactionTarget(
 			if target.Direction != sqlite.MessageDirectionOutgoing {
 				return sqlite.Message{}, false, nil
 			}
-			if (displacedNumeric || (requireKnownOwner && !targetAuthorIsSelf)) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
+			if (displacedNumeric || !allowSenderless) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
 				return sqlite.Message{}, false, nil
 			}
 			owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)

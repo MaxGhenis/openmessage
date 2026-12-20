@@ -890,4 +890,46 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if aSelf != 1 || bSelf != 0 {
 		t.Fatalf("switch-back active account classification = (A is_self=%d, B is_self=%d), want (1, 0)", aSelf, bSelf)
 	}
+
+	// Distinct-timestamp multi-account outgoing history (no same-timestamp
+	// collision between two distinct E.164 accounts): active-account inference
+	// must still classify only the newer account as is_self=1 and demote the
+	// older account to is_self=0.
+	const distTS = int64(1700000130000)
+	const distOld = "+15557770001"
+	const distNew = "+15557770002"
+	root9 := t.TempDir()
+	legacyPath9 := filepath.Join(root9, "messages.db")
+	legacy9, err := legacydb.New(legacyPath9)
+	mustNoError(t, err)
+	mustNoError(t, legacy9.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: distTS + 10_000, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	mustNoError(t, legacy9.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000130000", ConversationID: thread, SenderName: "Old", SenderNumber: distOld,
+		Body: "Old account outgoing", TimestampMS: distTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000130000",
+	}))
+	mustNoError(t, legacy9.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000140000", ConversationID: thread, SenderName: "New", SenderNumber: distNew,
+		Body: "New account outgoing", TimestampMS: distTS + 10_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000140000",
+	}))
+	mustNoError(t, legacy9.Close())
+	staged9 := filepath.Join(root9, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath9, TempStorePath: staged9,
+		TempBlobPath: filepath.Join(root9, "blobs.tmp"),
+		TargetPath:   filepath.Join(root9, "canonical"), TargetStorePath: filepath.Join(root9, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target9 := openReadOnlyTestDB(t, staged9)
+	var oldDistSelf, newDistSelf int
+	mustNoError(t, target9.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, distOld).Scan(&oldDistSelf))
+	mustNoError(t, target9.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, distNew).Scan(&newDistSelf))
+	if oldDistSelf != 0 || newDistSelf != 1 {
+		t.Fatalf("distinct-timestamp multi-account classification = (old is_self=%d, new is_self=%d), want (0, 1)", oldDistSelf, newDistSelf)
+	}
 }

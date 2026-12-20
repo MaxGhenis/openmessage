@@ -2964,7 +2964,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 
 	conversationID := signalConversationID(source, groupID)
 	if env.DataMessage.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account, env.ServerReceivedTimestamp)
+		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveUnambiguousContactAddress(signalReactionActorID(env)), account, env.ServerReceivedTimestamp)
 	}
 
 	isFromMe := source != "" && addressesMatch(source, account)
@@ -3573,7 +3573,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if targetTimestamp == 0 {
 		return nil
 	}
-	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
+	targetAuthor := b.resolveUnambiguousContactAddress(signalReactionTargetAuthor(reaction, account))
 	normTargetAuthor := strings.ToLower(normalizeSignalAddress(targetAuthor))
 	normActorID := strings.ToLower(strings.TrimSpace(actorID))
 
@@ -3630,6 +3630,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	// recorded target rather than planting a duplicate reaction on a newly
 	// arrived nearer message.
 	targetMsgID := targetMessage.MessageID
+	checkTargetOwner := true
 	if !reaction.IsRemove && match == signalTargetNearby {
 		recordedID, rErr := b.store.GetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID)
 		if rErr != nil {
@@ -3637,39 +3638,62 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		}
 		if recordedID != "" {
 			targetMsgID = recordedID
+			checkTargetOwner = recordedID == targetMessage.MessageID
 		}
 	}
 
-	changed, err := b.store.UpdateSignalMessageReactionsAndRedirect(
-		targetMsgID,
-		serverReceivedTS,
-		conversationID,
-		targetTimestamp,
-		normTargetAuthor,
-		normActorID,
-		reaction.Emoji,
-		!reaction.IsRemove && match == signalTargetNearby,
-		!reaction.IsRemove && match != signalTargetNearby,
-		match != signalTargetNearby,
-		func(stored string) (string, bool, error) {
-			if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
-				!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
-				return stored, false, nil
-			}
-			return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-		},
-		func(prevStored, prevEmoji string) (string, bool, error) {
-			expectedEmoji := strings.TrimSpace(prevEmoji)
-			if expectedEmoji == "" {
-				expectedEmoji = strings.TrimSpace(reaction.Emoji)
-			}
-			if expectedEmoji != "" &&
-				!storedReactionsContainActorEmoji(prevStored, actorID, expectedEmoji) {
-				return prevStored, false, nil
-			}
-			return updateStoredReactions(prevStored, actorID, "")
-		},
-	)
+	changeFn := func(stored string) (string, bool, error) {
+		if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
+			!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
+			return stored, false, nil
+		}
+		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+	}
+	removePrevFn := func(prevStored, prevEmoji string) (string, bool, error) {
+		expectedEmoji := strings.TrimSpace(prevEmoji)
+		if expectedEmoji == "" {
+			expectedEmoji = strings.TrimSpace(reaction.Emoji)
+		}
+		if expectedEmoji != "" &&
+			!storedReactionsContainActorEmoji(prevStored, actorID, expectedEmoji) {
+			return prevStored, false, nil
+		}
+		return updateStoredReactions(prevStored, actorID, "")
+	}
+	var changed bool
+	if checkTargetOwner {
+		changed, err = b.store.UpdateSignalMessageReactionsAndRedirectForTarget(
+			targetMsgID,
+			targetMessage.IsFromMe,
+			targetMessage.SenderNumber,
+			serverReceivedTS,
+			conversationID,
+			targetTimestamp,
+			normTargetAuthor,
+			normActorID,
+			reaction.Emoji,
+			!reaction.IsRemove && match == signalTargetNearby,
+			!reaction.IsRemove && match != signalTargetNearby,
+			match != signalTargetNearby,
+			changeFn,
+			removePrevFn,
+		)
+	} else {
+		changed, err = b.store.UpdateSignalMessageReactionsAndRedirect(
+			targetMsgID,
+			serverReceivedTS,
+			conversationID,
+			targetTimestamp,
+			normTargetAuthor,
+			normActorID,
+			reaction.Emoji,
+			!reaction.IsRemove && match == signalTargetNearby,
+			!reaction.IsRemove && match != signalTargetNearby,
+			match != signalTargetNearby,
+			changeFn,
+			removePrevFn,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -3711,7 +3735,7 @@ func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReact
 	if reaction == nil || targetTimestamp == 0 {
 		return nil, nil
 	}
-	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
+	targetAuthor := b.resolveUnambiguousContactAddress(signalReactionTargetAuthor(reaction, account))
 	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, account, false)
 	return target, err
 }

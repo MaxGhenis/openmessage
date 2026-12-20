@@ -16,8 +16,12 @@ import (
 // and the quote is resolved from the legacy store by RemoteID
 // (signalQuoteSpec). Outgoing reports that this account sent the message;
 // resolveQuoteSpec does not read it and still takes an empty AuthorID as this
-// account. ProvisionalRemoteID reports that RemoteID is still the request ID
-// of this account's send; resolveQuoteSpec does not read it either.
+// account. DisplacedOutgoing marks a historical outgoing message sent by a
+// previous Signal account on this installation; resolveQuoteSpec uses it to
+// accept the authoritative numeric send timestamp in RemoteID even when
+// AuthorID is not the currently active account. ProvisionalRemoteID reports
+// that RemoteID is still the request ID of this account's send;
+// resolveQuoteSpec does not read it either.
 type ReplyTarget struct {
 	RemoteID            string
 	AuthorID            string
@@ -134,7 +138,7 @@ func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, accou
 	}
 
 	var timestampMS int64
-	if remoteTimestamp, ok := signalTimestampID(target.RemoteID); ok && self {
+	if remoteTimestamp, ok := signalTimestampID(target.RemoteID); ok && (self || target.DisplacedOutgoing) {
 		timestampMS = remoteTimestamp
 	} else if _, _, isFallback := signalFallbackTimestamp(target.RemoteID); isFallback && self {
 		if verifiedTS, ok := signalEditableTimestampForAliases(conversationID, aliases, target.RemoteID); ok {

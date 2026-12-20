@@ -1264,6 +1264,18 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}, chainMe, []string{chainMe, uncachedACI}, nil); err != nil || spec.timestampMS != soleBeyondTS || spec.author != chainMe {
 		t.Fatalf("resolveQuoteSpecForAliases(verified ACI) = (%+v, %v), want ts=%d author=%q", spec, err, soleBeyondTS, chainMe)
 	}
+	// Displaced numeric outgoing quote (previous account on this installation)
+	// must use the authoritative numeric RemoteID timestamp even when SentAt
+	// drifted to a later edit time.
+	if spec, err := resolveQuoteSpecForAliases(thread, ReplyTarget{
+		RemoteID:          fmt.Sprint(soleBeyondTS),
+		AuthorID:          oldMe,
+		DisplacedOutgoing: true,
+		SentAt:            time.UnixMilli(soleBeyondTS + 9_000),
+		Text:              "displaced numeric quote",
+	}, chainMe, []string{chainMe}, nil); err != nil || spec.timestampMS != soleBeyondTS || spec.author != oldMe {
+		t.Fatalf("resolveQuoteSpecForAliases(displaced numeric) = (%+v, %v), want ts=%d author=%q", spec, err, soleBeyondTS, oldMe)
+	}
 	// Displaced composite quote (non-self author) must verify against the
 	// recorded author and use the authoritative timestamp, or fail when unverified.
 	oldCompSrc := fmt.Sprintf("%d:%s", soleBeyondTS, signalIncomingSourceID(thread, oldMe, soleBeyondTS, ""))
@@ -2160,9 +2172,18 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	chainStep{at: slDeskOff + 5_000, target: slDeskOff, body: "must not edit nearby via senderless local", kind: "edit", mine: true}.receive(b)
+	slEditLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"must not edit nearby via senderless local"}}}}}}`, chainMe, slDeskTS+5_000, chainTaylor, slDeskTS+5_000, slDeskTS, slDeskTS+5_000)
+	if resolved, err := b.processReceiveLine(chainMe, []byte(slEditLine), false); err != nil || !resolved {
+		t.Fatalf("processReceiveLine(edit with senderless local) = (%v, %v), want (true, nil)", resolved, err)
+	}
 	if gotSLNear, err := b.store.GetMessageByID(slNearID); err != nil || gotSLNear == nil || gotSLNear.Body != "senderless nearby untouched" {
 		t.Fatalf("edit targeting senderless Desktop local overwrote nearby send: %+v, %v", gotSLNear, err)
+	}
+	if gotSLLocal, err := b.store.GetMessageByID(slDeskID); err != nil || gotSLLocal == nil || gotSLLocal.Body != "senderless desktop local at T" {
+		t.Fatalf("senderless Desktop local was mutated unexpectedly: %+v, %v", gotSLLocal, err)
+	}
+	if slPh := b.findSignalMissingEditAlias(thread, slDeskTS, chainMe, true); slPh == nil || slPh.Body != "must not edit nearby via senderless local" {
+		t.Fatalf("recovery did not preserve separate edit placeholder beside senderless Desktop local: %+v", slPh)
 	}
 
 	// Crowded exact timestamp (10+ incoming messages sorting before a senderless
@@ -2261,5 +2282,52 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	}
 	if gotT, err := b.store.GetMessageByID(fmt.Sprintf("signal:%d", phSyncTS)); err != nil || gotT == nil || gotT.Body != "OK" || !gotT.Edited {
 		t.Fatalf("T did not complete its own placeholder: %+v, %v", gotT, err)
+	}
+
+	// Ambiguous ACIs A & B sharing cached phone P must NOT collapse to P in
+	// live group reactions: a reaction targeting A must not hit P's message at
+	// the same timestamp, and A's and B's reactions must keep distinct actor keys
+	// so B's removal cannot erase A's reaction.
+	b.mu.Lock()
+	b.account = chainMe
+	b.contactByACI = map[string]string{
+		conflictACIA: conflictPhone,
+		conflictACIB: conflictPhone,
+	}
+	b.mu.Unlock()
+	const rxGrpTS = chainStart + 210_000
+	rxGrpPMsgID := "signal:" + signalIncomingSourceID(grpConv, conflictPhone, rxGrpTS, "")
+	rxGrpAMsgID := "signal:" + signalIncomingSourceID(grpConv, conflictACIA, rxGrpTS, "")
+	for _, m := range []*db.Message{
+		{
+			MessageID: rxGrpPMsgID, ConversationID: grpConv, SenderName: "PhonePeer", SenderNumber: conflictPhone,
+			Body: "P msg in group", TimestampMS: rxGrpTS, Status: "received", IsFromMe: false,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(rxGrpPMsgID, "signal:"),
+		},
+		{
+			MessageID: rxGrpAMsgID, ConversationID: grpConv, SenderName: "ACIA", SenderNumber: conflictACIA,
+			Body: "A msg in group", TimestampMS: rxGrpTS, Status: "received", IsFromMe: false,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(rxGrpAMsgID, "signal:"),
+		},
+	} {
+		if err := b.store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A and B both react 👍 to A's message at rxGrpTS; then B removes 👍.
+	// P's message at rxGrpTS must remain untouched, and A's 👍 must survive B's removal.
+	reactALine := fmt.Sprintf(`{"envelope":{"sourceUuid":%q,"timestamp":%d,"serverReceivedTimestamp":%d,"dataMessage":{"timestamp":%d,"groupInfo":{"groupId":%q},"reaction":{"emoji":"👍","targetAuthorUuid":%q,"targetSentTimestamp":%d,"isRemove":false}}}}`, conflictACIA, rxGrpTS+1_000, rxGrpTS+1_000, rxGrpTS+1_000, grpID, conflictACIA, rxGrpTS)
+	reactBLine := fmt.Sprintf(`{"envelope":{"sourceUuid":%q,"timestamp":%d,"serverReceivedTimestamp":%d,"dataMessage":{"timestamp":%d,"groupInfo":{"groupId":%q},"reaction":{"emoji":"👍","targetAuthorUuid":%q,"targetSentTimestamp":%d,"isRemove":false}}}}`, conflictACIB, rxGrpTS+2_000, rxGrpTS+2_000, rxGrpTS+2_000, grpID, conflictACIA, rxGrpTS)
+	removeBLine := fmt.Sprintf(`{"envelope":{"sourceUuid":%q,"timestamp":%d,"serverReceivedTimestamp":%d,"dataMessage":{"timestamp":%d,"groupInfo":{"groupId":%q},"reaction":{"emoji":"👍","targetAuthorUuid":%q,"targetSentTimestamp":%d,"isRemove":true}}}}`, conflictACIB, rxGrpTS+3_000, rxGrpTS+3_000, rxGrpTS+3_000, grpID, conflictACIA, rxGrpTS)
+	for _, rawLine := range []string{reactALine, reactBLine, removeBLine} {
+		if _, err := b.processReceiveLine(chainMe, []byte(rawLine), false); err != nil {
+			t.Fatalf("processReceiveLine(ambiguous group reaction) = %v", err)
+		}
+	}
+	if gotP, err := b.store.GetMessageByID(rxGrpPMsgID); err != nil || gotP == nil || gotP.Reactions != "" {
+		t.Fatalf("ambiguous ACI reaction leaked onto P's group message: %+v, %v", gotP, err)
+	}
+	if gotA, err := b.store.GetMessageByID(rxGrpAMsgID); err != nil || gotA == nil || !strings.Contains(gotA.Reactions, conflictACIA) || strings.Contains(gotA.Reactions, conflictACIB) {
+		t.Fatalf("ambiguous ACI B removal erased A's reaction or left B behind: %+v, %v", gotA, err)
 	}
 }

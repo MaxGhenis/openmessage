@@ -1393,7 +1393,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholder(placeholder *Message, editedM
 			}
 			candSender = strings.TrimSpace(candSender)
 			if candSender == "" {
-				return true
+				return candIsFromMe && (candID == exactNumID || matchesEditTime)
 			}
 			return signalSenderMatchesAliases(candSender, placeholder.SenderNumber, senderAliases)
 		}
@@ -1664,6 +1664,59 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	change func(stored string) (string, bool, error),
 	removePrevious func(stored, prevEmoji string) (string, bool, error),
 ) (bool, error) {
+	return s.updateSignalMessageReactionsAndRedirect(
+		messageID, false, false, "",
+		serverTS, redirectConv, targetTS, targetAuthor, actorID, emoji,
+		recordNearby, clearRedirect, isExactMatch, change, removePrevious,
+	)
+}
+
+// UpdateSignalMessageReactionsAndRedirectForTarget behaves like
+// UpdateSignalMessageReactionsAndRedirect while also revalidating inside the
+// transaction that messageID (when not redirected to a previously recorded row)
+// still carries expectedIsFromMe and expectedSender, preventing same-conversation
+// numeric-row reassignment across accounts.
+func (s *Store) UpdateSignalMessageReactionsAndRedirectForTarget(
+	messageID string,
+	expectedIsFromMe bool,
+	expectedSender string,
+	serverTS int64,
+	redirectConv string,
+	targetTS int64,
+	targetAuthor string,
+	actorID string,
+	emoji string,
+	recordNearby bool,
+	clearRedirect bool,
+	isExactMatch bool,
+	change func(stored string) (string, bool, error),
+	removePrevious func(stored, prevEmoji string) (string, bool, error),
+) (bool, error) {
+	return s.updateSignalMessageReactionsAndRedirect(
+		messageID, true, expectedIsFromMe, expectedSender,
+		serverTS, redirectConv, targetTS, targetAuthor, actorID, emoji,
+		recordNearby, clearRedirect, isExactMatch, change, removePrevious,
+	)
+}
+
+func (s *Store) updateSignalMessageReactionsAndRedirect(
+	messageID string,
+	checkOwner bool,
+	expectedIsFromMe bool,
+	expectedSender string,
+	serverTS int64,
+	redirectConv string,
+	targetTS int64,
+	targetAuthor string,
+	actorID string,
+	emoji string,
+	recordNearby bool,
+	clearRedirect bool,
+	isExactMatch bool,
+	change func(stored string) (string, bool, error),
+	removePrevious func(stored, prevEmoji string) (string, bool, error),
+) (bool, error) {
+	origMessageID := messageID
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -1737,8 +1790,9 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 
 	var stored, msgConv, msgPlatform, msgSender string
 	var msgTS, storedServerTS int64
-	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts, conversation_id, source_platform, timestamp_ms, sender_number FROM messages WHERE message_id = ?`, messageID).
-		Scan(&stored, &storedServerTS, &msgConv, &msgPlatform, &msgTS, &msgSender)
+	var msgIsFromMe bool
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts, conversation_id, source_platform, timestamp_ms, sender_number, is_from_me FROM messages WHERE message_id = ?`, messageID).
+		Scan(&stored, &storedServerTS, &msgConv, &msgPlatform, &msgTS, &msgSender, &msgIsFromMe)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1749,6 +1803,13 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 		// Target message was concurrently reassigned to another conversation or
 		// platform; fail closed instead of updating a foreign row.
 		return false, nil
+	}
+	if checkOwner && messageID == origMessageID {
+		if msgIsFromMe != expectedIsFromMe || !strings.EqualFold(strings.TrimSpace(msgSender), strings.TrimSpace(expectedSender)) {
+			// Target message was concurrently replaced in the same conversation
+			// with incompatible direction or sender ownership; fail closed.
+			return false, nil
+		}
 	}
 	// If a guessed nearby reaction is about to overwrite a Desktop-only (or
 	// pre-existing) exact reaction on messageID that has no durable ownership
@@ -2252,23 +2313,36 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 			}
 		}
 	}
-	// Also reconcile any active guessed redirects targeting this message's exact
-	// logical key (conversation_id, msgTS) that were parked on a nearby message
-	// before Desktop imported messageID, so subsequent removals target messageID.
+	// Also reconcile any guessed redirects (active or retired tombstones,
+	// strictly is_exact = 0) targeting this message's exact logical key
+	// (conversation_id, msgTS, compatible author) that were parked on a nearby
+	// message before Desktop imported messageID, atomically clearing any moved
+	// or retired guessed reaction from its original nearby message while
+	// preserving independent reactions on that nearby message.
 	if msgConv != "" && msgTS > 0 {
+		type parkedRow struct {
+			msgID    string
+			convID   string
+			targetTS int64
+			author   string
+			actorID  string
+			emoji    string
+			removed  int
+			lastTS   int64
+		}
 		lRows, lErr := tx.Query(`
-			SELECT conversation_id, target_timestamp, target_author, actor_id, removed, last_server_ts, is_exact
+			SELECT message_id, conversation_id, target_timestamp, target_author, actor_id, emoji, removed, last_server_ts
 			FROM signal_nearby_reaction_targets
-			WHERE conversation_id = ? AND target_timestamp = ? AND message_id != ? AND removed = 0`,
+			WHERE conversation_id = ? AND target_timestamp = ? AND message_id != ? AND is_exact = 0`,
 			msgConv, msgTS, messageID,
 		)
 		if lErr != nil {
 			return lErr
 		}
-		var parked []targetRow
+		var parked []parkedRow
 		for lRows.Next() {
-			var r targetRow
-			if err := lRows.Scan(&r.convID, &r.targetTS, &r.author, &r.actorID, &r.removed, &r.lastTS, &r.isExact); err != nil {
+			var r parkedRow
+			if err := lRows.Scan(&r.msgID, &r.convID, &r.targetTS, &r.author, &r.actorID, &r.emoji, &r.removed, &r.lastTS); err != nil {
 				lRows.Close()
 				return err
 			}
@@ -2284,6 +2358,43 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 			if r.lastTS > desktopServerTS {
 				continue
 			}
+			compatible, cErr := signalReactionAuthorCompatibleTx(tx, r.author, msgSender)
+			if cErr != nil {
+				return cErr
+			}
+			if !compatible {
+				continue
+			}
+			clearParkedOrigin := func() error {
+				if r.removed != 0 || strings.TrimSpace(r.msgID) == "" {
+					return nil
+				}
+				var prevStored string
+				if qErr := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, r.msgID).Scan(&prevStored); qErr != nil {
+					if errors.Is(qErr, sql.ErrNoRows) {
+						return nil
+					}
+					return qErr
+				}
+				nextPrev, prevChanged, rErr := signalRemoveStoredReactionActor(prevStored, r.actorID, r.emoji)
+				if rErr != nil {
+					return rErr
+				}
+				if prevChanged {
+					nextPrev, prevChanged, rErr = applySurvivingReactionRestoreTx(
+						tx, r.msgID, r.convID, r.targetTS, r.author, r.actorID, r.emoji, prevStored, nextPrev, prevChanged,
+					)
+					if rErr != nil {
+						return rErr
+					}
+				}
+				if prevChanged {
+					if _, uErr := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextPrev, r.msgID); uErr != nil {
+						return uErr
+					}
+				}
+				return nil
+			}
 			key := strings.ToLower(strings.TrimSpace(r.actorID))
 			if newEmoji, active := desktopByActor[key]; active {
 				if _, err := tx.Exec(`
@@ -2294,14 +2405,20 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 				); err != nil {
 					return err
 				}
+				if err := clearParkedOrigin(); err != nil {
+					return err
+				}
 				hasExactForActor[key] = true
-			} else {
+			} else if r.removed == 0 {
 				if _, err := tx.Exec(`
 					UPDATE signal_nearby_reaction_targets
 					SET removed = 1, last_server_ts = ?
 					WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
 					desktopServerTS, r.convID, r.targetTS, r.author, r.actorID,
 				); err != nil {
+					return err
+				}
+				if err := clearParkedOrigin(); err != nil {
 					return err
 				}
 			}
@@ -2486,6 +2603,111 @@ func restoreSignalReactionActor(existingJSON, preferredActor, actorID, emoji str
 		return "", err
 	}
 	return string(data), nil
+}
+
+func signalReactionAuthorCompatibleTx(tx *sql.Tx, recAuthor, rowAuthor string) (bool, error) {
+	rec := strings.ToLower(strings.TrimSpace(recAuthor))
+	row := strings.ToLower(strings.TrimSpace(rowAuthor))
+	if rec == row {
+		return true, nil
+	}
+	if rec == "" || row == "" {
+		return false, nil
+	}
+	rows, err := tx.Query(`SELECT account, alias FROM signal_account_aliases`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	edges := map[string]map[string]struct{}{}
+	addEdge := func(a, b string) {
+		aLower := strings.ToLower(strings.TrimSpace(a))
+		bLower := strings.ToLower(strings.TrimSpace(b))
+		if aLower == "" || bLower == "" || aLower == bLower {
+			return
+		}
+		if edges[aLower] == nil {
+			edges[aLower] = map[string]struct{}{}
+		}
+		edges[aLower][bLower] = struct{}{}
+		if edges[bLower] == nil {
+			edges[bLower] = map[string]struct{}{}
+		}
+		edges[bLower][aLower] = struct{}{}
+	}
+	for rows.Next() {
+		var a, b string
+		if err := rows.Scan(&a, &b); err != nil {
+			return false, err
+		}
+		addEdge(a, b)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(edges[row]) != 1 || len(edges[rec]) != 1 {
+		return false, nil
+	}
+	_, linked := edges[row][rec]
+	return linked, nil
+}
+
+func signalRemoveStoredReactionActor(existingJSON, actorID, expectedEmoji string) (string, bool, error) {
+	actor := strings.TrimSpace(actorID)
+	trimmed := strings.TrimSpace(existingJSON)
+	if actor == "" || trimmed == "" || trimmed == "null" || trimmed == "[]" {
+		return existingJSON, false, nil
+	}
+	expectedEmoji = strings.TrimSpace(expectedEmoji)
+	if expectedEmoji != "" && signalStoredReactionActorEmoji(trimmed, actor) != expectedEmoji {
+		return existingJSON, false, nil
+	}
+	var items []signalStoredReactionEntry
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return "", false, err
+	}
+	changed := false
+	filtered := items[:0]
+	for _, item := range items {
+		if expectedEmoji != "" && strings.TrimSpace(item.Emoji) != expectedEmoji {
+			filtered = append(filtered, item)
+			continue
+		}
+		nextActors := make([]string, 0, len(item.Actors))
+		removed := 0
+		for _, a := range item.Actors {
+			if strings.EqualFold(strings.TrimSpace(a), actor) {
+				removed++
+				changed = true
+				continue
+			}
+			nextActors = append(nextActors, a)
+		}
+		item.Actors = nextActors
+		if removed > 0 {
+			item.Count -= removed
+			if item.Count < 0 {
+				item.Count = 0
+			}
+		}
+		if item.Count < len(item.Actors) {
+			item.Count = len(item.Actors)
+		}
+		if item.Count > 0 {
+			filtered = append(filtered, item)
+		}
+	}
+	if !changed {
+		return existingJSON, false, nil
+	}
+	if len(filtered) == 0 {
+		return "", true, nil
+	}
+	data, err := json.Marshal(filtered)
+	if err != nil {
+		return "", false, err
+	}
+	return string(data), true, nil
 }
 
 func signalStoredReactionsContainActor(stored, actorID string) bool {

@@ -1403,17 +1403,41 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 		}
 	}
 
-	// Infer the single active account globally across all colliding senders:
-	// highest authoritative outgoing send timestamp wins (so switching back to
-	// a previous account and sending newer messages never classifies the active
-	// account as displaced), breaking ties by established composite-fallback
-	// ownership and latest fallback timestamp, and failing closed on ties.
-	if len(collidingSenders) >= 2 {
+	// Infer the single active account globally across all provably distinct
+	// outgoing accounts (colliding accounts OR multiple distinct same-kind
+	// E.164/ACI outgoing senders even at distinct timestamps, without falsely
+	// displacing an unaliased phone+ACI pair from a single account):
+	// highest authoritative outgoing send timestamp wins, breaking ties by
+	// established composite-fallback ownership and latest fallback timestamp,
+	// and failing closed on ties.
+	electionSenders := map[string]struct{}{}
+	for sender := range collidingSenders {
+		electionSenders[sender] = struct{}{}
+	}
+	var e164Senders, aciSenders []string
+	for sender := range rawSendersByCanon {
+		if strings.HasPrefix(sender, "+") {
+			e164Senders = append(e164Senders, sender)
+		} else {
+			aciSenders = append(aciSenders, sender)
+		}
+	}
+	if len(e164Senders) >= 2 {
+		for _, sender := range e164Senders {
+			electionSenders[sender] = struct{}{}
+		}
+	}
+	if len(aciSenders) >= 2 {
+		for _, sender := range aciSenders {
+			electionSenders[sender] = struct{}{}
+		}
+	}
+	if len(electionSenders) >= 2 {
 		var bestSendTS int64 = -1
 		var bestHasFB bool
 		var bestFBTS int64 = -1
 		var winners []string
-		for sender := range collidingSenders {
+		for sender := range electionSenders {
 			sTS := maxTSBySender[sender]
 			_, hasFB := establishedFallbackOwners[sender]
 			fbTS := maxFallbackTS[sender]
@@ -1432,13 +1456,13 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 		}
 		if len(winners) == 1 {
 			winner := winners[0]
-			for sender := range collidingSenders {
+			for sender := range electionSenders {
 				if sender != winner {
 					markDisplaced(sender)
 				}
 			}
 		} else {
-			for sender := range collidingSenders {
+			for sender := range electionSenders {
 				markDisplaced(sender)
 			}
 		}
