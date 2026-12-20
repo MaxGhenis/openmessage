@@ -1668,6 +1668,43 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	assertNoActiveReactions(t, harness.reactions, dmProvMsgA.MessageID)
 
+	// ACI-only incoming message resolved to phone P at capture (stored in inbox
+	// under key "env:<aci>:<ts>" and in messages under phone hash) must still
+	// be reachable by a later ACI-specific group reaction after ambiguity.
+	const aciOnlyMsgTS = int64(1_700_000_015_497)
+	aciOnlyGroupMsgLine := []byte(`{"account":"+15551230000","envelope":{"sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015497,"dataMessage":{"timestamp":1700000015497,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"message":"aci-only resolved to phone"}}}`)
+	recACIOnlyGroupMsg, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, aciOnlyGroupMsgLine, upgPhone, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(aciOnlyGroupMsgLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recACIOnlyGroupMsg); err != nil {
+		t.Fatalf("AppendIngress(aciOnlyGroupMsgLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(aciOnlyGroupMsgLine): %v", err)
+	}
+	aciOnlyGroupMsg, err := harness.messages.GetMessageByRemote(
+		context.Background(),
+		signalDecoderAccountID,
+		walGroupConvID,
+		v2keys.SignalIncomingSourceID(walGroupRemote, upgPhone, aciOnlyMsgTS),
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(aciOnlyGroupMsg): %v", err)
+	}
+	aciOnlyGroupReactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","timestamp":1700000015498,"dataMessage":{"timestamp":1700000015498,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"reaction":{"emoji":"🎉","target":{"timestamp":1700000015497,"authorUuid":"cccccccc-1111-2222-3333-444444444444"}}}}}`)
+	recACIOnlyGroupReact, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 1, signalSelf, aciOnlyGroupReactLine, "", "", upgACIA, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithMetadata(aciOnlyGroupReactLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recACIOnlyGroupReact); err != nil {
+		t.Fatalf("AppendIngress(aciOnlyGroupReactLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(aciOnlyGroupReactLine): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, aciOnlyGroupMsg.MessageID, "🎉", "+16505550100", false)
+
 	// Stale outgoing sync from displaced account A must NOT overwrite a
 	// senderless outgoing outbox row owned by currently connected account B.
 	const senderlessOutTS = int64(1_700_000_015_490)
@@ -1704,6 +1741,17 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if aRowFB, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantStaleAFB); err != nil || aRowFB.Body != "From A" {
 		t.Fatalf("stale A sync did not route to composite fallback %q: %+v, %v", wantStaleAFB, aRowFB, err)
 	}
+	// While +15551230000 IS STILL PINNED, an inbound ACI-only reaction naming
+	// its verified self ACI alias (88888888-7777-6666-5555-444444444444) must
+	// still match B's senderless outgoing row (not be rejected as displaced).
+	pinnedAliasReactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000015499,"dataMessage":{"timestamp":1700000015499,"reaction":{"emoji":"🙌","target":{"timestamp":1700000015490,"authorUuid":"88888888-7777-6666-5555-444444444444"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, pinnedAliasReactLine)); err != nil {
+		t.Fatalf("AppendIngress(pinnedAliasReactLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(pinnedAliasReactLine): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, "b-senderless-outbox-row", "🙌", "+16505550100", false)
 	// Reset connected pin so subsequent legacy multi-account test sections
 	// exercising revPhone (+15557778888) continue freely.
 	harness.worker.SetActiveSignalAccount(signalDecoderAccountID, "")

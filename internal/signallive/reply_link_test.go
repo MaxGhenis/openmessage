@@ -2511,4 +2511,30 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if got := restarted.resolveReactionTargetAtCapture(&signalReaction{TargetAuthorUUID: incACIA}); got != "" {
 		t.Fatalf("resolveReactionTargetAtCapture(ambiguous ACI-only) = %q, want empty", got)
 	}
+
+	// Nested editMessage.dataMessage.quote (both incoming and sent-sync) must
+	// also observe (authorNumber, authorUuid) pairs before resolving the quote,
+	// so if an edit is the first envelope introducing a conflicting ACI B for
+	// phone P, it cannot link to A's earlier phone-keyed message.
+	const editAmbPhone = "+15558883456"
+	const editAmbACIA = "12121212-1111-4444-8888-111111111111"
+	const editAmbACIB = "34343434-2222-4444-8888-222222222222"
+	const editAmbGrpID = "group-edit-quote-ambig"
+	const editAmbConv = "signal-group:" + editAmbGrpID
+	const editAmbTS = chainStart + 260_000
+	editAmbOrigLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"orig A in edit-ambig group","groupInfo":{"groupId":%q,"groupName":"Edit Ambig Group"}}}}`,
+		editAmbPhone, editAmbACIA, editAmbTS, editAmbTS, editAmbGrpID)
+	editAmbReplyLine := fmt.Sprintf(`{"envelope":{"sourceNumber":"+15557770003","timestamp":%d,"dataMessage":{"timestamp":%d,"message":"initial reply without quote","groupInfo":{"groupId":%q}}}}`,
+		editAmbTS+1_000, editAmbTS+1_000, editAmbGrpID)
+	editAmbEditLine := fmt.Sprintf(`{"envelope":{"sourceNumber":"+15557770003","timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"edited reply quoting B","groupInfo":{"groupId":%q},"quote":{"id":%d,"author":%q,"authorNumber":%q,"authorUuid":%q,"text":"orig A in edit-ambig group"}}}}}`,
+		editAmbTS+2_000, editAmbTS+1_000, editAmbTS+2_000, editAmbGrpID, editAmbTS, editAmbPhone, editAmbPhone, editAmbACIB)
+	for _, rawLine := range []string{editAmbOrigLine, editAmbReplyLine, editAmbEditLine} {
+		if _, err := restarted.processReceiveLine(chainMe, []byte(rawLine), false); err != nil {
+			t.Fatalf("restarted.processReceiveLine(edit-quote ambig): %v", err)
+		}
+	}
+	editAmbReplyID := "signal:" + signalIncomingSourceID(editAmbConv, "+15557770003", editAmbTS+1_000, "")
+	if gotEditReply, err := b.store.GetMessageByID(editAmbReplyID); err != nil || gotEditReply == nil || gotEditReply.ReplyToID != "" {
+		t.Fatalf("edited reply introducing conflicting ACI B wrongly linked to A's message: %+v, err=%v", gotEditReply, err)
+	}
 }

@@ -792,7 +792,29 @@ func (w *Worker) isDisplacedByPinnedSignalAccount(accountID, candidateAccount st
 	w.signalActiveMu.Lock()
 	connected := strings.TrimSpace(w.signalConnectedAccount[accountID])
 	w.signalActiveMu.Unlock()
-	return connected != "" && !signallive.AddressesMatch(candidateAccount, connected)
+	if connected == "" || signallive.AddressesMatch(candidateAccount, connected) {
+		return false
+	}
+	// A verified bidirectional 1:1 cross-kind alias (e.g. signal_aci <-> e164)
+	// of the pinned connected account belongs to the same account, not a
+	// displaced one.
+	if w.store != nil {
+		connKey, connErr := v2keys.IdentityKey(accountID, "signal", connected)
+		candKey, candErr := v2keys.IdentityKey(accountID, "signal", candidateAccount)
+		crossKind := connErr == nil && candErr == nil &&
+			((connKey.Kind == "e164" && candKey.Kind == "signal_aci") ||
+				(connKey.Kind == "signal_aci" && candKey.Kind == "e164"))
+		if crossKind {
+			connAliases, _, cErr := w.signalSenderAliases(accountID, connected)
+			candAliases, _, aErr := w.signalSenderAliases(accountID, candidateAccount)
+			if cErr == nil && aErr == nil && len(connAliases) == 2 && len(candAliases) == 2 &&
+				signallive.AddressesMatch(connAliases[1], candidateAccount) &&
+				signallive.AddressesMatch(candAliases[1], connected) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ReconcileActiveSignalAccount atomically serializes connection-time Signal
@@ -834,7 +856,7 @@ func (w *Worker) canReconcileSignalSelf(accountID, candidateAccount string, gene
 	w.signalActiveMu.Unlock()
 
 	if connected != "" {
-		return signallive.AddressesMatch(candidateAccount, connected)
+		return !w.isDisplacedByPinnedSignalAccount(accountID, candidateAccount)
 	}
 	if generation > 0 && generation < prevGen {
 		return false

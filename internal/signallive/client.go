@@ -5286,17 +5286,24 @@ func (b *Bridge) observeEnvelopeIdentities(env *signalEnvelope) {
 	if b == nil || env == nil {
 		return
 	}
-	b.observePhoneACI(env.SourceNumber, firstNonEmpty(env.SourceServiceID, env.SourceUUID))
-	if env.DataMessage != nil {
-		if q := env.DataMessage.Quote; q != nil {
+	observeDataMessage := func(dm *signalDataMessage) {
+		if dm == nil {
+			return
+		}
+		if q := dm.Quote; q != nil {
 			b.observePhoneACI(q.AuthorNumber, q.AuthorUUID)
 		}
-		if r := env.DataMessage.Reaction; r != nil {
+		if r := dm.Reaction; r != nil {
 			b.observePhoneACI(
 				firstNonEmpty(r.Target.AuthorNumber, r.TargetAuthorNumber),
 				firstNonEmpty(r.Target.AuthorACI, r.Target.AuthorServiceID, r.Target.AuthorUUID, r.TargetAuthorACI, r.TargetAuthorServiceID, r.TargetAuthorUUID),
 			)
 		}
+	}
+	b.observePhoneACI(env.SourceNumber, firstNonEmpty(env.SourceServiceID, env.SourceUUID))
+	observeDataMessage(env.DataMessage)
+	if env.EditMessage != nil {
+		observeDataMessage(env.EditMessage.DataMessage)
 	}
 	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
 		sent := env.SyncMessage.SentMessage
@@ -5309,6 +5316,9 @@ func (b *Bridge) observeEnvelopeIdentities(env *signalEnvelope) {
 				firstNonEmpty(r.Target.AuthorNumber, r.TargetAuthorNumber),
 				firstNonEmpty(r.Target.AuthorACI, r.Target.AuthorServiceID, r.Target.AuthorUUID, r.TargetAuthorACI, r.TargetAuthorServiceID, r.TargetAuthorUUID),
 			)
+		}
+		if sent.EditMessage != nil {
+			observeDataMessage(sent.EditMessage.DataMessage)
 		}
 	}
 }

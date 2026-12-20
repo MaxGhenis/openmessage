@@ -423,20 +423,27 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 		}
 		proven := false
 		for _, aciVal := range aciSpellings {
-			combinedKey := fmt.Sprintf("env:%s:%s:%d", cand.phone, aciVal, occurredAtMS)
-			var payload []byte
-			qErr := r.store.db.QueryRowContext(
-				ctx,
-				`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
-				accountID,
-				combinedKey,
-			).Scan(&payload)
-			if qErr == nil && storedSignalIncomingPayloadMatches(payload, remoteConversationID, cand.phone, authorACI, occurredAtMS) {
-				proven = true
-				break
+			for _, candidateKey := range []string{
+				fmt.Sprintf("env:%s:%s:%d", cand.phone, aciVal, occurredAtMS),
+				fmt.Sprintf("env:%s:%d", aciVal, occurredAtMS),
+			} {
+				var payload []byte
+				qErr := r.store.db.QueryRowContext(
+					ctx,
+					`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
+					accountID,
+					candidateKey,
+				).Scan(&payload)
+				if qErr == nil && storedSignalIncomingPayloadMatches(payload, remoteConversationID, cand.phone, authorACI, occurredAtMS) {
+					proven = true
+					break
+				}
+				if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+					return Message{}, false, fmt.Errorf("probe signal inbox provenance: %w", qErr)
+				}
 			}
-			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-				return Message{}, false, fmt.Errorf("probe combined signal inbox provenance: %w", qErr)
+			if proven {
+				break
 			}
 		}
 		if !proven {
