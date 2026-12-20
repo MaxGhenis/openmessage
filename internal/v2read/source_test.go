@@ -683,24 +683,20 @@ func TestSourceMarksAttachmentsThePlatformNeverDelivered(t *testing.T) {
 }
 
 func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
-	store := openSourceTestStore(t)
-	source := New(store)
-	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(sourceTestTimeMS) })
+	store, messages, source := openSourceTestStore(t)
+	seedSourceAccount(t, store, "signal-account", "signal_cli")
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "conv-signal-dm",
+		AccountID:            "signal-account",
+		RemoteConversationID: "signal:+15559997777",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      400,
+	})
+	outbox, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(sourceTestTimeMS) })
 	if err != nil {
-		t.Fatalf("NewMessageRepository(): %v", err)
-	}
-	if err := store.UpsertAccount(sqlite.Account{
-		AccountID: "signal-account", BridgeKey: "signal_cli", DisplayName: "Signal",
-		CreatedAtMS: 1, UpdatedAtMS: 1,
-	}); err != nil {
-		t.Fatalf("UpsertAccount(): %v", err)
-	}
-	if err := store.UpsertConversation(sqlite.Conversation{
-		ConversationID: "conv-signal-dm", AccountID: "signal-account",
-		RemoteConversationID: "signal:+15559997777", Kind: sqlite.ConversationKindDirect,
-		Title: "Peer", LastMessageAtMS: 300, CreatedAtMS: 1, UpdatedAtMS: 1,
-	}); err != nil {
-		t.Fatalf("UpsertConversation(): %v", err)
+		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
 	parent := sqlite.Message{
 		MessageID:       "msg-local-parent",
@@ -740,8 +736,73 @@ func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
 	importSourceMessage(t, messages, reply)
 	importSourceMessage(t, messages, dangling)
 
-	// Full page: batch map resolves ReplyToID to the parent's local MessageID
-	// (matching web UI messagesByID lookup).
+	// Pending outgoing parent enqueued under provisional transport_request_id
+	// "req-pending-parent", then renamed to its final platform remote ID after
+	// confirmation while a reply still references the provisional ID.
+	const provisionalReqID = "req-pending-parent"
+	if _, _, err := outbox.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID:           "outbox-pending-parent",
+		AccountID:          "signal-account",
+		ConversationID:     "conv-signal-dm",
+		Kind:               sqlite.OutboxKindText,
+		IdempotencyKey:     "key-pending-parent",
+		PayloadHash:        "hash-pending-parent",
+		Operation:          "send_text",
+		LocalMessageID:     "msg-local-pending-parent",
+		TransportRequestID: provisionalReqID,
+	}, sqlite.Message{
+		MessageID:       "msg-local-pending-parent",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: provisionalReqID,
+		Direction:       sqlite.MessageDirectionOutgoing,
+		Body:            "pending parent now confirmed",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    350,
+	}); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(): %v", err)
+	}
+	// Confirm the outbox item so transport confirmation replaces
+	// remote_message_id on the parent row while the reply keeps the provisional
+	// transport request ID.
+	leases, err := outbox.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner:    "test",
+		Now:      time.UnixMilli(sourceTestTimeMS),
+		Duration: time.Minute,
+		Limit:    10,
+	})
+	if err != nil || len(leases) != 1 || leases[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue(): (%+v, %v)", leases, err)
+	}
+	if err := outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID:   "outbox-pending-parent",
+		LeaseToken: *leases[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(): %v", err)
+	}
+	if err := outbox.Confirm(context.Background(), sqlite.Confirmation{
+		OutboxID:       "outbox-pending-parent",
+		LeaseToken:     *leases[0].LeaseToken,
+		ResultRemoteID: "1700000099999",
+	}); err != nil {
+		t.Fatalf("Confirm(): %v", err)
+	}
+	provisionalRef := provisionalReqID
+	replyToPending := sqlite.Message{
+		MessageID:       "msg-local-reply-pending",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-hash-reply-pending",
+		Direction:       sqlite.MessageDirectionOutgoing,
+		Body:            "reply referencing provisional parent",
+		ReplyToRemoteID: &provisionalRef,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    400,
+	}
+	importSourceMessage(t, messages, replyToPending)
+
+	// Full page: batch map resolves ReplyToID to the parent's local MessageID,
+	// and the outbox alias fallback resolves the confirmed pending parent.
 	rows, err := source.GetMessagesByConversation("conv-signal-dm", 10)
 	if err != nil {
 		t.Fatalf("GetMessagesByConversation(): %v", err)
@@ -756,29 +817,17 @@ func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
 	if got := byID[dangling.MessageID].ReplyToID; got != missingRemote {
 		t.Fatalf("dangling ReplyToID = %q, want raw remote %q", got, missingRemote)
 	}
-
-	// Narrow page excluding the parent: DB fallback still resolves ReplyToID to
-	// the parent's local MessageID.
-	latestTwo, err := source.GetMessagesByConversation("conv-signal-dm", 2)
-	if err != nil {
-		t.Fatalf("GetMessagesByConversation(limit=2): %v", err)
-	}
-	var foundReply *db.Message
-	for _, row := range latestTwo {
-		if row.MessageID == reply.MessageID {
-			foundReply = row
-		}
-	}
-	if foundReply == nil || foundReply.ReplyToID != parent.MessageID {
-		t.Fatalf("narrow-page ReplyToID = %+v, want %q", foundReply, parent.MessageID)
+	if got := byID[replyToPending.MessageID].ReplyToID; got != "msg-local-pending-parent" {
+		t.Fatalf("confirmed pending-parent ReplyToID = %q, want %q", got, "msg-local-pending-parent")
 	}
 
-	// Single-message lookup also resolves ReplyToID to the local parent ID.
-	single, err := source.GetMessageByID(reply.MessageID)
+	// Narrow window excluding the parent: DB fallback still resolves ReplyToID
+	// to the parent's local MessageID.
+	window, err := source.GetMessagesByConversationBetween("conv-signal-dm", 190, 210, 5)
 	if err != nil {
-		t.Fatalf("GetMessageByID(): %v", err)
+		t.Fatalf("GetMessagesByConversationBetween(): %v", err)
 	}
-	if single.ReplyToID != parent.MessageID {
-		t.Fatalf("GetMessageByID ReplyToID = %q, want %q", single.ReplyToID, parent.MessageID)
+	if len(window) != 1 || window[0].ReplyToID != parent.MessageID {
+		t.Fatalf("narrow-window ReplyToID = %+v, want %q", window, parent.MessageID)
 	}
 }

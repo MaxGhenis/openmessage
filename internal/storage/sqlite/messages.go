@@ -331,6 +331,8 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 			AND signal_author_aci = ?
 			AND occurred_at_ms = ?
 			AND direction = 'incoming'
+			AND remote_message_id NOT LIKE 'missing-edit:%'
+			AND trim(remote_message_id) NOT LIKE 'received:%'
 		ORDER BY message_id ASC
 		LIMIT 2
 	`, accountID, conversationID, authorACI, occurredAtMS)
@@ -370,6 +372,8 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 				AND m.occurred_at_ms = ?
 				AND m.direction = 'incoming'
 				AND m.signal_author_aci IS NULL
+				AND m.remote_message_id NOT LIKE 'missing-edit:%'
+				AND trim(m.remote_message_id) NOT LIKE 'received:%'
 				AND i.kind = 'e164'
 			ORDER BY m.message_id ASC
 		`, accountID, conversationID, occurredAtMS)
@@ -497,6 +501,45 @@ func (r *MessageRepository) signalInboxProvesAuthorACI(
 	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return false, fmt.Errorf("probe legacy signal inbox provenance: %w", qErr)
 	}
+	// Fallback when envelope.timestamp differed from dataMessage.timestamp:
+	// probe bounded dedupe_key prefixes using inbox_dedupe_uq.
+	prefixes := make([]string, 0, len(aciSpellings)*2+1)
+	for _, aciVal := range aciSpellings {
+		prefixes = append(prefixes,
+			fmt.Sprintf("env:%s:%s:", phone, aciVal),
+			fmt.Sprintf("env:%s:", aciVal),
+		)
+	}
+	prefixes = append(prefixes, fmt.Sprintf("env:%s:", phone))
+	for _, prefix := range prefixes {
+		hi := prefix[:len(prefix)-1] + ";"
+		pRows, pErr := r.store.db.QueryContext(
+			ctx,
+			`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key <> '' AND dedupe_key >= ? AND dedupe_key < ?`,
+			accountID,
+			prefix,
+			hi,
+		)
+		if pErr != nil {
+			return false, fmt.Errorf("probe skewed signal inbox provenance: %w", pErr)
+		}
+		for pRows.Next() {
+			var payload []byte
+			if sErr := pRows.Scan(&payload); sErr != nil {
+				pRows.Close()
+				return false, fmt.Errorf("scan skewed signal inbox provenance: %w", sErr)
+			}
+			if storedSignalIncomingPayloadMatches(payload, remoteConversationID, phone, authorACI, occurredAtMS) {
+				pRows.Close()
+				return true, nil
+			}
+		}
+		if rErr := pRows.Err(); rErr != nil {
+			pRows.Close()
+			return false, fmt.Errorf("iterate skewed signal inbox provenance: %w", rErr)
+		}
+		pRows.Close()
+	}
 	return false, nil
 }
 
@@ -539,6 +582,8 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 		WHERE e.account_id = ?
 			AND e.conversation_id = ?
 			AND e.edit_at_ms = ?
+			AND m.remote_message_id NOT LIKE 'missing-edit:%'
+			AND trim(m.remote_message_id) NOT LIKE 'received:%'
 		ORDER BY e.message_id ASC
 	`, accountID, conversationID, editAtMS)
 	if err != nil {

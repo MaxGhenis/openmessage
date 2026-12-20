@@ -2927,22 +2927,25 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	}
 
 	aciLookupPlan := readPlan(`
-		SELECT message_id
-		FROM signal_message_author_acis
-		WHERE conversation_id = ? AND author_aci = ? AND timestamp_ms = ?
-		ORDER BY message_id ASC
-	`, convID, aciA, sent1TS)
-	if !strings.Contains(aciLookupPlan, "idx_signal_message_author_acis_lookup") {
-		t.Fatalf("author ACI probe plan = %q, want idx_signal_message_author_acis_lookup", aciLookupPlan)
+		SELECT `+prefixedMessageColumns("m")+`
+		FROM signal_message_author_acis AS a
+		CROSS JOIN messages AS m ON m.message_id = a.message_id
+		WHERE a.conversation_id = ? AND a.author_aci = ? AND a.timestamp_ms = ?
+			AND +m.conversation_id = ?
+		LIMIT 2
+	`, convID, aciA, sent1TS, convID)
+	if !strings.Contains(aciLookupPlan, "idx_signal_message_author_acis_lookup") || strings.Contains(aciLookupPlan, "TEMP B-TREE") || strings.Contains(aciLookupPlan, "idx_messages_conv_ts") {
+		t.Fatalf("author ACI join plan = %q, want idx_signal_message_author_acis_lookup without TEMP B-TREE or idx_messages_conv_ts", aciLookupPlan)
 	}
 
 	deskLookupPlan := readPlan(`
-		SELECT message_id
-		FROM signal_desktop_edited
-		WHERE edit_ts = ?
-		ORDER BY message_id ASC
-	`, deskEditTS)
-	if !strings.Contains(deskLookupPlan, "idx_signal_desktop_edited_edit_ts") {
-		t.Fatalf("desktop edit_ts probe plan = %q, want idx_signal_desktop_edited_edit_ts", deskLookupPlan)
+		SELECT `+prefixedMessageColumns("m")+`
+		FROM signal_desktop_edited AS e
+		CROSS JOIN messages AS m ON m.message_id = e.message_id
+		WHERE e.edit_ts = ?
+			AND +m.conversation_id = ?
+	`, deskEditTS, convID)
+	if !strings.Contains(deskLookupPlan, "idx_signal_desktop_edited_edit_ts") || strings.Contains(deskLookupPlan, "TEMP B-TREE") || strings.Contains(deskLookupPlan, "idx_messages_conv_ts") {
+		t.Fatalf("desktop edit_ts join plan = %q, want idx_signal_desktop_edited_edit_ts without TEMP B-TREE or idx_messages_conv_ts", deskLookupPlan)
 	}
 }

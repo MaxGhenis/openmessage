@@ -939,8 +939,10 @@ func writeHistory(
 				legacySendStatus = &status
 			}
 		}
+		isPlaceholderSignal := strings.HasPrefix(legacy.ID, "signal:missing-edit:") ||
+			strings.HasPrefix(strings.TrimSpace(legacy.SourceID), "received:")
 		var signalAuthorACI *string
-		if conversation.Platform == "signal" && !legacy.IsFromMe {
+		if conversation.Account.Platform == "signal" && !legacy.IsFromMe && !isPlaceholderSignal {
 			if aci := strings.ToLower(strings.TrimSpace(dataset.signalMessageAuthorACIs[legacy.ID])); aci != "" && !strings.HasPrefix(aci, "+") {
 				signalAuthorACI = &aci
 			}
@@ -949,7 +951,7 @@ func writeHistory(
 			signalEditTimesMS  []int64
 			signalLastEditAtMS *int64
 		)
-		if conversation.Platform == "signal" {
+		if conversation.Account.Platform == "signal" && !isPlaceholderSignal {
 			signalEditTimesMS = collectLegacySignalEditTimes(legacy.SignalEditTimes, dataset.signalDesktopEditTS[legacy.ID])
 			if len(signalEditTimesMS) > 0 {
 				last := signalEditTimesMS[len(signalEditTimesMS)-1]

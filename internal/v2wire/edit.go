@@ -204,7 +204,7 @@ func EditMessageV2(
 	if err != nil {
 		return EditResult{}, err
 	}
-	if _, err := lease.Edit.EditMessage(ctx, bridge.EditRequest{
+	sendRes, err := lease.Edit.EditMessage(ctx, bridge.EditRequest{
 		AccountID: target.AccountID,
 		Conversation: bridge.ConversationRef{
 			RemoteID: conversation.RemoteConversationID,
@@ -219,15 +219,21 @@ func EditMessageV2(
 		ReplyTo:   replyTo,
 		Body:      body,
 		RequestID: reqID,
-	}); err != nil {
+	})
+	if err != nil {
 		return EditResult{}, err
+	}
+
+	var editAtMS int64
+	if !sendRes.AcceptedAt.IsZero() {
+		editAtMS = sendRes.AcceptedAt.UnixMilli()
 	}
 
 	// Transport already accepted the edit; persist locally even if caller ctx
 	// cancels right after dispatch (mirrors dispatch.go storageMutationContext).
 	mutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := repository.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body); err != nil {
+	if err := repository.ApplyOutboundEditWithTimestamp(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body, editAtMS); err != nil {
 		if errors.Is(err, sqlite.ErrMessageDeleted) {
 			return EditResult{}, fmt.Errorf("%w: message was deleted while editing", ErrEditNotEditable)
 		}

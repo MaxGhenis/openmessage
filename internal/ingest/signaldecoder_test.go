@@ -1772,6 +1772,110 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("v2 quote to absent self send = (%+v, %v), want ReplyToRemoteID=nil", gotMissingSelf, err)
 	}
 
+	// Formerly ACI-only group author who later acquires a phone mapping:
+	// an edit and a quote resolved to the new phone number must still find the
+	// earlier ACI-keyed parent using the explicit sourceServiceId/authorUuid.
+	const (
+		aciThenPhoneTS    = int64(1_700_000_015_510)
+		aciThenPhoneACI   = "eeeeeeee-5555-4444-8888-555555555555"
+		aciThenPhoneNum   = "+15556664321"
+		aciThenPhoneEdTS  = int64(1_700_000_015_511)
+		aciThenPhoneRepTS = int64(1_700_000_015_512)
+	)
+	aciOnlySvcLine := []byte(`{"account":"+15551230000","envelope":{"sourceServiceId":"eeeeeeee-5555-4444-8888-555555555555","timestamp":1700000015510,"dataMessage":{"timestamp":1700000015510,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"message":"initial ACI-only group msg"}}}`)
+	recACIOnlySvc, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, aciOnlySvcLine, "", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(aciOnlySvcLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recACIOnlySvc); err != nil {
+		t.Fatalf("AppendIngress(aciOnlySvcLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(aciOnlySvcLine): %v", err)
+	}
+	aciOnlyOrigRemote := v2keys.SignalIncomingSourceID(walGroupRemote, aciThenPhoneACI, aciThenPhoneTS)
+	// Now the author gains a phone number and edits the original ACI-keyed message.
+	aciGainedPhoneEditLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15556664321","sourceServiceId":"eeeeeeee-5555-4444-8888-555555555555","timestamp":1700000015511,"editMessage":{"targetSentTimestamp":1700000015510,"dataMessage":{"timestamp":1700000015511,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"message":"edited after gaining phone"}}}}`)
+	recACIGainedEdit, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, aciGainedPhoneEditLine, aciThenPhoneNum, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(aciGainedPhoneEditLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recACIGainedEdit); err != nil {
+		t.Fatalf("AppendIngress(aciGainedPhoneEditLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(aciGainedPhoneEditLine): %v", err)
+	}
+	if gotACIGained, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, walGroupConvID, aciOnlyOrigRemote); err != nil || gotACIGained.Body != "edited after gaining phone" {
+		t.Fatalf("ACI-keyed group row after author gained phone = (%+v, %v), want Body=%q", gotACIGained, err, "edited after gaining phone")
+	}
+	// A reply resolved to the new phone quoting the original ACI-keyed timestamp
+	// must also link back to the ACI-keyed parent.
+	aciGainedPhoneQuoteLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","timestamp":1700000015512,"dataMessage":{"timestamp":1700000015512,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"message":"reply after phone mapping","quote":{"id":1700000015510,"author":"+15556664321","authorNumber":"+15556664321","authorUuid":"eeeeeeee-5555-4444-8888-555555555555"}}}}`)
+	recACIGainedQuote, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, aciGainedPhoneQuoteLine, "", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(aciGainedPhoneQuoteLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recACIGainedQuote); err != nil {
+		t.Fatalf("AppendIngress(aciGainedPhoneQuoteLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(aciGainedPhoneQuoteLine): %v", err)
+	}
+	wantACIGainedQuoteRemote := v2keys.SignalIncomingSourceID(walGroupRemote, "+16505550100", aciThenPhoneRepTS)
+	if gotACIGainedQuote, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, walGroupConvID, wantACIGainedQuoteRemote); err != nil || gotACIGainedQuote.ReplyToRemoteID == nil || *gotACIGainedQuote.ReplyToRemoteID != aciOnlyOrigRemote {
+		t.Fatalf("reply quoting ACI-keyed parent after phone mapping = (%+v, %v), want ReplyToRemoteID=%q", gotACIGainedQuote, err, aciOnlyOrigRemote)
+	}
+	// Synced outgoing edit from another Signal device must update the outgoing
+	// row and record its edit timestamp so a reply quoting that edit timestamp
+	// resolves to the outgoing parent.
+	const (
+		syncOutTS      = int64(1_700_000_015_520)
+		syncOutEditTS  = int64(1_700_000_015_521)
+		syncOutQuoteTS = int64(1_700_000_015_522)
+	)
+	syncOutLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000015520,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":1700000015520,"message":"outgoing before sync edit"}}}}`)
+	recSyncOut, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, syncOutLine, "", upgPhone, "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(syncOutLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recSyncOut); err != nil {
+		t.Fatalf("AppendIngress(syncOutLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(syncOutLine): %v", err)
+	}
+	syncOutEditLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000015521,"syncMessage":{"sentMessage":{"destinationNumber":"+15559997777","timestamp":1700000015521,"editMessage":{"targetSentTimestamp":1700000015520,"dataMessage":{"timestamp":1700000015521,"message":"outgoing after sync edit"}}}}}}`)
+	recSyncOutEdit, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, syncOutEditLine, "", upgPhone, "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(syncOutEditLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recSyncOutEdit); err != nil {
+		t.Fatalf("AppendIngress(syncOutEditLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(syncOutEditLine): %v", err)
+	}
+	syncOutRemote := strconv.FormatInt(syncOutTS, 10)
+	if gotSyncOut, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, syncOutRemote); err != nil || gotSyncOut.Body != "outgoing after sync edit" {
+		t.Fatalf("synced outgoing edit = (%+v, %v), want Body=%q", gotSyncOut, err, "outgoing after sync edit")
+	}
+	syncOutQuoteLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015522,"dataMessage":{"timestamp":1700000015522,"message":"reply quoting synced outgoing edit","quote":{"id":1700000015521,"author":"+15551230000","authorNumber":"+15551230000"}}}}`)
+	recSyncOutQuote, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, syncOutQuoteLine, upgACIA, "", "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(syncOutQuoteLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recSyncOutQuote); err != nil {
+		t.Fatalf("AppendIngress(syncOutQuoteLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(syncOutQuoteLine): %v", err)
+	}
+	wantSyncOutQuoteRemote := v2keys.SignalIncomingSourceID(dmProvRemoteP, upgACIA, syncOutQuoteTS)
+	if gotSyncOutQuote, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, wantSyncOutQuoteRemote); err != nil || gotSyncOutQuote.ReplyToRemoteID == nil || *gotSyncOutQuote.ReplyToRemoteID != syncOutRemote {
+		t.Fatalf("reply quoting synced outgoing edit = (%+v, %v), want ReplyToRemoteID=%q", gotSyncOutQuote, err, syncOutRemote)
+	}
+
 	// ACI-only incoming message resolved to phone P at capture (stored in inbox
 	// under key "env:<aci>:<ts>" and in messages under phone hash) must still
 	// be reachable by a later ACI-specific group reaction after ambiguity.

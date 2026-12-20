@@ -33,6 +33,18 @@ CREATE TABLE messages_rebuilt (
     reply_to_remote_id  TEXT CHECK (
         reply_to_remote_id IS NULL OR trim(reply_to_remote_id) <> ''
     ),
+    legacy_send_status  TEXT CHECK (
+        legacy_send_status IS NULL OR trim(legacy_send_status) <> ''
+    ),
+    signal_author_aci   TEXT CHECK (
+        signal_author_aci IS NULL OR (
+            trim(signal_author_aci) <> '' AND
+            signal_author_aci = lower(signal_author_aci)
+        )
+    ),
+    signal_last_edit_at_ms INTEGER CHECK (
+        signal_last_edit_at_ms IS NULL OR signal_last_edit_at_ms > 0
+    ),
     state               TEXT NOT NULL DEFAULT 'active'
                         CHECK (state IN ('active', 'edited', 'deleted')),
     occurred_at_ms      INTEGER NOT NULL CHECK (occurred_at_ms > 0),
@@ -48,12 +60,14 @@ CREATE TABLE messages_rebuilt (
 
 INSERT INTO messages_rebuilt (
     message_id, conversation_id, account_id, remote_message_id,
-    sender_identity_id, direction, body, reply_to_remote_id, state,
+    sender_identity_id, direction, body, reply_to_remote_id, legacy_send_status,
+    signal_author_aci, signal_last_edit_at_ms, state,
     occurred_at_ms, created_at_ms, updated_at_ms
 )
 SELECT
     message_id, conversation_id, account_id, remote_message_id,
-    sender_identity_id, direction, body, reply_to_remote_id, state,
+    sender_identity_id, direction, body, reply_to_remote_id, legacy_send_status,
+    signal_author_aci, signal_last_edit_at_ms, state,
     occurred_at_ms, created_at_ms, updated_at_ms
 FROM messages;
 
@@ -76,6 +90,10 @@ CREATE INDEX messages_account_direction_time_idx
 
 CREATE INDEX messages_time_idx
     ON messages(occurred_at_ms, message_id);
+
+CREATE INDEX messages_signal_author_aci_idx
+    ON messages(account_id, conversation_id, signal_author_aci, occurred_at_ms, message_id)
+    WHERE signal_author_aci IS NOT NULL;
 `
 
 // messageChildTables are every table with a foreign key to messages.
@@ -86,6 +104,7 @@ var messageChildTables = []string{
 	"read_cursors",
 	"outbox_reactions",
 	"outbox_read_receipts",
+	"signal_message_edits",
 }
 
 func TestMigrationTableRebuildOfParentKeepsChildRows(t *testing.T) {
@@ -100,6 +119,12 @@ func TestMigrationTableRebuildOfParentKeepsChildRows(t *testing.T) {
 			const messageID = "message-rebuild-parent"
 			seedOutboxTestMessage(t, store, messageID, "account-a", "conversation-a")
 			seedEchoCascadeChildren(t, store, messageID)
+			if _, err := store.db.Exec(`
+				INSERT INTO signal_message_edits (account_id, conversation_id, message_id, edit_at_ms)
+				VALUES ('account-a', 'conversation-a', ?, 1700000005000)
+			`, messageID); err != nil {
+				t.Fatalf("seed signal_message_edits child: %v", err)
+			}
 			if withReferences {
 				repository, err := NewOutboxRepository(store, func() time.Time { return time.UnixMilli(outboxTestTimeMS) })
 				if err != nil {

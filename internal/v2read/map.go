@@ -267,18 +267,36 @@ func (s *Source) mapMessage(
 			if localID, ok := localIDByRemote[key]; ok {
 				dto.ReplyToID = localID
 			} else if s.messages != nil {
+				trimmedRemote := strings.TrimSpace(replyRemote)
 				parent, err := s.messages.GetMessageByRemote(
 					context.Background(),
 					message.AccountID,
 					message.ConversationID,
-					strings.TrimSpace(replyRemote),
+					trimmedRemote,
 				)
 				if err == nil {
 					dto.ReplyToID = parent.MessageID
 					if localIDByRemote != nil {
 						localIDByRemote[key] = parent.MessageID
 					}
-				} else if !errors.Is(err, sqlite.ErrNotFound) {
+				} else if errors.Is(err, sqlite.ErrNotFound) {
+					if s.outbox != nil {
+						row, oErr := s.outbox.FindByTransportRequestID(context.Background(), message.AccountID, trimmedRemote)
+						if oErr == nil && row.LocalMessageID != nil && row.ConversationID == message.ConversationID {
+							outParent, mErr := s.messages.GetMessage(context.Background(), *row.LocalMessageID)
+							if mErr == nil && outParent.AccountID == message.AccountID && outParent.ConversationID == message.ConversationID {
+								dto.ReplyToID = outParent.MessageID
+								if localIDByRemote != nil {
+									localIDByRemote[key] = outParent.MessageID
+								}
+							} else if mErr != nil && !errors.Is(mErr, sqlite.ErrNotFound) {
+								return nil, fmt.Errorf("map message %q reply outbox parent %q: %w", message.MessageID, *row.LocalMessageID, mErr)
+							}
+						} else if oErr != nil && !errors.Is(oErr, sqlite.ErrNotFound) {
+							return nil, fmt.Errorf("map message %q reply outbox alias %q: %w", message.MessageID, replyRemote, oErr)
+						}
+					}
+				} else {
 					return nil, fmt.Errorf("map message %q reply parent %q: %w", message.MessageID, replyRemote, err)
 				}
 			}

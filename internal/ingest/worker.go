@@ -126,6 +126,7 @@ type Worker struct {
 	currentSignalGen          bridge.Generation
 	currentSignalInboxID      string
 	currentSignalReceivedAtMS int64
+	currentSignalQuoteACI     string
 	signalActiveMu            sync.Mutex
 	signalConnectedAccount    map[string]string
 	signalStartupRecoveryIDs  map[string]bool
@@ -923,12 +924,14 @@ func (w *Worker) applyEvents(
 		} else {
 			w.currentSignalReceivedAtMS = 0
 		}
+		w.currentSignalQuoteACI = signalQuoteExplicitACIFromPayload(record.Payload)
 		w.signalActiveMu.Unlock()
 		defer func() {
 			w.signalActiveMu.Lock()
 			w.currentSignalGen = 0
 			w.currentSignalInboxID = ""
 			w.currentSignalReceivedAtMS = 0
+			w.currentSignalQuoteACI = ""
 			w.signalActiveMu.Unlock()
 			w.signalSwitchMu.Unlock()
 		}()
@@ -1151,27 +1154,33 @@ func (w *Worker) applyEvents(
 			// Resolve the target row BEFORE calling ApplySignalEditMutation so
 			// the mutation update, signal_message_edits insert, monotonic edit
 			// guard, and inbox acknowledgment all commit in one transaction.
+			var pAuthor, pExplicitACI string
+			var pTargetTS, pEditAtMS int64
+			if len(record.Payload) > 0 {
+				pAuthor, pExplicitACI, pTargetTS, pEditAtMS = signalEditInfoFromPayload(record.Payload)
+			}
 			if conversation.ConversationID != "" {
 				if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, targetRemoteID); errors.Is(getErr, sqlite.ErrNotFound) {
 					targetAuthor := strings.TrimSpace(mutation.TargetAuthor)
 					targetTS := mutation.TargetTimestampMS
-					if (targetAuthor == "" || targetTS <= 0) && len(record.Payload) > 0 {
-						pAuthor, pTargetTS, _ := signalEditInfoFromPayload(record.Payload)
-						if targetAuthor == "" {
-							targetAuthor = pAuthor
-						}
-						if targetTS <= 0 {
-							targetTS = pTargetTS
-						}
+					if targetAuthor == "" {
+						targetAuthor = pAuthor
+					}
+					if targetTS <= 0 {
+						targetTS = pTargetTS
+					}
+					explicitACI := pExplicitACI
+					if explicitACI == "" && targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
+						explicitACI = targetAuthor
 					}
 					foundTarget := false
-					if targetTS > 0 && targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
-						incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+					if targetTS > 0 && explicitACI != "" {
+						incomingTarget, found, incErr := w.resolveSignalIncomingParentByACI(
 							ctx,
 							accountID,
 							conversation.ConversationID,
 							remoteConversationID,
-							targetAuthor,
+							explicitACI,
 							targetTS,
 						)
 						if incErr != nil {
@@ -1182,17 +1191,15 @@ func (w *Worker) applyEvents(
 							foundTarget = true
 						}
 					}
-					if !foundTarget && targetTS > 0 && targetAuthor != "" {
-						editedTarget, found, editErr := w.messages.FindSignalTargetByEditTimestamp(
+					if !foundTarget && targetTS > 0 && (targetAuthor != "" || explicitACI != "") {
+						editedTarget, found, editErr := w.resolveSignalIncomingParentByEditTS(
 							ctx,
 							accountID,
 							conversation.ConversationID,
 							remoteConversationID,
 							targetAuthor,
+							explicitACI,
 							targetTS,
-							false,
-							false,
-							nil,
 						)
 						if editErr != nil {
 							return false, editErr
@@ -1206,8 +1213,7 @@ func (w *Worker) applyEvents(
 				}
 			}
 			editAtMS := mutation.OccurredAt.UnixMilli()
-			if editAtMS <= 0 && len(record.Payload) > 0 {
-				_, _, pEditAtMS := signalEditInfoFromPayload(record.Payload)
+			if editAtMS <= 0 {
 				editAtMS = pEditAtMS
 			}
 			updated, err = w.messages.ApplySignalEditMutation(
@@ -1245,6 +1251,67 @@ func (w *Worker) applyEvents(
 				Str("inbox_id", inboxID).
 				Str("remote_message_id", mutation.RemoteMessageID).
 				Msg("Ignored mutation for missing message")
+		}
+	}
+
+	// Synced outgoing edits (sentMessage.editMessage) from linked devices
+	// emit no bridge.Event from SignalDecoder, but must still record their
+	// edit timestamps and update the owned outgoing row monotonically so
+	// subsequent quotes to the outgoing edit timestamp resolve in v2.
+	if !history && platform == bridge.PlatformSignal && len(events) == 0 && len(record.Payload) > 0 {
+		if seConv, seAccount, seTargetTS, seEditAtMS, seBody, ok := signalSentEditInfoFromPayload(record.Payload); ok {
+			conversation, remoteConversationID, cErr := w.existingConversation(accountID, platform, seConv)
+			if cErr != nil && !errors.Is(cErr, sqlite.ErrNotFound) {
+				return false, cErr
+			}
+			if cErr == nil && conversation.ConversationID != "" {
+				tsStr := strconv.FormatInt(seTargetTS, 10)
+				target, found, tErr := w.resolveSignalOutgoingReactionTarget(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					remoteConversationID,
+					seTargetTS,
+					tsStr,
+					seAccount,
+					false,
+				)
+				if tErr != nil {
+					return false, tErr
+				}
+				if !found {
+					target, found, tErr = w.resolveSignalEditedOutgoingTarget(
+						ctx,
+						accountID,
+						conversation.ConversationID,
+						remoteConversationID,
+						seTargetTS,
+						seAccount,
+						false,
+					)
+					if tErr != nil {
+						return false, tErr
+					}
+				}
+				if found {
+					updated, uErr := w.messages.ApplySignalEditMutation(
+						ctx,
+						accountID,
+						conversation.ConversationID,
+						target.RemoteMessageID,
+						seBody,
+						inboxID,
+						seEditAtMS,
+					)
+					if uErr != nil {
+						return false, uErr
+					}
+					if updated {
+						w.counters.account(accountID).mutations.Add(1)
+						changed = true
+					}
+				}
+			}
 		}
 	}
 
@@ -2137,29 +2204,214 @@ func signalIncomingAuthorACIFromPayload(payload []byte) string {
 	if err != nil || env.DataMessage == nil {
 		return ""
 	}
-	aci := strings.ToLower(strings.TrimSpace(env.SourceUUID))
+	aci := strings.ToLower(strings.TrimSpace(env.SourceServiceID))
+	if aci == "" {
+		aci = strings.ToLower(strings.TrimSpace(env.SourceUUID))
+	}
 	if aci == "" || strings.HasPrefix(aci, "+") {
 		return ""
 	}
 	return aci
 }
 
-func signalEditInfoFromPayload(payload []byte) (targetAuthor string, targetSentTS int64, editAtMS int64) {
+func signalEditInfoFromPayload(payload []byte) (targetAuthor string, explicitACI string, targetSentTS int64, editAtMS int64) {
 	var frame signalJSONRPCFrame
 	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
-		return "", 0, 0
+		return "", "", 0, 0
 	}
 	_, env, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line)
 	if err != nil || env.EditMessage == nil || env.EditMessage.DataMessage == nil {
-		return "", 0, 0
+		return "", "", 0, 0
 	}
 	targetAuthor = resolvedSignalAddress(frame.ResolvedSource, signallive.EnvelopeSource(&env))
+	explicitACI = strings.ToLower(strings.TrimSpace(env.SourceServiceID))
+	if explicitACI == "" {
+		explicitACI = strings.ToLower(strings.TrimSpace(env.SourceUUID))
+	}
+	if strings.HasPrefix(explicitACI, "+") {
+		explicitACI = ""
+	}
 	targetSentTS = env.EditMessage.TargetSentTimestamp
 	editAtMS = env.EditMessage.DataMessage.Timestamp
 	if editAtMS <= 0 {
 		editAtMS = env.Timestamp
 	}
-	return targetAuthor, targetSentTS, editAtMS
+	return targetAuthor, explicitACI, targetSentTS, editAtMS
+}
+
+func signalQuoteExplicitACIFromPayload(payload []byte) string {
+	var frame signalJSONRPCFrame
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
+		return ""
+	}
+	_, env, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line)
+	if err != nil {
+		return ""
+	}
+	var quote *signallive.QuotedMessage
+	if env.DataMessage != nil && env.DataMessage.Quote != nil {
+		quote = env.DataMessage.Quote
+	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && env.SyncMessage.SentMessage.Quote != nil {
+		quote = env.SyncMessage.SentMessage.Quote
+	}
+	if quote == nil {
+		return ""
+	}
+	aci := strings.ToLower(strings.TrimSpace(quote.AuthorUUID))
+	if aci == "" {
+		if raw := strings.ToLower(strings.TrimSpace(quote.Author)); raw != "" && !strings.HasPrefix(raw, "+") {
+			aci = raw
+		}
+	}
+	if strings.HasPrefix(aci, "+") {
+		return ""
+	}
+	return aci
+}
+
+func signalSentEditInfoFromPayload(payload []byte) (remoteConvID string, account string, targetSentTS int64, editAtMS int64, body string, ok bool) {
+	var frame signalJSONRPCFrame
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
+		return "", "", 0, 0, "", false
+	}
+	resolvedAccount, env, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line)
+	if err != nil || env.SyncMessage == nil || env.SyncMessage.SentMessage == nil ||
+		env.SyncMessage.SentMessage.EditMessage == nil || env.SyncMessage.SentMessage.EditMessage.DataMessage == nil {
+		return "", "", 0, 0, "", false
+	}
+	sent := env.SyncMessage.SentMessage
+	edit := sent.EditMessage
+	if edit.TargetSentTimestamp <= 0 {
+		return "", "", 0, 0, "", false
+	}
+	groupID := ""
+	if edit.DataMessage.GroupInfo != nil {
+		groupID = strings.TrimSpace(edit.DataMessage.GroupInfo.GroupID)
+	}
+	if groupID == "" && sent.GroupInfo != nil {
+		groupID = strings.TrimSpace(sent.GroupInfo.GroupID)
+	}
+	dest := resolvedSignalAddress(frame.ResolvedDestination, signallive.SentTarget(sent))
+	if dest == "" && groupID == "" {
+		return "", "", 0, 0, "", false
+	}
+	remoteConvID = signallive.SignalConversationID(dest, groupID)
+	if groupID == "" && strings.TrimSpace(frame.ResolvedConversationID) != "" {
+		remoteConvID = strings.TrimSpace(frame.ResolvedConversationID)
+	}
+	editAtMS = edit.DataMessage.Timestamp
+	if editAtMS <= 0 {
+		editAtMS = sent.Timestamp
+	}
+	if editAtMS <= 0 {
+		editAtMS = env.Timestamp
+	}
+	return remoteConvID, strings.TrimSpace(resolvedAccount), edit.TargetSentTimestamp, editAtMS, edit.DataMessage.DisplayBody(), true
+}
+
+func (w *Worker) resolveSignalIncomingParentByACI(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	explicitACI string,
+	targetTS int64,
+) (sqlite.Message, bool, error) {
+	explicitACI = strings.TrimSpace(explicitACI)
+	if w == nil || w.messages == nil || explicitACI == "" || strings.HasPrefix(explicitACI, "+") || targetTS <= 0 {
+		return sqlite.Message{}, false, nil
+	}
+	matches := make(map[string]sqlite.Message)
+	// 1. Check durable provenance / inbox lookup.
+	if foundMsg, found, err := w.messages.FindSignalIncomingTargetByAuthorACI(
+		ctx,
+		accountID,
+		conversationID,
+		remoteConversationID,
+		explicitACI,
+		targetTS,
+	); err != nil {
+		return sqlite.Message{}, false, err
+	} else if found {
+		matches[foundMsg.MessageID] = foundMsg
+	}
+	// 2. Also check direct ACI-keyed remote_message_id (rescues formerly
+	//    ACI-only group messages whose author later gained a phone mapping).
+	spellings := []string{explicitACI}
+	if lower := strings.ToLower(explicitACI); lower != explicitACI {
+		spellings = append(spellings, lower)
+	}
+	if upper := strings.ToUpper(explicitACI); upper != explicitACI {
+		spellings = append(spellings, upper)
+	}
+	for _, spelling := range spellings {
+		aciRemote := v2keys.SignalIncomingSourceID(remoteConversationID, spelling, targetTS)
+		msg, err := w.messages.GetMessageByRemote(ctx, accountID, conversationID, aciRemote)
+		if err == nil {
+			if msg.Direction == sqlite.MessageDirectionIncoming &&
+				!strings.HasPrefix(msg.RemoteMessageID, "missing-edit:") &&
+				!strings.HasPrefix(strings.TrimSpace(msg.RemoteMessageID), "received:") {
+				matches[msg.MessageID] = msg
+			}
+		} else if !errors.Is(err, sqlite.ErrNotFound) {
+			return sqlite.Message{}, false, err
+		}
+	}
+	if len(matches) != 1 {
+		return sqlite.Message{}, false, nil
+	}
+	for _, msg := range matches {
+		return msg, true, nil
+	}
+	return sqlite.Message{}, false, nil
+}
+
+func (w *Worker) resolveSignalIncomingParentByEditTS(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	targetAuthor string,
+	explicitACI string,
+	editTS int64,
+) (sqlite.Message, bool, error) {
+	if w == nil || w.messages == nil || editTS <= 0 {
+		return sqlite.Message{}, false, nil
+	}
+	matches := make(map[string]sqlite.Message)
+	authors := make([]string, 0, 2)
+	if a := strings.TrimSpace(targetAuthor); a != "" {
+		authors = append(authors, a)
+	}
+	if b := strings.TrimSpace(explicitACI); b != "" && (len(authors) == 0 || !strings.EqualFold(authors[0], b)) {
+		authors = append(authors, b)
+	}
+	for _, author := range authors {
+		msg, found, err := w.messages.FindSignalTargetByEditTimestamp(
+			ctx,
+			accountID,
+			conversationID,
+			remoteConversationID,
+			author,
+			editTS,
+			false,
+			false,
+			nil,
+		)
+		if err != nil {
+			return sqlite.Message{}, false, err
+		}
+		if found {
+			matches[msg.MessageID] = msg
+		}
+	}
+	if len(matches) != 1 {
+		return sqlite.Message{}, false, nil
+	}
+	for _, msg := range matches {
+		return msg, true, nil
+	}
+	return sqlite.Message{}, false, nil
 }
 
 func (w *Worker) reconcileActiveSignalSelf(accountID, activeRaw string, keepIdentityIDs ...string) error {
@@ -2908,13 +3160,19 @@ func (w *Worker) messageProjection(
 					resolvedReply = ""
 				}
 			} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
-				if !strings.HasPrefix(replyAuthor, "+") && w.messages != nil {
-					if incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+				w.signalActiveMu.Lock()
+				explicitQuoteACI := w.currentSignalQuoteACI
+				w.signalActiveMu.Unlock()
+				if explicitQuoteACI == "" && !strings.HasPrefix(replyAuthor, "+") {
+					explicitQuoteACI = replyAuthor
+				}
+				if explicitQuoteACI != "" && w.messages != nil {
+					if incomingTarget, found, incErr := w.resolveSignalIncomingParentByACI(
 						ctx,
 						accountID,
 						conversation.ConversationID,
 						remoteConversationID,
-						replyAuthor,
+						explicitQuoteACI,
 						event.ReplyToTimestampMS,
 					); incErr != nil {
 						return sqlite.MessageProjection{}, nil, incErr
@@ -2923,16 +3181,14 @@ func (w *Worker) messageProjection(
 					}
 				}
 				if resolvedReply == reply {
-					if editedIn, eFound, eErr := w.messages.FindSignalTargetByEditTimestamp(
+					if editedIn, eFound, eErr := w.resolveSignalIncomingParentByEditTS(
 						ctx,
 						accountID,
 						conversation.ConversationID,
 						remoteConversationID,
 						replyAuthor,
+						explicitQuoteACI,
 						event.ReplyToTimestampMS,
-						false,
-						false,
-						nil,
 					); eErr != nil {
 						return sqlite.MessageProjection{}, nil, eErr
 					} else if eFound && editedIn.RemoteMessageID != remoteMessageID {

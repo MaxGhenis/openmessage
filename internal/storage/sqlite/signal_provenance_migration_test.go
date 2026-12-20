@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const signalProvenanceChecksum = "19c6ee0602e6e1e72152282c8142557810a600886bc1b3690e58277ee1722781"
@@ -85,6 +86,78 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			WHERE message_id = (SELECT MIN(message_id) FROM messages)
 		`); err == nil {
 			t.Fatal("zero signal_last_edit_at_ms succeeded, want CHECK failure")
+		}
+	})
+
+	t.Run("v14 upgrade protects edited row from stale edit replay and undated edit", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "upgrade-replay.sqlite3")
+		database, err := sql.Open("sqlite", storeDSN(path))
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		if err := enableWAL(context.Background(), database); err != nil {
+			_ = database.Close()
+			t.Fatalf("enableWAL(): %v", err)
+		}
+		if err := runMigrations(context.Background(), database, embeddedMigrations[:position]); err != nil {
+			_ = database.Close()
+			t.Fatalf("runMigrations(before 0015): %v", err)
+		}
+		// Seed a v14 Signal edited message (body from edit 300, no watermark
+		// column yet) and its processed inbox frames for edit 200 and edit 300.
+		for _, stmt := range []string{
+			`INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('sig', 'signal_cli', 1, 1)`,
+			`INSERT INTO identities (identity_id, account_id, kind, canonical_value, raw_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms) VALUES ('id-peer', 'sig', 'e164', '+15559997777', '+15559997777', 'Peer', 0, '{}', 1, 1)`,
+			`INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, title, notification_mode, is_favorite, last_message_at_ms, metadata_json, created_at_ms, updated_at_ms) VALUES ('conv-dm', 'sig', 'signal:+15559997777', 'direct', 'Peer', 'all', 0, 300, '{}', 1, 1)`,
+			`INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms) VALUES ('msg-1', 'conv-dm', 'sig', 'remote-1', 'id-peer', 'incoming', 'body from edit 300', 'edited', 100, 100, 300)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-e200', 'sig', 1, 'env:+15559997777:200', 'signal_jsonrpc', 1, 200, CAST('{"account":"+15551230000","resolved_source":"+15559997777","line":{"envelope":{"sourceNumber":"+15559997777","timestamp":200,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":200,"message":"body from edit 200"}}}}}' AS BLOB), 200)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-e300', 'sig', 1, 'env:+15559997777:300', 'signal_jsonrpc', 1, 300, CAST('{"account":"+15551230000","resolved_source":"+15559997777","line":{"envelope":{"sourceNumber":"+15559997777","timestamp":300,"editMessage":{"targetSentTimestamp":100,"dataMessage":{"timestamp":300,"message":"body from edit 300"}}}}}' AS BLOB), 300)`,
+			`INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload, processed_at_ms) VALUES ('in-undated', 'sig', 1, 'env:+15559997777:undated', 'signal_jsonrpc', 1, 350, CAST('{}' AS BLOB), NULL)`,
+		} {
+			if _, err := database.Exec(stmt); err != nil {
+				_ = database.Close()
+				t.Fatalf("seed v14 row (%s): %v", stmt, err)
+			}
+		}
+		if err := database.Close(); err != nil {
+			t.Fatalf("close v14 db: %v", err)
+		}
+
+		store, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(upgrade v14->v15): %v", err)
+		}
+		defer store.Close()
+		repo, err := NewMessageRepository(store, func() time.Time { return time.UnixMilli(400) })
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		// Replaying edit 200 after v14->v15 upgrade must backfill watermark 300
+		// and refuse to overwrite body from edit 300.
+		updated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", "body from edit 200", "in-e200", 200)
+		if err != nil || updated {
+			t.Fatalf("ApplySignalEditMutation(replayed edit 200) = (%v, %v), want (false, nil)", updated, err)
+		}
+		got, err := repo.GetMessage(context.Background(), "msg-1")
+		if err != nil || got.Body != "body from edit 300" || got.SignalLastEditAtMS == nil || *got.SignalLastEditAtMS != 300 {
+			t.Fatalf("post-replay message = (%+v, %v), want body='body from edit 300' watermark=300", got, err)
+		}
+		// Undated edit (editAtMS=0) must also be rejected once watermark 300 is established.
+		updatedUndated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", "undated overwrite", "in-undated", 0)
+		if err != nil || updatedUndated {
+			t.Fatalf("ApplySignalEditMutation(undated edit) = (%v, %v), want (false, nil)", updatedUndated, err)
+		}
+		gotAfterUndated, err := repo.GetMessage(context.Background(), "msg-1")
+		if err != nil || gotAfterUndated.Body != "body from edit 300" {
+			t.Fatalf("post-undated message = (%+v, %v), want body='body from edit 300'", gotAfterUndated, err)
+		}
+		// ApplyOutboundEditWithTimestamp records the edit timestamp in signal_message_edits.
+		if err := repo.ApplyOutboundEditWithTimestamp(context.Background(), "sig", "conv-dm", "msg-1", "body from edit 300", "outbound edit 500", 500); err != nil {
+			t.Fatalf("ApplyOutboundEditWithTimestamp(): %v", err)
+		}
+		var editCount int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_message_edits WHERE message_id = 'msg-1' AND edit_at_ms = 500`).Scan(&editCount); err != nil || editCount != 1 {
+			t.Fatalf("signal_message_edits count for outbound edit 500 = (%d, %v), want 1", editCount, err)
 		}
 	})
 }

@@ -224,64 +224,35 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 	// Quotes naming a Desktop-only edit timestamp (persisted in
 	// signal_desktop_edited.edit_ts rather than live signal_edit_times) still
 	// resolve through the same eligibility (including validated composite
-	// outgoing fallbacks) and author checks, using an indexed edit_ts probe
-	// followed by bounded primary-key lookups on messages.
+	// outgoing fallbacks) and author checks, using a single atomic snapshot
+	// CROSS JOIN driven by idx_signal_desktop_edited_edit_ts.
 	if timeMS > 0 {
-		idRows, dErr := s.db.Query(`
-			SELECT message_id
-			FROM signal_desktop_edited
-			WHERE edit_ts = ?
-			ORDER BY message_id ASC`,
-			timeMS,
+		dRows, dErr := s.db.Query(`
+			SELECT `+prefixedMessageColumns("m")+`
+			FROM signal_desktop_edited AS e
+			CROSS JOIN messages AS m
+				ON m.message_id = e.message_id
+			WHERE e.edit_ts = ?
+				AND +m.conversation_id = ?
+				AND m.source_platform = 'signal'
+				AND trim(m.source_id) NOT LIKE 'received:%'
+				AND m.message_id NOT LIKE 'signal:missing-edit:%'`,
+			timeMS, conversationID,
 		)
 		if dErr != nil {
 			return "", dErr
 		}
-		var desktopIDs []string
-		for idRows.Next() {
-			var id string
-			if scanErr := idRows.Scan(&id); scanErr != nil {
-				idRows.Close()
-				return "", scanErr
-			}
-			if !strings.HasPrefix(id, "signal:missing-edit:") {
-				desktopIDs = append(desktopIDs, id)
-			}
+		foundMsgs, scanErr := scanMessages(dRows)
+		dRows.Close()
+		if scanErr != nil {
+			return "", scanErr
 		}
-		if rowErr := idRows.Err(); rowErr != nil {
-			idRows.Close()
-			return "", rowErr
-		}
-		idRows.Close()
-		for _, id := range desktopIDs {
-			if _, already := editMatches[id]; already {
-				continue
+		for _, m := range foundMsgs {
+			if err := checkEditedCandidate(m); err != nil {
+				return "", err
 			}
-			mRows, mErr := s.db.Query(`
-				SELECT `+messageColumns+`
-				FROM messages
-				WHERE message_id = ?
-					AND +conversation_id = ?
-					AND source_platform = 'signal'
-					AND trim(source_id) NOT LIKE 'received:%'
-					AND message_id NOT LIKE 'signal:missing-edit:%'`,
-				id, conversationID,
-			)
-			if mErr != nil {
-				return "", mErr
-			}
-			foundMsgs, scanErr := scanMessages(mRows)
-			mRows.Close()
-			if scanErr != nil {
-				return "", scanErr
-			}
-			for _, m := range foundMsgs {
-				if err := checkEditedCandidate(m); err != nil {
-					return "", err
-				}
-				if len(editMatches) > 1 {
-					return "", nil
-				}
+			if len(editMatches) > 1 {
+				return "", nil
 			}
 		}
 	}
@@ -1061,59 +1032,47 @@ func (s *Store) FindSignalMessageByAuthorACI(conversationID, authorACI string, t
 	if s == nil || s.db == nil || conversationID == "" || authorACI == "" || strings.HasPrefix(authorACI, "+") || timestampMS <= 0 {
 		return nil, nil
 	}
-	idRows, err := s.db.Query(`
-		SELECT message_id
-		FROM signal_message_author_acis
-		WHERE conversation_id = ? AND author_aci = ? AND timestamp_ms = ?
-		ORDER BY message_id ASC`,
-		conversationID, authorACI, timestampMS,
+	rows, err := s.db.Query(`
+		SELECT `+prefixedMessageColumns("m")+`
+		FROM signal_message_author_acis AS a
+		CROSS JOIN messages AS m
+			ON m.message_id = a.message_id
+		WHERE a.conversation_id = ?
+			AND a.author_aci = ?
+			AND a.timestamp_ms = ?
+			AND +m.conversation_id = ?
+			AND m.source_platform = 'signal'
+			AND m.timestamp_ms > 0
+			AND m.message_id NOT LIKE 'signal:missing-edit:%'
+			AND trim(m.source_id) NOT LIKE 'received:%'
+			AND (NOT (m.message_id GLOB 'signal:[0-9]*' AND substr(m.message_id, 8) NOT GLOB '*[^0-9]*')
+				OR m.message_id = 'signal:' || m.timestamp_ms)
+			AND NOT (m.message_id GLOB 'signal:[0-9]*:*'
+				AND length(substr(m.message_id, 8, instr(substr(m.message_id, 8), ':') - 1)) > 0
+				AND substr(m.message_id, 8, instr(substr(m.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
+		LIMIT 2`,
+		conversationID, authorACI, timestampMS, conversationID,
 	)
 	if err != nil {
 		return nil, err
 	}
-	var candidateIDs []string
-	for idRows.Next() {
-		var id string
-		if scanErr := idRows.Scan(&id); scanErr != nil {
-			idRows.Close()
-			return nil, scanErr
-		}
-		candidateIDs = append(candidateIDs, id)
+	defer rows.Close()
+	matches, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
 	}
-	if rowErr := idRows.Err(); rowErr != nil {
-		idRows.Close()
-		return nil, rowErr
-	}
-	idRows.Close()
-	if len(candidateIDs) == 0 {
+	if len(matches) != 1 {
 		return nil, nil
 	}
-	var matched *Message
-	for _, id := range candidateIDs {
-		rows, qErr := s.db.Query(`
-			SELECT `+messageColumns+`
-			FROM messages
-			WHERE message_id = ?
-				AND +conversation_id = ?
-				AND `+signalDuplicateEligible,
-			id, conversationID,
-		)
-		if qErr != nil {
-			return nil, qErr
-		}
-		msgs, scanErr := scanMessages(rows)
-		rows.Close()
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		for _, m := range msgs {
-			if matched != nil {
-				return nil, nil
-			}
-			matched = m
-		}
+	return matches[0], nil
+}
+
+func prefixedMessageColumns(alias string) string {
+	parts := strings.Split(messageColumns, ",")
+	for i, part := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(part)
 	}
-	return matched, nil
+	return strings.Join(parts, ", ")
 }
 
 func (s *Store) messageMatchesAuthorACI(q signalReplyTargetQuerier, messageID string, authors []string) (bool, error) {
