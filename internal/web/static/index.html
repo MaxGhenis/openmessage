@@ -12766,10 +12766,19 @@ html[data-theme="light"] .theme-icon-moon {
     return String((item && (item.v2_idempotency_key || item.id)) || '').trim();
   }
 
+  function messageHasDeliveryConfirmationForItem(item, message) {
+    if (!item || !message || message._pendingSend || !message.IsFromMe) return false;
+    if (isFailedMessageStatus(message.Status) || isSendingMessageStatus(message.Status)) return false;
+    if (item.platform === 'sms' && state.v2Primary !== false && String(message.Status || '').trim().toUpperCase() === 'SENT') {
+      // V2 projects OutboxConfirmed Google sends as plain "sent" before Google delivery evidence arrives.
+      return false;
+    }
+    return true;
+  }
+
   function queuedSendConfirmedByMessage(item, message) {
-    if (!item || item.status !== 'failed' || !message || message._pendingSend) return false;
-    if (item.platform === 'sms' && state.v2Primary !== false) return false;
-    if (!message.IsFromMe || isFailedMessageStatus(message.Status) || isSendingMessageStatus(message.Status)) return false;
+    if (!item || item.status !== 'failed') return false;
+    if (!messageHasDeliveryConfirmationForItem(item, message)) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     const messageKey = String(message.idempotency_key || '').trim();
     const effectiveKey = queuedSendEffectiveKey(item);
@@ -12864,10 +12873,12 @@ html[data-theme="light"] .theme-icon-moon {
       }
       if (String(item.status || '').trim() === 'sending') {
         const sendingAt = Number(item.sending_at || 0);
-        const v2GoogleDeferred = item.platform === 'sms' && state.v2Primary !== false;
-        const stillConfirmed = !v2GoogleDeferred
-          && item.conversation_id === conversationID
+        const hasConfirmedMessage = item.conversation_id === conversationID
           && confirmedIDSet.has(effectiveKey)
+          && confirmedMessages.some(message => String(message.ConversationID || '') === conversationID
+            && String(message.idempotency_key || '').trim() === effectiveKey
+            && messageHasDeliveryConfirmationForItem(item, message));
+        const stillConfirmed = hasConfirmedMessage
           && !nonConfirmedKeySet.has(effectiveKey);
         const matchesConfirmedSending = !inMemoryIDs.has(item.id)
           && stillConfirmed
@@ -14704,7 +14715,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (state.v2Primary === true) {
       return !!message.IsFromMe &&
         (platform === '' || platform === 'sms') &&
-        (status === 'OUTGOING_SENDING' || status === 'SENDING');
+        (status === 'OUTGOING_SENDING' || (status === 'SENDING' && !id.startsWith('v2msg:')));
     }
     return !!message.IsFromMe && status === 'OUTGOING_SENDING';
   }

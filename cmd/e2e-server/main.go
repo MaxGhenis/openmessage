@@ -1284,6 +1284,11 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 	if attachment != nil {
 		attachments = append(attachments, *attachment)
 	}
+	var legacySendStatus *string
+	if msg.IsFromMe && strings.TrimSpace(msg.Status) != "" {
+		rawStatus := strings.TrimSpace(msg.Status)
+		legacySendStatus = &rawStatus
+	}
 	if err := repository.ImportMessage(context.Background(), sqlite.MessageProjection{Message: sqlite.Message{
 		MessageID:        messageID,
 		ConversationID:   conversationID,
@@ -1292,6 +1297,7 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		SenderIdentityID: senderIdentityID,
 		Direction:        direction,
 		Body:             msg.Body,
+		LegacySendStatus: legacySendStatus,
 		State:            sqlite.MessageStateActive,
 		OccurredAtMS:     msg.TimestampMS,
 	}, Attachments: attachments}); err != nil {
