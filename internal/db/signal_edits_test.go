@@ -102,6 +102,7 @@ func TestSignalQuotedMessageID(t *testing.T) {
 		{MessageID: "signal:4000", ConversationID: chat, SenderNumber: "+15559990000", IsFromMe: true},
 		{MessageID: "signal:5000", ConversationID: "signal-group:g", IsFromMe: true},
 		{MessageID: "signal:missing-edit:0c", ConversationID: chat, SenderNumber: taylor},
+		{MessageID: "signal:0r", ConversationID: chat, SenderNumber: taylor, SourceID: "received:0r"},
 	} {
 		m.SourcePlatform = "signal"
 		if err := store.UpsertMessage(m); err != nil {
@@ -131,6 +132,8 @@ func TestSignalQuotedMessageID(t *testing.T) {
 		{"Taylor's, by the time of its edit", nil, []string{taylor}, 61_000, "signal:0a"},
 		{"mine, when Taylor edited then", nil, []string{me}, 61_000, ""},
 		{"Taylor's edit, whose message hasn't arrived", nil, []string{taylor}, 71_000, ""},
+		{"Taylor's, stored only with a received: source ID", []string{"signal:0r"}, []string{taylor}, 1_000, ""},
+		{"Taylor's, by edit time even when a received: row collides on direct ID", []string{"signal:0r"}, []string{taylor}, 61_000, "signal:0a"},
 	} {
 		got, err := store.SignalQuotedMessageID(chat, tc.ids, tc.authors, tc.authors[0] == me, tc.at)
 		if err != nil {

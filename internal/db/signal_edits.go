@@ -51,7 +51,11 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		if err != nil {
 			return "", err
 		}
-		if quoted(m) {
+		// A Signal Desktop row with no sent timestamp keeps the incoming message
+		// ID hash of its received time, marked with "received:" in SourceID.
+		// Signal quotes name a message by its sent or edit time, never its
+		// received time, so skip received-only rows during direct ID lookup.
+		if quoted(m) && !strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
 			return m.MessageID, nil
 		}
 	}

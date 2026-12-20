@@ -75,6 +75,12 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 		{"mine, stored by the Signal Desktop import",
 			&db.Message{MessageID: localOutgoingMessageID(thread, chainStart, ""), Body: "imported", TimestampMS: chainStart, SenderNumber: chainMe, IsFromMe: true},
 			[]chainStep{reply(quoteOf(0, chainMe))}, "imported"},
+		{"theirs, stored only by received time",
+			&db.Message{MessageID: "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart, ""), SourceID: "received:" + signalIncomingSourceID(thread, chainTaylor, chainStart, ""), Body: "received-only", TimestampMS: chainStart, SenderNumber: chainTaylor},
+			[]chainStep{reply(quoteOf(0, chainTaylor))}, ""},
+		{"theirs, after an edit, when another message was received at the edit time",
+			&db.Message{MessageID: "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+m, ""), SourceID: "received:" + signalIncomingSourceID(thread, chainTaylor, chainStart+m, ""), Body: "received-at-edit-time", TimestampMS: chainStart + m, SenderNumber: chainTaylor},
+			[]chainStep{theirs, edit(m, "theirs 2", false), reply(quoteOf(m, chainTaylor))}, "theirs 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := openChainBridge(t, t.TempDir())
