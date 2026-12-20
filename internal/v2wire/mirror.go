@@ -451,6 +451,14 @@ func v2GoogleExpectedTarget(
 	v2 *sqlite.Store,
 	conv sqlite.Conversation,
 ) (*sqlite.ExpectedTarget, map[string]struct{}, error) {
+	return v2GoogleExpectedTargetWithExtraSelf(v2, conv, nil)
+}
+
+func v2GoogleExpectedTargetWithExtraSelf(
+	v2 *sqlite.Store,
+	conv sqlite.Conversation,
+	extraSelfKeys map[string]struct{},
+) (*sqlite.ExpectedTarget, map[string]struct{}, error) {
 	if v2 == nil || conv.AccountID != googleAccountID {
 		return nil, nil, nil
 	}
@@ -465,31 +473,46 @@ func v2GoogleExpectedTarget(
 	if err != nil {
 		return nil, nil, err
 	}
-	selfKeys := make(map[string]struct{}, len(v2Self))
+	selfKeys := make(map[string]struct{}, len(v2Self)+len(extraSelfKeys))
 	for _, id := range v2Self {
 		selfKeys[googleIdentityCanonicalKey(conv.AccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+	}
+	for k := range extraSelfKeys {
+		selfKeys[k] = struct{}{}
 	}
 	v2PeerKeys := make(map[string]struct{}, len(v2Peers))
 	peerIDs := make([]string, 0, len(v2Peers))
 	peerKeyList := make([]string, 0, len(v2Peers))
+	var selfIDs []string
 	for _, peer := range v2Peers {
 		key := googleIdentityCanonicalKey(conv.AccountID, peer.Kind, peer.CanonicalValue)
-		if _, isSelf := selfKeys[key]; !isSelf {
-			if _, seen := v2PeerKeys[key]; !seen {
-				v2PeerKeys[key] = struct{}{}
-				peerKeyList = append(peerKeyList, key)
-			}
-			peerIDs = append(peerIDs, peer.IdentityID)
+		if _, isSelf := selfKeys[key]; isSelf {
+			selfIDs = append(selfIDs, peer.IdentityID)
+			continue
 		}
+		if _, seen := v2PeerKeys[key]; !seen {
+			v2PeerKeys[key] = struct{}{}
+			peerKeyList = append(peerKeyList, key)
+		}
+		peerIDs = append(peerIDs, peer.IdentityID)
 	}
 	if len(v2PeerKeys) == 0 {
 		return nil, selfKeys, nil
+	}
+	var selfKeyList []string
+	if len(selfKeys) > 0 {
+		selfKeyList = make([]string, 0, len(selfKeys))
+		for k := range selfKeys {
+			selfKeyList = append(selfKeyList, k)
+		}
 	}
 	return &sqlite.ExpectedTarget{
 		Kind:                 conv.Kind,
 		RemoteConversationID: conv.RemoteConversationID,
 		PeerIdentityIDs:      peerIDs,
 		PeerKeys:             peerKeyList,
+		SelfKeys:             selfKeyList,
+		SelfIdentityIDs:      selfIDs,
 	}, selfKeys, nil
 }
 
@@ -532,20 +555,16 @@ func checkGoogleLegacyRoster(
 	if legacyConv.IsGroup != (conv.Kind == sqlite.ConversationKindGroup) {
 		return googleRosterMismatch, nil, nil
 	}
-	expected, selfKeys, err := v2GoogleExpectedTarget(v2, conv)
+	legacySelf := mergeLegacySelfKeys(nil, legacyConv)
+	expected, selfKeys, err := v2GoogleExpectedTargetWithExtraSelf(v2, conv, legacySelf)
 	if err != nil {
 		return googleRosterUnavailable, nil, err
 	}
 	if expected == nil {
 		return googleRosterUnavailable, nil, nil
 	}
-	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
-	filteredPeerKeys := filterOutKeys(expected.PeerKeys, selfKeys)
-	if len(filteredPeerKeys) == 0 {
-		return googleRosterUnavailable, expected, nil
-	}
-	v2PeerKeys := make(map[string]struct{}, len(filteredPeerKeys))
-	for _, k := range filteredPeerKeys {
+	v2PeerKeys := make(map[string]struct{}, len(expected.PeerKeys))
+	for _, k := range expected.PeerKeys {
 		v2PeerKeys[k] = struct{}{}
 	}
 	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
@@ -557,7 +576,6 @@ func checkGoogleLegacyRoster(
 	case googleRosterUnavailable:
 		return googleRosterUnavailable, expected, nil
 	}
-	expected.PeerKeys = filteredPeerKeys
 	expected.ExactPeers = true
 	return googleRosterMatch, expected, nil
 }
@@ -682,6 +700,9 @@ func checkLegacyAgainstExpectedTarget(
 		}
 	}
 	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
+	for _, k := range expected.SelfKeys {
+		selfKeys[k] = struct{}{}
+	}
 	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
 	want := filterOutKeyMap(expected.PeerKeys, selfKeys)
 	if len(want) == 0 {
@@ -767,18 +788,31 @@ func AdoptedPendingRowFilter(
 			if legacyConv.IsGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 				return false, nil
 			}
-			want := filterOutKeyMap(expected.PeerKeys, filterSelfKeys)
+			rowSelfKeys := filterSelfKeys
+			rowLegacyPeerKeys := legacyPeerKeys
+			rowLegacyParseState := legacyParseState
+			if len(expected.SelfKeys) > 0 {
+				rowSelfKeys = make(map[string]struct{}, len(filterSelfKeys)+len(expected.SelfKeys))
+				for k := range filterSelfKeys {
+					rowSelfKeys[k] = struct{}{}
+				}
+				for _, k := range expected.SelfKeys {
+					rowSelfKeys[k] = struct{}{}
+				}
+				rowLegacyPeerKeys, rowLegacyParseState = parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, rowSelfKeys)
+			}
+			want := filterOutKeyMap(expected.PeerKeys, rowSelfKeys)
 			if len(want) == 0 {
 				return false, nil
 			}
-			switch compareLegacyPeerKeys(legacyPeerKeys, legacyParseState, want) {
+			switch compareLegacyPeerKeys(rowLegacyPeerKeys, rowLegacyParseState, want) {
 			case googleRosterMatch, googleRosterUnavailable:
 				// Match or genuinely empty temporary roster refresh.
 			default:
 				// Reject both verified mismatches and malformed/incomplete rosters.
 				return false, nil
 			}
-			if v2Conv.Kind != expected.Kind || curV2Expected == nil || !sameStringSet(filterOutKeys(curV2Expected.PeerKeys, filterSelfKeys), filterOutKeys(expected.PeerKeys, filterSelfKeys)) {
+			if v2Conv.Kind != expected.Kind || curV2Expected == nil || !sameStringSet(filterOutKeys(curV2Expected.PeerKeys, rowSelfKeys), filterOutKeys(expected.PeerKeys, rowSelfKeys)) {
 				return false, nil
 			}
 		}

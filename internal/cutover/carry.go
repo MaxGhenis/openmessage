@@ -498,18 +498,24 @@ func verifyCarryExpectedTarget(
 	if err != nil {
 		return nil, "", err
 	}
-	selfKeys := make(map[string]struct{}, len(selfIDs))
+	selfKeys := make(map[string]struct{}, len(selfIDs)+len(expected.SelfKeys))
 	for _, id := range selfIDs {
 		selfKeys[carryIdentityCanonicalKey(accountID, id.Kind, id.CanonicalValue)] = struct{}{}
 	}
+	for _, k := range expected.SelfKeys {
+		selfKeys[k] = struct{}{}
+	}
 	freshPeerKeys := make(map[string]struct{}, len(peers))
 	freshPeerIDs := make([]string, 0, len(peers))
+	var freshSelfIDs []string
 	for _, peer := range peers {
 		key := carryIdentityCanonicalKey(accountID, peer.Kind, peer.CanonicalValue)
-		if _, isSelf := selfKeys[key]; !isSelf {
-			freshPeerKeys[key] = struct{}{}
-			freshPeerIDs = append(freshPeerIDs, peer.IdentityID)
+		if _, isSelf := selfKeys[key]; isSelf {
+			freshSelfIDs = append(freshSelfIDs, peer.IdentityID)
+			continue
 		}
+		freshPeerKeys[key] = struct{}{}
+		freshPeerIDs = append(freshPeerIDs, peer.IdentityID)
 	}
 	if len(freshPeerKeys) == 0 {
 		return nil, "fresh conversation has no peer roster matching expected recipient", nil
@@ -533,11 +539,20 @@ func verifyCarryExpectedTarget(
 			return nil, "fresh conversation peer roster does not match expected recipient", nil
 		}
 	}
+	var carriedSelfKeys []string
+	if len(selfKeys) > 0 {
+		carriedSelfKeys = make([]string, 0, len(selfKeys))
+		for k := range selfKeys {
+			carriedSelfKeys = append(carriedSelfKeys, k)
+		}
+	}
 	return &sqlite.ExpectedTarget{
 		Kind:                 conversation.Kind,
 		RemoteConversationID: conversation.RemoteConversationID,
 		PeerIdentityIDs:      freshPeerIDs,
 		PeerKeys:             filteredPeerKeys,
+		SelfKeys:             carriedSelfKeys,
+		SelfIdentityIDs:      freshSelfIDs,
 		ExactPeers:           expected.ExactPeers,
 	}, "", nil
 }

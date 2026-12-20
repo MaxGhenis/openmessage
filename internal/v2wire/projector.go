@@ -226,6 +226,9 @@ func (p *Projector) buildLegacyExpectedTargetGuard(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
+	for _, k := range expected.SelfKeys {
+		selfKeys[k] = struct{}{}
+	}
 	return func(participants string, isGroup bool, sourcePlatform string) (bool, bool) {
 		if routedAcct, ok := accountForLegacyConversationMeta(expected.RemoteConversationID, sourcePlatform); !ok || routedAcct != googleAccountID {
 			return false, false

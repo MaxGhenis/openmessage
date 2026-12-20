@@ -1670,6 +1670,7 @@ func expectedTargetMismatch(
 			conversation.Kind,
 		)
 	}
+	effectivePeerIDs := filterPeerIDsExcluding(currentPeerIDs, expected.SelfIdentityIDs)
 	if expected.ExactPeers {
 		if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
 			return nil, fmt.Errorf(
@@ -1679,27 +1680,45 @@ func expectedTargetMismatch(
 				conversation.RemoteConversationID,
 			)
 		}
-		if len(expected.PeerIdentityIDs) > 0 && !exactPeerIDsMatch(expected.PeerIdentityIDs, currentPeerIDs) {
+		if len(expected.PeerIdentityIDs) > 0 && !exactPeerIDsMatch(expected.PeerIdentityIDs, effectivePeerIDs) {
 			return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 		}
 		return expected, nil
 	}
 	if len(expected.PeerIdentityIDs) > 0 {
 		if conversation.Kind == sqlite.ConversationKindGroup {
-			if len(currentPeerIDs) == 0 || !peerIDsOverlap(expected.PeerIdentityIDs, currentPeerIDs) {
+			if len(effectivePeerIDs) == 0 || !peerIDsOverlap(expected.PeerIdentityIDs, effectivePeerIDs) {
 				return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 			}
-		} else if !exactPeerIDsMatch(expected.PeerIdentityIDs, currentPeerIDs) {
+		} else if !exactPeerIDsMatch(expected.PeerIdentityIDs, effectivePeerIDs) {
 			return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 		}
 	}
 	return expected, nil
 }
 
+func filterPeerIDsExcluding(ids []string, exclude []string) []string {
+	if len(exclude) == 0 || len(ids) == 0 {
+		return ids
+	}
+	skip := make(map[string]struct{}, len(exclude))
+	for _, id := range exclude {
+		skip[id] = struct{}{}
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, drop := skip[id]; !drop {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // applyExpectedTargetToConversationRef configures ExactPeers on ref when
-// required by expected and moves any v2 participant excluded at adoption time
+// required by expected, moves any v2 participant excluded at adoption time
 // (such as a legacy-only is_me owner identity absent from expected.PeerKeys)
-// from ref.Peers into ref.Self so remote Google target checks stay consistent.
+// from ref.Peers into ref.Self, and appends any persisted expected.SelfKeys
+// (even when absent from v2) to ref.Self so remote Google checks stay consistent.
 func applyExpectedTargetToConversationRef(
 	ref *bridge.ConversationRef,
 	accountID string,
@@ -1709,6 +1728,29 @@ func applyExpectedTargetToConversationRef(
 		return
 	}
 	ref.ExactPeers = true
+	seenSelf := make(map[string]struct{}, len(ref.Self)+len(expected.SelfKeys))
+	for _, s := range ref.Self {
+		canonKey := s.Kind + "\x1f" + strings.TrimSpace(s.Canonical)
+		if key, err := v2keys.IdentityKey(accountID, "sms", s.Canonical); err == nil {
+			canonKey = key.Kind + "\x1f" + key.Canonical
+		}
+		seenSelf[canonKey] = struct{}{}
+	}
+	appendSelf := func(canonKey string, identity bridge.IdentityRef) {
+		if _, exists := seenSelf[canonKey]; exists {
+			return
+		}
+		seenSelf[canonKey] = struct{}{}
+		identity.IsSelf = true
+		ref.Self = append(ref.Self, identity)
+	}
+	for _, selfKey := range expected.SelfKeys {
+		kind, canonical, ok := strings.Cut(selfKey, "\x1f")
+		if !ok || strings.TrimSpace(kind) == "" || strings.TrimSpace(canonical) == "" {
+			continue
+		}
+		appendSelf(selfKey, bridge.IdentityRef{Kind: kind, Canonical: canonical, IsSelf: true})
+	}
 	if len(expected.PeerKeys) == 0 || len(ref.Peers) == 0 {
 		return
 	}
@@ -1725,8 +1767,7 @@ func applyExpectedTargetToConversationRef(
 		if _, keep := wantKeys[canonKey]; keep {
 			filteredPeers = append(filteredPeers, peer)
 		} else {
-			peer.IsSelf = true
-			ref.Self = append(ref.Self, peer)
+			appendSelf(canonKey, peer)
 		}
 	}
 	if len(filteredPeers) > 0 {

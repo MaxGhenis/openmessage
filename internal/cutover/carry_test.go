@@ -13,6 +13,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const carryTestNowMS int64 = 2_100_000_000_000
@@ -942,13 +943,14 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 
 	t.Run("carries adopted google send when fresh migration recognizes legacy-only self identity", func(t *testing.T) {
 		ctx := context.Background()
-		old := newCarryTestEndpoint(t, "old")
-		fresh := newCarryTestEndpoint(t, "fresh")
+		now := time.UnixMilli(carryTestNowMS)
+		old := openCarryTestEndpoint(t, "old-self-carry", now)
+		fresh := openCarryTestEndpoint(t, "fresh-self-carry", now.Add(time.Second))
 		const remoteConv = "google-thread-self-carry"
 		oldConvID := v2keys.DeriveID("conversation", "google-primary", remoteConv)
 		freshConvID := v2keys.DeriveID("conversation", "google-primary", remoteConv)
 
-		seedEndpoint := func(ep carryTestEndpoint, convID string, ownerIsSelf bool) (aliceID, ownerID string) {
+		seedEndpoint := func(ep Endpoint, convID string, ownerIsSelf bool) (aliceID, ownerID string) {
 			if err := ep.Store.UpsertAccount(sqlite.Account{
 				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google",
 				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
@@ -986,15 +988,16 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 		oldAliceID, oldOwnerID := seedEndpoint(old, oldConvID, false)
 		seedEndpoint(fresh, freshConvID, true)
 
-		if _, err := old.OutboxRepository.EnqueueText(ctx, sqlite.EnqueueTextParams{
+		item := sqlite.NewOutboxItem{
 			OutboxID:           "old-outbox-self-carry",
 			AccountID:          "google-primary",
 			ConversationID:     oldConvID,
+			Kind:               sqlite.OutboxKindText,
+			IdempotencyKey:     "key-self-carry",
+			PayloadHash:        "hash-self-carry",
+			Operation:          "text.send",
 			LocalMessageID:     "old-msg-self-carry",
 			TransportRequestID: "old-req-self-carry",
-			IdempotencyKey:     "key-self-carry",
-			Body:               "hello alice",
-			PayloadHash:        "hash-self-carry",
 			ExpectedTarget: &sqlite.ExpectedTarget{
 				Kind:                 sqlite.ConversationKindDirect,
 				RemoteConversationID: remoteConv,
@@ -1002,9 +1005,19 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 				PeerKeys:             []string{"e164\x1f+15550001111", "e164\x1f+15550009090"},
 				ExactPeers:           true,
 			},
-			NowMS: carryTestNowMS,
+			ScheduledForMS: carryTestNowMS,
+		}
+		if _, _, err := old.OutboxRepository.EnqueueOutgoingMessage(ctx, item, sqlite.Message{
+			MessageID:       item.LocalMessageID,
+			ConversationID:  oldConvID,
+			AccountID:       "google-primary",
+			RemoteMessageID: item.TransportRequestID,
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "hello alice",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    carryTestNowMS,
 		}); err != nil {
-			t.Fatalf("EnqueueText(old): %v", err)
+			t.Fatalf("EnqueueOutgoingMessage(old): %v", err)
 		}
 
 		rep, err := CarryPendingOutbox(ctx, old, fresh)

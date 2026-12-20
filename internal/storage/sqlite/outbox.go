@@ -60,7 +60,26 @@ type ExpectedTarget struct {
 	RemoteConversationID string           `json:"remote_conversation_id"`
 	PeerIdentityIDs      []string         `json:"peer_identity_ids"`
 	PeerKeys             []string         `json:"peer_keys,omitempty"`
+	SelfKeys             []string         `json:"self_keys,omitempty"`
+	SelfIdentityIDs      []string         `json:"self_identity_ids,omitempty"`
 	ExactPeers           bool             `json:"exact_peers,omitempty"`
+}
+
+func filterPeerIDMapExcluding(peers map[string]struct{}, exclude []string) map[string]struct{} {
+	if len(exclude) == 0 || len(peers) == 0 {
+		return peers
+	}
+	skip := make(map[string]struct{}, len(exclude))
+	for _, id := range exclude {
+		skip[id] = struct{}{}
+	}
+	filtered := make(map[string]struct{}, len(peers))
+	for id := range peers {
+		if _, drop := skip[id]; !drop {
+			filtered[id] = struct{}{}
+		}
+	}
+	return filtered
 }
 
 func expectedTargetMatchesCurrent(
@@ -75,11 +94,12 @@ func expectedTargetMatchesCurrent(
 	if target.Kind != "" && currentKind != target.Kind {
 		return false
 	}
+	effectivePeers := filterPeerIDMapExcluding(currentPeers, target.SelfIdentityIDs)
 	if target.ExactPeers {
 		if target.RemoteConversationID != "" && currentRemoteID != target.RemoteConversationID {
 			return false
 		}
-		if len(target.PeerIdentityIDs) > 0 && !peerIDSetExactMatch(target.PeerIdentityIDs, currentPeers) {
+		if len(target.PeerIdentityIDs) > 0 && !peerIDSetExactMatch(target.PeerIdentityIDs, effectivePeers) {
 			return false
 		}
 		return true
@@ -91,7 +111,7 @@ func expectedTargetMatchesCurrent(
 	for _, id := range target.PeerIdentityIDs {
 		expectedPeers[id] = struct{}{}
 	}
-	return !googleRosterInvalidatesPendingSends(currentKind, expectedPeers, currentPeers)
+	return !googleRosterInvalidatesPendingSends(currentKind, expectedPeers, effectivePeers)
 }
 
 func marshalExpectedTarget(target *ExpectedTarget) (*string, error) {
@@ -106,6 +126,14 @@ func marshalExpectedTarget(target *ExpectedTarget) (*string, error) {
 	if len(target.PeerKeys) > 0 {
 		normalized.PeerKeys = append([]string(nil), target.PeerKeys...)
 		sort.Strings(normalized.PeerKeys)
+	}
+	if len(target.SelfKeys) > 0 {
+		normalized.SelfKeys = append([]string(nil), target.SelfKeys...)
+		sort.Strings(normalized.SelfKeys)
+	}
+	if len(target.SelfIdentityIDs) > 0 {
+		normalized.SelfIdentityIDs = append([]string(nil), target.SelfIdentityIDs...)
+		sort.Strings(normalized.SelfIdentityIDs)
 	}
 	raw, err := json.Marshal(normalized)
 	if err != nil {
