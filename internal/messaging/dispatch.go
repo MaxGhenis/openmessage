@@ -1621,6 +1621,23 @@ func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversa
 	if err != nil {
 		return bridge.ConversationRef{}, nil, nil, nil, err
 	}
+	// Because peer and self reads execute as separate queries and IsSelf is
+	// monotonic (false -> true), an identity marked IsSelf between the two reads
+	// can appear in both slices. Exclude any self identity from peers so both
+	// ExpectedTarget verification and the outgoing ConversationRef stay consistent.
+	if len(self) > 0 && len(peers) > 0 {
+		selfIDs := make(map[string]struct{}, len(self))
+		for _, id := range self {
+			selfIDs[id.IdentityID] = struct{}{}
+		}
+		filtered := make([]sqlite.Identity, 0, len(peers))
+		for _, peer := range peers {
+			if _, isSelf := selfIDs[peer.IdentityID]; !isSelf {
+				filtered = append(filtered, peer)
+			}
+		}
+		peers = filtered
+	}
 	peerIDs := make([]string, 0, len(peers))
 	for _, peer := range peers {
 		peerIDs = append(peerIDs, peer.IdentityID)

@@ -2177,7 +2177,7 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			ConversationID: convID,
 			Body:           "native send-again before owner learned self",
 			IdempotencyKey: "native-learned-self-sa-orig",
-			NotBefore:      &future,
+			NotBefore:      future,
 		})
 		if err != nil {
 			t.Fatalf("SubmitTextV2(send-again case): %v", err)
