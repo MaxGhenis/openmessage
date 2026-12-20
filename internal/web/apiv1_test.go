@@ -537,6 +537,7 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		`[{"name":"Bob","number":"+15550009999"}]`,
 		`[{"number":"+15550009999"},{"name":"Unknown"}]`,
 		`[{"number":"+15550009999"},{"id":7}]`,
+		`[{"number":"+15550009999","id":7}]`,
 		`not-valid-json`,
 	} {
 		if err := h.legacy.UpsertConversation(&db.Conversation{

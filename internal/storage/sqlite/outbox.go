@@ -183,19 +183,15 @@ type OutboxItem struct {
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
 // conversation IDs leave their respective dimensions unfiltered.
-// PendingCursor is a keyset pagination bookmark matching ListPending's
-// deterministic (due_ms, created_at_ms, outbox_id) ordering.
-type PendingCursor struct {
-	DueMS       int64
-	CreatedAtMS int64
-	OutboxID    string
-}
-
 type ListPendingParams struct {
 	AccountID      string
 	ConversationID string
 	Limit          int
-	After          *PendingCursor
+	// Filter optionally selects matching rows inside a single read-only SQLite
+	// snapshot before Limit is applied so concurrent dispatch transitions cannot
+	// skip or duplicate deliveries. Callers must pass a pure predicate that does
+	// not issue re-entrant queries on the same store.
+	Filter func(PendingRow) (bool, error)
 }
 
 // PendingRow embeds the durable outbox row and carries nullable sources used
@@ -1438,7 +1434,7 @@ func (r *OutboxRepository) ListPending(
 		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
 		LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id
 		WHERE o.state IN ('queued','dispatching','not_dispatched','uncertain','store_failed')`
-	args := make([]any, 0, 9)
+	args := make([]any, 0, 3)
 	if p.AccountID != "" {
 		query += ` AND o.account_id = ?`
 		args = append(args, p.AccountID)
@@ -1447,30 +1443,55 @@ func (r *OutboxRepository) ListPending(
 		query += ` AND o.conversation_id = ?`
 		args = append(args, p.ConversationID)
 	}
-	if p.After != nil {
-		query += ` AND (
-			COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms) > ?
-			OR (COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms) = ? AND o.created_at_ms > ?)
-			OR (COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms) = ? AND o.created_at_ms = ? AND o.outbox_id > ?)
-		)`
-		args = append(args,
-			p.After.DueMS,
-			p.After.DueMS, p.After.CreatedAtMS,
-			p.After.DueMS, p.After.CreatedAtMS, p.After.OutboxID,
-		)
-	}
 	query += `
-		ORDER BY COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms), o.created_at_ms, o.outbox_id
+		ORDER BY COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms), o.created_at_ms, o.outbox_id`
+	if p.Filter == nil {
+		query += `
 		LIMIT ?`
-	args = append(args, p.Limit)
+		args = append(args, p.Limit)
+		rows, err := r.store.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list pending outbox items: query: %w", err)
+		}
+		items, err := collectRows(rows, scanPendingRow)
+		if err != nil {
+			return nil, fmt.Errorf("list pending outbox items: scan: %w", err)
+		}
+		return items, nil
+	}
 
-	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	tx, err := r.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("list pending outbox items: begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending outbox items: query: %w", err)
 	}
-	items, err := collectRows(rows, scanPendingRow)
-	if err != nil {
-		return nil, fmt.Errorf("list pending outbox items: scan: %w", err)
+	defer rows.Close()
+
+	items := make([]PendingRow, 0, p.Limit)
+	for rows.Next() {
+		item, serr := scanPendingRow(rows)
+		if serr != nil {
+			return nil, fmt.Errorf("list pending outbox items: scan: %w", serr)
+		}
+		keep, ferr := p.Filter(item)
+		if ferr != nil {
+			return nil, fmt.Errorf("list pending outbox items: filter %q: %w", item.OutboxID, ferr)
+		}
+		if !keep {
+			continue
+		}
+		items = append(items, item)
+		if len(items) >= p.Limit {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list pending outbox items: iterate: %w", err)
 	}
 	return items, nil
 }

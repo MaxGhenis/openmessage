@@ -546,7 +546,12 @@ func (a *v1API) listPending(w http.ResponseWriter, r *http.Request) {
 		Limit:          queryIntClamped(r, "limit", 100, 500),
 	}
 	if adoptedLegacyRead {
-		query.Filter = v2wire.AdoptedPendingRowFilter(a.legacy, a.v2.V2Store, requestedConversationID)
+		filter, err := v2wire.AdoptedPendingRowFilter(a.legacy, a.v2.V2Store, requestedConversationID, conversationID)
+		if err != nil {
+			a.writeError(w, err)
+			return
+		}
+		query.Filter = filter
 	}
 	deliveries, err := a.v2.Service.ListPending(r.Context(), query)
 	if err != nil {

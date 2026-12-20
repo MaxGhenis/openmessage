@@ -237,19 +237,16 @@ func (p *Projector) buildLegacyExpectedTargetGuard(
 		if isGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 			return false, false
 		}
-		legacyPeerKeys, ok := parseLegacyGooglePeerKeys(googleAccountID, participants, selfKeys)
-		if !ok {
+		legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, participants, selfKeys)
+		switch compareLegacyPeerKeys(legacyPeerKeys, parseState, want) {
+		case googleRosterMatch:
+			return true, false
+		case googleRosterMismatch:
+			return false, false
+		default:
+			// googleRosterUnavailable or googleRosterIncomplete: defer and retry.
 			return false, true
 		}
-		if len(legacyPeerKeys) != len(want) {
-			return false, false
-		}
-		for k := range legacyPeerKeys {
-			if _, exists := want[k]; !exists {
-				return false, false
-			}
-		}
-		return true, false
 	}, nil
 }
 

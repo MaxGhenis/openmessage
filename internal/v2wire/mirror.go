@@ -289,8 +289,17 @@ type googleRosterStatus int
 
 const (
 	googleRosterUnavailable googleRosterStatus = iota
+	googleRosterIncomplete
 	googleRosterMismatch
 	googleRosterMatch
+)
+
+type legacyPeerParseState int
+
+const (
+	legacyPeersComplete legacyPeerParseState = iota
+	legacyPeersEmpty
+	legacyPeersIncomplete
 )
 
 // v2GoogleExpectedTarget builds an ExpectedTarget snapshot and self-key set
@@ -392,13 +401,12 @@ func checkGoogleLegacyRoster(
 	for _, k := range expected.PeerKeys {
 		v2PeerKeys[k] = struct{}{}
 	}
-	legacyPeerKeys, complete, malformed := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
-	if malformed {
-		return googleRosterMismatch, nil, nil
-	}
-	switch compareLegacyPeerKeys(legacyPeerKeys, complete, v2PeerKeys) {
+	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
+	switch compareLegacyPeerKeys(legacyPeerKeys, parseState, v2PeerKeys) {
 	case googleRosterMismatch:
 		return googleRosterMismatch, nil, nil
+	case googleRosterIncomplete:
+		return googleRosterIncomplete, nil, nil
 	case googleRosterUnavailable:
 		return googleRosterUnavailable, expected, nil
 	}
@@ -408,7 +416,7 @@ func checkGoogleLegacyRoster(
 
 func compareLegacyPeerKeys(
 	legacyPeerKeys map[string]struct{},
-	complete bool,
+	parseState legacyPeerParseState,
 	expectedPeerKeys map[string]struct{},
 ) googleRosterStatus {
 	for k := range legacyPeerKeys {
@@ -416,8 +424,11 @@ func compareLegacyPeerKeys(
 			return googleRosterMismatch
 		}
 	}
-	if !complete {
+	switch parseState {
+	case legacyPeersEmpty:
 		return googleRosterUnavailable
+	case legacyPeersIncomplete:
+		return googleRosterIncomplete
 	}
 	if len(legacyPeerKeys) != len(expectedPeerKeys) {
 		return googleRosterMismatch
@@ -429,21 +440,21 @@ func parseLegacyGooglePeerKeys(
 	accountID string,
 	participantsJSON string,
 	selfKeys map[string]struct{},
-) (map[string]struct{}, bool, bool) {
+) (map[string]struct{}, legacyPeerParseState) {
 	trimmed := strings.TrimSpace(participantsJSON)
 	if trimmed == "" {
-		return nil, false, false
+		return nil, legacyPeersEmpty
 	}
 	var rawElems []json.RawMessage
 	if err := json.Unmarshal([]byte(trimmed), &rawElems); err != nil {
-		return nil, false, true
+		return nil, legacyPeersIncomplete
 	}
 	legacyPeerKeys := make(map[string]struct{}, len(rawElems))
-	complete := true
+	hasIncomplete := false
 	for _, elem := range rawElems {
 		var p legacyParticipantJSON
 		if err := json.Unmarshal(elem, &p); err != nil {
-			complete = false
+			hasIncomplete = true
 			continue
 		}
 		if p.IsMe || p.IsMeCamel {
@@ -466,12 +477,12 @@ func parseLegacyGooglePeerKeys(
 			continue
 		}
 		if val == "" {
-			complete = false
+			hasIncomplete = true
 			continue
 		}
 		key, kerr := v2keys.IdentityKey(accountID, "sms", val)
 		if kerr != nil {
-			complete = false
+			hasIncomplete = true
 			continue
 		}
 		canon := key.Kind + "\x1f" + key.Canonical
@@ -480,10 +491,13 @@ func parseLegacyGooglePeerKeys(
 		}
 		legacyPeerKeys[canon] = struct{}{}
 	}
-	if len(legacyPeerKeys) == 0 {
-		return nil, false, false
+	if hasIncomplete {
+		return legacyPeerKeys, legacyPeersIncomplete
 	}
-	return legacyPeerKeys, complete, false
+	if len(legacyPeerKeys) == 0 {
+		return nil, legacyPeersEmpty
+	}
+	return legacyPeerKeys, legacyPeersComplete
 }
 
 // checkLegacyAgainstExpectedTarget verifies a legacy conversation directly
@@ -520,32 +534,64 @@ func checkLegacyAgainstExpectedTarget(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
-	legacyPeerKeys, complete, malformed := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
-	if malformed {
-		return googleRosterMismatch, nil
-	}
+	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
 	want := make(map[string]struct{}, len(expected.PeerKeys))
 	for _, k := range expected.PeerKeys {
 		want[k] = struct{}{}
 	}
-	return compareLegacyPeerKeys(legacyPeerKeys, complete, want), nil
+	return compareLegacyPeerKeys(legacyPeerKeys, parseState, want), nil
 }
 
-// AdoptedPendingRowFilter returns a predicate that validates each pending row
-// surfaced for an adopted legacy conversation ID against its persisted
-// immutable ExpectedTarget snapshot. Historical snapshot-free Google rows and
-// rows belonging to an earlier recipient are excluded even if both stores have
-// since moved the conversation to a replacement recipient.
+// AdoptedPendingRowFilter pre-loads conversation roster metadata once and
+// returns a pure in-memory predicate that validates each pending row surfaced
+// for an adopted legacy conversation ID inside ListPending's read snapshot.
+// Historical snapshot-free Google rows, malformed/incomplete rosters, and rows
+// belonging to an earlier recipient are excluded even if both stores have since
+// moved the conversation to a replacement recipient.
 func AdoptedPendingRowFilter(
 	legacy *db.Store,
 	v2 *sqlite.Store,
-	legacyConversationID string,
-) func(sqlite.PendingRow) (bool, error) {
+	legacyConversationID, v2ConversationID string,
+) (func(sqlite.PendingRow) (bool, error), error) {
 	legacyID := strings.TrimSpace(legacyConversationID)
-	return func(row sqlite.PendingRow) (bool, error) {
-		if legacy == nil || v2 == nil || legacyID == "" {
-			return true, nil
+	v2ID := strings.TrimSpace(v2ConversationID)
+	if legacy == nil || v2 == nil || legacyID == "" {
+		return func(sqlite.PendingRow) (bool, error) { return true, nil }, nil
+	}
+
+	var (
+		hasLegacyConv    bool
+		legacyConv       *db.Conversation
+		legacyPeerKeys   map[string]struct{}
+		legacyParseState legacyPeerParseState
+		hasV2Conv        bool
+		v2Conv           sqlite.Conversation
+		curV2Expected    *sqlite.ExpectedTarget
+	)
+	if lc, lerr := legacy.GetConversation(legacyID); lerr == nil && lc != nil {
+		hasLegacyConv = true
+		legacyConv = lc
+	} else if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
+		return nil, fmt.Errorf("load legacy conversation %q for pending filter: %w", legacyID, lerr)
+	}
+	if vc, verr := v2.GetConversation(v2ID); verr == nil {
+		hasV2Conv = true
+		v2Conv = vc
+		if vc.AccountID == googleAccountID {
+			exp, selfKeys, gerr := v2GoogleExpectedTarget(v2, vc)
+			if gerr != nil {
+				return nil, fmt.Errorf("load v2 google roster %q for pending filter: %w", v2ID, gerr)
+			}
+			curV2Expected = exp
+			if hasLegacyConv {
+				legacyPeerKeys, legacyParseState = parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+			}
 		}
+	} else if verr != nil && !errors.Is(verr, sqlite.ErrNotFound) {
+		return nil, fmt.Errorf("load v2 conversation %q for pending filter: %w", v2ID, verr)
+	}
+
+	return func(row sqlite.PendingRow) (bool, error) {
 		expected, perr := row.ExpectedTarget()
 		if perr != nil {
 			return false, nil
@@ -562,36 +608,32 @@ func AdoptedPendingRowFilter(
 			return false, nil
 		}
 		if row.AccountID == googleAccountID {
-			if len(expected.PeerKeys) == 0 {
+			if len(expected.PeerKeys) == 0 || !hasLegacyConv || !hasV2Conv {
 				return false, nil
 			}
-			status, cerr := checkLegacyAgainstExpectedTarget(legacy, v2, expected)
-			if cerr != nil {
-				return false, cerr
-			}
-			if status == googleRosterMismatch {
+			if routedAcct, ok := accountForLegacyConversationMeta(legacyID, legacyConv.SourcePlatform); !ok || routedAcct != googleAccountID {
 				return false, nil
 			}
-			conv, verr := v2.GetConversation(row.ConversationID)
-			if errors.Is(verr, sqlite.ErrNotFound) {
+			if legacyConv.IsGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 				return false, nil
 			}
-			if verr != nil {
-				return false, verr
+			want := make(map[string]struct{}, len(expected.PeerKeys))
+			for _, k := range expected.PeerKeys {
+				want[k] = struct{}{}
 			}
-			if conv.Kind != expected.Kind {
+			switch compareLegacyPeerKeys(legacyPeerKeys, legacyParseState, want) {
+			case googleRosterMatch, googleRosterUnavailable:
+				// Match or genuinely empty temporary roster refresh.
+			default:
+				// Reject both verified mismatches and malformed/incomplete rosters.
 				return false, nil
 			}
-			curV2Expected, _, verr := v2GoogleExpectedTarget(v2, conv)
-			if verr != nil {
-				return false, verr
-			}
-			if curV2Expected == nil || !sameStringSet(curV2Expected.PeerKeys, expected.PeerKeys) {
+			if v2Conv.Kind != expected.Kind || curV2Expected == nil || !sameStringSet(curV2Expected.PeerKeys, expected.PeerKeys) {
 				return false, nil
 			}
 		}
 		return true, nil
-	}
+	}, nil
 }
 
 func sameStringSet(a, b []string) bool {
