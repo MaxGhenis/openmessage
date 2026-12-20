@@ -339,6 +339,101 @@ func (s *Store) AddSignalEditTime(messageID string, editedMS int64) error {
 	return tx.Commit()
 }
 
+// TransferSignalEditTimes copies all edit timestamps recorded on fromMessageID
+// onto toMessageID inside a single transaction (used when a missing-edit
+// placeholder is superseded by the real message).
+func (s *Store) TransferSignalEditTimes(fromMessageID, toMessageID string) error {
+	fromMessageID = strings.TrimSpace(fromMessageID)
+	toMessageID = strings.TrimSpace(toMessageID)
+	if fromMessageID == "" || toMessageID == "" || fromMessageID == toMessageID {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var fromStored string
+	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, fromMessageID).Scan(&fromStored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	fromTimes := parseSignalEditTimes(fromStored)
+	if len(fromTimes) == 0 {
+		return nil
+	}
+	var toStored string
+	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, toMessageID).Scan(&toStored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	combined := append(parseSignalEditTimes(toStored), fromTimes...)
+	if _, err := tx.Exec(`UPDATE messages SET signal_edit_times = ? WHERE message_id = ?`, formatSignalEditTimes(combined), toMessageID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkSignalGenuineSend durably records that messageID originated from a row
+// with a genuine sent timestamp so later partial Desktop rescans do not
+// reclassify it in place as a received-only collision.
+func (s *Store) MarkSignalGenuineSend(messageID string) error {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO signal_genuine_sends (message_id) VALUES (?)`, messageID)
+	return err
+}
+
+// IsSignalGenuineSend reports whether messageID was durably recorded as a
+// genuine sent-timestamp Signal message.
+func (s *Store) IsSignalGenuineSend(messageID string) (bool, error) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.db.QueryRow(`SELECT 1 FROM signal_genuine_sends WHERE message_id = ?`, messageID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RelocateAndReplaceSignalMessage atomically moves an existing received-only
+// row from oldID to relocated.MessageID, deletes oldID (including its FTS row),
+// and inserts replacement cleanly so none of the relocated row's media,
+// reactions, or reply links contaminate the replacement message.
+func (s *Store) RelocateAndReplaceSignalMessage(oldID string, relocated, replacement *Message) error {
+	oldID = strings.TrimSpace(oldID)
+	if oldID == "" || relocated == nil || replacement == nil || strings.TrimSpace(relocated.MessageID) == "" || relocated.MessageID == oldID {
+		return errors.New("invalid Signal message relocation arguments")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.upsertMessageAndIndexTx(tx, relocated); err != nil {
+		return err
+	}
+	if _, err := s.deleteMessages(tx, `message_id = ?`, oldID); err != nil {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, replacement); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func addSignalEditTime(tx *sql.Tx, messageID string, editedMS int64) error {
 	if editedMS <= 0 {
 		return nil

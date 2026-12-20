@@ -88,9 +88,14 @@ func TestReactionTargetArgsRules(t *testing.T) {
 			want:   reactionArgs(reactionTestAccount, "1700000000777"),
 		},
 		{
-			name:   "own send is this account's whatever sender the store recorded",
-			target: ReactionTarget{RemoteID: "1700000000556", AuthorID: reactionTestACI, Outgoing: true},
+			name:   "own send with matching connected account author",
+			target: ReactionTarget{RemoteID: "1700000000556", AuthorID: reactionTestAccount, Outgoing: true},
 			want:   reactionArgs(reactionTestAccount, "1700000000556"),
+		},
+		{
+			name:    "own send with unverified other-account author is rejected",
+			target:  ReactionTarget{RemoteID: "1700000000556", AuthorID: reactionTestACI, Outgoing: true},
+			wantErr: "signal reaction target author does not belong to connected account",
 		},
 		{
 			name:    "own send still on its outbox request ID",
@@ -231,7 +236,11 @@ func TestReactionTargetArgsInvariants(t *testing.T) {
 
 		var wantAuthor string
 		var wantTimestamp int64
+		var wantOwnerMismatch bool
 		if target.Outgoing {
+			if trimmedAuthor := strings.TrimSpace(target.AuthorID); trimmedAuthor != "" && !addressesMatch(trimmedAuthor, reactionTestAccount) {
+				wantOwnerMismatch = true
+			}
 			wantAuthor = reactionTestAccount
 			if trimmed := strings.TrimSpace(target.RemoteID); trimmed != "" && strings.Trim(trimmed, "0123456789") == "" {
 				if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil {
@@ -247,6 +256,12 @@ func TestReactionTargetArgsInvariants(t *testing.T) {
 			}
 		}
 		switch {
+		case wantOwnerMismatch:
+			authorFailures++
+			if err == nil || err.Error() != "signal reaction target author does not belong to connected account" || got != nil {
+				t.Fatalf("iteration %d: ReactionTargetArgs(%+v) = %q, %v; want wrong-account author error", iteration, target, got, err)
+			}
+			continue
 		case wantAuthor == "":
 			authorFailures++
 			if err == nil || err.Error() != errReactionAuthor || got != nil {

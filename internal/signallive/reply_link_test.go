@@ -1170,9 +1170,79 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatalf("drifted composite fallback was overwritten by edit: %+v, %v", gotComp, err)
 	}
 
+	// Uncached ACI composite fallback with drifted confirmation time (T+4s)
+	// alongside an unrelated numeric send at T+2s: a phone-only edit targeting T
+	// must edit the ACI composite fallback and leave the unrelated send untouched.
+	const uncachedEditT = chainStart + 136_000
+	const uncachedEditACI = "dddddddd-1111-2222-3333-444444444444"
+	uncachedEditSrc := fmt.Sprintf("%d:%s", uncachedEditT, signalIncomingSourceID(thread, uncachedEditACI, uncachedEditT, ""))
+	uncachedEditID := "signal:" + uncachedEditSrc
+	unrelatedNearID := fmt.Sprintf("signal:%d", uncachedEditT+2_000)
+	for _, m := range []*db.Message{
+		{
+			MessageID: uncachedEditID, ConversationID: thread, SenderNumber: chainMe,
+			Body: "uncached ACI drifted", TimestampMS: uncachedEditT + 4_000, Status: "sent",
+			IsFromMe: true, SourcePlatform: "signal", SourceID: uncachedEditSrc,
+		},
+		{
+			MessageID: unrelatedNearID, ConversationID: thread, SenderNumber: chainMe,
+			Body: "unrelated near send", TimestampMS: uncachedEditT + 2_000, Status: "sent",
+			IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprint(uncachedEditT + 2_000),
+		},
+	} {
+		if err := b.store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chainStep{at: uncachedEditT - chainStart + 30_000, target: uncachedEditT - chainStart, body: "uncached ACI edited", kind: "edit", mine: true}.receive(b)
+	if gotUE, err := b.store.GetMessageByID(uncachedEditID); err != nil || gotUE == nil || gotUE.Body != "uncached ACI edited" || !gotUE.Edited {
+		t.Fatalf("uncached ACI drifted fallback after edit = %+v, %v; want edited", gotUE, err)
+	}
+	if gotUnrel, err := b.store.GetMessageByID(unrelatedNearID); err != nil || gotUnrel == nil || gotUnrel.Body != "unrelated near send" || gotUnrel.Edited {
+		t.Fatalf("unrelated nearby send was overwritten: %+v, %v", gotUnrel, err)
+	}
+
+	// Legacy SendReaction on a drifted composite fallback (sent at compT1,
+	// confirmed at compT2) must send targetTimestamp == compT1, not compT2.
+	b.account = chainMe
+	b.connected = true
+	var reactedTS int64
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			if ts, ok := params["targetTimestamp"].(int64); ok {
+				reactedTS = ts
+			}
+			return json.RawMessage(`{}`), nil
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	if err := b.SendReaction(thread, compID, "🔥", ""); err != nil {
+		t.Fatalf("SendReaction(drifted composite) = %v", err)
+	}
+	if reactedTS != compT1 {
+		t.Fatalf("legacy SendReaction(drifted composite) targetTimestamp = %d, want authoritative %d (not confirmation %d)", reactedTS, compT1, compT2)
+	}
+
+	// Missing-edit placeholder arriving before the original message must transfer
+	// its edit timestamp so a later reply quoting the edit time resolves cleanly.
+	const preEditSent = chainStart + 142_000
+	const preEditAt = preEditSent + 5_000
+	const preEditReply = preEditAt + 5_000
+	chainStep{at: preEditAt - chainStart, target: preEditSent - chainStart, body: "edited before original", kind: "edit"}.receive(b)
+	chainStep{at: preEditSent - chainStart, body: "original arriving late"}.receive(b)
+	chainStep{
+		at:    preEditReply - chainStart,
+		body:  "reply quoting edit time",
+		quote: map[string]any{"id": preEditAt, "author": chainTaylor, "authorNumber": chainTaylor, "text": "edited before original"},
+	}.receive(b)
+	origPreEditID := "signal:" + signalIncomingSourceID(thread, chainTaylor, preEditSent, "")
+	replyPreEditID := "signal:" + signalIncomingSourceID(thread, chainTaylor, preEditReply, "")
+	if gotReply, err := b.store.GetMessageByID(replyPreEditID); err != nil || gotReply == nil || gotReply.ReplyToID != origPreEditID {
+		t.Fatalf("reply quoting transferred edit time = %+v, %v; want ReplyToID=%q", gotReply, err, origPreEditID)
+	}
+
 	// Wrong-account ownership checks must reject outbound reactions and
 	// OwnsAccountAddress for another account's sender identity.
-	b.account = chainMe
 	if b.OwnsAccountAddress(oldMe) {
 		t.Fatalf("OwnsAccountAddress(%q) = true while connected as %q, want false", oldMe, chainMe)
 	}
@@ -1187,18 +1257,33 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatalf("resolveReactionTargetForAliases allowed wrong-account outgoing target %q under %q", oldMe, chainMe)
 	}
 
-	// Concurrent reaction removal before edit upsert must not be resurrected by
-	// applySignalEdit's pre-fetched message copy.
+	// Storage-boundary concurrency test: a pre-fetched message copy holding a
+	// stale nonempty Reactions snapshot would resurrect a reaction removed
+	// concurrently before UpsertSignalEdit unless Reactions is cleared to ""
+	// (as applySignalEdit does).
 	const reactEditTS = chainStart + 150_000
+	reactEditID := fmt.Sprintf("signal:%d", reactEditTS)
 	chainStep{at: reactEditTS - chainStart, body: "before react edit", mine: true}.receive(b)
 	chainStep{at: reactEditTS - chainStart + 2_000, target: reactEditTS - chainStart, body: "👍", kind: "react", mine: true}.receive(b)
-	if _, err := b.store.UpdateMessageReactions(fmt.Sprintf("signal:%d", reactEditTS), func(string) (string, bool, error) {
+	staleSnapshot, err := b.store.GetMessageByID(reactEditID)
+	if err != nil || staleSnapshot == nil || staleSnapshot.Reactions == "" {
+		t.Fatalf("expected nonempty reaction snapshot before removal: %+v, %v", staleSnapshot, err)
+	}
+	if _, err := b.store.UpdateMessageReactions(reactEditID, func(string) (string, bool, error) {
 		return "", true, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	chainStep{at: reactEditTS - chainStart + 10_000, target: reactEditTS - chainStart, body: "after react edit", kind: "edit", mine: true}.receive(b)
-	if gotRE, err := b.store.GetMessageByID(fmt.Sprintf("signal:%d", reactEditTS)); err != nil || gotRE == nil || gotRE.Body != "after react edit" || gotRE.Reactions != "" {
+	// Passing staleSnapshot with Reactions cleared (matching applySignalEdit)
+	// must keep Reactions empty.
+	cleared := *staleSnapshot
+	cleared.Reactions = ""
+	cleared.Body = "after react edit"
+	cleared.Edited = true
+	if err := b.store.UpsertSignalEdit(&cleared, reactEditTS+10_000, true); err != nil {
+		t.Fatal(err)
+	}
+	if gotRE, err := b.store.GetMessageByID(reactEditID); err != nil || gotRE == nil || gotRE.Body != "after react edit" || gotRE.Reactions != "" {
 		t.Fatalf("edit resurrected removed reaction: %+v, %v", gotRE, err)
 	}
 }

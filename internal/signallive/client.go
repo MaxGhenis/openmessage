@@ -1738,6 +1738,19 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 			// Desktop import made without its account, still fail below.
 			targetAuthor = account
 		}
+	} else if target.IsFromMe {
+		if ts, ok := b.signalEditableTimestampForAccount(targetConversationID, account, target.SourceID); ok {
+			targetTimestamp = ts
+			if targetAuthor == "" {
+				targetAuthor = account
+			}
+		} else if fbTS, _, isFB := signalFallbackTimestamp(target.SourceID); isFB &&
+			strings.TrimSpace(target.SenderNumber) != "" &&
+			b.signalMessageOwnedByAccountAtCapture(target, account) {
+			if ownedFB, ok := b.findUniqueOwnedSignalFallback(targetConversationID, account, fbTS); ok && ownedFB != nil && ownedFB.MessageID == target.MessageID {
+				targetTimestamp = fbTS
+			}
+		}
 	}
 	if targetAuthor == "" {
 		return errors.New("signal reaction target author is unavailable")
@@ -3018,10 +3031,13 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder, true)
 	}
-	if err := b.store.UpsertSignalMessage(msg); err != nil {
+	if err := b.store.UpsertSignalEdit(msg, args.EditedMS, args.EditedMS > 0); err != nil {
 		return err
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
+		if err := b.store.TransferSignalEditTimes(placeholder.MessageID, msg.MessageID); err != nil {
+			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to transfer Signal edit times from missing-edit placeholder")
+		}
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
 			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded Signal missing-edit placeholder")
 		}
@@ -3083,6 +3099,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	return b.materializeMissingSignalEdit(signalMissingEditArgs{
 		ConversationID: conversationID,
 		TimestampMS:    env.EditMessage.TargetSentTimestamp,
+		EditedMS:       editedMS,
 		SenderName:     firstNonEmpty(strings.TrimSpace(env.SourceName), source),
 		SenderNumber:   source,
 		Body:           env.EditMessage.DataMessage.displayBody(),
@@ -3224,13 +3241,16 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil || exactMatch)
 	}
-	if err := b.store.UpsertSignalMessage(msg); err != nil {
+	if err := b.store.UpsertSignalEdit(msg, args.EditedMS, args.EditedMS > 0); err != nil {
 		return err
 	}
 	if len(sent.Attachments) > 0 {
 		b.cleanupReplacedSignalAttachment(existingMsg)
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
+		if err := b.store.TransferSignalEditTimes(placeholder.MessageID, msg.MessageID); err != nil {
+			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to transfer Signal edit times from missing-edit placeholder")
+		}
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
 			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded Signal missing-edit placeholder")
 		}
@@ -3279,6 +3299,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	return b.materializeMissingSignalEdit(signalMissingEditArgs{
 		ConversationID: conversationID,
 		TimestampMS:    sent.EditMessage.TargetSentTimestamp,
+		EditedMS:       editedMS,
 		SenderName:     firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me"),
 		SenderNumber:   account,
 		Body:           sent.EditMessage.DataMessage.displayBody(),
@@ -3380,6 +3401,7 @@ var errSignalEditTargetNotFound = errors.New("signal edit target not found")
 type signalMissingEditArgs struct {
 	ConversationID string
 	TimestampMS    int64
+	EditedMS       int64
 	SenderName     string
 	SenderNumber   string
 	Body           string
@@ -3424,7 +3446,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 		msg.MimeType = strings.TrimSpace(args.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(args.DataMessage.Attachments[0].ID)
 	}
-	if err := b.store.UpsertSignalMessage(msg); err != nil {
+	if err := b.store.UpsertSignalEdit(msg, args.EditedMS, args.EditedMS > 0); err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3509,15 +3531,13 @@ func (b *Bridge) rememberNearbyReaction(key signalNearbyReactionKey, messageID s
 	b.nearbyReactions[key] = messageID
 }
 
-func (b *Bridge) takeNearbyReaction(key signalNearbyReactionKey) string {
+func (b *Bridge) lookupNearbyReaction(key signalNearbyReactionKey) string {
 	if b == nil || key.targetTimestamp == 0 {
 		return ""
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	id := b.nearbyReactions[key]
-	delete(b.nearbyReactions, key)
-	return id
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.nearbyReactions[key]
 }
 
 func (b *Bridge) forgetNearbyReaction(key signalNearbyReactionKey) {
@@ -3560,21 +3580,18 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	}
 
 	// If an earlier reaction add landed on a guessed nearby message, direct its
-	// removal back to that exact recorded message even if a closer row (such as
-	// an outbox sync transcript) arrived in the meantime. Consuming the entry
-	// ensures duplicate removals never cascade to unrelated nearby messages.
+	// removal (including duplicate or mismatched-emoji removals) exclusively to
+	// that recorded message without falling through to any other nearby row.
 	if reaction.IsRemove {
-		if recordedID := b.takeNearbyReaction(nearbyKey); recordedID != "" {
+		if recordedID := b.lookupNearbyReaction(nearbyKey); recordedID != "" {
 			changed, err := applyUpdate(recordedID)
 			if err != nil {
 				return err
 			}
-			if changed {
-				if b.callbacks.OnMessagesChange != nil {
-					b.callbacks.OnMessagesChange(conversationID)
-				}
-				return nil
+			if changed && b.callbacks.OnMessagesChange != nil {
+				b.callbacks.OnMessagesChange(conversationID)
 			}
+			return nil
 		}
 	}
 
@@ -3693,6 +3710,11 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		}
 		if target := pickReactionTargetMessage(authCandidates, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
 			return target, signalTargetSent, nil
+		}
+		if isSelfAuthor {
+			if ownedFB, ok := b.findUniqueOwnedSignalFallback(conversationID, account, targetTimestamp); ok && ownedFB != nil && !signalMessageSentAtConflicts(ownedFB, targetTimestamp) {
+				return ownedFB, signalTargetSent, nil
+			}
 		}
 		if senderlessSelf != nil {
 			return senderlessSelf, signalTargetSent, nil

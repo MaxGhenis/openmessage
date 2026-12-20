@@ -744,7 +744,6 @@ func writeHistory(
 		remoteByLegacyID[message.ID] = deriveRemoteMessageID(message)
 	}
 	collisionGroups := map[string][]string{}
-	displacedSignalSenders, preserveSignalMsgIDs := signalCollisionOwnership(dataset.messages)
 	for _, legacy := range dataset.messages {
 		conversation := state.conversations[legacy.ConversationID]
 		remoteID := deriveRemoteMessageID(legacy)
@@ -764,16 +763,9 @@ func writeHistory(
 		state.expectedHistoryByPlatform[conversation.Account.Platform][messageID] = struct{}{}
 
 		var senderID *string
-		preserveDisplacedSignalSender := legacy.IsFromMe && conversation.Account.Platform == "signal" &&
-			strings.TrimSpace(legacy.SenderNumber) != "" &&
-			(func() bool {
-				if _, ok := preserveSignalMsgIDs[legacy.ID]; ok {
-					return true
-				}
-				_, ok := displacedSignalSenders[strings.ToLower(strings.TrimSpace(legacy.SenderNumber))]
-				return ok
-			}())
-		if (!legacy.IsFromMe || preserveDisplacedSignalSender) && strings.TrimSpace(legacy.SenderNumber) != "" {
+		preserveSignalSender := legacy.IsFromMe && conversation.Account.Platform == "signal" &&
+			strings.TrimSpace(legacy.SenderNumber) != ""
+		if (!legacy.IsFromMe || preserveSignalSender) && strings.TrimSpace(legacy.SenderNumber) != "" {
 			key, err := v2keys.IdentityKey(
 				conversation.Account.AccountID,
 				conversation.Account.Platform,

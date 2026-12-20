@@ -307,12 +307,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
 		existingReceived := existing != nil && strings.HasPrefix(strings.TrimSpace(existing.SourceID), "received:")
 		incomingReceived := row.SentAt <= 0 || strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
+		durableGenuine, _ := store.IsSignalGenuineSend(msg.MessageID)
 		// A genuine send (SentAt > 0) and a distinct received-only row
 		// (SentAt <= 0, ReceivedAt == T) hash to the same primary ID. Separate
 		// them into disjoint IDs (for both outgoing and incoming messages) while
 		// still allowing an older unmarked received-only row with the same
 		// message to be reclassified in place when no genuine send owns the slot.
 		existingLooksDistinctGenuine := existing != nil && !existingReceived && (genuineSentIDs[msg.MessageID] ||
+			durableGenuine ||
 			existing.Edited ||
 			strings.TrimSpace(existing.SourceID) == strconv.FormatInt(msg.TimestampMS, 10) ||
 			(strings.TrimSpace(existing.MediaID) != "" && strings.TrimSpace(msg.MediaID) != "" &&
@@ -320,8 +322,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			(strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(msg.Body) != "" &&
 				strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body)))
 		sameAccountReceivedCollision := false
+		relocatedIncoming := (*db.Message)(nil)
 		if msg.IsFromMe {
-			if incomingReceived && genuineSentIDs[msg.MessageID] {
+			if incomingReceived && genuineSentIDs[msg.MessageID] && !existingReceived {
 				sameAccountReceivedCollision = true
 			} else if sameAccount && existingReceived != incomingReceived {
 				if existingReceived && !incomingReceived {
@@ -331,21 +334,21 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 		} else if existing != nil && !existing.IsFromMe {
-			if incomingReceived && (genuineSentIDs[msg.MessageID] || existingLooksDistinctGenuine) {
+			if incomingReceived && !existingReceived && (genuineSentIDs[msg.MessageID] || existingLooksDistinctGenuine) {
 				// Separate incoming received-only collision from the genuine
 				// incoming message at signal:<40-hex>.
 				msg.MessageID = "signal:" + msg.SourceID
 				existing, _ = store.GetMessageByID(msg.MessageID)
 			} else if existingReceived && !incomingReceived {
 				// Relocate the previously stored received-only incoming row to
-				// signal:received:<40-hex> so the genuine incoming send keeps
-				// signal:<40-hex> for Signal quote resolution.
-				relocated := *existing
-				relocated.MessageID = "signal:" + strings.TrimSpace(existing.SourceID)
-				if relocated.MessageID != existing.MessageID {
-					_ = store.UpsertArchivedMessage(&relocated)
+				// signal:received:<40-hex> atomically when writing the genuine
+				// incoming send so none of its media, reactions, or reply links
+				// contaminate the genuine message.
+				rel := *existing
+				rel.MessageID = "signal:" + strings.TrimSpace(existing.SourceID)
+				if rel.MessageID != existing.MessageID {
+					relocatedIncoming = &rel
 				}
-				existing = nil
 			}
 		} else if !msg.IsFromMe && incomingReceived && genuineSentIDs[msg.MessageID] {
 			msg.MessageID = "signal:" + msg.SourceID
@@ -455,7 +458,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				msg.SenderNumber = signalDesktopPreferPhoneSender(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
 			}
 		}
-		if existing == nil {
+		if relocatedIncoming != nil {
+			if err := store.RelocateAndReplaceSignalMessage(msg.MessageID, relocatedIncoming, msg); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s relocate: %v", row.ID, err))
+				continue
+			}
+			result.MessagesImported++
+			insertedIDs[msg.MessageID] = true
+		} else if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
@@ -493,6 +503,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		if row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
 			genuineSentIDs[msg.MessageID] = true
+			if err := store.MarkSignalGenuineSend(msg.MessageID); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s provenance: %v", row.ID, err))
+			}
 		}
 		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
 			clearedIDs, err := store.ClearSignalRepliesTo(msg.MessageID)

@@ -768,6 +768,11 @@ func (s *Store) migrate() error {
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
 	// Finds an edited message by the time of one of its edits.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_edits ON messages(conversation_id) WHERE signal_edit_times != ''`)
+	// Tracks Signal messages proven to have a genuine sent timestamp so later
+	// partial Desktop rescans never reclassify them in place as received-only.
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS signal_genuine_sends (message_id TEXT PRIMARY KEY)`); err != nil {
+		return fmt.Errorf("create signal_genuine_sends table: %w", err)
+	}
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)

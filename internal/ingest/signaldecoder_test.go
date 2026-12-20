@@ -896,9 +896,9 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if err != nil {
 		t.Fatalf("GetIdentityByCanonical(self): %v", err)
 	}
-	selfIdentityID = storedSelfIdentity.IdentityID
+	resolvedSelfIdentityID := storedSelfIdentity.IdentityID
 	oldACISender := oldACIIdentityID
-	currentSelfSender := selfIdentityID
+	currentSelfSender := resolvedSelfIdentityID
 	reverseAlias := v2keys.SignalLocalAlias(remoteConversationID, reverseTS)
 	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
 		Message: sqlite.Message{
@@ -943,7 +943,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if err != nil {
 		t.Fatalf("GetMessageByRemote(currentMe local): %v", err)
 	}
-	if currentLocalAfter.Body != "currentMe desktop local row" || currentLocalAfter.SenderIdentityID == nil || *currentLocalAfter.SenderIdentityID != selfIdentityID {
+	if currentLocalAfter.Body != "currentMe desktop local row" || currentLocalAfter.SenderIdentityID == nil || *currentLocalAfter.SenderIdentityID != resolvedSelfIdentityID {
 		t.Fatalf("currentMe local row was overwritten by reverse-alias replay: %+v", currentLocalAfter)
 	}
 

@@ -1542,5 +1542,108 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if err != nil || inRec == nil || inRec.Body != "incoming rec" || !strings.HasPrefix(inRec.SourceID, "received:") {
 			t.Fatalf("incoming received-only row = %+v, %v", inRec, err)
 		}
+
+		// Pass 3 (partial scan containing ONLY the equal-body received-only
+		// photo, WITHOUT the genuine photo): durable genuine-send provenance
+		// must prevent reclassifying the genuine photo or clearing its reply.
+		support3 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tIn},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "rec-photo", ConversationID: "peer", Type: "outgoing", Body: "[Photo]", SentAt: 0, ReceivedAt: ts},
+			},
+		})
+		res3, err := (&SignalDesktop{SupportDir: support3, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res3.Errors) != 0 {
+			t.Fatalf("pass 3 partial ImportFromDB = %+v, %v", res3, err)
+		}
+		if genAfter3, err := store.GetMessageByID(genID); err != nil || genAfter3 == nil || strings.HasPrefix(genAfter3.SourceID, "received:") {
+			t.Fatalf("genuine photo after partial scan = %+v, %v; want non-received", genAfter3, err)
+		}
+		if replyAfter3, err := store.GetMessageByID(replyID); err != nil || replyAfter3 == nil || replyAfter3.ReplyToID != genID {
+			t.Fatalf("reply after partial scan = %+v, %v; want %q", replyAfter3, err, genID)
+		}
+	})
+
+	t.Run("received-first separate scans relocate incoming cleanly without contamination and avoid outgoing 3rd duplicate", func(t *testing.T) {
+		const (
+			tInSep  = ts + 30_000
+			tOutSep = ts + 40_000
+		)
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		// Scan 1: received-only incoming (with media/reactions/reply) and
+		// received-only outgoing imported alone.
+		support1 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tOutSep},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "in-rec-only", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "[Photo]", SentAt: 0, ReceivedAt: tInSep, ReactionsJSON: `[{"emoji":"🔥","fromId":"peer"}]`},
+				{ID: "out-rec-only", ConversationID: "peer", Type: "outgoing", Body: "received outgoing", SentAt: 0, ReceivedAt: tOutSep},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support1, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("scan 1 ImportFromDB = %+v, %v", res, err)
+		}
+		inPrimaryID, _ := signalDesktopMessageIDs(thread, taylor, tInSep, "", false)
+		// Attach media and reply link to the received-only incoming row to verify
+		// zero contamination when relocated.
+		inExisting, err := store.GetMessageByID(inPrimaryID)
+		if err != nil || inExisting == nil {
+			t.Fatalf("scan 1 incoming row = %+v, %v", inExisting, err)
+		}
+		inExisting.MediaID = "signallocal:/tmp/photo-a.jpg"
+		inExisting.ReplyToID = "signal:some-parent"
+		if err := store.UpsertArchivedMessage(inExisting); err != nil {
+			t.Fatal(err)
+		}
+
+		// Scan 2: rescan with both received-only and colliding genuine rows.
+		support2 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tOutSep},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "in-rec-only", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "[Photo]", SentAt: 0, ReceivedAt: tInSep, ReactionsJSON: `[{"emoji":"🔥","fromId":"peer"}]`},
+				{ID: "in-gen-new", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "genuine plain text", SentAt: tInSep, ReceivedAt: tInSep},
+				{ID: "out-rec-only", ConversationID: "peer", Type: "outgoing", Body: "received outgoing", SentAt: 0, ReceivedAt: tOutSep},
+				{ID: "out-gen-new", ConversationID: "peer", Type: "outgoing", Body: "genuine outgoing", SentAt: tOutSep, ReceivedAt: tOutSep},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support2, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("scan 2 ImportFromDB = %+v, %v", res, err)
+		}
+		// Genuine incoming text must NOT inherit media, reactions, or reply from relocated row.
+		genIn, err := store.GetMessageByID(inPrimaryID)
+		if err != nil || genIn == nil || genIn.Body != "genuine plain text" || genIn.MediaID != "" || genIn.Reactions != "" || genIn.ReplyToID != "" {
+			t.Fatalf("genuine incoming row contaminated after relocation: %+v, %v", genIn, err)
+		}
+		relIn, err := store.GetMessageByID("signal:" + v2keys.SignalReceivedSourceID(thread, taylor, tInSep))
+		if err != nil || relIn == nil || relIn.MediaID != "signallocal:/tmp/photo-a.jpg" || relIn.ReplyToID != "signal:some-parent" {
+			t.Fatalf("relocated received-only incoming row lost fields: %+v, %v", relIn, err)
+		}
+		// Outgoing received-first rescan must hold exactly 2 outgoing rows (no 3rd duplicate).
+		msgs, err := store.GetMessagesByConversation(thread, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outCount := 0
+		for _, m := range msgs {
+			if m.IsFromMe {
+				outCount++
+			}
+		}
+		if outCount != 2 {
+			t.Fatalf("outgoing rows after received-first rescan = %d, want 2: %+v", outCount, msgs)
+		}
 	})
 }

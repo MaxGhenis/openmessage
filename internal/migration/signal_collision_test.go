@@ -310,15 +310,10 @@ func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testi
 			checkRow("1700000005000", tc.numericOwner, tc.numericOwner == tc.wantSelf)
 			checkRow("local:"+localHash, tc.localOwner, tc.localOwner == tc.wantSelf)
 
-			// Active account's unrelated newer message must remain editable (sender_identity_id NULL).
-			var newerSender sql.NullString
-			mustNoError(t, target.QueryRow(
-				`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
-				"1700000015000",
-			).Scan(&newerSender))
-			if newerSender.Valid {
-				t.Fatalf("unrelated active account message sender_identity_id = %+v, want NULL", newerSender)
-			}
+			// Active account's unrelated newer message preserves its explicit
+			// self identity so future cross-account collisions cannot overwrite
+			// it while remaining editable (IsSelf=true).
+			checkRow("1700000015000", tc.newerOwner, true)
 		})
 	}
 }
@@ -372,6 +367,9 @@ func TestMigratedSignalSameAccountACIAliasFallbackDoesNotDisplacePhone(t *testin
 		Check: true,
 	})
 	mustNoError(t, err)
+	store, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer store.Close()
 	target := openReadOnlyTestDB(t, staged)
 	for _, remoteID := range []string{"1700000020000", fbSource} {
 		var senderID sql.NullString
@@ -379,8 +377,13 @@ func TestMigratedSignalSameAccountACIAliasFallbackDoesNotDisplacePhone(t *testin
 			`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
 			remoteID,
 		).Scan(&senderID))
-		if senderID.Valid {
-			t.Fatalf("same-account alias row %q got sender_identity_id=%q, want NULL", remoteID, senderID.String)
+		if !senderID.Valid || senderID.String == "" {
+			t.Fatalf("same-account alias row %q got sender_identity_id=%+v, want explicit self identity", remoteID, senderID)
+		}
+		ident, err := store.GetIdentity(senderID.String)
+		mustNoError(t, err)
+		if !ident.IsSelf {
+			t.Fatalf("same-account alias row %q identity = %+v, want IsSelf=true", remoteID, ident)
 		}
 	}
 }
@@ -501,6 +504,9 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		Check: true,
 	})
 	mustNoError(t, err)
+	store2, err := sqlite.Open(staged2)
+	mustNoError(t, err)
+	defer store2.Close()
 	target2 := openReadOnlyTestDB(t, staged2)
 	for _, remoteID := range []string{"1700000040000", wantPhoneFB2} {
 		var senderID sql.NullString
@@ -508,8 +514,13 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 			`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
 			remoteID,
 		).Scan(&senderID))
-		if senderID.Valid {
-			t.Fatalf("same-account reverse alias row %q got sender_identity_id=%q, want NULL", remoteID, senderID.String)
+		if !senderID.Valid || senderID.String == "" {
+			t.Fatalf("same-account reverse alias row %q got sender_identity_id=%+v, want explicit self identity", remoteID, senderID)
+		}
+		ident, err := store2.GetIdentity(senderID.String)
+		mustNoError(t, err)
+		if !ident.IsSelf {
+			t.Fatalf("same-account reverse alias row %q identity = %+v, want IsSelf=true", remoteID, ident)
 		}
 	}
 
