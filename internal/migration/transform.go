@@ -768,20 +768,18 @@ func writeHistory(
 			senderID = &value
 		}
 		var replyTo *string
-		if strings.TrimSpace(legacy.ReplyToID) != "" {
-			var value string
-			if conversation.Account.Platform == "whatsapp" {
-				value = strings.TrimSpace(dataset.whatsappReplyQuoteStanzas[legacy.ID])
-			}
-			if value == "" {
-				value = remoteByLegacyID[legacy.ReplyToID]
-			}
+		var value string
+		if conversation.Account.Platform == "whatsapp" {
+			value = strings.TrimSpace(dataset.whatsappReplyQuoteStanzas[legacy.ID])
+		}
+		if value == "" && strings.TrimSpace(legacy.ReplyToID) != "" {
+			value = remoteByLegacyID[legacy.ReplyToID]
 			if value == "" {
 				value = stripPlatformPrefix(legacy.ReplyToID)
 			}
-			if strings.TrimSpace(value) != "" {
-				replyTo = &value
-			}
+		}
+		if strings.TrimSpace(value) != "" {
+			replyTo = &value
 		}
 		direction := sqlite.MessageDirectionIncoming
 		if legacy.IsFromMe {

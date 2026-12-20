@@ -119,6 +119,7 @@ type mirroredConversation struct {
 
 // Package-internal test hooks for deterministic concurrent-ingest/rebind tests.
 var (
+	beforeMirrorInitialNaturalKey  func(accountID, legacyConversationID string)
 	beforeMirrorConversationUpsert func(accountID, legacyConversationID string)
 	beforeMirrorAdoptionReturn     func(accountID, legacyConversationID, adoptedID string)
 	afterGoogleRosterVerified      func(legacyConversationID, v2ConversationID string)
@@ -132,18 +133,46 @@ func mirrorConversation(
 	if v2 == nil {
 		return mirroredConversation{}, errors.New("mirror conversation: v2 store is nil")
 	}
-	accountID, err := AccountForConversation(legacy, legacyConversationID)
-	if err != nil {
-		return mirroredConversation{}, err
+	if legacy == nil {
+		return mirroredConversation{}, errors.New("route conversation: legacy store is nil")
 	}
 	legacyConversationID = strings.TrimSpace(legacyConversationID)
+	if legacyConversationID == "" {
+		return mirroredConversation{}, errors.New("route conversation: conversation id is empty")
+	}
 	conversation, err := legacy.GetConversation(legacyConversationID)
 	if err != nil {
 		return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 	}
+	accountID, ok := accountForLegacyConversationMeta(legacyConversationID, conversation.SourcePlatform)
+	if !ok {
+		return mirroredConversation{}, fmt.Errorf(
+			"%w: conversation %q uses platform %q",
+			ErrPlatformNotSendable,
+			legacyConversationID,
+			conversation.SourcePlatform,
+		)
+	}
+	if beforeMirrorInitialNaturalKey != nil {
+		beforeMirrorInitialNaturalKey(accountID, legacyConversationID)
+	}
 	remoteID, adoptedID, initialExpected, err := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID)
 	if err != nil {
 		return mirroredConversation{}, err
+	}
+	if adoptedID != "" && accountID == googleAccountID {
+		matched, merr := legacyConversationMatchesExpectedTarget(v2, conversation, initialExpected)
+		if merr != nil {
+			return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, merr)
+		}
+		if !matched {
+			return mirroredConversation{}, fmt.Errorf(
+				"mirror conversation %q: adopted google v2 conversation %q peer roster does not match initial legacy roster: %w",
+				legacyConversationID,
+				adoptedID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
 	}
 
 	bridgeKey, displayName := accountBootstrap(accountID)

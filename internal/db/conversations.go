@@ -351,6 +351,9 @@ func (s *Store) DeleteConversation(id string) error {
 	if _, err := s.deleteMessages(tx, `conversation_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE conversation_id = ?`, id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM drafts WHERE conversation_id = ?`, id); err != nil {
 		return err
 	}

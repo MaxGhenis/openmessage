@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -2198,5 +2199,150 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	kept, err := store.GetMessageByID("signal:1700000100000")
 	if err != nil || kept == nil || !kept.Edited || kept.Body != "ok" {
 		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
+	}
+}
+
+func TestEditPlatformMessageWhatsAppAtomicSnapshotAndDeleteConversationStanzaCleanup(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wa-atomic-edit-and-delete.db")
+	store, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const (
+		convA = "whatsapp:15550001111@s.whatsapp.net"
+		convB = "whatsapp:15550002222@s.whatsapp.net"
+	)
+	nowMS := time.Now().UnixMilli()
+	for _, c := range []*Conversation{
+		{ConversationID: convA, Name: "Chat A", LastMessageTS: nowMS, SourcePlatform: "whatsapp"},
+		{ConversationID: convB, Name: "Chat B", LastMessageTS: nowMS, SourcePlatform: "whatsapp"},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", c.ConversationID, err)
+		}
+	}
+	for _, m := range []*Message{
+		{
+			MessageID: "whatsapp:parent-a", ConversationID: convA,
+			Body: "parent A", TimestampMS: nowMS - 10_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-1",
+		},
+		{
+			MessageID: "whatsapp:remote-1", ConversationID: convA,
+			Body: "colliding parent B", TimestampMS: nowMS - 9_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
+		},
+		{
+			MessageID: "whatsapp:parent-keep", ConversationID: convB,
+			Body: "keep parent", TimestampMS: nowMS - 8_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-keep",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("UpsertMessage(%s): %v", m.MessageID, err)
+		}
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&Message{
+		MessageID: "whatsapp:reply-in-a", ConversationID: convA,
+		Body: "reply to colliding parent B", TimestampMS: nowMS - 500,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "reply-in-a",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-in-a): %v", err)
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&Message{
+		MessageID: "whatsapp:reply-in-b", ConversationID: convB,
+		Body: "reply in B", TimestampMS: nowMS - 400,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-keep",
+		SourcePlatform: "whatsapp", SourceID: "reply-in-b",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-in-b): %v", err)
+	}
+
+	// Deterministic interleaving test: delete the message and its stanza row from a
+	// second WAL connection right between reading `messages` and reading
+	// `whatsapp_reply_quote_stanzas`. Because getMessageWithReplyQuoteStanzaByID
+	// runs both queries in a single read transaction, it must still observe the
+	// pre-delete snapshot stanza "remote-2" (a split non-tx implementation would see
+	// sql.ErrNoRows and fall back to colliding reply_to_id "whatsapp:remote-1").
+	interleaved := false
+	store.afterEditTargetMessageReadHook = func(messageID string) {
+		if messageID != "whatsapp:reply-in-a" || interleaved {
+			return
+		}
+		interleaved = true
+		other, oerr := sql.Open("sqlite", dbPath)
+		if oerr != nil {
+			t.Errorf("hook sql.Open(): %v", oerr)
+			return
+		}
+		defer other.Close()
+		if _, oerr := other.Exec(`PRAGMA busy_timeout=5000`); oerr != nil {
+			t.Errorf("hook busy_timeout: %v", oerr)
+			return
+		}
+		if _, oerr := other.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); oerr != nil {
+			t.Errorf("hook DELETE stanza: %v", oerr)
+			return
+		}
+		if _, oerr := other.Exec(`DELETE FROM messages WHERE message_id = ?`, messageID); oerr != nil {
+			t.Errorf("hook DELETE message: %v", oerr)
+			return
+		}
+	}
+	t.Cleanup(func() { store.afterEditTargetMessageReadHook = nil })
+
+	errCaptured := errors.New("captured edit target")
+	var gotReplyToID, gotStanzaID string
+	_, err = store.EditPlatformMessage(PlatformEditParams{
+		ConversationID:    convA,
+		TargetMessageID:   "whatsapp:reply-in-a",
+		NewBody:           "edited body",
+		Platform:          "whatsapp",
+		EditWindow:        15 * time.Minute,
+		Now:               func() time.Time { return time.UnixMilli(nowMS) },
+		TargetNotFoundErr: errors.New("not found"),
+		NotEditableErr:    errors.New("not editable"),
+		WindowExpiredErr:  errors.New("expired"),
+		ResolveRemoteID: func(m *Message) (string, bool) {
+			return m.SourceID, m.SourceID != ""
+		},
+		SendEdit: func(target *Message, _, _ string) error {
+			gotReplyToID = target.ReplyToID
+			gotStanzaID = target.ReplyQuoteStanzaID
+			return errCaptured
+		},
+	})
+	if !errors.Is(err, errCaptured) {
+		t.Fatalf("EditPlatformMessage() err = %v, want %v", err, errCaptured)
+	}
+	if !interleaved {
+		t.Fatal("afterEditTargetMessageReadHook did not fire")
+	}
+	if gotReplyToID != "whatsapp:remote-1" || gotStanzaID != "remote-2" {
+		t.Fatalf("atomic edit snapshot = (ReplyToID=%q, ReplyQuoteStanzaID=%q), want (%q, %q)", gotReplyToID, gotStanzaID, "whatsapp:remote-1", "remote-2")
+	}
+	store.afterEditTargetMessageReadHook = nil
+
+	// Re-insert a reply with a stanza in convA, then delete convA and verify
+	// DeleteConversation removes convA's stanza rows while preserving convB's.
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&Message{
+		MessageID: "whatsapp:reply-in-a-2", ConversationID: convA,
+		Body: "second reply in A", TimestampMS: nowMS - 300,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "reply-in-a-2",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-in-a-2): %v", err)
+	}
+	if err := store.DeleteConversation(convA); err != nil {
+		t.Fatalf("DeleteConversation(convA): %v", err)
+	}
+	if stanzaA, foundA, err := store.GetWhatsAppReplyQuoteStanzaID("whatsapp:reply-in-a-2"); err != nil || foundA || stanzaA != "" {
+		t.Fatalf("GetWhatsAppReplyQuoteStanzaID(deleted convA) = (%q, %v, %v), want (\"\", false, nil)", stanzaA, foundA, err)
+	}
+	if stanzaB, foundB, err := store.GetWhatsAppReplyQuoteStanzaID("whatsapp:reply-in-b"); err != nil || !foundB || stanzaB != "remote-keep" {
+		t.Fatalf("GetWhatsAppReplyQuoteStanzaID(surviving convB) = (%q, %v, %v), want (%q, true, nil)", stanzaB, foundB, err, "remote-keep")
 	}
 }

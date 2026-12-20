@@ -241,6 +241,13 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "whatsapp:wa-r5-explicit-source",
 		},
 		{
+			// Unrelated message whose local message_id collides with an absent
+			// quoted parent's stanza ("remote-absent-parent").
+			MessageID: "whatsapp:remote-absent-parent", ConversationID: convoID,
+			Body: "unrelated colliding message", TimestampMS: nowMS - 7_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "unrelated-real-stanza",
+		},
+		{
 			// Pre-upgrade reply storing wire stanza "whatsapp:remote-1" (quoting
 			// whatsapp:original whose SourceID is "remote-1", NOT colliding whatsapp:remote-1)
 			// with NO row in whatsapp_reply_quote_stanzas.
@@ -289,6 +296,20 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 	if gotP, err := store.GetMessageByID("whatsapp:reply-to-prefixed"); err != nil || gotP == nil || gotP.ReplyToID != "whatsapp:wa-r5-lid" {
 		t.Fatalf("reply-to-prefixed stored ReplyToID = (%+v, %v), want whatsapp:wa-r5-lid", gotP, err)
 	}
+	// Reply to an absent parent whose stanza collides with an unrelated local message_id:
+	// echo storage deliberately leaves local ReplyToID empty while retaining authoritative
+	// stanza "remote-absent-parent". Editing must still preserve "remote-absent-parent".
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
+		MessageID: "whatsapp:reply-to-absent-colliding", ConversationID: convoID,
+		Body: "reply to absent colliding parent", TimestampMS: nowMS - 850,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-absent-parent",
+		SourcePlatform: "whatsapp", SourceID: "reply-to-absent-colliding",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-to-absent-colliding): %v", err)
+	}
+	if gotA, err := store.GetMessageByID("whatsapp:reply-to-absent-colliding"); err != nil || gotA == nil || gotA.ReplyToID != "" {
+		t.Fatalf("reply-to-absent-colliding stored ReplyToID = (%+v, %v), want empty navigation link", gotA, err)
+	}
 
 	b := connectedMediaTestBridge()
 	b.store = store
@@ -316,6 +337,7 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 		{name: "projected reply to bare source_id parent A", replyMsgID: "whatsapp:reply-to-bare", wantStanzaID: "remote-1"},
 		{name: "echoed reply to colliding parent B (stored reply_to_id whatsapp:remote-1)", replyMsgID: "whatsapp:reply-to-colliding-b", wantStanzaID: "remote-2"},
 		{name: "echoed reply to prefixed source_id parent", replyMsgID: "whatsapp:reply-to-prefixed", wantStanzaID: "wa-r5-explicit-source"},
+		{name: "echoed reply to absent parent with empty navigation link", replyMsgID: "whatsapp:reply-to-absent-colliding", wantStanzaID: "remote-absent-parent"},
 		{name: "pre-upgrade reply with colliding wire stanza ID", replyMsgID: "whatsapp:pre-upgrade-reply", wantStanzaID: "remote-1"},
 	}
 	for _, tc := range cases {

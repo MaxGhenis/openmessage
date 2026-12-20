@@ -1311,6 +1311,12 @@ func TestTransformPreservesWhatsAppReplyQuoteStanzaAfterParentDeleteAndPreUpgrad
 			Body: "colliding parent B", TimestampMS: fixtureBaseMS + 2_000,
 			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
 		},
+		{
+			// Unrelated message whose local ID collides with an absent quoted parent's stanza.
+			MessageID: "whatsapp:absent-stanza", ConversationID: convID,
+			Body: "unrelated colliding row", TimestampMS: fixtureBaseMS + 2_500,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "other-real-stanza",
+		},
 	} {
 		mustNoError(t, store.UpsertMessage(m))
 	}
@@ -1324,6 +1330,19 @@ func TestTransformPreservesWhatsAppReplyQuoteStanzaAfterParentDeleteAndPreUpgrad
 	mustNoError(t, err)
 	if gotReply == nil || gotReply.ReplyToID != "whatsapp:remote-1" {
 		t.Fatalf("legacy reply_to_id = %+v, want whatsapp:remote-1", gotReply)
+	}
+	// Reply to absent parent with colliding local ID: legacy ReplyToID is left empty,
+	// while whatsapp_reply_quote_stanzas retains authoritative stanza "absent-stanza".
+	mustNoError(t, store.StoreWhatsAppEchoAndDeliveryEvidence(&legacydb.Message{
+		MessageID: "whatsapp:wa-reply-absent", ConversationID: convID,
+		Body: "reply to absent colliding parent", TimestampMS: fixtureBaseMS + 3_500,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:absent-stanza",
+		SourcePlatform: "whatsapp", SourceID: "wa-reply-absent",
+	}))
+	gotAbsentReply, err := store.GetMessageByID("whatsapp:wa-reply-absent")
+	mustNoError(t, err)
+	if gotAbsentReply == nil || gotAbsentReply.ReplyToID != "" {
+		t.Fatalf("legacy absent-parent reply_to_id = %+v, want empty navigation link", gotAbsentReply)
 	}
 	// Delete parent B before migration: only whatsapp_reply_quote_stanzas retains
 	// the authoritative wire stanza "remote-2".
@@ -1347,6 +1366,12 @@ func TestTransformPreservesWhatsAppReplyQuoteStanzaAfterParentDeleteAndPreUpgrad
 	mustNoError(t, target.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, replyMsgID).Scan(&replyTo))
 	if !replyTo.Valid || replyTo.String != "remote-2" {
 		t.Fatalf("migrated reply_to_remote_id = %+v, want %q (not colliding remote-1)", replyTo, "remote-2")
+	}
+	absentReplyMsgID := v2keys.DeriveID("message", "whatsapp-primary", convID+"\x1fwa-reply-absent")
+	var absentReplyTo sql.NullString
+	mustNoError(t, target.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, absentReplyMsgID).Scan(&absentReplyTo))
+	if !absentReplyTo.Valid || absentReplyTo.String != "absent-stanza" {
+		t.Fatalf("migrated empty-nav reply_to_remote_id = %+v, want %q", absentReplyTo, "absent-stanza")
 	}
 
 	// Pre-upgrade legacy DB lacking whatsapp_reply_quote_stanzas must still migrate cleanly.

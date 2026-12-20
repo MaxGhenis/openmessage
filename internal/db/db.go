@@ -23,8 +23,9 @@ type Store struct {
 	afterVacuumHook  func(context.Context, *sql.Conn) error
 	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
 	// begun. Tests cancel the pass's context here.
-	afterReclaimBeginHook func(context.Context) error
-	path                  string
+	afterReclaimBeginHook          func(context.Context) error
+	afterEditTargetMessageReadHook func(messageID string)
+	path                           string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
 	logger zerolog.Logger

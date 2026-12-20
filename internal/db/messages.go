@@ -1058,6 +1058,9 @@ func (s *Store) getMessageWithReplyQuoteStanzaByID(messageID string) (*Message, 
 		}
 		return nil, err
 	}
+	if s.afterEditTargetMessageReadHook != nil {
+		s.afterEditTargetMessageReadHook(m.MessageID)
+	}
 	var stanzaID string
 	err = tx.QueryRow(`
 		SELECT stanza_id
@@ -1715,6 +1718,9 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, 
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
+	}
 	var hasIngestSeq bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM message_ingest_seq)`).Scan(&hasIngestSeq); err != nil {
 		return nil, err

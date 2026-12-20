@@ -6981,12 +6981,12 @@ func resolveWhatsAppEditReplyStanzaID(target *db.Message) string {
 	if target == nil {
 		return ""
 	}
+	if stanzaID := strings.TrimPrefix(strings.TrimSpace(target.ReplyQuoteStanzaID), "whatsapp:"); stanzaID != "" {
+		return stanzaID
+	}
 	replyToID := strings.TrimSpace(target.ReplyToID)
 	if replyToID == "" {
 		return ""
-	}
-	if stanzaID := strings.TrimPrefix(strings.TrimSpace(target.ReplyQuoteStanzaID), "whatsapp:"); stanzaID != "" {
-		return stanzaID
 	}
 	return strings.TrimPrefix(replyToID, "whatsapp:")
 }
