@@ -119,7 +119,8 @@ type signalDesktopMessageRow struct {
 	AttachmentEncrypted int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
 	FileName            string `json:"file_name"`
 	Caption             string `json:"caption"`
-	MentionsMe          int64  `json:"mentions_me"` // 0 or 1; 0 once the message is edited
+	MentionsMe          int64  `json:"mentions_me"`    // 0 or 1; 0 once the message is edited
+	DesktopEdited       int64  `json:"desktop_edited"` // 1 when editMessageTimestamp > 0 in Desktop
 }
 
 type signalDesktopIdentity struct {
@@ -198,6 +199,16 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		if number := strings.TrimSpace(convo.E164); number != "" {
 			byE164[number] = identity
+		}
+	}
+
+	if myAddr := strings.TrimSpace(s.MyAddress); myAddr != "" {
+		for _, c := range exported.Conversations {
+			e164 := strings.TrimSpace(c.E164)
+			sid := strings.TrimSpace(c.ServiceID)
+			if e164 != "" && sid != "" && (strings.EqualFold(e164, myAddr) || strings.EqualFold(sid, myAddr)) {
+				_ = store.RecordSignalAccountAlias(e164, sid)
+			}
 		}
 	}
 
@@ -494,9 +505,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		var allowedSenderAliases []string
 		conflictFallbackID := ""
-		if msg.IsFromMe && importSender != "" {
-			allowedSenderAliases = signalDesktopAccountAliases(importSender, byServiceID, byE164)
-			if msg.TimestampMS > 0 {
+		if msg.IsFromMe && msg.TimestampMS > 0 {
+			if importSender != "" {
+				allowedSenderAliases = signalDesktopAccountAliases(importSender, byServiceID, byE164)
 				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(importSender, byServiceID, byE164).Address)
 				fbSeed := firstNonEmpty(resolvedAddr, importSender)
 				if fbSeed != "" {
@@ -510,19 +521,35 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 		desktopReactions := msg.Reactions
+		desktopEdited := row.DesktopEdited != 0
 		var upsertRes db.SignalDesktopUpsertResult
 		if existing == nil {
-			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
+			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivor(msg)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
-			if dropped {
+			if survivorID != "" {
 				result.MessagesDuplicate++
+				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
+					if !insertedIDs[survivorID] {
+						if _, seen := replyBefore[survivorID]; !seen {
+							if surv, _ := store.GetMessageByID(survivorID); surv != nil {
+								replyBefore[survivorID] = surv.ReplyToID
+							}
+						}
+					}
+					deferredReplies = append(deferredReplies, deferredReply{
+						messageID:        survivorID,
+						expectedSourceID: strings.TrimSpace(survivorSourceID),
+						conversationID:   msg.ConversationID,
+						quoteJSON:        row.QuoteJSON,
+					})
+				}
 				continue
 			}
 			result.MessagesImported++
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -547,7 +574,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			var err error
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue

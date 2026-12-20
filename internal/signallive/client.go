@@ -3221,7 +3221,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			convo.Participants = participants
 		}
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
+	if err := b.store.UpsertConversationDelta(convo, 0); err != nil {
 		return err
 	}
 
@@ -3364,7 +3364,7 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 			convo.Participants = participants
 		}
 	}
-	return b.store.UpsertConversation(convo)
+	return b.store.UpsertConversationDelta(convo, unreadDelta)
 }
 
 func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedMS int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
@@ -3554,17 +3554,18 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 			normTargetAuthor,
 			normActorID,
 			serverReceivedTS,
-			func(stored, prevEmoji string) (string, bool, error) {
+			func(stored, prevEmoji string) (string, bool, bool, error) {
 				reqEmoji := strings.TrimSpace(reaction.Emoji)
 				if reqEmoji != "" {
 					if strings.TrimSpace(prevEmoji) != "" && reqEmoji != strings.TrimSpace(prevEmoji) {
-						return stored, false, nil
+						return stored, false, false, nil
 					}
 					if !storedReactionsContainActorEmoji(stored, actorID, reqEmoji) {
-						return stored, false, nil
+						return stored, false, true, nil
 					}
 				}
-				return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+				next, chg, uErr := updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+				return next, chg, true, uErr
 			},
 		)
 		if err != nil {

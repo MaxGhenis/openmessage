@@ -125,6 +125,22 @@ func upsertConversationExec(execer interface {
 	return err
 }
 
+// UpsertConversationDelta atomically creates or updates a conversation using
+// SQLite's live transactional unread_count and last_message_ts so concurrent
+// incoming, outgoing, and edit writers never clobber unread increments or
+// regress recency.
+func (s *Store) UpsertConversationDelta(c *Conversation, unreadDelta int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := upsertIncomingConversationDeltaTx(tx, c, unreadDelta); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // upsertIncomingConversationDeltaTx atomically creates or updates a
 // conversation using SQLite's live transactional unread_count and
 // last_message_ts so concurrent incoming messages never lose an increment or

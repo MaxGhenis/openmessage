@@ -1902,7 +1902,13 @@ func (w *Worker) resolveReactionTarget(
 					conversation.ConversationID,
 					expectedFallbackID,
 				); ferr == nil {
-					return fallback, true, nil
+					owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
+					if oerr != nil {
+						return sqlite.Message{}, false, oerr
+					}
+					if owned {
+						return fallback, true, nil
+					}
 				} else if !errors.Is(ferr, sqlite.ErrNotFound) {
 					return sqlite.Message{}, false, ferr
 				}
@@ -2392,10 +2398,18 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 	sender := strings.TrimSpace(senderRaw)
 	var expectedFallbackID string
+	fallbackOccupiedByOther := false
 	if sender != "" {
 		expectedFallbackID = remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sender, timestamp)
 		if fallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, expectedFallbackID); ferr == nil {
-			return fallback.RemoteMessageID, &fallback, nil
+			owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, sender)
+			if oerr != nil {
+				return "", nil, oerr
+			}
+			if owned {
+				return fallback.RemoteMessageID, &fallback, nil
+			}
+			fallbackOccupiedByOther = true
 		} else if !errors.Is(ferr, sqlite.ErrNotFound) {
 			return "", nil, ferr
 		}
@@ -2433,8 +2447,11 @@ func (w *Worker) signalOutgoingRemoteID(
 		return "", nil, aerr
 	}
 	if displacedNumeric {
-		if expectedFallbackID != "" {
+		if expectedFallbackID != "" && !fallbackOccupiedByOther {
 			return expectedFallbackID, nil, nil
+		}
+		if fallbackOccupiedByOther {
+			return "", nil, fmt.Errorf("signal outgoing fallback %q occupied by another account", expectedFallbackID)
 		}
 		return alias, nil, nil
 	}

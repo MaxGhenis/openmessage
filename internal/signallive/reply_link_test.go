@@ -382,6 +382,18 @@ func TestSignalEditedReplyDoesNotSelfLinkOrAttachQuoteOnConfirmationCollision(t 
 			if got.Body != "original send" || got.Edited {
 				t.Fatalf("confirmation-colliding message was overwritten by edit: body=%q edited=%v, want body=%q edited=false", got.Body, got.Edited, "original send")
 			}
+
+			// Replaying T1 (whose confirmation TimestampMS drifted to T2) must
+			// NOT discover or consume the missing-edit placeholder materialized
+			// for T2.
+			chainStep{at: 0, body: "original send", mine: true}.receive(b)
+			if gotAfter, err := b.store.GetMessageByID("signal:1700000000000"); err != nil || gotAfter == nil || gotAfter.Body != "original send" || gotAfter.Edited {
+				t.Fatalf("replay of drifted T1 consumed T2 placeholder: %+v, %v", gotAfter, err)
+			}
+			phID := "signal:" + signalMissingEditSourceID(thread, chainMe, t2)
+			if keptPH, err := b.store.GetMessageByID(phID); err != nil || keptPH == nil || keptPH.Body != "edited reply" {
+				t.Fatalf("T2 missing-edit placeholder disappeared after drifted T1 replay: %+v, %v", keptPH, err)
+			}
 		})
 	}
 }

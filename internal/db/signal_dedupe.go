@@ -202,35 +202,48 @@ func (s *Store) dedupeSignalMessages() error {
 // periodic full rescan from inserting rows that the next store open deletes
 // again.
 func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
+	survivorID, _, err := s.SignalDuplicateSurvivor(m)
+	return survivorID != "", err
+}
+
+// SignalDuplicateSurvivor returns the surviving (message_id, source_id) that
+// would outrank m in dedupeSignalMessages, or ("", "", nil) if m would survive.
+func (s *Store) SignalDuplicateSurvivor(m *Message) (string, string, error) {
 	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
 		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
 		signalMessageHasIncompatibleNumericSendID(m.MessageID, m.TimestampMS) {
-		return false, nil
+		return "", "", nil
 	}
 	editedInt := 0
 	if m.Edited {
 		editedInt = 1
 	}
-	var dropped bool
+	var survivorID, survivorSourceID string
 	err := s.db.QueryRow(`
-		SELECT EXISTS (
-			SELECT 1 FROM messages
-			WHERE `+signalDuplicateEligible+`
-				AND message_id NOT LIKE 'signal:missing-edit:%'
-				AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
-				AND message_id != ?
-				AND ((edited != 0) > ?
-					OR ((edited != 0) = ?
-						AND (length(reactions) > length(?)
-							OR (length(reactions) = length(?)
-								AND (length(body) > length(?)
-									OR (length(body) = length(?) AND message_id < ?))))))
-		)`,
+		SELECT message_id, source_id FROM messages
+		WHERE `+signalDuplicateEligible+`
+			AND message_id NOT LIKE 'signal:missing-edit:%'
+			AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
+			AND message_id != ?
+			AND ((edited != 0) > ?
+				OR ((edited != 0) = ?
+					AND (length(reactions) > length(?)
+						OR (length(reactions) = length(?)
+							AND (length(body) > length(?)
+								OR (length(body) = length(?) AND message_id < ?))))))
+		ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		LIMIT 1`,
 		m.ConversationID, m.SenderNumber, m.TimestampMS,
 		m.MessageID,
 		editedInt, editedInt,
 		m.Reactions, m.Reactions,
 		m.Body, m.Body, m.MessageID,
-	).Scan(&dropped)
-	return dropped, err
+	).Scan(&survivorID, &survivorSourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return survivorID, survivorSourceID, nil
 }

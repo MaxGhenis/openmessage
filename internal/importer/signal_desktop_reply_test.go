@@ -1772,5 +1772,36 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if gotRep, err := store.GetMessageByID(phoneReplyID); err != nil || gotRep == nil || gotRep.ReplyToID != aciFallbackID {
 			t.Fatalf("phone-only Desktop quote ReplyToID = %+v, %v; want %q", gotRep, err, aciFallbackID)
 		}
+
+		// When a lower-ranked Desktop row matches an older pre-v0.2.9 body-hashed
+		// row that would win dedupe, its deferred quote must still repair the
+		// surviving older row's ReplyToID.
+		const tSurvive = ts + 80_000
+		oldBodyHashedID := "signal:0000000000000000000000000000000000000001"
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: oldBodyHashedID, ConversationID: thread, SenderNumber: taylor,
+			Body: "older pre-v0.2.9 body-hashed reply", TimestampMS: tSurvive,
+			Status: "received", SourcePlatform: "signal", SourceID: "0000000000000000000000000000000000000001",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support6 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tSurvive},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "dup-quote-repair", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "older pre-v0.2.9 body-hashed reply", SentAt: tSurvive, ReceivedAt: tSurvive,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tPhoneRescan, me),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support6, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("duplicate survivor quote repair ImportFromDB = %+v, %v", res, err)
+		}
+		if gotSurv, err := store.GetMessageByID(oldBodyHashedID); err != nil || gotSurv == nil || gotSurv.ReplyToID != aciFallbackID {
+			t.Fatalf("surviving pre-v0.2.9 row did not receive deferred quote repair: %+v, %v; want %q", gotSurv, err, aciFallbackID)
+		}
 	})
 }

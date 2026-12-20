@@ -536,21 +536,68 @@ func (s *Store) UpsertSignalMessage(m *Message) error {
 	return s.UpsertSignalMessageCompletingPlaceholder(m, "", false)
 }
 
+// RecordSignalAccountAlias durably records an independently verified Signal
+// account <-> alias association (e.g. from Signal Desktop's self conversation
+// record or live account profile metadata).
+func (s *Store) RecordSignalAccountAlias(account, alias string) error {
+	account = strings.TrimSpace(account)
+	alias = strings.TrimSpace(alias)
+	if account == "" || alias == "" || strings.EqualFold(account, alias) {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO signal_account_aliases (account, alias) VALUES (?, ?)`,
+		account, alias,
+	)
+	return err
+}
+
+func isSignalPlaceholderBody(body string) bool {
+	switch strings.TrimSpace(body) {
+	case "", "[Photo]", "[Video]", "[Audio]", "[Voice Note]", "[File]", "[Attachment]", "[Sticker]", "[GIF]", "[Media]", "[Contact]":
+		return true
+	default:
+		return false
+	}
+}
+
+func signalAuthoritativeSendTSFromID(messageID string) (int64, bool) {
+	raw, ok := strings.CutPrefix(strings.TrimSpace(messageID), "signal:")
+	if !ok || raw == "" {
+		return 0, false
+	}
+	tsPart := raw
+	if before, after, hasSep := strings.Cut(raw, ":"); hasSep {
+		if before == "" || after == "" {
+			return 0, false
+		}
+		tsPart = before
+	}
+	parsed, err := strconv.ParseInt(tsPart, 10, 64)
+	if err != nil || parsed <= 0 || strconv.FormatInt(parsed, 10) != tsPart {
+		return 0, false
+	}
+	return parsed, true
+}
+
 // UpsertSignalMessageCompletingPlaceholder atomically relocates any colliding
 // received-only incoming row, reads and merges the live state of placeholderID
 // (when non-empty), validates ReplyToID, writes the message, records
 // genuine-send provenance, transfers placeholder edit history, and deletes
 // placeholderID in one SQLite transaction.
 func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo)
+	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo, false)
 }
 
 // UpsertSignalOutgoingMessage atomically revalidates outgoing conversation and
 // account ownership inside the transaction (redirecting to conflictFallbackID
-// if another chat or account concurrently claimed the numeric slot), discovers
-// or completes any matching missing-edit placeholder, and persists the message.
+// if another chat or account concurrently claimed the numeric slot, and
+// rejecting any incompatible occupant on the final destination), protects
+// existing non-placeholder body text against unedited replays, discovers or
+// completes any matching missing-edit placeholder using the authoritative send
+// timestamp, and persists the message.
 func (s *Store) UpsertSignalOutgoingMessage(m *Message, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo)
+	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true)
 }
 
 // UpsertSignalIncomingMessageAndConversation commits an incoming Signal message
@@ -558,7 +605,7 @@ func (s *Store) UpsertSignalOutgoingMessage(m *Message, allowedAliases []string,
 // with its transactional conversation update and unread increment in a single
 // SQLite transaction.
 func (s *Store) UpsertSignalIncomingMessageAndConversation(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo)
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false)
 }
 
 func findMatchingMissingEditPlaceholderTx(
@@ -575,6 +622,13 @@ func findMatchingMissingEditPlaceholderTx(
 		strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:missing-edit:") {
 		return "", nil
 	}
+	// Always match placeholders by the authoritative send timestamp embedded in
+	// numeric/composite IDs when present, so a drifted confirmation timestamp
+	// on signal:T1 (TimestampMS=T2) never consumes a placeholder for T2.
+	searchTS := target.TimestampMS
+	if authTS, ok := signalAuthoritativeSendTSFromID(target.MessageID); ok {
+		searchTS = authTS
+	}
 	rows, err := tx.Query(`
 		SELECT message_id, sender_number, is_from_me
 		FROM messages
@@ -584,7 +638,7 @@ func findMatchingMissingEditPlaceholderTx(
 			AND message_id LIKE 'signal:missing-edit:%'
 		ORDER BY message_id ASC
 		LIMIT 20`,
-		target.ConversationID, target.TimestampMS,
+		target.ConversationID, searchTS,
 	)
 	if err != nil {
 		return "", err
@@ -622,7 +676,7 @@ func findMatchingMissingEditPlaceholderTx(
 	return matched, nil
 }
 
-func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool) error {
+func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo, preserveExistingBody bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -630,30 +684,49 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 	defer tx.Rollback()
 	copyMsg := *m
 	conflictFallbackID = strings.TrimSpace(conflictFallbackID)
-	if copyMsg.IsFromMe && conflictFallbackID != "" && conflictFallbackID != copyMsg.MessageID {
+	checkOutgoingDest := func(id string) (incompatible bool, err error) {
 		var exConv, exSender string
 		var exIsFromMe bool
 		cErr := tx.QueryRow(
 			`SELECT conversation_id, sender_number, is_from_me FROM messages WHERE message_id = ?`,
-			copyMsg.MessageID,
+			id,
 		).Scan(&exConv, &exSender, &exIsFromMe)
-		if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
-			return cErr
+		if errors.Is(cErr, sql.ErrNoRows) {
+			return false, nil
 		}
-		if cErr == nil && (exConv != copyMsg.ConversationID || !exIsFromMe || !signalSenderMatchesAliases(exSender, copyMsg.SenderNumber, allowedAliases)) {
-			copyMsg.MessageID = conflictFallbackID
-			copyMsg.SourceID = strings.TrimPrefix(conflictFallbackID, "signal:")
+		if cErr != nil {
+			return false, cErr
+		}
+		return exConv != copyMsg.ConversationID || !exIsFromMe || !signalSenderMatchesAliases(exSender, copyMsg.SenderNumber, allowedAliases), nil
+	}
+	if copyMsg.IsFromMe {
+		incompat, err := checkOutgoingDest(copyMsg.MessageID)
+		if err != nil {
+			return err
+		}
+		if incompat {
+			if conflictFallbackID != "" && conflictFallbackID != copyMsg.MessageID {
+				copyMsg.MessageID = conflictFallbackID
+				copyMsg.SourceID = strings.TrimPrefix(conflictFallbackID, "signal:")
+				incompat, err = checkOutgoingDest(copyMsg.MessageID)
+				if err != nil {
+					return err
+				}
+			}
+			if incompat {
+				return fmt.Errorf("signal outgoing destination %s occupied by incompatible conversation or sender", copyMsg.MessageID)
+			}
 		}
 	}
 	if _, err := s.relocateReceivedIncomingTx(tx, &copyMsg); err != nil {
 		return err
 	}
-	var exReactions, exEditTimes string
+	var exBody, exReactions, exEditTimes string
 	var exReactionServerTS int64
 	exErr := tx.QueryRow(
-		`SELECT reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
 		copyMsg.MessageID,
-	).Scan(&exReactions, &exEditTimes, &exReactionServerTS)
+	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS)
 	if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
 		return exErr
 	}
@@ -668,6 +741,15 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 	phMerged, _, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, copyReplyTo, exEditTimes)
 	if err != nil {
 		return err
+	}
+	// Protect existing non-placeholder body text (e.g. a concurrent Desktop
+	// edit committed without Edited=true) inside the transaction against an
+	// unedited live sentMessage replay carrying the original text.
+	if preserveExistingBody && existedInTx && !phMerged && !copyMsg.Edited &&
+		strings.TrimSpace(exBody) != "" && !isSignalPlaceholderBody(exBody) {
+		if _, hasAuthTS := signalAuthoritativeSendTSFromID(copyMsg.MessageID); hasAuthTS {
+			copyMsg.Body = exBody
+		}
 	}
 	if !existedInTx && phMerged && strings.TrimSpace(copyMsg.Reactions) == "" && phReactions != "" {
 		copyMsg.Reactions = phReactions
@@ -767,7 +849,7 @@ func signalSenderMatchesAliases(storedSender, importSender string, allowedAliase
 //     tx even if the row arrived concurrently before the transaction began.
 //   - Records genuine-send provenance when isGenuine, and clears replies pointing
 //     to a received-only row inside the same transaction.
-func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, placeholderID, desktopReactions string, desktopServerTS int64) (SignalDesktopUpsertResult, error) {
+func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, placeholderID, desktopReactions string, desktopServerTS int64, desktopEdited bool) (SignalDesktopUpsertResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
@@ -810,36 +892,40 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, senderNum, reactions, editTimes string, rxTS int64, err error) {
+	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, senderNum, sourceID, body, reactions, editTimes string, rxTS int64, err error) {
 		qErr := tx.QueryRow(
-			`SELECT is_from_me, sender_number, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+			`SELECT is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
 			id,
-		).Scan(&isFromMe, &senderNum, &mentionsMe, &edited, &reactions, &editTimes, &rxTS)
+		).Scan(&isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &rxTS)
 		if errors.Is(qErr, sql.ErrNoRows) {
-			return false, false, false, false, "", "", "", 0, nil
+			return false, false, false, false, "", "", "", "", "", 0, nil
 		}
 		if qErr != nil {
-			return false, false, false, false, "", "", "", 0, qErr
+			return false, false, false, false, "", "", "", "", "", 0, qErr
 		}
-		return true, isFromMe, mentionsMe, edited, senderNum, reactions, editTimes, rxTS, nil
+		return true, isFromMe, mentionsMe, edited, senderNum, sourceID, body, reactions, editTimes, rxTS, nil
 	}
-	existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exReactions, exEditTimes, exReactionServerTS, err := loadExisting(copyMsg.MessageID)
+	existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, err := loadExisting(copyMsg.MessageID)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	// Revalidate outgoing account ownership inside tx so neither a senderless
-	// import nor a concurrent identified import from another account can
-	// overwrite an existing identified outgoing row; redirect identified
-	// conflicts to conflictFallbackID when available.
-	if existedInTx && copyMsg.IsFromMe && exIsFromMe && !signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases) {
+	// Revalidate outgoing account ownership and received-only separation inside
+	// tx so neither a senderless import, a concurrent identified import from
+	// another account, nor a concurrent received-only outgoing row can merge
+	// distinct outgoing messages.
+	outgoingReceivedCollision := isGenuine && existedInTx && copyMsg.IsFromMe && exIsFromMe && strings.HasPrefix(strings.TrimSpace(exSourceID), "received:")
+	outgoingOwnerConflict := existedInTx && copyMsg.IsFromMe && exIsFromMe && !signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases)
+	if outgoingOwnerConflict || outgoingReceivedCollision {
 		if conflictFallbackID != "" && conflictFallbackID != copyMsg.MessageID {
 			copyMsg.MessageID = conflictFallbackID
 			copyMsg.SourceID = strings.TrimPrefix(conflictFallbackID, "signal:")
-			existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exReactions, exEditTimes, exReactionServerTS, err = loadExisting(copyMsg.MessageID)
+			existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, err = loadExisting(copyMsg.MessageID)
 			if err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
-			if existedInTx && (!exIsFromMe || !signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases)) {
+			if existedInTx && (!exIsFromMe ||
+				!signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases) ||
+				(isGenuine && strings.HasPrefix(strings.TrimSpace(exSourceID), "received:"))) {
 				return SignalDesktopUpsertResult{
 					FinalMessageID: copyMsg.MessageID,
 					FinalSourceID:  copyMsg.SourceID,
@@ -920,6 +1006,16 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	}
 	if isGenuine {
 		if err := markSignalGenuineSendTx(tx, &copyMsg); err != nil {
+			return SignalDesktopUpsertResult{}, err
+		}
+	}
+	// Persist Desktop edit provenance (without setting messages.edited so
+	// legacy SignalMessagesEditedAt remains untouched) so migration marks the
+	// v2 row edited and prevents stale live replays from reverting it.
+	if desktopEdited || (existedInTx && !exEdited &&
+		strings.TrimSpace(exBody) != "" && strings.TrimSpace(copyMsg.Body) != "" &&
+		!isSignalPlaceholderBody(exBody) && strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body)) {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO signal_desktop_edited (message_id) VALUES (?)`, copyMsg.MessageID); err != nil {
 			return SignalDesktopUpsertResult{}, err
 		}
 	}
@@ -1339,7 +1435,7 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 	targetAuthor string,
 	actorID string,
 	serverTS int64,
-	remove func(stored, prevEmoji string) (string, bool, error),
+	remove func(stored, prevEmoji string) (next string, changed bool, matched bool, err error),
 ) (handled bool, changed bool, err error) {
 	if targetTS == 0 {
 		return false, false, nil
@@ -1382,7 +1478,7 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 	if mErr != nil {
 		return false, false, mErr
 	}
-	nextReactions, didChange, err := remove(stored, prevEmoji)
+	nextReactions, didChange, matched, err := remove(stored, prevEmoji)
 	if err != nil {
 		return false, false, err
 	}
@@ -1394,15 +1490,20 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 		if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, nextReactions, nextServerTS, messageID); err != nil {
 			return false, false, err
 		}
+	} else if nextServerTS > storedServerTS {
+		if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
+			return false, false, err
+		}
+	}
+	// Retire the redirect whenever the removal matches the guessed reaction
+	// (even if the emoji was already absent) so a duplicate removal can never
+	// erase a later independent reaction with the same emoji on that row.
+	if didChange || matched {
 		if _, err := tx.Exec(`
 			UPDATE signal_nearby_reaction_targets SET removed = 1
 			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
 			conversationID, targetTS, targetAuthor, actorID,
 		); err != nil {
-			return false, false, err
-		}
-	} else if nextServerTS > storedServerTS {
-		if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
 			return false, false, err
 		}
 	}

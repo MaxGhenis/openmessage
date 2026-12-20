@@ -357,6 +357,7 @@ func TestMigratedSignalSameAccountACIAliasFallbackDoesNotDisplacePhone(t *testin
 	} {
 		mustNoError(t, legacy.UpsertMessage(&msg))
 	}
+	mustNoError(t, legacy.RecordSignalAccountAlias(me, meACI))
 	mustNoError(t, legacy.Close())
 
 	staged := filepath.Join(root, "store.sqlite3.tmp")
@@ -437,6 +438,7 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	} {
 		mustNoError(t, legacy.UpsertMessage(&msg))
 	}
+	mustNoError(t, legacy.RecordSignalAccountAlias(me, meACI))
 	mustNoError(t, legacy.Close())
 
 	staged := filepath.Join(root, "store.sqlite3.tmp")
@@ -499,6 +501,7 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	} {
 		mustNoError(t, legacy2.UpsertMessage(&msg))
 	}
+	mustNoError(t, legacy2.RecordSignalAccountAlias(me, meACI))
 	mustNoError(t, legacy2.Close())
 
 	staged2 := filepath.Join(root2, "store.sqlite3.tmp")
@@ -616,6 +619,7 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	} {
 		mustNoError(t, legacy4.UpsertMessage(&msg))
 	}
+	mustNoError(t, legacy4.RecordSignalAccountAlias(me, meACI))
 	mustNoError(t, legacy4.Close())
 
 	staged4 := filepath.Join(root4, "store.sqlite3.tmp")
@@ -699,25 +703,36 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		t.Fatalf("migrated scheduled reply targets = (%q, %q), want (%q, %q)", sched1Target, sched2Target, aci1, aci2)
 	}
 
-	// Mismatched-author composite fallback (SenderNumber=oldMe, hashed under me)
-	// must NOT be canonicalized into a valid oldMe-hashed composite or union
-	// oldMe and me into the same account.
+	// Mismatched-author composite fallbacks (whether hashed under another phone
+	// number OR an unrelated observed ACI without independent alias evidence)
+	// must NOT be canonicalized or unioned, and Desktop-edited provenance rows
+	// must migrate with state='edited'.
 	const mmTS = int64(1700000095000)
+	const unrelatedACI = "33333333-4444-5555-6666-777777777777"
 	root6 := t.TempDir()
 	legacyPath6 := filepath.Join(root6, "messages.db")
 	legacy6, err := legacydb.New(legacyPath6)
 	mustNoError(t, err)
 	mustNoError(t, legacy6.UpsertConversation(&legacydb.Conversation{
 		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
-		LastMessageTS: mmTS, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+		LastMessageTS: mmTS + 5000, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
 	}))
 	mmSrc := "1700000095000:" + v2keys.SignalIncomingSourceID(thread, me, mmTS)
+	mmACISrc := "1700000096000:" + v2keys.SignalIncomingSourceID(thread, unrelatedACI, mmTS+1000)
 	for _, msg := range []legacydb.Message{
 		{MessageID: "signal:1700000095000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "real me", TimestampMS: mmTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000095000"},
 		{MessageID: "signal:" + mmSrc, ConversationID: thread, SenderName: "Old", SenderNumber: oldMe, Body: "mismatched author fallback", TimestampMS: mmTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: mmSrc},
+		{MessageID: "signal:1700000094000", ConversationID: thread, SenderName: "Other", SenderNumber: unrelatedACI, Body: "unrelated aci send", TimestampMS: mmTS - 1000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000094000"},
+		{MessageID: "signal:" + mmACISrc, ConversationID: thread, SenderName: "Old", SenderNumber: oldMe, Body: "mismatched aci fallback", TimestampMS: mmTS + 1000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: mmACISrc},
 	} {
 		mustNoError(t, legacy6.UpsertMessage(&msg))
 	}
+	_, err = legacy6.UpsertSignalDesktopMessage(&legacydb.Message{
+		MessageID: "signal:1700000099000", ConversationID: thread, SenderName: "Me", SenderNumber: me,
+		Body: "desktop edited migrated", TimestampMS: mmTS + 4000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000099000",
+	}, me, []string{me}, true, "", "", "", "", 0, true)
+	mustNoError(t, err)
 	mustNoError(t, legacy6.Close())
 	staged6 := filepath.Join(root6, "store.sqlite3.tmp")
 	_, err = Transform(context.Background(), Options{
@@ -729,9 +744,15 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mustNoError(t, err)
 	target6 := openReadOnlyTestDB(t, staged6)
 	forgedOldMeRemote := "1700000095000:" + v2keys.SignalIncomingSourceID(thread, oldMe, mmTS)
+	forgedOldMeACI := "1700000096000:" + v2keys.SignalIncomingSourceID(thread, oldMe, mmTS+1000)
 	var forgedCount int
-	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM messages WHERE remote_message_id = ?`, forgedOldMeRemote).Scan(&forgedCount))
+	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM messages WHERE remote_message_id IN (?, ?)`, forgedOldMeRemote, forgedOldMeACI).Scan(&forgedCount))
 	if forgedCount != 0 {
-		t.Fatalf("migration manufactured valid oldMe composite %q from mismatched-author hash", forgedOldMeRemote)
+		t.Fatalf("migration manufactured valid oldMe composite from mismatched-author hash: count=%d", forgedCount)
+	}
+	var deskState string
+	mustNoError(t, target6.QueryRow(`SELECT state FROM messages WHERE remote_message_id = '1700000099000'`).Scan(&deskState))
+	if deskState != string(sqlite.MessageStateEdited) {
+		t.Fatalf("migrated Desktop-edited message state = %q, want %q", deskState, sqlite.MessageStateEdited)
 	}
 }

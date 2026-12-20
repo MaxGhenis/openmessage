@@ -1145,6 +1145,63 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if err != nil || firstAfter.Body != "first account fresh sync" {
 		t.Fatalf("first fresh Signal sync row was overwritten: %+v, %v", firstAfter, err)
 	}
+
+	// Mismatched-author composite fallback (hashed under +15551230000 but owned
+	// by oldMe +15559990000) must NOT be selected ahead of +15551230000's
+	// legitimate numeric row for either sync replay or inbound reactions.
+	const mmIngestTS = int64(1_700_000_015_000)
+	mmFallbackID := "1700000015000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15551230000", mmIngestTS)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-legit-me-numeric",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  "1700000015000",
+			SenderIdentityID: &currentSelfSender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "legit me numeric",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     mmIngestTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(legit me numeric): %v", err)
+	}
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-mismatched-oldme-fb",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  mmFallbackID,
+			SenderIdentityID: &displacedIdentityID,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "mismatched oldMe fallback",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     mmIngestTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(mismatched oldMe fallback): %v", err)
+	}
+	mmSync := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000015000,"syncMessage":{"sentMessage":{"timestamp":1700000015000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"legit me replay"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, mmSync, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(mmSync): %v", err)
+	}
+	waitSignalCondition(t, "Signal replay updates legit numeric row instead of mismatched composite", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000015000")
+		return err == nil && msg.Body == "legit me replay"
+	})
+	if mmAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, mmFallbackID); err != nil || mmAfter.Body != "mismatched oldMe fallback" {
+		t.Fatalf("mismatched composite row was overwritten by replay: %+v, %v", mmAfter, err)
+	}
+	beforeReactCount := harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied
+	mmReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000015500,"dataMessage":{"timestamp":1700000015500,"reaction":{"emoji":"🚀","target":{"timestamp":1700000015000,"authorNumber":"+15551230000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, mmReact)); err != nil {
+		t.Fatalf("AppendIngress(mmReact): %v", err)
+	}
+	waitSignalCondition(t, "Signal inbound reaction targets legit numeric row", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforeReactCount+1
+	})
+	assertSingleActiveReaction(t, harness.reactions, "migrated-legit-me-numeric", "🚀", "+16505550100", false)
+	assertNoActiveReactions(t, harness.reactions, "migrated-mismatched-oldme-fb")
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

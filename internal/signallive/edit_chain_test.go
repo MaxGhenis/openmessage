@@ -503,4 +503,23 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	if got, want := chainThread(t, b9), []string{"X 👍1"}; !slices.Equal(got, want) {
 		t.Errorf("duplicate removal after redirect removal erased independent reaction on X: %q, want %q", got, want)
 	}
+
+	// A matching removal that finds its guessed emoji already absent on X must
+	// still retire the redirect so a duplicate removal cannot erase a subsequent
+	// independent same-emoji reaction on X.
+	b10 := openChainBridge(t, t.TempDir())
+	chainStep{at: -2 * s, body: "X", mine: true}.receive(b10)
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b10)
+	// Clear X's reactions directly before the matching removal arrives.
+	if _, err := b10.store.UpdateMessageReactionsWithServerTS(fmt.Sprintf("signal:%d", chainStart-2*s), 0, func(string) (string, bool, error) {
+		return "", true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 11 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b10)
+	chainStep{at: 12 * s, target: -2 * s, body: "👍", kind: "react", mine: true}.receive(b10)
+	chainStep{at: 13 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b10)
+	if got, want := chainThread(t, b10), []string{"X 👍1"}; !slices.Equal(got, want) {
+		t.Errorf("no-op matching removal failed to retire redirect: %q, want %q", got, want)
+	}
 }

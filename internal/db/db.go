@@ -791,6 +791,20 @@ func (s *Store) migrate() error {
 	}
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN emoji TEXT NOT NULL DEFAULT ''`)
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN removed INTEGER NOT NULL DEFAULT 0`)
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS signal_desktop_edited (
+			message_id TEXT PRIMARY KEY
+		)`); err != nil {
+		return fmt.Errorf("create signal_desktop_edited table: %w", err)
+	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS signal_account_aliases (
+			account TEXT NOT NULL,
+			alias TEXT NOT NULL,
+			PRIMARY KEY (account, alias)
+		)`); err != nil {
+		return fmt.Errorf("create signal_account_aliases table: %w", err)
+	}
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)

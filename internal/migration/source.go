@@ -90,6 +90,8 @@ type legacyDataset struct {
 	contacts                  []legacyContact
 	unified                   []legacyUnifiedContact
 	scheduled                 []legacyScheduledMessage
+	signalDesktopEdited       map[string]bool
+	signalAccountAliases      [][2]string
 
 	tableCounts              map[string]int64
 	scheduleByStatus         map[string]int64
@@ -439,6 +441,44 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	dataset.dropped.ContactMetaCRM = dataset.tableCounts["contact_meta"]
 	dataset.dropped.OutgoingSendKeys = dataset.tableCounts["outgoing_send_keys"]
 	dataset.dropped.Tabs = dataset.tableCounts["tabs"]
+
+	dataset.signalDesktopEdited = map[string]bool{}
+	var hasDesktopEdited int
+	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_desktop_edited'`).Scan(&hasDesktopEdited); err == nil && hasDesktopEdited > 0 {
+		edRows, err := database.QueryContext(ctx, `SELECT message_id FROM signal_desktop_edited`)
+		if err != nil {
+			return fmt.Errorf("read signal_desktop_edited: %w", err)
+		}
+		for edRows.Next() {
+			var id string
+			if err := edRows.Scan(&id); err != nil {
+				edRows.Close()
+				return fmt.Errorf("scan signal_desktop_edited: %w", err)
+			}
+			dataset.signalDesktopEdited[id] = true
+		}
+		if err := closeRows(edRows); err != nil {
+			return fmt.Errorf("read signal_desktop_edited: %w", err)
+		}
+	}
+	var hasSignalAliases int
+	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_account_aliases'`).Scan(&hasSignalAliases); err == nil && hasSignalAliases > 0 {
+		alRows, err := database.QueryContext(ctx, `SELECT account, alias FROM signal_account_aliases ORDER BY account, alias`)
+		if err != nil {
+			return fmt.Errorf("read signal_account_aliases: %w", err)
+		}
+		for alRows.Next() {
+			var acct, alias string
+			if err := alRows.Scan(&acct, &alias); err != nil {
+				alRows.Close()
+				return fmt.Errorf("scan signal_account_aliases: %w", err)
+			}
+			dataset.signalAccountAliases = append(dataset.signalAccountAliases, [2]string{acct, alias})
+		}
+		if err := closeRows(alRows); err != nil {
+			return fmt.Errorf("read signal_account_aliases: %w", err)
+		}
+	}
 	return nil
 }
 
