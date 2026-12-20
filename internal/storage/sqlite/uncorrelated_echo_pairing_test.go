@@ -820,3 +820,137 @@ func TestRound16BindingsMigrationAndReplyPreservation(t *testing.T) {
 		t.Fatalf("stale repair overwrote permanent ID: got %q, want perm-P-16", staleRes)
 	}
 }
+
+func TestRound17LiveDisplacedCaptionFailAndStatusPair(t *testing.T) {
+	ctx := context.Background()
+	store := openIdentityGraphTestStore(t)
+
+	now := int64(9000)
+	clock := func() time.Time { return time.UnixMilli(now) }
+	msgs, err := NewMessageRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	outbox, err := NewOutboxRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('acct', 'google_messages', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms) VALUES ('conv', 'acct', 'remote-conv', 'direct', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P0 #1: live pre-projection DisplacedEcho is restored when correcting A -> B.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-live-x', 'conv', 'acct', 'req-live-x', 'outgoing', 'live text', 'active', 9000, 9000, 9000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-live-x', 'acct', 'conv', 'text', 'req-live-x', 'idem-live-x', 'hash-lx', 'send_text', 'msg-live-x', 'uncertain', 1, 9000, 9000, 9000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	failedStr := "OUTGOING_FAILED"
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-live-x",
+		ResultRemoteID:     "perm-live-A",
+		CorrelateOnly:      true,
+		Heuristic:          true,
+		DisplacedEcho: &DisplacedEchoSnapshot{
+			RemoteMessageID:  "perm-live-A",
+			Direction:        "outgoing",
+			Body:             "live text",
+			LegacySendStatus: &failedStr,
+			State:            "active",
+			OccurredAtMS:     8900,
+		},
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(live bind A): %v", err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-live-x",
+		ResultRemoteID:     "perm-live-B",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(live confirm B): %v", err)
+	}
+	restoredLiveA, err := msgs.GetMessageByRemote(ctx, "acct", "conv", "perm-live-A")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(perm-live-A): %v", err)
+	}
+	if restoredLiveA.LegacySendStatus == nil || *restoredLiveA.LegacySendStatus != failedStr {
+		t.Fatalf("restoredLiveA.LegacySendStatus = %v, want %q", restoredLiveA.LegacySendStatus, failedStr)
+	}
+
+	// 2. P1 #3: failed caption echo marks caption_failed=1.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-capfail-1', 'conv', 'acct', 'perm-capfail-1', 'outgoing', 'cap', 'active', 9000, 9000, 9000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-capfail-1', 'acct', 'conv', 'media', 'req-capfail-1', 'idem-capfail-1', 'hash-cf1', 'send_media', 'msg-capfail-1', 'perm-capfail-1', 'confirmed', 1, 9000, 9000, 9000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileCaptionEcho(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-capfail-1",
+		ResultRemoteID:     "cap-fail-remote-1",
+		CorrelateOnly:      true,
+	}); err != nil {
+		t.Fatalf("ReconcileCaptionEcho(failed): %v", err)
+	}
+	deliv, ok, err := outbox.LatestDeliveryForLocalMessage(ctx, "acct", "msg-capfail-1")
+	if err != nil || !ok || !deliv.CaptionFailed {
+		t.Fatalf("LatestDeliveryForLocalMessage = (%+v, %v, %v), want CaptionFailed=true", deliv, ok, err)
+	}
+
+	// 3. P2 #4: winning OUTGOING_DELIVERED (1000) over OUTGOING_FAILED (2000) takes evidence ts=1000.
+	delivered := "OUTGOING_DELIVERED"
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-pair-ts",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "rem-pair-ts",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "pair ts",
+		LegacySendStatus: &failedStr,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+		UpdatedAtMS:      2000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-pair-ts",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "rem-pair-ts",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "pair ts",
+		LegacySendStatus: &delivered,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+		UpdatedAtMS:      1000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var gotStatus string
+	var gotStatusTS int64
+	if err := store.db.QueryRowContext(ctx, `SELECT legacy_send_status, legacy_send_status_at_ms FROM messages WHERE message_id = 'msg-pair-ts'`).Scan(&gotStatus, &gotStatusTS); err != nil {
+		t.Fatal(err)
+	}
+	if gotStatus != delivered || gotStatusTS != 1000 {
+		t.Fatalf("got (status=%q, legacy_send_status_at_ms=%d), want (%q, 1000)", gotStatus, gotStatusTS, delivered)
+	}
+}

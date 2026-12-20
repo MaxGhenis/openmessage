@@ -1615,20 +1615,24 @@ func (w *Worker) historyMessage(
 			if observer, ok := w.echoes.(interface {
 				ConfirmBoundUncertainEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
 			}); ok && strings.TrimSpace(event.RemoteMessageID) != "" {
-				if _, err := observer.ConfirmBoundUncertainEcho(ctx, messaging.UncorrelatedEcho{
+				outcome, err := observer.ConfirmBoundUncertainEcho(ctx, messaging.UncorrelatedEcho{
 					AccountID:            accountID,
 					RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 					RemoteMessageID:      strings.TrimSpace(event.RemoteMessageID),
 					SeenAt:               w.now(),
 					OccurredAt:           event.OccurredAt,
 					Status:               event.Status,
-				}); err != nil {
+				})
+				if err != nil {
 					w.counters.account(accountID).echoErrors.Add(1)
 					w.logger.Warn().
 						Str("account_id", accountID).
 						Str("remote_message_id", strings.TrimSpace(event.RemoteMessageID)).
 						Err(err).
 						Msg("ingest: bound uncertain historical confirm failed")
+				} else if (outcome == messaging.EchoNotFound || outcome == messaging.EchoNoop) &&
+					strings.TrimSpace(event.ClientRequestID) == "" {
+					w.observeUncorrelatedEcho(ctx, accountID, platform, event, strings.TrimSpace(event.RemoteMessageID), time.Time{})
 				}
 			}
 		}

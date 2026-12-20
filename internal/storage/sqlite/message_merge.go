@@ -172,8 +172,21 @@ func mergeDuplicateRows(
 				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
 				"messages.legacy_send_status_at_ms",
 				"(SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+			) + `) IS NOT messages.legacy_send_status
+						 AND (` + legacySendStatusMergeSQL(
+				"messages.legacy_send_status",
+				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+				"messages.legacy_send_status_at_ms",
+				"(SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
 			) + `) IS (SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)
-						 AND (SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id) >= messages.legacy_send_status_at_ms
+						THEN (SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)
+						WHEN (` + legacySendStatusMergeSQL(
+				"messages.legacy_send_status",
+				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+				"messages.legacy_send_status_at_ms",
+				"(SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+			) + `) IS (SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)
+						 AND (SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id) > messages.legacy_send_status_at_ms
 						THEN (SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)
 						ELSE messages.legacy_send_status_at_ms
 					END,

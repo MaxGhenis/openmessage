@@ -678,7 +678,8 @@ func (r *MessageRepository) InsertHistoricalMessage(
 				UPDATE messages
 				SET legacy_send_status = `+histMerged+`,
 					legacy_send_status_at_ms = CASE
-						WHEN (`+histMerged+`) IS inc.incoming_status AND inc.incoming_ts >= messages.legacy_send_status_at_ms THEN inc.incoming_ts
+						WHEN (`+histMerged+`) IS NOT messages.legacy_send_status AND (`+histMerged+`) IS inc.incoming_status THEN inc.incoming_ts
+						WHEN (`+histMerged+`) IS inc.incoming_status AND inc.incoming_ts > messages.legacy_send_status_at_ms THEN inc.incoming_ts
 						ELSE messages.legacy_send_status_at_ms
 					END,
 					updated_at_ms = MAX(updated_at_ms, ?)
@@ -920,7 +921,8 @@ func (r *MessageRepository) upsertMessage(
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = `+mergedStatus+`,
 			legacy_send_status_at_ms = CASE
-				WHEN (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL AND excluded.legacy_send_status_at_ms >= messages.legacy_send_status_at_ms THEN excluded.legacy_send_status_at_ms
+				WHEN (`+mergedStatus+`) IS NOT messages.legacy_send_status AND (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL THEN excluded.legacy_send_status_at_ms
+				WHEN (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL AND excluded.legacy_send_status_at_ms > messages.legacy_send_status_at_ms THEN excluded.legacy_send_status_at_ms
 				ELSE messages.legacy_send_status_at_ms
 			END,
 			state = excluded.state,

@@ -415,7 +415,7 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		}
 		status := db.OutgoingSendStatusSent
 		idempotencyKey := delivery.IdempotencyKey
-		if delivery.HeuristicEcho {
+		if delivery.HeuristicEcho || delivery.CaptionFailed {
 			idempotencyKey = ""
 		}
 		if message.LegacySendStatus != nil {

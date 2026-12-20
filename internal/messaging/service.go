@@ -1002,9 +1002,10 @@ func (s *MessageService) ObserveTransportEcho(
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
-		if req.CorrelateOnly {
+		if bridge.IsSendingSendStatus(echo.Status) {
 			return sqlite.ReconcileOutcomeNoop, nil
 		}
+		req.CorrelateOnly = bridge.IsFailedSendStatus(echo.Status)
 		req.TransportRequestID = parent
 		reconcile = s.outbox.ReconcileCaptionEcho
 	}

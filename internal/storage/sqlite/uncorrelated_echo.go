@@ -144,10 +144,7 @@ func mediaClass(mime string) string {
 // the resend owns the echo. It expects the outbox as o and the intent's local
 // message as m.
 const sendWentOutPredicate = `
-	(
-		o.state IN ('confirmed', 'uncertain', 'store_failed')
-		OR (o.state = 'dispatching' AND o.transport_called_at_ms IS NOT NULL)
-	)
+	o.state IN ('confirmed', 'uncertain', 'store_failed')
 	AND m.direction = 'outgoing'
 	AND NOT (o.state = 'uncertain' AND EXISTS (
 		SELECT 1 FROM outbox AS again WHERE again.send_again_of_outbox_id = o.outbox_id
@@ -598,6 +595,22 @@ func (r *OutboxRepository) applyEchoPairTx(
 		if confirmedAtMS <= 0 {
 			confirmedAtMS = pair.echo.seenAtMS
 		}
+		var displaced *DisplacedEchoSnapshot
+		if pair.echo.remoteMessageID != "" {
+			legacyStatus := pair.echo.status
+			occurredAtMS := pair.echo.occurredAtMS
+			if occurredAtMS <= 0 {
+				occurredAtMS = pair.echo.seenAtMS
+			}
+			displaced = &DisplacedEchoSnapshot{
+				RemoteMessageID:  pair.echo.remoteMessageID,
+				Direction:        string(MessageDirectionOutgoing),
+				Body:             group.body,
+				LegacySendStatus: &legacyStatus,
+				State:            string(MessageStateActive),
+				OccurredAtMS:     occurredAtMS,
+			}
+		}
 		outcome, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
 			AccountID:          accountID,
 			TransportRequestID: pair.intent.transportRequestID,
@@ -605,6 +618,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 			ConfirmedAtMS:      confirmedAtMS,
 			CorrelateOnly:      bridge.IsNonEditableSendStatus(pair.echo.status),
 			Heuristic:          true,
+			DisplacedEcho:      displaced,
 		})
 		if err != nil {
 			return false, err
@@ -612,6 +626,11 @@ func (r *OutboxRepository) applyEchoPairTx(
 		return outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched, nil
 	}
 	if bridge.IsFailedSendStatus(pair.echo.status) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox SET caption_failed = 1 WHERE outbox_id = ?
+		`, pair.intent.outboxID); err != nil {
+			return false, fmt.Errorf("mark failed caption on outbox %q: %w", pair.intent.outboxID, err)
+		}
 		return false, nil
 	}
 	nowMS, err := r.nowMS("split caption")
@@ -720,7 +739,8 @@ func (r *OutboxRepository) splitCaptionTx(
 	}
 	result, err = tx.ExecContext(ctx, `
 		UPDATE outbox
-		SET caption_remote_id = ?
+		SET caption_remote_id = ?,
+			caption_failed = 0
 		WHERE outbox_id = ? AND caption_remote_id IS NULL
 	`, echoRemoteID, outboxID)
 	if err != nil {
@@ -826,6 +846,17 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	case OutboxConfirmed, OutboxUncertain, OutboxStoreFailed:
 	default:
 		return ReconcileOutcomeNoop, nil
+	}
+	if req.CorrelateOnly {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox SET caption_failed = 1 WHERE outbox_id = ?
+		`, outboxID); err != nil {
+			return "", fmt.Errorf("reconcile caption echo: mark caption failed: %w", err)
+		}
+		if err := commitReconcile(tx, ReconcileOutcomeReconciled, req.TransportRequestID); err != nil {
+			return "", err
+		}
+		return ReconcileOutcomeReconciled, nil
 	}
 
 	nowMS, err := r.nowMS("reconcile caption echo")

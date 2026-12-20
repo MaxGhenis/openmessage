@@ -1,4 +1,5 @@
 ALTER TABLE outbox ADD COLUMN heuristic_echo INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN caption_failed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN displaced_echo_json TEXT;
 UPDATE outbox
 SET heuristic_echo = 1
