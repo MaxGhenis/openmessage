@@ -3087,9 +3087,12 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 
 	existingMsg := b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
+	sourceID := strings.TrimPrefix(messageID, "signal:")
 	if existingMsg == nil && timestamp > 0 {
 		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
-		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil && !b.signalMessageOwnedByAccount(occupied, account) {
+		sourceID = strconv.FormatInt(timestamp, 10)
+		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil &&
+			(occupied.ConversationID != conversationID || !b.signalMessageOwnedByAccount(occupied, account)) {
 			messageID = "signal:" + signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
 		}
 	}
@@ -3097,6 +3100,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	replyToID := b.signalQuoteReplyID(conversationID, sent.Quote, account)
 	if existingMsg != nil {
 		messageID = existingMsg.MessageID
+		sourceID = firstNonEmpty(strings.TrimSpace(existingMsg.SourceID), strings.TrimPrefix(messageID, "signal:"))
 		if existingMsg.TimestampMS > 0 {
 			messageTimestamp = existingMsg.TimestampMS
 		}
@@ -3156,7 +3160,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		IsFromMe:       true,
 		ReplyToID:      replyToID,
 		SourcePlatform: "signal",
-		SourceID:       strings.TrimPrefix(messageID, "signal:"),
+		SourceID:       sourceID,
 	}
 	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
@@ -3358,7 +3362,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 		msg.MimeType = strings.TrimSpace(args.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(args.DataMessage.Attachments[0].ID)
 	}
-	if err := b.store.UpsertMessage(msg); err != nil {
+	if err := b.store.UpsertSignalMessage(msg); err != nil {
 		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -4250,6 +4254,14 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
 		b.signalMessageOwnedByAccount(exact, account) {
 		return exact
+	}
+	if normAccount := normalizeSignalAddress(account); normAccount != "" && timestamp > 0 {
+		fallbackID := "signal:" + signalIncomingSourceID(conversationID, normAccount, timestamp, "")
+		if exact, err := b.store.GetMessageByID(fallbackID); err == nil && exact != nil &&
+			exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
+			b.signalMessageOwnedByAccount(exact, account) {
+			return exact
+		}
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {

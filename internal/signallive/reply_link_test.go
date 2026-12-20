@@ -476,7 +476,12 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
+	var currentMsg *db.Message
 	for _, msg := range messages {
+		if msg.Body == "current account message" {
+			currentMsg = msg
+			continue
+		}
 		if msg.Body != "reply" {
 			continue
 		}
@@ -484,7 +489,85 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		if err != nil || quoted == nil || quoted.Body != "current account message" || quoted.MessageID == numericID {
 			t.Fatalf("reply linked to %q (%+v), want current account message (not %q)", msg.ReplyToID, quoted, numericID)
 		}
-		return
 	}
-	t.Fatal("reply not stored")
+	if currentMsg == nil {
+		t.Fatal("current account message not stored")
+	}
+
+	// The fallback outgoing message must remain editable via its numeric SourceID.
+	origNow := now
+	defer func() { now = origNow }()
+	now = func() time.Time { return time.UnixMilli(chainStart + 60_000) }
+	b.connected = true
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		return json.RawMessage(`{"timestamp":1700000060000,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+	})
+	updated, err := b.EditMessage(thread, currentMsg.MessageID, "current account edited")
+	if err != nil {
+		t.Fatalf("EditMessage on fallback outgoing message = %v, want nil", err)
+	}
+	if updated.Body != "current account edited" || !updated.Edited {
+		t.Fatalf("updated fallback message = %+v", updated)
+	}
+}
+
+// Same-account outgoing sends at the same timestamp in two different chats must
+// not move the first chat's numeric signal:<T> row into the second chat.
+func TestSignalLiveOutgoingSyncCrossChatTimestampCollisionPreservesOriginalChat(t *testing.T) {
+	const (
+		otherPeer  = "+15558887777"
+		otherChat  = "signal:" + otherPeer
+		taylorChat = "signal:" + chainTaylor
+	)
+	b := openChainBridge(t, t.TempDir())
+	numericID := "signal:1700000000000"
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: numericID, ConversationID: otherChat, SenderNumber: chainMe,
+		Body: "sent in other chat", TimestampMS: chainStart, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000000000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	chainStep{body: "sent in taylor chat", mine: true}.receive(b)
+
+	other, err := b.store.GetMessageByID(numericID)
+	if err != nil || other == nil {
+		t.Fatalf("other chat numeric row = %+v, %v", other, err)
+	}
+	if other.ConversationID != otherChat || other.Body != "sent in other chat" {
+		t.Fatalf("other chat row was moved or overwritten: %+v", other)
+	}
+	msgs, err := b.store.GetMessagesByConversation(taylorChat, 10)
+	if err != nil || len(msgs) != 1 || msgs[0].Body != "sent in taylor chat" || msgs[0].SourceID != "1700000000000" {
+		t.Fatalf("taylor chat messages = %+v, %v", msgs, err)
+	}
+}
+
+// Materializing a missing-edit placeholder must drop a ReplyToID whose target
+// was deleted between quote lookup and persistence.
+func TestSignalMissingEditPlaceholderDropsDeletedReplyTarget(t *testing.T) {
+	const thread = "signal:" + chainTaylor
+	b := openChainBridge(t, t.TempDir())
+	if err := b.materializeMissingSignalEdit(signalMissingEditArgs{
+		ConversationID: thread,
+		TimestampMS:    chainStart + 5_000,
+		SenderName:     "Taylor",
+		SenderNumber:   chainTaylor,
+		Body:           "edited reply",
+		ReplyToID:      "signal:deleted-between-lookup-and-write",
+		DataMessage:    &signalDataMessage{Message: "edited reply"},
+		Account:        chainMe,
+		IsFromMe:       false,
+		Status:         "received",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := b.store.GetMessagesByConversation(thread, 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("messages = %+v, %v", msgs, err)
+	}
+	if msgs[0].ReplyToID != "" {
+		t.Fatalf("placeholder persisted deleted ReplyToID = %q, want empty", msgs[0].ReplyToID)
+	}
 }

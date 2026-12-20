@@ -857,15 +857,23 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 	if author == "" {
 		author = "unknown"
 	}
-	mine := strings.EqualFold(author, myAddress)
+	mine := strings.TrimSpace(myAddress) != "" && strings.TrimSpace(author) != "" &&
+		signalDesktopSameAccount(author, myAddress, byServiceID, byE164)
 	id, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", mine)
 	ids := []string{id}
+	authors := []string{author, strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author)}
 	if mine {
-		// Some Note to Self messages are stored as received.
+		// Some Note to Self messages are stored as received, and outgoing rows
+		// may carry either the phone number or ACI alias of myAddress.
+		myResolved := strings.TrimSpace(signalDesktopResolveIdentity(myAddress, byServiceID, byE164).Address)
+		authors = append(authors, strings.TrimSpace(myAddress), myResolved)
 		received, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", false)
 		ids = []string{"signal:" + strconv.FormatInt(quote.ID, 10), id, received}
+		if myAddr := strings.TrimSpace(myAddress); myAddr != "" && !strings.EqualFold(myAddr, author) {
+			altReceived, _ := signalDesktopMessageIDs(conversationID, myAddr, quote.ID, "", false)
+			ids = append(ids, altReceived)
+		}
 	}
-	authors := []string{author, strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author)}
 	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)
 	if err != nil {
 		return ""

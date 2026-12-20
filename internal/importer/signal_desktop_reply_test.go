@@ -782,6 +782,39 @@ func TestSignalDesktopAccountOwnershipChecksCanonicalNumericAndSameAccountAliase
 			t.Fatalf("reply = %+v, %v; want ReplyToID=%q", reply, err, desktopID)
 		}
 	})
+
+	t.Run("MyAddress as ACI still recognizes outgoing quote resolved to E.164", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { store.Close() })
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "mine", ConversationID: "peer", Type: "outgoing", Body: "my outgoing", SentAt: sent},
+				{
+					ID: "reply", ConversationID: "peer", Type: "incoming", Body: "reply",
+					SentAt: replied, Source: taylor,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+				},
+			},
+		})
+		res, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: myACI, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+		desktopID, _ := signalDesktopMessageIDs(thread, myACI, sent, "", true)
+		replyID, _ := signalDesktopMessageIDs(thread, taylor, replied, "", false)
+		reply, err := store.GetMessageByID(replyID)
+		if err != nil || reply == nil || reply.ReplyToID != desktopID {
+			t.Fatalf("reply with ACI MyAddress = %+v, %v; want ReplyToID=%q", reply, err, desktopID)
+		}
+	})
 }
 
 // A rescan replaces a dangling speculative reply_to_id hash once the quoted
