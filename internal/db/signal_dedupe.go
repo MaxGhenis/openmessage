@@ -213,6 +213,7 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 		SELECT EXISTS (
 			SELECT 1 FROM messages
 			WHERE `+signalDuplicateEligible+`
+				AND message_id NOT LIKE 'signal:missing-edit:%'
 				AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 				AND message_id != ?
 				AND ((edited != 0) > ?

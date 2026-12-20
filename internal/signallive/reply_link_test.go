@@ -1099,8 +1099,8 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}
 	// Uniqueness check must scan the complete timestamp bucket (not truncate at
 	// 10 rows) and require a non-empty account.
-	if fb, ok := b.findUniqueOwnedSignalFallback(thread, "", uncachedACITS); ok || fb != nil {
-		t.Fatalf("findUniqueOwnedSignalFallback with empty account = (%+v, %v), want (nil, false)", fb, ok)
+	if fb, count := b.findUniqueOwnedSignalFallback(thread, "", uncachedACITS); count != 0 || fb != nil {
+		t.Fatalf("findUniqueOwnedSignalFallback with empty account = (%+v, %d), want (nil, 0)", fb, count)
 	}
 	// First verify a sole eligible fallback beyond 12 earlier-sorting rows still resolves.
 	const soleBeyondTS = chainStart + 118_000
@@ -1121,12 +1121,14 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if fb, ok := b.findUniqueOwnedSignalFallback(thread, chainMe, soleBeyondTS); !ok || fb == nil || fb.MessageID != "signal:"+soleSrc {
-		t.Fatalf("sole fallback beyond 10 fillers = (%+v, %v), want %q", fb, ok, "signal:"+soleSrc)
+	if fb, count := b.findUniqueOwnedSignalFallback(thread, chainMe, soleBeyondTS); count != 1 || fb == nil || fb.MessageID != "signal:"+soleSrc {
+		t.Fatalf("sole fallback beyond 10 fillers = (%+v, %d), want (%q, 1)", fb, count, "signal:"+soleSrc)
 	}
 	// Next arrange one eligible fallback inside the first 10 rows (by message_id
 	// order) and a second eligible fallback past the 10-row cutoff, so a
-	// LIMIT-10 query would falsely report a unique match.
+	// LIMIT-10 query would falsely report a unique match. Also verify that an
+	// edit targeting crowdedTS suppresses speculative nearby editing of an
+	// unrelated send at crowdedTS+2s when multiple owned fallbacks exist.
 	const crowdedTS = chainStart + 120_000
 	fbA := "1700000120000:000000000000000000000000000000000000000a"
 	fbB := "1700000120000:fffffffffffffffffffffffffffffffffffffffb"
@@ -1142,14 +1144,61 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	for _, src := range []string{fbA, fbB} {
 		if err := b.store.UpsertMessage(&db.Message{
 			MessageID: "signal:" + src, ConversationID: thread, SenderNumber: chainMe,
-			Body: "ambiguous fallback", TimestampMS: crowdedTS, Status: "sent",
+			Body: "ambiguous fallback", TimestampMS: crowdedTS + 4_000, Status: "sent",
 			IsFromMe: true, SourcePlatform: "signal", SourceID: src,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if fb, ok := b.findUniqueOwnedSignalFallback(thread, chainMe, crowdedTS); ok || fb != nil {
-		t.Fatalf("findUniqueOwnedSignalFallback with 1 before and 1 after 10-row cutoff = (%+v, %v), want (nil, false)", fb, ok)
+	ambigNearID := fmt.Sprintf("signal:%d", crowdedTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: ambigNearID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "unrelated near ambiguous", TimestampMS: crowdedTS + 2_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprint(crowdedTS + 2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fb, count := b.findUniqueOwnedSignalFallback(thread, chainMe, crowdedTS); count < 2 || fb != nil {
+		t.Fatalf("findUniqueOwnedSignalFallback with 1 before and 1 after 10-row cutoff = (%+v, %d), want (nil, >=2)", fb, count)
+	}
+	chainStep{at: crowdedTS - chainStart + 30_000, target: crowdedTS - chainStart, body: "edit ambiguous T", kind: "edit", mine: true}.receive(b)
+	if gotNear, err := b.store.GetMessageByID(ambigNearID); err != nil || gotNear == nil || gotNear.Body != "unrelated near ambiguous" || gotNear.Edited {
+		t.Fatalf("ambiguous composite fallback edit overwrote unrelated nearby send: %+v, %v", gotNear, err)
+	}
+
+	// Verified ACI quote must classify as self and use authoritative RemoteID
+	// send timestamp rather than drifted confirmation SentAt.
+	if spec, err := resolveQuoteSpecForAliases(thread, ReplyTarget{
+		RemoteID: fmt.Sprint(soleBeyondTS),
+		AuthorID: uncachedACI,
+		SentAt:   time.UnixMilli(soleBeyondTS + 9_000),
+		Text:     "aci self quote",
+	}, chainMe, []string{chainMe, uncachedACI}, nil); err != nil || spec.timestampMS != soleBeyondTS || spec.author != chainMe {
+		t.Fatalf("resolveQuoteSpecForAliases(verified ACI) = (%+v, %v), want ts=%d author=%q", spec, err, soleBeyondTS, chainMe)
+	}
+
+	// Live incoming message arriving over a Desktop received-only row must
+	// relocate the received-only row cleanly without inheriting its media/reply.
+	const liveRelocTS = chainStart + 165_000
+	liveRelocID := "signal:" + signalIncomingSourceID(thread, chainTaylor, liveRelocTS, "")
+	liveRelocRecSource := "received:" + signalIncomingSourceID(thread, chainTaylor, liveRelocTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: liveRelocID, ConversationID: thread, SenderNumber: chainTaylor,
+		Body: "[Photo]", MediaID: "signallocal:/tmp/rec-only.jpg", ReplyToID: "signal:old-parent",
+		TimestampMS: liveRelocTS, Status: "received", SourcePlatform: "signal", SourceID: liveRelocRecSource,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: liveRelocTS - chainStart, body: "live genuine incoming text"}.receive(b)
+	if gotLive, err := b.store.GetMessageByID(liveRelocID); err != nil || gotLive == nil ||
+		gotLive.Body != "live genuine incoming text" || gotLive.MediaID != "" || gotLive.ReplyToID != "" {
+		t.Fatalf("live incoming message contaminated by received-only row: %+v, %v", gotLive, err)
+	}
+	if gotReloc, err := b.store.GetMessageByID("signal:" + liveRelocRecSource); err != nil || gotReloc == nil || gotReloc.MediaID != "signallocal:/tmp/rec-only.jpg" {
+		t.Fatalf("relocated received-only row after live arrival = %+v, %v", gotReloc, err)
+	}
+	if genuine, err := b.store.IsSignalGenuineSend(liveRelocID); err != nil || !genuine {
+		t.Fatalf("IsSignalGenuineSend(%q) after live arrival = (%v, %v), want (true, nil)", liveRelocID, genuine, err)
 	}
 
 	// Drifted composite fallback (sent at T1, confirmed at T2) must not be

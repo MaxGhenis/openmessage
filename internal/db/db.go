@@ -773,6 +773,20 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS signal_genuine_sends (message_id TEXT PRIMARY KEY)`); err != nil {
 		return fmt.Errorf("create signal_genuine_sends table: %w", err)
 	}
+	// Durably tracks guessed nearby reaction targets so removals (including
+	// replays and post-restart removals) go back to the exact message that
+	// received the reaction instead of cascading to another nearby message.
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS signal_nearby_reaction_targets (
+			conversation_id TEXT NOT NULL,
+			target_timestamp INTEGER NOT NULL,
+			target_author TEXT NOT NULL,
+			actor_id TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			PRIMARY KEY (conversation_id, target_timestamp, target_author, actor_id)
+		)`); err != nil {
+		return fmt.Errorf("create signal_nearby_reaction_targets table: %w", err)
+	}
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)

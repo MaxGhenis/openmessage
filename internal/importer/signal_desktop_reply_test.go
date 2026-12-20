@@ -1606,14 +1606,21 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Scan 2: rescan with both received-only and colliding genuine rows.
+		// Scan 2: rescan with both received-only (carrying a QuoteJSON!) and
+		// colliding genuine rows, plus a parent message the received-only quote
+		// targets, verifying deferred quote remapping does not attach to the
+		// genuine incoming row.
+		const tParent = ts + 25_000
 		support2 := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{
 				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tOutSep},
 				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
 			},
 			Messages: []signalDesktopMessageRow{
-				{ID: "in-rec-only", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "[Photo]", SentAt: 0, ReceivedAt: tInSep, ReactionsJSON: `[{"emoji":"🔥","fromId":"peer"}]`},
+				{ID: "parent-msg", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "parent msg", SentAt: tParent, ReceivedAt: tParent},
+				{ID: "in-rec-only", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "[Photo]", SentAt: 0, ReceivedAt: tInSep,
+					QuoteJSON:     fmt.Sprintf(`{"id":%d,"author":%q,"text":"parent msg"}`, tParent, taylor),
+					ReactionsJSON: `[{"emoji":"🔥","fromId":"peer"}]`},
 				{ID: "in-gen-new", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "genuine plain text", SentAt: tInSep, ReceivedAt: tInSep},
 				{ID: "out-rec-only", ConversationID: "peer", Type: "outgoing", Body: "received outgoing", SentAt: 0, ReceivedAt: tOutSep},
 				{ID: "out-gen-new", ConversationID: "peer", Type: "outgoing", Body: "genuine outgoing", SentAt: tOutSep, ReceivedAt: tOutSep},
@@ -1628,8 +1635,9 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 			t.Fatalf("genuine incoming row contaminated after relocation: %+v, %v", genIn, err)
 		}
 		relIn, err := store.GetMessageByID("signal:" + v2keys.SignalReceivedSourceID(thread, taylor, tInSep))
-		if err != nil || relIn == nil || relIn.MediaID != "signallocal:/tmp/photo-a.jpg" || relIn.ReplyToID != "signal:some-parent" {
-			t.Fatalf("relocated received-only incoming row lost fields: %+v, %v", relIn, err)
+		parentID, _ := signalDesktopMessageIDs(thread, taylor, tParent, "", false)
+		if err != nil || relIn == nil || relIn.MediaID != "signallocal:/tmp/photo-a.jpg" || relIn.ReplyToID != parentID {
+			t.Fatalf("relocated received-only incoming row fields = %+v, %v; want MediaID & ReplyToID=%q", relIn, err, parentID)
 		}
 		// Outgoing received-first rescan must hold exactly 2 outgoing rows (no 3rd duplicate).
 		msgs, err := store.GetMessagesByConversation(thread, 20)
@@ -1644,6 +1652,40 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		}
 		if outCount != 2 {
 			t.Fatalf("outgoing rows after received-first rescan = %d, want 2: %+v", outCount, msgs)
+		}
+
+		// Missing-edit placeholder must be merged & completed (not suppress the
+		// arriving Desktop original via SignalDuplicateWouldBeDropped).
+		const tMissOrig = ts + 50_000
+		const tMissEdit = tMissOrig + 5_000
+		if err := store.UpsertSignalEdit(&db.Message{
+			MessageID: "signal:missing-edit:desktop-test", ConversationID: thread, SenderNumber: taylor,
+			Body: "edited placeholder body", TimestampMS: tMissOrig, Edited: true,
+			Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:desktop-test",
+		}, tMissEdit, true); err != nil {
+			t.Fatal(err)
+		}
+		support3 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tMissOrig},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "miss-orig", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "original", SentAt: tMissOrig, ReceivedAt: tMissOrig},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support3, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("placeholder merge ImportFromDB = %+v, %v", res, err)
+		}
+		missOrigID, _ := signalDesktopMessageIDs(thread, taylor, tMissOrig, "", false)
+		if gotOrig, err := store.GetMessageByID(missOrigID); err != nil || gotOrig == nil || gotOrig.Body != "edited placeholder body" || !gotOrig.Edited {
+			t.Fatalf("Desktop original after placeholder merge = %+v, %v", gotOrig, err)
+		}
+		if gone, err := store.GetMessageByID("signal:missing-edit:desktop-test"); err != nil || gone != nil {
+			t.Fatalf("placeholder was not removed after Desktop merge: %+v, %v", gone, err)
+		}
+		if editedRows, err := store.SignalMessagesEditedAt(thread, tMissEdit); err != nil || len(editedRows) != 1 || editedRows[0].MessageID != missOrigID {
+			t.Fatalf("SignalMessagesEditedAt after Desktop placeholder merge = %+v, %v; want %q", editedRows, err, missOrigID)
 		}
 	})
 }

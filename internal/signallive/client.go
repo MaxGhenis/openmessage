@@ -391,21 +391,13 @@ type storedReaction struct {
 	Actors []string `json:"actors,omitempty"`
 }
 
-type signalNearbyReactionKey struct {
-	conversationID  string
-	targetTimestamp int64
-	targetAuthor    string
-	actorID         string
-}
-
 type Bridge struct {
-	mu              sync.RWMutex
-	recoveryMu      sync.Mutex
-	walMu           sync.Mutex
-	walMemory       []signalReceiveRecoveryRecord
-	daemonMu        sync.RWMutex
-	daemon          SignalDaemon
-	nearbyReactions map[signalNearbyReactionKey]string
+	mu         sync.RWMutex
+	recoveryMu sync.Mutex
+	walMu      sync.Mutex
+	walMemory  []signalReceiveRecoveryRecord
+	daemonMu   sync.RWMutex
+	daemon     SignalDaemon
 
 	attachmentSemOnce sync.Once
 	attachmentSem     chan struct{}
@@ -1739,16 +1731,29 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 			targetAuthor = account
 		}
 	} else if target.IsFromMe {
-		if ts, ok := b.signalEditableTimestampForAccount(targetConversationID, account, target.SourceID); ok {
-			targetTimestamp = ts
-			if targetAuthor == "" {
-				targetAuthor = account
-			}
-		} else if fbTS, _, isFB := signalFallbackTimestamp(target.SourceID); isFB &&
-			strings.TrimSpace(target.SenderNumber) != "" &&
-			b.signalMessageOwnedByAccountAtCapture(target, account) {
-			if ownedFB, ok := b.findUniqueOwnedSignalFallback(targetConversationID, account, fbTS); ok && ownedFB != nil && ownedFB.MessageID == target.MessageID {
+		if fbTS, _, isFB := signalFallbackTimestamp(target.SourceID); isFB {
+			if ts, ok := b.signalEditableTimestampForAccount(targetConversationID, account, target.SourceID); ok {
+				targetTimestamp = ts
+				if targetAuthor == "" {
+					targetAuthor = account
+				}
+			} else if ownedFB, fbCount := b.findUniqueOwnedSignalFallback(targetConversationID, account, fbTS); fbCount == 1 && ownedFB != nil && ownedFB.MessageID == target.MessageID {
 				targetTimestamp = fbTS
+			} else if targetAuthor != "" {
+				// Displaced previous-account composite fallback: verify against
+				// the recorded author's aliases rather than falling back to
+				// confirmation TimestampMS.
+				authorAliases := b.accountAliases(targetAuthor)
+				if rawSender := normalizeSignalAddress(target.SenderNumber); rawSender != "" {
+					authorAliases = append(authorAliases, rawSender)
+				}
+				if ts, ok := signalEditableTimestampForAliases(targetConversationID, authorAliases, target.SourceID); ok {
+					targetTimestamp = ts
+				} else {
+					return errors.New("signal reaction target timestamp is unavailable")
+				}
+			} else {
+				return errors.New("signal reaction target timestamp is unavailable")
 			}
 		}
 	}
@@ -3031,15 +3036,12 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder, true)
 	}
-	if err := b.store.UpsertSignalEdit(msg, args.EditedMS, args.EditedMS > 0); err != nil {
+	if err := b.store.UpsertSignalMessage(msg); err != nil {
 		return err
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
-		if err := b.store.TransferSignalEditTimes(placeholder.MessageID, msg.MessageID); err != nil {
-			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to transfer Signal edit times from missing-edit placeholder")
-		}
-		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
-			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded Signal missing-edit placeholder")
+		if err := b.store.CompleteSignalMissingEditPlaceholder(placeholder.MessageID, msg.MessageID); err != nil {
+			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to complete Signal missing-edit placeholder")
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
@@ -3241,18 +3243,15 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil || exactMatch)
 	}
-	if err := b.store.UpsertSignalEdit(msg, args.EditedMS, args.EditedMS > 0); err != nil {
+	if err := b.store.UpsertSignalMessage(msg); err != nil {
 		return err
 	}
 	if len(sent.Attachments) > 0 {
 		b.cleanupReplacedSignalAttachment(existingMsg)
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
-		if err := b.store.TransferSignalEditTimes(placeholder.MessageID, msg.MessageID); err != nil {
-			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to transfer Signal edit times from missing-edit placeholder")
-		}
-		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
-			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded Signal missing-edit placeholder")
+		if err := b.store.CompleteSignalMissingEditPlaceholder(placeholder.MessageID, msg.MessageID); err != nil {
+			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to complete Signal missing-edit placeholder")
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
@@ -3519,36 +3518,6 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message, copyRepl
 	}
 }
 
-func (b *Bridge) rememberNearbyReaction(key signalNearbyReactionKey, messageID string) {
-	if b == nil || messageID == "" || key.targetTimestamp == 0 {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.nearbyReactions == nil || len(b.nearbyReactions) >= 1024 {
-		b.nearbyReactions = make(map[signalNearbyReactionKey]string)
-	}
-	b.nearbyReactions[key] = messageID
-}
-
-func (b *Bridge) lookupNearbyReaction(key signalNearbyReactionKey) string {
-	if b == nil || key.targetTimestamp == 0 {
-		return ""
-	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.nearbyReactions[key]
-}
-
-func (b *Bridge) forgetNearbyReaction(key signalNearbyReactionKey) {
-	if b == nil || key.targetTimestamp == 0 {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.nearbyReactions, key)
-}
-
 func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string, serverReceivedTS int64) error {
 	if reaction == nil || b == nil || b.store == nil {
 		return nil
@@ -3558,12 +3527,8 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		return nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	nearbyKey := signalNearbyReactionKey{
-		conversationID:  conversationID,
-		targetTimestamp: targetTimestamp,
-		targetAuthor:    strings.ToLower(normalizeSignalAddress(targetAuthor)),
-		actorID:         strings.ToLower(strings.TrimSpace(actorID)),
-	}
+	normTargetAuthor := strings.ToLower(normalizeSignalAddress(targetAuthor))
+	normActorID := strings.ToLower(strings.TrimSpace(actorID))
 
 	action := ""
 	if reaction.IsRemove {
@@ -3580,10 +3545,14 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	}
 
 	// If an earlier reaction add landed on a guessed nearby message, direct its
-	// removal (including duplicate or mismatched-emoji removals) exclusively to
-	// that recorded message without falling through to any other nearby row.
+	// removal (including duplicate, mismatched-emoji, and post-restart removals)
+	// exclusively to that durably recorded message without falling through.
 	if reaction.IsRemove {
-		if recordedID := b.lookupNearbyReaction(nearbyKey); recordedID != "" {
+		recordedID, err := b.store.GetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID)
+		if err != nil {
+			return err
+		}
+		if recordedID != "" {
 			changed, err := applyUpdate(recordedID)
 			if err != nil {
 				return err
@@ -3609,9 +3578,13 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	}
 	if !reaction.IsRemove {
 		if match == signalTargetNearby {
-			b.rememberNearbyReaction(nearbyKey, targetMessage.MessageID)
+			if err := b.store.SetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID, targetMessage.MessageID); err != nil {
+				return err
+			}
 		} else {
-			b.forgetNearbyReaction(nearbyKey)
+			if err := b.store.DeleteSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID); err != nil {
+				return err
+			}
 		}
 	}
 	if !changed {
@@ -3712,8 +3685,15 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			return target, signalTargetSent, nil
 		}
 		if isSelfAuthor {
-			if ownedFB, ok := b.findUniqueOwnedSignalFallback(conversationID, account, targetTimestamp); ok && ownedFB != nil && !signalMessageSentAtConflicts(ownedFB, targetTimestamp) {
+			ownedFB, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, targetTimestamp)
+			if fbCount == 1 && ownedFB != nil && !signalMessageSentAtConflicts(ownedFB, targetTimestamp) {
 				return ownedFB, signalTargetSent, nil
+			}
+			if fbCount > 1 {
+				// Multiple composite fallbacks owned by this account exist at
+				// targetTimestamp: fail closed instead of falling through to
+				// speculative nearby editing of an unrelated send.
+				return nil, signalTargetNearby, nil
 			}
 		}
 		if senderlessSelf != nil {
@@ -4675,19 +4655,19 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 
 // findUniqueOwnedSignalFallback searches all stored composite fallbacks
 // ("signal:<timestamp>:<40-hex>") for (conversationID, timestamp) in SQLite
-// without truncation or contact RPCs, returning the unique row positively owned
-// by non-empty account (or nil, false if none or more than one match).
-func (b *Bridge) findUniqueOwnedSignalFallback(conversationID, account string, timestamp int64) (*db.Message, bool) {
+// without truncation or contact RPCs, returning (row, 1) when uniquely owned
+// by non-empty account, (nil, 0) when none match, or (nil, 2) when ambiguous.
+func (b *Bridge) findUniqueOwnedSignalFallback(conversationID, account string, timestamp int64) (*db.Message, int) {
 	if b == nil || b.store == nil || timestamp <= 0 {
-		return nil, false
+		return nil, 0
 	}
 	account = strings.TrimSpace(account)
 	if account == "" {
-		return nil, false
+		return nil, 0
 	}
 	candidates, err := b.store.GetSignalCompositeFallbacksBySentTimestamp(conversationID, timestamp)
 	if err != nil {
-		return nil, false
+		return nil, 0
 	}
 	tsStr := strconv.FormatInt(timestamp, 10)
 	var ownedFallback *db.Message
@@ -4704,11 +4684,14 @@ func (b *Bridge) findUniqueOwnedSignalFallback(conversationID, account string, t
 			continue
 		}
 		if ownedFallback != nil {
-			return nil, false
+			return nil, 2
 		}
 		ownedFallback = candidate
 	}
-	return ownedFallback, ownedFallback != nil
+	if ownedFallback == nil {
+		return nil, 0
+	}
+	return ownedFallback, 1
 }
 
 func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, account string, timestamp int64) (*db.Message, bool) {
@@ -4746,7 +4729,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 		// account's E.164 still lives at (conversationID, timestamp) with a
 		// positive, matching SenderNumber. Match it cleanly without issuing
 		// any contact refresh RPC.
-		if ownedFallback, ok := b.findUniqueOwnedSignalFallback(conversationID, account, timestamp); ok {
+		if ownedFallback, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, timestamp); fbCount == 1 && ownedFallback != nil {
 			return ownedFallback, true
 		}
 	}
@@ -4862,7 +4845,7 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 			authors = append(authors, author)
 			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
 		}
-		if ownedFallback, ok := b.findUniqueOwnedSignalFallback(conversationID, account, quote.SentAtMS); ok {
+		if ownedFallback, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, quote.SentAtMS); fbCount == 1 && ownedFallback != nil {
 			ids = append(ids, ownedFallback.MessageID)
 			if fbSender := normalizeSignalAddress(ownedFallback.SenderNumber); fbSender != "" {
 				authors = append(authors, fbSender)

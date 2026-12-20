@@ -418,13 +418,17 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 
 	// Redirected nearby reaction removal: if a reaction targeting missing T
 	// landed on X (T-2s), then a nearer message Y (T+1s) independently receives
-	// 👍, both a mismatched-emoji removal and a duplicate 👍 removal for T must
-	// never touch Y's 👍.
-	b4 := openChainBridge(t, t.TempDir())
+	// 👍, both a mismatched-emoji removal and a duplicate 👍 removal for T (even
+	// across a bridge restart!) must never touch Y's 👍.
+	dir4 := t.TempDir()
+	b4 := openChainBridge(t, dir4)
 	chainStep{at: -2 * s, body: "X", mine: true}.receive(b4)
 	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b4)
 	chainStep{at: 1 * s, body: "Y", mine: true}.receive(b4)
 	chainStep{at: 11 * s, target: 1 * s, body: "👍", kind: "react", mine: true}.receive(b4)
+	// Reopen a fresh bridge against the same store to verify redirect durability.
+	b4.store.Close()
+	b4 = openChainBridge(t, dir4)
 	// Mismatched-emoji removal for T must not touch X or fall through to Y.
 	chainStep{at: 12 * s, target: 0, body: "😂", kind: "react", mine: true, remove: true}.receive(b4)
 	if got, want := chainThread(t, b4), []string{"X 👍1", "Y 👍1"}; !slices.Equal(got, want) {

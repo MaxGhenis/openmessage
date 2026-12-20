@@ -104,11 +104,25 @@ func resolveQuoteSpec(conversationID string, target ReplyTarget, account string,
 
 func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, account string, aliases []string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
 	author := normalizeSignalAddress(target.AuthorID)
-	self := author == "" || addressesMatch(author, account)
+	resolvedAuthor := author
+	if author != "" && resolveAuthor != nil {
+		if r := normalizeSignalAddress(resolveAuthor(author)); r != "" {
+			resolvedAuthor = r
+		}
+	}
+	self := author == "" || addressesMatch(author, account) || (resolvedAuthor != "" && addressesMatch(resolvedAuthor, account))
+	if !self && author != "" {
+		for _, alias := range aliases {
+			if addressesMatch(author, alias) || (resolvedAuthor != "" && addressesMatch(resolvedAuthor, alias)) {
+				self = true
+				break
+			}
+		}
+	}
 	if self {
 		author = account
-	} else if resolveAuthor != nil {
-		author = resolveAuthor(author)
+	} else {
+		author = resolvedAuthor
 	}
 	if author == "" {
 		return signalQuoteSpec{}, errors.New("signal reply target author is unavailable")
@@ -188,8 +202,8 @@ func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTa
 	if !isFallback {
 		return spec, err
 	}
-	ownedFB, ok := b.findUniqueOwnedSignalFallback(conversationID, account, fbTS)
-	if !ok || ownedFB == nil {
+	ownedFB, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, fbTS)
+	if fbCount != 1 || ownedFB == nil {
 		return spec, err
 	}
 	wantRemote := strings.TrimPrefix(strings.TrimSpace(target.RemoteID), "signal:")
