@@ -1036,4 +1036,86 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 			t.Fatalf("carried ExpectedTarget = (%+v, %v), want sole non-self PeerKey e164\\x1f+15550001111", carriedTarget, err)
 		}
 	})
+
+	t.Run("rejects existing fresh intent missing self exclusions from recipient snapshot", func(t *testing.T) {
+		ctx := context.Background()
+		now := time.UnixMilli(carryTestNowMS)
+		old := openCarryTestEndpoint(t, "old-self-mismatch", now)
+		fresh := openCarryTestEndpoint(t, "fresh-self-mismatch", now.Add(time.Second))
+		const remoteConv = "google-thread-self-mismatch"
+		convID := v2keys.DeriveID("conversation", "google-primary", remoteConv)
+		aliceID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550001111")
+		ownerID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550009090")
+
+		for _, ep := range []Endpoint{old, fresh} {
+			if err := ep.Store.UpsertAccount(sqlite.Account{
+				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ep.Store.UpsertConversation(sqlite.Conversation{
+				ConversationID: convID, AccountID: "google-primary", RemoteConversationID: remoteConv,
+				Kind: sqlite.ConversationKindDirect, Title: "Alice",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []sqlite.Identity{
+				{IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice", IsSelf: false, MetadataJSON: "{}", CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS},
+				{IdentityID: ownerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550009090", RawValue: "+15550009090", DisplayName: "Me", IsSelf: false, MetadataJSON: "{}", CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS},
+			} {
+				if err := ep.Store.UpsertIdentity(id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ep.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+				{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: "google-primary", ConversationID: convID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Old intent carries verified SelfKeys + SelfIdentityIDs for owner; fresh
+		// already has a colliding row under the same idempotency key WITHOUT self exclusions.
+		oldItem := sqlite.NewOutboxItem{
+			OutboxID: "outbox-self-mismatch", AccountID: "google-primary", ConversationID: convID,
+			Kind: sqlite.OutboxKindText, IdempotencyKey: "key-self-mismatch", PayloadHash: "hash-self-mismatch",
+			Operation: "text.send", LocalMessageID: "msg-self-mismatch", TransportRequestID: "req-self-mismatch",
+			ExpectedTarget: &sqlite.ExpectedTarget{
+				Kind: sqlite.ConversationKindDirect, RemoteConversationID: remoteConv,
+				PeerIdentityIDs: []string{aliceID}, PeerKeys: []string{"e164\x1f+15550001111"},
+				SelfKeys: []string{"e164\x1f+15550009090"}, SelfIdentityIDs: []string{ownerID},
+				ExactPeers: true,
+			},
+			ScheduledForMS: carryTestNowMS,
+		}
+		if _, _, err := old.OutboxRepository.EnqueueOutgoingMessage(ctx, oldItem, sqlite.Message{
+			MessageID: oldItem.LocalMessageID, ConversationID: convID, AccountID: "google-primary",
+			RemoteMessageID: oldItem.TransportRequestID, Direction: sqlite.MessageDirectionOutgoing,
+			Body: "hello alice", State: sqlite.MessageStateActive, OccurredAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("EnqueueOutgoingMessage(old): %v", err)
+		}
+		freshWeaker := oldItem
+		freshWeaker.ExpectedTarget = &sqlite.ExpectedTarget{
+			Kind: sqlite.ConversationKindDirect, RemoteConversationID: remoteConv,
+			PeerIdentityIDs: []string{aliceID}, PeerKeys: []string{"e164\x1f+15550001111"},
+			ExactPeers: true,
+		}
+		if _, _, err := fresh.OutboxRepository.EnqueueOutgoingMessage(ctx, freshWeaker, sqlite.Message{
+			MessageID: freshWeaker.LocalMessageID, ConversationID: convID, AccountID: "google-primary",
+			RemoteMessageID: freshWeaker.TransportRequestID, Direction: sqlite.MessageDirectionOutgoing,
+			Body: "hello alice", State: sqlite.MessageStateActive, OccurredAtMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("EnqueueOutgoingMessage(fresh weaker): %v", err)
+		}
+
+		if _, err := CarryPendingOutbox(ctx, old, fresh); err == nil || !strings.Contains(err.Error(), "incompatible recipient snapshot") {
+			t.Fatalf("CarryPendingOutbox(missing self exclusions) error = %v, want incompatible recipient snapshot", err)
+		}
+	})
 }

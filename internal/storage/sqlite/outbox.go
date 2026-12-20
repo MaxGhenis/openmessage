@@ -751,7 +751,7 @@ func (r *OutboxRepository) enqueue(
 				)
 			}
 			if len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
-				currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
+				currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
 				if peerErr != nil {
 					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
 				}
@@ -2064,7 +2064,7 @@ func (r *OutboxRepository) MarkTransportCalled(
 			return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, perr)
 		}
 		if expectedTarget != nil {
-			currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, accountID, conversationID)
+			currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, expectedTarget)
 			if peerErr != nil {
 				return fmt.Errorf("mark transport called for outbox item %q: read active peers: %w", attempt.OutboxID, peerErr)
 			}

@@ -1220,8 +1220,17 @@ func activePeerIdentityIDsTx(
 	tx *sql.Tx,
 	accountID, conversationID string,
 ) (map[string]struct{}, error) {
+	return activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, nil)
+}
+
+func activePeerIdentityIDsForExpectedTargetTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID, conversationID string,
+	target *ExpectedTarget,
+) (map[string]struct{}, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT p.identity_id
+		SELECT p.identity_id, i.kind, i.canonical_value
 		FROM conversation_participants p
 		JOIN identities i
 		  ON i.account_id = p.account_id AND i.identity_id = p.identity_id
@@ -1232,11 +1241,47 @@ func activePeerIdentityIDsTx(
 		return nil, err
 	}
 	defer rows.Close()
+
+	var excludeIDs, excludeKeys, excludePhoneCanonicals map[string]struct{}
+	if target != nil {
+		if len(target.SelfIdentityIDs) > 0 {
+			excludeIDs = make(map[string]struct{}, len(target.SelfIdentityIDs))
+			for _, id := range target.SelfIdentityIDs {
+				excludeIDs[id] = struct{}{}
+			}
+		}
+		if len(target.SelfKeys) > 0 {
+			excludeKeys = make(map[string]struct{}, len(target.SelfKeys))
+			excludePhoneCanonicals = make(map[string]struct{}, len(target.SelfKeys))
+			for _, k := range target.SelfKeys {
+				excludeKeys[k] = struct{}{}
+				if kind, canonical, ok := strings.Cut(k, "\x1f"); ok {
+					canonical = strings.TrimSpace(canonical)
+					if (kind == "e164" || kind == "phone") && canonical != "" {
+						excludePhoneCanonicals[canonical] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
 	peers := map[string]struct{}{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, kind, canonical string
+		if err := rows.Scan(&id, &kind, &canonical); err != nil {
 			return nil, err
+		}
+		if _, skip := excludeIDs[id]; skip {
+			continue
+		}
+		trimmedCanonical := strings.TrimSpace(canonical)
+		if _, skip := excludeKeys[kind+"\x1f"+trimmedCanonical]; skip {
+			continue
+		}
+		if (kind == "e164" || kind == "phone") && trimmedCanonical != "" {
+			if _, skip := excludePhoneCanonicals[trimmedCanonical]; skip {
+				continue
+			}
 		}
 		peers[id] = struct{}{}
 	}

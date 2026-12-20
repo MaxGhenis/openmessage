@@ -1157,7 +1157,7 @@ func mirrorNaturalKeyWithOptions(
 	legacy *db.Store,
 	v2 *sqlite.Store,
 	accountID, legacyConversationID string,
-	allowUnavailableGoogleRoster bool,
+	forPendingRead bool,
 ) (string, string, *sqlite.ExpectedTarget, error) {
 	normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyConversationID)
 	keys := []migration.Placement{{AccountID: accountID, RemoteConversationID: normalized}}
@@ -1221,18 +1221,14 @@ func mirrorNaturalKeyWithOptions(
 					}
 				}
 				var expected *sqlite.ExpectedTarget
-				if accountID == googleAccountID {
+				if accountID == googleAccountID && !forPendingRead {
 					var rosterStatus googleRosterStatus
 					var gerr error
 					rosterStatus, expected, gerr = checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
 					if gerr != nil {
 						return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, gerr)
 					}
-					allowTemporaryUnavailable := allowUnavailableGoogleRoster &&
-						rosterStatus == googleRosterUnavailable &&
-						expected != nil &&
-						len(expected.PeerIdentityIDs) > 0
-					if rosterStatus != googleRosterMatch && !allowTemporaryUnavailable {
+					if rosterStatus != googleRosterMatch {
 						return "", "", nil, naturalKeyOwnedElsewhere(
 							legacyConversationID,
 							owner.ConversationID,

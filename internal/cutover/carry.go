@@ -418,18 +418,17 @@ func expectedTargetsEqual(a, b *sqlite.ExpectedTarget) bool {
 	if a.Kind != b.Kind || a.RemoteConversationID != b.RemoteConversationID || a.ExactPeers != b.ExactPeers {
 		return false
 	}
-	aIDs := append([]string(nil), a.PeerIdentityIDs...)
-	bIDs := append([]string(nil), b.PeerIdentityIDs...)
-	slices.Sort(aIDs)
-	slices.Sort(bIDs)
-	if !slices.Equal(aIDs, bIDs) {
-		return false
+	sameSorted := func(x, y []string) bool {
+		sx := append([]string(nil), x...)
+		sy := append([]string(nil), y...)
+		slices.Sort(sx)
+		slices.Sort(sy)
+		return slices.Equal(sx, sy)
 	}
-	aKeys := append([]string(nil), a.PeerKeys...)
-	bKeys := append([]string(nil), b.PeerKeys...)
-	slices.Sort(aKeys)
-	slices.Sort(bKeys)
-	return slices.Equal(aKeys, bKeys)
+	return sameSorted(a.PeerIdentityIDs, b.PeerIdentityIDs) &&
+		sameSorted(a.PeerKeys, b.PeerKeys) &&
+		sameSorted(a.SelfKeys, b.SelfKeys) &&
+		sameSorted(a.SelfIdentityIDs, b.SelfIdentityIDs)
 }
 
 func carryEntryFromIntent(intent sqlite.CarryableIntent) CarryEntry {

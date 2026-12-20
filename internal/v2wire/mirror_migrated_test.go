@@ -1645,11 +1645,20 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("EnqueueOutgoingMessage(unfiltered): %v", err)
 		}
-		leased, err := outboxRepo.LeaseNext(context.Background(), sqlite.LeaseRequest{
+		leased, err := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
 			Owner: "test-unfiltered", Now: time.UnixMilli(ts + 2_500), Duration: time.Minute, Limit: 1,
 		})
-		if err != nil || len(leased) != 1 {
-			t.Fatalf("LeaseNext(unfiltered) = (%d, %v), want 1", len(leased), err)
+		if err != nil || len(leased) != 1 || leased[0].LeaseToken == nil {
+			t.Fatalf("LeaseDue(unfiltered) = (%+v, %v), want 1 lease", leased, err)
+		}
+		if err := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
+			OutboxID:                     leased[0].OutboxID,
+			LeaseToken:                   *leased[0].LeaseToken,
+			AttemptToken:                 "att-unfiltered",
+			StartedAt:                    time.UnixMilli(ts + 2_550),
+			ExpectedRemoteConversationID: legacyID,
+		}); err != nil {
+			t.Fatalf("MarkTransportCalled(unfiltered): %v", err)
 		}
 		if err := outboxRepo.Confirm(context.Background(), sqlite.Confirmation{
 			OutboxID:       leased[0].OutboxID,
@@ -1664,6 +1673,69 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		unfilteredProjectedID := db.GoogleV2PlaceholderID(unfilteredReqID)
 		if got, err := legacy.GetMessageByID(unfilteredProjectedID); err != nil || got == nil || got.ConversationID != legacyID {
 			t.Fatalf("projected unfiltered placeholder %q = (%+v, %v), want present in %q", unfilteredProjectedID, got, err, legacyID)
+		}
+
+		// Dedicated unchanged-unflagged-owner regression: ownerID stays IsSelf=false
+		// in v2 throughout SubmitText, DispatchDue, AND SendAgain (proves both
+		// dispatch and SQLite SendAgain/MarkTransportCalled filter SelfIdentityIDs).
+		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-unchanged-unflagged-ok", AcceptedAt: time.Now()})
+		unchangedSub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID:  legacyID,
+			Body:            "dispatch while owner remains unflagged in v2",
+			IdempotencyKey:  "unchanged-unflagged-owner-key",
+			ExpectedIsGroup: &isGroup,
+			ExpectedPeers:   []string{"+15550001111", "+15550009090"},
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(unchanged unflagged owner): %v", err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(unchanged unflagged owner): %v", err)
+		}
+		unchangedRow, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "unchanged-unflagged-owner-key")
+		if err != nil || unchangedRow.State != sqlite.OutboxConfirmed {
+			t.Fatalf("unchanged unflagged owner row = (%+v, %v), want confirmed (sub=%+v)", unchangedRow, err, unchangedSub)
+		}
+		// Mark a second unchanged-unflagged-owner send uncertain, then verify
+		// SendAgain succeeds (does NOT return ErrConversationIdentityConflict).
+		sendAgainOrig, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID:  legacyID,
+			Body:            "send again while owner remains unflagged in v2",
+			IdempotencyKey:  "unchanged-unflagged-send-again-orig",
+			ExpectedIsGroup: &isGroup,
+			ExpectedPeers:   []string{"+15550001111", "+15550009090"},
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(send-again orig): %v", err)
+		}
+		saLeases, err := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
+			Owner: "test-send-again", Now: time.Now().Add(time.Minute), Duration: time.Minute, Limit: 1,
+		})
+		if err != nil || len(saLeases) != 1 || saLeases[0].OutboxID != sendAgainOrig.OutboxID || saLeases[0].LeaseToken == nil {
+			t.Fatalf("LeaseDue(send-again orig) = (%+v, %v), want %q", saLeases, err, sendAgainOrig.OutboxID)
+		}
+		if err := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
+			OutboxID:                     saLeases[0].OutboxID,
+			LeaseToken:                   *saLeases[0].LeaseToken,
+			AttemptToken:                 "att-sa-orig",
+			StartedAt:                    time.Now(),
+			ExpectedRemoteConversationID: legacyID,
+		}); err != nil {
+			t.Fatalf("MarkTransportCalled(send-again orig): %v", err)
+		}
+		if err := outboxRepo.MarkUncertain(context.Background(), saLeases[0].OutboxID, *saLeases[0].LeaseToken, "transient", "send_text", "dropped response"); err != nil {
+			t.Fatalf("MarkUncertain(send-again orig): %v", err)
+		}
+		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-send-again-ok", AcceptedAt: time.Now()})
+		if _, err := service.SendAgain(context.Background(), sendAgainOrig.OutboxID, "unchanged-unflagged-send-again-retry"); err != nil {
+			t.Fatalf("SendAgain(unchanged unflagged owner) error = %v, want nil", err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(send-again retry): %v", err)
+		}
+		saRetryRow, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "unchanged-unflagged-send-again-retry")
+		if err != nil || saRetryRow.State != sqlite.OutboxConfirmed {
+			t.Fatalf("SendAgain retry row = (%+v, %v), want confirmed", saRetryRow, err)
 		}
 
 		// Legacy-only owner completely ABSENT from v2 participants: expected.SelfKeys
@@ -1710,10 +1782,8 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			t.Fatalf("DispatchDue(absent owner): %v", err)
 		}
 		allReqs := adapter.TextRequests()
-		if len(allReqs) != 2 {
-			t.Fatalf("adapter.TextRequests() = %d, want 2", len(allReqs))
-		}
-		absentCheck := ingest.CheckGoogleSendTarget(googleAccountID, allReqs[1].Conversation, &gmproto.Conversation{
+		absentReq := allReqs[len(allReqs)-1]
+		absentCheck := ingest.CheckGoogleSendTarget(googleAccountID, absentReq.Conversation, &gmproto.Conversation{
 			ConversationID: absentOwnerLegacyID,
 			IsGroupChat:    false,
 			Participants: []*gmproto.Participant{
@@ -1722,7 +1792,95 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			},
 		})
 		if absentCheck.Contradicts {
-			t.Fatalf("CheckGoogleSendTarget(owner absent from v2, unflagged remote) Contradicts = true, want false (check=%+v, ref=%+v)", absentCheck, allReqs[1].Conversation)
+			t.Fatalf("CheckGoogleSendTarget(owner absent from v2, unflagged remote) Contradicts = true, want false (check=%+v, ref=%+v)", absentCheck, absentReq.Conversation)
+		}
+
+		// Queued group regression: owner is absent from v2 at SubmitText time, then
+		// live ingest adds the unflagged owner to the v2 group while the send is queued.
+		// Both dispatch and SQLite must resolve SelfKeys and allow dispatch cleanly.
+		const absentGroupLegacyID = "google-group-owner-appears-while-queued"
+		absentGroupV2ID := v2keys.DeriveID("conversation", googleAccountID, absentGroupLegacyID)
+		carolID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550003333")
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: carolID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol",
+			MetadataJSON: "{}", CreatedAtMS: ts + 4_000, UpdatedAtMS: ts + 4_000,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(Carol): %v", err)
+		}
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: absentGroupLegacyID,
+			Name:           "Alice and Carol",
+			IsGroup:        true,
+			Participants:   `[{"name":"Alice","phone":"+15550001111"},{"name":"Carol","phone":"+15550003333"},{"name":"Me","phone":"+15550009292","isMe":true}]`,
+			LastMessageTS:  ts + 4_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(absent group): %v", err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID:       absentGroupV2ID,
+			AccountID:            googleAccountID,
+			RemoteConversationID: absentGroupLegacyID,
+			Kind:                 sqlite.ConversationKindGroup,
+			Title:                "Alice and Carol",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          ts + 4_000,
+			UpdatedAtMS:          ts + 4_000,
+		}); err != nil {
+			t.Fatalf("v2.UpsertConversation(absent group): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(absentGroupV2ID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: absentGroupV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: absentGroupV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(absent group initial): %v", err)
+		}
+		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-group-owner-appeared-ok", AcceptedAt: time.Now()})
+		if _, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: absentGroupLegacyID,
+			Body:           "group send before unflagged owner added to v2",
+			IdempotencyKey: "group-owner-appears-while-queued-key",
+		}); err != nil {
+			t.Fatalf("SubmitText(absent group): %v", err)
+		}
+		// Now live ingest adds the unflagged owner to the v2 group while queued.
+		lateOwnerID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550009292")
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: lateOwnerID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550009292", RawValue: "+15550009292", DisplayName: "Me", IsSelf: false,
+			MetadataJSON: "{}", CreatedAtMS: ts + 4_500, UpdatedAtMS: ts + 4_500,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(lateOwner): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(absentGroupV2ID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: absentGroupV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: absentGroupV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: absentGroupV2ID, IdentityID: lateOwnerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(absent group with late owner): %v", err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(group owner appeared while queued): %v", err)
+		}
+		groupRow, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "group-owner-appears-while-queued-key")
+		if err != nil || groupRow.State != sqlite.OutboxConfirmed {
+			t.Fatalf("group owner appeared row = (%+v, %v), want confirmed", groupRow, err)
+		}
+		groupReqs := adapter.TextRequests()
+		groupReq := groupReqs[len(groupReqs)-1]
+		groupCheck := ingest.CheckGoogleSendTarget(googleAccountID, groupReq.Conversation, &gmproto.Conversation{
+			ConversationID: absentGroupLegacyID,
+			IsGroupChat:    true,
+			Participants: []*gmproto.Participant{
+				{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15550001111"}},
+				{FullName: "Carol", ID: &gmproto.SmallInfo{Number: "+15550003333"}},
+				{FullName: "Me", IsMe: true, ID: &gmproto.SmallInfo{Number: "+15550009292"}},
+			},
+		})
+		if groupCheck.Contradicts {
+			t.Fatalf("CheckGoogleSendTarget(group late owner) Contradicts = true, want false (check=%+v, ref=%+v)", groupCheck, groupReq.Conversation)
 		}
 
 		// Mismatched non-self peer must still be rejected.

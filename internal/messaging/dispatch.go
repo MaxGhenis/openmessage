@@ -332,7 +332,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 
-	conversationRef, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
+	conversationRef, peerIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -352,7 +352,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIDs)
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
@@ -541,7 +541,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 
-	conversationRef, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
+	conversationRef, peerIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -561,7 +561,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIDs)
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
@@ -864,7 +864,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		)
 	}
 
-	conversationRef, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
+	conversationRef, peerIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -884,7 +884,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIDs)
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
@@ -1612,14 +1612,14 @@ func (s *MessageService) markSendUncertain(
 // remote ID, kind and roster, plus this account's own identities, so an
 // adapter that looks the remote conversation up first can refuse one that now
 // names other people.
-func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversation) (bridge.ConversationRef, []string, error) {
+func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversation) (bridge.ConversationRef, []sqlite.Identity, []string, error) {
 	peers, err := s.roster.ListConversationPeerIdentities(conversation.AccountID, conversation.ConversationID)
 	if err != nil {
-		return bridge.ConversationRef{}, nil, err
+		return bridge.ConversationRef{}, nil, nil, err
 	}
 	self, err := s.roster.ListSelfIdentities(conversation.AccountID)
 	if err != nil {
-		return bridge.ConversationRef{}, nil, err
+		return bridge.ConversationRef{}, nil, nil, err
 	}
 	peerIDs := make([]string, 0, len(peers))
 	for _, peer := range peers {
@@ -1630,7 +1630,7 @@ func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversa
 		Kind:     string(conversation.Kind),
 		Peers:    identityKeyRefs(peers),
 		Self:     identityKeyRefs(self),
-	}, peerIDs, nil
+	}, peers, peerIDs, nil
 }
 
 // missingDerivedGooglePeerRoster guards derived/adopted Google conversations
@@ -1653,7 +1653,7 @@ func missingDerivedGooglePeerRoster(
 func expectedTargetMismatch(
 	item sqlite.OutboxItem,
 	conversation sqlite.Conversation,
-	currentPeerIDs []string,
+	currentPeers []sqlite.Identity,
 ) (*sqlite.ExpectedTarget, error) {
 	expected, err := item.ExpectedTarget()
 	if err != nil {
@@ -1670,7 +1670,7 @@ func expectedTargetMismatch(
 			conversation.Kind,
 		)
 	}
-	effectivePeerIDs := filterPeerIDsExcluding(currentPeerIDs, expected.SelfIdentityIDs)
+	effectivePeerIDs := filterPeerIdentitiesExcludingExpectedSelf(conversation.AccountID, currentPeers, expected)
 	if expected.ExactPeers {
 		if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
 			return nil, fmt.Errorf(
@@ -1697,19 +1697,41 @@ func expectedTargetMismatch(
 	return expected, nil
 }
 
-func filterPeerIDsExcluding(ids []string, exclude []string) []string {
-	if len(exclude) == 0 || len(ids) == 0 {
-		return ids
-	}
-	skip := make(map[string]struct{}, len(exclude))
-	for _, id := range exclude {
-		skip[id] = struct{}{}
-	}
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if _, drop := skip[id]; !drop {
-			out = append(out, id)
+func filterPeerIdentitiesExcludingExpectedSelf(
+	accountID string,
+	peers []sqlite.Identity,
+	expected *sqlite.ExpectedTarget,
+) []string {
+	var skipIDs, skipKeys map[string]struct{}
+	if expected != nil {
+		if len(expected.SelfIdentityIDs) > 0 {
+			skipIDs = make(map[string]struct{}, len(expected.SelfIdentityIDs))
+			for _, id := range expected.SelfIdentityIDs {
+				skipIDs[id] = struct{}{}
+			}
 		}
+		if len(expected.SelfKeys) > 0 {
+			skipKeys = make(map[string]struct{}, len(expected.SelfKeys))
+			for _, k := range expected.SelfKeys {
+				skipKeys[k] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(peers))
+	for _, peer := range peers {
+		if _, drop := skipIDs[peer.IdentityID]; drop {
+			continue
+		}
+		if len(skipKeys) > 0 {
+			canonKey := string(peer.Kind) + "\x1f" + strings.TrimSpace(peer.CanonicalValue)
+			if key, err := v2keys.IdentityKey(accountID, "sms", peer.CanonicalValue); err == nil {
+				canonKey = key.Kind + "\x1f" + key.Canonical
+			}
+			if _, drop := skipKeys[canonKey]; drop {
+				continue
+			}
+		}
+		out = append(out, peer.IdentityID)
 	}
 	return out
 }
