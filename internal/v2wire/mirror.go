@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -392,20 +393,34 @@ func checkGoogleLegacyRoster(
 	for _, k := range expected.PeerKeys {
 		v2PeerKeys[k] = struct{}{}
 	}
-	legacyPeerKeys, ok := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
-	if !ok {
-		return googleRosterUnavailable, expected, nil
-	}
-	if len(legacyPeerKeys) != len(v2PeerKeys) {
+	legacyPeerKeys, complete := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
+	switch compareLegacyPeerKeys(legacyPeerKeys, complete, v2PeerKeys) {
+	case googleRosterMismatch:
 		return googleRosterMismatch, nil, nil
-	}
-	for k := range legacyPeerKeys {
-		if _, exists := v2PeerKeys[k]; !exists {
-			return googleRosterMismatch, nil, nil
-		}
+	case googleRosterUnavailable:
+		return googleRosterUnavailable, expected, nil
 	}
 	expected.ExactPeers = true
 	return googleRosterMatch, expected, nil
+}
+
+func compareLegacyPeerKeys(
+	legacyPeerKeys map[string]struct{},
+	complete bool,
+	expectedPeerKeys map[string]struct{},
+) googleRosterStatus {
+	for k := range legacyPeerKeys {
+		if _, exists := expectedPeerKeys[k]; !exists {
+			return googleRosterMismatch
+		}
+	}
+	if !complete {
+		return googleRosterUnavailable
+	}
+	if len(legacyPeerKeys) != len(expectedPeerKeys) {
+		return googleRosterMismatch
+	}
+	return googleRosterMatch
 }
 
 func parseLegacyGooglePeerKeys(
@@ -422,6 +437,7 @@ func parseLegacyGooglePeerKeys(
 		return nil, false
 	}
 	legacyPeerKeys := make(map[string]struct{}, len(rawParticipants))
+	complete := true
 	for _, p := range rawParticipants {
 		if p.IsMe || p.IsMeCamel {
 			continue
@@ -443,11 +459,13 @@ func parseLegacyGooglePeerKeys(
 			continue
 		}
 		if val == "" {
-			return nil, false
+			complete = false
+			continue
 		}
 		key, kerr := v2keys.IdentityKey(accountID, "sms", val)
 		if kerr != nil {
-			return nil, false
+			complete = false
+			continue
 		}
 		canon := key.Kind + "\x1f" + key.Canonical
 		if _, isSelf := selfKeys[canon]; isSelf {
@@ -458,7 +476,7 @@ func parseLegacyGooglePeerKeys(
 	if len(legacyPeerKeys) == 0 {
 		return nil, false
 	}
-	return legacyPeerKeys, true
+	return legacyPeerKeys, complete
 }
 
 // checkLegacyAgainstExpectedTarget verifies a legacy conversation directly
@@ -495,23 +513,103 @@ func checkLegacyAgainstExpectedTarget(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
-	legacyPeerKeys, ok := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
-	if !ok {
-		return googleRosterUnavailable, nil
-	}
+	legacyPeerKeys, complete := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
 	want := make(map[string]struct{}, len(expected.PeerKeys))
 	for _, k := range expected.PeerKeys {
 		want[k] = struct{}{}
 	}
-	if len(legacyPeerKeys) != len(want) {
-		return googleRosterMismatch, nil
+	return compareLegacyPeerKeys(legacyPeerKeys, complete, want), nil
+}
+
+// FilterAdoptedPendingDeliveries verifies each pending delivery returned for an
+// adopted legacy conversation ID against its persisted immutable ExpectedTarget
+// snapshot so uncertain or store_failed sends from an earlier recipient are
+// never surfaced after both stores move that conversation to another recipient.
+func FilterAdoptedPendingDeliveries(
+	ctx context.Context,
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	legacyConversationID string,
+	deliveries []messaging.PendingDelivery,
+) ([]messaging.PendingDelivery, error) {
+	if len(deliveries) == 0 || legacy == nil || v2 == nil {
+		return deliveries, nil
 	}
-	for k := range legacyPeerKeys {
-		if _, exists := want[k]; !exists {
-			return googleRosterMismatch, nil
+	legacyID := strings.TrimSpace(legacyConversationID)
+	if legacyID == "" {
+		return deliveries, nil
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		return nil, fmt.Errorf("filter adopted pending deliveries: %w", err)
+	}
+	filtered := make([]messaging.PendingDelivery, 0, len(deliveries))
+	for _, delivery := range deliveries {
+		item, err := outboxRepo.FindByID(ctx, delivery.OutboxID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, err)
+		}
+		expected, perr := item.ExpectedTarget()
+		if perr != nil {
+			continue
+		}
+		if expected == nil {
+			filtered = append(filtered, delivery)
+			continue
+		}
+		if expected.RemoteConversationID != "" && expected.RemoteConversationID != legacyID {
+			continue
+		}
+		if delivery.AccountID == googleAccountID && len(expected.PeerKeys) > 0 {
+			status, cerr := checkLegacyAgainstExpectedTarget(legacy, v2, expected)
+			if cerr != nil {
+				return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, cerr)
+			}
+			if status == googleRosterMismatch {
+				continue
+			}
+			conv, verr := v2.GetConversation(delivery.ConversationID)
+			if errors.Is(verr, sqlite.ErrNotFound) {
+				continue
+			}
+			if verr != nil {
+				return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, verr)
+			}
+			if conv.Kind != expected.Kind {
+				continue
+			}
+			if curV2Expected, _, verr := v2GoogleExpectedTarget(v2, conv); verr != nil {
+				return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, verr)
+			} else if curV2Expected != nil && !sameStringSet(curV2Expected.PeerKeys, expected.PeerKeys) {
+				continue
+			}
+		}
+		filtered = append(filtered, delivery)
+	}
+	return filtered, nil
+}
+
+func sameStringSet(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		setA[s] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, s := range b {
+		setB[s] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for s := range setA {
+		if _, ok := setB[s]; !ok {
+			return false
 		}
 	}
-	return googleRosterMatch, nil
+	return true
 }
 
 // ResolveConversationIDForRead maps a legacy conversation ID to its adopted v2

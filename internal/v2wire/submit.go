@@ -304,13 +304,14 @@ func resolveCommittedLegacyReplayTarget(
 			return "", "", true, fmt.Errorf("load conversation for replay %q: %w", existing.ConversationID, cerr)
 		}
 		if cerr == nil {
+			normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyID)
+			remoteMatchesLegacy := conv.RemoteConversationID == legacyID ||
+				conv.RemoteConversationID == normalized ||
+				conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+legacyID+":"+existing.ConversationID ||
+				conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+normalized+":"+existing.ConversationID
 			if existing.ConversationID == legacyID {
-				normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyID)
-				matchesConversation = conv.RemoteConversationID == legacyID ||
-					conv.RemoteConversationID == normalized ||
-					conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+legacyID+":"+legacyID ||
-					conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+normalized+":"+legacyID
-			} else if existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID) {
+				matchesConversation = remoteMatchesLegacy
+			} else if existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID) && remoteMatchesLegacy {
 				if _, serr := deps.Legacy.GetConversation(existing.ConversationID); errors.Is(serr, sql.ErrNoRows) {
 					matchesConversation = true
 				} else if serr != nil {

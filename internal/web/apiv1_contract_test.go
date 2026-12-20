@@ -949,6 +949,63 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		assertA3Status(t, resp, http.StatusConflict)
 	})
 
+	// 1b. Reverse-rebound snapshot-free Google row: a conversation originally derived
+	// from google-alice that was rebound to google-bob BEFORE a pre-0014 snapshot-free
+	// send was committed under google-bob must NOT deduplicate a same-key request for
+	// google-alice.
+	t.Run("reverse-rebound snapshot-free google returns 409", func(t *testing.T) {
+		h := newA3Harness(t, true)
+		nowMS := time.Now().UnixMilli()
+		const aliceLegacyID = "google-alice-rev-snapfree"
+		const bobLegacyID = "google-bob-rev-snapfree"
+		aliceV2ID := v2keys.DeriveID("conversation", "google-primary", aliceLegacyID)
+
+		for _, c := range []struct{ id, name, num string }{
+			{aliceLegacyID, "Alice", "+15550001111"},
+			{bobLegacyID, "Bob", "+15559998888"},
+		} {
+			if err := h.legacy.UpsertConversation(&db.Conversation{
+				ConversationID: c.id, Name: c.name,
+				Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, c.name, c.num),
+				LastMessageTS: nowMS, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(%s): %v", c.id, err)
+			}
+		}
+		if err := h.v2.UpsertAccount(sqlite.Account{
+			AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := h.v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: aliceV2ID, AccountID: "google-primary", RemoteConversationID: aliceLegacyID,
+			Kind: sqlite.ConversationKindDirect, Title: "Alice",
+			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		// Rebind aliceV2ID onto bobLegacyID BEFORE committing the snapshot-free send.
+		if err := h.v2.ReassignConversationRemoteID("google-primary", bobLegacyID, aliceV2ID, nowMS+1000); err != nil {
+			t.Fatalf("ReassignConversationRemoteID(): %v", err)
+		}
+		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      "google-primary",
+				ConversationID: aliceV2ID,
+				IdempotencyKey: "snapfree-reverse-rebound-key",
+			},
+			Body: "same body",
+		}); err != nil {
+			t.Fatalf("SendText(reverse snapshot-free seed): %v", err)
+		}
+		// Same key + same body sent to aliceLegacyID must fail with 409 (not replay bob's intent!).
+		resp := h.postTextToConversation(t, aliceLegacyID, "snapfree-reverse-rebound-key", "same body")
+		assertA3Status(t, resp, http.StatusConflict)
+	})
+
 	// 2. Spaced Signal ID: a committed intent for "signal:+16505550100" must NOT
 	// deduplicate a same-key, same-body request for "signal:  +16505550100".
 	t.Run("spaced signal ID returns 409", func(t *testing.T) {

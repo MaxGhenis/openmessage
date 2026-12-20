@@ -530,19 +530,119 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 	assertA3Status(t, h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-empty-after-enqueue", "must still refuse write"), http.StatusConflict)
 
 	// Replacement recipient (Bob) must still reject read adoption so Alice's pending
-	// send is never surfaced under Bob's reused legacy conversation_id.
+	// send is never surfaced under Bob's reused legacy conversation_id — even when
+	// Bob's roster also contains an unkeyable participant.
+	for _, participantsJSON := range []string{
+		`[{"name":"Bob","number":"+15550009999"}]`,
+		`[{"number":"+15550009999"},{"name":"Unknown"}]`,
+	} {
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: migratedLegacyID, Name: "Migrated Bob",
+			Participants:  participantsJSON,
+			LastMessageTS: 1_700_000_001_000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pendingMismatchResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+		assertA3Status(t, pendingMismatchResp, http.StatusOK)
+		pendingMismatch := decodeA3JSON[[]v1PendingResponse](t, pendingMismatchResp.body)
+		if len(pendingMismatch) != 0 {
+			t.Fatalf("GET /api/v1/outbox for participants %s = %+v, want empty", participantsJSON, pendingMismatch)
+		}
+	}
+
+	// Restore Alice's roster, enqueue a second send, transition the two Alice
+	// sends to uncertain and store_failed, then move BOTH legacy and v2 to Bob
+	// (via an intermediate empty roster). Pending reads for migratedLegacyID must
+	// never leak Alice's uncertain or store_failed sends and must still return a
+	// newly queued send for Bob even with limit=1.
 	if err := h.legacy.UpsertConversation(&db.Conversation{
-		ConversationID: migratedLegacyID, Name: "Migrated Bob",
-		Participants:  `[{"name":"Bob","number":"+15550009999"}]`,
-		LastMessageTS: 1_700_000_001_000, SourcePlatform: "sms",
+		ConversationID: migratedLegacyID, Name: "Migrated Alice",
+		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS: 1_700_000_001_500, SourcePlatform: "sms",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pendingMismatchResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
-	assertA3Status(t, pendingMismatchResp, http.StatusOK)
-	pendingMismatch := decodeA3JSON[[]v1PendingResponse](t, pendingMismatchResp.body)
-	if len(pendingMismatch) != 0 {
-		t.Fatalf("GET /api/v1/outbox after recipient replacement = %+v, want empty", pendingMismatch)
+	secondAliceResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-2", "second alice secret")
+	assertA3Status(t, secondAliceResp, http.StatusOK)
+	secondAliceSub := decodeA3JSON[v1SubmissionResponse](t, secondAliceResp.body)
+
+	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	leased, err := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner: "test-worker", Limit: 10, Duration: time.Minute,
+	})
+	if err != nil || len(leased) != 2 {
+		t.Fatalf("LeaseDue(alice sends) = (%+v, %v), want 2 leases", leased, err)
+	}
+	for i, lease := range leased {
+		if err := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
+			OutboxID:                     lease.OutboxID,
+			LeaseToken:                   *lease.LeaseToken,
+			AttemptToken:                 fmt.Sprintf("att-alice-%d", i),
+			StartedAt:                    time.Now(),
+			ExpectedRemoteConversationID: migratedLegacyID,
+		}); err != nil {
+			t.Fatalf("MarkTransportCalled(%s): %v", lease.OutboxID, err)
+		}
+		if lease.OutboxID == submission.OutboxID {
+			if err := outboxRepo.MarkUncertain(context.Background(), lease.OutboxID, *lease.LeaseToken, "transient", "send_text", "network lost"); err != nil {
+				t.Fatalf("MarkUncertain(%s): %v", lease.OutboxID, err)
+			}
+		} else if lease.OutboxID == secondAliceSub.OutboxID {
+			if err := outboxRepo.MarkStoreFailed(context.Background(), lease.OutboxID, *lease.LeaseToken, "gm-sf-alice", "store write error"); err != nil {
+				t.Fatalf("MarkStoreFailed(%s): %v", lease.OutboxID, err)
+			}
+		}
+	}
+
+	// Move BOTH stores to Bob through an intermediate empty roster.
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Empty", Participants: `[]`,
+		LastMessageTS: 1_700_000_002_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const bobPeerID = "identity-migrated-google-bob"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobPeerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("phone"),
+		CanonicalValue: "+15550009999", RawValue: "+15550009999", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: 1_700_000_002_000, UpdatedAtMS: 1_700_000_002_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(migratedV2ID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: migratedV2ID, IdentityID: bobPeerID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Bob",
+		Participants:  `[{"name":"Bob","number":"+15550009999"}]`,
+		LastMessageTS: 1_700_000_002_500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Neither Alice's uncertain row nor her store_failed row may appear for Bob.
+	bobEmptyPendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, bobEmptyPendingResp, http.StatusOK)
+	if bobPending := decodeA3JSON[[]v1PendingResponse](t, bobEmptyPendingResp.body); len(bobPending) != 0 {
+		t.Fatalf("GET /api/v1/outbox after both stores moved to Bob = %+v, want empty (Alice uncertain/store_failed must not leak)", bobPending)
+	}
+
+	// Enqueue a genuine send to Bob and verify limit=1 returns Bob's send (not starved by filtered Alice rows).
+	bobSendResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-bob-1", "hello bob")
+	assertA3Status(t, bobSendResp, http.StatusOK)
+	bobSub := decodeA3JSON[v1SubmissionResponse](t, bobSendResp.body)
+	bobLimitedResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID+"&limit=1", "", nil)
+	assertA3Status(t, bobLimitedResp, http.StatusOK)
+	bobLimited := decodeA3JSON[[]v1PendingResponse](t, bobLimitedResp.body)
+	if len(bobLimited) != 1 || bobLimited[0].OutboxID != bobSub.OutboxID {
+		t.Fatalf("GET /api/v1/outbox?conversation_id=%s&limit=1 = %+v, want [%q]", migratedLegacyID, bobLimited, bobSub.OutboxID)
 	}
 }
 
