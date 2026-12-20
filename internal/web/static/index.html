@@ -7317,14 +7317,19 @@ html[data-theme="light"] .theme-icon-moon {
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
-  const READ_RECEIPTS_PREF_KEY = 'openmessage:send-read-receipts';
+  const LEGACY_READ_RECEIPTS_PREF_KEY = 'openmessage:send-read-receipts';
   const MAX_SENT_READ_RECEIPT_KEYS = 5000;
   const sentReadReceiptKeys = new Set();
   let readReceiptTimer = null;
   let activeReadReceiptController = null;
   let activeReadReceiptConvoId = '';
   let pendingReadReceiptRecheck = false;
+  let readReceiptSettingsLoaded = false;
+  let readReceiptGlobalDefault = false;
+  let readReceiptSettingsRevision = 0;
   let readReceiptsPausedInTab = false;
+  let readReceiptToggleInFlight = false;
+  let forceNextReadReceiptSettingsSync = false;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -11031,30 +11036,34 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function readReadReceiptsPreference() {
-    if (readReceiptsPausedInTab) return false;
-    try {
-      return window.localStorage.getItem(READ_RECEIPTS_PREF_KEY) === 'true';
-    } catch {
-      return false;
-    }
+    if (!readReceiptSettingsLoaded || readReceiptsPausedInTab) return false;
+    return readReceiptGlobalDefault === true;
   }
 
-  function writeReadReceiptsPreference(enabled) {
-    if (!enabled) {
-      readReceiptsPausedInTab = true;
-    }
-    try {
-      if (enabled) {
-        window.localStorage.setItem(READ_RECEIPTS_PREF_KEY, 'true');
-        readReceiptsPausedInTab = false;
-      } else {
-        window.localStorage.removeItem(READ_RECEIPTS_PREF_KEY);
-      }
-      return true;
-    } catch {
-      readReceiptsPausedInTab = true;
+  function applyReadReceiptSettings(snapshot, { fromMutation = false, force = false } = {}) {
+    if (!snapshot || typeof snapshot.global_default !== 'boolean') return false;
+    const rev = Number(snapshot.revision || 0);
+    if (!fromMutation && !force && readReceiptSettingsLoaded && rev > 0 && rev < readReceiptSettingsRevision) {
       return false;
     }
+    const wasEnabled = readReadReceiptsPreference();
+    const prevRev = readReceiptSettingsRevision;
+    readReceiptSettingsLoaded = true;
+    readReceiptGlobalDefault = snapshot.global_default === true;
+    if (fromMutation || force || rev > readReceiptSettingsRevision) {
+      readReceiptSettingsRevision = rev;
+    }
+    if (fromMutation || force || rev > prevRev) {
+      readReceiptsPausedInTab = false;
+    }
+    syncReadReceiptsButton();
+    const nowEnabled = readReadReceiptsPreference();
+    if (!wasEnabled && nowEnabled) {
+      scheduleVisibleReadReceiptCheck(80);
+    } else if (!nowEnabled) {
+      pauseReadReceiptsInTab();
+    }
+    return true;
   }
 
   function syncReadReceiptsButton() {
@@ -11091,37 +11100,65 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
-  window.addEventListener('storage', (evt) => {
-    if (evt && evt.key !== null && evt.key !== READ_RECEIPTS_PREF_KEY) return;
-    if (evt && (evt.key === null || evt.newValue === 'true')) {
-      readReceiptsPausedInTab = false;
-    }
-    syncReadReceiptsButton();
-    if (readReadReceiptsPreference()) {
-      scheduleVisibleReadReceiptCheck(80);
-    } else {
-      pauseReadReceiptsInTab();
-    }
-  });
-
-  function toggleReadReceipts() {
-    const nextEnabled = !readReadReceiptsPreference();
-    const persisted = writeReadReceiptsPreference(nextEnabled);
-    const active = persisted && readReadReceiptsPreference();
-    syncReadReceiptsButton();
-    if (!active) {
-      pauseReadReceiptsInTab();
-      let msg = 'Read receipts paused.';
-      if (!persisted) {
-        msg = nextEnabled
-          ? 'Unable to save read-receipt preference; read receipts paused.'
-          : 'Unable to save read-receipt pause; read receipts paused in this tab.';
+  async function toggleReadReceipts() {
+    if (readReceiptToggleInFlight) return;
+    readReceiptToggleInFlight = true;
+    let nextEnabled = !readReadReceiptsPreference();
+    try {
+      if (!readReceiptSettingsLoaded) {
+        const current = await fetchJSON('/api/settings');
+        if (current && current.read_receipts) {
+          applyReadReceiptSettings(current.read_receipts);
+        }
+        nextEnabled = !readReadReceiptsPreference();
       }
-      showThreadFeedback(msg, 'request', persisted ? 'info' : 'error');
-      return;
+      const expected = readReceiptSettingsLoaded ? readReceiptGlobalDefault : undefined;
+      if (!nextEnabled) {
+        readReceiptsPausedInTab = true;
+        pauseReadReceiptsInTab();
+        syncReadReceiptsButton();
+      }
+      const res = await postJSON('/api/settings', {
+        read_receipts: {
+          global_default: nextEnabled,
+          ...(expected !== undefined ? { expected_global_default: expected } : {}),
+        },
+      });
+      const snap = res && res.read_receipts;
+      if (!snap || typeof snap.global_default !== 'boolean') {
+        throw new Error('Invalid read-receipt settings response');
+      }
+      if (nextEnabled && snap.global_default !== true) {
+        applyReadReceiptSettings(snap);
+        showThreadFeedback('Read receipts remain paused.', 'request', 'error');
+        return;
+      }
+      applyReadReceiptSettings(snap, { fromMutation: true });
+      if (nextEnabled) {
+        scheduleVisibleReadReceiptCheck(80);
+        showThreadFeedback('Read receipts enabled.', 'request', 'info');
+      } else {
+        showThreadFeedback('Read receipts paused.', 'request', 'info');
+      }
+    } catch (err) {
+      if (!nextEnabled) {
+        readReceiptsPausedInTab = true;
+        pauseReadReceiptsInTab();
+        syncReadReceiptsButton();
+        showThreadFeedback('Unable to save read-receipt pause; read receipts paused in this tab.', 'request', 'error');
+      } else {
+        try {
+          const current = await fetchJSON('/api/settings');
+          if (current && current.read_receipts) {
+            applyReadReceiptSettings(current.read_receipts, { force: true });
+          }
+        } catch {}
+        syncReadReceiptsButton();
+        showThreadFeedback((err && err.message) || 'Unable to update read-receipt setting; read receipts paused.', 'request', 'error');
+      }
+    } finally {
+      readReceiptToggleInFlight = false;
     }
-    scheduleVisibleReadReceiptCheck(80);
-    showThreadFeedback('Read receipts enabled.', 'request', 'info');
   }
 
   function syncNotificationButton() {
@@ -19564,8 +19601,11 @@ html[data-theme="light"] .theme-icon-moon {
     return `History sync running${parts.length ? ' • ' + parts.join(' • ') : '…'}`;
   }
 
-  function applyAppStatus(status = {}) {
+  function applyAppStatus(status = {}, { forceReadReceiptSettings = false } = {}) {
     appStatus = status || {};
+    if (appStatus.read_receipts) {
+      applyReadReceiptSettings(appStatus.read_receipts, { force: forceReadReceiptSettings });
+    }
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
@@ -20438,6 +20478,8 @@ html[data-theme="light"] .theme-icon-moon {
     };
     try {
       const status = await fetchJSON('/api/status');
+      const forceSettings = forceNextReadReceiptSettingsSync;
+      forceNextReadReceiptSettingsSync = false;
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
       const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
       const signalCaps = status.capabilities && status.capabilities.signal ? status.capabilities.signal : null;
@@ -20459,7 +20501,7 @@ html[data-theme="light"] .theme-icon-moon {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
-      applyAppStatus(status);
+      applyAppStatus(status, { forceReadReceiptSettings: forceSettings });
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
@@ -20581,12 +20623,24 @@ html[data-theme="light"] .theme-icon-moon {
     source.onopen = () => {
       clearAllTyping();
       markHealthy();
+      forceNextReadReceiptSettingsSync = true;
       refreshFromStreamReconnect();
     };
     source.addEventListener('status', (evt) => {
       markHealthy();
       parseStreamEvent(evt.data);
       checkStatus();
+    });
+    source.addEventListener('settings', (evt) => {
+      markHealthy();
+      const payload = parseStreamEvent(evt.data);
+      if (payload && payload.read_receipts) {
+        applyReadReceiptSettings(payload.read_receipts);
+      } else {
+        fetchJSON('/api/settings')
+          .then(s => { if (s && s.read_receipts) applyReadReceiptSettings(s.read_receipts); })
+          .catch(() => {});
+      }
     });
     source.addEventListener('conversations', () => {
       markHealthy();
@@ -23258,6 +23312,7 @@ html[data-theme="light"] .theme-icon-moon {
   initSidebarResizer();
   initMobileViewportSync();
   registerServiceWorker();
+  try { window.localStorage.removeItem(LEGACY_READ_RECEIPTS_PREF_KEY); } catch {}
   syncReadReceiptsButton();
   syncNotificationButton();
   refreshNativeNotificationState()

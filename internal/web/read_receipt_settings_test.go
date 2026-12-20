@@ -1,0 +1,364 @@
+package web
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
+)
+
+type testGooglePhone struct {
+	list   []bridge.GoogleReadMessage
+	lists  int
+	marks  []string
+	onList func()
+}
+
+func (p *testGooglePhone) ListReadMessagesWithClient(ctx context.Context, _ any, _ string) ([]bridge.GoogleReadMessage, error) {
+	p.lists++
+	if p.onList != nil {
+		p.onList()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return p.list, nil
+}
+
+func (p *testGooglePhone) MarkReadWithClient(ctx context.Context, _ any, _ string, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.marks = append(p.marks, target)
+	return nil
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestReadReceiptSettingsStorePersistenceAndPermissions(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+
+	if store.GlobalEnabled() {
+		t.Fatal("expected default GlobalEnabled() == false")
+	}
+	snap := store.Snapshot()
+	if snap.GlobalDefault || snap.Revision != 1 {
+		t.Fatalf("initial snapshot = %+v, want {GlobalDefault:false Revision:1}", snap)
+	}
+
+	// Optimistic concurrency mismatch returns ErrGlobalDefaultMismatch without mutating.
+	if _, err := store.SetGlobalDefault(true, boolPtr(true)); !errors.Is(err, ErrGlobalDefaultMismatch) {
+		t.Fatalf("expected mismatch error = %v, want ErrGlobalDefaultMismatch", err)
+	}
+	if store.GlobalEnabled() || store.Snapshot().Revision != 1 {
+		t.Fatalf("mismatch mutated store: %+v", store.Snapshot())
+	}
+
+	snap, err = store.SetGlobalDefault(true, boolPtr(false))
+	if err != nil {
+		t.Fatalf("SetGlobalDefault(true): %v", err)
+	}
+	if !snap.GlobalDefault || snap.Revision != 2 || !store.GlobalEnabled() {
+		t.Fatalf("after enable: snap=%+v enabled=%v", snap, store.GlobalEnabled())
+	}
+
+	info, err := os.Stat(filepath.Join(dataDir, readReceiptSettingsFilename))
+	if err != nil {
+		t.Fatalf("stat db: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("db permissions = %o, want 0600", perm)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	reopened, err := OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if !reopened.GlobalEnabled() || !reopened.Snapshot().GlobalDefault {
+		t.Fatalf("reopened store lost persisted true state: %+v", reopened.Snapshot())
+	}
+}
+
+func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
+	// Empty dataDir uses in-memory SQLite without writing files in cwd.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenReadReceiptSettingsStore("")
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(\"\"): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	if _, err := os.Stat(filepath.Join(wd, readReceiptSettingsFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ephemeral store wrote file in cwd: err=%v", err)
+	}
+
+	if _, err := store.SetGlobalDefault(true, nil); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	sendCtx, stopSend := store.ContextForSend(context.Background())
+	defer stopSend()
+	if sendCtx.Err() != nil {
+		t.Fatalf("sendCtx canceled while enabled: %v", sendCtx.Err())
+	}
+
+	// Simulate SQLite persistence failure during opt-out by dropping the table.
+	if _, err := store.db.Exec(`DROP TABLE read_receipt_global`); err != nil {
+		t.Fatalf("drop table: %v", err)
+	}
+	revBefore := store.Snapshot().Revision
+	snap, err := store.SetGlobalDefault(false, boolPtr(true))
+	if err == nil {
+		t.Fatal("expected SQLite persistence error on dropped table")
+	}
+	if store.GlobalEnabled() || snap.GlobalDefault || snap.Revision <= revBefore {
+		t.Fatalf("opt-out did not fail closed: snap=%+v enabled=%v revBefore=%d", snap, store.GlobalEnabled(), revBefore)
+	}
+	if sendCtx.Err() == nil {
+		t.Fatal("expected active sendCtx to be canceled on fail-closed opt-out")
+	}
+
+	// ContextForSend while paused returns an already-canceled context.
+	blockedCtx, stopBlocked := store.ContextForSend(context.Background())
+	defer stopBlocked()
+	if blockedCtx.Err() == nil {
+		t.Fatal("expected ContextForSend while paused to return canceled context")
+	}
+
+	// Re-creating the table and writing succeeds, clearing pausedUntilPersist.
+	if _, err := store.db.Exec(`CREATE TABLE read_receipt_global (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)`); err != nil {
+		t.Fatalf("recreate table: %v", err)
+	}
+	snap, err = store.SetGlobalDefault(true, boolPtr(false))
+	if err != nil {
+		t.Fatalf("recover write: %v", err)
+	}
+	if !snap.GlobalDefault || !store.GlobalEnabled() {
+		t.Fatalf("expected recovery after successful write: snap=%+v enabled=%v", snap, store.GlobalEnabled())
+	}
+}
+
+func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	settings, err := OpenReadReceiptSettingsStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+	defer func() { _ = settings.Close() }()
+
+	events := NewEventBroker()
+	tracker := NewReadReceiptTracker()
+	googleReceipts := NewGoogleReadReceipts()
+	waClient := &testReceiptClient{name: "wa"}
+	const waConv = "whatsapp:15551119999@s.whatsapp.net"
+	const smsConv = "sms-conv-1"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: waConv, SourcePlatform: "whatsapp", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: smsConv, SourcePlatform: "sms", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var waSent int
+	inDispatch := make(chan struct{})
+	releaseDispatch := make(chan struct{})
+	blockNext := false
+	gPhone := &testGooglePhone{list: googleMessages("0", "1", "2", "3")}
+	googleReceipts.Observe(gPhone, &gmproto.Conversation{
+		ConversationID: smsConv, LatestMessageID: "1", LastMessageTimestamp: 2000,
+	})
+
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		Events:              events,
+		ReadReceiptSettings: settings,
+		ReadReceiptTracker:  tracker,
+		GoogleReadReceipts:  googleReceipts,
+		GooglePhone:         gPhone,
+		IsConnected:         func() bool { return true },
+		SendWhatsAppReadReceipt: func(ctx context.Context, _ any, _ string, _ []string, _ string, _ time.Time) error {
+			if blockNext {
+				close(inDispatch)
+				<-releaseDispatch
+				if ctx.Err() != nil {
+					return whatsapplive.ErrSendNotDispatched
+				}
+			}
+			waSent++
+			return nil
+		},
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Subscribe to SSE before mutating settings.
+	sseResp, err := http.Get(srv.URL + "/api/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	reader := bufio.NewReader(sseResp.Body)
+	_ = readSSEEvent(t, reader) // initial status
+
+	// /api/status and GET /api/settings report default false.
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statusBody struct {
+		ReadReceipts ReadReceiptSettingsSnapshot `json:"read_receipts"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&statusBody)
+	_ = resp.Body.Close()
+	if statusBody.ReadReceipts.GlobalDefault || statusBody.ReadReceipts.Revision != 1 {
+		t.Fatalf("/api/status read_receipts = %+v, want {false, 1}", statusBody.ReadReceipts)
+	}
+
+	// Disabled by default: /api/read-receipts returns disabled=true and does not consume tracker entry.
+	tracker.Add(bridge.ReadReceiptCandidate{
+		Platform: "whatsapp", RemoteConversationID: waConv, RemoteMessageID: "m1",
+		SenderID: "+15551119999", TimestampMS: 1001, Client: waClient,
+	})
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": waConv,
+		"messages":        []map[string]any{{"message_id": "id1", "source_id": "m1", "timestamp_ms": 1001}},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"disabled":true`) || waSent != 0 {
+		t.Fatalf("disabled read receipts = code %d body %s waSent=%d", rec.Code, rec.Body.String(), waSent)
+	}
+
+	// Google is also gated when disabled.
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": smsConv,
+		"messages":        []map[string]any{{"message_id": "v2-2", "source_id": "2", "timestamp_ms": 3}},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"disabled":true`) || len(gPhone.marks) != 0 {
+		t.Fatalf("disabled Google read receipts = code %d body %s marks=%v", rec.Code, rec.Body.String(), gPhone.marks)
+	}
+
+	// POST /api/settings with mismatched expected_global_default -> 409 Conflict.
+	rec = postJSON(t, handler, "/api/settings", map[string]any{
+		"read_receipts": map[string]any{"global_default": true, "expected_global_default": true},
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflict code = %d, want 409", rec.Code)
+	}
+
+	// POST /api/settings -> 200 OK and emits SSE settings event.
+	rec = postJSON(t, handler, "/api/settings", map[string]any{
+		"read_receipts": map[string]any{"global_default": true, "expected_global_default": false},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable code = %d body = %s", rec.Code, rec.Body.String())
+	}
+	sseEvt := readSSEEvent(t, reader)
+	if sseEvt.Event != EventTypeSettings {
+		t.Fatalf("SSE event = %q, want %q", sseEvt.Event, EventTypeSettings)
+	}
+	var evt StreamEvent
+	if err := json.Unmarshal([]byte(sseEvt.Data), &evt); err != nil {
+		t.Fatal(err)
+	}
+	if evt.ReadReceipts == nil || !evt.ReadReceipts.GlobalDefault || evt.ReadReceipts.Revision != 2 {
+		t.Fatalf("SSE settings payload = %+v", evt.ReadReceipts)
+	}
+
+	// Mid-flight revocation cancels dispatchCtx and restores unsent tracker entry.
+	blockNext = true
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		raw, _ := json.Marshal(map[string]any{
+			"conversation_id": waConv,
+			"messages":        []map[string]any{{"message_id": "id1", "source_id": "m1", "timestamp_ms": 1001}},
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/read-receipts", bytes.NewReader(raw))
+		req.Host = "127.0.0.1"
+		req.Header.Set("Origin", "http://127.0.0.1")
+		req.Header.Set("Content-Type", "application/json")
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, req)
+		done <- r
+	}()
+	<-inDispatch
+	rec = postJSON(t, handler, "/api/settings", map[string]any{
+		"read_receipts": map[string]any{"global_default": false, "expected_global_default": true},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable code = %d body = %s", rec.Code, rec.Body.String())
+	}
+	close(releaseDispatch)
+	inflightRec := <-done
+	if inflightRec.Code != http.StatusOK || waSent != 0 || strings.Contains(inflightRec.Body.String(), `"id1"`) {
+		t.Fatalf("aborted dispatch = code %d body %s waSent=%d", inflightRec.Code, inflightRec.Body.String(), waSent)
+	}
+
+	// Re-enable and verify restored entry m1 now dispatches.
+	blockNext = false
+	rec = postJSON(t, handler, "/api/settings", map[string]any{
+		"read_receipts": map[string]any{"global_default": true, "expected_global_default": false},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-enable code = %d", rec.Code)
+	}
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": waConv,
+		"messages":        []map[string]any{{"message_id": "id1", "source_id": "m1", "timestamp_ms": 1001}},
+	})
+	if rec.Code != http.StatusOK || waSent != 1 {
+		t.Fatalf("restored dispatch = code %d body %s waSent=%d", rec.Code, rec.Body.String(), waSent)
+	}
+
+	// Google MarkRead succeeds when enabled, and revoking mid-ListReadMessages aborts before MarkRead.
+	gPhone.onList = func() {
+		_, _ = settings.SetGlobalDefault(false, nil)
+	}
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": smsConv,
+		"messages":        []map[string]any{{"message_id": "v2-2", "source_id": "2", "timestamp_ms": 3}},
+	})
+	if gPhone.lists != 1 || len(gPhone.marks) != 0 {
+		t.Fatalf("Google MarkRead ran after mid-flight opt-out: lists=%d marks=%v", gPhone.lists, gPhone.marks)
+	}
+	gPhone.onList = nil
+	_, _ = settings.SetGlobalDefault(true, nil)
+	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": smsConv,
+		"messages":        []map[string]any{{"message_id": "v2-2", "source_id": "2", "timestamp_ms": 3}},
+	})
+	if rec.Code != http.StatusOK || len(gPhone.marks) != 1 || gPhone.marks[0] != "2" {
+		t.Fatalf("enabled Google dispatch = code %d body %s marks=%v", rec.Code, rec.Body.String(), gPhone.marks)
+	}
+}

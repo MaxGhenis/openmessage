@@ -205,6 +205,7 @@ type readReceiptDispatcher struct {
 	store                   *db.Store
 	v2                      *V2Options
 	v2Primary               bool
+	settings                *ReadReceiptSettingsStore
 	tracker                 *ReadReceiptTracker
 	googleReceipts          *GoogleReadReceipts
 	googlePhone             GoogleReadPhone
@@ -218,6 +219,7 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 		store:                   store,
 		v2:                      opts.V2,
 		v2Primary:               opts.V2Primary,
+		settings:                opts.ReadReceiptSettings,
 		tracker:                 opts.ReadReceiptTracker,
 		googleReceipts:          opts.GoogleReadReceipts,
 		googlePhone:             opts.GooglePhone,
@@ -225,6 +227,10 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 		sendWhatsAppReadReceipt: opts.SendWhatsAppReadReceipt,
 		sendSignalReadReceipt:   opts.SendSignalReadReceipt,
 	}
+}
+
+func (d *readReceiptDispatcher) globalEnabled() bool {
+	return d.settings == nil || d.settings.GlobalEnabled()
 }
 
 func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *http.Request) {
@@ -244,6 +250,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 	if len(req.Messages) == 0 {
 		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": []string{}})
+		return
+	}
+	if !d.globalEnabled() {
+		writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
 		return
 	}
 	if len(req.Messages) > maxReadReceiptBatchItems {
@@ -286,8 +296,12 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 
 	if platform == "sms" {
-		sent := d.googleReceipts.send(ctx, d.googlePhone, remoteConvID, req.Messages, markDone)
-		writeJSON(w, map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs})
+		sent := d.googleReceipts.sendWithSettings(ctx, d.googlePhone, remoteConvID, req.Messages, markDone, d.settings)
+		resp := map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs}
+		if sent == 0 && !d.globalEnabled() {
+			resp["disabled"] = true
+		}
+		writeJSON(w, resp)
 		return
 	}
 	if d.tracker == nil {
@@ -344,9 +358,16 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		batches[idx].items = append(batches[idx].items, item)
 	}
 
+	dispatchCtx := ctx
+	if d.settings != nil {
+		var stopSend context.CancelFunc
+		dispatchCtx, stopSend = d.settings.ContextForSend(ctx)
+		defer stopSend()
+	}
+
 	sentCount := 0
 	for i, batch := range batches {
-		if ctx.Err() != nil {
+		if dispatchCtx.Err() != nil || !d.globalEnabled() {
 			for j := i; j < len(batches); j++ {
 				for _, item := range batches[j].items {
 					d.tracker.FinishSend(item.entry, true)
@@ -355,7 +376,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			break
 		}
 
-		err := d.dispatchBatch(ctx, platform, batch.client, remoteConvID, batch.senderID, batch.items, time.Now())
+		err := d.dispatchBatch(dispatchCtx, platform, batch.client, remoteConvID, batch.senderID, batch.items, time.Now())
 		if err == nil {
 			for _, item := range batch.items {
 				d.tracker.FinishSend(item.entry, false)
@@ -373,7 +394,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			continue
 		}
 
-		putBack := nothingWentOut(err)
+		putBack := nothingWentOut(err) || (dispatchCtx.Err() != nil && isPlainCancelErr(err))
 		for _, item := range batch.items {
 			d.tracker.FinishSend(item.entry, putBack)
 			if !putBack {
@@ -388,7 +409,11 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			Msg("Failed to dispatch outbound read receipt")
 	}
 
-	writeJSON(w, map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs})
+	resp := map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs}
+	if sentCount == 0 && !d.globalEnabled() {
+		resp["disabled"] = true
+	}
+	writeJSON(w, resp)
 }
 
 func sameReadReceiptClient(a, b any) bool {
@@ -509,6 +534,11 @@ func isClientChangedOrUnsupportedErr(err error) bool {
 // CommandError, so any other error came before the daemon was asked.
 func signalSendNeverLeft(err error) bool {
 	return !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)
+}
+
+func isPlainCancelErr(err error) bool {
+	var opErr bridge.OpError
+	return errors.Is(err, context.Canceled) && !errors.As(err, &opErr) && !signallive.IsCommandError(err)
 }
 
 func nothingWentOut(err error) bool {

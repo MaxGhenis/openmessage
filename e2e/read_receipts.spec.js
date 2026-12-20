@@ -33,17 +33,10 @@ function askedSourceIDs(captured) {
 }
 
 async function setLocalReadReceipts(page, enabled) {
-  await page.evaluate((val) => {
-    if (val) {
-      window.localStorage.setItem('openmessage:send-read-receipts', 'true');
-    } else {
-      window.localStorage.removeItem('openmessage:send-read-receipts');
-    }
-    window.dispatchEvent(new StorageEvent('storage', {
-      key: 'openmessage:send-read-receipts',
-      newValue: val ? 'true' : null,
-    }));
-  }, enabled);
+  const res = await page.request.post('/api/settings', {
+    data: { read_receipts: { global_default: enabled } },
+  });
+  expect(res.ok()).toBe(true);
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', enabled ? 'true' : 'false');
 }
 
@@ -61,7 +54,13 @@ test.beforeEach(async ({ page, request }) => {
     data: { platform: 'signal', receiving_account: '+15551234567' },
   });
 
+  const resetRes = await request.post('/api/settings', {
+    data: { read_receipts: { global_default: false } },
+  });
+  expect(resetRes.ok()).toBe(true);
+  const statusLoaded = page.waitForResponse(res => res.url().endsWith('/api/status') && res.ok());
   await page.goto('/');
+  await statusLoaded;
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   await request.delete('/_e2e/read-receipts');
@@ -529,14 +528,16 @@ test('never sends receipts from a newly re-paired client for old-client messages
   expect(calls.flatMap(c => c.message_ids)).not.toContain(oldMsg.source_id);
 });
 
-test('localStorage switch syncs immediately across tabs and treats unreadable storage as off', async ({ context, page, request }) => {
+test('server-persisted global switch syncs across tabs/reloads and ignores stale localStorage', async ({ context, page, request }) => {
   const baseTS = Date.now() + 40000;
   const pageB = await context.newPage();
   const capturedB = await captureReadReceiptRequests(pageB);
+  const statusLoadedB = pageB.waitForResponse(res => res.url().endsWith('/api/status') && res.ok());
   await pageB.goto(page.url());
+  await statusLoadedB;
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
 
-  // Enable in Tab A -> Tab B syncs immediately via localStorage storage event.
+  // Enable in Tab A -> Tab B syncs immediately via SSE settings event.
   await page.bringToFront();
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
@@ -561,7 +562,7 @@ test('localStorage switch syncs immediately across tabs and treats unreadable st
   await pageB.waitForTimeout(250);
   expect(capturedB).toHaveLength(0);
 
-  // Reloading Tab A preserves localStorage choice; switch to Sarah Chen before re-enabling
+  // Reloading Tab A preserves server-persisted choice; switch to Sarah Chen before re-enabling
   // so conv5's earlier paused message isn't immediately dispatched on toggle.
   await page.bringToFront();
   await page.reload();
@@ -575,27 +576,31 @@ test('localStorage switch syncs immediately across tabs and treats unreadable st
   await page.waitForTimeout(250);
   await request.delete('/_e2e/read-receipts');
 
-  // If localStorage cannot be read, treat the switch as off (0 requests).
+  // Disable again, inject stale localStorage key, and fail /api/status on reload -> remains fail-closed off.
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   const capturedA = await captureReadReceiptRequests(page);
   await page.evaluate(() => {
-    Object.defineProperty(Storage.prototype, 'getItem', {
-      configurable: true,
-      value: () => { throw new Error('storage blocked'); },
-    });
+    window.localStorage.setItem('openmessage:send-read-receipts', 'true');
   });
+  await page.route('**/api/status', route => route.abort());
+  await page.reload();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  expect(await page.evaluate(() => window.localStorage.getItem('openmessage:send-read-receipts'))).toBeNull();
   await postSyntheticMessage(request, {
     conversation_id: 'signal:+14155550115',
-    body: `Unreadable storage signal msg ${baseTS}`,
+    body: `Fail-closed status msg ${baseTS}`,
     sender_name: 'Taylor Price',
     sender_number: '+14155550115',
     timestamp_ms: baseTS + 1,
   });
   await openConversation(page, 'Taylor Price');
-  await expect(page.locator('#messages-area')).toContainText(`Unreadable storage signal msg ${baseTS}`);
+  await expect(page.locator('#messages-area')).toContainText(`Fail-closed status msg ${baseTS}`);
   await page.waitForTimeout(250);
   expect(capturedA).toHaveLength(0);
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 
+  await page.unroute('**/api/status');
   await pageB.close();
 });
 
@@ -663,7 +668,7 @@ test('ignores a message peeking 3px into the pane until its middle half is visib
   expect(askedSourceIDs(captured)).toContain(peekMsg.source_id);
 });
 
-test('pausing aborts an in-flight read-receipt request and stays paused in-tab if removeItem fails', async ({ page, request }) => {
+test('pausing aborts an in-flight read-receipt request and stays paused in-tab if POST /api/settings fails', async ({ page, request }) => {
   const baseTS = Date.now() + 60000;
   const inflightMsg = await postSyntheticMessage(request, {
     conversation_id: 'conv5',
@@ -706,26 +711,31 @@ test('pausing aborts an in-flight read-receipt request and stays paused in-tab i
   releaseRoute();
   await page.unroute('**/api/read-receipts');
 
-  // 2. If localStorage.removeItem fails when pausing, the tab must still stay paused and say so.
-  const captured = await captureReadReceiptRequests(page);
+  // 2. If POST /api/settings fails when pausing, the tab must still stay paused and say so.
   await request.delete('/_e2e/read-receipts');
   await openConversation(page, 'Sarah Chen');
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.waitForTimeout(150);
+  const captured = await captureReadReceiptRequests(page);
 
-  await page.evaluate(() => {
-    Object.defineProperty(Storage.prototype, 'removeItem', {
-      configurable: true,
-      value: () => { throw new Error('storage write failed'); },
-    });
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'database write failed' }),
+      });
+      return;
+    }
+    await route.continue();
   });
 
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#thread-feedback')).toContainText(/unable to save.*paused in this tab/i);
-  expect(await page.evaluate(() => window.localStorage.getItem('openmessage:send-read-receipts'))).toBe('true');
 
-  // Even though localStorage still holds 'true', opening/scrolling/receiving a live message sends 0 receipts.
+  // Even though the server still holds global_default=true, opening/scrolling/receiving a live message sends 0 receipts.
   const afterFailedPauseMsg = await postSyntheticMessage(request, {
     conversation_id: 'conv5',
     body: `After failed pause ${baseTS}`,
