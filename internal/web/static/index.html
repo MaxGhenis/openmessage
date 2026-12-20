@@ -7411,13 +7411,16 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptTemporaryPause = false;
   let readReceiptToggleInFlight = false;
   let readReceiptInFlightConfirmedByServer = false;
-  let readReceiptInFlightConfirmedDurablePause = false;
+  const confirmedDurablePauseMutationIds = new Set();
   let readReceiptMutationCompletedSeq = 0;
   let readReceiptToggleEpoch = 0;
   let readReceiptUserIntentSeq = 0;
   let readReceiptExplicitIntentSeq = 0;
   let readReceiptLatestExplicitTarget = null;
+  let readReceiptOutstandingEnableSeq = 0;
   let readReceiptPendingPauseSeq = 0;
+  let readReceiptPendingPauseReplacementInst = '';
+  let readReceiptPendingPauseReplacementBaseRev = null;
   let readReceiptInFlightTarget = null;
   let readReceiptInFlightOriginInst = '';
   let readReceiptInFlightOriginRev = 0;
@@ -11196,6 +11199,12 @@ html[data-theme="light"] .theme-icon-moon {
     }, delay);
   }
 
+  function clearReadReceiptPendingPause() {
+    readReceiptPendingPauseSeq = 0;
+    readReceiptPendingPauseReplacementInst = '';
+    readReceiptPendingPauseReplacementBaseRev = null;
+  }
+
   function readReadReceiptsPreference() {
     if (!readReceiptSettingsLoaded || readReceiptsPausedInTab || readReceiptsFailedPauseInTab) return false;
     return readReceiptGlobalDefault === true;
@@ -11246,7 +11255,7 @@ html[data-theme="light"] .theme-icon-moon {
       readReceiptSettingsRevision = rev;
     }
 
-    if (queuedReadReceiptIntent !== null && !fromMutation) {
+    if (queuedReadReceiptIntent !== null && !fromMutation && queuedReadReceiptIntent.target !== false) {
       const q = queuedReadReceiptIntent;
       const qSameInst = !q.originInst || !inst || inst === q.originInst;
       const confirmedOrigin = Boolean(q.originMutationId && snapMutationId && snapMutationId === q.originMutationId);
@@ -11273,16 +11282,15 @@ html[data-theme="light"] .theme-icon-moon {
       const supersededOwnOp = !confirmedOwnOp && (!opSameInst || opStaleRev);
       if (confirmedOwnOp || supersededOwnOp) {
         if (confirmedOwnOp) {
-          readReceiptPendingPauseSeq = 0;
-          if (!nextGlobalDefault && !isTemporaryPause && readReceiptInFlightTarget === false) {
-            readReceiptInFlightConfirmedDurablePause = true;
+          clearReadReceiptPendingPause();
+          if (!nextGlobalDefault && !isTemporaryPause && readReceiptInFlightTarget === false && readReceiptInFlightMutationId) {
+            confirmedDurablePauseMutationIds.add(readReceiptInFlightMutationId);
           }
         }
         if (queuedReadReceiptIntent !== null || supersededOwnOp) {
           readReceiptToggleEpoch += 1;
           readReceiptToggleInFlight = false;
           readReceiptInFlightConfirmedByServer = false;
-          readReceiptInFlightConfirmedDurablePause = false;
           readReceiptInFlightTarget = null;
           readReceiptInFlightOriginInst = '';
           readReceiptInFlightOriginRev = 0;
@@ -11298,13 +11306,38 @@ html[data-theme="light"] .theme-icon-moon {
       }
     }
 
+    if (readReceiptPendingPauseSeq > 0) {
+      if (instanceChanged || allowLegacyRestart) {
+        if (readReceiptPendingPauseReplacementBaseRev === null || inst !== readReceiptPendingPauseReplacementInst) {
+          readReceiptPendingPauseReplacementInst = inst;
+          readReceiptPendingPauseReplacementBaseRev = rev;
+        } else if (rev > readReceiptPendingPauseReplacementBaseRev) {
+          clearReadReceiptPendingPause();
+        }
+      } else if (
+        readReceiptPendingPauseReplacementBaseRev !== null
+        && inst === readReceiptPendingPauseReplacementInst
+        && rev > readReceiptPendingPauseReplacementBaseRev
+      ) {
+        clearReadReceiptPendingPause();
+      }
+    }
+
+    if (!fromMutation && isTemporaryPause) {
+      const hasActiveOrQueuedEnable = (readReceiptToggleInFlight && readReceiptInFlightTarget === true)
+        || (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === true)
+        || dispatchQueuedAfterRelease === true;
+      if (!hasActiveOrQueuedEnable) {
+        readReceiptOutstandingEnableSeq = 0;
+      }
+    }
+
     const hasQueuedPause = (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === false)
       || dispatchQueuedAfterRelease === false;
     const hasPendingPause = readReceiptPendingPauseSeq > 0
       && readReceiptPendingPauseSeq === readReceiptUserIntentSeq;
     const latestExplicitEnableSatisfied = (instanceChanged || allowLegacyRestart)
-      && readReceiptExplicitIntentSeq > 0
-      && readReceiptLatestExplicitTarget === true
+      && readReceiptOutstandingEnableSeq > 0
       && !hasQueuedPause
       && nextGlobalDefault === true
       && !isTemporaryPause;
@@ -11332,6 +11365,11 @@ html[data-theme="light"] .theme-icon-moon {
     } else if (rev > prevRev && prevLoaded) {
       readReceiptsPausedInTab = false;
       readReceiptsFailedPauseInTab = false;
+    }
+    if (nextGlobalDefault === true && !isTemporaryPause && !readReceiptsPausedInTab && !readReceiptsFailedPauseInTab) {
+      if (fromMutation || latestExplicitEnableSatisfied || (!readReceiptToggleInFlight && !hasQueuedPause)) {
+        readReceiptOutstandingEnableSeq = 0;
+      }
     }
     readReceiptTemporaryPause = isTemporaryPause;
 
@@ -11499,7 +11537,7 @@ html[data-theme="light"] .theme-icon-moon {
       const snapInst = typeof snap.instance_id === 'string' ? snap.instance_id : '';
       const staleInstanceOrStream = isStaleSnapshotInstance(snapInst);
       if (!nextEnabled && readReceiptPendingPauseSeq === opUserIntentSeq) {
-        readReceiptPendingPauseSeq = 0;
+        clearReadReceiptPendingPause();
       }
       if (staleInstanceOrStream) {
         if (!(!nextEnabled && readReceiptsPausedInTab && !isSupersededByExplicitEnable() && queuedReadReceiptIntent === null)) {
@@ -11529,8 +11567,8 @@ html[data-theme="light"] .theme-icon-moon {
       if (hasNewerUserIntent()) {
         return;
       }
-      if (!nextEnabled && readReceiptInFlightMutationId === opMutationId && readReceiptInFlightConfirmedDurablePause) {
-        if (queuedReadReceiptIntent === null) {
+      if (!nextEnabled && confirmedDurablePauseMutationIds.has(opMutationId)) {
+        if (queuedReadReceiptIntent === null && readReceiptGlobalDefault === false && !readReceiptTemporaryPause) {
           showThreadFeedback('Read receipts paused.', 'request', 'info');
         }
         return;
@@ -11541,7 +11579,7 @@ html[data-theme="light"] .theme-icon-moon {
       const respSnap = discardRespSnap ? null : rawRespSnap;
       const respInst = respSnap && typeof respSnap.instance_id === 'string' ? respSnap.instance_id : '';
       if (!nextEnabled && readReceiptPendingPauseSeq === opUserIntentSeq) {
-        readReceiptPendingPauseSeq = 0;
+        clearReadReceiptPendingPause();
       }
       const supersededByExplicitEnable = isSupersededByExplicitEnable();
       if (discardRespSnap) {
@@ -11636,6 +11674,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     } finally {
+      confirmedDurablePauseMutationIds.delete(opMutationId);
       readReceiptMutationCompletedSeq += 1;
     }
   }
@@ -11678,6 +11717,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (!isQueuedDispatch) {
       readReceiptExplicitIntentSeq += 1;
       readReceiptLatestExplicitTarget = desired;
+      readReceiptOutstandingEnableSeq = desired ? readReceiptExplicitIntentSeq : 0;
     }
     if (readReceiptToggleInFlight && !readReceiptInFlightConfirmedByServer) {
       queuedReadReceiptIntent = {
@@ -11692,24 +11732,22 @@ html[data-theme="light"] .theme-icon-moon {
         pauseReadReceiptsInTab();
         syncReadReceiptsButton();
       } else {
-        readReceiptPendingPauseSeq = 0;
+        clearReadReceiptPendingPause();
       }
       return;
     }
     readReceiptUserIntentSeq += 1;
     if (desired) {
-      readReceiptPendingPauseSeq = 0;
+      clearReadReceiptPendingPause();
     }
     const myEpoch = ++readReceiptToggleEpoch;
     readReceiptToggleInFlight = true;
     readReceiptInFlightConfirmedByServer = false;
-    readReceiptInFlightConfirmedDurablePause = false;
     let targetEnabled = desired;
     try {
       while (targetEnabled !== null && myEpoch === readReceiptToggleEpoch) {
         readReceiptInFlightTarget = targetEnabled;
         readReceiptInFlightConfirmedByServer = false;
-        readReceiptInFlightConfirmedDurablePause = false;
         await applyToggleReadReceiptIntent(targetEnabled, myEpoch);
         if (myEpoch !== readReceiptToggleEpoch) break;
         targetEnabled = queuedReadReceiptIntent !== null ? queuedReadReceiptIntent.target : null;
@@ -11725,7 +11763,6 @@ html[data-theme="light"] .theme-icon-moon {
         queuedReadReceiptIntent = null;
         readReceiptToggleInFlight = false;
         readReceiptInFlightConfirmedByServer = false;
-        readReceiptInFlightConfirmedDurablePause = false;
       }
     }
   }
