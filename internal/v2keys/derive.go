@@ -91,6 +91,26 @@ func SignalIncomingSourceID(conversationID, source string, timestamp int64) stri
 	return hex.EncodeToString(sum[:])
 }
 
+// SignalCompositeHashMatchesSeed reports whether suffix matches
+// SignalIncomingSourceID(conversationID, seed, timestamp), checking original,
+// lowercase, and uppercase spellings when seed is a Signal ACI UUID.
+func SignalCompositeHashMatchesSeed(conversationID, seed string, timestamp int64, suffix string) bool {
+	seed = strings.TrimSpace(seed)
+	if seed == "" || strings.TrimSpace(conversationID) == "" || suffix == "" {
+		return false
+	}
+	if SignalIncomingSourceID(conversationID, seed, timestamp) == suffix {
+		return true
+	}
+	if signalACI.MatchString(seed) {
+		if SignalIncomingSourceID(conversationID, strings.ToLower(seed), timestamp) == suffix ||
+			SignalIncomingSourceID(conversationID, strings.ToUpper(seed), timestamp) == suffix {
+			return true
+		}
+	}
+	return false
+}
+
 // IsSignalIncomingSourceID reports whether id has the form
 // SignalIncomingSourceID returns: 40 lowercase hexadecimal digits. An incoming
 // Signal message stored under such an ID was keyed by a receiver from its

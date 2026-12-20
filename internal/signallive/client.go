@@ -33,6 +33,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -3721,10 +3722,8 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, signalTargetNearby, nil
 	}
-	isSelfAuthor := account != "" && targetAuthor != "" && addressesMatch(
-		firstNonEmpty(b.resolveContactAddressAtCapture(targetAuthor), normalizeSignalAddress(targetAuthor)),
-		firstNonEmpty(b.resolveContactAddressAtCapture(account), normalizeSignalAddress(account)),
-	)
+	isSelfAuthor := account != "" && targetAuthor != "" && b.ownsAddressForAccount(targetAuthor, account)
+	var authCandidates []*db.Message
 	if useEditTimes && targetAuthor != "" && targetTimestamp > 0 {
 		// For edits, prioritize authoritative verified send IDs ("signal:<T>"
 		// and "signal:<T>:<aliasHash>") before timestamp proximity so a message
@@ -3739,7 +3738,6 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		for _, alias := range b.accountAliases(targetAuthor) {
 			authIDs = append(authIDs, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, alias, targetTimestamp, ""))
 		}
-		var authCandidates []*db.Message
 		var senderlessSelf *db.Message
 		for _, id := range authIDs {
 			if m, gErr := b.store.GetMessageByID(id); gErr == nil && m != nil &&
@@ -3755,7 +3753,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 				authCandidates = append(authCandidates, m)
 			}
 		}
-		if target := pickReactionTargetMessage(authCandidates, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
+		if target := pickReactionTargetMessage(authCandidates, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 			return target, signalTargetSent, nil
 		}
 		if isSelfAuthor {
@@ -3784,7 +3782,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			exactCandidates = append(exactCandidates, m)
 		}
 	}
-	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
+	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 		return target, signalTargetSent, nil
 	}
 	if useEditTimes && targetAuthor != "" {
@@ -3792,7 +3790,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		if err != nil {
 			return nil, signalTargetNearby, err
 		}
-		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
+		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 			return target, signalTargetEdited, nil
 		}
 		if isSelfAuthor {
@@ -3803,6 +3801,12 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 				}
 			}
 		}
+	}
+	if useEditTimes && hasUnresolvedExactEditCandidate(authCandidates, exactCandidates, targetAuthor, isSelfAuthor) {
+		// An exact-timestamp candidate exists with unresolved or conflicting
+		// ownership (e.g. cold contact cache with an ACI sender): fail closed
+		// rather than speculatively editing an unrelated nearby message.
+		return nil, signalTargetNearby, nil
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
@@ -4600,8 +4604,39 @@ func signalFallbackTimestamp(raw string) (int64, string, bool) {
 	return ts, suffix, true
 }
 
-// accountAliases returns account along with any verified ACI/phone aliases
-// currently known to the bridge (deterministic order).
+// hasUnresolvedExactEditCandidate reports whether exact-timestamp candidates
+// exist whose ownership relative to targetAuthor is unresolved or conflicting,
+// so edit dispatch must fail closed instead of speculatively editing a nearby
+// message.
+func hasUnresolvedExactEditCandidate(authCandidates, exactCandidates []*db.Message, targetAuthor string, isSelfAuthor bool) bool {
+	normTarget := normalizeSignalAddress(targetAuthor)
+	targetIsPhone := strings.HasPrefix(normTarget, "+")
+	for _, m := range authCandidates {
+		if m != nil && m.IsFromMe == isSelfAuthor {
+			return true
+		}
+	}
+	for _, m := range exactCandidates {
+		if m == nil {
+			continue
+		}
+		sender := normalizeSignalAddress(m.SenderNumber)
+		if sender == "" {
+			continue
+		}
+		if m.IsFromMe && isSelfAuthor {
+			return true
+		}
+		if normTarget != "" && strings.HasPrefix(sender, "+") != targetIsPhone {
+			return true
+		}
+	}
+	return false
+}
+
+// accountAliases returns account along with any unambiguous verified ACI/phone
+// aliases known to the bridge (from the contact cache or persisted
+// signal_account_aliases) in deterministic order.
 func (b *Bridge) accountAliases(account string) []string {
 	normAccount := normalizeSignalAddress(account)
 	if normAccount == "" {
@@ -4609,36 +4644,91 @@ func (b *Bridge) accountAliases(account string) []string {
 	}
 	seen := map[string]bool{strings.ToLower(normAccount): true}
 	aliases := []string{normAccount}
+	addAlias := func(v string) {
+		norm := normalizeSignalAddress(v)
+		if norm == "" || seen[strings.ToLower(norm)] {
+			return
+		}
+		seen[strings.ToLower(norm)] = true
+		aliases = append(aliases, norm)
+	}
 	if b != nil {
-		if resolved := normalizeSignalAddress(b.resolveContactAddressAtCapture(normAccount)); resolved != "" {
-			if !seen[strings.ToLower(resolved)] {
-				seen[strings.ToLower(resolved)] = true
-				aliases = append(aliases, resolved)
+		// Combine live contactByACI and persisted signal_account_aliases under
+		// a single bidirectional 1:1 uniqueness check so ambiguous phone <-> ACI
+		// mappings never conflate distinct accounts.
+		edges := map[string]map[string]string{}
+		addEdge := func(a, c string) {
+			aNorm, cNorm := normalizeSignalAddress(a), normalizeSignalAddress(c)
+			if aNorm == "" || cNorm == "" || addressesMatch(aNorm, cNorm) {
+				return
 			}
+			aKey, cKey := strings.ToLower(aNorm), strings.ToLower(cNorm)
+			if edges[aKey] == nil {
+				edges[aKey] = map[string]string{}
+			}
+			edges[aKey][cKey] = cNorm
+			if edges[cKey] == nil {
+				edges[cKey] = map[string]string{}
+			}
+			edges[cKey][aKey] = aNorm
 		}
 		b.mu.RLock()
-		var mapped []string
 		for aci, phone := range b.contactByACI {
-			if addressesMatch(phone, normAccount) || addressesMatch(aci, normAccount) {
-				mapped = append(mapped, aci)
-			}
+			addEdge(aci, phone)
 		}
 		b.mu.RUnlock()
-		sort.Strings(mapped)
-		for _, aci := range mapped {
-			if norm := normalizeSignalAddress(aci); norm != "" && !seen[strings.ToLower(norm)] {
-				seen[strings.ToLower(norm)] = true
-				aliases = append(aliases, norm)
+		if b.store != nil {
+			if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
+				for _, p := range pairs {
+					addEdge(p[0], p[1])
+				}
+			}
+		}
+		key := strings.ToLower(normAccount)
+		if peers := edges[key]; len(peers) == 1 {
+			var peerKey, peerVal string
+			for k, v := range peers {
+				peerKey, peerVal = k, v
+			}
+			if len(edges[peerKey]) == 1 {
+				addAlias(peerVal)
 			}
 		}
 	}
 	return aliases
 }
 
+// resolveContactOrPersistedAddressAtCapture resolves addr using the contact
+// cache or unambiguous 1:1 persisted signal_account_aliases without issuing
+// synchronous contact RPCs.
+func (b *Bridge) resolveContactOrPersistedAddressAtCapture(addr string) string {
+	norm := normalizeSignalAddress(addr)
+	if norm == "" {
+		return ""
+	}
+	aliases := b.accountAliases(norm)
+	for _, a := range aliases {
+		if strings.HasPrefix(a, "+") {
+			return a
+		}
+	}
+	if len(aliases) > 1 {
+		best := aliases[0]
+		for _, a := range aliases[1:] {
+			if strings.ToLower(a) < strings.ToLower(best) {
+				best = a
+			}
+		}
+		return best
+	}
+	return norm
+}
+
 // signalEditableTimestampForAliases validates a numeric timestamp or verifies
 // that a "<ts>:<40-lowercase-hex>" collision-fallback source ID belongs to
-// (conversationID, alias, ts) for one of the verified account aliases. It does
-// not strip "signal:" prefixes.
+// (conversationID, alias, ts) for one of the verified account aliases (checking
+// original, lowercase, and uppercase ACI spellings). It does not strip
+// "signal:" prefixes.
 func signalEditableTimestampForAliases(conversationID string, aliases []string, raw string) (int64, bool) {
 	if ts, ok := signalTimestampID(raw); ok {
 		return ts, true
@@ -4652,7 +4742,7 @@ func signalEditableTimestampForAliases(conversationID string, aliases []string, 
 		if norm == "" {
 			continue
 		}
-		if suffix == signalIncomingSourceID(conversationID, norm, ts, "") {
+		if v2keys.SignalCompositeHashMatchesSeed(conversationID, norm, ts, suffix) {
 			return ts, true
 		}
 	}
@@ -4679,11 +4769,12 @@ func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool
 	if sender == "" || account == "" {
 		return true
 	}
-	return addressesMatch(b.resolveContactAddress(sender), b.resolveContactAddress(account))
+	return addressesMatch(b.resolveContactAddress(sender), b.resolveContactAddress(account)) ||
+		b.ownsAddressForAccount(sender, account)
 }
 
 // OwnsAccountAddress reports whether addr matches the connected Signal account
-// or any of its cached aliases (e.g. ACI <-> E.164).
+// or any of its cached/persisted unambiguous aliases (e.g. ACI <-> E.164).
 func (b *Bridge) OwnsAccountAddress(addr string) bool {
 	if b == nil {
 		return false
@@ -4701,7 +4792,7 @@ func (b *Bridge) ownsAddressForAccount(addr, account string) bool {
 	if addr == "" || account == "" {
 		return false
 	}
-	resolved := firstNonEmpty(b.resolveContactAddressAtCapture(addr), normalizeSignalAddress(addr))
+	resolved := b.resolveContactOrPersistedAddressAtCapture(addr)
 	for _, alias := range b.accountAliases(account) {
 		if addressesMatch(addr, alias) || (resolved != "" && addressesMatch(resolved, alias)) {
 			return true
@@ -4711,8 +4802,8 @@ func (b *Bridge) ownsAddressForAccount(addr, account string) bool {
 }
 
 // signalMessageOwnedByAccountAtCapture checks account ownership using only
-// cached contact aliases (never issuing synchronous listContacts RPCs during
-// receive-batch candidate iteration).
+// cached contact aliases and persisted 1:1 aliases (never issuing synchronous
+// listContacts RPCs during receive-batch candidate iteration).
 func (b *Bridge) signalMessageOwnedByAccountAtCapture(m *db.Message, account string) bool {
 	if m == nil {
 		return false
@@ -4722,8 +4813,8 @@ func (b *Bridge) signalMessageOwnedByAccountAtCapture(m *db.Message, account str
 	if sender == "" || account == "" {
 		return true
 	}
-	resolvedSender := firstNonEmpty(b.resolveContactAddressAtCapture(sender), normalizeSignalAddress(sender))
-	resolvedAccount := firstNonEmpty(b.resolveContactAddressAtCapture(account), normalizeSignalAddress(account))
+	resolvedSender := b.resolveContactOrPersistedAddressAtCapture(sender)
+	resolvedAccount := b.resolveContactOrPersistedAddressAtCapture(account)
 	return addressesMatch(resolvedSender, resolvedAccount)
 }
 
@@ -4907,7 +4998,7 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		return ""
 	}
 	// The author's messages can be stored under a number or an account ID.
-	known := b.resolveContactAddressAtCapture(firstNonEmpty(quote.AuthorUUID, quote.Author))
+	known := b.resolveContactOrPersistedAddressAtCapture(firstNonEmpty(quote.AuthorUUID, quote.Author))
 	var authors, ids []string
 	mine := false
 	for _, author := range []string{quote.AuthorNumber, quote.AuthorUUID, quote.Author, known} {
@@ -4916,7 +5007,7 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		}
 		authors = append(authors, author)
 		ids = append(ids, "signal:"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
-		mine = mine || addressesMatch(author, account)
+		mine = mine || addressesMatch(author, account) || b.ownsAddressForAccount(author, account)
 	}
 	tsStr := strconv.FormatInt(quote.SentAtMS, 10)
 	if mine {
@@ -4950,9 +5041,7 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		ids = append(ids, "signal:"+tsStr)
 		expanded := append([]string{}, authors...)
 		for _, a := range authors {
-			if aliases, aErr := b.store.GetVerifiedSignalAliases(a); aErr == nil {
-				expanded = append(expanded, aliases...)
-			}
+			expanded = append(expanded, b.accountAliases(a)...)
 		}
 		seenFB := map[string]bool{}
 		for _, author := range expanded {

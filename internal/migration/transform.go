@@ -1638,20 +1638,7 @@ func deriveRemoteMessageID(message legacyMessage) string {
 }
 
 func signalCompositeHashMatchesSeed(conversationID, seed string, ts int64, suffix string) bool {
-	seed = strings.TrimSpace(seed)
-	if seed == "" {
-		return false
-	}
-	if v2keys.SignalIncomingSourceID(conversationID, seed, ts) == suffix {
-		return true
-	}
-	if isSignalACI(seed) {
-		if v2keys.SignalIncomingSourceID(conversationID, strings.ToLower(seed), ts) == suffix ||
-			v2keys.SignalIncomingSourceID(conversationID, strings.ToUpper(seed), ts) == suffix {
-			return true
-		}
-	}
-	return false
+	return v2keys.SignalCompositeHashMatchesSeed(conversationID, seed, ts, suffix)
 }
 
 func signalCompositeHashMatchesSenderOrAlias(conversationID, senderRaw string, ts int64, suffix string, verifiedAliases map[string][]string) bool {

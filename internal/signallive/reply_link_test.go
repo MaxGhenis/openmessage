@@ -1889,4 +1889,105 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if err != nil || !chg3 || rx3 != "" {
 		t.Fatalf("mixed-case ACI reaction remove = (%q, %v, %v); want empty", rx3, chg3, err)
 	}
+
+	// Cold contact cache: persisted unambiguous alias must resolve both exact
+	// self-edits and phone-only quotes of an ACI-sender outgoing message, and an
+	// exact-timestamp candidate with unresolved ownership must fail closed
+	// instead of speculatively editing a nearby phone-number message.
+	const coldACI = "55556666-7777-8888-9999-000011112222"
+	if err := b.store.RecordSignalAccountAlias(chainMe, coldACI); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	b.contactByACI = map[string]string{}
+	b.mu.Unlock()
+	const coldOff = int64(110_000)
+	const coldTS = chainStart + coldOff
+	coldOrigID := fmt.Sprintf("signal:%d", coldTS)
+	coldNearID := fmt.Sprintf("signal:%d", coldTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: coldOrigID, ConversationID: thread, SenderName: "Me", SenderNumber: coldACI,
+		Body: "cold ACI original", TimestampMS: coldTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", coldTS),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: coldNearID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "cold nearby phone", TimestampMS: coldTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", coldTS+2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: coldOff + 5_000, target: coldOff, body: "cold ACI edited", kind: "edit", mine: true}.receive(b)
+	if gotColdOrig, err := b.store.GetMessageByID(coldOrigID); err != nil || gotColdOrig == nil || gotColdOrig.Body != "cold ACI edited" {
+		t.Fatalf("cold-cache edit did not update exact ACI message: %+v, %v", gotColdOrig, err)
+	}
+	if gotColdNear, err := b.store.GetMessageByID(coldNearID); err != nil || gotColdNear == nil || gotColdNear.Body != "cold nearby phone" {
+		t.Fatalf("cold-cache edit overwrote nearby phone message: %+v, %v", gotColdNear, err)
+	}
+	chainStep{at: coldOff + 6_000, body: "cold-cache phone quote of ACI msg", quote: quoteOf(coldOff, chainMe)}.receive(b)
+	allCold, err := b.store.GetMessagesByConversation(thread, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotColdQuote *db.Message
+	for _, msg := range allCold {
+		if msg.Body == "cold-cache phone quote of ACI msg" {
+			gotColdQuote = msg
+			break
+		}
+	}
+	if gotColdQuote == nil || gotColdQuote.ReplyToID != coldOrigID {
+		t.Fatalf("cold-cache phone-only quote of ACI message = %+v, want ReplyToID=%q", gotColdQuote, coldOrigID)
+	}
+
+	// Unresolved exact candidate (no persisted alias, cold cache) must fail
+	// closed for edits rather than overwriting a nearby phone-number send.
+	const unknownACI = "66667777-8888-9999-0000-111122223333"
+	const unresOff = int64(120_000)
+	const unresTS = chainStart + unresOff
+	unresOrigID := fmt.Sprintf("signal:%d", unresTS)
+	unresNearID := fmt.Sprintf("signal:%d", unresTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: unresOrigID, ConversationID: thread, SenderName: "Other", SenderNumber: unknownACI,
+		Body: "unresolved ACI exact", TimestampMS: unresTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", unresTS),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: unresNearID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "unresolved nearby untouched", TimestampMS: unresTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", unresTS+2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: unresOff + 5_000, target: unresOff, body: "must not overwrite nearby", kind: "edit", mine: true}.receive(b)
+	if gotUnresNear, err := b.store.GetMessageByID(unresNearID); err != nil || gotUnresNear == nil || gotUnresNear.Body != "unresolved nearby untouched" {
+		t.Fatalf("edit with unresolved exact candidate overwrote nearby send: %+v, %v", gotUnresNear, err)
+	}
+
+	// Live composite-ID validation must accept both lowercase->uppercase and
+	// uppercase->lowercase ACI hash spellings while rejecting unrelated senders.
+	const caseLowerACI = "aabb1122-3344-5566-7788-9900aabbccdd"
+	caseUpperACI := strings.ToUpper(caseLowerACI)
+	const unrelatedACI = "ffeeddcc-bbaa-9988-7766-554433221100"
+	const caseTS = chainStart + 130_000
+	compFromUpper := fmt.Sprintf("%d:%s", caseTS, signalIncomingSourceID(thread, caseUpperACI, caseTS, ""))
+	compFromLower := fmt.Sprintf("%d:%s", caseTS, signalIncomingSourceID(thread, caseLowerACI, caseTS, ""))
+	if gotTS, ok := signalEditableTimestampForAliases(thread, []string{caseLowerACI}, compFromUpper); !ok || gotTS != caseTS {
+		t.Fatalf("lowercase alias vs uppercase-ACI composite = (%d, %v), want (%d, true)", gotTS, ok, caseTS)
+	}
+	if gotTS, ok := signalEditableTimestampForAliases(thread, []string{caseUpperACI}, compFromLower); !ok || gotTS != caseTS {
+		t.Fatalf("uppercase alias vs lowercase-ACI composite = (%d, %v), want (%d, true)", gotTS, ok, caseTS)
+	}
+	if gotTS, ok := signalEditableTimestampForAliases(thread, []string{unrelatedACI}, compFromUpper); ok {
+		t.Fatalf("unrelated alias accepted uppercase-ACI composite: (%d, true)", gotTS)
+	}
+	// Also verify bridge-level live edit validation accepts an uppercase-ACI
+	// composite fallback when only the lowercase persisted alias is known.
+	if gotTS, ok := b.signalEditableTimestampForAccount(thread, chainMe, fmt.Sprintf("%d:%s", caseTS, signalIncomingSourceID(thread, strings.ToUpper(coldACI), caseTS, ""))); !ok || gotTS != caseTS {
+		t.Fatalf("bridge.signalEditableTimestampForAccount(uppercase-ACI composite via cold persisted alias) = (%d, %v), want (%d, true)", gotTS, ok, caseTS)
+	}
 }

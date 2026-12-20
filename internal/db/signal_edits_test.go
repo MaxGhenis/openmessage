@@ -1331,6 +1331,149 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("guessed removal erased independent exact reaction on X: %+v, %v", gotIndepX, err)
 	}
 
+	// Exact reaction A on X, then guessed reaction B targeting missing T lands
+	// on X (replacing A). Removing B must restore A instead of leaving B visible;
+	// a mismatched removal (emoji C) must not retire T's redirect.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:restore-x-22910", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "restore X", TimestampMS: 22_910, SourcePlatform: "signal", SourceID: "restore-x-22910",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:restore-x-22910", 100, "signal:+1", 22_910, "+1", "+11", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+11"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:restore-x-22910", 200, "signal:+1", 22_955, "+1", "+11", "🔥", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+11"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Mismatched emoji removal must not retire T's redirect or alter X.
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_955, "+1", "+11", 250,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🎉" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || changed {
+		t.Fatalf("mismatched removal with surviving exact = (%v, %v, %v), want (true, false, nil)", handled, changed, err)
+	}
+	// Matching removal of 🔥 must retire T and restore 👍 on X.
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_955, "+1", "+11", 300,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🔥" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || !changed {
+		t.Fatalf("removing guessed 🔥 while exact 👍 exists = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if gotRestored, err := store.GetMessageByID("signal:restore-x-22910"); err != nil || gotRestored == nil ||
+		!strings.Contains(gotRestored.Reactions, "👍") || strings.Contains(gotRestored.Reactions, "🔥") {
+		t.Fatalf("after removing guessed 🔥, X reactions = %+v, %v; want restored 👍 without 🔥", gotRestored, err)
+	}
+
+	// Retired guessed redirect on X + exact reaction on X + Desktop replaces
+	// X's exact reaction with 🎉 -> Desktop reconciliation must NOT resurrect
+	// the retired guessed redirect, so a subsequent live exact removal of 🎉
+	// actually clears X's reaction.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:no-resurrect-22920", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "no resurrect X", TimestampMS: 22_920, SourcePlatform: "signal", SourceID: "no-resurrect-22920",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 1) Guessed reaction on missing 22999 lands on X and is retired.
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:no-resurrect-22920", 100, "signal:+1", 22_999, "+1", "+12", "😮", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"😮","count":1,"actors":["+12"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_999, "+1", "+12", 150,
+		func(string, string) (string, bool, bool, error) { return "", true, true, nil },
+	); err != nil || !handled || !changed {
+		t.Fatalf("retire guessed redirect = (%v, %v, %v)", handled, changed, err)
+	}
+	// 2) Exact reaction on X at 200, then Desktop replaces with 🎉 at 300.
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:no-resurrect-22920", 200, "signal:+1", 22_920, "+1", "+12", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+12"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:no-resurrect-22920", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "no resurrect X", TimestampMS: 22_920, SourcePlatform: "signal", SourceID: "no-resurrect-22920",
+	}, "+1", nil, true, "", "", "", "", `[{"emoji":"🎉","count":1,"actors":["+12"]}]`, 300, 0); err != nil {
+		t.Fatal(err)
+	}
+	// 3) Live exact removal of 🎉 at 400 must clear X cleanly (guessed 22999 stays retired).
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_920, "+1", "+12", 400,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🎉" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || !changed {
+		t.Fatalf("exact removal after Desktop replace with prior retired guess = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if gotCleared, err := store.GetMessageByID("signal:no-resurrect-22920"); err != nil || gotCleared == nil || gotCleared.Reactions != "" {
+		t.Fatalf("exact removal left resurrected reaction on X: %+v, %v", gotCleared, err)
+	}
+
+	// Desktop fresh insert completing a missing-edit placeholder with a newer
+	// Desktop emoji must persist desktopServerTS and reconcile transferred
+	// placeholder reaction targets so later live removal of the Desktop emoji succeeds.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:edit-ph-22930", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "edited placeholder body", TimestampMS: 22_930, Edited: true,
+		SourcePlatform: "signal", SourceID: "edit:22930",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:edit-ph-22930", 100, "signal:+1", 22_930, "+1", "+13", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+13"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:orig-from-ph-22930", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "original body", TimestampMS: 22_930, SourcePlatform: "signal", SourceID: "orig-from-ph-22930",
+	}, "+1", nil, true, "", "", "", "signal:edit-ph-22930", `[{"emoji":"🚀","count":1,"actors":["+13"]}]`, 250, 0); err != nil {
+		t.Fatal(err)
+	}
+	var phCompletedTS int64
+	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = 'signal:orig-from-ph-22930'`).Scan(&phCompletedTS); err != nil || phCompletedTS != 250 {
+		t.Fatalf("placeholder-completed message signal_reaction_server_ts = %d, %v; want 250", phCompletedTS, err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_930, "+1", "+13", 300,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🚀" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || !changed {
+		t.Fatalf("live removal of Desktop emoji after placeholder completion = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if gotPHDone, err := store.GetMessageByID("signal:orig-from-ph-22930"); err != nil || gotPHDone == nil || gotPHDone.Reactions != "" {
+		t.Fatalf("placeholder-completed reaction not cleared on live removal: %+v, %v", gotPHDone, err)
+	}
+
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns
 	// ErrSignalOutgoingOwnerConflict when another account concurrently claimed
 	// the target row so callers can retry without carrying over borrowed fields.

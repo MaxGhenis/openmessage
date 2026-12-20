@@ -1976,5 +1976,60 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if gotRepACI, err := store.GetMessageByID(repPrevACIID); err != nil || gotRepACI == nil || gotRepACI.ReplyToID != prevACILocalDeskID {
 			t.Fatalf("Desktop phone-only quote of historical ACI local = %+v, %v; want %q", gotRepACI, err, prevACILocalDeskID)
 		}
+
+		// Ambiguous Desktop phone mapping (two distinct ACIs mapping to the same
+		// phone number) must preserve explicit ACIs so a quote naming ACI A never
+		// links to ACI B's stored message and an outgoing import for ACI A never
+		// overwrites ACI B's stored outgoing message.
+		const sharedPhone = "+15550007777"
+		const aciA = "aaaa0001-1111-2222-3333-444455556666"
+		const aciB = "bbbb0002-1111-2222-3333-444455556666"
+		const tAmbigQuote = ts + 120_000
+		const tAmbigOut = ts + 125_000
+		storedACIBQuoteID, _ := signalDesktopMessageIDs(thread, aciB, tAmbigQuote, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: storedACIBQuoteID, ConversationID: thread, SenderNumber: aciB,
+			Body: "ACI B message", TimestampMS: tAmbigQuote, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: strings.TrimPrefix(storedACIBQuoteID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		storedACIBOutID, _ := signalDesktopMessageIDs(thread, aciB, tAmbigOut, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: storedACIBOutID, ConversationID: thread, SenderNumber: aciB,
+			Body: "ACI B outgoing must stay intact", TimestampMS: tAmbigOut, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: strings.TrimPrefix(storedACIBOutID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support12 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tAmbigOut + 2_000},
+				{ID: "acct-a", Type: "private", ProfileFullName: "Account A", E164: sharedPhone, ServiceID: aciA},
+				{ID: "acct-b", Type: "private", ProfileFullName: "Account B", E164: sharedPhone, ServiceID: aciB},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "quote-explicit-aci-a", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "quote naming ACI A only", SentAt: tAmbigQuote + 1_000, ReceivedAt: tAmbigQuote + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"authorAci":%q,"author":%q}`, tAmbigQuote, aciA, sharedPhone),
+				},
+				{
+					ID: "outgoing-aci-a-collision", ConversationID: "peer", Type: "outgoing",
+					Body: "ACI A outgoing must not overwrite ACI B", SentAt: tAmbigOut, ReceivedAt: tAmbigOut,
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support12, MyAddress: aciA, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ambiguous two-ACI ImportFromDB = %+v, %v", res, err)
+		}
+		repAmbigID, _ := signalDesktopMessageIDs(thread, taylor, tAmbigQuote+1_000, "", false)
+		if gotRepAmbig, err := store.GetMessageByID(repAmbigID); err != nil || gotRepAmbig == nil || gotRepAmbig.ReplyToID != "" {
+			t.Fatalf("quote naming ACI A linked to ACI B under ambiguous phone mapping: %+v, %v", gotRepAmbig, err)
+		}
+		if gotACIBOut, err := store.GetMessageByID(storedACIBOutID); err != nil || gotACIBOut == nil ||
+			gotACIBOut.Body != "ACI B outgoing must stay intact" || gotACIBOut.SenderNumber != aciB {
+			t.Fatalf("ACI A outgoing overwrote ACI B outgoing under ambiguous phone mapping: %+v, %v", gotACIBOut, err)
+		}
 	})
 }
