@@ -686,7 +686,10 @@ func (r *MessageRepository) InsertHistoricalMessage(
 				WHERE messages.account_id = ?
 				  AND messages.conversation_id = ?
 				  AND messages.remote_message_id = ?
-				  AND messages.legacy_send_status IS NOT (`+histMerged+`)
+				  AND (
+					messages.legacy_send_status IS NOT (`+histMerged+`)
+					OR (messages.legacy_send_status IS inc.incoming_status AND inc.incoming_ts > messages.legacy_send_status_at_ms)
+				  )
 			`, nowMS, *incomingStatus, evidenceTS, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
 				return false, fmt.Errorf("insert historical message %q: preserve legacy send status: %w", message.MessageID, err)
 			}
@@ -968,7 +971,7 @@ func (r *MessageRepository) upsertMessage(
 // never comes, the message shows them. Other platforms' frames overwrite the
 // message as before.
 func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
-	if message.Direction != MessageDirectionOutgoing || strings.TrimSpace(message.Body) != "" {
+	if message.Direction != MessageDirectionOutgoing || (strings.TrimSpace(message.Body) != "" && message.ReplyToRemoteID != nil) {
 		return nil
 	}
 	var (
@@ -994,7 +997,9 @@ func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
 	if err != nil {
 		return fmt.Errorf("read the caption of sent message %q: %w", message.RemoteMessageID, err)
 	}
-	message.Body = body
+	if strings.TrimSpace(message.Body) == "" && body != "" {
+		message.Body = body
+	}
 	if message.ReplyToRemoteID == nil && replyTo.Valid {
 		message.ReplyToRemoteID = &replyTo.String
 	}

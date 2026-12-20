@@ -2330,9 +2330,13 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 		return tx.Commit()
 	}
 
+	tentativeRemoteID, transportRequestID, localMessageID := readTentativeOutboxBindingTx(ctx, tx, outboxID, leaseToken)
+
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET state = 'not_dispatched',
+			result_remote_id = NULL,
+			heuristic_echo = 0,
 			error_class = ?,
 			error_code = ?,
 			error_detail = ?,
@@ -2361,7 +2365,45 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 	if err := r.requireLeaseMutationWithQueryer(ctx, tx, "mark called not dispatched", outboxID, result); err != nil {
 		return err
 	}
+	if err := r.restoreTentativeOutboxBindingTx(ctx, tx, outboxID, tentativeRemoteID, transportRequestID, localMessageID); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func readTentativeOutboxBindingTx(ctx context.Context, tx *sql.Tx, outboxID, leaseToken string) (sql.NullString, string, sql.NullString) {
+	var (
+		tentativeRemoteID  sql.NullString
+		transportRequestID string
+		localMessageID     sql.NullString
+	)
+	_ = tx.QueryRowContext(ctx, `
+		SELECT result_remote_id, transport_request_id, local_message_id
+		FROM outbox
+		WHERE outbox_id = ? AND state = 'dispatching' AND lease_token = ?
+	`, outboxID, leaseToken).Scan(&tentativeRemoteID, &transportRequestID, &localMessageID)
+	return tentativeRemoteID, transportRequestID, localMessageID
+}
+
+func (r *OutboxRepository) restoreTentativeOutboxBindingTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	outboxID string,
+	tentativeRemoteID sql.NullString,
+	transportRequestID string,
+	localMessageID sql.NullString,
+) error {
+	if !localMessageID.Valid || !tentativeRemoteID.Valid || tentativeRemoteID.String == "" || tentativeRemoteID.String == transportRequestID {
+		return nil
+	}
+	var acctID string
+	if err := tx.QueryRowContext(ctx, `SELECT account_id FROM outbox WHERE outbox_id = ?`, outboxID).Scan(&acctID); err != nil {
+		return nil
+	}
+	if err := r.repointLocalMessage(ctx, tx, acctID, localMessageID.String, tentativeRemoteID.String, transportRequestID); err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: restore local remote ID: %w", outboxID, err)
+	}
+	return nil
 }
 
 func (r *OutboxRepository) markNotDispatched(
@@ -2384,9 +2426,24 @@ func (r *OutboxRepository) markNotDispatched(
 		calledPredicate = "transport_called_at_ms IS NOT NULL"
 		operation = "mark called not dispatched"
 	}
-	result, err := r.store.db.ExecContext(ctx, `
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	var (
+		tentativeRemoteID  sql.NullString
+		transportRequestID string
+		localMessageID     sql.NullString
+	)
+	if called {
+		tentativeRemoteID, transportRequestID, localMessageID = readTentativeOutboxBindingTx(ctx, tx, outboxID, leaseToken)
+	}
+	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET state = 'not_dispatched',
+			result_remote_id = CASE WHEN ? THEN NULL ELSE result_remote_id END,
+			heuristic_echo = CASE WHEN ? THEN 0 ELSE heuristic_echo END,
 			error_class = ?,
 			error_code = ?,
 			error_detail = ?,
@@ -2401,6 +2458,8 @@ func (r *OutboxRepository) markNotDispatched(
 		  AND lease_token = ?
 		  AND `+calledPredicate+`
 	`,
+		called,
+		called,
 		nullableOutboxText(class),
 		nullableOutboxText(code),
 		nullableOutboxText(detail),
@@ -2412,7 +2471,15 @@ func (r *OutboxRepository) markNotDispatched(
 	if err != nil {
 		return fmt.Errorf("mark outbox item %q not dispatched: %w", outboxID, err)
 	}
-	return r.requireLeaseMutation(ctx, operation, outboxID, result)
+	if err := r.requireLeaseMutationWithQueryer(ctx, tx, operation, outboxID, result); err != nil {
+		return err
+	}
+	if called {
+		if err := r.restoreTentativeOutboxBindingTx(ctx, tx, outboxID, tentativeRemoteID, transportRequestID, localMessageID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ReleaseUnavailable returns an uncalled dispatch lease to queued state
@@ -2624,6 +2691,21 @@ func (r *OutboxRepository) MarkUncertain(
 	if err := r.requireLeaseMutation(ctx, "mark uncertain", outboxID, result); err != nil {
 		return err
 	}
+	if err := promoteDeliveredBoundOutbox(ctx, tx, outboxID, nowMS); err != nil {
+		return fmt.Errorf("mark outbox item %q uncertain: %w", outboxID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("mark outbox item %q uncertain: commit: %w", outboxID, err)
+	}
+	return nil
+}
+
+type outboxExecQueryer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func promoteDeliveredBoundOutbox(ctx context.Context, q outboxExecQueryer, outboxID string, nowMS int64) error {
 	var (
 		kind             OutboxKind
 		body             string
@@ -2632,26 +2714,30 @@ func (r *OutboxRepository) MarkUncertain(
 		legacySendStatus sql.NullString
 		statusAtMS       int64
 	)
-	err = tx.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT o.kind, COALESCE(m.body, ''), o.caption_remote_id, COALESCE(a.bridge_key, ''), m.legacy_send_status, m.legacy_send_status_at_ms
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		LEFT JOIN accounts AS a ON a.account_id = o.account_id
 		WHERE o.outbox_id = ?
+		  AND o.state = 'uncertain'
 		  AND o.result_remote_id IS NOT NULL
 		  AND o.result_remote_id <> ''
 		  AND o.result_remote_id <> o.transport_request_id
 	`, outboxID).Scan(&kind, &body, &captionRemoteID, &bridgeKey, &legacySendStatus, &statusAtMS)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("mark outbox item %q uncertain: check bound delivery evidence: %w", outboxID, err)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check bound delivery evidence: %w", err)
 	}
 	awaitsCaption := kind == OutboxKindMedia && captionText(body) != "" && !captionRemoteID.Valid && (bridgeKey == "google_messages" || bridgeKey == "google")
-	if err == nil && legacySendStatus.Valid && bridge.ClassifySendEvidence(legacySendStatus.String) == bridge.SendEvidenceDelivered && !awaitsCaption {
+	if legacySendStatus.Valid && bridge.ClassifySendEvidence(legacySendStatus.String) == bridge.SendEvidenceDelivered && !awaitsCaption {
 		confirmedAtMS := statusAtMS
 		if confirmedAtMS <= 0 {
 			confirmedAtMS = nowMS
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := q.ExecContext(ctx, `
 			UPDATE outbox
 			SET state = 'confirmed',
 				error_class = NULL,
@@ -2661,11 +2747,8 @@ func (r *OutboxRepository) MarkUncertain(
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ? AND state = 'uncertain'
 		`, confirmedAtMS, nowMS, outboxID); err != nil {
-			return fmt.Errorf("mark outbox item %q uncertain: promote delivered bind: %w", outboxID, err)
+			return fmt.Errorf("promote delivered bind: %w", err)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("mark outbox item %q uncertain: commit: %w", outboxID, err)
 	}
 	return nil
 }
@@ -3093,7 +3176,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE outbox
 					SET result_remote_id = ?,
-						heuristic_echo = ?,
+						heuristic_echo = MAX(heuristic_echo, ?),
 						updated_at_ms = MAX(updated_at_ms, ?)
 					WHERE outbox_id = ?
 					  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
@@ -3139,10 +3222,26 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		if confirmedAtMS <= 0 {
 			confirmedAtMS = nowMS
 		}
+		effectiveRemoteID := req.ResultRemoteID
+		if state == OutboxStoreFailed &&
+			persistedResultRemoteID.Valid &&
+			persistedResultRemoteID.String != "" &&
+			persistedResultRemoteID.String != req.TransportRequestID &&
+			req.ResultRemoteID == req.TransportRequestID {
+			effectiveRemoteID = persistedResultRemoteID.String
+		}
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET state = 'confirmed',
-				result_remote_id = ?,
+				result_remote_id = CASE
+					WHEN state = 'store_failed'
+					 AND result_remote_id IS NOT NULL
+					 AND result_remote_id <> ''
+					 AND result_remote_id <> transport_request_id
+					 AND ? = transport_request_id
+					THEN result_remote_id
+					ELSE ?
+				END,
 				heuristic_echo = MAX(heuristic_echo, ?),
 				error_class = NULL,
 				error_code = NULL,
@@ -3152,7 +3251,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state IN ('uncertain', 'store_failed')
-		`, req.ResultRemoteID, boolToInt(req.Heuristic), confirmedAtMS, nowMS, outboxID)
+		`, req.ResultRemoteID, req.ResultRemoteID, boolToInt(req.Heuristic), confirmedAtMS, nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
 		}
@@ -3161,15 +3260,15 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		}
 		if localMessageID.Valid &&
 			localRemoteMessageID.Valid &&
-			localRemoteMessageID.String != req.ResultRemoteID &&
-			req.ResultRemoteID != req.TransportRequestID {
+			localRemoteMessageID.String != effectiveRemoteID &&
+			effectiveRemoteID != req.TransportRequestID {
 			if err := r.repointLocalMessage(
 				ctx,
 				tx,
 				req.AccountID,
 				localMessageID.String,
 				localRemoteMessageID.String,
-				req.ResultRemoteID,
+				effectiveRemoteID,
 			); err != nil {
 				return "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
 			}
@@ -3194,7 +3293,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
-				heuristic_echo = ?,
+				heuristic_echo = MAX(heuristic_echo, ?),
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -3251,7 +3350,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
-				heuristic_echo = ?,
+				heuristic_echo = MAX(heuristic_echo, ?),
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state = 'dispatching'
@@ -3292,6 +3391,23 @@ func requireSingleReconcileMutation(result sql.Result, outboxID string) error {
 		)
 	}
 	return nil
+}
+
+type displacedEchoSnapshot struct {
+	MessageID            string  `json:"message_id"`
+	ConversationID       string  `json:"conversation_id"`
+	AccountID            string  `json:"account_id"`
+	RemoteMessageID      string  `json:"remote_message_id"`
+	SenderIdentityID     *string `json:"sender_identity_id,omitempty"`
+	Direction            string  `json:"direction"`
+	Body                 string  `json:"body"`
+	ReplyToRemoteID      *string `json:"reply_to_remote_id,omitempty"`
+	LegacySendStatus     *string `json:"legacy_send_status,omitempty"`
+	LegacySendStatusAtMS int64   `json:"legacy_send_status_at_ms"`
+	State                string  `json:"state"`
+	OccurredAtMS         int64   `json:"occurred_at_ms"`
+	CreatedAtMS          int64   `json:"created_at_ms"`
+	UpdatedAtMS          int64   `json:"updated_at_ms"`
 }
 
 func (r *OutboxRepository) repointLocalMessage(
@@ -3337,6 +3453,37 @@ func (r *OutboxRepository) repointLocalMessage(
 		return fmt.Errorf("repoint local message %q: read remote-ID collision: %w", localMessageID, err)
 	}
 	if err == nil && collisionMessageID != localMessageID {
+		var disp displacedEchoSnapshot
+		var (
+			senderID, replyTo, legacyStatus sql.NullString
+		)
+		if scanErr := tx.QueryRowContext(ctx, `
+			SELECT message_id, conversation_id, account_id, remote_message_id, sender_identity_id,
+			       direction, body, reply_to_remote_id, legacy_send_status, legacy_send_status_at_ms,
+			       state, occurred_at_ms, created_at_ms, updated_at_ms
+			FROM messages
+			WHERE message_id = ?
+		`, collisionMessageID).Scan(
+			&disp.MessageID, &disp.ConversationID, &disp.AccountID, &disp.RemoteMessageID, &senderID,
+			&disp.Direction, &disp.Body, &replyTo, &legacyStatus, &disp.LegacySendStatusAtMS,
+			&disp.State, &disp.OccurredAtMS, &disp.CreatedAtMS, &disp.UpdatedAtMS,
+		); scanErr == nil {
+			if senderID.Valid {
+				disp.SenderIdentityID = &senderID.String
+			}
+			if replyTo.Valid {
+				disp.ReplyToRemoteID = &replyTo.String
+			}
+			if legacyStatus.Valid {
+				disp.LegacySendStatus = &legacyStatus.String
+			}
+			if rawDisp, mErr := json.Marshal(disp); mErr == nil {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE outbox SET displaced_echo_json = ?
+					WHERE local_message_id = ? AND displaced_echo_json IS NULL
+				`, string(rawDisp), localMessageID)
+			}
+		}
 		if err := mergeDuplicateMessage(
 			ctx,
 			tx,
@@ -3375,6 +3522,28 @@ func (r *OutboxRepository) repointLocalMessage(
 			localMessageID,
 			mapConstraintError(err),
 		)
+	}
+	var displacedJSON sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT displaced_echo_json FROM outbox WHERE local_message_id = ? LIMIT 1
+	`, localMessageID).Scan(&displacedJSON); err == nil && displacedJSON.Valid && displacedJSON.String != "" {
+		var disp displacedEchoSnapshot
+		if json.Unmarshal([]byte(displacedJSON.String), &disp) == nil && disp.RemoteMessageID == transportRequestID && disp.RemoteMessageID != realID {
+			if _, insErr := tx.ExecContext(ctx, `
+				INSERT INTO messages (
+					message_id, conversation_id, account_id, remote_message_id, sender_identity_id,
+					direction, body, reply_to_remote_id, legacy_send_status, legacy_send_status_at_ms,
+					state, occurred_at_ms, created_at_ms, updated_at_ms
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT DO NOTHING
+			`,
+				disp.MessageID, disp.ConversationID, disp.AccountID, disp.RemoteMessageID, disp.SenderIdentityID,
+				disp.Direction, disp.Body, disp.ReplyToRemoteID, disp.LegacySendStatus, disp.LegacySendStatusAtMS,
+				disp.State, disp.OccurredAtMS, disp.CreatedAtMS, disp.UpdatedAtMS,
+			); insErr == nil {
+				_, _ = tx.ExecContext(ctx, `UPDATE outbox SET displaced_echo_json = NULL WHERE local_message_id = ?`, localMessageID)
+			}
+		}
 	}
 	return nil
 }
@@ -3752,6 +3921,11 @@ func recoverOutboxLease(
 	}
 	switch affected {
 	case 1:
+		if transportCalled {
+			if err := promoteDeliveredBoundOutbox(ctx, conn, id, nowMS); err != nil {
+				return fmt.Errorf("recover %s outbox lease %q: %w", phase, id, err)
+			}
+		}
 		return nil
 	case 0:
 		// The transaction holds the write lock and just read the row as an

@@ -663,3 +663,160 @@ func TestRound15EchoProvenanceDispatchAndReplay(t *testing.T) {
 		t.Fatalf("repointed.RemoteMessageID = %q, want perm-B", repointed.RemoteMessageID)
 	}
 }
+
+func TestRound16BindingsMigrationAndReplyPreservation(t *testing.T) {
+	ctx := context.Background()
+	store := openIdentityGraphTestStore(t)
+
+	now := int64(8000)
+	clock := func() time.Time { return time.UnixMilli(now) }
+	msgs, err := NewMessageRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	outbox, err := NewOutboxRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('acct', 'google_messages', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms) VALUES ('conv', 'acct', 'remote-conv', 'direct', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P0 #1: populated OUTGOING_SENDING frame without reply preserves durable reply_to_remote_id.
+	replyTarget := "parent-reply-16"
+	sendingStatus := "OUTGOING_SENDING"
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, reply_to_remote_id, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-pop-reply', 'conv', 'acct', 'perm-pop-reply', 'outgoing', 'populated text', ?, 'active', 8000, 8000, 8000)
+	`, replyTarget); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, state, attempt_count, scheduled_for_ms, lease_owner, lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-pop-reply', 'acct', 'conv', 'text', 'req-pop-reply', 'idem-pop-reply', 'hash-pr', 'send_text', 'msg-pop-reply', 'perm-pop-reply', 'dispatching', 1, 8000, 'w', 'l-pr', 60000, 8000, 8000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-pop-incoming",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "perm-pop-reply",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "populated text",
+		ReplyToRemoteID:  nil,
+		LegacySendStatus: &sendingStatus,
+		State:            MessageStateActive,
+		OccurredAtMS:     8000,
+		UpdatedAtMS:      8100,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(populated sending without reply): %v", err)
+	}
+	gotReply, err := msgs.GetMessage(ctx, "msg-pop-reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReply.ReplyToRemoteID == nil || *gotReply.ReplyToRemoteID != replyTarget {
+		t.Fatalf("gotReply.ReplyToRemoteID = %v, want %q preserved", gotReply.ReplyToRemoteID, replyTarget)
+	}
+
+	// 2. P0 #2: correcting a heuristic binding from displaced message A to B restores A.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, legacy_send_status, legacy_send_status_at_ms, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES
+			('msg-send-x', 'conv', 'acct', 'req-x', 'outgoing', 'same text', NULL, 0, 'active', 8000, 8000, 8000),
+			('msg-phone-A', 'conv', 'acct', 'perm-phone-A', 'outgoing', 'same text', 'OUTGOING_FAILED', 7900, 'active', 7900, 7900, 7900)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-x', 'acct', 'conv', 'text', 'req-x', 'idem-x', 'hash-x', 'send_text', 'msg-send-x', 'uncertain', 1, 8000, 8000, 8000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-x",
+		ResultRemoteID:     "perm-phone-A",
+		CorrelateOnly:      true,
+		Heuristic:          true,
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(bind A): %v", err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-x",
+		ResultRemoteID:     "perm-B-16",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(confirm B): %v", err)
+	}
+	restoredA, err := msgs.GetMessage(ctx, "msg-phone-A")
+	if err != nil {
+		t.Fatalf("GetMessage(msg-phone-A) after correction: %v", err)
+	}
+	if restoredA.RemoteMessageID != "perm-phone-A" || restoredA.LegacySendStatus == nil || *restoredA.LegacySendStatus != "OUTGOING_FAILED" {
+		t.Fatalf("restoredA = (%q, %v), want (perm-phone-A, OUTGOING_FAILED)", restoredA.RemoteMessageID, restoredA.LegacySendStatus)
+	}
+
+	// 3. P1 #4: MarkCalledNotDispatched clears tentative result_remote_id and restores local remote_message_id.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-nd-1', 'conv', 'acct', 'perm-nd-bad', 'outgoing', 'nd', 'active', 8000, 8000, 8000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, heuristic_echo, state, attempt_count, scheduled_for_ms, lease_owner, lease_token, lease_expires_at_ms, transport_called_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-nd-1', 'acct', 'conv', 'text', 'req-nd-1', 'idem-nd-1', 'hash-nd', 'send_text', 'msg-nd-1', 'perm-nd-bad', 1, 'dispatching', 1, 8000, 'w', 'l-nd', 60000, 8000, 8000, 8000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.MarkCalledNotDispatched(ctx, "ob-nd-1", "l-nd", "lookup", "not_dispatched", "lookup failed", time.UnixMilli(9000)); err != nil {
+		t.Fatalf("MarkCalledNotDispatched: %v", err)
+	}
+	var ndRes *string
+	var ndHeur int
+	if err := store.db.QueryRowContext(ctx, `SELECT result_remote_id, heuristic_echo FROM outbox WHERE outbox_id = 'ob-nd-1'`).Scan(&ndRes, &ndHeur); err != nil {
+		t.Fatal(err)
+	}
+	ndMsg, err := msgs.GetMessage(ctx, "msg-nd-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ndRes != nil || ndHeur != 0 || ndMsg.RemoteMessageID != "req-nd-1" {
+		t.Fatalf("after MarkCalledNotDispatched: res=%v heur=%d remote=%q, want (nil, 0, req-nd-1)", ndRes, ndHeur, ndMsg.RemoteMessageID)
+	}
+
+	// 4. P2 #6: stale store_failed repair (ResultRemoteID == TransportRequestID) preserves permanent P.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-stale-sf', 'conv', 'acct', 'perm-P-16', 'outgoing', 'hi', 'active', 8000, 8000, 8000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-stale-sf', 'acct', 'conv', 'text', 'req-stale-sf', 'idem-stale-sf', 'hash-ssf', 'send_text', 'msg-stale-sf', 'perm-P-16', 'store_failed', 1, 8000, 8000, 8000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-stale-sf",
+		ResultRemoteID:     "req-stale-sf",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(stale repair): %v", err)
+	}
+	var staleRes string
+	if err := store.db.QueryRowContext(ctx, `SELECT result_remote_id FROM outbox WHERE outbox_id = 'ob-stale-sf'`).Scan(&staleRes); err != nil {
+		t.Fatal(err)
+	}
+	if staleRes != "perm-P-16" {
+		t.Fatalf("stale repair overwrote permanent ID: got %q, want perm-P-16", staleRes)
+	}
+}

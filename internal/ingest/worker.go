@@ -795,6 +795,28 @@ func (w *Worker) applyEvents(
 				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
 					return false, err
 				}
+				if projection.Message.Direction == sqlite.MessageDirectionOutgoing &&
+					bridge.ClassifySendEvidence(event.Message.Status) == bridge.SendEvidenceDelivered {
+					if observer, ok := w.echoes.(interface {
+						ConfirmBoundUncertainEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
+					}); ok && strings.TrimSpace(projection.Message.RemoteMessageID) != "" {
+						if _, err := observer.ConfirmBoundUncertainEcho(ctx, messaging.UncorrelatedEcho{
+							AccountID:            accountID,
+							RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.Message.RemoteConversationID),
+							RemoteMessageID:      strings.TrimSpace(projection.Message.RemoteMessageID),
+							SeenAt:               w.echoSeenAt(record.ReceivedAt),
+							OccurredAt:           event.Message.OccurredAt,
+							Status:               event.Message.Status,
+						}); err != nil {
+							w.counters.account(accountID).echoErrors.Add(1)
+							w.logger.Warn().
+								Str("account_id", accountID).
+								Str("remote_message_id", strings.TrimSpace(projection.Message.RemoteMessageID)).
+								Err(err).
+								Msg("ingest: post-projection bound uncertain confirm failed")
+						}
+					}
+				}
 				projected = true
 				w.counters.account(accountID).projected.Add(1)
 			} else {
