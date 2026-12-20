@@ -284,6 +284,22 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	if strings.TrimSpace(m.SourcePlatform) == "" {
 		m.SourcePlatform = "sms"
 	}
+	replyToID := m.ReplyToID
+	if m.SourcePlatform == "signal" {
+		if trimmed := strings.TrimSpace(replyToID); trimmed != "" {
+			if trimmed == strings.TrimSpace(m.MessageID) || strings.HasPrefix(trimmed, "signal:missing-edit:") {
+				replyToID = ""
+			} else {
+				var targetSourceID, targetConvoID string
+				err := tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, trimmed).Scan(&targetSourceID, &targetConvoID)
+				if err == nil && (strings.HasPrefix(strings.TrimSpace(targetSourceID), "received:") || targetConvoID != m.ConversationID) {
+					replyToID = ""
+				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+		}
+	}
 	// On conflict we must NOT blindly overwrite content columns with the
 	// incoming row: the live bridges re-deliver the same message_id for
 	// status-only updates (delivery/read receipts), where media_id /
@@ -315,7 +331,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
 			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
 			thumbnail_media_id=CASE WHEN excluded.thumbnail_media_id != '' THEN excluded.thumbnail_media_id ELSE messages.thumbnail_media_id END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited, m.ThumbnailMediaID)
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, replyToID, m.SourcePlatform, m.SourceID, m.Edited, m.ThumbnailMediaID)
 	return err
 }
 

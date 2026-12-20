@@ -98,6 +98,7 @@ func (s *Store) SetSignalReplyToIfUnresolved(messageID, replyToID string) (bool,
 				OR NOT EXISTS (
 					SELECT 1 FROM messages AS cur
 					WHERE cur.message_id = messages.reply_to_id
+						AND cur.message_id != messages.message_id
 						AND cur.source_platform = 'signal'
 						AND cur.conversation_id = messages.conversation_id
 						AND trim(cur.source_id) NOT LIKE 'received:%'

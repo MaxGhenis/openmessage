@@ -270,6 +270,42 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if err != nil || got == nil || got.ReplyToID != "signal:target" {
 		t.Fatalf("dangling after repair = %+v, %v", got, err)
 	}
+
+	// Pre-existing stored self-link must also be repaired when a valid target exists.
+	if _, err := store.db.Exec(`UPDATE messages SET reply_to_id = message_id WHERE message_id = 'signal:dangling'`); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.SetSignalReplyToIfUnresolved("signal:dangling", "signal:target"); err != nil || !changed {
+		t.Fatalf("repair self-link = (%v, %v), want (true, nil)", changed, err)
+	}
+	got, err = store.GetMessageByID("signal:dangling")
+	if err != nil || got == nil || got.ReplyToID != "signal:target" {
+		t.Fatalf("self-link after repair = %+v, %v", got, err)
+	}
+
+	// Live UpsertMessage must atomically strip a ReplyToID pointing to a
+	// received: row (e.g. reclassified concurrently), a missing-edit row, or itself.
+	for _, tc := range []struct {
+		id, replyTo string
+	}{
+		{"signal:live-rec-target", "signal:rec"},
+		{"signal:live-self", "signal:live-self"},
+		{"signal:live-missing-edit", "signal:missing-edit:xyz"},
+	} {
+		if err := store.UpsertMessage(&Message{
+			MessageID: tc.id, ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "live", TimestampMS: 3_000, ReplyToID: tc.replyTo, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.GetMessageByID(tc.id)
+		if err != nil || saved == nil {
+			t.Fatalf("%s = %+v, %v", tc.id, saved, err)
+		}
+		if saved.ReplyToID != "" {
+			t.Fatalf("UpsertMessage(%s) persisted invalid ReplyToID = %q, want empty", tc.id, saved.ReplyToID)
+		}
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup

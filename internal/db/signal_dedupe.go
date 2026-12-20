@@ -67,6 +67,7 @@ func (s *Store) dedupeSignalMessages() error {
 		FROM (` + signalDuplicateRanks + `) AS copy
 		WHERE copy.rn > 1
 			AND messages.conversation_id = copy.conversation_id
+			AND messages.message_id != copy.kept_id
 			AND messages.reply_to_id = copy.message_id
 			AND copy.message_id NOT LIKE 'signal:missing-edit:%'
 			AND copy.kept_id NOT LIKE 'signal:missing-edit:%'

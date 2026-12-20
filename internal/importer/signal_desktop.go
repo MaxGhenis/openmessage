@@ -273,6 +273,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 
 	textBefore := map[string]string{}  // existing message ID -> its text before this import
 	replyBefore := map[string]string{} // existing message ID -> its reply_to_id before this import
+	insertedIDs := map[string]bool{}   // message IDs newly inserted during this import batch
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -298,6 +299,17 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				msg.SourceID = canon.SourceID
 			}
 		}
+		// Outgoing Desktop IDs hash (conversationID, "me", timestamp) without the
+		// account, so a previous Signal account's outgoing row can occupy the same
+		// ID. Do not overwrite its sender or merge into it.
+		if existing != nil && existing.IsFromMe && msg.IsFromMe {
+			existingSender := strings.TrimSpace(existing.SenderNumber)
+			msgSender := strings.TrimSpace(msg.SenderNumber)
+			if existingSender != "" && msgSender != "" && !strings.EqualFold(existingSender, msgSender) {
+				result.MessagesDuplicate++
+				continue
+			}
+		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {
@@ -313,15 +325,18 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
+			insertedIDs[msg.MessageID] = true
 		} else {
 			result.MessagesDuplicate++
 			desktopReactions := msg.Reactions
 			msg.Reactions = ""
-			if _, seen := textBefore[msg.MessageID]; !seen {
-				textBefore[msg.MessageID] = existing.Body
-			}
-			if _, seen := replyBefore[msg.MessageID]; !seen {
-				replyBefore[msg.MessageID] = existing.ReplyToID
+			if !insertedIDs[msg.MessageID] {
+				if _, seen := textBefore[msg.MessageID]; !seen {
+					textBefore[msg.MessageID] = existing.Body
+				}
+				if _, seen := replyBefore[msg.MessageID]; !seen {
+					replyBefore[msg.MessageID] = existing.ReplyToID
+				}
 			}
 			if err := store.UpsertArchivedMessage(msg); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
@@ -337,8 +352,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s clear received replies: %v", row.ID, err))
 			} else {
 				for _, id := range clearedIDs {
-					if _, seen := replyBefore[id]; !seen {
-						replyBefore[id] = msg.MessageID
+					if !insertedIDs[id] {
+						if _, seen := replyBefore[id]; !seen {
+							replyBefore[id] = msg.MessageID
+						}
 					}
 				}
 			}
@@ -368,15 +385,22 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	}
 
 	// A message counts as updated once, and only if its text or reply link
-	// ended up different. Two Desktop rows can share one message, and counting
-	// each write would report the same back-and-forth on every rescan.
+	// ended up different on a message that already existed before this batch.
+	// Two Desktop rows can share one message, and counting each write would
+	// report the same back-and-forth on every rescan.
 	updatedIDs := map[string]bool{}
 	for messageID, before := range textBefore {
+		if insertedIDs[messageID] {
+			continue
+		}
 		if after, _ := store.GetMessageByID(messageID); after != nil && after.Body != before {
 			updatedIDs[messageID] = true
 		}
 	}
 	for messageID, before := range replyBefore {
+		if insertedIDs[messageID] {
+			continue
+		}
 		if after, _ := store.GetMessageByID(messageID); after != nil && after.ReplyToID != before {
 			updatedIDs[messageID] = true
 		}

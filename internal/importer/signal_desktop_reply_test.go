@@ -109,63 +109,93 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 		sent    = int64(1700000000000)
 		replied = sent + 120_000
 	)
-	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-
 	// Outgoing Desktop ID hashes (conversationID, "me", sent), omitting the account.
 	outgoingID, sourceID := signalDesktopMessageIDs(thread, oldMe, sent, "", true)
-	if err := store.UpsertArchivedMessage(&db.Message{
-		MessageID:      outgoingID,
-		ConversationID: thread,
-		Body:           "previous account message",
-		TimestampMS:    sent,
-		SenderNumber:   oldMe,
-		IsFromMe:       true,
-		SourcePlatform: "signal",
-		SourceID:       sourceID,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name               string
+		previousEdited     bool
+		includeNewOutgoing bool
+	}{
+		{"reply only against previous account outgoing row", false, false},
+		{"current account outgoing + reply against previous account edited row", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { store.Close() })
 
-	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
-		Conversations: []signalDesktopConversationRow{
-			{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
-			{ID: "self", Type: "private", E164: me, ServiceID: myACI},
-		},
-		Messages: []signalDesktopMessageRow{
-			{
-				ID:             "reply",
-				ConversationID: "peer",
-				Type:           "incoming",
-				Body:           "reply",
-				SentAt:         replied,
-				Source:         taylor,
-				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
-			},
-		},
-	})
-	result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
-	if err != nil || len(result.Errors) != 0 {
-		t.Fatalf("ImportFromDB = %+v, %v", result, err)
-	}
+			if err := store.UpsertArchivedMessage(&db.Message{
+				MessageID:      outgoingID,
+				ConversationID: thread,
+				Body:           "previous account message",
+				TimestampMS:    sent,
+				SenderNumber:   oldMe,
+				IsFromMe:       true,
+				Edited:         tc.previousEdited,
+				SourcePlatform: "signal",
+				SourceID:       sourceID,
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	messages, err := store.GetMessagesByConversation(thread, 10)
-	if err != nil {
-		t.Fatal(err)
+			rows := []signalDesktopMessageRow{
+				{
+					ID:             "reply",
+					ConversationID: "peer",
+					Type:           "incoming",
+					Body:           "reply",
+					SentAt:         replied,
+					Source:         taylor,
+					QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+				},
+			}
+			if tc.includeNewOutgoing {
+				rows = append([]signalDesktopMessageRow{{
+					ID:             "new-outgoing",
+					ConversationID: "peer",
+					Type:           "outgoing",
+					Body:           "current account message",
+					SentAt:         sent,
+				}}, rows...)
+			}
+			supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+				Conversations: []signalDesktopConversationRow{
+					{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+					{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+				},
+				Messages: rows,
+			})
+			result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+			if err != nil || len(result.Errors) != 0 {
+				t.Fatalf("ImportFromDB = %+v, %v", result, err)
+			}
+
+			prev, err := store.GetMessageByID(outgoingID)
+			if err != nil || prev == nil {
+				t.Fatalf("previous account row = %+v, %v", prev, err)
+			}
+			if prev.SenderNumber != oldMe || prev.Body != "previous account message" {
+				t.Fatalf("previous account row was overwritten: %+v", prev)
+			}
+
+			messages, err := store.GetMessagesByConversation(thread, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, message := range messages {
+				if message.Body != "reply" {
+					continue
+				}
+				if message.ReplyToID != "" {
+					t.Fatalf("reply linked to %q (previous account ID %q), want empty ReplyToID", message.ReplyToID, outgoingID)
+				}
+				return
+			}
+			t.Fatal("the reply isn't stored")
+		})
 	}
-	for _, message := range messages {
-		if message.Body != "reply" {
-			continue
-		}
-		if message.ReplyToID != "" {
-			t.Fatalf("reply linked to %q (previous account ID %q), want empty ReplyToID", message.ReplyToID, outgoingID)
-		}
-		return
-	}
-	t.Fatal("the reply isn't stored")
 }
 
 // An outgoing Signal Desktop row without a sent timestamp falls back to its
@@ -485,26 +515,6 @@ func TestSignalDesktopIncrementalThenFullClearsLegacyReceivedReplyLink(t *testin
 		when    = int64(1700000060000)
 		replied = when + 60_000
 	)
-	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-
-	legacyID, legacySourceID := signalDesktopMessageIDs(thread, me, when, "", true)
-	if err := store.UpsertArchivedMessage(&db.Message{
-		MessageID:      legacyID,
-		ConversationID: thread,
-		Body:           "legacy unmarked outgoing",
-		TimestampMS:    when,
-		SenderNumber:   me,
-		IsFromMe:       true,
-		SourcePlatform: "signal",
-		SourceID:       legacySourceID,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	replyRow := signalDesktopMessageRow{
 		ID:             "reply",
 		ConversationID: "peer",
@@ -527,56 +537,137 @@ func TestSignalDesktopIncrementalThenFullClearsLegacyReceivedReplyLink(t *testin
 		{ID: "self", Type: "private", E164: me, ServiceID: myACI},
 	}
 
-	// Step 1: incremental import includes only the reply (not the older legacy row).
-	incDir := stubSignalDesktopExport(t, signalDesktopExport{
-		Conversations: convos,
-		Messages:      []signalDesktopMessageRow{replyRow},
-	})
-	if res, err := (&SignalDesktop{SupportDir: incDir, MyAddress: me, SinceMS: when + 1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
-		t.Fatalf("incremental ImportFromDB = %+v, %v", res, err)
-	}
+	// Cover all three full-scan shapes so ClearSignalRepliesTo accounting is
+	// exercised directly (target-first and reply-absent cannot rely on replyRow
+	// pre-populating replyBefore).
+	for _, tc := range []struct {
+		name     string
+		fullRows []signalDesktopMessageRow
+	}{
+		{"reply before received-only target", []signalDesktopMessageRow{replyRow, receivedRow}},
+		{"received-only target before reply", []signalDesktopMessageRow{receivedRow, replyRow}},
+		{"reply absent from full export", []signalDesktopMessageRow{receivedRow}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { store.Close() })
 
-	// Step 2: full import exports both rows; legacy row gets "received:" and stale
-	// link on the reply must be cleared, counting as a message update.
-	fullDir := stubSignalDesktopExport(t, signalDesktopExport{
-		Conversations: convos,
-		Messages:      []signalDesktopMessageRow{replyRow, receivedRow},
-	})
-	fullRes, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
-	if err != nil || len(fullRes.Errors) != 0 {
-		t.Fatalf("full ImportFromDB = %+v, %v", fullRes, err)
-	}
-	if fullRes.MessagesUpdated != 1 {
-		t.Fatalf("full ImportFromDB MessagesUpdated = %d, want 1 for cleared reply link", fullRes.MessagesUpdated)
-	}
+			legacyID, legacySourceID := signalDesktopMessageIDs(thread, me, when, "", true)
+			if err := store.UpsertArchivedMessage(&db.Message{
+				MessageID:      legacyID,
+				ConversationID: thread,
+				Body:           "legacy unmarked outgoing",
+				TimestampMS:    when,
+				SenderNumber:   me,
+				IsFromMe:       true,
+				SourcePlatform: "signal",
+				SourceID:       legacySourceID,
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	// Step 3: a second unchanged full import must report 0 updates.
-	repeatRes, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
-	if err != nil || len(repeatRes.Errors) != 0 {
-		t.Fatalf("repeat ImportFromDB = %+v, %v", repeatRes, err)
-	}
-	if repeatRes.MessagesUpdated != 0 {
-		t.Fatalf("repeat unchanged ImportFromDB MessagesUpdated = %d, want 0", repeatRes.MessagesUpdated)
-	}
+			// Step 1: incremental import includes only the reply (not the older legacy row).
+			incDir := stubSignalDesktopExport(t, signalDesktopExport{
+				Conversations: convos,
+				Messages:      []signalDesktopMessageRow{replyRow},
+			})
+			if res, err := (&SignalDesktop{SupportDir: incDir, MyAddress: me, SinceMS: when + 1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+				t.Fatalf("incremental ImportFromDB = %+v, %v", res, err)
+			}
 
-	rec, err := store.GetMessageByID(legacyID)
-	if err != nil || rec == nil || !strings.HasPrefix(rec.SourceID, "received:") {
-		t.Fatalf("legacy row after full import = %+v, %v; want received: SourceID", rec, err)
+			// Step 2: full import marks legacy row "received:" and clears stale link.
+			fullDir := stubSignalDesktopExport(t, signalDesktopExport{
+				Conversations: convos,
+				Messages:      tc.fullRows,
+			})
+			fullRes, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+			if err != nil || len(fullRes.Errors) != 0 {
+				t.Fatalf("full ImportFromDB = %+v, %v", fullRes, err)
+			}
+			if fullRes.MessagesUpdated != 1 {
+				t.Fatalf("full ImportFromDB MessagesUpdated = %d, want 1 for cleared reply link", fullRes.MessagesUpdated)
+			}
+
+			// Step 3: a second unchanged full import must report 0 updates.
+			repeatRes, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+			if err != nil || len(repeatRes.Errors) != 0 {
+				t.Fatalf("repeat ImportFromDB = %+v, %v", repeatRes, err)
+			}
+			if repeatRes.MessagesUpdated != 0 {
+				t.Fatalf("repeat unchanged ImportFromDB MessagesUpdated = %d, want 0", repeatRes.MessagesUpdated)
+			}
+
+			rec, err := store.GetMessageByID(legacyID)
+			if err != nil || rec == nil || !strings.HasPrefix(rec.SourceID, "received:") {
+				t.Fatalf("legacy row after full import = %+v, %v; want received: SourceID", rec, err)
+			}
+			messages, err := store.GetMessagesByConversation(thread, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range messages {
+				if m.Body != "reply" {
+					continue
+				}
+				if m.ReplyToID != "" {
+					t.Fatalf("reply kept stale ReplyToID = %q after full rescan, want empty", m.ReplyToID)
+				}
+				return
+			}
+			t.Fatal("reply not stored")
+		})
 	}
-	messages, err := store.GetMessagesByConversation(thread, 10)
+}
+
+// Two rows in the same fresh Desktop batch sharing a new reply's message ID
+// must not cause that newly imported reply to be double-counted as updated.
+func TestSignalDesktopNewBatchDuplicateReplyDoesNotCountAsUpdated(t *testing.T) {
+	const (
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		sent    = int64(1700000000000)
+		replied = sent + 60_000
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range messages {
-		if m.Body != "reply" {
-			continue
+	t.Cleanup(func() { store.Close() })
+
+	replyCopy := func(id string) signalDesktopMessageRow {
+		return signalDesktopMessageRow{
+			ID:             id,
+			ConversationID: "peer",
+			Type:           "incoming",
+			Body:           "reply",
+			SentAt:         replied,
+			Source:         taylor,
+			QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
 		}
-		if m.ReplyToID != "" {
-			t.Fatalf("reply kept stale ReplyToID = %q after full rescan, want empty", m.ReplyToID)
-		}
-		return
 	}
-	t.Fatal("reply not stored")
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+			{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+		},
+		Messages: []signalDesktopMessageRow{
+			{ID: "mine", ConversationID: "peer", Type: "outgoing", Body: "mine", SentAt: sent},
+			replyCopy("reply-1"),
+			replyCopy("reply-2"),
+		},
+	})
+	res, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(res.Errors) != 0 {
+		t.Fatalf("ImportFromDB = %+v, %v", res, err)
+	}
+	if res.MessagesImported != 2 || res.MessagesUpdated != 0 {
+		t.Fatalf("ImportFromDB = (imported=%d, updated=%d), want (2, 0)", res.MessagesImported, res.MessagesUpdated)
+	}
 }
 
 // A rescan replaces a dangling speculative reply_to_id hash once the quoted

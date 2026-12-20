@@ -161,6 +161,16 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			wantRedirect: "signal:1700000004000",
 			wantSurvive:  []string{"signal:1700000004000"},
 		},
+		{
+			name: "surviving row pointing to its discarded duplicate clears link instead of self-linking",
+			rows: []Message{
+				{MessageID: "signal:local:same", SourceID: "local:same", Body: "short", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:1700000004000", Body: "longer same send", TimestampMS: t2, IsFromMe: true, ReplyToID: "signal:local:same"},
+			},
+			replyTarget:  "signal:local:same",
+			wantRedirect: "signal:1700000004000",
+			wantSurvive:  []string{"signal:1700000004000"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "messages.db")
@@ -204,8 +214,12 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 				t.Fatalf("reply.ReplyToID = %q, want %q", reply.ReplyToID, tc.wantRedirect)
 			}
 			for _, id := range tc.wantSurvive {
-				if got, err := store.GetMessageByID(id); err != nil || got == nil {
+				got, err := store.GetMessageByID(id)
+				if err != nil || got == nil {
 					t.Fatalf("expected %s to survive startup dedupe: got=%+v, err=%v", id, got, err)
+				}
+				if got.ReplyToID == got.MessageID {
+					t.Fatalf("surviving row %s self-linked after dedupe: ReplyToID=%q", id, got.ReplyToID)
 				}
 			}
 		})
