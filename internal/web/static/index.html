@@ -7411,6 +7411,8 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptTemporaryPause = false;
   let readReceiptToggleInFlight = false;
   let readReceiptInFlightConfirmedByServer = false;
+  let readReceiptInFlightConfirmedDurablePause = false;
+  let readReceiptMutationCompletedSeq = 0;
   let readReceiptToggleEpoch = 0;
   let readReceiptUserIntentSeq = 0;
   let readReceiptExplicitIntentSeq = 0;
@@ -11272,11 +11274,15 @@ html[data-theme="light"] .theme-icon-moon {
       if (confirmedOwnOp || supersededOwnOp) {
         if (confirmedOwnOp) {
           readReceiptPendingPauseSeq = 0;
+          if (!nextGlobalDefault && !isTemporaryPause && readReceiptInFlightTarget === false) {
+            readReceiptInFlightConfirmedDurablePause = true;
+          }
         }
         if (queuedReadReceiptIntent !== null || supersededOwnOp) {
           readReceiptToggleEpoch += 1;
           readReceiptToggleInFlight = false;
           readReceiptInFlightConfirmedByServer = false;
+          readReceiptInFlightConfirmedDurablePause = false;
           readReceiptInFlightTarget = null;
           readReceiptInFlightOriginInst = '';
           readReceiptInFlightOriginRev = 0;
@@ -11296,6 +11302,12 @@ html[data-theme="light"] .theme-icon-moon {
       || dispatchQueuedAfterRelease === false;
     const hasPendingPause = readReceiptPendingPauseSeq > 0
       && readReceiptPendingPauseSeq === readReceiptUserIntentSeq;
+    const latestExplicitEnableSatisfied = (instanceChanged || allowLegacyRestart)
+      && readReceiptExplicitIntentSeq > 0
+      && readReceiptLatestExplicitTarget === true
+      && !hasQueuedPause
+      && nextGlobalDefault === true
+      && !isTemporaryPause;
     if (hasQueuedPause || preserveLocalPause || hasPendingPause) {
       readReceiptsPausedInTab = true;
       if (preserveLocalPause) {
@@ -11309,10 +11321,13 @@ html[data-theme="light"] .theme-icon-moon {
         readReceiptsPausedInTab = false;
         readReceiptsFailedPauseInTab = false;
       }
+    } else if (latestExplicitEnableSatisfied) {
+      readReceiptsPausedInTab = false;
+      readReceiptsFailedPauseInTab = false;
     } else if (instanceChanged || allowLegacyRestart) {
-      if (!readReceiptsFailedPauseInTab && rev > 1) {
-        readReceiptsPausedInTab = false;
-        readReceiptsFailedPauseInTab = false;
+      if (readReceiptTemporaryPause && !readReceiptsFailedPauseInTab) {
+        readReceiptsPausedInTab = true;
+        readReceiptsFailedPauseInTab = true;
       }
     } else if (rev > prevRev && prevLoaded) {
       readReceiptsPausedInTab = false;
@@ -11461,6 +11476,9 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     };
+    const isSupersededByExplicitEnable = () => !nextEnabled
+      && readReceiptExplicitIntentSeq > opExplicitIntentSeq
+      && readReceiptLatestExplicitTarget === true;
     try {
       const res = await postReadReceiptSettings({
         read_receipts: {
@@ -11484,7 +11502,9 @@ html[data-theme="light"] .theme-icon-moon {
         readReceiptPendingPauseSeq = 0;
       }
       if (staleInstanceOrStream) {
-        reconcileStalePauseResponse();
+        if (!(!nextEnabled && readReceiptsPausedInTab && !isSupersededByExplicitEnable() && queuedReadReceiptIntent === null)) {
+          reconcileStalePauseResponse();
+        }
         return;
       }
       if (nextEnabled && snap.global_default !== true) {
@@ -11509,6 +11529,12 @@ html[data-theme="light"] .theme-icon-moon {
       if (hasNewerUserIntent()) {
         return;
       }
+      if (!nextEnabled && readReceiptInFlightMutationId === opMutationId && readReceiptInFlightConfirmedDurablePause) {
+        if (queuedReadReceiptIntent === null) {
+          showThreadFeedback('Read receipts paused.', 'request', 'info');
+        }
+        return;
+      }
       const rawRespSnap = err && err.payload && err.payload.read_receipts;
       const rawRespInst = rawRespSnap && typeof rawRespSnap.instance_id === 'string' ? rawRespSnap.instance_id : '';
       const discardRespSnap = Boolean(rawRespSnap && isStaleSnapshotInstance(rawRespInst));
@@ -11517,8 +11543,17 @@ html[data-theme="light"] .theme-icon-moon {
       if (!nextEnabled && readReceiptPendingPauseSeq === opUserIntentSeq) {
         readReceiptPendingPauseSeq = 0;
       }
+      const supersededByExplicitEnable = isSupersededByExplicitEnable();
       if (discardRespSnap) {
-        reconcileStalePauseResponse();
+        if (!nextEnabled && readReceiptsPausedInTab && !supersededByExplicitEnable && queuedReadReceiptIntent === null) {
+          readReceiptsPausedInTab = true;
+          readReceiptsFailedPauseInTab = true;
+          pauseReadReceiptsInTab();
+          syncReadReceiptsButton();
+          showThreadFeedback('Unable to save read-receipt pause; read receipts paused in this tab.', 'request', 'error');
+        } else {
+          reconcileStalePauseResponse();
+        }
         return;
       }
       const sameInstance = !opInst || !readReceiptSettingsInstanceId || readReceiptSettingsInstanceId === opInst;
@@ -11536,9 +11571,6 @@ html[data-theme="light"] .theme-icon-moon {
         reconcileStalePauseResponse();
         return;
       }
-      const supersededByExplicitEnable = !nextEnabled
-        && readReceiptExplicitIntentSeq > opExplicitIntentSeq
-        && readReceiptLatestExplicitTarget === true;
       if (err && err.status === 409 && respSnap) {
         const isTemporaryPause = respSnap.temporary_pause === true;
         const clearOnExplicitEnable = nextEnabled === true && respSnap.global_default === true;
@@ -11603,6 +11635,8 @@ html[data-theme="light"] .theme-icon-moon {
           showThreadFeedback((err && err.message) || 'Unable to update read-receipt setting; read receipts paused.', 'request', 'error');
         }
       }
+    } finally {
+      readReceiptMutationCompletedSeq += 1;
     }
   }
 
@@ -11631,16 +11665,21 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function toggleReadReceiptsWithTarget(desired, { isQueuedDispatch = false } = {}) {
-    if (!isQueuedDispatch) {
-      readReceiptExplicitIntentSeq += 1;
-      readReceiptLatestExplicitTarget = desired;
-    }
-    if (readReceiptToggleInFlight && !readReceiptInFlightConfirmedByServer) {
+    if (readReceiptToggleInFlight) {
       if (queuedReadReceiptIntent === null
         && desired === readReceiptInFlightTarget
         && readReceiptSettingsAppliedSeq === readReceiptInFlightAppliedSeq) {
         return;
       }
+      if (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === desired) {
+        return;
+      }
+    }
+    if (!isQueuedDispatch) {
+      readReceiptExplicitIntentSeq += 1;
+      readReceiptLatestExplicitTarget = desired;
+    }
+    if (readReceiptToggleInFlight && !readReceiptInFlightConfirmedByServer) {
       queuedReadReceiptIntent = {
         target: desired,
         originInst: readReceiptSettingsInstanceId,
@@ -11664,10 +11703,13 @@ html[data-theme="light"] .theme-icon-moon {
     const myEpoch = ++readReceiptToggleEpoch;
     readReceiptToggleInFlight = true;
     readReceiptInFlightConfirmedByServer = false;
+    readReceiptInFlightConfirmedDurablePause = false;
     let targetEnabled = desired;
     try {
       while (targetEnabled !== null && myEpoch === readReceiptToggleEpoch) {
         readReceiptInFlightTarget = targetEnabled;
+        readReceiptInFlightConfirmedByServer = false;
+        readReceiptInFlightConfirmedDurablePause = false;
         await applyToggleReadReceiptIntent(targetEnabled, myEpoch);
         if (myEpoch !== readReceiptToggleEpoch) break;
         targetEnabled = queuedReadReceiptIntent !== null ? queuedReadReceiptIntent.target : null;
@@ -11683,6 +11725,7 @@ html[data-theme="light"] .theme-icon-moon {
         queuedReadReceiptIntent = null;
         readReceiptToggleInFlight = false;
         readReceiptInFlightConfirmedByServer = false;
+        readReceiptInFlightConfirmedDurablePause = false;
       }
     }
   }
@@ -23638,6 +23681,7 @@ html[data-theme="light"] .theme-icon-moon {
           failedPauseInTab: readReceiptsFailedPauseInTab,
           temporaryPause: readReceiptTemporaryPause,
           pendingPauseSeq: readReceiptPendingPauseSeq,
+          mutationCompletedSeq: readReceiptMutationCompletedSeq,
         };
       },
       lastStatusRenderSig() {

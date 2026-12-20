@@ -44,17 +44,18 @@ type ReadReceiptMutationOptions struct {
 // dedicated sidecar SQLite database with fail-closed opt-out and context
 // cancellation for in-flight dispatches.
 type ReadReceiptSettingsStore struct {
-	writeMu            sync.Mutex
-	mu                 sync.Mutex
-	db                 *sql.DB
-	instanceID         string
-	globalDefault      bool
-	pausedUntilPersist bool
-	revision           uint64
-	lastMutationID     string
-	closed             bool
-	nextSendID         uint64
-	activeSends        map[uint64]context.CancelFunc
+	writeMu        sync.Mutex
+	mu             sync.Mutex
+	db             *sql.DB
+	instanceID     string
+	globalDefault  bool
+	dispatchPaused bool
+	temporaryPause bool
+	revision       uint64
+	lastMutationID string
+	closed         bool
+	nextSendID     uint64
+	activeSends    map[uint64]context.CancelFunc
 }
 
 func newReadReceiptInstanceID() string {
@@ -206,8 +207,8 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefaultWithOptions(enabled bool, opt
 	if !enabled {
 		// Latch in-memory opt-out and cancel active sends before SQLite
 		// persistence so busy-timeout contention cannot let in-flight receipts
-		// proceed.
-		s.pausedUntilPersist = true
+		// proceed, without publishing an intermediate temporary_pause snapshot.
+		s.dispatchPaused = true
 		s.cancelActiveLocked()
 	}
 	closed := s.closed
@@ -232,9 +233,10 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefaultWithOptions(enabled bool, opt
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dispatchPaused = false
 	if err != nil {
 		if !enabled {
-			s.pausedUntilPersist = true
+			s.temporaryPause = true
 			s.cancelActiveLocked()
 			s.revision++
 			s.lastMutationID = opts.MutationID
@@ -243,7 +245,7 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefaultWithOptions(enabled bool, opt
 	}
 
 	s.globalDefault = enabled
-	s.pausedUntilPersist = false
+	s.temporaryPause = false
 	s.revision++
 	s.lastMutationID = opts.MutationID
 	if !enabled {
@@ -283,15 +285,15 @@ func (s *ReadReceiptSettingsStore) ContextForSend(parent context.Context) (conte
 }
 
 func (s *ReadReceiptSettingsStore) globalEnabledLocked() bool {
-	return !s.closed && s.globalDefault && !s.pausedUntilPersist
+	return !s.closed && s.globalDefault && !s.dispatchPaused && !s.temporaryPause
 }
 
 func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot {
 	return ReadReceiptSettingsSnapshot{
-		GlobalDefault:  s.globalEnabledLocked(),
+		GlobalDefault:  !s.closed && s.globalDefault && !s.temporaryPause,
 		Revision:       s.revision,
 		InstanceID:     s.instanceID,
-		TemporaryPause: s.pausedUntilPersist,
+		TemporaryPause: s.temporaryPause,
 		LastMutationID: s.lastMutationID,
 	}
 }

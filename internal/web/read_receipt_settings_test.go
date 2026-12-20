@@ -195,13 +195,17 @@ func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
 		t.Fatalf("acquire writer lock: %v", err)
 	}
 
+	initialSnap := store.Snapshot()
 	type result struct {
 		snap ReadReceiptSettingsSnapshot
 		err  error
 	}
 	done := make(chan result, 1)
 	go func() {
-		snap, err := store.SetGlobalDefault(false, boolPtr(true))
+		snap, err := store.SetGlobalDefaultWithOptions(false, ReadReceiptMutationOptions{
+			ExpectedGlobalDefault: boolPtr(true),
+			MutationID:            "mut-pause-lock",
+		})
 		done <- result{snap: snap, err: err}
 	}()
 
@@ -223,6 +227,11 @@ func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
 	} else {
 		cancelBlocked()
 	}
+	snapWhileLocked := store.Snapshot()
+	if !snapWhileLocked.GlobalDefault || snapWhileLocked.TemporaryPause || snapWhileLocked.Revision != initialSnap.Revision || snapWhileLocked.LastMutationID != initialSnap.LastMutationID {
+		_ = tx.Rollback()
+		t.Fatalf("expected published snapshot to stay at committed pre-write state while waiting on lock, got %+v (initial %+v)", snapWhileLocked, initialSnap)
+	}
 
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("rollback locker tx: %v", err)
@@ -231,8 +240,11 @@ func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
 	if res.err != nil {
 		t.Fatalf("SetGlobalDefault(false) after lock release: %v", res.err)
 	}
-	if res.snap.GlobalDefault || res.snap.TemporaryPause {
+	if res.snap.GlobalDefault || res.snap.TemporaryPause || res.snap.Revision != initialSnap.Revision+1 || res.snap.LastMutationID != "mut-pause-lock" {
 		t.Fatalf("unexpected snapshot after lock release: %+v", res.snap)
+	}
+	if afterSnap := store.Snapshot(); afterSnap != res.snap {
+		t.Fatalf("expected store.Snapshot() == %+v after commit, got %+v", res.snap, afterSnap)
 	}
 }
 
