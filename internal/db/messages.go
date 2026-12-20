@@ -672,6 +672,12 @@ func (s *Store) RecordConfirmedSend(m *Message) error {
 		return err
 	}
 	defer tx.Rollback()
+	var tombstoned int
+	if terr := tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned); terr == nil {
+		return nil
+	} else if !errors.Is(terr, sql.ErrNoRows) {
+		return terr
+	}
 	send := *m
 	err = tx.QueryRow(`SELECT timestamp_ms, status FROM messages
 		WHERE message_id = ? AND conversation_id = ? AND timestamp_ms > 0 AND status != ''`,
@@ -711,6 +717,12 @@ func (s *Store) RecordConfirmedSendPreservingConversationWithGuard(
 		return "", false, err
 	}
 	defer tx.Rollback()
+	var tombstoned int
+	if terr := tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned); terr == nil {
+		return "", false, nil
+	} else if !errors.Is(terr, sql.ErrNoRows) {
+		return "", false, terr
+	}
 	send := *m
 	var existingConvID, existingStatus string
 	var existingTS int64
@@ -1250,6 +1262,18 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 
 	if _, err := s.deleteMessages(tx, `message_id = ?`, messageID); err != nil {
 		return err
+	}
+	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
+		!strings.HasPrefix(trimmed, "tmp_") &&
+		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&
+		!strings.HasPrefix(trimmed, "signal:tmp_") {
+		if _, err := tx.Exec(`
+			INSERT INTO deleted_message_tombstones (message_id, deleted_at_ms)
+			VALUES (?, ?)
+			ON CONFLICT(message_id) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+		`, trimmed, time.Now().UnixMilli()); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

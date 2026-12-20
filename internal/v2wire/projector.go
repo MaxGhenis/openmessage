@@ -22,8 +22,9 @@ const (
 	projectorInitialBatchLimit = 128
 	projectorFallbackInterval  = 5 * time.Second
 	projectorReplayWindow      = 24 * time.Hour
-	projectorMaxDeferred       = 512
 )
+
+var projectorMaxDeferred = 512
 
 // EventPublisher is the cycle-free subset of web.EventBroker used by the
 // projector. internal/web imports v2wire for its handlers, so v2wire cannot
@@ -48,9 +49,12 @@ type Projector struct {
 }
 
 type projectorCursor struct {
-	updatedAtMS   int64
-	processedRows map[projectorRowKey]struct{}
-	deferred      map[string]sqlite.PendingRow
+	updatedAtMS     int64
+	processedRows   map[projectorRowKey]struct{}
+	deferred        map[string]sqlite.PendingRow
+	evictedOldestMS int64
+	evictedScanMS   int64
+	evictedDone     map[string]struct{}
 }
 
 type projectorRowKey struct {
@@ -408,6 +412,11 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 			delete(cursor.deferred, row.OutboxID)
 		}
 	}
+	if cursor.evictedOldestMS > 0 {
+		if err := p.rescanEvictedDeferredPage(ctx, repository, cursor); err != nil {
+			batchErr = errors.Join(batchErr, err)
+		}
+	}
 	for _, row := range rows {
 		if row.UpdatedAtMS > maxSeenMS {
 			maxSeenMS = row.UpdatedAtMS
@@ -665,12 +674,93 @@ func (c *projectorCursor) advanceTo(updatedAtMS int64) {
 	}
 }
 
+func (p *Projector) rescanEvictedDeferredPage(
+	ctx context.Context,
+	repository *sqlite.MessageRepository,
+	cursor *projectorCursor,
+) error {
+	minRetainMS := p.now().Add(-projectorReplayWindow).UnixMilli()
+	if cursor.evictedOldestMS < minRetainMS {
+		cursor.evictedOldestMS = minRetainMS
+	}
+	if cursor.evictedOldestMS > cursor.updatedAtMS {
+		cursor.clearEvicted()
+		return nil
+	}
+	scanStart := cursor.evictedScanMS
+	if scanStart < cursor.evictedOldestMS {
+		scanStart = cursor.evictedOldestMS
+	}
+	sinceMS := scanStart
+	if sinceMS > 0 {
+		sinceMS--
+	}
+	pageLimit := max(projectorMaxDeferred, 1)
+	page, err := p.Outbox.ListConfirmedSince(ctx, sinceMS, pageLimit)
+	if err != nil {
+		return fmt.Errorf("rescan evicted deferred confirmations: %w", err)
+	}
+	var (
+		pageErr      error
+		stillPending bool
+		lastSeenMS   int64
+	)
+	for _, row := range page {
+		if row.UpdatedAtMS > cursor.updatedAtMS {
+			break
+		}
+		lastSeenMS = row.UpdatedAtMS
+		if row.State != sqlite.OutboxConfirmed {
+			continue
+		}
+		if _, inDeferred := cursor.deferred[row.OutboxID]; inDeferred {
+			continue
+		}
+		if _, done := cursor.evictedDone[row.OutboxID]; done {
+			continue
+		}
+		switch row.Kind {
+		case sqlite.OutboxKindText, sqlite.OutboxKindMedia:
+			if perr := p.projectMessageRow(ctx, repository, row); perr != nil {
+				pageErr = errors.Join(pageErr, perr)
+				stillPending = true
+				continue
+			}
+		}
+		if cursor.evictedDone == nil {
+			cursor.evictedDone = make(map[string]struct{})
+		}
+		cursor.evictedDone[row.OutboxID] = struct{}{}
+	}
+	if len(page) < pageLimit || lastSeenMS >= cursor.updatedAtMS {
+		if !stillPending {
+			cursor.clearEvicted()
+		} else {
+			cursor.evictedScanMS = cursor.evictedOldestMS
+		}
+		return pageErr
+	}
+	if lastSeenMS > scanStart {
+		cursor.evictedScanMS = lastSeenMS
+	} else {
+		cursor.evictedScanMS = scanStart + 1
+	}
+	return pageErr
+}
+
+func (c *projectorCursor) clearEvicted() {
+	c.evictedOldestMS = 0
+	c.evictedScanMS = 0
+	c.evictedDone = nil
+}
+
 func (c *projectorCursor) deferRow(row sqlite.PendingRow) {
 	if c.deferred == nil {
 		c.deferred = make(map[string]sqlite.PendingRow)
 	}
 	c.deferred[row.OutboxID] = row
-	for len(c.deferred) > projectorMaxDeferred {
+	limit := max(projectorMaxDeferred, 1)
+	for len(c.deferred) > limit {
 		var oldestID string
 		var oldestMS int64
 		first := true
@@ -682,6 +772,12 @@ func (c *projectorCursor) deferRow(row sqlite.PendingRow) {
 			}
 		}
 		delete(c.deferred, oldestID)
+		if oldestMS > 0 && (c.evictedOldestMS == 0 || oldestMS < c.evictedOldestMS) {
+			c.evictedOldestMS = oldestMS
+			if c.evictedScanMS == 0 || oldestMS < c.evictedScanMS {
+				c.evictedScanMS = oldestMS
+			}
+		}
 	}
 }
 

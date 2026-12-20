@@ -674,6 +674,11 @@ func (s *Store) migrate() error {
 		target_id TEXT NOT NULL,
 		merged_at_ms INTEGER NOT NULL DEFAULT 0
 	);
+
+	CREATE TABLE IF NOT EXISTS deleted_message_tombstones (
+		message_id TEXT PRIMARY KEY,
+		deleted_at_ms INTEGER NOT NULL DEFAULT 0
+	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
