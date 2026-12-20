@@ -95,6 +95,7 @@ type ReactionEvent struct {
 	RemoteConversationID  string
 	TargetRemoteMessageID string
 	TargetAuthor          string
+	TargetTimestampMS     int64
 	Actor                 IdentityRef
 	Emoji                 string
 	Action                ReactionAction

@@ -785,12 +785,14 @@ func (s *Store) migrate() error {
 			message_id TEXT NOT NULL,
 			emoji TEXT NOT NULL DEFAULT '',
 			removed INTEGER NOT NULL DEFAULT 0,
+			last_server_ts INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (conversation_id, target_timestamp, target_author, actor_id)
 		)`); err != nil {
 		return fmt.Errorf("create signal_nearby_reaction_targets table: %w", err)
 	}
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN emoji TEXT NOT NULL DEFAULT ''`)
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN removed INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN last_server_ts INTEGER NOT NULL DEFAULT 0`)
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS signal_desktop_edited (
 			message_id TEXT PRIMARY KEY

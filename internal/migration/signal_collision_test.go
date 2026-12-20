@@ -731,8 +731,15 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		MessageID: "signal:1700000099000", ConversationID: thread, SenderName: "Me", SenderNumber: me,
 		Body: "desktop edited migrated", TimestampMS: mmTS + 4000, Status: "sent", IsFromMe: true,
 		SourcePlatform: "signal", SourceID: "1700000099000",
-	}, me, []string{me}, true, "", "", "", "", 0, true)
+	}, me, []string{me}, true, "", "", "", "", "", 0, true)
 	mustNoError(t, err)
+	// An ambiguous unified_contacts row containing multiple Signal phones and
+	// multiple Signal ACIs must NOT produce cross-product signal_aliases metadata.
+	mustNoError(t, legacy6.UpsertUnifiedContact(&legacydb.UnifiedContact{
+		UnifiedID:   "ambiguous-signal-contact",
+		DisplayName: "Shared Family",
+		Identifiers: `[{"platform":"signal","value":"` + me + `"},{"platform":"signal","value":"` + oldMe + `"},{"platform":"signal","value":"` + unrelatedACI + `"},{"platform":"signal","value":"44444444-5555-6666-7777-888888888888"}]`,
+	}))
 	mustNoError(t, legacy6.Close())
 	staged6 := filepath.Join(root6, "store.sqlite3.tmp")
 	_, err = Transform(context.Background(), Options{
@@ -749,6 +756,17 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM messages WHERE remote_message_id IN (?, ?)`, forgedOldMeRemote, forgedOldMeACI).Scan(&forgedCount))
 	if forgedCount != 0 {
 		t.Fatalf("migration manufactured valid oldMe composite from mismatched-author hash: count=%d", forgedCount)
+	}
+	var meIsSelf, oldMeIsSelf int
+	mustNoError(t, target6.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, me).Scan(&meIsSelf))
+	mustNoError(t, target6.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, oldMe).Scan(&oldMeIsSelf))
+	if meIsSelf != 1 || oldMeIsSelf != 0 {
+		t.Fatalf("mismatched composite distorted ownership: me is_self=%d, oldMe is_self=%d; want (1, 0)", meIsSelf, oldMeIsSelf)
+	}
+	var ambiguousAliasCount int
+	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM identities WHERE metadata_json LIKE '%signal_aliases%'`).Scan(&ambiguousAliasCount))
+	if ambiguousAliasCount != 0 {
+		t.Fatalf("ambiguous unified_contacts row produced signal_aliases metadata on %d identities, want 0", ambiguousAliasCount)
 	}
 	var deskState string
 	mustNoError(t, target6.QueryRow(`SELECT state FROM messages WHERE remote_message_id = '1700000099000'`).Scan(&deskState))

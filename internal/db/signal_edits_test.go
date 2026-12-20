@@ -440,7 +440,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:desktop-orig-6000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "original with @me", TimestampMS: 6_000, MentionsMe: true,
 		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-6000",
-	}, "+1", nil, true, "", "", "signal:missing-edit:concurrent-ph", "", 0, false); err != nil {
+	}, "+1", nil, true, "", "", "", "signal:missing-edit:concurrent-ph", "", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	gotMerged, err := store.GetMessageByID("signal:desktop-orig-6000")
@@ -507,7 +507,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:race-rx-7000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "hello", TimestampMS: 7_000, Reactions: `[{"emoji":"👍"}]`,
 		Status: "received", SourcePlatform: "signal", SourceID: "race-rx-7000",
-	}, "+1", nil, true, "", "", "", `[{"emoji":"👍"}]`, 8000, false); err != nil {
+	}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍"}]`, 8000, false); err != nil {
 		t.Fatal(err)
 	}
 	if gotRx, err := store.GetMessageByID("signal:race-rx-7000"); err != nil || gotRx == nil || gotRx.Reactions != `[{"emoji":"🔥"}]` {
@@ -564,7 +564,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:desktop-orig-8000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "original", TimestampMS: 8_000, Reactions: `[{"emoji":"👍"}]`,
 		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-8000",
-	}, "+1", nil, true, "", "", "signal:missing-edit:rx-removed", `[{"emoji":"👍"}]`, 8500, false); err != nil {
+	}, "+1", nil, true, "", "", "", "signal:missing-edit:rx-removed", `[{"emoji":"👍"}]`, 8500, false); err != nil {
 		t.Fatal(err)
 	}
 	if gotRm, err := store.GetMessageByID("signal:desktop-orig-8000"); err != nil || gotRm == nil || gotRm.Reactions != "" {
@@ -585,7 +585,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:9000", ConversationID: "signal:+1", SenderNumber: "",
 		Body: "senderless overwrite", TimestampMS: 9_000, IsFromMe: true, Status: "sent",
 		SourcePlatform: "signal", SourceID: "9000",
-	}, "", nil, true, "", "", "", "", 0, false)
+	}, "", nil, true, "", "", "", "", "", 0, false)
 	if err != nil || !skipRes.Skipped {
 		t.Fatalf("senderless UpsertSignalDesktopMessage = (%+v, %v), want Skipped=true", skipRes, err)
 	}
@@ -593,7 +593,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:9000", ConversationID: "signal:+1", SenderNumber: "+15551112222",
 		Body: "second account concurrent msg", TimestampMS: 9_000, IsFromMe: true, Status: "sent",
 		SourcePlatform: "signal", SourceID: "9000",
-	}, "+15551112222", []string{"+15551112222"}, true, "", "signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "", "", 0, false)
+	}, "+15551112222", []string{"+15551112222"}, true, "", "signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "", "", "", 0, false)
 	if err != nil || redirRes.Skipped || redirRes.FinalMessageID != "signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222" {
 		t.Fatalf("concurrent second-account UpsertSignalDesktopMessage = (%+v, %v), want redirect", redirRes, err)
 	}
@@ -618,7 +618,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:desktop-orig-9500", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "original 9500", TimestampMS: 9_500,
 		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-9500",
-	}, "+1", nil, true, "", "", "", "", 0, false); err != nil {
+	}, "+1", nil, true, "", "", "", "", "", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if gotRev, err := store.GetMessageByID("signal:desktop-orig-9500"); err != nil || gotRev == nil || gotRev.Body != "reverse race edited body" || !gotRev.Edited {
@@ -727,7 +727,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:local:rec-out-collide", ConversationID: "signal:+1", SenderNumber: "+15551112222",
 		Body: "genuine outgoing", TimestampMS: 13_000, IsFromMe: true, Status: "sent",
 		SourcePlatform: "signal", SourceID: "local:rec-out-collide",
-	}, "+15551112222", []string{"+15551112222"}, true, "", "signal:13000:dddd4444dddd4444dddd4444dddd4444dddd4444", "", "", 0, true)
+	}, "+15551112222", []string{"+15551112222"}, true, "", "signal:13000:dddd4444dddd4444dddd4444dddd4444dddd4444", "", "", "", 0, true)
 	if err != nil || genOutRes.Skipped || genOutRes.FinalMessageID != "signal:13000:dddd4444dddd4444dddd4444dddd4444dddd4444" {
 		t.Fatalf("genuine outgoing vs received-only outgoing = (%+v, %v), want redirect", genOutRes, err)
 	}
@@ -740,6 +740,115 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	var desktopEditedCount int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_desktop_edited WHERE message_id = 'signal:13000:dddd4444dddd4444dddd4444dddd4444dddd4444'`).Scan(&desktopEditedCount); err != nil || desktopEditedCount != 1 {
 		t.Fatalf("signal_desktop_edited count = (%d, %v), want 1", desktopEditedCount, err)
+	}
+
+	// Senderless genuine outgoing Desktop import colliding with a concurrent
+	// received-only outgoing row must redirect via receivedOutgoingFallbackID
+	// instead of silently skipping.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:local:senderless-rec-out", ConversationID: "signal:+1", SenderNumber: "",
+		Body: "received-only senderless outgoing", TimestampMS: 13_500, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "received:local:senderless-rec-out",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	senderlessGenRes, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:local:senderless-rec-out", ConversationID: "signal:+1", SenderNumber: "",
+		Body: "genuine senderless outgoing", TimestampMS: 13_500, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "local:senderless-rec-out",
+	}, "", nil, true, "", "", "signal:13500:eeee5555eeee5555eeee5555eeee5555eeee5555", "", "", 0, false)
+	if err != nil || senderlessGenRes.Skipped || senderlessGenRes.FinalMessageID != "signal:13500:eeee5555eeee5555eeee5555eeee5555eeee5555" {
+		t.Fatalf("senderless genuine outgoing vs received-only = (%+v, %v), want redirect", senderlessGenRes, err)
+	}
+	if gotSenderlessGen, err := store.GetMessageByID("signal:13500:eeee5555eeee5555eeee5555eeee5555eeee5555"); err != nil || gotSenderlessGen == nil || gotSenderlessGen.Body != "genuine senderless outgoing" {
+		t.Fatalf("redirected senderless genuine row = %+v, %v", gotSenderlessGen, err)
+	}
+
+	// Incoming live replay must preserve a Desktop-edited row's body (marked in
+	// signal_desktop_edited), and relocating a received: row carrying a
+	// signal_desktop_edited marker must move the marker to the relocated ID
+	// without leaking it onto the genuine replacement at oldID.
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:in-desktop-edited-14000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "desktop edited incoming body", TimestampMS: 14_000, Status: "received",
+		SourcePlatform: "signal", SourceID: "in-desktop-edited-14000",
+	}, "+1", nil, true, "", "", "", "", "", 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalIncomingMessageAndConversation(&Message{
+		MessageID: "signal:in-desktop-edited-14000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "unedited incoming live replay", TimestampMS: 14_000, Status: "received",
+		SourcePlatform: "signal", SourceID: "in-desktop-edited-14000",
+	}, nil, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if gotInDE, err := store.GetMessageByID("signal:in-desktop-edited-14000"); err != nil || gotInDE == nil || gotInDE.Body != "desktop edited incoming body" {
+		t.Fatalf("incoming live replay overwrote Desktop-edited row: %+v, %v", gotInDE, err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:ffff6666ffff6666ffff6666ffff6666ffff6666", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "received-only edited body", TimestampMS: 14_500, Status: "received",
+		SourcePlatform: "signal", SourceID: "received:ffff6666ffff6666ffff6666ffff6666ffff6666",
+	}, "+1", nil, false, "", "", "", "", "", 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:ffff6666ffff6666ffff6666ffff6666ffff6666", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "genuine incoming body", TimestampMS: 14_500, Status: "received",
+		SourcePlatform: "signal", SourceID: "ffff6666ffff6666ffff6666ffff6666ffff6666",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var oldMark, newMark int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_desktop_edited WHERE message_id = 'signal:ffff6666ffff6666ffff6666ffff6666ffff6666'`).Scan(&oldMark); err != nil || oldMark != 0 {
+		t.Fatalf("signal_desktop_edited leaked to genuine replacement at oldID: count=%d, err=%v", oldMark, err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_desktop_edited WHERE message_id = 'signal:received:ffff6666ffff6666ffff6666ffff6666ffff6666'`).Scan(&newMark); err != nil || newMark != 1 {
+		t.Fatalf("signal_desktop_edited was not transferred to relocated ID: count=%d, err=%v", newMark, err)
+	}
+
+	// Stale replayed nearby reaction add (serverTS <= last_server_ts) against a
+	// retired redirect (removed=1) must be rejected and must not reactivate it,
+	// while a genuinely newer add (serverTS > last_server_ts) may re-apply.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:nearby-stale-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "nearby target", TimestampMS: 15_000, SourcePlatform: "signal", SourceID: "nearby-stale-target",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:nearby-stale-target", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("initial nearby reaction add = (%v, %v), want (true, nil)", changed, err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 15_050, "+1", "+2", 15_200,
+		func(string, string) (string, bool, bool, error) { return "", true, true, nil },
+	); err != nil || !handled || !changed {
+		t.Fatalf("nearby reaction remove = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:nearby-stale-target", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
+	); err != nil || changed {
+		t.Fatalf("stale replayed nearby add = (%v, %v), want (false, nil)", changed, err)
+	}
+	var retiredFlag int
+	if err := store.db.QueryRow(`SELECT removed FROM signal_nearby_reaction_targets WHERE conversation_id = 'signal:+1' AND target_timestamp = 15050 AND target_author = '+1' AND actor_id = '+2'`).Scan(&retiredFlag); err != nil || retiredFlag != 1 {
+		t.Fatalf("stale replayed nearby add reactivated redirect: removed=%d, err=%v", retiredFlag, err)
+	}
+	if gotStale, err := store.GetMessageByID("signal:nearby-stale-target"); err != nil || gotStale == nil || gotStale.Reactions != "" {
+		t.Fatalf("stale replayed nearby add re-planted reaction: %+v, %v", gotStale, err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:nearby-stale-target", 15_300, "signal:+1", 15_050, "+1", "+2", "❤️", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"❤️","count":1}]`, true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("newer nearby reaction re-add = (%v, %v), want (true, nil)", changed, err)
+	}
+	if err := store.db.QueryRow(`SELECT removed FROM signal_nearby_reaction_targets WHERE conversation_id = 'signal:+1' AND target_timestamp = 15050 AND target_author = '+1' AND actor_id = '+2'`).Scan(&retiredFlag); err != nil || retiredFlag != 0 {
+		t.Fatalf("newer nearby re-add did not reactivate redirect: removed=%d, err=%v", retiredFlag, err)
 	}
 }
 

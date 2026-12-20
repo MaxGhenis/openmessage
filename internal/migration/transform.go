@@ -1261,14 +1261,37 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 		}
 		rawSendersByCanon[sender][rawLower] = struct{}{}
 		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
-		activityTS := m.TimestampMS
-		if ok {
-			if parsedTS, err := strconv.ParseInt(tsStr, 10, 64); err == nil && parsedTS > 0 {
-				activityTS = parsedTS
+		verifiedFB := false
+		if ok && isFallback {
+			// Only accept a composite fallback as ownership or recency evidence
+			// when its hash cryptographically matches the stored sender or one
+			// of its independently verified aliases; mismatched hashes must
+			// never displace the legitimate account.
+			_, suffix, hasSep := strings.Cut(strings.TrimSpace(rawRemoteMessageID(m)), ":")
+			parsedTS, parseErr := strconv.ParseInt(tsStr, 10, 64)
+			if hasSep && parseErr == nil && parsedTS > 0 {
+				if v2keys.SignalIncomingSourceID(m.ConversationID, strings.TrimSpace(m.SenderNumber), parsedTS) == suffix {
+					verifiedFB = true
+				} else {
+					for _, alias := range verifiedAliases[rawLower] {
+						if v2keys.SignalIncomingSourceID(m.ConversationID, alias, parsedTS) == suffix {
+							verifiedFB = true
+							break
+						}
+					}
+				}
 			}
 		}
-		if activityTS > maxTSBySender[sender] {
-			maxTSBySender[sender] = activityTS
+		if !isFallback || verifiedFB {
+			activityTS := m.TimestampMS
+			if ok {
+				if parsedTS, err := strconv.ParseInt(tsStr, 10, 64); err == nil && parsedTS > 0 {
+					activityTS = parsedTS
+				}
+			}
+			if activityTS > maxTSBySender[sender] {
+				maxTSBySender[sender] = activityTS
+			}
 		}
 		if !ok {
 			continue
@@ -1278,7 +1301,7 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 		}
 		sendersByTS[tsStr][sender] = struct{}{}
 		msgIDsByTS[tsStr] = append(msgIDsByTS[tsStr], m.ID)
-		if isFallback {
+		if isFallback && verifiedFB {
 			if fallbackSendersByTS[tsStr] == nil {
 				fallbackSendersByTS[tsStr] = map[string]struct{}{}
 			}
@@ -1474,32 +1497,47 @@ func verifiedSignalAliasMap(dataset legacyDataset) map[string][]string {
 		if err := json.Unmarshal([]byte(u.IdentifiersJSON), &ids); err != nil {
 			continue
 		}
-		var e164s, acis []string
+		e164Set := map[string]string{}
+		aciSet := map[string]string{}
 		for _, id := range ids {
 			if normalizeLegacyPlatform(id.Platform) != "signal" {
 				continue
 			}
 			val := strings.TrimSpace(id.Value)
 			if isE164(val) {
-				e164s = append(e164s, val)
+				e164Set[strings.ToLower(val)] = val
 			} else if isSignalACI(val) {
-				acis = append(acis, val)
+				aciSet[strings.ToLower(val)] = val
 			}
 		}
-		for _, phone := range e164s {
-			for _, aci := range acis {
-				addPair(phone, aci)
+		// Only accept unambiguous 1:1 E.164 <-> Signal ACI unified contact
+		// links; a contact with multiple Signal phones or ACIs cannot safely
+		// authorize cross-product alias equivalence.
+		if len(e164Set) == 1 && len(aciSet) == 1 {
+			var phone, aci string
+			for _, v := range e164Set {
+				phone = v
 			}
+			for _, v := range aciSet {
+				aci = v
+			}
+			addPair(phone, aci)
 		}
 	}
+	// Drop any ambiguous fan-out where one identifier maps to multiple peers.
 	out := make(map[string][]string, len(edges))
 	for key, set := range edges {
-		list := make([]string, 0, len(set))
-		for val := range set {
-			list = append(list, val)
+		if len(set) != 1 {
+			continue
 		}
-		sort.Strings(list)
-		out[key] = list
+		var peer string
+		for val := range set {
+			peer = val
+		}
+		if len(edges[strings.ToLower(strings.TrimSpace(peer))]) != 1 {
+			continue
+		}
+		out[key] = []string{peer}
 	}
 	return out
 }

@@ -431,6 +431,12 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 	if _, err := tx.Exec(`UPDATE signal_nearby_reaction_targets SET message_id = ? WHERE message_id = ?`, newID, oldID); err != nil {
 		return "", err
 	}
+	if _, err := tx.Exec(`UPDATE OR IGNORE signal_desktop_edited SET message_id = ? WHERE message_id = ?`, newID, oldID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id = ?`, oldID); err != nil {
+		return "", err
+	}
 	return newID, nil
 }
 
@@ -742,12 +748,18 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 	if err != nil {
 		return err
 	}
-	// Protect existing non-placeholder body text (e.g. a concurrent Desktop
-	// edit committed without Edited=true) inside the transaction against an
-	// unedited live sentMessage replay carrying the original text.
-	if preserveExistingBody && existedInTx && !phMerged && !copyMsg.Edited &&
+	// Protect existing Desktop-edited body text inside the transaction for both
+	// incoming and outgoing Signal replays, as well as older unmarked outgoing
+	// numeric/composite rows carrying non-placeholder text.
+	if existedInTx && !phMerged && !copyMsg.Edited &&
 		strings.TrimSpace(exBody) != "" && !isSignalPlaceholderBody(exBody) {
-		if _, hasAuthTS := signalAuthoritativeSendTSFromID(copyMsg.MessageID); hasAuthTS {
+		var desktopEditedMark int
+		deErr := tx.QueryRow(`SELECT 1 FROM signal_desktop_edited WHERE message_id = ?`, copyMsg.MessageID).Scan(&desktopEditedMark)
+		if deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
+			return deErr
+		}
+		_, hasAuthTS := signalAuthoritativeSendTSFromID(copyMsg.MessageID)
+		if deErr == nil || (preserveExistingBody && hasAuthTS) {
 			copyMsg.Body = exBody
 		}
 	}
@@ -849,7 +861,7 @@ func signalSenderMatchesAliases(storedSender, importSender string, allowedAliase
 //     tx even if the row arrived concurrently before the transaction began.
 //   - Records genuine-send provenance when isGenuine, and clears replies pointing
 //     to a received-only row inside the same transaction.
-func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, placeholderID, desktopReactions string, desktopServerTS int64, desktopEdited bool) (SignalDesktopUpsertResult, error) {
+func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allowedSenderAliases []string, isGenuine bool, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, placeholderID, desktopReactions string, desktopServerTS int64, desktopEdited bool) (SignalDesktopUpsertResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
@@ -859,6 +871,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	importSender = strings.TrimSpace(importSender)
 	receivedCollisionID = strings.TrimSpace(receivedCollisionID)
 	conflictFallbackID = strings.TrimSpace(conflictFallbackID)
+	receivedOutgoingFallbackID = strings.TrimSpace(receivedOutgoingFallbackID)
 	if !isGenuine && receivedCollisionID != "" && receivedCollisionID != copyMsg.MessageID {
 		var exSourceID, exBody, exMediaID string
 		var exEdited bool
@@ -916,9 +929,13 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	outgoingReceivedCollision := isGenuine && existedInTx && copyMsg.IsFromMe && exIsFromMe && strings.HasPrefix(strings.TrimSpace(exSourceID), "received:")
 	outgoingOwnerConflict := existedInTx && copyMsg.IsFromMe && exIsFromMe && !signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases)
 	if outgoingOwnerConflict || outgoingReceivedCollision {
-		if conflictFallbackID != "" && conflictFallbackID != copyMsg.MessageID {
-			copyMsg.MessageID = conflictFallbackID
-			copyMsg.SourceID = strings.TrimPrefix(conflictFallbackID, "signal:")
+		targetFallback := conflictFallbackID
+		if !outgoingOwnerConflict && outgoingReceivedCollision && targetFallback == "" {
+			targetFallback = receivedOutgoingFallbackID
+		}
+		if targetFallback != "" && targetFallback != copyMsg.MessageID {
+			copyMsg.MessageID = targetFallback
+			copyMsg.SourceID = strings.TrimPrefix(targetFallback, "signal:")
 			existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, err = loadExisting(copyMsg.MessageID)
 			if err != nil {
 				return SignalDesktopUpsertResult{}, err
@@ -1344,6 +1361,24 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	}
 	defer tx.Rollback()
 
+	// Reject stale replayed nearby adds against an already-retired redirect so
+	// an older add cannot reactivate removed=0 or re-plant a removed reaction.
+	if targetTS != 0 && recordNearby {
+		var prevRemoved int
+		var prevLastTS int64
+		rErr := tx.QueryRow(`
+			SELECT removed, last_server_ts FROM signal_nearby_reaction_targets
+			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+			redirectConv, targetTS, targetAuthor, actorID,
+		).Scan(&prevRemoved, &prevLastTS)
+		if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
+			return false, rErr
+		}
+		if rErr == nil && prevRemoved != 0 && (serverTS <= 0 || (prevLastTS > 0 && serverTS <= prevLastTS)) {
+			return false, nil
+		}
+	}
+
 	var stored string
 	var storedServerTS int64
 	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
@@ -1373,12 +1408,15 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	if targetTS != 0 {
 		if recordNearby && changed {
 			if _, err := tx.Exec(`
-				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed)
-				VALUES (?, ?, ?, ?, ?, ?, 0)
+				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts)
+				VALUES (?, ?, ?, ?, ?, ?, 0, ?)
 				ON CONFLICT(conversation_id, target_timestamp, target_author, actor_id)
-				DO UPDATE SET emoji = excluded.emoji, removed = 0
+				DO UPDATE SET
+					emoji = excluded.emoji,
+					removed = 0,
+					last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)
 				WHERE signal_nearby_reaction_targets.message_id = excluded.message_id`,
-				redirectConv, targetTS, targetAuthor, actorID, messageID, strings.TrimSpace(emoji),
+				redirectConv, targetTS, targetAuthor, actorID, messageID, strings.TrimSpace(emoji), serverTS,
 			); err != nil {
 				return false, err
 			}
@@ -1467,9 +1505,10 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 	mErr := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
 	if errors.Is(mErr, sql.ErrNoRows) {
 		if _, err := tx.Exec(`
-			UPDATE signal_nearby_reaction_targets SET removed = 1
+			UPDATE signal_nearby_reaction_targets
+			SET removed = 1, last_server_ts = MAX(last_server_ts, ?)
 			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
-			conversationID, targetTS, targetAuthor, actorID,
+			serverTS, conversationID, targetTS, targetAuthor, actorID,
 		); err != nil {
 			return true, false, err
 		}
@@ -1500,9 +1539,10 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 	// erase a later independent reaction with the same emoji on that row.
 	if didChange || matched {
 		if _, err := tx.Exec(`
-			UPDATE signal_nearby_reaction_targets SET removed = 1
+			UPDATE signal_nearby_reaction_targets
+			SET removed = 1, last_server_ts = MAX(last_server_ts, ?)
 			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
-			conversationID, targetTS, targetAuthor, actorID,
+			serverTS, conversationID, targetTS, targetAuthor, actorID,
 		); err != nil {
 			return false, false, err
 		}

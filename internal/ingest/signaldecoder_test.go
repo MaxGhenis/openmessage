@@ -1172,7 +1172,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 			ConversationID:   conversationID,
 			AccountID:        signalDecoderAccountID,
 			RemoteMessageID:  mmFallbackID,
-			SenderIdentityID: &displacedIdentityID,
+			SenderIdentityID: &displacedSender,
 			Direction:        sqlite.MessageDirectionOutgoing,
 			Body:             "mismatched oldMe fallback",
 			State:            sqlite.MessageStateActive,
@@ -1202,6 +1202,44 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	})
 	assertSingleActiveReaction(t, harness.reactions, "migrated-legit-me-numeric", "🚀", "+16505550100", false)
 	assertNoActiveReactions(t, harness.reactions, "migrated-mismatched-oldme-fb")
+
+	// Inbound ACI-only reaction targeting the phone account's verified self ACI
+	// alias (88888888-7777-6666-5555-444444444444 -> +15551230000) must resolve
+	// onto the phone-owned outgoing numeric row, while an unrelated peer ACI at
+	// a senderless outgoing timestamp must orphan rather than attach.
+	aciReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000015600,"dataMessage":{"timestamp":1700000015600,"reaction":{"emoji":"🎯","target":{"timestamp":1700000015000,"authorUuid":"88888888-7777-6666-5555-444444444444"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, aciReact)); err != nil {
+		t.Fatalf("AppendIngress(aciReact): %v", err)
+	}
+	waitSignalCondition(t, "Signal inbound ACI-only reaction resolves via verified self alias", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforeReactCount+2
+	})
+	assertSingleActiveReaction(t, harness.reactions, "migrated-legit-me-numeric", "🎯", "+16505550100", false)
+
+	const peerACITS = int64(1_700_000_016_000)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "migrated-senderless-outgoing-16000",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: "1700000016000",
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "senderless outgoing at 16000",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    peerACITS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(senderless outgoing 16000): %v", err)
+	}
+	beforeOrphanCount := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
+	peerACIReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000016500,"dataMessage":{"timestamp":1700000016500,"reaction":{"emoji":"🤷","target":{"timestamp":1700000016000,"authorUuid":"99999999-8888-7777-6666-555555555555"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, peerACIReact)); err != nil {
+		t.Fatalf("AppendIngress(peerACIReact): %v", err)
+	}
+	waitSignalCondition(t, "Signal unknown peer ACI reaction orphans instead of hitting senderless outgoing row", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == beforeOrphanCount+1
+	})
+	assertNoActiveReactions(t, harness.reactions, "migrated-senderless-outgoing-16000")
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

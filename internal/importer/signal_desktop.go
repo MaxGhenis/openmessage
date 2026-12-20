@@ -505,7 +505,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		var allowedSenderAliases []string
 		conflictFallbackID := ""
+		receivedOutgoingFallbackID := ""
 		if msg.IsFromMe && msg.TimestampMS > 0 {
+			if isGenuineRow {
+				receivedOutgoingFallbackID = "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + v2keys.SignalIncomingSourceID(msg.ConversationID, "me", msg.TimestampMS)
+			}
 			if importSender != "" {
 				allowedSenderAliases = signalDesktopAccountAliases(importSender, byServiceID, byE164)
 				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(importSender, byServiceID, byE164).Address)
@@ -549,7 +553,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -574,7 +578,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			var err error
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue

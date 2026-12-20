@@ -1777,11 +1777,11 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		// row that would win dedupe, its deferred quote must still repair the
 		// surviving older row's ReplyToID.
 		const tSurvive = ts + 80_000
-		oldBodyHashedID := "signal:0000000000000000000000000000000000000001"
+		oldBodyHashedID := "signal:000000000000000000000000000000000000000a"
 		if err := store.UpsertMessage(&db.Message{
 			MessageID: oldBodyHashedID, ConversationID: thread, SenderNumber: taylor,
 			Body: "older pre-v0.2.9 body-hashed reply", TimestampMS: tSurvive,
-			Status: "received", SourcePlatform: "signal", SourceID: "0000000000000000000000000000000000000001",
+			Status: "received", SourcePlatform: "signal", SourceID: "000000000000000000000000000000000000000a",
 		}); err != nil {
 			t.Fatal(err)
 		}

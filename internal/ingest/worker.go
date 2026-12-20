@@ -1890,37 +1890,64 @@ func (w *Worker) resolveReactionTarget(
 		return sqlite.Message{}, false, err
 	}
 	targetRemoteID := strings.TrimSpace(reaction.TargetRemoteMessageID)
-	if platform == bridge.PlatformSignal {
-		if timestamp, parseErr := strconv.ParseInt(targetRemoteID, 10, 64); parseErr == nil &&
-			timestamp > 0 && strconv.FormatInt(timestamp, 10) == targetRemoteID {
-			targetAuthor := strings.TrimSpace(reaction.TargetAuthor)
-			if targetAuthor != "" {
-				expectedFallbackID := targetRemoteID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, targetAuthor, timestamp)
-				if fallback, ferr := w.messages.GetMessageByRemote(
-					ctx,
-					accountID,
-					conversation.ConversationID,
-					expectedFallbackID,
-				); ferr == nil {
-					owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
-					if oerr != nil {
-						return sqlite.Message{}, false, oerr
+	resolveSignalOutgoingTarget := func(ts int64, tsStr, targetAuthor string, requireKnownOwner bool) (sqlite.Message, bool, error) {
+		authorCandidates := []string{}
+		targetAuthorIsSelf := false
+		if targetAuthor != "" {
+			authorCandidates = append(authorCandidates, targetAuthor)
+			if w.store != nil {
+				if key, kerr := v2keys.IdentityKey(accountID, "signal", targetAuthor); kerr == nil {
+					if ident, ierr := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical); ierr == nil {
+						targetAuthorIsSelf = ident.IsSelf
+						var meta struct {
+							SignalAliases []string `json:"signal_aliases"`
+						}
+						if json.Unmarshal([]byte(ident.MetadataJSON), &meta) == nil {
+							for _, alias := range meta.SignalAliases {
+								alias = strings.TrimSpace(alias)
+								if alias != "" && !signallive.AddressesMatch(alias, targetAuthor) {
+									authorCandidates = append(authorCandidates, alias)
+								}
+							}
+						}
+					} else if !errors.Is(ierr, sqlite.ErrNotFound) {
+						return sqlite.Message{}, false, ierr
 					}
-					if owned {
-						return fallback, true, nil
-					}
-				} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-					return sqlite.Message{}, false, ferr
 				}
 			}
-			displacedNumeric := false
-			target, err := w.messages.GetMessageByRemote(
+		}
+		for _, candidateAuthor := range authorCandidates {
+			expectedFallbackID := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, candidateAuthor, ts)
+			if fallback, ferr := w.messages.GetMessageByRemote(
 				ctx,
 				accountID,
 				conversation.ConversationID,
-				targetRemoteID,
-			)
-			if err == nil {
+				expectedFallbackID,
+			); ferr == nil {
+				if requireKnownOwner && (fallback.Direction != sqlite.MessageDirectionOutgoing || (!targetAuthorIsSelf && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == ""))) {
+					continue
+				}
+				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
+				if oerr != nil {
+					return sqlite.Message{}, false, oerr
+				}
+				if owned {
+					return fallback, true, nil
+				}
+			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+				return sqlite.Message{}, false, ferr
+			}
+		}
+		displacedNumeric := false
+		target, err := w.messages.GetMessageByRemote(
+			ctx,
+			accountID,
+			conversation.ConversationID,
+			tsStr,
+		)
+		if err == nil {
+			allowRow := !requireKnownOwner || (target.Direction == sqlite.MessageDirectionOutgoing && (targetAuthorIsSelf || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "")))
+			if allowRow {
 				owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
 				if derr != nil {
 					return sqlite.Message{}, false, derr
@@ -1928,37 +1955,48 @@ func (w *Worker) resolveReactionTarget(
 				if owned {
 					return target, true, nil
 				}
-				displacedNumeric = true
-			} else if !errors.Is(err, sqlite.ErrNotFound) {
-				return sqlite.Message{}, false, err
 			}
-			alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
-			target, err = w.messages.GetMessageByRemote(
-				ctx,
-				accountID,
-				conversation.ConversationID,
-				alias,
-			)
-			if err == nil {
-				// When the numeric row at this timestamp had an ownership
-				// conflict, require positive sender ownership before selecting
-				// a local alias (never adopt a senderless row).
-				if displacedNumeric && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
-					return sqlite.Message{}, false, nil
-				}
-				owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
-				if aerr != nil {
-					return sqlite.Message{}, false, aerr
-				}
-				if owned {
-					return target, true, nil
-				}
-				return sqlite.Message{}, false, nil
-			}
-			if errors.Is(err, sqlite.ErrNotFound) {
-				return sqlite.Message{}, false, nil
-			}
+			displacedNumeric = true
+		} else if !errors.Is(err, sqlite.ErrNotFound) {
 			return sqlite.Message{}, false, err
+		}
+		alias := v2keys.SignalLocalAlias(remoteConversationID, ts)
+		target, err = w.messages.GetMessageByRemote(
+			ctx,
+			accountID,
+			conversation.ConversationID,
+			alias,
+		)
+		if err == nil {
+			// When the numeric row at this timestamp had an ownership
+			// conflict, or when falling back from an ACI target author that
+			// is not known to be a self identity, require positive sender
+			// ownership before selecting a local alias (never adopt a
+			// senderless row).
+			if requireKnownOwner && target.Direction != sqlite.MessageDirectionOutgoing {
+				return sqlite.Message{}, false, nil
+			}
+			if (displacedNumeric || (requireKnownOwner && !targetAuthorIsSelf)) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
+				return sqlite.Message{}, false, nil
+			}
+			owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
+			if aerr != nil {
+				return sqlite.Message{}, false, aerr
+			}
+			if owned {
+				return target, true, nil
+			}
+			return sqlite.Message{}, false, nil
+		}
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return sqlite.Message{}, false, nil
+		}
+		return sqlite.Message{}, false, err
+	}
+	if platform == bridge.PlatformSignal {
+		if timestamp, parseErr := strconv.ParseInt(targetRemoteID, 10, 64); parseErr == nil &&
+			timestamp > 0 && strconv.FormatInt(timestamp, 10) == targetRemoteID {
+			return resolveSignalOutgoingTarget(timestamp, targetRemoteID, strings.TrimSpace(reaction.TargetAuthor), false)
 		}
 	}
 	target, err := w.messages.GetMessageByRemote(
@@ -1968,6 +2006,9 @@ func (w *Worker) resolveReactionTarget(
 		targetRemoteID,
 	)
 	if errors.Is(err, sqlite.ErrNotFound) {
+		if platform == bridge.PlatformSignal && reaction.TargetTimestampMS > 0 && strings.TrimSpace(reaction.TargetAuthor) != "" {
+			return resolveSignalOutgoingTarget(reaction.TargetTimestampMS, strconv.FormatInt(reaction.TargetTimestampMS, 10), strings.TrimSpace(reaction.TargetAuthor), true)
+		}
 		return sqlite.Message{}, false, nil
 	}
 	if err != nil {

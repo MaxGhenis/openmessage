@@ -455,9 +455,16 @@ func decodeSignalReaction(
 	targetAuthor := strings.TrimSpace(signallive.ReactionTargetAuthor(reaction, account))
 	targetRemoteID := v2keys.SignalIncomingSourceID(conversationID, targetAuthor, targetTimestamp)
 	reactionTargetAuthor := ""
+	var reactionTargetTS int64
 	if signallive.AddressesMatch(targetAuthor, account) {
 		targetRemoteID = strconv.FormatInt(targetTimestamp, 10)
 		reactionTargetAuthor = targetAuthor
+	} else if key, err := v2keys.IdentityKey("", "signal", targetAuthor); err == nil && key.Kind == "signal_aci" {
+		// Preserve an ACI target author and timestamp so the worker can match a
+		// verified self ACI alias against an outgoing phone-number message when
+		// no incoming message holds the hashed ID.
+		reactionTargetAuthor = targetAuthor
+		reactionTargetTS = targetTimestamp
 	}
 	action := bridge.ReactionAdd
 	if reaction.IsRemove {
@@ -475,6 +482,7 @@ func decodeSignalReaction(
 			RemoteConversationID:  conversationID,
 			TargetRemoteMessageID: targetRemoteID,
 			TargetAuthor:          reactionTargetAuthor,
+			TargetTimestampMS:     reactionTargetTS,
 			Actor: bridge.IdentityRef{
 				Raw:    strings.TrimSpace(actor),
 				Name:   strings.TrimSpace(actorName),
