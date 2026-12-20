@@ -7424,6 +7424,8 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptPendingPauseSeq = 0;
   let readReceiptReplacementBaseRev = null;
   let readReceiptReplacementSawEnable = false;
+  let readReceiptPostClickEnableRev = 0;
+  let readReceiptReplacementPostClickEnableRev = 0;
   let readReceiptInFlightTarget = null;
   let readReceiptInFlightOriginInst = '';
   let readReceiptInFlightOriginRev = 0;
@@ -11315,14 +11317,24 @@ html[data-theme="light"] .theme-icon-moon {
     if (instanceChanged || allowLegacyRestart) {
       readReceiptReplacementBaseRev = rev;
       readReceiptReplacementSawEnable = false;
-    } else if (
-      readReceiptReplacementBaseRev !== null
-      && (!fromStatus || postClickStatus)
-      && rev > readReceiptReplacementBaseRev
-      && nextGlobalDefault === true
-      && !isTemporaryPause
-    ) {
-      readReceiptReplacementSawEnable = true;
+      readReceiptPostClickEnableRev = (!fromStatus || postClickStatus) && nextGlobalDefault === true && !isTemporaryPause ? rev : 0;
+      readReceiptReplacementPostClickEnableRev = readReceiptPostClickEnableRev;
+    } else {
+      if (
+        readReceiptReplacementBaseRev !== null
+        && (!fromStatus || postClickStatus)
+        && rev > readReceiptReplacementBaseRev
+        && nextGlobalDefault === true
+        && !isTemporaryPause
+      ) {
+        readReceiptReplacementSawEnable = true;
+      }
+      if ((!fromStatus || postClickStatus) && nextGlobalDefault === true && !isTemporaryPause) {
+        readReceiptPostClickEnableRev = Math.max(readReceiptPostClickEnableRev, rev);
+        if (readReceiptReplacementBaseRev !== null) {
+          readReceiptReplacementPostClickEnableRev = Math.max(readReceiptReplacementPostClickEnableRev, rev);
+        }
+      }
     }
 
     if (!fromMutation && isTemporaryPause) {
@@ -11365,14 +11377,20 @@ html[data-theme="light"] .theme-icon-moon {
       readReceiptFailedPauseSeq = 0;
     } else if (instanceChanged || allowLegacyRestart) {
       if (readReceiptTemporaryPause && !readReceiptsFailedPauseInTab) {
-        readReceiptsPausedInTab = true;
-        readReceiptsFailedPauseInTab = true;
-        readReceiptFailedPauseSeq = readReceiptUserIntentSeq;
+        if ((!fromStatus || postClickStatus) && nextGlobalDefault === true && !isTemporaryPause && rev > 1) {
+          readReceiptsPausedInTab = false;
+        } else {
+          readReceiptsPausedInTab = true;
+          readReceiptsFailedPauseInTab = true;
+          readReceiptFailedPauseSeq = readReceiptUserIntentSeq;
+        }
       }
     } else if (rev > prevRev && prevLoaded) {
-      readReceiptsPausedInTab = false;
-      readReceiptsFailedPauseInTab = false;
-      readReceiptFailedPauseSeq = 0;
+      if (!fromStatus || postClickStatus || !readReceiptsFailedPauseInTab) {
+        readReceiptsPausedInTab = false;
+        readReceiptsFailedPauseInTab = false;
+        readReceiptFailedPauseSeq = 0;
+      }
     }
     if (nextGlobalDefault === true && !isTemporaryPause && !readReceiptsPausedInTab && !readReceiptsFailedPauseInTab) {
       if (fromMutation || latestExplicitEnableSatisfied || (!readReceiptToggleInFlight && !hasQueuedPause)) {
@@ -11392,7 +11410,7 @@ html[data-theme="light"] .theme-icon-moon {
 
     syncReadReceiptsButton();
     const nowEnabled = readReadReceiptsPreference();
-    if (!fromMutation && wasEnabled !== nowEnabled) {
+    if (!fromMutation && (wasEnabled !== nowEnabled || (wasFailedPauseInTab && !readReceiptsFailedPauseInTab))) {
       clearReadReceiptFeedback();
     }
     if (!wasEnabled && nowEnabled) {
@@ -11585,7 +11603,18 @@ html[data-theme="light"] .theme-icon-moon {
       if (hasNewerUserIntent()) {
         return;
       }
-      if (!nextEnabled && confirmedDurablePauseMutationIds.has(opMutationId)) {
+      const durablePauseAlreadyPersisted = !nextEnabled && (
+        confirmedDurablePauseMutationIds.has(opMutationId)
+        || (readReceiptSettingsLoaded && readReceiptGlobalDefault === false && !readReceiptTemporaryPause)
+      );
+      if (durablePauseAlreadyPersisted) {
+        if (readReceiptPendingPauseSeq === opUserIntentSeq) {
+          clearReadReceiptPendingPause();
+        }
+        readReceiptsPausedInTab = false;
+        readReceiptsFailedPauseInTab = false;
+        readReceiptFailedPauseSeq = 0;
+        syncReadReceiptsButton();
         if (queuedReadReceiptIntent === null && readReceiptGlobalDefault === false && !readReceiptTemporaryPause) {
           showReadReceiptFeedback('Read receipts paused.', 'info');
         }
@@ -11600,8 +11629,14 @@ html[data-theme="light"] .theme-icon-moon {
         clearReadReceiptPendingPause();
       }
       const supersededByExplicitEnable = isSupersededByExplicitEnable();
+      const confirmedOriginPause = !nextEnabled && (
+        confirmedDurablePauseMutationIds.has(opMutationId)
+        || confirmedTemporaryPauseMutationIds.has(opMutationId)
+      );
+      const replacementRecoveredAfterBaseline = readReceiptReplacementSawEnable
+        || (confirmedOriginPause && readReceiptReplacementPostClickEnableRev > 1);
       if (discardRespSnap) {
-        if (!nextEnabled && readReceiptReplacementSawEnable) {
+        if (!nextEnabled && replacementRecoveredAfterBaseline) {
           reconcileStalePauseResponse({ clearObsoleteFailure: true });
         } else if (!nextEnabled && readReceiptsPausedInTab && !supersededByExplicitEnable && queuedReadReceiptIntent === null) {
           readReceiptsPausedInTab = true;
@@ -11661,13 +11696,13 @@ html[data-theme="light"] .theme-icon-moon {
         && confirmedTemporaryPauseMutationIds.has(opMutationId)
         && readReceiptGlobalDefault === true
         && !readReceiptTemporaryPause
-        && !readReceiptsPausedInTab
+        && (readReceiptReplacementSawEnable || readReceiptReplacementPostClickEnableRev > 1)
         && !readReceiptsFailedPauseInTab;
       const newerServerEnable = (!isConflict
         && sameInstance
         && readReceiptGlobalDefault === true
-        && readReceiptSettingsAppliedSeq !== opAppliedSeq
-        && readReceiptSettingsRevision > opRev)
+        && !readReceiptTemporaryPause
+        && readReceiptPostClickEnableRev > opRev)
         || confirmedTempPauseSuperseded;
 
       if (!nextEnabled) {
