@@ -124,26 +124,24 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 		wantSurvivorReply map[string]string
 	}{
 		{
-			name: "earlier confirmed send loses to newer send at same stored timestamp",
+			name: "earlier confirmed send survives alongside newer send at same stored timestamp",
 			rows: []Message{
 				{MessageID: "signal:1700000000000", Body: "short", TimestampMS: t2, IsFromMe: true},
 				{MessageID: "signal:1700000004000", Body: "longer newer send", TimestampMS: t2, IsFromMe: true},
 			},
 			replyTarget:  "signal:1700000000000",
-			wantRedirect: "",
-			wantSurvive:  []string{"signal:1700000004000"},
-			wantDeleted:  []string{"signal:1700000000000"},
+			wantRedirect: "signal:1700000000000",
+			wantSurvive:  []string{"signal:1700000000000", "signal:1700000004000"},
 		},
 		{
-			name: "newer send loses to earlier confirmed send at same stored timestamp",
+			name: "newer send survives alongside earlier confirmed send at same stored timestamp",
 			rows: []Message{
 				{MessageID: "signal:1700000000000", Body: "longer earlier send", TimestampMS: t2, IsFromMe: true},
 				{MessageID: "signal:1700000004000", Body: "short", TimestampMS: t2, IsFromMe: true},
 			},
 			replyTarget:  "signal:1700000004000",
-			wantRedirect: "",
-			wantSurvive:  []string{"signal:1700000000000"},
-			wantDeleted:  []string{"signal:1700000004000"},
+			wantRedirect: "signal:1700000004000",
+			wantSurvive:  []string{"signal:1700000000000", "signal:1700000004000"},
 		},
 		{
 			name: "received-only row does not compete with or delete sent row at same timestamp",

@@ -1022,6 +1022,55 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if gotDesktop, err := b.store.GetMessageByID(closerDesktopID); err != nil || gotDesktop == nil || gotDesktop.Body != "unrelated desktop msg" || gotDesktop.Edited {
 		t.Fatalf("unrelated closer desktop row was overwritten instead of senderless outbox row: %+v, %v", gotDesktop, err)
 	}
+
+	// Second chained edit targeting E=96_000 on the still-senderless outbox row
+	// must hit the edit-time match on outboxID, NOT overwrite a closer Desktop
+	// message at E+2s.
+	closerAfterFirstEditID := localOutgoingMessageID(thread, outboxT+8_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: closerAfterFirstEditID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "unrelated desktop near E", TimestampMS: outboxT + 8_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(closerAfterFirstEditID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 102_000, target: 96_000, kind: "edit", body: "senderless outbox edited twice", mine: true}.receive(b)
+	if gotOutbox2, err := b.store.GetMessageByID(outboxID); err != nil || gotOutbox2 == nil || gotOutbox2.Body != "senderless outbox edited twice" {
+		t.Fatalf("senderless outbox after second edit = %+v, %v", gotOutbox2, err)
+	}
+	if gotNearE, err := b.store.GetMessageByID(closerAfterFirstEditID); err != nil || gotNearE == nil || gotNearE.Body != "unrelated desktop near E" || gotNearE.Edited {
+		t.Fatalf("unrelated desktop row near E was overwritten by second edit: %+v, %v", gotNearE, err)
+	}
+
+	// Live replay with incomplete alias cache: an existing ACI-hashed composite
+	// fallback whose SenderNumber was normalized to chainMe must be matched in
+	// place without duplicating, even when contactByACI lacks that ACI.
+	const uncachedACITS = chainStart + 110_000
+	const uncachedACI = "11111111-aaaa-bbbb-cccc-222222222222"
+	uncachedSource := "1700000110000:" + signalIncomingSourceID(thread, uncachedACI, uncachedACITS, "")
+	uncachedFBID := "signal:" + uncachedSource
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: "signal:1700000110000", ConversationID: thread, SenderNumber: oldMe,
+		Body: "oldMe at uncachedACITS", TimestampMS: uncachedACITS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000110000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: uncachedFBID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "normalized ACI fallback", TimestampMS: uncachedACITS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: uncachedSource,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 110_000, body: "normalized ACI fallback replayed", mine: true}.receive(b)
+	uncachedPhoneDup := "signal:1700000110000:" + signalIncomingSourceID(thread, chainMe, uncachedACITS, "")
+	if dup, err := b.store.GetMessageByID(uncachedPhoneDup); err != nil || dup != nil {
+		t.Fatalf("live replay with incomplete alias cache duplicated %q alongside %q: %+v, %v", uncachedPhoneDup, uncachedFBID, dup, err)
+	}
+	if gotNorm, err := b.store.GetMessageByID(uncachedFBID); err != nil || gotNorm == nil || gotNorm.Body != "normalized ACI fallback replayed" {
+		t.Fatalf("normalized ACI fallback after replay = %+v, %v", gotNorm, err)
+	}
 }
 
 // Same-account outgoing sends at the same timestamp in two different chats must

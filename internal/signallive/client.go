@@ -3543,23 +3543,24 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, signalTargetNearby, nil
 	}
-	if targetAuthor != "" && targetTimestamp > 0 {
-		// Prioritize authoritative verified send IDs ("signal:<T>" and
-		// "signal:<T>:<aliasHash>") before timestamp proximity so a message
+	isSelfAuthor := account != "" && targetAuthor != "" && addressesMatch(
+		firstNonEmpty(b.resolveContactAddressAtCapture(targetAuthor), normalizeSignalAddress(targetAuthor)),
+		firstNonEmpty(b.resolveContactAddressAtCapture(account), normalizeSignalAddress(account)),
+	)
+	if useEditTimes && targetAuthor != "" && targetTimestamp > 0 {
+		// For edits, prioritize authoritative verified send IDs ("signal:<T>"
+		// and "signal:<T>:<aliasHash>") before timestamp proximity so a message
 		// whose stored confirmation TimestampMS drifted cannot be beaten by an
-		// unrelated nearby message. Verified senderless outgoing outbox rows
-		// ("signal:<T>" with IsFromMe && SenderNumber=="") also match when
-		// targetAuthor is this account so reaction add/remove and edits target
-		// the outbox row consistently before and after sync arrives.
+		// unrelated nearby message. Reactions keep timestamp/proximity lookup
+		// so add/remove stay consistent even when a reaction arrives before an
+		// outbox row or its sync transcript. Verified senderless outgoing
+		// outbox rows ("signal:<T>" with IsFromMe && SenderNumber=="") also
+		// match when targetAuthor is this account.
 		tsStr := strconv.FormatInt(targetTimestamp, 10)
 		authIDs := []string{"signal:" + tsStr}
 		for _, alias := range b.accountAliases(targetAuthor) {
 			authIDs = append(authIDs, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, alias, targetTimestamp, ""))
 		}
-		isSelfAuthor := account != "" && addressesMatch(
-			firstNonEmpty(b.resolveContactAddressAtCapture(targetAuthor), normalizeSignalAddress(targetAuthor)),
-			firstNonEmpty(b.resolveContactAddressAtCapture(account), normalizeSignalAddress(account)),
-		)
 		var authCandidates []*db.Message
 		var senderlessSelf *db.Message
 		for _, id := range authIDs {
@@ -3603,6 +3604,14 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		}
 		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
 			return target, signalTargetEdited, nil
+		}
+		if isSelfAuthor {
+			for _, m := range edited {
+				if m != nil && m.ConversationID == conversationID && m.SourcePlatform == "signal" &&
+					m.IsFromMe && strings.TrimSpace(m.SenderNumber) == "" {
+					return m, signalTargetEdited, nil
+				}
+			}
 		}
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
@@ -4492,6 +4501,33 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 				exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
 				b.signalMessageOwnedByAccountAtCapture(exact, account) {
 				return exact, true
+			}
+		}
+		// Even when the bridge's ACI alias cache is incomplete, an existing
+		// ACI-hashed composite fallback whose SenderNumber was normalized to
+		// account's E.164 still lives at (conversationID, timestamp) with a
+		// positive, matching SenderNumber. Match it cleanly without issuing
+		// any contact refresh RPC.
+		if atTS, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, timestamp, 10); err == nil {
+			var ownedFallback *db.Message
+			matches := 0
+			for _, candidate := range atTS {
+				if candidate == nil || !candidate.IsFromMe || candidate.SourcePlatform != "signal" {
+					continue
+				}
+				if strings.TrimSpace(candidate.SenderNumber) == "" ||
+					!b.signalMessageOwnedByAccountAtCapture(candidate, account) {
+					continue
+				}
+				fbTS, suffix, ok := signalFallbackTimestamp(candidate.SourceID)
+				if !ok || fbTS != timestamp || candidate.MessageID != "signal:"+tsStr+":"+suffix {
+					continue
+				}
+				ownedFallback = candidate
+				matches++
+			}
+			if matches == 1 {
+				return ownedFallback, true
 			}
 		}
 	}
