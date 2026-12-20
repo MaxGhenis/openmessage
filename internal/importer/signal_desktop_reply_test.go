@@ -3,6 +3,7 @@ package importer
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -165,4 +166,112 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 		return
 	}
 	t.Fatal("the reply isn't stored")
+}
+
+// An outgoing Signal Desktop row without a sent timestamp falls back to its
+// received time. It must be marked with a "received:" source ID so quotes
+// targeting an edit or send at that timestamp do not link to it.
+func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCaptureQuote(t *testing.T) {
+	const (
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		sent    = int64(1700000000000)
+		edited  = sent + 60_000
+		replied = sent + 120_000
+	)
+	for _, tc := range []struct {
+		name      string
+		hasEdited bool
+		wantBody  string
+	}{
+		{"without edited match, stays unlinked", false, ""},
+		{"with edited match at same timestamp, links to edited message", true, "edited mine"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { store.Close() })
+
+			if tc.hasEdited {
+				editedMsg := &db.Message{
+					MessageID:      fmt.Sprintf("signal:%d", sent),
+					ConversationID: thread,
+					Body:           "edited mine",
+					TimestampMS:    sent,
+					SenderNumber:   me,
+					IsFromMe:       true,
+					Edited:         true,
+					SourcePlatform: "signal",
+				}
+				if err := store.UpsertSignalEdit(editedMsg, edited, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+				Conversations: []signalDesktopConversationRow{
+					{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+					{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+				},
+				Messages: []signalDesktopMessageRow{
+					{
+						ID:             "outgoing-received-only",
+						ConversationID: "peer",
+						Type:           "outgoing",
+						Body:           "outgoing received only",
+						SentAt:         0,
+						ReceivedAt:     edited,
+					},
+					{
+						ID:             "reply",
+						ConversationID: "peer",
+						Type:           "incoming",
+						Body:           "reply",
+						SentAt:         replied,
+						Source:         taylor,
+						QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, edited, myACI),
+					},
+				},
+			})
+			result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+			if err != nil || len(result.Errors) != 0 {
+				t.Fatalf("ImportFromDB = %+v, %v", result, err)
+			}
+
+			receivedOnlyID, _ := signalDesktopMessageIDs(thread, me, edited, "", true)
+			recMsg, err := store.GetMessageByID(receivedOnlyID)
+			if err != nil || recMsg == nil {
+				t.Fatalf("outgoing received-only row = %+v, %v", recMsg, err)
+			}
+			if !strings.HasPrefix(recMsg.SourceID, "received:") {
+				t.Fatalf("outgoing received-only SourceID = %q, want received: prefix", recMsg.SourceID)
+			}
+
+			messages, err := store.GetMessagesByConversation(thread, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, message := range messages {
+				if message.Body != "reply" {
+					continue
+				}
+				if tc.wantBody == "" {
+					if message.ReplyToID != "" {
+						t.Fatalf("reply linked to %q, want empty ReplyToID", message.ReplyToID)
+					}
+					return
+				}
+				quoted, err := store.GetMessageByID(message.ReplyToID)
+				if err != nil || quoted == nil || quoted.Body != tc.wantBody {
+					t.Fatalf("reply linked to %q (%+v), want %q", message.ReplyToID, quoted, tc.wantBody)
+				}
+				return
+			}
+			t.Fatal("the reply isn't stored")
+		})
+	}
 }

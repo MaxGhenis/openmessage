@@ -104,3 +104,100 @@ func TestStartupKeepsThePhotoAndRepliesOfADuplicateSignalMessage(t *testing.T) {
 		})
 	}
 }
+
+// Startup duplicate cleanup must not redirect a reply onto a different Signal
+// send that only shares TimestampMS (e.g., an earlier outgoing signal:<T1>
+// confirmed at T2 colliding with signal:<T2>, or a received:-only row).
+func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T) {
+	const (
+		chat   = "signal:+1555"
+		sender = "+15551230000"
+		t2     = int64(1700000004000)
+	)
+	for _, tc := range []struct {
+		name         string
+		rows         []Message
+		replyTarget  string
+		wantRedirect string
+	}{
+		{
+			name: "earlier confirmed send loses to newer send at same stored timestamp",
+			rows: []Message{
+				{MessageID: "signal:1700000000000", Body: "short", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:1700000004000", Body: "longer newer send", TimestampMS: t2, IsFromMe: true},
+			},
+			replyTarget:  "signal:1700000000000",
+			wantRedirect: "signal:1700000000000",
+		},
+		{
+			name: "newer send loses to earlier confirmed send at same stored timestamp",
+			rows: []Message{
+				{MessageID: "signal:1700000000000", Body: "longer earlier send", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:1700000004000", Body: "short", TimestampMS: t2, IsFromMe: true},
+			},
+			replyTarget:  "signal:1700000004000",
+			wantRedirect: "signal:1700000004000",
+		},
+		{
+			name: "received-only row loses to sent row at same stored timestamp",
+			rows: []Message{
+				{MessageID: "signal:local:rec", SourceID: "received:local:rec", Body: "short", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:1700000004000", Body: "longer real send", TimestampMS: t2, IsFromMe: true},
+			},
+			replyTarget:  "signal:local:rec",
+			wantRedirect: "signal:local:rec",
+		},
+		{
+			name: "compatible local hash copy redirects to matching numeric send ID",
+			rows: []Message{
+				{MessageID: "signal:local:same", SourceID: "local:same", Body: "short", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:1700000004000", Body: "longer same send", TimestampMS: t2, IsFromMe: true},
+			},
+			replyTarget:  "signal:local:same",
+			wantRedirect: "signal:1700000004000",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { store.Close() }()
+
+			for _, m := range tc.rows {
+				m.ConversationID = chat
+				m.SenderNumber = sender
+				m.SourcePlatform = "signal"
+				if err := store.UpsertMessage(&m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID:      "signal:reply",
+				ConversationID: chat,
+				SenderNumber:   "+1666",
+				Body:           "reply",
+				TimestampMS:    t2 + 1000,
+				ReplyToID:      tc.replyTarget,
+				SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if store, err = New(path); err != nil {
+				t.Fatal(err)
+			}
+			reply, err := store.GetMessageByID("signal:reply")
+			if err != nil || reply == nil {
+				t.Fatalf("reply = %+v, %v", reply, err)
+			}
+			if reply.ReplyToID != tc.wantRedirect {
+				t.Fatalf("reply.ReplyToID = %q, want %q", reply.ReplyToID, tc.wantRedirect)
+			}
+		})
+	}
+}

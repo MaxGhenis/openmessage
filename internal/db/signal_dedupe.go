@@ -5,8 +5,10 @@ package db
 // longest body, then lowest message_id. kept_id is the best one's message_id.
 const signalDuplicateRanks = `
 	SELECT
-		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key,
-		ROW_NUMBER() OVER ranked AS rn, FIRST_VALUE(message_id) OVER ranked AS kept_id
+		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id,
+		ROW_NUMBER() OVER ranked AS rn,
+		FIRST_VALUE(message_id) OVER ranked AS kept_id,
+		FIRST_VALUE(source_id) OVER ranked AS kept_source_id
 	FROM messages
 	WHERE source_platform = 'signal' AND timestamp_ms > 0
 	WINDOW ranked AS (
@@ -59,7 +61,17 @@ func (s *Store) dedupeSignalMessages() error {
 	if _, err := tx.Exec(`
 		UPDATE messages SET reply_to_id = copy.kept_id
 		FROM (` + signalDuplicateRanks + `) AS copy
-		WHERE copy.rn > 1 AND messages.reply_to_id = copy.message_id`); err != nil {
+		WHERE copy.rn > 1
+			AND messages.conversation_id = copy.conversation_id
+			AND messages.reply_to_id = copy.message_id
+			AND copy.message_id NOT LIKE 'signal:missing-edit:%'
+			AND copy.kept_id NOT LIKE 'signal:missing-edit:%'
+			AND trim(copy.source_id) NOT LIKE 'received:%'
+			AND trim(copy.kept_source_id) NOT LIKE 'received:%'
+			AND (NOT (copy.message_id GLOB 'signal:[0-9]*' AND substr(copy.message_id, 8) NOT GLOB '*[^0-9]*')
+				OR copy.message_id = 'signal:' || copy.timestamp_ms)
+			AND (NOT (copy.kept_id GLOB 'signal:[0-9]*' AND substr(copy.kept_id, 8) NOT GLOB '*[^0-9]*')
+				OR copy.kept_id = 'signal:' || copy.timestamp_ms)`); err != nil {
 		return err
 	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {

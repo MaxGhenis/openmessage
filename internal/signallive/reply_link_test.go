@@ -81,6 +81,9 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 		{"theirs, after an edit, when another message was received at the edit time",
 			&db.Message{MessageID: "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+m, ""), SourceID: "received:" + signalIncomingSourceID(thread, chainTaylor, chainStart+m, ""), Body: "received-at-edit-time", TimestampMS: chainStart + m, SenderNumber: chainTaylor},
 			[]chainStep{theirs, edit(m, "theirs 2", false), reply(quoteOf(m, chainTaylor))}, "theirs 2"},
+		{"mine, after an edit, when an outgoing Desktop row was received at the edit time",
+			&db.Message{MessageID: localOutgoingMessageID(thread, chainStart+m, ""), SourceID: "received:local:abc", Body: "outgoing-received-at-edit", TimestampMS: chainStart + m, SenderNumber: chainMe, IsFromMe: true},
+			[]chainStep{mine, edit(m, "mine 2", true), reply(quoteOf(m, chainMe))}, "mine 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := openChainBridge(t, t.TempDir())
