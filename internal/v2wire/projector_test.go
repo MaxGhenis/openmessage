@@ -555,6 +555,10 @@ type projectorTestClock struct{ now time.Time }
 
 func (c *projectorTestClock) Now() time.Time { return c.now }
 
+func (c *projectorTestClock) NewTimer(delay time.Duration) messaging.Timer {
+	return messaging.SystemClock{}.NewTimer(delay)
+}
+
 type projectorTestEvents struct {
 	messages        int
 	conversations   int
@@ -2143,24 +2147,32 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 	}
 }
 
-func TestProjectorDeferredOverflowRecoversOldestWithoutRestart(t *testing.T) {
-	prevMax := projectorMaxDeferred
-	projectorMaxDeferred = 2
-	t.Cleanup(func() { projectorMaxDeferred = prevMax })
+func TestProjectorDeferredRoundRobinRecoversAcrossMultiScanDelayTiesAndHealthyRows(t *testing.T) {
+	prevBudget := projectorMaxDeferredPerScan
+	projectorMaxDeferredPerScan = 2
+	t.Cleanup(func() { projectorMaxDeferredPerScan = prevBudget })
 
 	legacy, v2 := openMigratedTestStores(t)
 	nowMS := time.Now().UnixMilli()
+	// Seed 4 adopted Google threads: 3 will be deferred (sharing tied timestamps
+	// at a fixed clock) alongside 1 healthy thread in the middle so we verify:
+	// (1) multi-scan delayed recovery never forgets earlier deferred items,
+	// (2) tied timestamps are never skipped, and
+	// (3) healthy confirmations are published exactly once (never republished).
 	threads := []struct {
 		legacyID string
 		name     string
 		phone    string
 		remoteID string
+		healthy  bool
 	}{
-		{legacyID: "google-overflow-1", name: "Overflow1", phone: "+15550010001", remoteID: "gm-overflow-1"},
-		{legacyID: "google-overflow-2", name: "Overflow2", phone: "+15550010002", remoteID: "gm-overflow-2"},
-		{legacyID: "google-overflow-3", name: "Overflow3", phone: "+15550010003", remoteID: "gm-overflow-3"},
+		{legacyID: "google-rr-a", name: "RRA", phone: "+15550010001", remoteID: "gm-rr-a", healthy: false},
+		{legacyID: "google-rr-healthy", name: "RRHealthy", phone: "+15550010002", remoteID: "gm-rr-h", healthy: true},
+		{legacyID: "google-rr-b", name: "RRB", phone: "+15550010003", remoteID: "gm-rr-b", healthy: false},
+		{legacyID: "google-rr-c", name: "RRC", phone: "+15550010004", remoteID: "gm-rr-c", healthy: false},
 	}
 	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	fixedClock := &projectorTestClock{now: time.UnixMilli(nowMS)}
 	for _, th := range threads {
 		v2ID := v2keys.DeriveID("conversation", googleAccountID, th.legacyID)
 		if err := legacy.UpsertConversation(&db.Conversation{
@@ -2193,22 +2205,24 @@ func TestProjectorDeferredOverflowRecoversOldestWithoutRestart(t *testing.T) {
 			t.Fatalf("v2.ReplaceConversationParticipants(%s): %v", th.legacyID, err)
 		}
 		adapter.EnqueueTextResult(bridge.SendResult{
-			RemoteMessageID: th.remoteID, AcceptedAt: time.Now(), EchoExpected: true,
+			RemoteMessageID: th.remoteID, AcceptedAt: fixedClock.Now(), EchoExpected: true,
 		})
 	}
 	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
-	service := newSubmitTestService(t, v2, registry, nil)
+	service, err := messaging.NewMessageService(v2, registry, nil, fixedClock, messaging.CryptoIDSource{})
+	if err != nil {
+		t.Fatalf("NewMessageService(): %v", err)
+	}
 	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
 
 	subs := make([]messaging.Submission, 0, len(threads))
-	for i, th := range threads {
-		if i > 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
+	for _, th := range threads {
+		// Intentionally do NOT advance fixedClock so all 4 confirmations share
+		// the exact same UpdatedAtMS timestamp (testing tied-timestamp pagination).
 		sub, err := SubmitText(context.Background(), deps, TextInput{
 			ConversationID: th.legacyID,
-			Body:           "overflow body " + th.legacyID,
-			IdempotencyKey: "overflow-key-" + th.legacyID,
+			Body:           "rr body " + th.legacyID,
+			IdempotencyKey: "rr-key-" + th.legacyID,
 		})
 		if err != nil {
 			t.Fatalf("SubmitText(%s): %v", th.legacyID, err)
@@ -2218,9 +2232,10 @@ func TestProjectorDeferredOverflowRecoversOldestWithoutRestart(t *testing.T) {
 		}
 		subs = append(subs, sub)
 	}
-	// Clear rosters on all 3 threads so capacity+1 (3 > 2) confirmations defer,
-	// evicting the oldest (threads[0]) from cursor.deferred.
 	for _, th := range threads {
+		if th.healthy {
+			continue
+		}
 		if err := legacy.UpsertConversation(&db.Conversation{
 			ConversationID: th.legacyID, Name: th.name, Participants: `[]`,
 			LastMessageTS: nowMS + 1000, SourcePlatform: "sms",
@@ -2229,68 +2244,142 @@ func TestProjectorDeferredOverflowRecoversOldestWithoutRestart(t *testing.T) {
 		}
 	}
 
-	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	outbox, err := sqlite.NewOutboxRepository(v2, fixedClock.Now)
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
-	row0, err := outbox.FindByID(context.Background(), subs[0].OutboxID)
-	if err != nil {
-		t.Fatalf("FindByID(0): %v", err)
+	rows := make([]sqlite.OutboxItem, len(subs))
+	for i, s := range subs {
+		r, err := outbox.FindByID(context.Background(), s.OutboxID)
+		if err != nil {
+			t.Fatalf("FindByID(%d): %v", i, err)
+		}
+		rows[i] = r
 	}
-	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop()}
-	cursor := newProjectorCursor(0)
-	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
-		t.Fatalf("scan 1 (overflow) error = %v, want errProjectionTargetUnverifiable", err)
-	}
-	if len(cursor.deferred) != 2 {
-		t.Fatalf("len(cursor.deferred) = %d, want bounded cap 2", len(cursor.deferred))
-	}
-	if _, stillInMap := cursor.deferred[row0.OutboxID]; stillInMap {
-		t.Fatalf("oldest row %q should have been evicted from deferred cap", row0.OutboxID)
-	}
-	if cursor.evictedOldestMS == 0 {
-		t.Fatal("cursor.evictedOldestMS = 0, want recorded evicted watermark")
+	if rows[0].UpdatedAtMS != rows[2].UpdatedAtMS || rows[2].UpdatedAtMS != rows[3].UpdatedAtMS {
+		t.Fatalf("expected tied timestamps across deferred rows, got %d, %d, %d", rows[0].UpdatedAtMS, rows[2].UpdatedAtMS, rows[3].UpdatedAtMS)
 	}
 
-	// Restore ONLY the evicted oldest thread's roster while the other 2 remain
-	// blocked at full deferred capacity; next scan must recover row0 without restart.
-	if err := legacy.UpsertConversation(&db.Conversation{
-		ConversationID: threads[0].legacyID, Name: threads[0].name,
-		Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, threads[0].name, threads[0].phone),
-		LastMessageTS: nowMS + 2000, SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatalf("restore roster(0): %v", err)
-	}
+	events := &projectorTestEvents{}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop(), Now: fixedClock.Now}
+	cursor := newProjectorCursor(0)
+
+	// Scan 1: healthy row projects once; 3 tied rows defer.
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
-		t.Fatalf("scan 2 error = %v, want errProjectionTargetUnverifiable (threads 1&2 still blocked)", err)
+		t.Fatalf("scan 1 error = %v, want errProjectionTargetUnverifiable", err)
 	}
-	if msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(row0.TransportRequestID)); err != nil || msg == nil || msg.ConversationID != threads[0].legacyID {
-		t.Fatalf("evicted oldest confirmation did not recover without restart: (%+v, %v)", msg, err)
+	if len(cursor.deferred) != 3 {
+		t.Fatalf("len(cursor.deferred) = %d, want 3", len(cursor.deferred))
+	}
+
+	// Run multiple unsuccessful scans (budget=2 per scan) BEFORE restoring any roster.
+	for scan := 2; scan <= 4; scan++ {
+		if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+			t.Fatalf("scan %d error = %v, want errProjectionTargetUnverifiable", scan, err)
+		}
+		if len(cursor.deferred) != 3 {
+			t.Fatalf("scan %d len(cursor.deferred) = %d, want 3 retained across scans", scan, len(cursor.deferred))
+		}
+	}
+
+	// Restore A (index 0) and C (index 3) after multiple failed scans; round-robin
+	// scans must project both cleanly while leaving healthy published exactly once.
+	for _, idx := range []int{0, 3} {
+		th := threads[idx]
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: th.legacyID, Name: th.name,
+			Participants:  fmt.Sprintf(`[{"name":%q,"number":%q}]`, th.name, th.phone),
+			LastMessageTS: nowMS + 2000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("restore roster(%s): %v", th.legacyID, err)
+		}
+	}
+	for scan := 5; scan <= 6; scan++ {
+		if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+			t.Fatalf("scan %d error = %v, want errProjectionTargetUnverifiable (B still blocked)", scan, err)
+		}
+	}
+	if len(cursor.deferred) != 1 {
+		t.Fatalf("len(cursor.deferred) after A&C recovery = %d, want 1 (only B remaining)", len(cursor.deferred))
+	}
+	for _, idx := range []int{0, 1, 3} {
+		msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(rows[idx].TransportRequestID))
+		if err != nil || msg == nil || msg.ConversationID != threads[idx].legacyID {
+			t.Fatalf("row %d (%s) = (%+v, %v), want projected", idx, threads[idx].legacyID, msg, err)
+		}
+	}
+
+	// Verify exact publication counts: healthy, A, and C each published EXACTLY once,
+	// never republished across subsequent round-robin scans.
+	pubCounts := map[string]int{}
+	for _, cid := range events.conversationIDs {
+		pubCounts[cid]++
+	}
+	for _, idx := range []int{0, 1, 3} {
+		if pubCounts[threads[idx].legacyID] != 1 {
+			t.Fatalf("publish count for %q = %d, want exactly 1 (events=%v)", threads[idx].legacyID, pubCounts[threads[idx].legacyID], events.conversationIDs)
+		}
+	}
+	if pubCounts[threads[2].legacyID] != 0 {
+		t.Fatalf("blocked thread %q publish count = %d, want 0", threads[2].legacyID, pubCounts[threads[2].legacyID])
 	}
 }
 
 func TestProjectorDoesNotResurrectRevokedWhatsAppMessageOnReplay(t *testing.T) {
 	for _, consolidate := range []bool{false, true} {
-		name := "ordinary adopted replay"
+		name := "ordinary adopted pre-upgrade revoke without tombstone"
 		if consolidate {
-			name = "consolidated alias replay"
+			name = "consolidated alias pre-upgrade revoke without tombstone"
 		}
 		t.Run(name, func(t *testing.T) {
-			legacy, v2 := openMigratedTestStores(t)
+			root := t.TempDir()
+			legacyPath := filepath.Join(root, "messages.db")
+			legacy, err := db.New(legacyPath)
+			if err != nil {
+				t.Fatalf("db.New(): %v", err)
+			}
+			t.Cleanup(func() { _ = legacy.Close() })
+			v2, err := sqlite.Open(filepath.Join(root, "v2.sqlite3"))
+			if err != nil {
+				t.Fatalf("sqlite.Open(): %v", err)
+			}
+			t.Cleanup(func() { _ = v2.Close() })
+
 			const waLegacyID = "whatsapp:15550002222@s.whatsapp.net"
 			const waCanonicalID = "whatsapp:15550002222-canonical@s.whatsapp.net"
+			const nowMS int64 = 1_700_000_000_000
 			waV2ID := v2keys.DeriveID("conversation", whatsappAccountID, waLegacyID)
 
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: waLegacyID, Name: "Peer",
+				Participants:  `[{"name":"Peer","number":"+15550002222"}]`,
+				LastMessageTS: nowMS, SourcePlatform: "whatsapp",
+			}); err != nil {
+				t.Fatalf("UpsertConversation(waLegacyID): %v", err)
+			}
 			if consolidate {
 				if err := legacy.UpsertConversation(&db.Conversation{
-					ConversationID: waCanonicalID,
-					Name:           "Canonical WhatsApp",
-					Participants:   `[{"name":"Peer","number":"+15550002222"}]`,
-					LastMessageTS:  1_700_000_000_000,
-					SourcePlatform: "whatsapp",
+					ConversationID: waCanonicalID, Name: "Canonical WhatsApp",
+					Participants:  `[{"name":"Peer","number":"+15550002222"}]`,
+					LastMessageTS: nowMS, SourcePlatform: "whatsapp",
 				}); err != nil {
 					t.Fatalf("UpsertConversation(canonical): %v", err)
 				}
+			}
+			if err := v2.UpsertAccount(sqlite.Account{
+				AccountID: whatsappAccountID, BridgeKey: "whatsmeow", DisplayName: "WhatsApp",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertAccount(): %v", err)
+			}
+			if err := v2.UpsertConversation(sqlite.Conversation{
+				ConversationID: waV2ID, AccountID: whatsappAccountID, RemoteConversationID: waLegacyID,
+				Kind: sqlite.ConversationKindDirect, Title: "Peer",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(v2): %v", err)
 			}
 
 			adapter := scripted.New(whatsappAccountID, bridge.PlatformWhatsApp)
@@ -2330,11 +2419,26 @@ func TestProjectorDoesNotResurrectRevokedWhatsAppMessageOnReplay(t *testing.T) {
 				t.Fatalf("initial projected message = (%+v, %v), want present", got, err)
 			}
 
-			// Simulate WhatsApp revoke: legacy deletes the message, v2 marks it deleted
-			// while retaining its body, and optionally MergeConversationIDs consolidates.
-			if err := legacy.DeleteMessageByID("whatsapp:wa-revoked-1"); err != nil {
-				t.Fatalf("DeleteMessageByID(): %v", err)
+			// Simulate a pre-upgrade revoke: delete the legacy message row directly
+			// WITHOUT inserting any deleted_message_tombstones row, while v2 records
+			// state = 'deleted'. This guarantees the projector's MessageStateDeleted
+			// guard itself is exercised (not masked by tombstones).
+			rawDB, err := sql.Open("sqlite", legacyPath)
+			if err != nil {
+				t.Fatalf("sql.Open(): %v", err)
 			}
+			t.Cleanup(func() { _ = rawDB.Close() })
+			if _, err := rawDB.Exec(`DELETE FROM messages WHERE message_id = ?`, "whatsapp:wa-revoked-1"); err != nil {
+				t.Fatalf("DELETE FROM messages: %v", err)
+			}
+			var tombstoneCount int
+			if err := rawDB.QueryRow(`SELECT COUNT(*) FROM deleted_message_tombstones`).Scan(&tombstoneCount); err != nil {
+				t.Fatalf("count tombstones: %v", err)
+			}
+			if tombstoneCount != 0 {
+				t.Fatalf("deleted_message_tombstones count = %d, want 0 (pre-upgrade revoke has no tombstone)", tombstoneCount)
+			}
+
 			msgRepo, err := sqlite.NewMessageRepository(v2, time.Now)
 			if err != nil {
 				t.Fatalf("NewMessageRepository(): %v", err)
@@ -2363,8 +2467,8 @@ func TestProjectorDoesNotResurrectRevokedWhatsAppMessageOnReplay(t *testing.T) {
 				}
 			}
 
-			// Daemon restart replays from cursor(0): revoked message must NOT be resurrected
-			// and no event may be published.
+			// Daemon restart replays from cursor(0): revoked message must NOT be
+			// resurrected and no event may be published.
 			replayEvents := &projectorTestEvents{}
 			replayProjector := Projector{
 				V2Store: v2, Outbox: outbox, Legacy: legacy, Events: replayEvents,
@@ -2375,7 +2479,7 @@ func TestProjectorDoesNotResurrectRevokedWhatsAppMessageOnReplay(t *testing.T) {
 				t.Fatalf("projectConfirmedSince(replay after revoke): %v", err)
 			}
 			if got, err := legacy.GetMessageByID("whatsapp:wa-revoked-1"); err != nil || got != nil {
-				t.Fatalf("revoked message was resurrected on replay: (%+v, %v)", got, err)
+				t.Fatalf("revoked message was resurrected on replay without tombstone: (%+v, %v)", got, err)
 			}
 			if len(replayEvents.conversationIDs) != 0 {
 				t.Fatalf("replay published events = %v, want none for revoked message", replayEvents.conversationIDs)

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,7 +23,10 @@ const (
 	projectorReplayWindow      = 24 * time.Hour
 )
 
-var projectorMaxDeferred = 512
+// projectorMaxDeferredPerScan bounds how many deferred unverifiable-target
+// confirmations are retried on a single scan, rotating round-robin across scans
+// without evicting recoverable rows within projectorReplayWindow.
+var projectorMaxDeferredPerScan = 64
 
 // EventPublisher is the cycle-free subset of web.EventBroker used by the
 // projector. internal/web imports v2wire for its handlers, so v2wire cannot
@@ -49,12 +51,10 @@ type Projector struct {
 }
 
 type projectorCursor struct {
-	updatedAtMS     int64
-	processedRows   map[projectorRowKey]struct{}
-	deferred        map[string]sqlite.PendingRow
-	evictedOldestMS int64
-	evictedScanMS   int64
-	evictedDone     map[string]struct{}
+	updatedAtMS   int64
+	processedRows map[projectorRowKey]struct{}
+	deferred      map[string]sqlite.PendingRow
+	deferredOrder []string
 }
 
 type projectorRowKey struct {
@@ -385,36 +385,39 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 		earliestFailedMS int64
 		hasFailure       bool
 	)
-	// Retry previously deferred unverifiable-target confirmations independently
-	// of the main scan watermark so an unresolved roster or temporarily absent
-	// legacy thread never pins subsequent confirmations or grows processedRows.
-	if len(cursor.deferred) > 0 {
-		deferredRows := make([]sqlite.PendingRow, 0, len(cursor.deferred))
-		for _, row := range cursor.deferred {
-			deferredRows = append(deferredRows, row)
-		}
-		sort.Slice(deferredRows, func(i, j int) bool {
-			if deferredRows[i].UpdatedAtMS != deferredRows[j].UpdatedAtMS {
-				return deferredRows[i].UpdatedAtMS < deferredRows[j].UpdatedAtMS
-			}
-			return deferredRows[i].OutboxID < deferredRows[j].OutboxID
-		})
+	// Retry previously deferred unverifiable-target confirmations round-robin
+	// with a per-scan budget, independently of the main scan watermark, so an
+	// unresolved roster or temporarily absent legacy thread never pins later
+	// confirmations, never republishes healthy rows, and never drops recoverable
+	// work within projectorReplayWindow.
+	if len(cursor.deferredOrder) > 0 {
+		budget := max(projectorMaxDeferredPerScan, 1)
 		nowMS := p.now().UnixMilli()
-		for _, row := range deferredRows {
-			if row.UpdatedAtMS > 0 && nowMS-row.UpdatedAtMS > projectorReplayWindow.Milliseconds() {
-				delete(cursor.deferred, row.OutboxID)
+		remaining := len(cursor.deferredOrder)
+		retried := 0
+		for remaining > 0 && retried < budget {
+			id := cursor.deferredOrder[0]
+			cursor.deferredOrder[0] = ""
+			cursor.deferredOrder = cursor.deferredOrder[1:]
+			remaining--
+			row, ok := cursor.deferred[id]
+			if !ok {
 				continue
 			}
+			if row.UpdatedAtMS > 0 && nowMS-row.UpdatedAtMS > projectorReplayWindow.Milliseconds() {
+				delete(cursor.deferred, id)
+				continue
+			}
+			retried++
 			if err := p.projectMessageRow(ctx, repository, row); err != nil {
 				batchErr = errors.Join(batchErr, err)
+				cursor.deferredOrder = append(cursor.deferredOrder, id)
 				continue
 			}
-			delete(cursor.deferred, row.OutboxID)
+			delete(cursor.deferred, id)
 		}
-	}
-	if cursor.evictedOldestMS > 0 {
-		if err := p.rescanEvictedDeferredPage(ctx, repository, cursor); err != nil {
-			batchErr = errors.Join(batchErr, err)
+		if len(cursor.deferredOrder) == 0 {
+			cursor.deferredOrder = nil
 		}
 	}
 	for _, row := range rows {
@@ -674,111 +677,14 @@ func (c *projectorCursor) advanceTo(updatedAtMS int64) {
 	}
 }
 
-func (p *Projector) rescanEvictedDeferredPage(
-	ctx context.Context,
-	repository *sqlite.MessageRepository,
-	cursor *projectorCursor,
-) error {
-	minRetainMS := p.now().Add(-projectorReplayWindow).UnixMilli()
-	if cursor.evictedOldestMS < minRetainMS {
-		cursor.evictedOldestMS = minRetainMS
-	}
-	if cursor.evictedOldestMS > cursor.updatedAtMS {
-		cursor.clearEvicted()
-		return nil
-	}
-	scanStart := cursor.evictedScanMS
-	if scanStart < cursor.evictedOldestMS {
-		scanStart = cursor.evictedOldestMS
-	}
-	sinceMS := scanStart
-	if sinceMS > 0 {
-		sinceMS--
-	}
-	pageLimit := max(projectorMaxDeferred, 1)
-	page, err := p.Outbox.ListConfirmedSince(ctx, sinceMS, pageLimit)
-	if err != nil {
-		return fmt.Errorf("rescan evicted deferred confirmations: %w", err)
-	}
-	var (
-		pageErr      error
-		stillPending bool
-		lastSeenMS   int64
-	)
-	for _, row := range page {
-		if row.UpdatedAtMS > cursor.updatedAtMS {
-			break
-		}
-		lastSeenMS = row.UpdatedAtMS
-		if row.State != sqlite.OutboxConfirmed {
-			continue
-		}
-		if _, inDeferred := cursor.deferred[row.OutboxID]; inDeferred {
-			continue
-		}
-		if _, done := cursor.evictedDone[row.OutboxID]; done {
-			continue
-		}
-		switch row.Kind {
-		case sqlite.OutboxKindText, sqlite.OutboxKindMedia:
-			if perr := p.projectMessageRow(ctx, repository, row); perr != nil {
-				pageErr = errors.Join(pageErr, perr)
-				stillPending = true
-				continue
-			}
-		}
-		if cursor.evictedDone == nil {
-			cursor.evictedDone = make(map[string]struct{})
-		}
-		cursor.evictedDone[row.OutboxID] = struct{}{}
-	}
-	if len(page) < pageLimit || lastSeenMS >= cursor.updatedAtMS {
-		if !stillPending {
-			cursor.clearEvicted()
-		} else {
-			cursor.evictedScanMS = cursor.evictedOldestMS
-		}
-		return pageErr
-	}
-	if lastSeenMS > scanStart {
-		cursor.evictedScanMS = lastSeenMS
-	} else {
-		cursor.evictedScanMS = scanStart + 1
-	}
-	return pageErr
-}
-
-func (c *projectorCursor) clearEvicted() {
-	c.evictedOldestMS = 0
-	c.evictedScanMS = 0
-	c.evictedDone = nil
-}
-
 func (c *projectorCursor) deferRow(row sqlite.PendingRow) {
 	if c.deferred == nil {
 		c.deferred = make(map[string]sqlite.PendingRow)
 	}
-	c.deferred[row.OutboxID] = row
-	limit := max(projectorMaxDeferred, 1)
-	for len(c.deferred) > limit {
-		var oldestID string
-		var oldestMS int64
-		first := true
-		for id, candidate := range c.deferred {
-			if first || candidate.UpdatedAtMS < oldestMS || (candidate.UpdatedAtMS == oldestMS && id < oldestID) {
-				oldestID = id
-				oldestMS = candidate.UpdatedAtMS
-				first = false
-			}
-		}
-		delete(c.deferred, oldestID)
-		if oldestMS > 0 && (c.evictedOldestMS == 0 || oldestMS < c.evictedOldestMS) {
-			c.evictedOldestMS = oldestMS
-			if c.evictedScanMS == 0 || oldestMS < c.evictedScanMS {
-				c.evictedScanMS = oldestMS
-			}
-		}
+	if _, exists := c.deferred[row.OutboxID]; !exists {
+		c.deferredOrder = append(c.deferredOrder, row.OutboxID)
 	}
+	c.deferred[row.OutboxID] = row
 }
 
 func (c *projectorCursor) processedCountAt(updatedAtMS int64) int {
