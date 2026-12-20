@@ -652,6 +652,7 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 	if strings.HasPrefix(toStore.ReplyToID, "whatsapp:") {
 		stanzaID := strings.TrimSpace(strings.TrimPrefix(toStore.ReplyToID, "whatsapp:"))
 		if stanzaID != "" {
+			toStore.ReplyQuoteStanzaID = stanzaID
 			resolvedReplyID, rerr := resolveWhatsAppReplyToIDTx(tx, toStore.ConversationID, toStore.MessageID, toStore.ReplyToID, stanzaID)
 			if rerr != nil {
 				return rerr
@@ -662,6 +663,11 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 
 	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
 		return err
+	}
+	if toStore.ReplyQuoteStanzaID != "" {
+		if err := upsertWhatsAppReplyQuoteStanzaTx(tx, toStore.ConversationID, toStore.MessageID, toStore.ReplyQuoteStanzaID); err != nil {
+			return err
+		}
 	}
 	if toStore.IsFromMe {
 		if err := recordSendKeyDeliveryTx(tx, toStore.MessageID, toStore.MessageID, toStore.Status, 0); err != nil {
@@ -772,6 +778,11 @@ func (s *Store) RecordConfirmedSendPreservingConversationWithGuard(
 	}
 	if err := s.upsertMessageAndIndexTx(tx, &send); err != nil {
 		return "", false, err
+	}
+	if send.ReplyQuoteStanzaID != "" {
+		if err := upsertWhatsAppReplyQuoteStanzaTx(tx, send.ConversationID, send.MessageID, send.ReplyQuoteStanzaID); err != nil {
+			return "", false, err
+		}
 	}
 	if err := bumpConversationTimestampExec(tx, send.ConversationID, send.TimestampMS); err != nil {
 		return "", false, err
@@ -1273,6 +1284,9 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 	if _, err := s.deleteMessages(tx, `message_id = ?`, messageID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
 	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
 		!strings.HasPrefix(trimmed, "tmp_") &&
 		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&
@@ -1721,6 +1735,46 @@ func (s *Store) GetMessageIDByConversationSourceID(conversationID, sourceID stri
 		return "", fmt.Errorf("lookup legacy message by conversation %q and source_id %q: %w", conversationID, sourceID, err)
 	}
 	return messageID, nil
+}
+
+func upsertWhatsAppReplyQuoteStanzaTx(tx *sql.Tx, conversationID, messageID, stanzaID string) error {
+	conversationID = strings.TrimSpace(conversationID)
+	messageID = strings.TrimSpace(messageID)
+	stanzaID = strings.TrimPrefix(strings.TrimSpace(stanzaID), "whatsapp:")
+	if conversationID == "" || messageID == "" || stanzaID == "" {
+		return nil
+	}
+	_, err := tx.Exec(`
+		INSERT INTO whatsapp_reply_quote_stanzas (message_id, conversation_id, stanza_id)
+		VALUES (?, ?, ?)
+		ON CONFLICT(message_id) DO UPDATE SET
+			conversation_id = excluded.conversation_id,
+			stanza_id = excluded.stanza_id
+	`, messageID, conversationID, stanzaID)
+	return err
+}
+
+// GetWhatsAppReplyQuoteStanzaID returns the authoritative wire quote stanza ID
+// stored independently of the local reply_to_id navigation link, or "" when no
+// separate stanza record exists (such as pre-upgrade legacy rows).
+func (s *Store) GetWhatsAppReplyQuoteStanzaID(conversationID, messageID string) (string, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(conversationID) == "" || strings.TrimSpace(messageID) == "" {
+		return "", nil
+	}
+	var stanzaID string
+	err := s.db.QueryRow(`
+		SELECT stanza_id
+		FROM whatsapp_reply_quote_stanzas
+		WHERE message_id = ? AND conversation_id = ?
+		LIMIT 1
+	`, messageID, conversationID).Scan(&stanzaID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup whatsapp reply quote stanza for %q: %w", messageID, err)
+	}
+	return strings.TrimSpace(stanzaID), nil
 }
 
 func resolveWhatsAppReplyToIDTx(tx *sql.Tx, conversationID, messageID, candidateReplyID, stanzaID string) (string, error) {

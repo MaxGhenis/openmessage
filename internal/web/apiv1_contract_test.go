@@ -1350,7 +1350,7 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 			if err != nil {
 				t.Fatal(err)
 			}
-			return h.request(t, http.MethodPost, "/api/v1/outbox/text", "application/json", payload)
+			return h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", payload)
 		}
 
 		firstResp := postWAReply(t, "whatsapp:original")
@@ -1405,7 +1405,7 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertA3Status(t, h.request(t, http.MethodPost, "/api/v1/outbox/text", "application/json", upgradeReplayA), http.StatusConflict)
+		assertA3Status(t, h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", upgradeReplayA), http.StatusConflict)
 	})
 }
 

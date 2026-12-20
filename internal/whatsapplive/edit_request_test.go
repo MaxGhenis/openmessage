@@ -239,20 +239,9 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "whatsapp:wa-r5-explicit-source",
 		},
 		{
-			MessageID: "whatsapp:reply-to-bare", ConversationID: convoID,
-			Body: "projected reply to bare source parent", TimestampMS: nowMS - 1_000,
-			Status: "sent", IsFromMe: true, ReplyToID: "whatsapp:original",
-			SourcePlatform: "whatsapp", SourceID: "reply-to-bare",
-		},
-		{
-			MessageID: "whatsapp:reply-to-prefixed", ConversationID: convoID,
-			Body: "projected reply to prefixed source parent", TimestampMS: nowMS - 900,
-			Status: "sent", IsFromMe: true, ReplyToID: "whatsapp:wa-r5-lid",
-			SourcePlatform: "whatsapp", SourceID: "reply-to-prefixed",
-		},
-		{
 			// Pre-upgrade reply storing wire stanza "whatsapp:remote-1" (quoting
-			// whatsapp:original whose SourceID is "remote-1", NOT colliding whatsapp:remote-1).
+			// whatsapp:original whose SourceID is "remote-1", NOT colliding whatsapp:remote-1)
+			// with NO row in whatsapp_reply_quote_stanzas.
 			MessageID: "whatsapp:pre-upgrade-reply", ConversationID: convoID,
 			Body: "pre-upgrade reply", TimestampMS: nowMS - 800,
 			Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-1",
@@ -262,6 +251,41 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 		if err := store.UpsertMessage(m); err != nil {
 			t.Fatalf("UpsertMessage(%s): %v", m.MessageID, err)
 		}
+	}
+	// Post-upgrade projected reply to Parent A (persisting authoritative stanza "remote-1").
+	if _, wrote, err := store.RecordConfirmedSendPreservingConversationWithGuard(&db.Message{
+		MessageID: "whatsapp:reply-to-bare", ConversationID: convoID,
+		Body: "projected reply to bare source parent", TimestampMS: nowMS - 1_000,
+		Status: "sent", IsFromMe: true, ReplyToID: "whatsapp:original",
+		ReplyQuoteStanzaID: "remote-1", SourcePlatform: "whatsapp", SourceID: "reply-to-bare",
+	}, nil); err != nil || !wrote {
+		t.Fatalf("RecordConfirmedSend(reply-to-bare) = (%v, %v)", wrote, err)
+	}
+	// Post-upgrade echoed reply to colliding Parent B (incoming wire stanza "whatsapp:remote-2"
+	// resolves local ReplyToID to "whatsapp:remote-1" while persisting stanza "remote-2").
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
+		MessageID: "whatsapp:reply-to-colliding-b", ConversationID: convoID,
+		Body: "echoed reply to colliding parent B", TimestampMS: nowMS - 950,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "reply-to-colliding-b",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-to-colliding-b): %v", err)
+	}
+	if gotB, err := store.GetMessageByID("whatsapp:reply-to-colliding-b"); err != nil || gotB == nil || gotB.ReplyToID != "whatsapp:remote-1" {
+		t.Fatalf("reply-to-colliding-b stored ReplyToID = (%+v, %v), want whatsapp:remote-1", gotB, err)
+	}
+	// Post-upgrade echoed reply to prefixed-source parent (incoming wire stanza
+	// "whatsapp:wa-r5-explicit-source" resolves local ReplyToID to "whatsapp:wa-r5-lid").
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
+		MessageID: "whatsapp:reply-to-prefixed", ConversationID: convoID,
+		Body: "echoed reply to prefixed source parent", TimestampMS: nowMS - 900,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:wa-r5-explicit-source",
+		SourcePlatform: "whatsapp", SourceID: "reply-to-prefixed",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-to-prefixed): %v", err)
+	}
+	if gotP, err := store.GetMessageByID("whatsapp:reply-to-prefixed"); err != nil || gotP == nil || gotP.ReplyToID != "whatsapp:wa-r5-lid" {
+		t.Fatalf("reply-to-prefixed stored ReplyToID = (%+v, %v), want whatsapp:wa-r5-lid", gotP, err)
 	}
 
 	b := connectedMediaTestBridge()
@@ -287,8 +311,9 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 		replyMsgID   string
 		wantStanzaID string
 	}{
-		{name: "projected reply to bare source_id parent", replyMsgID: "whatsapp:reply-to-bare", wantStanzaID: "remote-1"},
-		{name: "projected reply to prefixed source_id parent", replyMsgID: "whatsapp:reply-to-prefixed", wantStanzaID: "wa-r5-explicit-source"},
+		{name: "projected reply to bare source_id parent A", replyMsgID: "whatsapp:reply-to-bare", wantStanzaID: "remote-1"},
+		{name: "echoed reply to colliding parent B (stored reply_to_id whatsapp:remote-1)", replyMsgID: "whatsapp:reply-to-colliding-b", wantStanzaID: "remote-2"},
+		{name: "echoed reply to prefixed source_id parent", replyMsgID: "whatsapp:reply-to-prefixed", wantStanzaID: "wa-r5-explicit-source"},
 		{name: "pre-upgrade reply with colliding wire stanza ID", replyMsgID: "whatsapp:pre-upgrade-reply", wantStanzaID: "remote-1"},
 	}
 	for _, tc := range cases {

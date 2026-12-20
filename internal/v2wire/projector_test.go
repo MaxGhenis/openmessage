@@ -2472,34 +2472,18 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	}); err != nil {
 		t.Fatalf("ImportMessage(bare quote overwrite): %v", err)
 	}
-	bareQuoteRow, err := outbox.FindByIdempotencyKey(context.Background(), whatsappAccountID, "wa-prefixed-src-reply-1")
-	if err != nil {
-		t.Fatalf("FindByIdempotencyKey(wa-prefixed-src-reply-1): %v", err)
-	}
-	// Point the confirmed outbox row's local message to the bare-quote message and replay.
+	// Replay the actual confirmed outbox row through projectConfirmedSince with a
+	// fresh cursor (simulating daemon restart after v2 ingest updated the row's
+	// ReplyToRemoteID to the bare stanza ID "wa-r5-explicit-source").
 	replayCursor := newProjectorCursor(0)
-	if err := projector.projectMessageRow(context.Background(), msgRepo, sqlite.PendingRow{
-		OutboxItem: sqlite.OutboxItem{
-			OutboxID:       bareQuoteRow.OutboxID,
-			AccountID:      whatsappAccountID,
-			ConversationID: waV2ID,
-			Kind:           sqlite.OutboxKindText,
-			State:          sqlite.OutboxConfirmed,
-			LocalMessageID: ptrString("v2-wa-bare-quote-reply"),
-			ResultRemoteID: bareQuoteRow.ResultRemoteID,
-			UpdatedAtMS:    nowMS + 350,
-		},
-	}); err != nil {
-		t.Fatalf("projectMessageRow(bare quote replay): %v", err)
+	if err := projector.projectConfirmedSince(context.Background(), &replayCursor); err != nil {
+		t.Fatalf("projectConfirmedSince(bare quote replay): %v", err)
 	}
-	_ = replayCursor
 	afterBareReplay, err := legacy.GetMessageByID("whatsapp:wa-reply-prefixed-1")
 	if err != nil || afterBareReplay == nil || afterBareReplay.ReplyToID != "whatsapp:wa-r5-lid" {
 		t.Fatalf("after bare-quote projector replay ReplyToID = (%+v, %v), want %q", afterBareReplay, err, "whatsapp:wa-r5-lid")
 	}
 }
-
-func ptrString(s string) *string { return &s }
 
 func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarget(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)

@@ -884,11 +884,11 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 		}); err != nil {
 			t.Fatalf("MarkTransportCalled(parent): %v", err)
 		}
-		if err := old.OutboxRepository.MarkConfirmed(ctx, sqlite.Confirmation{
+		if err := old.OutboxRepository.Confirm(ctx, sqlite.Confirmation{
 			OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken,
 			ResultRemoteID: parentReqID,
 		}); err != nil {
-			t.Fatalf("MarkConfirmed(parent): %v", err)
+			t.Fatalf("Confirm(parent): %v", err)
 		}
 
 		// Queue a reply referencing parentReqID.

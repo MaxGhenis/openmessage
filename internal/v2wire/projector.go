@@ -673,6 +673,9 @@ func (p *Projector) projectMessageRow(
 		return err
 	}
 	legacyMessage.ReplyToID = p.resolveLegacyReplyID(ctx, repository, row, legacyConvID, message.ReplyToRemoteID)
+	if row.AccountID == whatsappAccountID && message.ReplyToRemoteID != nil {
+		legacyMessage.ReplyQuoteStanzaID = strings.TrimPrefix(strings.TrimSpace(*message.ReplyToRemoteID), "whatsapp:")
+	}
 	if row.Kind == sqlite.OutboxKindMedia {
 		attachment, err := p.Outbox.GetOutboxAttachment(ctx, row.OutboxID)
 		if err != nil {

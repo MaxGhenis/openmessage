@@ -274,6 +274,9 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	if _, err := tx.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, sourceID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE whatsapp_reply_quote_stanzas SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
+		return err
+	}
 	nowMS := time.Now().UnixMilli()
 	if _, err := tx.Exec(`
 		UPDATE conversation_id_aliases
