@@ -246,7 +246,10 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
   // Ensure an editable sent message exists for edit-preservation and reply tests.
   await page.locator('#compose-input').fill('Editable WA line');
   await page.locator('#send-btn').click();
-  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' })).toBeVisible();
+  await expect.poll(() => waTextSends).toBe(1);
+  const editableSent = page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' });
+  await expect(editableSent).toHaveCount(1);
+  await expect(editableSent).not.toHaveAttribute('data-msg-id', /^tmp_/);
   waTextSends = 0;
 
   await page.locator('#file-input').setInputFiles([
