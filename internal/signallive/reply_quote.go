@@ -100,7 +100,7 @@ func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(str
 	}
 
 	var timestampMS int64
-	if remoteTimestamp, ok := signalTimestampID(target.RemoteID); ok && self {
+	if remoteTimestamp, ok := signalEditableTimestamp(target.RemoteID); ok && self {
 		timestampMS = remoteTimestamp
 	} else if !target.SentAt.IsZero() {
 		timestampMS = target.SentAt.UnixMilli()

@@ -16393,8 +16393,16 @@ test('allows editing Signal collision-fallback messages while excluding local an
   await openConversation(page, 'Taylor Price');
 
   const row = id => page.locator(`#messages-area .msg.sent[data-msg-id="${id}"]`);
-  await expect(row(`signal:${hashA}`).locator('.action-edit')).toHaveCount(1);
-  await expect(row('msg_v2_signal_fallback').locator('.action-edit')).toHaveCount(1);
-  await expect(row(`signal:${hashB}`).locator('.action-edit')).toHaveCount(0);
-  await expect(row(`signal:local:${hashA}`).locator('.action-edit')).toHaveCount(0);
+  for (const id of [`signal:${hashA}`, 'msg_v2_signal_fallback']) {
+    await expect(row(id)).toBeVisible();
+    await row(id).hover();
+    await expect(row(id).locator('.action-edit')).toBeVisible();
+    await expect(row(id).locator('.action-edit')).toBeEnabled();
+  }
+  for (const id of [`signal:${hashB}`, `signal:local:${hashA}`]) {
+    await expect(row(id)).toBeVisible();
+    await row(id).hover();
+    await expect(row(id).locator('.action-edit')).toBeHidden();
+    await expect(row(id).locator('.action-edit')).toBeDisabled();
+  }
 });

@@ -1916,6 +1916,18 @@ func (w *Worker) resolveReactionTarget(
 		conversation.ConversationID,
 		alias,
 	)
+	if err == nil {
+		return target, true, nil
+	}
+	if !errors.Is(err, sqlite.ErrNotFound) {
+		return sqlite.Message{}, false, err
+	}
+	target, err = w.messages.FindSignalOutgoingFallbackByTimestamp(
+		ctx,
+		accountID,
+		conversation.ConversationID,
+		timestamp,
+	)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return sqlite.Message{}, false, nil
 	}
@@ -2247,6 +2259,11 @@ func (w *Worker) signalOutgoingRemoteID(
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
 	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); err == nil {
 		return alias, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return "", err
+	}
+	if fallback, err := w.messages.FindSignalOutgoingFallbackByTimestamp(ctx, accountID, conversationID, timestamp); err == nil {
+		return fallback.RemoteMessageID, nil
 	} else if errors.Is(err, sqlite.ErrNotFound) {
 		return remoteMessageID, nil
 	} else {

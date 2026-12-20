@@ -1259,17 +1259,21 @@ func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr 
 // SendEditRequest edits an existing Signal message via the Signal daemon
 // JSON-RPC send path without reading or mutating legacy stored state.
 func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string, quote ReplyTarget) (int64, error) {
+	account, err := b.usableAccount()
+	if err != nil {
+		return 0, err
+	}
+	return b.sendEditRequestForAccount(account, conversationID, targetRemoteID, newBody, quote)
+}
+
+func (b *Bridge) sendEditRequestForAccount(account, conversationID, targetRemoteID, newBody string, quote ReplyTarget) (int64, error) {
 	newBody = strings.TrimSpace(newBody)
 	if newBody == "" {
 		return 0, errors.New("signal message body is required")
 	}
-	targetTS, ok := signalEditableTimestamp(targetRemoteID)
+	targetTS, ok := signalEditableTimestampForAccount(conversationID, account, targetRemoteID)
 	if !ok {
 		return 0, ErrEditNotEditable
-	}
-	account, err := b.usableAccount()
-	if err != nil {
-		return 0, err
 	}
 	target, isGroup, err := parseConversationTarget(conversationID)
 	if err != nil {
@@ -1303,6 +1307,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		onMessages = b.callbacks.OnMessagesChange
 		onConversations = b.callbacks.OnConversationsChange
 	}
+	account := b.snapshotAccount()
 	var editedMS int64
 	edited, err := store.EditPlatformMessage(db.PlatformEditParams{
 		ConversationID:        conversationID,
@@ -1316,7 +1321,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		NotEditableErr:        ErrEditNotEditable,
 		WindowExpiredErr:      ErrEditWindowExpired,
 		ResolveRemoteID: func(target *db.Message) (string, bool) {
-			if !b.signalMessageOwnedByAccount(target, b.account) {
+			if !b.signalMessageOwnedByAccount(target, account) {
 				return "", false
 			}
 			targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
@@ -1329,7 +1334,15 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 				// uniqueness while keeping the send timestamp editable.
 				if rawTS, suffix, hasSep := strings.Cut(strings.TrimSpace(target.SourceID), ":"); hasSep &&
 					isLowerHexSHA1(suffix) && suffix == strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:") {
-					targetTS, ok = signalTimestampID(rawTS)
+					composite := rawTS + ":" + suffix
+					if account != "" {
+						_, ok = signalEditableTimestampForAccount(target.ConversationID, account, composite)
+					} else {
+						_, ok = signalEditableTimestamp(composite)
+					}
+					if ok {
+						return composite, true
+					}
 				}
 			}
 			if !ok {
@@ -1338,7 +1351,17 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			return strconv.FormatInt(targetTS, 10), true
 		},
 		SendEdit: func(target *db.Message, remoteID, body string) error {
-			ms, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			resolvedAccount, err := b.usableAccount()
+			if err != nil {
+				return err
+			}
+			if account != "" && !addressesMatch(b.resolveContactAddress(resolvedAccount), b.resolveContactAddress(account)) {
+				return ErrEditNotEditable
+			}
+			if !b.signalMessageOwnedByAccount(target, resolvedAccount) {
+				return ErrEditNotEditable
+			}
+			ms, err := b.sendEditRequestForAccount(resolvedAccount, target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
 			editedMS = ms
 			return err
 		},
@@ -4253,9 +4276,17 @@ func isLowerHexSHA1(s string) bool {
 	return true
 }
 
+func (b *Bridge) snapshotAccount() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return strings.TrimSpace(b.account)
+}
+
 // signalEditableTimestamp parses a numeric Signal send timestamp or a validated
-// "<ts>:<40-lowercase-hex>" collision-fallback source ID (used by both legacy
-// and migrated v2 edit requests).
+// "<ts>:<40-lowercase-hex>" collision-fallback source ID.
 func signalEditableTimestamp(raw string) (int64, bool) {
 	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "signal:")
 	if ts, ok := signalTimestampID(trimmed); ok {
@@ -4265,6 +4296,32 @@ func signalEditableTimestamp(raw string) (int64, bool) {
 		return signalTimestampID(rawTS)
 	}
 	return 0, false
+}
+
+// signalEditableTimestampForAccount validates a numeric timestamp or verifies
+// that a "<ts>:<40-lowercase-hex>" collision-fallback source ID belongs to
+// (conversationID, account, ts).
+func signalEditableTimestampForAccount(conversationID, account, raw string) (int64, bool) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "signal:")
+	if ts, ok := signalTimestampID(trimmed); ok {
+		return ts, true
+	}
+	rawTS, suffix, hasSep := strings.Cut(trimmed, ":")
+	if !hasSep || !isLowerHexSHA1(suffix) {
+		return 0, false
+	}
+	ts, ok := signalTimestampID(rawTS)
+	if !ok {
+		return 0, false
+	}
+	normAccount := normalizeSignalAddress(account)
+	if normAccount == "" || strings.TrimSpace(conversationID) == "" {
+		return 0, false
+	}
+	if suffix != signalIncomingSourceID(conversationID, normAccount, ts, "") {
+		return 0, false
+	}
+	return ts, true
 }
 
 func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool {

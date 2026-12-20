@@ -359,12 +359,19 @@ func buildTransformState(dataset legacyDataset, report *Report) (*transformState
 		state.conversations[legacy.ID] = plan
 	}
 
+	displacedSignalSenders, _ := displacedSignalOutgoingSenders(dataset.messages)
 	for _, message := range dataset.messages {
 		account, _ := accountForPlatform(normalizeLegacyPlatform(message.Platform))
 		state.accounts[account.Platform] = account
 		if strings.TrimSpace(message.SenderNumber) != "" {
+			isSelf := message.IsFromMe
+			if isSelf && account.Platform == "signal" {
+				if _, displaced := displacedSignalSenders[strings.ToLower(strings.TrimSpace(message.SenderNumber))]; displaced {
+					isSelf = false
+				}
+			}
 			if _, err := addIdentity(
-				state, account, message.SenderNumber, message.SenderName, message.IsFromMe, 20,
+				state, account, message.SenderNumber, message.SenderName, isSelf, 20,
 			); err != nil {
 				return nil, fmt.Errorf("message %q sender: %w", message.ID, err)
 			}
@@ -736,6 +743,7 @@ func writeHistory(
 		remoteByLegacyID[message.ID] = deriveRemoteMessageID(message)
 	}
 	collisionGroups := map[string][]string{}
+	displacedSignalSenders, displacedSignalMsgIDs := displacedSignalOutgoingSenders(dataset.messages)
 	for _, legacy := range dataset.messages {
 		conversation := state.conversations[legacy.ConversationID]
 		remoteID := deriveRemoteMessageID(legacy)
@@ -755,7 +763,16 @@ func writeHistory(
 		state.expectedHistoryByPlatform[conversation.Account.Platform][messageID] = struct{}{}
 
 		var senderID *string
-		if !legacy.IsFromMe && strings.TrimSpace(legacy.SenderNumber) != "" {
+		preserveDisplacedSignalSender := legacy.IsFromMe && conversation.Account.Platform == "signal" &&
+			strings.TrimSpace(legacy.SenderNumber) != "" &&
+			(func() bool {
+				if _, ok := displacedSignalMsgIDs[legacy.ID]; ok {
+					return true
+				}
+				_, ok := displacedSignalSenders[strings.ToLower(strings.TrimSpace(legacy.SenderNumber))]
+				return ok
+			}())
+		if (!legacy.IsFromMe || preserveDisplacedSignalSender) && strings.TrimSpace(legacy.SenderNumber) != "" {
 			key, err := v2keys.IdentityKey(
 				conversation.Account.AccountID,
 				conversation.Account.Platform,
@@ -1135,6 +1152,50 @@ func addIdentity(
 
 func identityID(key identityKey) string {
 	return v2keys.DeriveID("identity", key.AccountID, key.Kind+"\x1f"+key.Canonical)
+}
+
+func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
+	fallbackTS := map[string]struct{}{}
+	fallbackSenders := map[string]struct{}{}
+	for _, m := range messages {
+		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
+			continue
+		}
+		rawTS, suffix, ok := strings.Cut(strings.TrimSpace(m.SourceID), ":")
+		if !ok || rawTS == "" || !v2keys.IsSignalIncomingSourceID(suffix) {
+			continue
+		}
+		if sender := strings.ToLower(strings.TrimSpace(m.SenderNumber)); sender != "" {
+			fallbackTS[rawTS] = struct{}{}
+			fallbackSenders[sender] = struct{}{}
+		}
+	}
+	if len(fallbackTS) == 0 {
+		return nil, nil
+	}
+	displacedSenders := map[string]struct{}{}
+	displacedMsgIDs := map[string]struct{}{}
+	for _, m := range messages {
+		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
+			continue
+		}
+		numericTS := strings.TrimPrefix(strings.TrimSpace(m.ID), "signal:")
+		if m.SourceID != "" && !strings.Contains(m.SourceID, ":") {
+			numericTS = strings.TrimSpace(m.SourceID)
+		}
+		if _, ok := fallbackTS[numericTS]; !ok {
+			continue
+		}
+		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
+		if sender == "" {
+			continue
+		}
+		if _, isCurrent := fallbackSenders[sender]; !isCurrent {
+			displacedSenders[sender] = struct{}{}
+			displacedMsgIDs[m.ID] = struct{}{}
+		}
+	}
+	return displacedSenders, displacedMsgIDs
 }
 
 func deriveRemoteMessageID(message legacyMessage) string {

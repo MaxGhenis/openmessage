@@ -670,6 +670,54 @@ func TestSignalOutgoingAliasConvergesThroughRealDecoderAndWorker(t *testing.T) {
 	}
 }
 
+func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *testing.T) {
+	const (
+		remoteConversationID = "signal:+16505550100"
+		conversationID       = "signal-fallback-conversation"
+		timestamp            = int64(1_700_000_006_000)
+		migratedMessageID    = "migrated-signal-fallback"
+	)
+	harness := newSignalWorkerHarness(t, "fallback-alias.sqlite3")
+	seedSignalConversation(t, harness.store, conversationID, remoteConversationID)
+	fallbackRemoteID := "1700000006000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15551230000", timestamp)
+	seedSignalMessage(
+		t,
+		harness.messages,
+		migratedMessageID,
+		conversationID,
+		fallbackRemoteID,
+		"migrated fallback body",
+		timestamp,
+	)
+	harness.start(t)
+
+	// Inbound reaction before replay must resolve the migrated fallback row.
+	reactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006500,"dataMessage":{"timestamp":1700000006500,"reaction":{"emoji":"🔥","target":{"timestamp":1700000006000,"authorNumber":"+15551230000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, reactLine)); err != nil {
+		t.Fatalf("AppendIngress(reaction): %v", err)
+	}
+	waitSignalCondition(t, "Signal inbound reaction through fallback alias", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == 1
+	})
+	assertSingleActiveReaction(t, harness.reactions, migratedMessageID, "🔥", "+16505550100", false)
+
+	// Outgoing sync replay must converge onto the existing fallback row without duplicating.
+	syncLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"outgoing sync replay"}}}}`)
+	record := mustBuildSignalRecordWithResolutions(t, syncLine, "", "+16505550100")
+	if err := harness.sink.AppendIngress(context.Background(), record); err != nil {
+		t.Fatalf("AppendIngress(sync): %v", err)
+	}
+	waitSignalCondition(t, "Signal outgoing fallback alias convergence", func() bool {
+		message, err := harness.messages.GetMessageByRemote(
+			context.Background(), signalDecoderAccountID, conversationID, fallbackRemoteID,
+		)
+		return err == nil && message.Body == "outgoing sync replay"
+	})
+	if got := countSignalRows(t, harness.path, "messages"); got != 1 {
+		t.Fatalf("message rows = %d, want one converged fallback row", got)
+	}
+}
+
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {
 	const (
 		remoteConversationID = "signal:+15551234567"

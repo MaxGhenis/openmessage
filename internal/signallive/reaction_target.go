@@ -65,7 +65,7 @@ func resolveReactionTarget(target ReactionTarget, account string) (string, int64
 	var timestampMS int64
 	if target.Outgoing {
 		author = normalizeSignalAddress(account)
-		timestampMS, _ = signalTimestampID(target.RemoteID)
+		timestampMS, _ = signalEditableTimestamp(target.RemoteID)
 	} else if v2keys.IsSignalIncomingSourceID(strings.TrimSpace(target.RemoteID)) && !target.SentAt.IsZero() {
 		timestampMS = target.SentAt.UnixMilli()
 	}

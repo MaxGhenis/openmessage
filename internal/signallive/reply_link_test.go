@@ -533,13 +533,43 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatalf("updated fallback message = %+v, capturedEditTS=%d", updated, capturedEditTS)
 	}
 
-	// Migrated v2 path forwards the composite SourceID directly to SendEditRequest.
+	// Migrated v2 path forwards the composite SourceID directly to SendEditRequest,
+	// which must verify ownership of the fallback hash and reject wrong accounts
+	// or wrong conversations.
 	capturedEditTS = 0
 	if _, err := b.SendEditRequest(thread, currentMsg.SourceID, "edited via v2", ReplyTarget{}); err != nil {
 		t.Fatalf("SendEditRequest(fallback SourceID=%q) = %v, want nil", currentMsg.SourceID, err)
 	}
 	if capturedEditTS != chainStart {
 		t.Fatalf("v2 SendEditRequest editTimestamp = %d, want %d", capturedEditTS, chainStart)
+	}
+	capturedEditTS = 0
+	if _, err := b.SendEditRequest("signal:+15558887777", currentMsg.SourceID, "wrong chat", ReplyTarget{}); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("SendEditRequest(wrong chat) = %v, want ErrEditNotEditable", err)
+	}
+	b.mu.Lock()
+	b.account = oldMe
+	b.mu.Unlock()
+	if _, err := b.SendEditRequest(thread, currentMsg.SourceID, "wrong account", ReplyTarget{}); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("SendEditRequest(wrong account) = %v, want ErrEditNotEditable", err)
+	}
+	if capturedEditTS != 0 {
+		t.Fatalf("rejected fallback SendEditRequest dispatched RPC editTimestamp=%d", capturedEditTS)
+	}
+	b.mu.Lock()
+	b.account = chainMe
+	b.mu.Unlock()
+
+	// Outbound reactions must also accept the validated fallback SourceID.
+	args, err := ReactionTargetArgs(ReactionTarget{RemoteID: currentMsg.SourceID, Outgoing: true}, chainMe)
+	if err != nil {
+		t.Fatalf("ReactionTargetArgs(fallback SourceID=%q) = %v, want nil", currentMsg.SourceID, err)
+	}
+	if strings.Join(args, " ") != "-a "+chainMe+" -t 1700000000000" {
+		t.Fatalf("ReactionTargetArgs(fallback) = %q, want -a %s -t 1700000000000", args, chainMe)
+	}
+	if _, err := ReactionTargetArgs(ReactionTarget{RemoteID: "1700000000000:notahash", Outgoing: true}, chainMe); err == nil {
+		t.Fatal("ReactionTargetArgs accepted malformed fallback ID")
 	}
 }
 
