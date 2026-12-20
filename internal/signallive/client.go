@@ -1321,6 +1321,15 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 				targetTS, ok = signalTimestampID(target.SourceID)
 			}
 			if !ok {
+				// Outgoing collision fallbacks store MessageID="signal:<hash>"
+				// and SourceID="<ts>:<hash>" to satisfy idx_messages_source
+				// uniqueness while keeping the send timestamp editable.
+				if rawTS, suffix, hasSep := strings.Cut(strings.TrimSpace(target.SourceID), ":"); hasSep &&
+					suffix != "" && suffix == strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:") {
+					targetTS, ok = signalTimestampID(rawTS)
+				}
+			}
+			if !ok {
 				return "", false
 			}
 			return strconv.FormatInt(targetTS, 10), true
@@ -3093,7 +3102,9 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		sourceID = strconv.FormatInt(timestamp, 10)
 		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil &&
 			(occupied.ConversationID != conversationID || !b.signalMessageOwnedByAccount(occupied, account)) {
-			messageID = "signal:" + signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
+			fallbackHash := signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
+			messageID = "signal:" + fallbackHash
+			sourceID = strconv.FormatInt(timestamp, 10) + ":" + fallbackHash
 		}
 	}
 	messageTimestamp := timestamp

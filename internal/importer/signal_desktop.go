@@ -852,11 +852,12 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 	if quote.ID == 0 {
 		return ""
 	}
-	identity := signalDesktopResolveIdentity(firstNonEmpty(quote.AuthorAci, quote.Author), byServiceID, byE164)
-	author := firstNonEmpty(identity.Address, strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author), myAddress)
-	if author == "" {
-		author = "unknown"
+	rawAuthor := firstNonEmpty(strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author))
+	if rawAuthor == "" {
+		return ""
 	}
+	identity := signalDesktopResolveIdentity(rawAuthor, byServiceID, byE164)
+	author := firstNonEmpty(identity.Address, rawAuthor)
 	mine := strings.TrimSpace(myAddress) != "" && strings.TrimSpace(author) != "" &&
 		signalDesktopSameAccount(author, myAddress, byServiceID, byE164)
 	id, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", mine)

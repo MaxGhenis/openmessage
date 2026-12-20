@@ -477,6 +477,7 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatal(err)
 	}
 	var currentMsg *db.Message
+	foundReply := false
 	for _, msg := range messages {
 		if msg.Body == "current account message" {
 			currentMsg = msg
@@ -485,6 +486,7 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		if msg.Body != "reply" {
 			continue
 		}
+		foundReply = true
 		quoted, err := b.store.GetMessageByID(msg.ReplyToID)
 		if err != nil || quoted == nil || quoted.Body != "current account message" || quoted.MessageID == numericID {
 			t.Fatalf("reply linked to %q (%+v), want current account message (not %q)", msg.ReplyToID, quoted, numericID)
@@ -493,11 +495,15 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if currentMsg == nil {
 		t.Fatal("current account message not stored")
 	}
+	if !foundReply {
+		t.Fatal("reply not stored")
+	}
 
-	// The fallback outgoing message must remain editable via its numeric SourceID.
+	// The fallback outgoing message must remain editable via its "<ts>:<hash>" SourceID.
 	origNow := now
 	defer func() { now = origNow }()
 	now = func() time.Time { return time.UnixMilli(chainStart + 60_000) }
+	b.account = chainMe
 	b.connected = true
 	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		return json.RawMessage(`{"timestamp":1700000060000,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
@@ -539,7 +545,7 @@ func TestSignalLiveOutgoingSyncCrossChatTimestampCollisionPreservesOriginalChat(
 		t.Fatalf("other chat row was moved or overwritten: %+v", other)
 	}
 	msgs, err := b.store.GetMessagesByConversation(taylorChat, 10)
-	if err != nil || len(msgs) != 1 || msgs[0].Body != "sent in taylor chat" || msgs[0].SourceID != "1700000000000" {
+	if err != nil || len(msgs) != 1 || msgs[0].Body != "sent in taylor chat" || !strings.HasPrefix(msgs[0].SourceID, "1700000000000:") {
 		t.Fatalf("taylor chat messages = %+v, %v", msgs, err)
 	}
 }
