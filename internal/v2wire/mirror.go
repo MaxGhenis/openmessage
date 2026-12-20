@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
-	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -393,7 +392,10 @@ func checkGoogleLegacyRoster(
 	for _, k := range expected.PeerKeys {
 		v2PeerKeys[k] = struct{}{}
 	}
-	legacyPeerKeys, complete := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
+	legacyPeerKeys, complete, malformed := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
+	if malformed {
+		return googleRosterMismatch, nil, nil
+	}
 	switch compareLegacyPeerKeys(legacyPeerKeys, complete, v2PeerKeys) {
 	case googleRosterMismatch:
 		return googleRosterMismatch, nil, nil
@@ -427,18 +429,23 @@ func parseLegacyGooglePeerKeys(
 	accountID string,
 	participantsJSON string,
 	selfKeys map[string]struct{},
-) (map[string]struct{}, bool) {
+) (map[string]struct{}, bool, bool) {
 	trimmed := strings.TrimSpace(participantsJSON)
 	if trimmed == "" {
-		return nil, false
+		return nil, false, false
 	}
-	var rawParticipants []legacyParticipantJSON
-	if err := json.Unmarshal([]byte(trimmed), &rawParticipants); err != nil {
-		return nil, false
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawElems); err != nil {
+		return nil, false, true
 	}
-	legacyPeerKeys := make(map[string]struct{}, len(rawParticipants))
+	legacyPeerKeys := make(map[string]struct{}, len(rawElems))
 	complete := true
-	for _, p := range rawParticipants {
+	for _, elem := range rawElems {
+		var p legacyParticipantJSON
+		if err := json.Unmarshal(elem, &p); err != nil {
+			complete = false
+			continue
+		}
 		if p.IsMe || p.IsMeCamel {
 			continue
 		}
@@ -474,9 +481,9 @@ func parseLegacyGooglePeerKeys(
 		legacyPeerKeys[canon] = struct{}{}
 	}
 	if len(legacyPeerKeys) == 0 {
-		return nil, false
+		return nil, false, false
 	}
-	return legacyPeerKeys, complete
+	return legacyPeerKeys, complete, false
 }
 
 // checkLegacyAgainstExpectedTarget verifies a legacy conversation directly
@@ -513,7 +520,10 @@ func checkLegacyAgainstExpectedTarget(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
-	legacyPeerKeys, complete := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+	legacyPeerKeys, complete, malformed := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+	if malformed {
+		return googleRosterMismatch, nil
+	}
 	want := make(map[string]struct{}, len(expected.PeerKeys))
 	for _, k := range expected.PeerKeys {
 		want[k] = struct{}{}
@@ -521,75 +531,67 @@ func checkLegacyAgainstExpectedTarget(
 	return compareLegacyPeerKeys(legacyPeerKeys, complete, want), nil
 }
 
-// FilterAdoptedPendingDeliveries verifies each pending delivery returned for an
-// adopted legacy conversation ID against its persisted immutable ExpectedTarget
-// snapshot so uncertain or store_failed sends from an earlier recipient are
-// never surfaced after both stores move that conversation to another recipient.
-func FilterAdoptedPendingDeliveries(
-	ctx context.Context,
+// AdoptedPendingRowFilter returns a predicate that validates each pending row
+// surfaced for an adopted legacy conversation ID against its persisted
+// immutable ExpectedTarget snapshot. Historical snapshot-free Google rows and
+// rows belonging to an earlier recipient are excluded even if both stores have
+// since moved the conversation to a replacement recipient.
+func AdoptedPendingRowFilter(
 	legacy *db.Store,
 	v2 *sqlite.Store,
 	legacyConversationID string,
-	deliveries []messaging.PendingDelivery,
-) ([]messaging.PendingDelivery, error) {
-	if len(deliveries) == 0 || legacy == nil || v2 == nil {
-		return deliveries, nil
-	}
+) func(sqlite.PendingRow) (bool, error) {
 	legacyID := strings.TrimSpace(legacyConversationID)
-	if legacyID == "" {
-		return deliveries, nil
-	}
-	outboxRepo, err := sqlite.NewOutboxRepository(v2, time.Now)
-	if err != nil {
-		return nil, fmt.Errorf("filter adopted pending deliveries: %w", err)
-	}
-	filtered := make([]messaging.PendingDelivery, 0, len(deliveries))
-	for _, delivery := range deliveries {
-		item, err := outboxRepo.FindByID(ctx, delivery.OutboxID)
-		if errors.Is(err, sqlite.ErrNotFound) {
-			continue
+	return func(row sqlite.PendingRow) (bool, error) {
+		if legacy == nil || v2 == nil || legacyID == "" {
+			return true, nil
 		}
-		if err != nil {
-			return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, err)
-		}
-		expected, perr := item.ExpectedTarget()
+		expected, perr := row.ExpectedTarget()
 		if perr != nil {
-			continue
+			return false, nil
 		}
 		if expected == nil {
-			filtered = append(filtered, delivery)
-			continue
+			// Match Projector.legacyConversationID: historical snapshot-free
+			// adopted Google rows lack immutable original-recipient evidence.
+			if row.AccountID == googleAccountID {
+				return false, nil
+			}
+			return true, nil
 		}
 		if expected.RemoteConversationID != "" && expected.RemoteConversationID != legacyID {
-			continue
+			return false, nil
 		}
-		if delivery.AccountID == googleAccountID && len(expected.PeerKeys) > 0 {
+		if row.AccountID == googleAccountID {
+			if len(expected.PeerKeys) == 0 {
+				return false, nil
+			}
 			status, cerr := checkLegacyAgainstExpectedTarget(legacy, v2, expected)
 			if cerr != nil {
-				return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, cerr)
+				return false, cerr
 			}
 			if status == googleRosterMismatch {
-				continue
+				return false, nil
 			}
-			conv, verr := v2.GetConversation(delivery.ConversationID)
+			conv, verr := v2.GetConversation(row.ConversationID)
 			if errors.Is(verr, sqlite.ErrNotFound) {
-				continue
+				return false, nil
 			}
 			if verr != nil {
-				return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, verr)
+				return false, verr
 			}
 			if conv.Kind != expected.Kind {
-				continue
+				return false, nil
 			}
-			if curV2Expected, _, verr := v2GoogleExpectedTarget(v2, conv); verr != nil {
-				return nil, fmt.Errorf("filter adopted pending delivery %q: %w", delivery.OutboxID, verr)
-			} else if curV2Expected != nil && !sameStringSet(curV2Expected.PeerKeys, expected.PeerKeys) {
-				continue
+			curV2Expected, _, verr := v2GoogleExpectedTarget(v2, conv)
+			if verr != nil {
+				return false, verr
+			}
+			if curV2Expected == nil || !sameStringSet(curV2Expected.PeerKeys, expected.PeerKeys) {
+				return false, nil
 			}
 		}
-		filtered = append(filtered, delivery)
+		return true, nil
 	}
-	return filtered, nil
 }
 
 func sameStringSet(a, b []string) bool {

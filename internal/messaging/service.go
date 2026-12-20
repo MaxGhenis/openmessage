@@ -40,6 +40,10 @@ type ListPendingQuery struct {
 	AccountID      string
 	ConversationID string
 	Limit          int
+	// Filter optionally selects which durable pending rows are surfaced before
+	// Limit is applied, paginating through candidate rows via keyset cursor so
+	// earlier filtered-out rows can never hide later matching deliveries.
+	Filter func(sqlite.PendingRow) (bool, error)
 }
 
 // PendingDelivery is the application-facing preview of one durable intent
@@ -639,36 +643,89 @@ func (s *MessageService) ListPending(
 	if q.Limit > maxListPending {
 		q.Limit = maxListPending
 	}
-	rows, err := s.outbox.ListPending(ctx, sqlite.ListPendingParams{
-		AccountID:      q.AccountID,
-		ConversationID: q.ConversationID,
-		Limit:          q.Limit,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list pending deliveries: %w", err)
+	if q.Filter == nil {
+		rows, err := s.outbox.ListPending(ctx, sqlite.ListPendingParams{
+			AccountID:      q.AccountID,
+			ConversationID: q.ConversationID,
+			Limit:          q.Limit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list pending deliveries: %w", err)
+		}
+		deliveries := make([]PendingDelivery, 0, len(rows))
+		for _, row := range rows {
+			deliveries = append(deliveries, pendingDeliveryFromRow(row))
+		}
+		return deliveries, nil
 	}
 
-	deliveries := make([]PendingDelivery, 0, len(rows))
-	for _, row := range rows {
-		delivery := PendingDelivery{
-			OutboxID:       row.OutboxID,
-			AccountID:      row.AccountID,
-			ConversationID: row.ConversationID,
-			Kind:           row.Kind,
-			State:          row.State,
-			ScheduledFor:   time.UnixMilli(row.ScheduledForMS),
-			AttemptCount:   row.AttemptCount,
-			CreatedAt:      time.UnixMilli(row.CreatedAtMS),
-			Summary:        pendingSummary(row),
-			ErrorClass:     stringValue(row.ErrorClass),
-			ErrorCode:      stringValue(row.ErrorCode),
+	pageSize := max(q.Limit, 100)
+	if pageSize > maxListPending {
+		pageSize = maxListPending
+	}
+	deliveries := make([]PendingDelivery, 0, q.Limit)
+	var after *sqlite.PendingCursor
+	for len(deliveries) < q.Limit {
+		rows, err := s.outbox.ListPending(ctx, sqlite.ListPendingParams{
+			AccountID:      q.AccountID,
+			ConversationID: q.ConversationID,
+			Limit:          pageSize,
+			After:          after,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list pending deliveries: %w", err)
 		}
-		if row.NextAttemptAtMS != nil {
-			delivery.NextAttemptAt = time.UnixMilli(*row.NextAttemptAtMS)
+		if len(rows) == 0 {
+			break
 		}
-		deliveries = append(deliveries, delivery)
+		for _, row := range rows {
+			keep, ferr := q.Filter(row)
+			if ferr != nil {
+				return nil, fmt.Errorf("filter pending delivery %q: %w", row.OutboxID, ferr)
+			}
+			if !keep {
+				continue
+			}
+			deliveries = append(deliveries, pendingDeliveryFromRow(row))
+			if len(deliveries) >= q.Limit {
+				break
+			}
+		}
+		if len(rows) < pageSize {
+			break
+		}
+		last := rows[len(rows)-1]
+		dueMS := last.ScheduledForMS
+		if last.NextAttemptAtMS != nil {
+			dueMS = *last.NextAttemptAtMS
+		}
+		after = &sqlite.PendingCursor{
+			DueMS:       dueMS,
+			CreatedAtMS: last.CreatedAtMS,
+			OutboxID:    last.OutboxID,
+		}
 	}
 	return deliveries, nil
+}
+
+func pendingDeliveryFromRow(row sqlite.PendingRow) PendingDelivery {
+	delivery := PendingDelivery{
+		OutboxID:       row.OutboxID,
+		AccountID:      row.AccountID,
+		ConversationID: row.ConversationID,
+		Kind:           row.Kind,
+		State:          row.State,
+		ScheduledFor:   time.UnixMilli(row.ScheduledForMS),
+		AttemptCount:   row.AttemptCount,
+		CreatedAt:      time.UnixMilli(row.CreatedAtMS),
+		Summary:        pendingSummary(row),
+		ErrorClass:     stringValue(row.ErrorClass),
+		ErrorCode:      stringValue(row.ErrorCode),
+	}
+	if row.NextAttemptAtMS != nil {
+		delivery.NextAttemptAt = time.UnixMilli(*row.NextAttemptAtMS)
+	}
+	return delivery
 }
 
 func pendingSummary(row sqlite.PendingRow) string {

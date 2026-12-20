@@ -1004,6 +1004,15 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		// Same key + same body sent to aliceLegacyID must fail with 409 (not replay bob's intent!).
 		resp := h.postTextToConversation(t, aliceLegacyID, "snapfree-reverse-rebound-key", "same body")
 		assertA3Status(t, resp, http.StatusConflict)
+
+		// Even after a second rebind back from bobLegacyID -> aliceLegacyID, the
+		// snapshot-free derived Google row still lacks immutable submission-time
+		// binding evidence and MUST continue returning 409.
+		if err := h.v2.ReassignConversationRemoteID("google-primary", aliceLegacyID, aliceV2ID, nowMS+2000); err != nil {
+			t.Fatalf("ReassignConversationRemoteID(second rebind): %v", err)
+		}
+		respAfterSecondRebind := h.postTextToConversation(t, aliceLegacyID, "snapfree-reverse-rebound-key", "same body")
+		assertA3Status(t, respAfterSecondRebind, http.StatusConflict)
 	})
 
 	// 2. Spaced Signal ID: a committed intent for "signal:+16505550100" must NOT
@@ -1129,30 +1138,32 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 
 	// 4. Shadowing legacy conversation literally named after another thread's
 	// derived v2 hash H: a snapshot-free intent committed on Alice's migrated
-	// v2 conversation H must NEVER deduplicate a same-key text or media request
-	// submitted to the shadowing legacy conversation H.
+	// non-Google v2 conversation H must NEVER deduplicate a same-key text or
+	// media request submitted to the shadowing legacy conversation H.
 	t.Run("shadowing legacy conversation keyed by migrated v2 hash returns 409 for text and media", func(t *testing.T) {
 		h := newA3Harness(t, true)
+		h.registry.accountID = "whatsapp-primary"
+		h.registry.platform = bridge.PlatformWhatsApp
 		nowMS := time.Now().UnixMilli()
-		const aliceLegacyID = "google-alice-shadow-replay"
-		aliceV2Hash := v2keys.DeriveID("conversation", "google-primary", aliceLegacyID)
+		const aliceLegacyID = "whatsapp:15550001111@s.whatsapp.net"
+		aliceV2Hash := v2keys.DeriveID("conversation", "whatsapp-primary", aliceLegacyID)
 
 		if err := h.legacy.UpsertConversation(&db.Conversation{
 			ConversationID: aliceLegacyID, Name: "Alice",
 			Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
-			LastMessageTS: nowMS, SourcePlatform: "sms",
+			LastMessageTS: nowMS, SourcePlatform: "whatsapp",
 		}); err != nil {
 			t.Fatalf("legacy.UpsertConversation(%s): %v", aliceLegacyID, err)
 		}
 		if err := h.v2.UpsertAccount(sqlite.Account{
-			AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+			AccountID: "whatsapp-primary", BridgeKey: "whatsmeow", DisplayName: "WhatsApp",
 			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
 			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
 		}); err != nil {
 			t.Fatalf("UpsertAccount(): %v", err)
 		}
 		if err := h.v2.UpsertConversation(sqlite.Conversation{
-			ConversationID: aliceV2Hash, AccountID: "google-primary", RemoteConversationID: aliceLegacyID,
+			ConversationID: aliceV2Hash, AccountID: "whatsapp-primary", RemoteConversationID: aliceLegacyID,
 			Kind: sqlite.ConversationKindDirect, Title: "Alice",
 			NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
 			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
@@ -1163,7 +1174,7 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		// Commit snapshot-free text and media intents directly on Alice's migrated v2 hash.
 		textSeed, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
 			CommonCommand: messaging.CommonCommand{
-				AccountID:      "google-primary",
+				AccountID:      "whatsapp-primary",
 				ConversationID: aliceV2Hash,
 				IdempotencyKey: "shadow-hash-text-key",
 			},
@@ -1175,7 +1186,7 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		mediaBytes := []byte("alice-secret-photo")
 		mediaSeed, err := h.service.SendMedia(context.Background(), messaging.SendMediaCommand{
 			CommonCommand: messaging.CommonCommand{
-				AccountID:      "google-primary",
+				AccountID:      "whatsapp-primary",
 				ConversationID: aliceV2Hash,
 				IdempotencyKey: "shadow-hash-media-key",
 			},
@@ -1232,7 +1243,7 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		if err := h.legacy.UpsertConversation(&db.Conversation{
 			ConversationID: aliceV2Hash, Name: "Shadow Hash Thread",
 			Participants:  `[{"name":"Shadow Hash Thread","number":"+15559998888"}]`,
-			LastMessageTS: nowMS, SourcePlatform: "sms",
+			LastMessageTS: nowMS, SourcePlatform: "whatsapp",
 		}); err != nil {
 			t.Fatalf("legacy.UpsertConversation(%s): %v", aliceV2Hash, err)
 		}
@@ -1242,7 +1253,7 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		assertA3Status(t, h.postTextToConversation(t, aliceV2Hash, "shadow-hash-text-key", "alice secret text"), http.StatusConflict)
 		assertA3Status(t, postShadowMedia(t, aliceV2Hash), http.StatusConflict)
 		// Even after displacing Alice's migrated row, shadowing legacy ID H still gets 409.
-		if _, err := h.v2.DisplaceConversationRemoteID("google-primary", aliceLegacyID, nowMS+1000); err != nil {
+		if _, err := h.v2.DisplaceConversationRemoteID("whatsapp-primary", aliceLegacyID, nowMS+1000); err != nil {
 			t.Fatalf("DisplaceConversationRemoteID(): %v", err)
 		}
 		assertA3Status(t, h.postTextToConversation(t, aliceV2Hash, "shadow-hash-text-key", "alice secret text"), http.StatusConflict)

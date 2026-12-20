@@ -531,10 +531,13 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 
 	// Replacement recipient (Bob) must still reject read adoption so Alice's pending
 	// send is never surfaced under Bob's reused legacy conversation_id — even when
-	// Bob's roster also contains an unkeyable participant.
+	// Bob's roster also contains an unkeyable participant, a JSON type mismatch,
+	// or malformed JSON.
 	for _, participantsJSON := range []string{
 		`[{"name":"Bob","number":"+15550009999"}]`,
 		`[{"number":"+15550009999"},{"name":"Unknown"}]`,
+		`[{"number":"+15550009999"},{"id":7}]`,
+		`not-valid-json`,
 	} {
 		if err := h.legacy.UpsertConversation(&db.Conversation{
 			ConversationID: migratedLegacyID, Name: "Migrated Bob",
@@ -551,11 +554,13 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		}
 	}
 
-	// Restore Alice's roster, enqueue a second send, transition the two Alice
-	// sends to uncertain and store_failed, then move BOTH legacy and v2 to Bob
-	// (via an intermediate empty roster). Pending reads for migratedLegacyID must
-	// never leak Alice's uncertain or store_failed sends and must still return a
-	// newly queued send for Bob even with limit=1.
+	// Restore Alice's roster, enqueue a second snapshot-bearing send, PLUS two
+	// historical snapshot-free (pre-0014) sends (uncertain and store_failed),
+	// PLUS 505 earlier uncertain Alice rows (>500 maxListPending) to prove:
+	// (1) neither snapshot-bearing nor historical snapshot-free Alice uncertain /
+	//     store_failed sends leak after BOTH legacy and v2 move to Bob, and
+	// (2) keyset pagination past >500 filtered-out rows still surfaces Bob's
+	//     newly queued send even with limit=1.
 	if err := h.legacy.UpsertConversation(&db.Conversation{
 		ConversationID: migratedLegacyID, Name: "Migrated Alice",
 		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
@@ -567,15 +572,55 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 	assertA3Status(t, secondAliceResp, http.StatusOK)
 	secondAliceSub := decodeA3JSON[v1SubmissionResponse](t, secondAliceResp.body)
 
+	// Seed two historical snapshot-free (ExpectedTarget == nil) rows directly on migratedV2ID.
+	histUncertainSub, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:      "google-primary",
+			ConversationID: migratedV2ID,
+			IdempotencyKey: "migrated-hist-uncertain",
+		},
+		Body: "historical alice uncertain",
+	})
+	if err != nil {
+		t.Fatalf("SendText(hist uncertain): %v", err)
+	}
+	histStoreFailedSub, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:      "google-primary",
+			ConversationID: migratedV2ID,
+			IdempotencyKey: "migrated-hist-store-failed",
+		},
+		Body: "historical alice store_failed",
+	})
+	if err != nil {
+		t.Fatalf("SendText(hist store_failed): %v", err)
+	}
+
+	// Seed 505 additional historical snapshot-free rows so >500 filtered-out rows
+	// precede Bob's send in ListPending order.
+	const extraFilteredRows = 505
+	for i := range extraFilteredRows {
+		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      "google-primary",
+				ConversationID: migratedV2ID,
+				IdempotencyKey: fmt.Sprintf("migrated-hist-bulk-%04d", i),
+			},
+			Body: fmt.Sprintf("historical alice bulk %d", i),
+		}); err != nil {
+			t.Fatalf("SendText(hist bulk %d): %v", i, err)
+		}
+	}
+
 	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
 	leased, err := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
-		Owner: "test-worker", Limit: 10, Duration: time.Minute,
+		Owner: "test-worker", Limit: extraFilteredRows + 10, Duration: time.Minute,
 	})
-	if err != nil || len(leased) != 2 {
-		t.Fatalf("LeaseDue(alice sends) = (%+v, %v), want 2 leases", leased, err)
+	if err != nil || len(leased) != extraFilteredRows+4 {
+		t.Fatalf("LeaseDue(alice sends) = (%d leases, %v), want %d", len(leased), err, extraFilteredRows+4)
 	}
 	for i, lease := range leased {
 		if err := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
@@ -587,13 +632,19 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("MarkTransportCalled(%s): %v", lease.OutboxID, err)
 		}
-		if lease.OutboxID == submission.OutboxID {
-			if err := outboxRepo.MarkUncertain(context.Background(), lease.OutboxID, *lease.LeaseToken, "transient", "send_text", "network lost"); err != nil {
-				t.Fatalf("MarkUncertain(%s): %v", lease.OutboxID, err)
-			}
-		} else if lease.OutboxID == secondAliceSub.OutboxID {
+		switch lease.OutboxID {
+		case secondAliceSub.OutboxID:
 			if err := outboxRepo.MarkStoreFailed(context.Background(), lease.OutboxID, *lease.LeaseToken, "gm-sf-alice", "store write error"); err != nil {
 				t.Fatalf("MarkStoreFailed(%s): %v", lease.OutboxID, err)
+			}
+		case histStoreFailedSub.OutboxID:
+			if err := outboxRepo.MarkStoreFailed(context.Background(), lease.OutboxID, *lease.LeaseToken, "gm-sf-hist", "store write error"); err != nil {
+				t.Fatalf("MarkStoreFailed(hist %s): %v", lease.OutboxID, err)
+			}
+		default:
+			_ = histUncertainSub
+			if err := outboxRepo.MarkUncertain(context.Background(), lease.OutboxID, *lease.LeaseToken, "transient", "send_text", "network lost"); err != nil {
+				t.Fatalf("MarkUncertain(%s): %v", lease.OutboxID, err)
 			}
 		}
 	}
@@ -627,14 +678,17 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Neither Alice's uncertain row nor her store_failed row may appear for Bob.
+	// None of Alice's snapshot-bearing or historical snapshot-free uncertain/store_failed
+	// rows may appear for Bob.
 	bobEmptyPendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
 	assertA3Status(t, bobEmptyPendingResp, http.StatusOK)
 	if bobPending := decodeA3JSON[[]v1PendingResponse](t, bobEmptyPendingResp.body); len(bobPending) != 0 {
-		t.Fatalf("GET /api/v1/outbox after both stores moved to Bob = %+v, want empty (Alice uncertain/store_failed must not leak)", bobPending)
+		t.Fatalf("GET /api/v1/outbox after both stores moved to Bob = %+v, want empty (Alice uncertain/store_failed/historical must not leak)", bobPending)
 	}
 
-	// Enqueue a genuine send to Bob and verify limit=1 returns Bob's send (not starved by filtered Alice rows).
+	// Ensure Bob's send sorts strictly after all 505+ earlier Alice rows, then
+	// verify limit=1 paginates past all >500 filtered-out rows and returns Bob's send.
+	time.Sleep(2 * time.Millisecond)
 	bobSendResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-bob-1", "hello bob")
 	assertA3Status(t, bobSendResp, http.StatusOK)
 	bobSub := decodeA3JSON[v1SubmissionResponse](t, bobSendResp.body)

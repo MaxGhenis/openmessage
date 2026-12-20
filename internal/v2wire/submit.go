@@ -311,7 +311,7 @@ func resolveCommittedLegacyReplayTarget(
 				conv.RemoteConversationID == sqlite.DisplacedRemoteIDPrefix+normalized+":"+existing.ConversationID
 			if existing.ConversationID == legacyID {
 				matchesConversation = remoteMatchesLegacy
-			} else if existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID) && remoteMatchesLegacy {
+			} else if accountID != googleAccountID && existing.ConversationID == v2keys.DeriveID("conversation", accountID, legacyID) && remoteMatchesLegacy {
 				if _, serr := deps.Legacy.GetConversation(existing.ConversationID); errors.Is(serr, sql.ErrNoRows) {
 					matchesConversation = true
 				} else if serr != nil {

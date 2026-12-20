@@ -540,35 +540,18 @@ func (a *v1API) listPending(w http.ResponseWriter, r *http.Request) {
 		adoptedLegacyRead = resolved != requestedConversationID
 		conversationID = resolved
 	}
-	limit := queryIntClamped(r, "limit", 100, 500)
-	queryLimit := limit
-	if adoptedLegacyRead && queryLimit < 500 {
-		queryLimit = 500
-	}
-	deliveries, err := a.v2.Service.ListPending(r.Context(), messaging.ListPendingQuery{
+	query := messaging.ListPendingQuery{
 		AccountID:      strings.TrimSpace(r.URL.Query().Get("account_id")),
 		ConversationID: conversationID,
-		Limit:          queryLimit,
-	})
+		Limit:          queryIntClamped(r, "limit", 100, 500),
+	}
+	if adoptedLegacyRead {
+		query.Filter = v2wire.AdoptedPendingRowFilter(a.legacy, a.v2.V2Store, requestedConversationID)
+	}
+	deliveries, err := a.v2.Service.ListPending(r.Context(), query)
 	if err != nil {
 		a.writeError(w, err)
 		return
-	}
-	if adoptedLegacyRead {
-		deliveries, err = v2wire.FilterAdoptedPendingDeliveries(
-			r.Context(),
-			a.legacy,
-			a.v2.V2Store,
-			requestedConversationID,
-			deliveries,
-		)
-		if err != nil {
-			a.writeError(w, err)
-			return
-		}
-		if len(deliveries) > limit {
-			deliveries = deliveries[:limit]
-		}
 	}
 	response := make([]v1PendingResponse, 0, len(deliveries))
 	for _, delivery := range deliveries {

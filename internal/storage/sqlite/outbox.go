@@ -183,10 +183,19 @@ type OutboxItem struct {
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
 // conversation IDs leave their respective dimensions unfiltered.
+// PendingCursor is a keyset pagination bookmark matching ListPending's
+// deterministic (due_ms, created_at_ms, outbox_id) ordering.
+type PendingCursor struct {
+	DueMS       int64
+	CreatedAtMS int64
+	OutboxID    string
+}
+
 type ListPendingParams struct {
 	AccountID      string
 	ConversationID string
 	Limit          int
+	After          *PendingCursor
 }
 
 // PendingRow embeds the durable outbox row and carries nullable sources used
@@ -1429,7 +1438,7 @@ func (r *OutboxRepository) ListPending(
 		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
 		LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id
 		WHERE o.state IN ('queued','dispatching','not_dispatched','uncertain','store_failed')`
-	args := make([]any, 0, 3)
+	args := make([]any, 0, 9)
 	if p.AccountID != "" {
 		query += ` AND o.account_id = ?`
 		args = append(args, p.AccountID)
@@ -1437,6 +1446,18 @@ func (r *OutboxRepository) ListPending(
 	if p.ConversationID != "" {
 		query += ` AND o.conversation_id = ?`
 		args = append(args, p.ConversationID)
+	}
+	if p.After != nil {
+		query += ` AND (
+			COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms) > ?
+			OR (COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms) = ? AND o.created_at_ms > ?)
+			OR (COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms) = ? AND o.created_at_ms = ? AND o.outbox_id > ?)
+		)`
+		args = append(args,
+			p.After.DueMS,
+			p.After.DueMS, p.After.CreatedAtMS,
+			p.After.DueMS, p.After.CreatedAtMS, p.After.OutboxID,
+		)
 	}
 	query += `
 		ORDER BY COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms), o.created_at_ms, o.outbox_id
