@@ -22,6 +22,7 @@ type ReplyTarget struct {
 	RemoteID            string
 	AuthorID            string
 	Outgoing            bool
+	DisplacedOutgoing   bool
 	ProvisionalRemoteID bool
 	SentAt              time.Time
 	Text                string
@@ -126,6 +127,10 @@ func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, accou
 	}
 	if author == "" {
 		return signalQuoteSpec{}, errors.New("signal reply target author is unavailable")
+	}
+	if strings.HasPrefix(strings.TrimSpace(target.RemoteID), "received:") ||
+		strings.HasPrefix(strings.TrimSpace(target.RemoteID), "signal:received:") {
+		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
 
 	var timestampMS int64

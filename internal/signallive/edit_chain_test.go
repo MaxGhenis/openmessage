@@ -490,4 +490,17 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	if gotRec, err := b8.store.GetMessageByID("signal:received:1111111111111111111111111111111111111111"); err != nil || gotRec == nil || gotRec.Reactions != "" {
 		t.Errorf("received-only row accepted nearby reaction: %+v, %v", gotRec, err)
 	}
+
+	// After a guessed nearby reaction on X is removed, a subsequent independent
+	// same-emoji reaction directly on X must NOT be erased by a duplicate
+	// removal targeting the original missing message T.
+	b9 := openChainBridge(t, t.TempDir())
+	chainStep{at: -2 * s, body: "X", mine: true}.receive(b9)
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b9)
+	chainStep{at: 11 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b9)
+	chainStep{at: 12 * s, target: -2 * s, body: "👍", kind: "react", mine: true}.receive(b9)
+	chainStep{at: 13 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b9)
+	if got, want := chainThread(t, b9), []string{"X 👍1"}; !slices.Equal(got, want) {
+		t.Errorf("duplicate removal after redirect removal erased independent reaction on X: %q, want %q", got, want)
+	}
 }

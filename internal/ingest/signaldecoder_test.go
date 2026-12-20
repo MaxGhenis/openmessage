@@ -1047,19 +1047,26 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 
 	// Verified self ACI alias equivalence: a migrated numeric row attributed to
-	// a self ACI identity (IsSelf=true) must match a live phone replay from a
-	// self E.164 identity (IsSelf=true) in place without creating a fallback.
+	// a self ACI identity with explicit verified signal_aliases metadata must
+	// match a live phone replay from that E.164 in place without creating a
+	// fallback.
 	const selfAliasTS = int64(1_700_000_009_800)
-	selfACIRec, err := harness.store.UpsertIdentity(sqlite.Identity{
+	if err := harness.store.UpsertIdentity(sqlite.Identity{
 		IdentityID:     "self-aci-identity",
 		AccountID:      signalDecoderAccountID,
 		Kind:           sqlite.IdentityKind("signal_aci"),
 		CanonicalValue: "88888888-7777-6666-5555-444444444444",
 		RawValue:       "88888888-7777-6666-5555-444444444444",
 		IsSelf:         true,
-	})
-	if err != nil {
+		MetadataJSON:   `{"signal_aliases":["+15551230000"]}`,
+		CreatedAtMS:    selfAliasTS,
+		UpdatedAtMS:    selfAliasTS,
+	}); err != nil {
 		t.Fatalf("UpsertIdentity(self ACI): %v", err)
+	}
+	selfACIRec, err := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("signal_aci"), "88888888-7777-6666-5555-444444444444")
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(self ACI): %v", err)
 	}
 	selfACIID := selfACIRec.IdentityID
 	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
@@ -1090,11 +1097,33 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("self phone replay duplicated verified self ACI row into fallback %q: %+v", dupSelfFallback, dup)
 	}
 
-	// Freshly projected outgoing Signal sync transcripts (without migration
-	// fixtures) must persist account ownership so a second account's transcript
+	// Freshly projected outgoing Signal sync transcripts (even when both
+	// distinct E.164 phone identities were previously marked IsSelf=true) must
+	// never equate two separate phone numbers; the second account's transcript
 	// at the same (conversation, timestamp) lands under its composite fallback
 	// rather than overwriting the first account's numeric row.
 	const freshTS = int64(1_700_000_012_000)
+	for _, selfPhone := range []struct {
+		id  string
+		num string
+	}{
+		{"prior-self-phone-a", "+15551110000"},
+		{"prior-self-phone-b", "+15552220000"},
+	} {
+		if err := harness.store.UpsertIdentity(sqlite.Identity{
+			IdentityID:     selfPhone.id,
+			AccountID:      signalDecoderAccountID,
+			Kind:           sqlite.IdentityKind("e164"),
+			CanonicalValue: selfPhone.num,
+			RawValue:       selfPhone.num,
+			IsSelf:         true,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    freshTS,
+			UpdatedAtMS:    freshTS,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", selfPhone.num, err)
+		}
+	}
 	firstFresh := []byte(`{"account":"+15551110000","envelope":{"sourceNumber":"+15551110000","timestamp":1700000012000,"syncMessage":{"sentMessage":{"timestamp":1700000012000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"first account fresh sync"}}}}`)
 	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, firstFresh, "", "+16505550100")); err != nil {
 		t.Fatalf("AppendIngress(first fresh sync): %v", err)

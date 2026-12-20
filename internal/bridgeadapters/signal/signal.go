@@ -167,6 +167,7 @@ func ReplyTarget(ref *bridge.MessageRef) signallive.ReplyTarget {
 		RemoteID:            ref.RemoteID,
 		AuthorID:            ref.AuthorID,
 		Outgoing:            ref.Outgoing,
+		DisplacedOutgoing:   ref.DisplacedOutgoing,
 		ProvisionalRemoteID: ref.ProvisionalRemoteID,
 		SentAt:              ref.SentAt,
 		Text:                ref.Text,

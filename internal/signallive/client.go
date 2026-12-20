@@ -1717,6 +1717,9 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 	if err != nil {
 		return err
 	}
+	if strings.HasPrefix(strings.TrimSpace(target.SourceID), "received:") {
+		return errors.New("signal reaction target timestamp is unavailable")
+	}
 	targetAuthor := b.resolveContactAddress(target.SenderNumber)
 	targetTimestamp := target.TimestampMS
 	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
@@ -1731,14 +1734,12 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 			targetAuthor = account
 		}
 	} else if target.IsFromMe {
-		if fbTS, _, isFB := signalFallbackTimestamp(target.SourceID); isFB {
+		if _, _, isFB := signalFallbackTimestamp(target.SourceID); isFB {
 			if ts, ok := b.signalEditableTimestampForAccount(targetConversationID, account, target.SourceID); ok {
 				targetTimestamp = ts
 				if targetAuthor == "" {
 					targetAuthor = account
 				}
-			} else if ownedFB, fbCount := b.findUniqueOwnedSignalFallback(targetConversationID, account, fbTS); fbCount == 1 && ownedFB != nil && ownedFB.MessageID == target.MessageID {
-				targetTimestamp = fbTS
 			} else if targetAuthor != "" {
 				// Displaced previous-account composite fallback: verify against
 				// the recorded author's aliases rather than falling back to
@@ -3244,18 +3245,26 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		placeholderID = placeholder.MessageID
 	}
 	// An unedited sentMessage replay carries only the original send text, never
-	// a later Desktop edit. When matching an existing composite fallback row
-	// that already holds non-placeholder text (such as an edited Desktop import
-	// without Edited=true) and no live placeholder edit is being merged, keep
-	// the existing text instead of overwriting it with the original replay.
+	// a later Desktop edit. When matching an existing numeric or composite
+	// outgoing row that already holds non-placeholder text (such as an edited
+	// Desktop import without Edited=true) and no live placeholder edit is being
+	// merged, keep the existing text instead of overwriting it with the replay.
 	if existingMsg != nil && placeholderID == "" {
-		if _, _, isFB := signalFallbackTimestamp(existingMsg.SourceID); isFB &&
+		_, isNum := signalTimestampID(existingMsg.SourceID)
+		_, _, isFB := signalFallbackTimestamp(existingMsg.SourceID)
+		if (isNum || isFB) &&
 			strings.TrimSpace(existingMsg.Body) != "" &&
 			!bridge.IsReadReceiptPlaceholderBody(existingMsg.Body) {
 			msg.Body = existingMsg.Body
 		}
 	}
-	if err := b.store.UpsertSignalMessageCompletingPlaceholder(msg, placeholderID, existingMsg == nil || exactMatch); err != nil {
+	conflictFallbackID := ""
+	if timestamp > 0 {
+		if normAcct := normalizeSignalAddress(account); normAcct != "" {
+			conflictFallbackID = "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAcct, timestamp, "")
+		}
+	}
+	if err := b.store.UpsertSignalOutgoingMessage(msg, b.accountAliases(account), conflictFallbackID, placeholderID, existingMsg == nil || exactMatch); err != nil {
 		return err
 	}
 	if len(sent.Attachments) > 0 {
@@ -3533,29 +3542,35 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	applyUpdate := func(messageID string) (bool, error) {
-		return b.store.UpdateMessageReactionsWithServerTS(messageID, serverReceivedTS, func(stored string) (string, bool, error) {
-			if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
-				!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
-				return stored, false, nil
-			}
-			return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-		})
-	}
-
 	// If an earlier reaction add landed on a guessed nearby message, direct its
 	// removal (including duplicate, mismatched-emoji, and post-restart removals)
 	// exclusively to that durably recorded message without falling through.
+	// Once removed, the redirect is marked removed=1 so a duplicate removal
+	// never erases a subsequent independent reaction on that row.
 	if reaction.IsRemove {
-		recordedID, err := b.store.GetSignalNearbyReactionTarget(conversationID, targetTimestamp, normTargetAuthor, normActorID)
+		handled, changed, err := b.store.RemoveSignalNearbyReactionTarget(
+			conversationID,
+			targetTimestamp,
+			normTargetAuthor,
+			normActorID,
+			serverReceivedTS,
+			func(stored, prevEmoji string) (string, bool, error) {
+				reqEmoji := strings.TrimSpace(reaction.Emoji)
+				if reqEmoji != "" {
+					if strings.TrimSpace(prevEmoji) != "" && reqEmoji != strings.TrimSpace(prevEmoji) {
+						return stored, false, nil
+					}
+					if !storedReactionsContainActorEmoji(stored, actorID, reqEmoji) {
+						return stored, false, nil
+					}
+				}
+				return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+			},
+		)
 		if err != nil {
 			return err
 		}
-		if recordedID != "" {
-			changed, err := applyUpdate(recordedID)
-			if err != nil {
-				return err
-			}
+		if handled {
 			if changed && b.callbacks.OnMessagesChange != nil {
 				b.callbacks.OnMessagesChange(conversationID)
 			}
@@ -5474,6 +5489,9 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 	}
 	if target == nil || target.SourcePlatform != "signal" {
 		return signalQuoteSpec{}, ErrReplyTargetNotFound
+	}
+	if strings.HasPrefix(strings.TrimSpace(target.SourceID), "received:") {
+		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
 	if target.TimestampMS == 0 {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")

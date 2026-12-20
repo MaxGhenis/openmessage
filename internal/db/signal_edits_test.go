@@ -603,6 +603,71 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if gotRedir, err := store.GetMessageByID("signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"); err != nil || gotRedir == nil || gotRedir.Body != "second account concurrent msg" {
 		t.Fatalf("redirected second-account row = %+v, %v", gotRedir, err)
 	}
+
+	// Reverse-order placeholder completion: even when caller prefetched empty
+	// placeholderID, UpsertSignalDesktopMessage must discover and merge a
+	// matching missing-edit placeholder inside tx.
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:missing-edit:reverse-ph", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "reverse race edited body", TimestampMS: 9_500, Edited: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:reverse-ph",
+	}, 9_600, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:desktop-orig-9500", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "original 9500", TimestampMS: 9_500,
+		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-9500",
+	}, "+1", nil, true, "", "", "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if gotRev, err := store.GetMessageByID("signal:desktop-orig-9500"); err != nil || gotRev == nil || gotRev.Body != "reverse race edited body" || !gotRev.Edited {
+		t.Fatalf("reverse-order placeholder discovery in tx failed: %+v, %v", gotRev, err)
+	}
+	if goneRev, err := store.GetMessageByID("signal:missing-edit:reverse-ph"); err != nil || goneRev != nil {
+		t.Fatalf("reverse-order placeholder not deleted: %+v, %v", goneRev, err)
+	}
+
+	// UpsertSignalMissingEditPlaceholder must detect drifted numeric originals
+	// AND chained edits whose signal_edit_times match the target timestamp.
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:10000", ConversationID: "signal:+1", SenderNumber: "+15551112222",
+		Body: "drifted edited original", TimestampMS: 10_400, IsFromMe: true, Edited: true,
+		Status: "sent", SourcePlatform: "signal", SourceID: "10000",
+	}, 10_800, true); err != nil {
+		t.Fatal(err)
+	}
+	if hitDrifted, err := store.UpsertSignalMissingEditPlaceholder(&Message{
+		MessageID: "signal:missing-edit:drifted-check", ConversationID: "signal:+1", SenderNumber: "+15551112222",
+		Body: "should hit drifted", TimestampMS: 10_000, IsFromMe: true, Edited: true,
+		Status: "sent", SourcePlatform: "signal", SourceID: "missing-edit:drifted-check",
+	}, 10_900, true, nil); err != nil || hitDrifted != "signal:10000" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholder(drifted original) = (%q, %v), want signal:10000", hitDrifted, err)
+	}
+	if hitChained, err := store.UpsertSignalMissingEditPlaceholder(&Message{
+		MessageID: "signal:missing-edit:chained-check", ConversationID: "signal:+1", SenderNumber: "+15551112222",
+		Body: "should hit chained edit", TimestampMS: 10_800, IsFromMe: true, Edited: true,
+		Status: "sent", SourcePlatform: "signal", SourceID: "missing-edit:chained-check",
+	}, 11_000, true, nil); err != nil || hitChained != "signal:10000" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholder(chained edit) = (%q, %v), want signal:10000", hitChained, err)
+	}
+
+	// UpsertSignalOutgoingMessage must atomically redirect to conflictFallbackID
+	// when another conversation or account occupies signal:<ts>.
+	outMsg := &Message{
+		MessageID: "signal:10000", ConversationID: "signal:+2", SenderNumber: "+15551112222",
+		Body: "concurrent cross-chat send", TimestampMS: 10_000, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "10000",
+	}
+	if err := store.UpsertSignalOutgoingMessage(outMsg, []string{"+15551112222"}, "signal:10000:cccc3333cccc3333cccc3333cccc3333cccc3333", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if outMsg.MessageID != "signal:10000:cccc3333cccc3333cccc3333cccc3333cccc3333" {
+		t.Fatalf("UpsertSignalOutgoingMessage did not redirect on concurrent cross-chat conflict: %+v", outMsg)
+	}
+	if origChat1, err := store.GetMessageByID("signal:10000"); err != nil || origChat1 == nil || origChat1.ConversationID != "signal:+1" {
+		t.Fatalf("concurrent outgoing upsert overwrote other chat's numeric row: %+v, %v", origChat1, err)
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup

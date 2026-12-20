@@ -125,6 +125,37 @@ func upsertConversationExec(execer interface {
 	return err
 }
 
+// upsertIncomingConversationDeltaTx atomically creates or updates a
+// conversation using SQLite's live transactional unread_count and
+// last_message_ts so concurrent incoming messages never lose an increment or
+// regress recency.
+func upsertIncomingConversationDeltaTx(tx *sql.Tx, c *Conversation, unreadDelta int) error {
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
+	}
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
+	initialUnread := 0
+	if unreadDelta > 0 {
+		initialUnread = unreadDelta
+	}
+	_, err := tx.Exec(`
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+			ON CONFLICT(conversation_id) DO UPDATE SET
+				name=CASE WHEN conversations.name = '' OR (excluded.is_group != 0 AND excluded.name != '' AND excluded.name != 'Signal Group') THEN excluded.name ELSE conversations.name END,
+				is_group=excluded.is_group,
+				participants=CASE WHEN excluded.is_group = 0 AND excluded.participants != '' AND excluded.participants != '[]' THEN excluded.participants ELSE conversations.participants END,
+				last_message_ts=MAX(conversations.last_message_ts, excluded.last_message_ts),
+				unread_count=MAX(0, conversations.unread_count + ?),
+				source_platform=excluded.source_platform,
+				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
+				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
+				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, initialUnread, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, unreadDelta, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+	return err
+}
+
 // InsertConversationIfAbsent inserts a legacy conversation only when no row
 // with the same conversation_id exists, preserving existing participants,
 // unread counts, and recency untouched. Reports whether a row was inserted.

@@ -542,25 +542,109 @@ func (s *Store) UpsertSignalMessage(m *Message) error {
 // genuine-send provenance, transfers placeholder edit history, and deletes
 // placeholderID in one SQLite transaction.
 func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, placeholderID, copyReplyTo)
+	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo)
+}
+
+// UpsertSignalOutgoingMessage atomically revalidates outgoing conversation and
+// account ownership inside the transaction (redirecting to conflictFallbackID
+// if another chat or account concurrently claimed the numeric slot), discovers
+// or completes any matching missing-edit placeholder, and persists the message.
+func (s *Store) UpsertSignalOutgoingMessage(m *Message, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool) error {
+	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo)
 }
 
 // UpsertSignalIncomingMessageAndConversation commits an incoming Signal message
 // (including any received-only relocation and placeholder completion) together
-// with its conversation update and unread increment in a single SQLite
-// transaction so a conversation write failure cannot leave the message stored
-// without its unread increment or incoming callback on retry.
+// with its transactional conversation update and unread increment in a single
+// SQLite transaction.
 func (s *Store) UpsertSignalIncomingMessageAndConversation(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, convo, placeholderID, copyReplyTo)
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo)
 }
 
-func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool) error {
+func findMatchingMissingEditPlaceholderTx(
+	tx *sql.Tx,
+	target *Message,
+	ownerSender string,
+	allowedAliases []string,
+	requirePositiveOwner bool,
+) (string, error) {
+	if target == nil || target.TimestampMS <= 0 || strings.TrimSpace(target.ConversationID) == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(target.SourceID), "received:") ||
+		strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:missing-edit:") {
+		return "", nil
+	}
+	rows, err := tx.Query(`
+		SELECT message_id, sender_number, is_from_me
+		FROM messages
+		WHERE conversation_id = ?
+			AND source_platform = 'signal'
+			AND timestamp_ms = ?
+			AND message_id LIKE 'signal:missing-edit:%'
+		ORDER BY message_id ASC
+		LIMIT 20`,
+		target.ConversationID, target.TimestampMS,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	ownerSender = strings.TrimSpace(ownerSender)
+	var matched string
+	for rows.Next() {
+		var candID, candSender string
+		var candIsFromMe bool
+		if err := rows.Scan(&candID, &candSender, &candIsFromMe); err != nil {
+			return "", err
+		}
+		if candID == target.MessageID || candIsFromMe != target.IsFromMe {
+			continue
+		}
+		candSender = strings.TrimSpace(candSender)
+		if candSender != "" {
+			if requirePositiveOwner {
+				if ownerSender == "" || !signalSenderMatchesAliases(candSender, ownerSender, allowedAliases) {
+					continue
+				}
+			} else if !signalSenderMatchesAliases(candSender, ownerSender, allowedAliases) {
+				continue
+			}
+		}
+		if matched != "" {
+			return "", nil
+		}
+		matched = candID
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return matched, nil
+}
+
+func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	copyMsg := *m
+	conflictFallbackID = strings.TrimSpace(conflictFallbackID)
+	if copyMsg.IsFromMe && conflictFallbackID != "" && conflictFallbackID != copyMsg.MessageID {
+		var exConv, exSender string
+		var exIsFromMe bool
+		cErr := tx.QueryRow(
+			`SELECT conversation_id, sender_number, is_from_me FROM messages WHERE message_id = ?`,
+			copyMsg.MessageID,
+		).Scan(&exConv, &exSender, &exIsFromMe)
+		if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
+			return cErr
+		}
+		if cErr == nil && (exConv != copyMsg.ConversationID || !exIsFromMe || !signalSenderMatchesAliases(exSender, copyMsg.SenderNumber, allowedAliases)) {
+			copyMsg.MessageID = conflictFallbackID
+			copyMsg.SourceID = strings.TrimPrefix(conflictFallbackID, "signal:")
+		}
+	}
 	if _, err := s.relocateReceivedIncomingTx(tx, &copyMsg); err != nil {
 		return err
 	}
@@ -574,6 +658,13 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, pl
 		return exErr
 	}
 	existedInTx := exErr == nil
+	if strings.TrimSpace(placeholderID) == "" {
+		discoveredPH, dErr := findMatchingMissingEditPlaceholderTx(tx, &copyMsg, copyMsg.SenderNumber, allowedAliases, false)
+		if dErr != nil {
+			return dErr
+		}
+		placeholderID = discoveredPH
+	}
 	phMerged, _, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, copyReplyTo, exEditTimes)
 	if err != nil {
 		return err
@@ -625,7 +716,11 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, pl
 		}
 	}
 	if convo != nil {
-		if err := upsertConversationExec(tx, convo); err != nil {
+		unreadDelta := 0
+		if !existedInTx {
+			unreadDelta = 1
+		}
+		if err := upsertIncomingConversationDeltaTx(tx, convo, unreadDelta); err != nil {
 			return err
 		}
 	}
@@ -758,6 +853,13 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 				Skipped:        true,
 			}, nil
 		}
+	}
+	if strings.TrimSpace(placeholderID) == "" && isGenuine {
+		discoveredPH, dErr := findMatchingMissingEditPlaceholderTx(tx, &copyMsg, importSender, allowedSenderAliases, true)
+		if dErr != nil {
+			return SignalDesktopUpsertResult{}, dErr
+		}
+		placeholderID = discoveredPH
 	}
 	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, true, exEditTimes)
 	if err != nil {
@@ -898,20 +1000,27 @@ func (s *Store) UpsertSignalMissingEditPlaceholder(placeholder *Message, editedM
 	}
 	defer tx.Rollback()
 	if placeholder != nil && placeholder.TimestampMS > 0 && strings.TrimSpace(placeholder.ConversationID) != "" {
-		checkCandidate := func(candID, candSender, candSource string, candIsFromMe bool) bool {
+		editToken := formatSignalEditTimes([]int64{placeholder.TimestampMS})
+		tsStr := strconv.FormatInt(placeholder.TimestampMS, 10)
+		exactNumID := "signal:" + tsStr
+		compPrefix := "signal:" + tsStr + ":%"
+		checkCandidate := func(candID, candSender, candSource, candEditTimes string, candIsFromMe bool) bool {
 			if candIsFromMe != placeholder.IsFromMe {
 				return false
 			}
 			if strings.HasPrefix(strings.TrimSpace(candSource), "received:") {
 				return false
 			}
-			if raw, ok := strings.CutPrefix(strings.TrimSpace(candID), "signal:"); ok && raw != "" {
-				tsPart := raw
-				if before, _, hasSep := strings.Cut(raw, ":"); hasSep {
-					tsPart = before
-				}
-				if parsed, pErr := strconv.ParseInt(tsPart, 10, 64); pErr == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == tsPart && parsed != placeholder.TimestampMS {
-					return false
+			matchesEditTime := candEditTimes != "" && strings.Contains(candEditTimes, editToken)
+			if !matchesEditTime {
+				if raw, ok := strings.CutPrefix(strings.TrimSpace(candID), "signal:"); ok && raw != "" {
+					tsPart := raw
+					if before, _, hasSep := strings.Cut(raw, ":"); hasSep {
+						tsPart = before
+					}
+					if parsed, pErr := strconv.ParseInt(tsPart, 10, 64); pErr == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == tsPart && parsed != placeholder.TimestampMS {
+						return false
+					}
 				}
 			}
 			candSender = strings.TrimSpace(candSender)
@@ -920,30 +1029,32 @@ func (s *Store) UpsertSignalMissingEditPlaceholder(placeholder *Message, editedM
 			}
 			return signalSenderMatchesAliases(candSender, placeholder.SenderNumber, senderAliases)
 		}
-		editToken := formatSignalEditTimes([]int64{placeholder.TimestampMS})
 		rows, err := tx.Query(`
-			SELECT message_id, sender_number, source_id, is_from_me
+			SELECT message_id, sender_number, source_id, signal_edit_times, is_from_me
 			FROM messages
 			WHERE conversation_id = ?
 				AND source_platform = 'signal'
 				AND message_id NOT LIKE 'signal:missing-edit:%'
-				AND (timestamp_ms = ? OR (signal_edit_times != '' AND instr(signal_edit_times, ?) > 0))
+				AND (timestamp_ms = ?
+					OR message_id = ?
+					OR message_id LIKE ?
+					OR (signal_edit_times != '' AND instr(signal_edit_times, ?) > 0))
 			ORDER BY message_id ASC
 			LIMIT 20`,
-			placeholder.ConversationID, placeholder.TimestampMS, editToken,
+			placeholder.ConversationID, placeholder.TimestampMS, exactNumID, compPrefix, editToken,
 		)
 		if err != nil {
 			return "", err
 		}
 		var existingID string
 		for rows.Next() {
-			var candID, candSender, candSource string
+			var candID, candSender, candSource, candEditTimes string
 			var candIsFromMe bool
-			if err := rows.Scan(&candID, &candSender, &candSource, &candIsFromMe); err != nil {
+			if err := rows.Scan(&candID, &candSender, &candSource, &candEditTimes, &candIsFromMe); err != nil {
 				rows.Close()
 				return "", err
 			}
-			if checkCandidate(candID, candSender, candSource, candIsFromMe) {
+			if checkCandidate(candID, candSender, candSource, candEditTimes, candIsFromMe) {
 				existingID = candID
 				break
 			}
@@ -1166,10 +1277,10 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	if targetTS != 0 {
 		if recordNearby && changed {
 			if _, err := tx.Exec(`
-				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji)
-				VALUES (?, ?, ?, ?, ?, ?)
+				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed)
+				VALUES (?, ?, ?, ?, ?, ?, 0)
 				ON CONFLICT(conversation_id, target_timestamp, target_author, actor_id)
-				DO UPDATE SET emoji = excluded.emoji
+				DO UPDATE SET emoji = excluded.emoji, removed = 0
 				WHERE signal_nearby_reaction_targets.message_id = excluded.message_id`,
 				redirectConv, targetTS, targetAuthor, actorID, messageID, strings.TrimSpace(emoji),
 			); err != nil {
@@ -1177,15 +1288,16 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 			}
 		} else if clearRedirect {
 			var prevID, prevEmoji string
+			var prevRemoved int
 			prevErr := tx.QueryRow(`
-				SELECT message_id, emoji FROM signal_nearby_reaction_targets
+				SELECT message_id, emoji, removed FROM signal_nearby_reaction_targets
 				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
 				redirectConv, targetTS, targetAuthor, actorID,
-			).Scan(&prevID, &prevEmoji)
+			).Scan(&prevID, &prevEmoji, &prevRemoved)
 			if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
 				return false, prevErr
 			}
-			if prevErr == nil && prevID != "" && prevID != messageID && removePrevious != nil {
+			if prevErr == nil && prevRemoved == 0 && prevID != "" && prevID != messageID && removePrevious != nil {
 				var prevStored string
 				if err := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, prevID).Scan(&prevStored); err == nil {
 					nextPrev, prevChanged, err := removePrevious(prevStored, prevEmoji)
@@ -1215,6 +1327,89 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 		return false, err
 	}
 	return changed, nil
+}
+
+// RemoveSignalNearbyReactionTarget atomically removes a previously guessed
+// nearby reaction from its recorded target and marks the redirect row removed=1
+// so a subsequent duplicate removal never erases an independent reaction on
+// that row and never falls through to a nearer message.
+func (s *Store) RemoveSignalNearbyReactionTarget(
+	conversationID string,
+	targetTS int64,
+	targetAuthor string,
+	actorID string,
+	serverTS int64,
+	remove func(stored, prevEmoji string) (string, bool, error),
+) (handled bool, changed bool, err error) {
+	if targetTS == 0 {
+		return false, false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+
+	var messageID, prevEmoji string
+	var removed int
+	qErr := tx.QueryRow(`
+		SELECT message_id, emoji, removed FROM signal_nearby_reaction_targets
+		WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+		conversationID, targetTS, targetAuthor, actorID,
+	).Scan(&messageID, &prevEmoji, &removed)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if qErr != nil {
+		return false, false, qErr
+	}
+	if removed != 0 || strings.TrimSpace(messageID) == "" {
+		return true, false, nil
+	}
+	var stored string
+	var storedServerTS int64
+	mErr := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, messageID).Scan(&stored, &storedServerTS)
+	if errors.Is(mErr, sql.ErrNoRows) {
+		if _, err := tx.Exec(`
+			UPDATE signal_nearby_reaction_targets SET removed = 1
+			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+			conversationID, targetTS, targetAuthor, actorID,
+		); err != nil {
+			return true, false, err
+		}
+		return true, false, tx.Commit()
+	}
+	if mErr != nil {
+		return false, false, mErr
+	}
+	nextReactions, didChange, err := remove(stored, prevEmoji)
+	if err != nil {
+		return false, false, err
+	}
+	nextServerTS := storedServerTS
+	if serverTS > nextServerTS {
+		nextServerTS = serverTS
+	}
+	if didChange {
+		if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, nextReactions, nextServerTS, messageID); err != nil {
+			return false, false, err
+		}
+		if _, err := tx.Exec(`
+			UPDATE signal_nearby_reaction_targets SET removed = 1
+			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+			conversationID, targetTS, targetAuthor, actorID,
+		); err != nil {
+			return false, false, err
+		}
+	} else if nextServerTS > storedServerTS {
+		if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, nextServerTS, messageID); err != nil {
+			return false, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return true, didChange, nil
 }
 
 // SetSignalNearbyReactionTarget durably records which message received a

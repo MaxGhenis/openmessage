@@ -14,13 +14,14 @@ import (
 
 func TestReactionTargetCarriesTheFieldsThatNameAMessage(t *testing.T) {
 	ref := bridge.MessageRef{
-		RemoteID:       "f48818f15483f503bb133d92360ca8e2fbd8287e",
-		AuthorID:       "+15551234567",
-		Outgoing:       true,
-		SentAt:         time.UnixMilli(1_700_000_000_123),
-		Text:           "reply-only field",
-		HasAttachment:  true,
-		AttachmentMIME: "image/jpeg",
+		RemoteID:          "f48818f15483f503bb133d92360ca8e2fbd8287e",
+		AuthorID:          "+15551234567",
+		Outgoing:          true,
+		DisplacedOutgoing: true,
+		SentAt:            time.UnixMilli(1_700_000_000_123),
+		Text:              "reply-only field",
+		HasAttachment:     true,
+		AttachmentMIME:    "image/jpeg",
 	}
 	got := reflect.ValueOf(ReactionTarget(ref))
 	source := reflect.ValueOf(ref)
@@ -44,7 +45,7 @@ func TestReactionTargetCarriesTheFieldsThatNameAMessage(t *testing.T) {
 	// Signal names a reaction's target by author and sent timestamp. Outgoing
 	// says whose message it is, and RemoteID is the timestamp of this
 	// account's own sends.
-	if want := []string{"RemoteID", "AuthorID", "Outgoing", "SentAt"}; !slices.Equal(names, want) {
+	if want := []string{"RemoteID", "AuthorID", "Outgoing", "DisplacedOutgoing", "SentAt"}; !slices.Equal(names, want) {
 		t.Fatalf("signallive.ReactionTarget fields = %v, want %v", names, want)
 	}
 }

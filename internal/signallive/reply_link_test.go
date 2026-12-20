@@ -1380,11 +1380,39 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.handleReceiveOutput(chainMe, append(failLine, '\n')); err == nil {
-		t.Fatal("handleReceiveOutput with occupied relocation destination = nil, want error")
+	if err := b.handleReceiveOutput(chainMe, append(failLine, '\n')); err != nil {
+		t.Fatalf("handleReceiveOutput unexpected error: %v", err)
 	}
 	if convoAfterFail, err := b.store.GetConversation(thread); err != nil || convoAfterFail == nil || convoAfterFail.UnreadCount != convoBeforeFail.UnreadCount {
 		t.Fatalf("UnreadCount inflated after failed relocation: got %+v (%v), want %d", convoAfterFail, err, convoBeforeFail.UnreadCount)
+	}
+	if keptOcc, err := b.store.GetMessageByID(failRelocDest); err != nil || keptOcc == nil || keptOcc.Body != "unrelated occupant" {
+		t.Fatalf("unrelated relocation destination occupant was modified: %+v, %v", keptOcc, err)
+	}
+	if keptRec, err := b.store.GetMessageByID(failRelocID); err != nil || keptRec == nil || keptRec.Body != "rec colliding" {
+		t.Fatalf("aborted relocation modified colliding received-only row: %+v, %v", keptRec, err)
+	}
+	// Outbound quote and reaction must reject received-only rows.
+	if _, err := b.signalQuoteSpec(thread, failRelocID, chainMe); err == nil {
+		t.Fatal("signalQuoteSpec(received-only row) succeeded, want error")
+	}
+	if err := b.SendReaction(thread, failRelocID, "👍", "add"); err == nil {
+		t.Fatal("SendReaction(received-only row) succeeded, want error")
+	}
+	// Unedited live sentMessage replay must preserve Desktop-edited text on an
+	// existing numeric row (even without Edited=true).
+	const numEditTS = chainStart + 168_000
+	numEditID := fmt.Sprintf("signal:%d", numEditTS)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: numEditID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "desktop edited numeric text", TimestampMS: numEditTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprint(numEditTS),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: numEditTS - chainStart, body: "original unedited numeric text", mine: true}.receive(b)
+	if gotNum, err := b.store.GetMessageByID(numEditID); err != nil || gotNum == nil || gotNum.Body != "desktop edited numeric text" {
+		t.Fatalf("numeric sentMessage replay reversed Desktop-edited body: %+v, %v", gotNum, err)
 	}
 
 	// Legacy signalQuoteSpec must preserve the recorded sender on a displaced

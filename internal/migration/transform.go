@@ -147,6 +147,7 @@ type transformState struct {
 	expectedPendingMedia      int64
 	scheduledBlobs            []scheduledBlob
 	reactions                 []reactionPlan
+	signalVerifiedAliases     map[string][]string
 }
 
 // Transform creates and validates a complete staged v2 store using only
@@ -361,6 +362,7 @@ func buildTransformState(dataset legacyDataset, report *Report) (*transformState
 	}
 
 	displacedSignalSenders, _ := signalCollisionOwnership(dataset.messages)
+	state.signalVerifiedAliases = verifiedSignalAliasMap(dataset.messages)
 	for _, message := range dataset.messages {
 		account, _ := accountForPlatform(normalizeLegacyPlatform(message.Platform))
 		state.accounts[account.Platform] = account
@@ -649,11 +651,19 @@ func writeIdentities(target *sqlite.Store, state *transformState) error {
 	sort.Slice(keys, func(i, j int) bool { return identityID(keys[i]) < identityID(keys[j]) })
 	for _, key := range keys {
 		candidate := state.identities[key]
+		metaJSON := "{}"
+		if key.AccountID == "signal-primary" {
+			if aliases := state.signalVerifiedAliases[strings.ToLower(strings.TrimSpace(key.Canonical))]; len(aliases) > 0 {
+				if encoded, err := json.Marshal(map[string][]string{"signal_aliases": aliases}); err == nil {
+					metaJSON = string(encoded)
+				}
+			}
+		}
 		if err := target.UpsertIdentity(sqlite.Identity{
 			IdentityID: identityID(key), AccountID: key.AccountID,
 			Kind: sqlite.IdentityKind(key.Kind), CanonicalValue: key.Canonical,
 			RawValue: candidate.Raw, DisplayName: candidate.DisplayName,
-			IsSelf: candidate.IsSelf, MetadataJSON: "{}",
+			IsSelf: candidate.IsSelf, MetadataJSON: metaJSON,
 			CreatedAtMS: state.baseTimestampMS, UpdatedAtMS: state.baseTimestampMS,
 		}); err != nil {
 			return fmt.Errorf("upsert identity %q: %w", key.Canonical, err)
@@ -1249,6 +1259,13 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 			if candidateLower == sender {
 				continue
 			}
+			// Only union a proven E.164 <-> Signal ACI pair; two distinct phone
+			// numbers can never be aliases of the same account even if a
+			// mismatched composite fallback carries another number's hash.
+			if !(isE164(m.SenderNumber) && isSignalACI(candidateRaw)) &&
+				!(isSignalACI(m.SenderNumber) && isE164(candidateRaw)) {
+				continue
+			}
 			if v2keys.SignalIncomingSourceID(m.ConversationID, candidateRaw, parsedTS) == suffix {
 				ufUnion(sender, candidateLower)
 			}
@@ -1456,7 +1473,80 @@ func rawRemoteMessageID(message legacyMessage) string {
 // remote_message_id while ensuring that canonicalizing ACI-hashed composite
 // fallbacks to an E.164 hash never collapses two distinct messages into one
 // remote ID within the same (platform, conversation).
+func isSignalACI(value string) bool {
+	key, err := v2keys.IdentityKey("signal-primary", "signal", value)
+	return err == nil && key.Kind == "signal_aci"
+}
+
+// verifiedSignalAliasMap returns proven E.164 <-> Signal ACI alias pairs backed
+// by a composite fallback whose hash matches the ACI while the normalized
+// sender carries the E.164 (or vice versa). Two distinct E.164 numbers are
+// never treated as aliases.
+func verifiedSignalAliasMap(messages []legacyMessage) map[string][]string {
+	rawSenders := map[string]string{}
+	for _, m := range messages {
+		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
+			continue
+		}
+		if raw := strings.TrimSpace(m.SenderNumber); raw != "" {
+			rawSenders[strings.ToLower(raw)] = raw
+		}
+	}
+	edges := map[string]map[string]struct{}{}
+	addEdge := func(a, b string) {
+		aLower := strings.ToLower(strings.TrimSpace(a))
+		bTrim := strings.TrimSpace(b)
+		if aLower == "" || bTrim == "" {
+			return
+		}
+		if edges[aLower] == nil {
+			edges[aLower] = map[string]struct{}{}
+		}
+		edges[aLower][bTrim] = struct{}{}
+	}
+	for _, m := range messages {
+		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
+		if !ok || !isFallback {
+			continue
+		}
+		senderRaw := strings.TrimSpace(m.SenderNumber)
+		senderLower := strings.ToLower(senderRaw)
+		if senderRaw == "" {
+			continue
+		}
+		_, suffix, hasSep := strings.Cut(strings.TrimSpace(rawRemoteMessageID(m)), ":")
+		parsedTS, parseErr := strconv.ParseInt(tsStr, 10, 64)
+		if !hasSep || parseErr != nil || parsedTS <= 0 {
+			continue
+		}
+		for candidateLower, candidateRaw := range rawSenders {
+			if candidateLower == senderLower {
+				continue
+			}
+			if !(isE164(senderRaw) && isSignalACI(candidateRaw)) &&
+				!(isSignalACI(senderRaw) && isE164(candidateRaw)) {
+				continue
+			}
+			if v2keys.SignalIncomingSourceID(m.ConversationID, candidateRaw, parsedTS) == suffix {
+				addEdge(senderRaw, candidateRaw)
+				addEdge(candidateRaw, senderRaw)
+			}
+		}
+	}
+	out := make(map[string][]string, len(edges))
+	for key, set := range edges {
+		list := make([]string, 0, len(set))
+		for val := range set {
+			list = append(list, val)
+		}
+		sort.Strings(list)
+		out[key] = list
+	}
+	return out
+}
+
 func buildLegacyRemoteIDMap(messages []legacyMessage) map[string]string {
+	verifiedAliases := verifiedSignalAliasMap(messages)
 	rawByID := make(map[string]string, len(messages))
 	derivedByID := make(map[string]string, len(messages))
 	counts := map[string]int{}
@@ -1465,7 +1555,7 @@ func buildLegacyRemoteIDMap(messages []legacyMessage) map[string]string {
 	}
 	for _, m := range messages {
 		raw := rawRemoteMessageID(m)
-		derived := deriveRemoteMessageID(m)
+		derived := deriveRemoteMessageIDForAliases(m, verifiedAliases)
 		rawByID[m.ID] = raw
 		derivedByID[m.ID] = derived
 		counts[keyFor(m, derived)]++
@@ -1484,19 +1574,26 @@ func buildLegacyRemoteIDMap(messages []legacyMessage) map[string]string {
 }
 
 func deriveRemoteMessageID(message legacyMessage) string {
+	return rawRemoteMessageID(message)
+}
+
+func deriveRemoteMessageIDForAliases(message legacyMessage, verifiedAliases map[string][]string) string {
 	raw := rawRemoteMessageID(message)
-	// If an outgoing Signal composite fallback ("<ts>:<40-hex>") was originally
-	// hashed under an ACI and later normalized to a canonical E.164 phone
-	// sender, canonicalize its migrated remote_message_id to the E.164 hash so
-	// v2 replay, inbound reactions, edits, and quotes match it directly without
-	// duplicating the row.
+	// Canonicalize an ACI-hashed composite fallback ("<ts>:<40-hex>") to the
+	// normalized E.164 hash ONLY when the stored suffix is proven to come from
+	// a verified Signal ACI alias of that E.164 sender — never for unverified
+	// or mismatched phone-number hashes.
 	if message.IsFromMe && normalizeLegacyPlatform(message.Platform) == "signal" {
 		if rawTS, suffix, ok := strings.Cut(strings.TrimSpace(raw), ":"); ok &&
 			isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
-			if sender := strings.TrimSpace(message.SenderNumber); strings.HasPrefix(sender, "+") {
+			if sender := strings.TrimSpace(message.SenderNumber); isE164(sender) {
 				if parsedTS, err := strconv.ParseInt(rawTS, 10, 64); err == nil && parsedTS > 0 {
-					if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS); canonHash != suffix {
-						return rawTS + ":" + canonHash
+					for _, alias := range verifiedAliases[strings.ToLower(sender)] {
+						if isSignalACI(alias) && v2keys.SignalIncomingSourceID(message.ConversationID, alias, parsedTS) == suffix {
+							if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS); canonHash != suffix {
+								return rawTS + ":" + canonHash
+							}
+						}
 					}
 				}
 			}

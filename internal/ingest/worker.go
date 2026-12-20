@@ -2308,6 +2308,26 @@ func (w *Worker) messageProjection(
 	}, nil, nil
 }
 
+func signalIdentityMetadataHasAlias(metadataJSON, candidate string) bool {
+	metadataJSON = strings.TrimSpace(metadataJSON)
+	candidate = strings.TrimSpace(candidate)
+	if metadataJSON == "" || metadataJSON == "{}" || candidate == "" {
+		return false
+	}
+	var payload struct {
+		SignalAliases []string `json:"signal_aliases"`
+	}
+	if err := json.Unmarshal([]byte(metadataJSON), &payload); err != nil {
+		return false
+	}
+	for _, alias := range payload.SignalAliases {
+		if signallive.AddressesMatch(alias, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (bool, error) {
 	if identityID == nil || strings.TrimSpace(*identityID) == "" || w.store == nil {
 		return true, nil
@@ -2323,14 +2343,23 @@ func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (b
 		if signallive.AddressesMatch(identity.CanonicalValue, sender) {
 			return true, nil
 		}
-		if identity.IsSelf {
-			if key, kerr := v2keys.IdentityKey(identity.AccountID, "signal", sender); kerr == nil {
+		if key, kerr := v2keys.IdentityKey(identity.AccountID, "signal", sender); kerr == nil {
+			// Only an explicit verified E.164 <-> Signal ACI alias pair may
+			// equate two distinct canonical values; two distinct phone numbers
+			// (even if both were previously IsSelf) are separate accounts.
+			crossKind := (identity.Kind == sqlite.IdentityKind("e164") && key.Kind == "signal_aci") ||
+				(identity.Kind == sqlite.IdentityKind("signal_aci") && key.Kind == "e164")
+			if crossKind {
+				if signalIdentityMetadataHasAlias(identity.MetadataJSON, key.Canonical) ||
+					signalIdentityMetadataHasAlias(identity.MetadataJSON, sender) {
+					return true, nil
+				}
 				senderIdentity, serr := w.store.GetIdentityByCanonical(
 					identity.AccountID,
 					sqlite.IdentityKind(key.Kind),
 					key.Canonical,
 				)
-				if serr == nil && senderIdentity.IsSelf {
+				if serr == nil && signalIdentityMetadataHasAlias(senderIdentity.MetadataJSON, identity.CanonicalValue) {
 					return true, nil
 				}
 				if serr != nil && !errors.Is(serr, sqlite.ErrNotFound) {

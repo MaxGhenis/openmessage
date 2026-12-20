@@ -171,13 +171,14 @@ func (s *MessageService) replyRefForLease(
 		}
 	}
 	return &bridge.MessageRef{
-		RemoteID:       resolvedRemoteID,
-		AuthorID:       authorID,
-		Outgoing:       target.Direction == sqlite.MessageDirectionOutgoing && isSelf,
-		SentAt:         sentAt,
-		Text:           target.Body,
-		HasAttachment:  hasAttachment,
-		AttachmentMIME: mime,
+		RemoteID:          resolvedRemoteID,
+		AuthorID:          authorID,
+		Outgoing:          target.Direction == sqlite.MessageDirectionOutgoing && isSelf,
+		DisplacedOutgoing: target.Direction == sqlite.MessageDirectionOutgoing && !isSelf,
+		SentAt:            sentAt,
+		Text:              target.Body,
+		HasAttachment:     hasAttachment,
+		AttachmentMIME:    mime,
 	}, "", nil
 }
 
