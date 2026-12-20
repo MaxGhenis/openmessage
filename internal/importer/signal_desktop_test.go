@@ -570,6 +570,13 @@ func TestSignalDesktopImportRespectsLiveObservedPhoneAmbiguityAndAuthorACI(t *te
 	if _, err := (&SignalDesktop{SupportDir: survExportDir, SinceMS: -1}).ImportFromDB(store); err != nil {
 		t.Fatalf("ImportFromDB(survExport): %v", err)
 	}
+	// A second identical import must NOT overwrite the winning longer legacy body.
+	if _, err := (&SignalDesktop{SupportDir: survExportDir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(survExport repeat): %v", err)
+	}
+	if gotSurv, err := store.GetMessageByID(survID); err != nil || gotSurv == nil || gotSurv.Body != "longer pre-existing legacy survivor body" {
+		t.Fatalf("repeat Desktop import overwrote winning legacy survivor body: %+v, err=%v", gotSurv, err)
+	}
 	if err := store.RecordSignalObservedPhoneACI(survPhone, survACIB); err != nil {
 		t.Fatal(err)
 	}

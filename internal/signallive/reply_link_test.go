@@ -2537,4 +2537,32 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if gotEditReply, err := b.store.GetMessageByID(editAmbReplyID); err != nil || gotEditReply == nil || gotEditReply.ReplyToID != "" {
 		t.Fatalf("edited reply introducing conflicting ACI B wrongly linked to A's message: %+v, err=%v", gotEditReply, err)
 	}
+
+	// Live DM reply after incremental phone reuse must stay in A's exclusive
+	// signal:<phone> thread (matching Desktop import) AND link to A's original
+	// message, while outbound send on signal:<phone> must route to A's verified
+	// ACI rather than the reused phone number (and reject ambiguous phones
+	// without an exclusive ACI).
+	liveDMReplyLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"live reply from A after reuse","quote":{"id":%d,"author":%q,"authorNumber":%q,"authorUuid":%q,"text":"dm first from A"}}}}`,
+		dmPhone, dmACIA, dmTS+5_000, dmTS+5_000, dmTS, dmPhone, dmPhone, dmACIA)
+	if _, err := restartedDM.processReceiveLine(chainMe, []byte(liveDMReplyLine), false); err != nil {
+		t.Fatalf("restartedDM.processReceiveLine(liveDMReplyLine): %v", err)
+	}
+	dmOrigID := "signal:" + signalIncomingSourceID("signal:"+dmPhone, dmPhone, dmTS, "")
+	dmLiveReplyID := "signal:" + signalIncomingSourceID("signal:"+dmPhone, dmACIA, dmTS+5_000, "")
+	if gotLiveReply, err := b.store.GetMessageByID(dmLiveReplyID); err != nil || gotLiveReply == nil || gotLiveReply.ConversationID != "signal:"+dmPhone || gotLiveReply.ReplyToID != dmOrigID {
+		t.Fatalf("live DM reply after phone reuse = (%+v, %v), want ConversationID=%q ReplyToID=%q", gotLiveReply, err, "signal:"+dmPhone, dmOrigID)
+	}
+	if dmACIMsgsAfter, err := b.store.GetMessagesByConversation("signal:"+dmACIA, 20); err != nil || len(dmACIMsgsAfter) != 0 {
+		t.Fatalf("live DM reply split into signal:%s: %+v, %v", dmACIA, dmACIMsgsAfter, err)
+	}
+	// Outbound recipient resolution on signal:<dmPhone> must route to dmACIA,
+	// never the reused phone number.
+	if gotTarget, isGroup, err := restartedDM.resolveOutboundConversationTarget("signal:" + dmPhone); err != nil || isGroup || !strings.EqualFold(gotTarget, dmACIA) {
+		t.Fatalf("resolveOutboundConversationTarget(exclusive ambiguous DM) = (%q, %v, %v), want (%q, false, nil)", gotTarget, isGroup, err, dmACIA)
+	}
+	// An ambiguous phone thread with NO exclusive author ACI must fail closed.
+	if gotTarget, _, err := restartedDM.resolveOutboundConversationTarget("signal:" + editAmbPhone); err == nil {
+		t.Fatalf("resolveOutboundConversationTarget(ambiguous phone without exclusive ACI) = (%q, nil), want error", gotTarget)
+	}
 }

@@ -1147,7 +1147,7 @@ func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply R
 	if err != nil {
 		return "", 0, err
 	}
-	target, isGroup, err := parseConversationTarget(conversationID)
+	target, isGroup, err := b.resolveOutboundConversationTarget(conversationID)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1288,7 +1288,7 @@ func (b *Bridge) sendEditRequestForAccount(account, conversationID, targetRemote
 	if !ok {
 		return 0, ErrEditNotEditable
 	}
-	target, isGroup, err := parseConversationTarget(conversationID)
+	target, isGroup, err := b.resolveOutboundConversationTarget(conversationID)
 	if err != nil {
 		return 0, err
 	}
@@ -1486,7 +1486,7 @@ func (b *Bridge) sendMediaRequest(
 	if err != nil {
 		return result, err
 	}
-	target, isGroup, err := parseConversationTarget(conversationID)
+	target, isGroup, err := b.resolveOutboundConversationTarget(conversationID)
 	if err != nil {
 		return result, err
 	}
@@ -1666,7 +1666,7 @@ func (b *Bridge) SendReactionRequest(
 	if err != nil {
 		return err
 	}
-	recipient, isGroup, err := parseConversationTarget(conversationID)
+	recipient, isGroup, err := b.resolveOutboundConversationTarget(conversationID)
 	if err != nil {
 		return err
 	}
@@ -1726,7 +1726,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 	if targetConversationID == "" {
 		targetConversationID = strings.TrimSpace(conversationID)
 	}
-	recipient, isGroup, err := parseConversationTarget(targetConversationID)
+	recipient, isGroup, err := b.resolveOutboundConversationTarget(targetConversationID)
 	if err != nil {
 		return err
 	}
@@ -1734,6 +1734,11 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return errors.New("signal reaction target timestamp is unavailable")
 	}
 	targetAuthor := b.resolveUnambiguousContactAddress(target.SenderNumber)
+	if strings.HasPrefix(targetAuthor, "+") && b.isAmbiguousPhoneNumber(targetAuthor) && b.store != nil {
+		if aci, aciErr := b.store.SignalMessageAuthorACI(target.MessageID); aciErr == nil && aci != "" {
+			targetAuthor = aci
+		}
+	}
 	targetTimestamp := target.TimestampMS
 	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
 		// Signal names a send by its send time, which a "signal:<T>" ID
@@ -2972,7 +2977,14 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		return nil
 	}
 
-	conversationID := signalConversationID(source, groupID)
+	explicitACI := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(env.SourceServiceID),
+		strings.TrimSpace(env.SourceUUID),
+	))
+	if strings.HasPrefix(explicitACI, "+") {
+		explicitACI = ""
+	}
+	conversationID := b.directConversationIDForPeer(source, env.SourceNumber, explicitACI, groupID)
 	if env.DataMessage.Reaction != nil {
 		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveEnvelopeActor(env), account, env.ServerReceivedTimestamp)
 	}
@@ -2991,13 +3003,6 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
 	}
 	name := firstNonEmpty(strings.TrimSpace(env.SourceName), source)
-	explicitACI := normalizeSignalAddress(firstNonEmpty(
-		strings.TrimSpace(env.SourceServiceID),
-		strings.TrimSpace(env.SourceUUID),
-	))
-	if strings.HasPrefix(explicitACI, "+") {
-		explicitACI = ""
-	}
 	sourceID := signalIncomingSourceID(conversationID, source, timestamp, body)
 	messageID := "signal:" + sourceID
 	existingMsg, _ := b.store.GetMessageByID(messageID)
@@ -3139,7 +3144,11 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if source != "" && addressesMatch(source, account) {
 		return nil
 	}
-	conversationID := signalConversationID(source, groupID)
+	editACI := normalizeSignalAddress(firstNonEmpty(strings.TrimSpace(env.SourceServiceID), strings.TrimSpace(env.SourceUUID)))
+	if strings.HasPrefix(editACI, "+") {
+		editACI = ""
+	}
+	conversationID := b.directConversationIDForPeer(source, env.SourceNumber, editACI, groupID)
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
@@ -3188,7 +3197,12 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		return nil
 	}
 
-	conversationID := signalConversationID(target, groupID)
+	sentDestPhone := firstNonEmpty(strings.TrimSpace(sent.DestinationNumber), strings.TrimSpace(sent.DestinationE164))
+	sentDestACI := normalizeSignalAddress(firstNonEmpty(strings.TrimSpace(sent.DestinationServiceID), strings.TrimSpace(sent.DestinationUUID)))
+	if strings.HasPrefix(sentDestACI, "+") {
+		sentDestACI = ""
+	}
+	conversationID := b.directConversationIDForPeer(target, sentDestPhone, sentDestACI, groupID)
 	if sent.Reaction != nil {
 		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveUnambiguousContactAddress(account), account, env.ServerReceivedTimestamp)
 	}
@@ -3385,7 +3399,12 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if target == "" && groupID == "" {
 		return nil
 	}
-	conversationID := signalConversationID(target, groupID)
+	sentEditDestPhone := firstNonEmpty(strings.TrimSpace(sent.DestinationNumber), strings.TrimSpace(sent.DestinationE164))
+	sentEditDestACI := normalizeSignalAddress(firstNonEmpty(strings.TrimSpace(sent.DestinationServiceID), strings.TrimSpace(sent.DestinationUUID)))
+	if strings.HasPrefix(sentEditDestACI, "+") {
+		sentEditDestACI = ""
+	}
+	conversationID := b.directConversationIDForPeer(target, sentEditDestPhone, sentEditDestACI, groupID)
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
@@ -4600,6 +4619,43 @@ func parseSignalContacts(raw []byte) map[string]string {
 		contacts[aci] = number
 	}
 	return contacts
+}
+
+func (b *Bridge) resolveOutboundConversationTarget(conversationID string) (target string, isGroup bool, err error) {
+	target, isGroup, err = parseConversationTarget(conversationID)
+	if err != nil || isGroup || !strings.HasPrefix(target, "+") || b == nil {
+		return target, isGroup, err
+	}
+	if !b.isAmbiguousPhoneNumber(target) {
+		return target, false, nil
+	}
+	if b.store != nil {
+		aci, ok, aciErr := b.store.ExclusiveSignalAuthorACIInConversation(conversationID)
+		if aciErr != nil {
+			return "", false, fmt.Errorf("resolve ambiguous Signal recipient %s: %w", target, aciErr)
+		}
+		if ok && aci != "" {
+			return aci, false, nil
+		}
+	}
+	return "", false, fmt.Errorf("ambiguous Signal phone recipient %s maps to multiple accounts; cannot route safely", target)
+}
+
+func (b *Bridge) directConversationIDForPeer(resolvedAddr, rawPhone, explicitACI, groupID string) string {
+	if groupID = strings.TrimSpace(groupID); groupID != "" {
+		return "signal-group:" + groupID
+	}
+	normPhone := normalizeSignalAddress(rawPhone)
+	explicitACI = normalizeSignalAddress(explicitACI)
+	if b != nil && b.store != nil && strings.HasPrefix(normPhone, "+") &&
+		explicitACI != "" && !strings.HasPrefix(explicitACI, "+") &&
+		b.isAmbiguousPhoneNumber(normPhone) {
+		phoneConv := "signal:" + normPhone
+		if exclusive, err := b.store.HasExclusiveSignalAuthorACIInConversation(phoneConv, explicitACI); err == nil && exclusive {
+			return phoneConv
+		}
+	}
+	return signalConversationID(resolvedAddr, "")
 }
 
 func parseConversationTarget(conversationID string) (target string, isGroup bool, err error) {
@@ -5874,7 +5930,7 @@ func (b *Bridge) DownloadMedia(msg *db.Message) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	target, isGroup, err := parseConversationTarget(msg.ConversationID)
+	target, isGroup, err := b.resolveOutboundConversationTarget(msg.ConversationID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -6053,6 +6109,11 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
 	replyTarget := legacyReplyTarget(target)
+	if !target.IsFromMe && strings.HasPrefix(strings.TrimSpace(replyTarget.AuthorID), "+") && b.isAmbiguousPhoneNumber(replyTarget.AuthorID) {
+		if aci, aciErr := b.store.SignalMessageAuthorACI(target.MessageID); aciErr == nil && aci != "" {
+			replyTarget.AuthorID = aci
+		}
+	}
 	if target.IsFromMe && !b.signalMessageOwnedByAccount(target, account) {
 		if numericTS, _, isNumeric := legacySignalOutgoingTimestamp(target); isNumeric {
 			replyTarget.AuthorID = target.SenderNumber

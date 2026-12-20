@@ -1110,6 +1110,68 @@ func (s *Store) RecordSignalMessageAuthorACI(messageID, conversationID string, t
 	return err
 }
 
+// ExclusiveSignalAuthorACIInConversation returns the sole durable author ACI
+// recorded in conversationID when at least one message in conversationID
+// carries an author ACI and every such record agrees on the same ACI.
+func (s *Store) ExclusiveSignalAuthorACIInConversation(conversationID string) (string, bool, error) {
+	if s == nil || s.db == nil {
+		return "", false, nil
+	}
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return "", false, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT DISTINCT lower(author_aci)
+		FROM signal_message_author_acis
+		WHERE conversation_id = ?
+		LIMIT 2`,
+		conversationID,
+	)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	var acis []string
+	for rows.Next() {
+		var aci string
+		if err := rows.Scan(&aci); err != nil {
+			return "", false, err
+		}
+		if aci = strings.TrimSpace(aci); aci != "" {
+			acis = append(acis, aci)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	if len(acis) != 1 {
+		return "", false, nil
+	}
+	return acis[0], true, nil
+}
+
+// SignalMessageAuthorACI returns the durable explicit author ACI recorded for
+// messageID, or ("", nil) if none exists.
+func (s *Store) SignalMessageAuthorACI(messageID string) (string, error) {
+	if s == nil || s.db == nil {
+		return "", nil
+	}
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return "", nil
+	}
+	var aci string
+	err := s.db.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, messageID).Scan(&aci)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(aci), nil
+}
+
 // HasExclusiveSignalAuthorACIInConversation reports whether conversationID
 // already holds at least one durable author-ACI record for authorACI and ZERO
 // records for any other author ACI.

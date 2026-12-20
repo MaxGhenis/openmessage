@@ -429,6 +429,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			if aciErr == nil && byACI != nil {
+				if byACI.MessageID != msg.MessageID &&
+					!byACI.Edited && row.DesktopEditTS == 0 &&
+					len([]rune(strings.TrimSpace(msg.Body))) < len([]rune(strings.TrimSpace(byACI.Body))) {
+					msg.Body = byACI.Body
+				}
 				msg.ConversationID = byACI.ConversationID
 				msg.MessageID = byACI.MessageID
 				msg.SourceID = byACI.SourceID
