@@ -1122,6 +1122,117 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if got21k, err := store.GetMessageByID("signal:21000"); err != nil || got21k == nil || got21k.Body != "assigned to other account" {
 		t.Fatalf("UpdateExistingSignalEdit mutated row after sender assignment: %+v, %v", got21k, err)
 	}
+
+	// Three-way edit ordering: live edit at 21_200, live placeholder at 21_300,
+	// and rejected Desktop edit at 21_400 — the rejected Desktop timestamp must
+	// NOT suppress the newer live placeholder (21_300 > 21_200).
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:21200", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "live edit 21200", TimestampMS: 21_200, Edited: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "21200",
+	}, 21_250, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:missing-edit:ph-21300", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "newer live placeholder 21300", TimestampMS: 21_200, Edited: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:ph-21300",
+	}, 21_300, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:21200", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "rejected desktop edit 21400", TimestampMS: 21_200,
+		Status: "received", SourcePlatform: "signal", SourceID: "21200",
+	}, "+1", nil, true, "", "", "", "signal:missing-edit:ph-21300", "", 0, 21_400); err != nil {
+		t.Fatal(err)
+	}
+	if got3Way, err := store.GetMessageByID("signal:21200"); err != nil || got3Way == nil || got3Way.Body != "newer live placeholder 21300" {
+		t.Fatalf("rejected Desktop edit suppressed newer live placeholder: %+v, %v", got3Way, err)
+	}
+
+	// Desktop edit removing a photo caption (leaving "[Photo]") must survive
+	// both an older Desktop snapshot and an unedited live replay carrying the
+	// old caption, preserving MentionsMe=false as well.
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:22000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "[Photo]", TimestampMS: 22_000, MentionsMe: false,
+		Status: "received", SourcePlatform: "signal", SourceID: "22000",
+	}, "+1", nil, true, "", "", "", "", "", 0, 22_500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:22000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "old caption before removal", TimestampMS: 22_000, MentionsMe: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "22000",
+	}, "+1", nil, true, "", "", "", "", "", 0, 22_100); err != nil {
+		t.Fatal(err)
+	}
+	if gotCap1, err := store.GetMessageByID("signal:22000"); err != nil || gotCap1 == nil || gotCap1.Body != "[Photo]" || gotCap1.MentionsMe {
+		t.Fatalf("older Desktop snapshot restored removed caption: %+v, %v", gotCap1, err)
+	}
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:22000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "old caption from live replay", TimestampMS: 22_000, MentionsMe: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "22000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotCap2, err := store.GetMessageByID("signal:22000"); err != nil || gotCap2 == nil || gotCap2.Body != "[Photo]" || gotCap2.MentionsMe {
+		t.Fatalf("live replay restored removed caption: %+v, %v", gotCap2, err)
+	}
+
+	// In-transaction redirect target resolution: if a redirect moved to
+	// signal:redir-exact-22500 before UpdateSignalMessageReactionsAndRedirect
+	// began, a recordNearby call passing the stale guessed ID must atomically
+	// update signal:redir-exact-22500 instead of splitting reactions.
+	for _, m := range []*Message{
+		{MessageID: "signal:redir-stale-22500", ConversationID: "signal:+1", SenderNumber: "+1", Body: "stale guess", TimestampMS: 22_400, SourcePlatform: "signal", SourceID: "redir-stale-22500"},
+		{MessageID: "signal:redir-exact-22500", ConversationID: "signal:+1", SenderNumber: "+1", Body: "exact moved", TimestampMS: 22_500, SourcePlatform: "signal", SourceID: "redir-exact-22500"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:redir-exact-22500", 100, "signal:+1", 22_500, "+1", "+6", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+6"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:redir-stale-22500", 200, "signal:+1", 22_500, "+1", "+6", "🔥", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+6"]}]`, true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("raced nearby write = (%v, %v), want (true, nil)", changed, err)
+	}
+	if gotStaleGuess, err := store.GetMessageByID("signal:redir-stale-22500"); err != nil || gotStaleGuess == nil || gotStaleGuess.Reactions != "" {
+		t.Fatalf("raced nearby write mutated stale guessed row: %+v, %v", gotStaleGuess, err)
+	}
+	if gotMovedExact, err := store.GetMessageByID("signal:redir-exact-22500"); err != nil || gotMovedExact == nil || !strings.Contains(gotMovedExact.Reactions, "🔥") {
+		t.Fatalf("raced nearby write did not update moved redirect target: %+v, %v", gotMovedExact, err)
+	}
+
+	// Surviving pre-v0.2.9 legacy body-hashed message sent at T must beat
+	// another message edited at T by the same author in SignalQuotedMessageID.
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:23000-edited-earlier", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "earlier message edited at 23000", TimestampMS: 22_900, Edited: true,
+		SourcePlatform: "signal", SourceID: "23000-edited-earlier",
+	}, 23_000, true); err != nil {
+		t.Fatal(err)
+	}
+	legacyExactID := "signal:000000000000000000000000000000000000230a"
+	if err := store.UpsertMessage(&Message{
+		MessageID: legacyExactID, ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "legacy sent at 23000", TimestampMS: 23_000,
+		SourcePlatform: "signal", SourceID: "000000000000000000000000000000000000230a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotQuoted, err := store.SignalQuotedMessageID("signal:+1", []string{"signal:nonexistent"}, []string{"+1"}, false, 23_000); err != nil || gotQuoted != legacyExactID {
+		t.Fatalf("SignalQuotedMessageID(legacy exact send vs edit at same TS) = (%q, %v), want %q", gotQuoted, err, legacyExactID)
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup
@@ -1350,5 +1461,53 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	}
 	if gotLiveNewer, err := store.GetMessageByID("signal:ffff0000ffff0000ffff0000ffff0000ffff0000"); err != nil || gotLiveNewer == nil || gotLiveNewer.Body != "new" {
 		t.Fatalf("unapplied Desktop timestamp promoted older live edit: %+v, %v", gotLiveNewer, err)
+	}
+
+	// Startup dedupe must merge independent actor reactions across duplicate
+	// copies while respecting per-actor removal tombstones.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:7000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "longer survivor 7000", TimestampMS: 7_000,
+		Reactions:      `[{"emoji":"👍","count":2,"actors":["+111","+333"]}]`,
+		SourcePlatform: "signal", SourceID: "7000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 100 WHERE message_id = 'signal:7000'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:7000a0007000a0007000a0007000a0007000a000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "short", TimestampMS: 7_000,
+		Reactions:      `[{"emoji":"🔥","count":1,"actors":["+222"]}]`,
+		SourcePlatform: "signal", SourceID: "7000a0007000a0007000a0007000a0007000a000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 200 WHERE message_id = 'signal:7000a0007000a0007000a0007000a0007000a000'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts)
+		VALUES
+			('signal:+1', 7000, '+1', '+111', 'signal:7000', '👍', 0, 100),
+			('signal:+1', 7000, '+1', '+222', 'signal:7000a0007000a0007000a0007000a0007000a000', '🔥', 0, 200),
+			('signal:+1', 7000, '+1', '+333', 'signal:7000', '👍', 1, 250)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	got7k, err := store.GetMessageByID("signal:7000")
+	if err != nil || got7k == nil {
+		t.Fatalf("merged reaction survivor = %+v, %v", got7k, err)
+	}
+	if !strings.Contains(got7k.Reactions, "+111") || !strings.Contains(got7k.Reactions, "+222") || strings.Contains(got7k.Reactions, "+333") {
+		t.Fatalf("per-actor merged reactions = %q, want +111 and +222 without removed +333", got7k.Reactions)
 	}
 }

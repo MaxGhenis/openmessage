@@ -1774,4 +1774,33 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if err != nil || genRow == nil || genRow.Body != "received-only local outgoing" || genRow.MediaID != "" || genRow.ReplyToID != "" {
 		t.Fatalf("genuine live send carried over received-only metadata or missed numeric slot: %+v, %v", genRow, err)
 	}
+
+	// After switching accounts, a reply explicitly quoting a previously linked
+	// account's stored signal:<ts> outgoing message must still resolve to it,
+	// while never matching a senderless row.
+	const prevAcct = "+15559990000"
+	const prevTS = chainStart + 90_000
+	prevID := "signal:1700000090000"
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: prevID, ConversationID: thread, SenderName: "Old Me", SenderNumber: prevAcct,
+		Body: "sent from previous account", TimestampMS: prevTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000090000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 91_000, body: "reply quoting previous account", quote: quoteOf(90_000, prevAcct)}.receive(b)
+	allAfterSwitch, err := b.store.GetMessagesByConversation(thread, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundPrevQuote *db.Message
+	for _, msg := range allAfterSwitch {
+		if msg.Body == "reply quoting previous account" {
+			foundPrevQuote = msg
+			break
+		}
+	}
+	if foundPrevQuote == nil || foundPrevQuote.ReplyToID != prevID {
+		t.Fatalf("reply quoting previous account = %+v, want ReplyToID=%q", foundPrevQuote, prevID)
+	}
 }

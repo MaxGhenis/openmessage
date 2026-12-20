@@ -3271,9 +3271,8 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			_, isNum := signalTimestampID(existingMsg.SourceID)
 			_, _, isFB := signalFallbackTimestamp(existingMsg.SourceID)
 			desktopEdited, _ := b.store.IsSignalDesktopEdited(existingMsg.MessageID)
-			if (isNum || isFB || desktopEdited) &&
-				strings.TrimSpace(existingMsg.Body) != "" &&
-				!bridge.IsReadReceiptPlaceholderBody(existingMsg.Body) {
+			if strings.TrimSpace(existingMsg.Body) != "" &&
+				(desktopEdited || ((isNum || isFB) && !bridge.IsReadReceiptPlaceholderBody(existingMsg.Body))) {
 				msg.Body = existingMsg.Body
 			}
 		}
@@ -4913,8 +4912,8 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		ids = append(ids, "signal:"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
 		mine = mine || addressesMatch(author, account)
 	}
+	tsStr := strconv.FormatInt(quote.SentAtMS, 10)
 	if mine {
-		tsStr := strconv.FormatInt(quote.SentAtMS, 10)
 		// Prefer verified account-specific numeric and composite fallback IDs
 		// before falling back to senderless local:<hash> aliases.
 		ids = append(ids, "signal:"+tsStr)
@@ -4936,6 +4935,21 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 			}
 		}
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
+	} else if len(authors) > 0 {
+		// A reply may also quote an outgoing message from a previously linked
+		// account (stored under signal:<ts> or its author-hashed composite
+		// fallback). SignalQuotedMessageID requires a positive matching stored
+		// sender when mine is false, keeping senderless rows restricted to mine.
+		ids = append(ids, "signal:"+tsStr)
+		seenFB := map[string]bool{}
+		for _, author := range authors {
+			author = normalizeSignalAddress(author)
+			if author == "" || seenFB[strings.ToLower(author)] {
+				continue
+			}
+			seenFB[strings.ToLower(author)] = true
+			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
+		}
 	}
 	id, err := b.store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.SentAtMS)
 	if err != nil {

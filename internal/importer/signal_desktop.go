@@ -1256,6 +1256,22 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		}
 		ids = append(ids, id, received)
 		ids = append(ids, altReceivedIDs...)
+	} else {
+		// Also check outgoing numeric and author-hashed composite fallback IDs
+		// for explicitly identified historical authors (e.g. a previously linked
+		// account). Because mine is false, SignalQuotedMessageID enforces a
+		// positive matching sender and never matches senderless rows.
+		tsStr := strconv.FormatInt(quote.ID, 10)
+		ids = append(ids, "signal:"+tsStr)
+		seenFB := map[string]bool{}
+		for _, candidate := range authors {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" || seenFB[strings.ToLower(candidate)] {
+				continue
+			}
+			seenFB[strings.ToLower(candidate)] = true
+			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
+		}
 	}
 	if len(skippedToSurvivor) > 0 {
 		for _, cand := range append([]string(nil), ids...) {

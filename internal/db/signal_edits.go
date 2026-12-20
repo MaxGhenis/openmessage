@@ -92,29 +92,17 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 			return m.MessageID, nil
 		}
 	}
-	edited, err := s.SignalMessagesEditedAt(conversationID, timeMS)
-	if err != nil {
-		return "", err
-	}
-	for _, m := range edited {
-		// An edit whose message hasn't arrived is stored under an ID of its own,
-		// which goes away when the message does arrive.
-		if quoted(m) && !strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
-			return m.MessageID, nil
-		}
-	}
-	// Fallback for surviving pre-v0.2.9 body-hashed Signal rows: when a legacy
-	// 40-hex-char row at the exact (conversation, timestamp_ms) won dedupe over
-	// the newer deterministic hash, match it if it is the unique matching
-	// legacy-hashed row for this author.
+	// Fallback for surviving pre-v0.2.9 body-hashed Signal rows: check unique
+	// eligible exact-send candidates at (conversation, timestamp_ms) BEFORE
+	// edit-time candidates so a legacy survivor sent at timeMS is never
+	// shadowed by another message edited at timeMS.
 	if timeMS > 0 {
 		rows, err := s.db.Query(`
 			SELECT `+messageColumns+`
 			FROM messages
 			WHERE `+signalDuplicateEligible+`
 				AND conversation_id = ? AND timestamp_ms = ?
-			ORDER BY message_id ASC
-			LIMIT 20`,
+			ORDER BY message_id ASC`,
 			conversationID, timeMS,
 		)
 		if err != nil {
@@ -159,6 +147,17 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		}
 		if legacyMatch != "" {
 			return legacyMatch, nil
+		}
+	}
+	edited, err := s.SignalMessagesEditedAt(conversationID, timeMS)
+	if err != nil {
+		return "", err
+	}
+	for _, m := range edited {
+		// An edit whose message hasn't arrived is stored under an ID of its own,
+		// which goes away when the message does arrive.
+		if quoted(m) && !strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+			return m.MessageID, nil
 		}
 	}
 	return "", nil
@@ -818,18 +817,18 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 	}
 	var exBody, exReactions, exEditTimes string
 	var exReactionServerTS int64
-	var exMentionsMe bool
+	var exEdited, exMentionsMe bool
 	exErr := tx.QueryRow(
-		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts, mentions_me FROM messages WHERE message_id = ?`,
+		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts, edited, mentions_me FROM messages WHERE message_id = ?`,
 		copyMsg.MessageID,
-	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS, &exMentionsMe)
+	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS, &exEdited, &exMentionsMe)
 	if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
 		return exErr
 	}
 	existedInTx := exErr == nil
 	var exDesktopEdited bool
 	var exDesktopEditTS int64
-	if existedInTx {
+	if existedInTx && !exEdited {
 		deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, copyMsg.MessageID).Scan(&exDesktopEditTS)
 		if deErr == nil {
 			exDesktopEdited = true
@@ -849,13 +848,13 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 		return err
 	}
 	// Protect existing Desktop-edited body text (and MentionsMe) inside the
-	// transaction for both incoming and outgoing Signal replays when no newer
-	// placeholder edit superseded it, as well as older unmarked outgoing
-	// numeric/composite rows carrying non-placeholder text.
-	if existedInTx && !phApplied && !copyMsg.Edited &&
-		strings.TrimSpace(exBody) != "" && !isSignalPlaceholderBody(exBody) {
+	// transaction for both incoming and outgoing Signal replays even when the
+	// edited body is a placeholder token (e.g. a removed photo caption leaving
+	// "[Photo]"), as well as older unmarked outgoing numeric/composite rows
+	// carrying non-placeholder text.
+	if existedInTx && !phApplied && !copyMsg.Edited && strings.TrimSpace(exBody) != "" {
 		_, hasAuthTS := signalAuthoritativeSendTSFromID(copyMsg.MessageID)
-		if exDesktopEdited || (preserveExistingBody && hasAuthTS) {
+		if exDesktopEdited || (preserveExistingBody && hasAuthTS && !isSignalPlaceholderBody(exBody)) {
 			copyMsg.Body = exBody
 			if exDesktopEdited {
 				copyMsg.MentionsMe = exMentionsMe
@@ -1064,14 +1063,17 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		placeholderID = discoveredPH
 	}
 	var exDesktopEditTS int64
-	if existedInTx {
+	if existedInTx && !exEdited {
 		if deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, copyMsg.MessageID).Scan(&exDesktopEditTS); deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
 			return SignalDesktopUpsertResult{}, deErr
 		}
 	}
-	effectiveDesktopEditTS := desktopEditTS
-	if exDesktopEditTS > effectiveDesktopEditTS {
-		effectiveDesktopEditTS = exDesktopEditTS
+	var effectiveDesktopEditTS int64
+	if !(existedInTx && exEdited) {
+		effectiveDesktopEditTS = desktopEditTS
+		if exDesktopEditTS > effectiveDesktopEditTS {
+			effectiveDesktopEditTS = exDesktopEditTS
+		}
 	}
 	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, true, exEditTimes, effectiveDesktopEditTS)
 	if err != nil {
@@ -1079,9 +1081,9 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	}
 	if !phApplied && existedInTx {
 		// An older Desktop snapshot must never overwrite a newer Desktop edit
-		// on a row whose messages.edited flag remains false.
-		if !exEdited && exDesktopEditTS > 0 && desktopEditTS < exDesktopEditTS &&
-			strings.TrimSpace(exBody) != "" && !isSignalPlaceholderBody(exBody) {
+		// on a row whose messages.edited flag remains false, even when the
+		// newer edit removed a caption and left a placeholder body like "[Photo]".
+		if !exEdited && exDesktopEditTS > 0 && desktopEditTS < exDesktopEditTS && strings.TrimSpace(exBody) != "" {
 			copyMsg.Body = exBody
 			copyMsg.MentionsMe = exMentionsMe
 		} else {
@@ -1541,15 +1543,18 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	// Reject stale replayed events (nearby adds, exact-target transitions, and
 	// out-of-order removals) against an existing or retired per-actor record so
 	// an older event cannot reactivate removed=0, re-plant a removed reaction,
-	// or overwrite a newer reaction.
+	// or overwrite a newer reaction. Also resolve any recorded redirect target
+	// inside the transaction when recordNearby is true so a concurrent redirect
+	// move never splits reactions across two messages.
 	if targetTS != 0 {
+		var prevMsgID string
 		var prevRemoved int
 		var prevLastTS int64
 		rErr := tx.QueryRow(`
-			SELECT removed, last_server_ts FROM signal_nearby_reaction_targets
+			SELECT message_id, removed, last_server_ts FROM signal_nearby_reaction_targets
 			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
 			redirectConv, targetTS, targetAuthor, actorID,
-		).Scan(&prevRemoved, &prevLastTS)
+		).Scan(&prevMsgID, &prevRemoved, &prevLastTS)
 		if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
 			return false, rErr
 		}
@@ -1560,6 +1565,9 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 				}
 				if prevRemoved == 0 && prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
 					return false, nil
+				}
+				if recordNearby && strings.TrimSpace(prevMsgID) != "" {
+					messageID = strings.TrimSpace(prevMsgID)
 				}
 			} else if prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
 				return false, nil

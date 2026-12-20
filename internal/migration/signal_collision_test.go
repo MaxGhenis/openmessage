@@ -785,7 +785,8 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	// phone must materialize BOTH endpoints with is_self=1 and symmetric
 	// signal_aliases metadata so live phone replays resolve the ACI fallback.
 	const aciOnlyTS = int64(1700000105000)
-	const aciOnlySelf = "55555555-6666-7777-8888-999999999999"
+	const aciOnlySelf = "aaaa5555-6666-7777-8888-999999999999"
+	const aciOnlySelfUpper = "AAAA5555-6666-7777-8888-999999999999"
 	const phoneOnlySelf = "+15554443333"
 	root7 := t.TempDir()
 	legacyPath7 := filepath.Join(root7, "messages.db")
@@ -801,6 +802,10 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		Body: "aci-only composite send", TimestampMS: aciOnlyTS, Status: "sent", IsFromMe: true,
 		SourcePlatform: "signal", SourceID: aciOnlyComp,
 	}))
+	// Supply the SAME ACI in UPPERCASE via signal_account_aliases and lowercase
+	// via unified_contacts: mixed-case evidence for one peer must deduplicate
+	// rather than being dropped as ambiguous.
+	mustNoError(t, legacy7.RecordSignalAccountAlias(phoneOnlySelf, aciOnlySelfUpper))
 	mustNoError(t, legacy7.UpsertUnifiedContact(&legacydb.UnifiedContact{
 		UnifiedID:   "self-aci-phone-link",
 		DisplayName: "Me",

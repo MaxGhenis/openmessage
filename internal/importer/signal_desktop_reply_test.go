@@ -1861,5 +1861,38 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if gotInc, err := store.GetMessageByID(repIncID); err != nil || gotInc == nil || gotInc.ReplyToID != legacyParentID {
 			t.Fatalf("incremental reply to legacy parent ReplyToID = %+v, %v; want %q", gotInc, err, legacyParentID)
 		}
+
+		// After an account switch, a Desktop reply explicitly quoting a
+		// previously linked account's stored signal:<ts> outgoing row must
+		// still resolve to it (while never matching a senderless row).
+		const oldAcct = "+15559990000"
+		const tPrevAcct = ts + 100_000
+		prevAcctID := fmt.Sprintf("signal:%d", tPrevAcct)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: prevAcctID, ConversationID: thread, SenderNumber: oldAcct,
+			Body: "previous account numeric row", TimestampMS: tPrevAcct, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tPrevAcct),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support9 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tPrevAcct + 2_000},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "reply-to-prev-acct", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "desktop reply to previous account", SentAt: tPrevAcct + 1_000, ReceivedAt: tPrevAcct + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tPrevAcct, oldAcct),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support9, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("previous account quote ImportFromDB = %+v, %v", res, err)
+		}
+		repPrevID, _ := signalDesktopMessageIDs(thread, taylor, tPrevAcct+1_000, "", false)
+		if gotPrevRep, err := store.GetMessageByID(repPrevID); err != nil || gotPrevRep == nil || gotPrevRep.ReplyToID != prevAcctID {
+			t.Fatalf("Desktop reply quoting previous account = %+v, %v; want ReplyToID=%q", gotPrevRep, err, prevAcctID)
+		}
 	})
 }

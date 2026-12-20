@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -211,29 +213,35 @@ func (s *Store) dedupeSignalMessages() error {
 			)`); err != nil {
 		return err
 	}
-	// Preserve edit history (signal_edit_times) and newer/non-empty reaction
-	// state from losing duplicate rows onto kept_id before deleting them.
+	// Preserve edit history (signal_edit_times) and merge reaction state per
+	// actor (respecting removal tombstones and ordering) from losing duplicate
+	// rows onto kept_id before deleting them.
 	type dupMerge struct {
+		msgID          string
 		keptID         string
 		editTimes      string
 		reactions      string
 		reactionServTS int64
 	}
 	mergeRows, err := tx.Query(`
-		SELECT kept_id, signal_edit_times, reactions, signal_reaction_server_ts
+		SELECT message_id, kept_id, signal_edit_times, reactions, signal_reaction_server_ts
 		FROM _signal_dedupe_ranks
 		WHERE rn > 1`)
 	if err != nil {
 		return err
 	}
-	var merges []dupMerge
+	byKept := map[string][]dupMerge{}
+	var keptOrder []string
 	for mergeRows.Next() {
 		var dm dupMerge
-		if err := mergeRows.Scan(&dm.keptID, &dm.editTimes, &dm.reactions, &dm.reactionServTS); err != nil {
+		if err := mergeRows.Scan(&dm.msgID, &dm.keptID, &dm.editTimes, &dm.reactions, &dm.reactionServTS); err != nil {
 			mergeRows.Close()
 			return err
 		}
-		merges = append(merges, dm)
+		if _, seen := byKept[dm.keptID]; !seen {
+			keptOrder = append(keptOrder, dm.keptID)
+		}
+		byKept[dm.keptID] = append(byKept[dm.keptID], dm)
 	}
 	if err := mergeRows.Close(); err != nil {
 		return err
@@ -241,26 +249,42 @@ func (s *Store) dedupeSignalMessages() error {
 	if err := mergeRows.Err(); err != nil {
 		return err
 	}
-	for _, dm := range merges {
-		for _, editTS := range parseSignalEditTimes(dm.editTimes) {
-			if err := addSignalEditTime(tx, dm.keptID, editTS); err != nil {
-				return err
+	for _, keptID := range keptOrder {
+		dups := byKept[keptID]
+		for _, dm := range dups {
+			for _, editTS := range parseSignalEditTimes(dm.editTimes) {
+				if err := addSignalEditTime(tx, keptID, editTS); err != nil {
+					return err
+				}
 			}
 		}
-		if dm.reactionServTS > 0 || strings.TrimSpace(dm.reactions) != "" {
-			var keptReactions string
-			var keptServTS int64
-			if err := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, dm.keptID).Scan(&keptReactions, &keptServTS); err == nil {
-				if dm.reactionServTS > keptServTS {
-					if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, dm.reactions, dm.reactionServTS, dm.keptID); err != nil {
-						return err
-					}
-				} else if strings.TrimSpace(keptReactions) == "" && keptServTS == 0 && strings.TrimSpace(dm.reactions) != "" {
-					if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, dm.reactions, dm.keptID); err != nil {
-						return err
-					}
-				}
-			} else if !errors.Is(err, sql.ErrNoRows) {
+		var keptReactions string
+		var keptServTS int64
+		if err := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, keptID).Scan(&keptReactions, &keptServTS); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		sources := make([]signalReactionCopy, 0, len(dups)+1)
+		sources = append(sources, signalReactionCopy{
+			messageID: keptID,
+			reactions: keptReactions,
+			serverTS:  keptServTS,
+		})
+		for _, dm := range dups {
+			sources = append(sources, signalReactionCopy{
+				messageID: dm.msgID,
+				reactions: dm.reactions,
+				serverTS:  dm.reactionServTS,
+			})
+		}
+		mergedReactions, mergedServTS, err := mergeSignalDuplicateReactionsTx(tx, sources)
+		if err != nil {
+			return err
+		}
+		if mergedReactions != keptReactions || mergedServTS != keptServTS {
+			if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, mergedReactions, mergedServTS, keptID); err != nil {
 				return err
 			}
 		}
@@ -354,4 +378,175 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEditTS int6
 		return "", "", err
 	}
 	return survivorID, survivorSourceID, nil
+}
+
+type signalReactionCopy struct {
+	messageID string
+	reactions string
+	serverTS  int64
+}
+
+type signalDedupeReactionItem struct {
+	Emoji  string   `json:"emoji"`
+	Count  int      `json:"count"`
+	Actors []string `json:"actors,omitempty"`
+}
+
+func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (string, int64, error) {
+	if len(copies) == 0 {
+		return "", 0, nil
+	}
+	maxServTS := copies[0].serverTS
+	for _, c := range copies[1:] {
+		if c.serverTS > maxServTS {
+			maxServTS = c.serverTS
+		}
+	}
+	type actorMeta struct {
+		emoji   string
+		removed bool
+		lastTS  int64
+	}
+	tombstones := map[string]actorMeta{}
+	for _, c := range copies {
+		rows, err := tx.Query(`SELECT actor_id, emoji, removed, last_server_ts FROM signal_nearby_reaction_targets WHERE message_id = ?`, c.messageID)
+		if err != nil {
+			return "", 0, err
+		}
+		for rows.Next() {
+			var actorID, emoji string
+			var removed int
+			var lastTS int64
+			if err := rows.Scan(&actorID, &emoji, &removed, &lastTS); err != nil {
+				rows.Close()
+				return "", 0, err
+			}
+			key := strings.ToLower(strings.TrimSpace(actorID))
+			if key == "" {
+				continue
+			}
+			prev, ok := tombstones[key]
+			if !ok || lastTS > prev.lastTS || (lastTS == prev.lastTS && removed != 0) {
+				tombstones[key] = actorMeta{
+					emoji:   strings.TrimSpace(emoji),
+					removed: removed != 0,
+					lastTS:  lastTS,
+				}
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return "", 0, err
+		}
+		if err := rows.Err(); err != nil {
+			return "", 0, err
+		}
+	}
+
+	// Process copies from newest message-level reaction timestamp to oldest so
+	// newer emoji choices per actor take precedence when no per-actor record
+	// exists.
+	ordered := make([]signalReactionCopy, len(copies))
+	copy(ordered, copies)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].serverTS > ordered[j].serverTS
+	})
+
+	type actorChoice struct {
+		raw   string
+		emoji string
+		ts    int64
+	}
+	actorChoices := map[string]actorChoice{}
+	var actorlessFallback []signalDedupeReactionItem
+	actorlessChosen := false
+	hasAnyActor := false
+	for _, c := range ordered {
+		raw := strings.TrimSpace(c.reactions)
+		if raw == "" || raw == "null" || raw == "[]" {
+			if !actorlessChosen && len(actorChoices) == 0 && c.serverTS > 0 {
+				// A strictly newer empty reaction state supersedes older
+				// actorless-only reactions (e.g. a newer removal).
+				actorlessChosen = true
+			}
+			continue
+		}
+		var items []signalDedupeReactionItem
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			continue
+		}
+		rowHasActor := false
+		for _, item := range items {
+			emoji := strings.TrimSpace(item.Emoji)
+			if emoji == "" {
+				continue
+			}
+			if len(item.Actors) > 0 {
+				rowHasActor = true
+				hasAnyActor = true
+				for _, actor := range item.Actors {
+					actorTrim := strings.TrimSpace(actor)
+					if actorTrim == "" {
+						continue
+					}
+					key := strings.ToLower(actorTrim)
+					if _, exists := actorChoices[key]; !exists {
+						actorChoices[key] = actorChoice{raw: actorTrim, emoji: emoji, ts: c.serverTS}
+					}
+				}
+			}
+		}
+		if !rowHasActor && !actorlessChosen {
+			actorlessFallback = items
+			actorlessChosen = true
+		}
+	}
+
+	if !hasAnyActor {
+		if len(actorlessFallback) == 0 {
+			return "", maxServTS, nil
+		}
+		encoded, err := json.Marshal(actorlessFallback)
+		if err != nil {
+			return "", 0, err
+		}
+		return string(encoded), maxServTS, nil
+	}
+
+	// Reconcile per-actor choices against durable tombstones/ordering records.
+	byEmoji := map[string][]string{}
+	for key, choice := range actorChoices {
+		emoji := choice.emoji
+		if meta, ok := tombstones[key]; ok {
+			if meta.removed && (meta.lastTS == 0 || choice.ts <= meta.lastTS) {
+				continue
+			}
+			if !meta.removed && meta.emoji != "" && meta.lastTS >= choice.ts {
+				emoji = meta.emoji
+			}
+		}
+		byEmoji[emoji] = append(byEmoji[emoji], choice.raw)
+	}
+	if len(byEmoji) == 0 {
+		return "", maxServTS, nil
+	}
+	emojis := make([]string, 0, len(byEmoji))
+	for emoji := range byEmoji {
+		emojis = append(emojis, emoji)
+	}
+	sort.Strings(emojis)
+	result := make([]signalDedupeReactionItem, 0, len(emojis))
+	for _, emoji := range emojis {
+		actors := byEmoji[emoji]
+		sort.Strings(actors)
+		result = append(result, signalDedupeReactionItem{
+			Emoji:  emoji,
+			Count:  len(actors),
+			Actors: actors,
+		})
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return "", 0, err
+	}
+	return string(encoded), maxServTS, nil
 }
