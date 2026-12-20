@@ -157,6 +157,19 @@ func mergeDuplicateRows(
 			`,
 		},
 		{
+			name: "preserve legacy send status",
+			query: `
+				UPDATE messages
+				SET legacy_send_status = ` + legacySendStatusMergeSQL(
+				"messages.legacy_send_status",
+				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+			) + `,
+					updated_at_ms = MAX(updated_at_ms, :now_ms)
+				WHERE message_id = :survivor_id
+				  AND (SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id) IS NOT NULL
+			`,
+		},
+		{
 			name: "repoint read-receipt intents",
 			query: `
 				UPDATE outbox_read_receipts

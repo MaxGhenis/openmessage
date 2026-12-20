@@ -107,7 +107,7 @@ func TestWorkerOnlyFirstMessageRoutesEchoAndAdditionalMessagesImport(t *testing.
 	i01AssertNoPending(t, harness.messages)
 }
 
-func TestWorkerSkipsObserveTransportEchoForFailedAndSendingStatus(t *testing.T) {
+func TestWorkerPassesFailedAndSendingStatusToObserveTransportEcho(t *testing.T) {
 	recorder := &i01EchoRecorder{}
 	decoder := i01DecoderFunc(func(
 		_ context.Context,
@@ -136,8 +136,11 @@ func TestWorkerSkipsObserveTransportEchoForFailedAndSendingStatus(t *testing.T) 
 		_, errSending := i01GetMessage(harness.messages, "remote-sending")
 		return errFailed == nil && errSending == nil
 	})
-	if calls := recorder.snapshot(); len(calls) != 0 {
-		t.Fatalf("ObserveTransportEcho calls = %+v, want 0 for failed/sending statuses", calls)
+	calls := recorder.snapshot()
+	if len(calls) != 2 ||
+		calls[0].TransportRequestID != "req-failed" || calls[0].Status != "OUTGOING_FAILED_GENERIC" ||
+		calls[1].TransportRequestID != "req-sending" || calls[1].Status != "OUTGOING_SENDING" {
+		t.Fatalf("ObserveTransportEcho calls = %+v, want failed and sending statuses forwarded for correlate-only", calls)
 	}
 }
 

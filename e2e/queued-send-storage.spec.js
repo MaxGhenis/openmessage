@@ -636,7 +636,8 @@ test('a message two tabs hold is delivered once', async ({ page, context }) => {
   await goOffline(page);
   await queueText(page, text);
 
-  // The other tab loads the message, and its send reaches the server last.
+  // The other tab claims and sends the message while this tab comes online;
+  // exclusive pending claim prevents a duplicate submission.
   const other = await context.newPage();
   let release;
   const held = new Promise(resolve => { release = resolve; });
@@ -644,13 +645,16 @@ test('a message two tabs hold is delivered once', async ({ page, context }) => {
   const second = other.waitForRequest(SEND_TEXT);
   await openThread(other);
   await second;
+  let pageSendCount = 0;
+  await page.route(SEND_TEXT, async route => { pageSendCount += 1; await route.continue(); });
   await goOnline(page);
-  await expect.poll(() => delivered(page, threadID, [text])).toEqual([1]);
-  await expect.poll(() => savedTexts(page)).toEqual([]);
+  await page.waitForTimeout(300);
+  expect(pageSendCount).toBe(0);
   const answered = other.waitForResponse(SEND_TEXT);
   release();
   expect((await answered).ok()).toBe(true);
   await expect.poll(() => savedTexts(other)).toEqual([]);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
   expect(await delivered(page, threadID, [text])).toEqual([1]);
   await expect(bubble(other, text)).toHaveCount(1);
 });
@@ -1157,6 +1161,72 @@ test('concurrent Retry and Dismiss without Web Locks preserves the retried attac
   const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
   release();
   expect((await answered).ok()).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => storedFiles(page)).toEqual([]);
+});
+
+test('unconfirmed Google statuses keep failed media retry and failed Dismiss preserves queue + IDB bytes', async ({ page }) => {
+  const photo = newPhoto();
+  const threadID = await openThread(page);
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'unconfirmed.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(failedBubble).toHaveCount(1);
+  const [failedItem] = await saved(page);
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+
+  let mockStatus = 'sent';
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const msgs = await response.json();
+    await route.fulfill({
+      response,
+      json: [
+        {
+          MessageID: `msg-unconf-${Date.now()}`,
+          ConversationID: threadID,
+          Body: '[Photo]',
+          IsFromMe: true,
+          TimestampMS: Date.now(),
+          Status: mockStatus,
+          SourcePlatform: 'sms',
+          idempotency_key: failedItem.id,
+        },
+        ...msgs,
+      ],
+    });
+  });
+
+  for (const status of ['sent', 'OUTGOING_SENT', 'unknown', '']) {
+    mockStatus = status;
+    await openThread(page);
+    await expect.poll(async () => (await saved(page)).map(item => item.id)).toEqual([failedItem.id]);
+    await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+    expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+  }
+
+  // If Dismiss cannot persist to localStorage, neither the queue entry nor IDB bytes are deleted.
+  await page.evaluate(() => {
+    const origSetItem = Storage.prototype.setItem;
+    window.__origSetItem = origSetItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (k === 'openmessage.pendingSends.v1') throw new Error('quota');
+      return origSetItem.call(this, k, v);
+    };
+  });
+  await failedBubble.locator('.msg-dismiss-send').click();
+  await expect(page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') })).toHaveCount(1);
+  expect(await saved(page)).toHaveLength(1);
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  // Restore setItem and confirm affirmative OUTGOING_COMPLETE clears the failed retry.
+  await page.evaluate(() => {
+    if (window.__origSetItem) Storage.prototype.setItem = window.__origSetItem;
+  });
+  mockStatus = 'OUTGOING_COMPLETE';
+  await openThread(page);
   await expect.poll(() => saved(page)).toEqual([]);
   await expect.poll(() => storedFiles(page)).toEqual([]);
 });

@@ -217,4 +217,63 @@ func TestUpsertMessageMonotonicLegacySendStatus(t *testing.T) {
 	if got.LegacySendStatus == nil || *got.LegacySendStatus != delivered {
 		t.Fatalf("LegacySendStatus = %v, want %q preserved over delayed sending", got.LegacySendStatus, delivered)
 	}
+
+	// Delivered must also never regress to terminal failure.
+	failed := "OUTGOING_FAILED_GENERIC"
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-1",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-1",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "delivered first",
+		LegacySendStatus: &failed,
+		State:            MessageStateActive,
+		OccurredAtMS:     1000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(late failed): %v", err)
+	}
+	got, err = msgs.GetMessageByRemote(ctx, "acct", "conv", "remote-mono-1")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(): %v", err)
+	}
+	if got.LegacySendStatus == nil || *got.LegacySendStatus != delivered {
+		t.Fatalf("LegacySendStatus = %v, want %q preserved over late failure", got.LegacySendStatus, delivered)
+	}
+
+	// Genuine retry (OUTGOING_AWAITING_RETRY) must advance a previously failed row.
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-2",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-2",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "failed then retried",
+		LegacySendStatus: &failed,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(failed): %v", err)
+	}
+	retrying := "OUTGOING_AWAITING_RETRY"
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-2",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-2",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "failed then retried",
+		LegacySendStatus: &retrying,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(awaiting retry): %v", err)
+	}
+	gotRetry, err := msgs.GetMessageByRemote(ctx, "acct", "conv", "remote-mono-2")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(retry): %v", err)
+	}
+	if gotRetry.LegacySendStatus == nil || *gotRetry.LegacySendStatus != retrying {
+		t.Fatalf("LegacySendStatus = %v, want %q after genuine retry", gotRetry.LegacySendStatus, retrying)
+	}
 }

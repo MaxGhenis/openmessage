@@ -998,9 +998,13 @@ func (s *MessageService) ObserveTransportEcho(
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
+		CorrelateOnly:      bridge.IsNonEditableSendStatus(echo.Status),
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
+		if req.CorrelateOnly {
+			return sqlite.ReconcileOutcomeNoop, nil
+		}
 		req.TransportRequestID = parent
 		reconcile = s.outbox.ReconcileCaptionEcho
 	}

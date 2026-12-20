@@ -662,6 +662,24 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		return false, fmt.Errorf("insert historical message %q: read rows affected: %w", message.MessageID, err)
 	}
 	if affected == 0 {
+		if incomingStatus := nullableTrimmedString(message.LegacySendStatus); incomingStatus != nil {
+			merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status")
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET legacy_send_status = `+merged+`,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				FROM (SELECT CAST(? AS TEXT) AS incoming_status) AS inc
+				WHERE messages.account_id = ?
+				  AND messages.conversation_id = ?
+				  AND messages.remote_message_id = ?
+				  AND messages.legacy_send_status IS NOT (`+merged+`)
+			`, nowMS, *incomingStatus, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
+				return false, fmt.Errorf("insert historical message %q: preserve legacy send status: %w", message.MessageID, err)
+			}
+			if err := tx.Commit(); err != nil {
+				return false, fmt.Errorf("insert historical message %q: commit legacy send status: %w", message.MessageID, err)
+			}
+		}
 		return false, nil
 	}
 	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
@@ -873,32 +891,7 @@ func (r *MessageRepository) upsertMessage(
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
-			legacy_send_status = CASE
-				WHEN excluded.legacy_send_status IS NULL THEN messages.legacy_send_status
-				WHEN messages.legacy_send_status IS NOT NULL
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%SENDING%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%PENDING%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%QUEUED%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%YET_TO_SEND%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%RESENDING%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%AWAITING_RETRY%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%VALIDATING%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%SEND_AFTER_PROCESSING%'
-				 AND UPPER(messages.legacy_send_status) NOT LIKE '%NOT_DELIVERED%'
-				 AND (
-					UPPER(excluded.legacy_send_status) LIKE '%SENDING%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%PENDING%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%QUEUED%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%YET_TO_SEND%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%RESENDING%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%AWAITING_RETRY%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%VALIDATING%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%SEND_AFTER_PROCESSING%'
-					OR UPPER(excluded.legacy_send_status) LIKE '%NOT_DELIVERED%'
-				 )
-				THEN messages.legacy_send_status
-				ELSE excluded.legacy_send_status
-			END,
+			legacy_send_status = ` + legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status") + `,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -1267,4 +1260,54 @@ func invalidMessageError(specific error, format string, args ...any) error {
 		specific,
 		detail,
 	)
+}
+
+func sqlIsDeliveredStatus(col string) string {
+	return `UPPER(TRIM(` + col + `)) IN ('OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_DISPLAYED', 'DELIVERED', 'READ', 'OUTGOING_READ')`
+}
+
+func sqlIsReadStatus(col string) string {
+	return `UPPER(TRIM(` + col + `)) IN ('OUTGOING_DISPLAYED', 'OUTGOING_READ', 'READ')`
+}
+
+func sqlIsFailedStatus(col string) string {
+	return `(UPPER(` + col + `) LIKE '%FAILED%' OR UPPER(` + col + `) LIKE '%ERROR%' OR UPPER(` + col + `) LIKE '%CANCELED%')`
+}
+
+func sqlIsRetryStatus(col string) string {
+	return `(NOT ` + sqlIsFailedStatus(col) + ` AND (UPPER(` + col + `) LIKE '%AWAITING_RETRY%' OR UPPER(` + col + `) LIKE '%RESENDING%'))`
+}
+
+func sqlIsSendingStatus(col string) string {
+	return `(NOT ` + sqlIsFailedStatus(col) + ` AND (
+		UPPER(` + col + `) LIKE '%SENDING%'
+		OR UPPER(` + col + `) LIKE '%PENDING%'
+		OR UPPER(` + col + `) LIKE '%QUEUED%'
+		OR UPPER(` + col + `) LIKE '%YET_TO_SEND%'
+		OR UPPER(` + col + `) LIKE '%RESENDING%'
+		OR UPPER(` + col + `) LIKE '%AWAITING_RETRY%'
+		OR UPPER(` + col + `) LIKE '%VALIDATING%'
+		OR UPPER(` + col + `) LIKE '%SEND_AFTER_PROCESSING%'
+		OR UPPER(` + col + `) LIKE '%NOT_DELIVERED%'
+	))`
+}
+
+// legacySendStatusMergeSQL returns a SQL CASE expression that merges an
+// incoming legacy_send_status onto an existing one monotonically:
+//   - Positive delivery statuses never regress to failed/sending/sent/unknown.
+//   - Read/displayed > delivered > complete within positive delivery statuses.
+//   - Failed statuses can transition to retry (AWAITING_RETRY/RESENDING) or delivered,
+//     but not to unconfirmed sent/sending/unknown.
+//   - Unconfirmed sent/unknown cannot regress to delayed non-retry sending.
+func legacySendStatusMergeSQL(existingCol, incomingCol string) string {
+	return `CASE
+		WHEN ` + incomingCol + ` IS NULL OR TRIM(` + incomingCol + `) = '' THEN ` + existingCol + `
+		WHEN ` + existingCol + ` IS NULL OR TRIM(` + existingCol + `) = '' THEN ` + incomingCol + `
+		WHEN ` + sqlIsDeliveredStatus(existingCol) + ` AND NOT ` + sqlIsDeliveredStatus(incomingCol) + ` THEN ` + existingCol + `
+		WHEN ` + sqlIsReadStatus(existingCol) + ` AND NOT ` + sqlIsReadStatus(incomingCol) + ` THEN ` + existingCol + `
+		WHEN UPPER(TRIM(` + existingCol + `)) IN ('OUTGOING_DELIVERED', 'DELIVERED') AND UPPER(TRIM(` + incomingCol + `)) = 'OUTGOING_COMPLETE' THEN ` + existingCol + `
+		WHEN ` + sqlIsFailedStatus(existingCol) + ` AND NOT ` + sqlIsDeliveredStatus(incomingCol) + ` AND NOT ` + sqlIsRetryStatus(incomingCol) + ` AND NOT ` + sqlIsFailedStatus(incomingCol) + ` THEN ` + existingCol + `
+		WHEN NOT ` + sqlIsSendingStatus(existingCol) + ` AND NOT ` + sqlIsFailedStatus(existingCol) + ` AND ` + sqlIsSendingStatus(incomingCol) + ` AND NOT ` + sqlIsRetryStatus(incomingCol) + ` THEN ` + existingCol + `
+		ELSE ` + incomingCol + `
+	END`
 }

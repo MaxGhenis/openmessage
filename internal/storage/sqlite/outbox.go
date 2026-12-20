@@ -413,6 +413,9 @@ type ReconcileRequest struct {
 	// example an echo timestamp on an uncertain send); zero falls back to now
 	// for uncertain rows or preserves any earlier confirmation/store_failed time.
 	ConfirmedAtMS int64
+	// CorrelateOnly repoints the optimistic local message to ResultRemoteID
+	// without transitioning an unconfirmed outbox item to confirmed.
+	CorrelateOnly bool
 }
 
 // ReconcileOutcome describes whether a transport result changed durable
@@ -3009,6 +3012,25 @@ func (r *OutboxRepository) reconcileConfirmTx(
 
 	switch state {
 	case OutboxUncertain, OutboxStoreFailed:
+		if req.CorrelateOnly {
+			if localMessageID.Valid &&
+				localRemoteMessageID.Valid &&
+				localRemoteMessageID.String == req.TransportRequestID &&
+				req.ResultRemoteID != req.TransportRequestID {
+				if err := r.repointLocalMessage(
+					ctx,
+					tx,
+					req.AccountID,
+					localMessageID.String,
+					req.TransportRequestID,
+					req.ResultRemoteID,
+				); err != nil {
+					return "", fmt.Errorf("correlate outbox item %q: %w", outboxID, err)
+				}
+				return ReconcileOutcomeEnriched, nil
+			}
+			return ReconcileOutcomeNoop, nil
+		}
 		// Google sends media captions in a separate transport call; if an
 		// uncertain captioned Google media send receives a tagged image echo,
 		// bind the image's remote ID while preserving uncertainty until the

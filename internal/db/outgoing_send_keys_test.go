@@ -484,3 +484,53 @@ func TestAttachMessageIdempotencyKeysTracksDirectAndReplacedGoogleIDs(t *testing
 		t.Fatal("canon-google-fail-4 missing from GetConversationMessagesWithIdempotencyKeys")
 	}
 }
+
+func TestAttachMessageIdempotencyKeysRequiresGoogleDeliveryEvidence(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&Conversation{ConversationID: "conv-ev", Name: "Sarah", SourcePlatform: "sms"}); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_ev_sent", "conv-ev"); err != nil || !claimed {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-ev-sent", "tmp_ev_sent", "tmp_ev_sent", "conv-ev"); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("tmp_ev_sent", "wire-ev-sent", "tmp_ev_sent", OutgoingSendStatusSent); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-ev-sent", ConversationID: "conv-ev", Body: "unconfirmed", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_SENT", SourcePlatform: "sms",
+	}, "wire-ev-sent", true); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	msgs := []*Message{
+		{MessageID: "canon-ev-sent", ConversationID: "conv-ev", Body: "unconfirmed", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_SENT", SourcePlatform: "sms"},
+	}
+	if err := store.AttachMessageIdempotencyKeys(msgs); err != nil {
+		t.Fatal(err)
+	}
+	if msgs[0].IdempotencyKey != "" {
+		t.Fatalf("OUTGOING_SENT without delivery_status attached IdempotencyKey = %q, want empty", msgs[0].IdempotencyKey)
+	}
+
+	// Once positive delivery evidence arrives, IdempotencyKey is attached.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-ev-sent", ConversationID: "conv-ev", Body: "unconfirmed", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
+	}, "wire-ev-sent", true); err != nil {
+		t.Fatalf("reconcile delivered: %v", err)
+	}
+	msgs[0].Status = "OUTGOING_DELIVERED"
+	if err := store.AttachMessageIdempotencyKeys(msgs); err != nil {
+		t.Fatal(err)
+	}
+	if msgs[0].IdempotencyKey != "tmp_ev_sent" {
+		t.Fatalf("OUTGOING_DELIVERED attached IdempotencyKey = %q, want tmp_ev_sent", msgs[0].IdempotencyKey)
+	}
+}

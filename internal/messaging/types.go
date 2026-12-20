@@ -123,6 +123,7 @@ type TransportEcho struct {
 	AccountID          string
 	TransportRequestID string
 	RemoteMessageID    string
+	Status             string
 }
 
 // UncorrelatedEcho is an outgoing message frame that names no transport
