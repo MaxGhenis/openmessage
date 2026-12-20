@@ -1070,16 +1070,41 @@ func (w *Worker) applyEvents(
 					projection.Message.SignalAuthorACI = &authorACI
 				}
 			}
-			if messageCount == 0 {
-				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
+			projectOrImport := func(proj sqlite.MessageProjection) error {
+				if messageCount == 0 {
+					return w.messages.ProjectMessage(ctx, proj)
+				}
+				return w.messages.ImportMessage(ctx, proj)
+			}
+			if err := projectOrImport(projection); err != nil {
+				if errors.Is(err, sqlite.ErrSignalAuthorConflict) &&
+					platform == bridge.PlatformSignal &&
+					projection.Message.Direction == sqlite.MessageDirectionIncoming &&
+					projection.Message.SignalAuthorACI != nil &&
+					strings.TrimSpace(*projection.Message.SignalAuthorACI) != "" {
+					// Another ACI already owns this phone-keyed (conv, remote_id) slot:
+					// store this message under its distinct ACI-keyed remote ID so
+					// neither author's row, edit history, nor attachments collide.
+					remoteConv := v2keys.NormalizeRemoteConversationID(string(platform), event.Message.RemoteConversationID)
+					aciRemoteID := v2keys.SignalIncomingSourceID(
+						remoteConv,
+						strings.ToLower(strings.TrimSpace(*projection.Message.SignalAuthorACI)),
+						projection.Message.OccurredAtMS,
+					)
+					if aciRemoteID != projection.Message.RemoteMessageID {
+						projection.Message.RemoteMessageID = aciRemoteID
+						projection.Message.MessageID = v2keys.DeriveID("message", accountID, remoteConv+"\x1f"+aciRemoteID)
+						err = projectOrImport(projection)
+					}
+				}
+				if err != nil {
 					return false, err
 				}
+			}
+			if messageCount == 0 {
 				projected = true
 				w.counters.account(accountID).projected.Add(1)
 			} else {
-				if err := w.messages.ImportMessage(ctx, projection); err != nil {
-					return false, err
-				}
 				w.counters.account(accountID).imported.Add(1)
 			}
 		}
@@ -1172,6 +1197,8 @@ func (w *Worker) applyEvents(
 				explicitACI = targetAuthor
 			}
 			expectedMessageID := ""
+			expectedSenderID := ""
+			enforceSenderID := false
 			suppressMutation := false
 			if conversation.ConversationID != "" {
 				// When explicitACI is present, ALWAYS resolve through
@@ -1194,6 +1221,10 @@ func (w *Worker) applyEvents(
 					} else if found {
 						targetRemoteID = incomingTarget.RemoteMessageID
 						expectedMessageID = incomingTarget.MessageID
+						enforceSenderID = true
+						if incomingTarget.SenderIdentityID != nil {
+							expectedSenderID = strings.TrimSpace(*incomingTarget.SenderIdentityID)
+						}
 					} else {
 						editedTarget, eFound, editErr := w.resolveSignalIncomingParentByEditTS(
 							ctx,
@@ -1211,6 +1242,10 @@ func (w *Worker) applyEvents(
 						} else if eFound {
 							targetRemoteID = editedTarget.RemoteMessageID
 							expectedMessageID = editedTarget.MessageID
+							enforceSenderID = true
+							if editedTarget.SenderIdentityID != nil {
+								expectedSenderID = strings.TrimSpace(*editedTarget.SenderIdentityID)
+							}
 						} else {
 							suppressMutation = true
 						}
@@ -1219,6 +1254,10 @@ func (w *Worker) applyEvents(
 					hit, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, targetRemoteID)
 					if getErr == nil {
 						expectedMessageID = hit.MessageID
+						enforceSenderID = true
+						if hit.SenderIdentityID != nil {
+							expectedSenderID = strings.TrimSpace(*hit.SenderIdentityID)
+						}
 					} else if errors.Is(getErr, sqlite.ErrNotFound) {
 						if targetTS > 0 && targetAuthor != "" {
 							editedTarget, eFound, editErr := w.resolveSignalIncomingParentByEditTS(
@@ -1237,6 +1276,10 @@ func (w *Worker) applyEvents(
 							} else if eFound {
 								targetRemoteID = editedTarget.RemoteMessageID
 								expectedMessageID = editedTarget.MessageID
+								enforceSenderID = true
+								if editedTarget.SenderIdentityID != nil {
+									expectedSenderID = strings.TrimSpace(*editedTarget.SenderIdentityID)
+								}
 							}
 						}
 					} else {
@@ -1263,6 +1306,8 @@ func (w *Worker) applyEvents(
 					targetRemoteID,
 					sqlite.MessageDirectionIncoming,
 					expectedMessageID,
+					expectedSenderID,
+					enforceSenderID,
 					explicitACI,
 					mutation.Body,
 					inboxID,
@@ -1346,6 +1391,10 @@ func (w *Worker) applyEvents(
 					}
 				}
 				if found && target.Direction == sqlite.MessageDirectionOutgoing {
+					expectedOutSender := ""
+					if target.SenderIdentityID != nil {
+						expectedOutSender = strings.TrimSpace(*target.SenderIdentityID)
+					}
 					updated, uErr := w.messages.ApplySignalEditMutation(
 						ctx,
 						accountID,
@@ -1353,7 +1402,9 @@ func (w *Worker) applyEvents(
 						target.RemoteMessageID,
 						sqlite.MessageDirectionOutgoing,
 						target.MessageID,
-						"",
+						expectedOutSender,
+						true,
+						seAccount,
 						seBody,
 						inboxID,
 						seEditAtMS,
@@ -3177,6 +3228,25 @@ func (w *Worker) messageProjection(
 		if platform == bridge.PlatformSignal && event.ReplyToTimestampMS > 0 && strings.TrimSpace(event.ReplyToAuthor) != "" {
 			replyAuthor := strings.TrimSpace(event.ReplyToAuthor)
 			tsStr := strconv.FormatInt(event.ReplyToTimestampMS, 10)
+			w.signalActiveMu.Lock()
+			explicitQuoteACI := w.currentSignalQuoteACI
+			w.signalActiveMu.Unlock()
+			if explicitQuoteACI == "" && !strings.HasPrefix(replyAuthor, "+") {
+				explicitQuoteACI = replyAuthor
+			}
+			outgoingCompatibleWithQuoteACI := func(target sqlite.Message) (bool, error) {
+				if explicitQuoteACI == "" {
+					return true, nil
+				}
+				if target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "" {
+					return w.signalRowOwnedBySender(target.SenderIdentityID, explicitQuoteACI)
+				}
+				_, aciIsSelf, aliasErr := w.signalSenderAliases(accountID, explicitQuoteACI)
+				if aliasErr != nil {
+					return false, aliasErr
+				}
+				return aciIsSelf && !w.isDisplacedByPinnedSignalAccount(accountID, explicitQuoteACI), nil
+			}
 			if reply == tsStr {
 				if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
 					ctx,
@@ -3192,7 +3262,11 @@ func (w *Worker) messageProjection(
 				} else if outErr != nil {
 					return sqlite.MessageProjection{}, nil, outErr
 				} else if found {
-					if outTarget.RemoteMessageID != remoteMessageID {
+					compat, cErr := outgoingCompatibleWithQuoteACI(outTarget)
+					if cErr != nil {
+						return sqlite.MessageProjection{}, nil, cErr
+					}
+					if compat && outTarget.RemoteMessageID != remoteMessageID {
 						resolvedReply = outTarget.RemoteMessageID
 					} else {
 						resolvedReply = ""
@@ -3210,7 +3284,15 @@ func (w *Worker) messageProjection(
 				} else if eErr != nil {
 					return sqlite.MessageProjection{}, nil, eErr
 				} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
-					resolvedReply = editedOut.RemoteMessageID
+					compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
+					if cErr != nil {
+						return sqlite.MessageProjection{}, nil, cErr
+					}
+					if compat {
+						resolvedReply = editedOut.RemoteMessageID
+					} else {
+						resolvedReply = ""
+					}
 				} else {
 					// Never persist an unresolved bare numeric timestamp: a
 					// later account switch could claim tsStr via
@@ -3219,12 +3301,6 @@ func (w *Worker) messageProjection(
 					resolvedReply = ""
 				}
 			} else {
-				w.signalActiveMu.Lock()
-				explicitQuoteACI := w.currentSignalQuoteACI
-				w.signalActiveMu.Unlock()
-				if explicitQuoteACI == "" && !strings.HasPrefix(replyAuthor, "+") {
-					explicitQuoteACI = replyAuthor
-				}
 				if explicitQuoteACI != "" {
 					// Explicit ACI is present: require proven ACI match (and
 					// uniqueness) rather than accepting an unproven NULL-ACI
@@ -3282,8 +3358,14 @@ func (w *Worker) messageProjection(
 						} else if outErr != nil {
 							return sqlite.MessageProjection{}, nil, outErr
 						} else if found && outTarget.RemoteMessageID != remoteMessageID {
-							resolvedReply = outTarget.RemoteMessageID
-							matchedParent = true
+							compat, cErr := outgoingCompatibleWithQuoteACI(outTarget)
+							if cErr != nil {
+								return sqlite.MessageProjection{}, nil, cErr
+							}
+							if compat {
+								resolvedReply = outTarget.RemoteMessageID
+								matchedParent = true
+							}
 						}
 					}
 					if !ambiguous && !matchedParent {
@@ -3300,8 +3382,14 @@ func (w *Worker) messageProjection(
 						} else if eErr != nil {
 							return sqlite.MessageProjection{}, nil, eErr
 						} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
-							resolvedReply = editedOut.RemoteMessageID
-							matchedParent = true
+							compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
+							if cErr != nil {
+								return sqlite.MessageProjection{}, nil, cErr
+							}
+							if compat {
+								resolvedReply = editedOut.RemoteMessageID
+								matchedParent = true
+							}
 						}
 					}
 					if ambiguous || (!matchedParent && strings.HasPrefix(replyAuthor, "+")) {

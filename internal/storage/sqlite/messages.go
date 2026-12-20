@@ -456,6 +456,11 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 	return Message{}, false, nil
 }
 
+// ErrSignalAuthorConflict is returned when an upsert with a non-empty Signal
+// author ACI targets an existing row that already carries a different durable
+// author ACI.
+var ErrSignalAuthorConflict = errors.New("signal author aci conflict")
+
 func (r *MessageRepository) signalInboxProvesAuthorACI(
 	ctx context.Context,
 	accountID string,
@@ -464,6 +469,25 @@ func (r *MessageRepository) signalInboxProvesAuthorACI(
 	authorACI string,
 	occurredAtMS int64,
 ) (bool, error) {
+	return signalInboxProvesAuthorACIQueryer(ctx, r.store.db, accountID, remoteConversationID, phone, authorACI, occurredAtMS)
+}
+
+func signalInboxProvesAuthorACIQueryer(
+	ctx context.Context,
+	q interface {
+		QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	},
+	accountID string,
+	remoteConversationID string,
+	phone string,
+	authorACI string,
+	occurredAtMS int64,
+) (bool, error) {
+	phone = strings.TrimSpace(phone)
+	authorACI = strings.TrimSpace(authorACI)
+	if phone == "" || authorACI == "" || occurredAtMS <= 0 {
+		return false, nil
+	}
 	aciSpellings := []string{authorACI}
 	if lower := strings.ToLower(authorACI); lower != authorACI {
 		aciSpellings = append(aciSpellings, lower)
@@ -471,13 +495,16 @@ func (r *MessageRepository) signalInboxProvesAuthorACI(
 	if upper := strings.ToUpper(authorACI); upper != authorACI {
 		aciSpellings = append(aciSpellings, upper)
 	}
+	// Exact O(1) inbox_dedupe_uq point lookups only; migration 0015 and live
+	// ingest materialize durable signal_author_aci on messages for skewed
+	// timestamps so misses never scan a phone's inbox history.
 	for _, aciVal := range aciSpellings {
 		for _, candidateKey := range []string{
 			fmt.Sprintf("env:%s:%s:%d", phone, aciVal, occurredAtMS),
 			fmt.Sprintf("env:%s:%d", aciVal, occurredAtMS),
 		} {
 			var payload []byte
-			qErr := r.store.db.QueryRowContext(
+			qErr := q.QueryRowContext(
 				ctx,
 				`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
 				accountID,
@@ -493,7 +520,7 @@ func (r *MessageRepository) signalInboxProvesAuthorACI(
 	}
 	legacyKey := fmt.Sprintf("env:%s:%d", phone, occurredAtMS)
 	var legacyPayload []byte
-	qErr := r.store.db.QueryRowContext(
+	qErr := q.QueryRowContext(
 		ctx,
 		`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
 		accountID,
@@ -504,45 +531,6 @@ func (r *MessageRepository) signalInboxProvesAuthorACI(
 	}
 	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return false, fmt.Errorf("probe legacy signal inbox provenance: %w", qErr)
-	}
-	// Fallback when envelope.timestamp differed from dataMessage.timestamp:
-	// probe bounded dedupe_key prefixes using inbox_dedupe_uq.
-	prefixes := make([]string, 0, len(aciSpellings)*2+1)
-	for _, aciVal := range aciSpellings {
-		prefixes = append(prefixes,
-			fmt.Sprintf("env:%s:%s:", phone, aciVal),
-			fmt.Sprintf("env:%s:", aciVal),
-		)
-	}
-	prefixes = append(prefixes, fmt.Sprintf("env:%s:", phone))
-	for _, prefix := range prefixes {
-		hi := prefix[:len(prefix)-1] + ";"
-		pRows, pErr := r.store.db.QueryContext(
-			ctx,
-			`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key <> '' AND dedupe_key >= ? AND dedupe_key < ?`,
-			accountID,
-			prefix,
-			hi,
-		)
-		if pErr != nil {
-			return false, fmt.Errorf("probe skewed signal inbox provenance: %w", pErr)
-		}
-		for pRows.Next() {
-			var payload []byte
-			if sErr := pRows.Scan(&payload); sErr != nil {
-				pRows.Close()
-				return false, fmt.Errorf("scan skewed signal inbox provenance: %w", sErr)
-			}
-			if storedSignalIncomingPayloadMatches(payload, remoteConversationID, phone, authorACI, occurredAtMS) {
-				pRows.Close()
-				return true, nil
-			}
-		}
-		if rErr := pRows.Err(); rErr != nil {
-			pRows.Close()
-			return false, fmt.Errorf("iterate skewed signal inbox provenance: %w", rErr)
-		}
-		pRows.Close()
 	}
 	return false, nil
 }
@@ -1485,6 +1473,33 @@ func (r *MessageRepository) upsertMessage(
 	message Message,
 	nowMS int64,
 ) error {
+	if message.SignalAuthorACI != nil {
+		if incomingACI := strings.ToLower(strings.TrimSpace(*message.SignalAuthorACI)); incomingACI != "" {
+			var existingACI sql.NullString
+			checkErr := tx.QueryRowContext(ctx, `
+				SELECT signal_author_aci
+				FROM messages
+				WHERE account_id = ?
+				  AND conversation_id = ?
+				  AND remote_message_id = ?
+			`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&existingACI)
+			if checkErr == nil && existingACI.Valid && strings.TrimSpace(existingACI.String) != "" &&
+				!strings.EqualFold(strings.TrimSpace(existingACI.String), incomingACI) {
+				return fmt.Errorf(
+					"upsert message (%q, %q, %q): %w (existing %q != incoming %q)",
+					message.AccountID,
+					message.ConversationID,
+					message.RemoteMessageID,
+					ErrSignalAuthorConflict,
+					existingACI.String,
+					incomingACI,
+				)
+			}
+			if checkErr != nil && !errors.Is(checkErr, sql.ErrNoRows) {
+				return fmt.Errorf("upsert message %q: check signal author aci: %w", message.MessageID, checkErr)
+			}
+		}
+	}
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
@@ -1507,8 +1522,22 @@ func (r *MessageRepository) upsertMessage(
 			updated_at_ms
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
-			sender_identity_id = excluded.sender_identity_id,
-			direction = excluded.direction,
+			sender_identity_id = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NOT NULL
+				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				THEN COALESCE(messages.sender_identity_id, excluded.sender_identity_id)
+				ELSE excluded.sender_identity_id
+			END,
+			direction = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NOT NULL
+				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				THEN messages.direction
+				ELSE excluded.direction
+			END,
 			body = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
@@ -1517,8 +1546,22 @@ func (r *MessageRepository) upsertMessage(
 				THEN messages.body
 				ELSE excluded.body
 			END,
-			reply_to_remote_id = excluded.reply_to_remote_id,
-			legacy_send_status = excluded.legacy_send_status,
+			reply_to_remote_id = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NOT NULL
+				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				THEN COALESCE(messages.reply_to_remote_id, excluded.reply_to_remote_id)
+				ELSE excluded.reply_to_remote_id
+			END,
+			legacy_send_status = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NOT NULL
+				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				THEN COALESCE(messages.legacy_send_status, excluded.legacy_send_status)
+				ELSE excluded.legacy_send_status
+			END,
 			signal_author_aci = COALESCE(messages.signal_author_aci, excluded.signal_author_aci),
 			signal_last_edit_at_ms = CASE
 				WHEN excluded.signal_last_edit_at_ms IS NULL THEN messages.signal_last_edit_at_ms
@@ -1526,27 +1569,39 @@ func (r *MessageRepository) upsertMessage(
 				ELSE MAX(messages.signal_last_edit_at_ms, excluded.signal_last_edit_at_ms)
 			END,
 			state = excluded.state,
-			occurred_at_ms = excluded.occurred_at_ms,
+			occurred_at_ms = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NOT NULL
+				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				THEN messages.occurred_at_ms
+				ELSE excluded.occurred_at_ms
+			END,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
 		WHERE (messages.state != 'edited' OR excluded.state != 'active')
 		  AND (
-			messages.sender_identity_id IS NOT excluded.sender_identity_id
-			OR messages.direction IS NOT excluded.direction
-			OR (
-				messages.body IS NOT excluded.body
-				AND NOT (
+			(
+				NOT (
 					messages.state = 'edited'
 					AND excluded.state = 'edited'
 					AND messages.signal_last_edit_at_ms IS NOT NULL
 					AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
 				)
+				AND (
+					messages.sender_identity_id IS NOT excluded.sender_identity_id
+					OR messages.direction IS NOT excluded.direction
+					OR messages.body IS NOT excluded.body
+					OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+					OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+					OR messages.state IS NOT excluded.state
+					OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+				)
 			)
-			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
-			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR (messages.sender_identity_id IS NULL AND excluded.sender_identity_id IS NOT NULL)
+			OR (messages.reply_to_remote_id IS NULL AND excluded.reply_to_remote_id IS NOT NULL)
+			OR (messages.legacy_send_status IS NULL AND excluded.legacy_send_status IS NOT NULL)
 			OR (messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
 			OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
-			OR messages.state IS NOT excluded.state
-			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
 	`,
 		message.MessageID,
@@ -1685,17 +1740,27 @@ func (r *MessageRepository) recordProjectionAttachments(
 	// upsertMessage preserves the first local message_id on a natural-key
 	// conflict. Resolve that effective parent inside this transaction so a
 	// duplicate inbound frame cannot point attachments at a discarded ID.
-	var attachmentMessageID string
+	var (
+		attachmentMessageID string
+		existingState       string
+		existingEditAtMS    sql.NullInt64
+	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT message_id
+		SELECT message_id, state, signal_last_edit_at_ms
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
 	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
 		&attachmentMessageID,
+		&existingState,
+		&existingEditAtMS,
 	); err != nil {
 		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
+	}
+	if existingState == string(MessageStateEdited) && message.State == MessageStateEdited &&
+		existingEditAtMS.Valid && (message.SignalLastEditAtMS == nil || *message.SignalLastEditAtMS < existingEditAtMS.Int64) {
+		return nil
 	}
 	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
 	for _, attachment := range attachments {

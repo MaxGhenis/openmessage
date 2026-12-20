@@ -619,7 +619,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		var mergedPlaceholderID string
 		if isGenuineRow && msg.TimestampMS > 0 {
-			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, importSender, aliasIdx); placeholder != nil && placeholder.MessageID != msg.MessageID {
+			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, importSender, explicitACI, aliasIdx); placeholder != nil && placeholder.MessageID != msg.MessageID {
 				mergedPlaceholderID = placeholder.MessageID
 			}
 		}
@@ -1709,16 +1709,26 @@ func findSignalDesktopMissingEditPlaceholder(
 	store *db.Store,
 	msg *db.Message,
 	importSender string,
+	explicitACI string,
 	aliasIdx *signalDesktopAliasIndex,
 ) *db.Message {
 	if store == nil || msg == nil || msg.TimestampMS <= 0 || strings.TrimSpace(msg.ConversationID) == "" {
 		return nil
 	}
-	candidates, err := store.GetMessagesByConversationAtTimestamp(msg.ConversationID, msg.TimestampMS, 20)
+	candidates, err := store.GetAllMessagesByConversationAtTimestamp(msg.ConversationID, msg.TimestampMS)
 	if err != nil {
 		return nil
 	}
 	importSender = strings.TrimSpace(importSender)
+	normTargetACI := strings.ToLower(strings.TrimSpace(explicitACI))
+	if strings.HasPrefix(normTargetACI, "+") {
+		normTargetACI = ""
+	}
+	if normTargetACI == "" && !msg.IsFromMe {
+		if s := strings.ToLower(strings.TrimSpace(msg.SenderNumber)); s != "" && !strings.HasPrefix(s, "+") {
+			normTargetACI = s
+		}
+	}
 	var matched *db.Message
 	for _, cand := range candidates {
 		if cand == nil || !strings.HasPrefix(strings.TrimSpace(cand.MessageID), "signal:missing-edit:") {
@@ -1726,6 +1736,13 @@ func findSignalDesktopMissingEditPlaceholder(
 		}
 		if cand.IsFromMe != msg.IsFromMe {
 			continue
+		}
+		if phACI, aErr := store.SignalMessageAuthorACI(cand.MessageID); aErr != nil {
+			return nil
+		} else if phACI != "" {
+			if msg.IsFromMe || normTargetACI == "" || !strings.EqualFold(phACI, normTargetACI) {
+				continue
+			}
 		}
 		candSender := strings.TrimSpace(cand.SenderNumber)
 		if candSender != "" {
