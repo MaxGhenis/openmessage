@@ -92,6 +92,8 @@ func mediaTargetConversation(a *app.App, v2 *V2Dependencies, conversationID stri
 // into memory and take the backend down.
 const maxMediaUploadBytes = 128 << 20
 
+var afterMCPMediaPreflightHook func(conversationID string)
+
 func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHandlerFunc {
 	v2 := activeV2(v2Options)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -119,6 +121,9 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 		if conv == nil {
 			return errorResult(fmt.Sprintf("conversation %s not found", conversationID)), nil
 		}
+		if afterMCPMediaPreflightHook != nil {
+			afterMCPMediaPreflightHook(conversationID)
+		}
 
 		if info, err := os.Stat(filePath); err != nil {
 			return errorResult(fmt.Sprintf("stat file: %v", err)), nil
@@ -128,7 +133,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult(fmt.Sprintf("file too large (%d bytes; limit %d MB)", info.Size(), maxMediaUploadBytes>>20)), nil
 		}
 		if v2 != nil {
-			return submitV2MediaFile(ctx, a, v2, args, conversationID, conv.SourcePlatform, filePath, mimeType, caption, replyToID), nil
+			return submitV2MediaFile(ctx, a, v2, args, conversationID, conv, filePath, mimeType, caption, replyToID), nil
 		}
 		data, err := os.ReadFile(filePath)
 		if err != nil {
@@ -227,12 +232,16 @@ func submitV2MediaFile(
 	v2 *V2Dependencies,
 	args map[string]any,
 	conversationID string,
-	sourcePlatform string,
+	conv *db.Conversation,
 	filePath string,
 	mimeType string,
 	caption string,
 	replyToID string,
 ) *mcp.CallToolResult {
+	sourcePlatform := ""
+	if conv != nil {
+		sourcePlatform = conv.SourcePlatform
+	}
 	file, err := os.Open(filePath)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read file: %v", err))
@@ -260,14 +269,19 @@ func submitV2MediaFile(
 	if err != nil {
 		return errorResult(err.Error())
 	}
+	var initialLegacyConv *db.Conversation
+	if !v2.V2Primary {
+		initialLegacyConv = conv
+	}
 	submission, err := v2.submitMedia(ctx, a, v2wire.MediaInput{
-		ConversationID: conversationID,
-		Content:        file,
-		Filename:       filename,
-		MIME:           mimeType,
-		Caption:        caption,
-		ReplyToID:      replyToID,
-		IdempotencyKey: key,
+		ConversationID:            conversationID,
+		InitialLegacyConversation: initialLegacyConv,
+		Content:                   file,
+		Filename:                  filename,
+		MIME:                      mimeType,
+		Caption:                   caption,
+		ReplyToID:                 replyToID,
+		IdempotencyKey:            key,
 	})
 	if err != nil {
 		if errors.Is(err, messaging.ErrTooLarge) {

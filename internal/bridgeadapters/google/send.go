@@ -241,6 +241,45 @@ func (a *Adapter) refuseMovedThread(
 	}
 }
 
+// refuseMovedThreadForCaption is the post-image counterpart to
+// refuseMovedThread: the media payload has already succeeded, so it surfaces
+// DispatchUncertain with a diagnostic stating the image went out and only the
+// caption was withheld.
+func (a *Adapter) refuseMovedThreadForCaption(
+	accountID string,
+	ref bridge.ConversationRef,
+	conversation *gmproto.Conversation,
+) *bridge.OpError {
+	check := ingest.CheckGoogleSendTarget(accountID, ref, conversation)
+	if !check.Contradicts {
+		return nil
+	}
+	if a.host != nil {
+		a.host.Logger.Warn().
+			Str("operation", "send_media").
+			Str("stored_kind", check.StoredKind).
+			Str("phone_kind", check.RemoteKind).
+			Int("stored_peers", check.StoredPeers).
+			Int("phone_peers", check.RemotePeers).
+			Int("shared_peers", check.Shared).
+			Msg("Refused a Google media caption after image send: the phone's thread for this conversation now names other people")
+	}
+	return &bridge.OpError{
+		Class:       bridge.FailureRecipientMismatch,
+		Operation:   "send_media_caption_not_sent",
+		Fingerprint: "google_caption_conversation_roster_mismatch",
+		Dispatch:    bridge.DispatchUncertain,
+		Cause: fmt.Errorf(
+			"the image was sent, but the phone's Google thread for this conversation now names other people "+
+				"(this conversation: %s, %d %s; the phone's thread: %s, %d %s; %d in common), "+
+				"so the app withheld the caption",
+			check.StoredKind, check.StoredPeers, peopleNoun(check.StoredPeers),
+			check.RemoteKind, check.RemotePeers, peopleNoun(check.RemotePeers),
+			check.Shared,
+		),
+	}
+}
+
 func rejectDisplacedRemoteID(operation, remoteID string) error {
 	trimmed := strings.TrimSpace(remoteID)
 	if !strings.HasPrefix(trimmed, sqlite.DisplacedRemoteIDPrefix) {
@@ -755,7 +794,13 @@ func (a *Adapter) SendMedia(
 		)
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
-	a.phoneAnswered(req.RequestID)
+	if req.Conversation.ExactPeers {
+		// Another required lookup runs after UploadMedia; reopen the silence gate
+		// without clearing this intent's failure count until both lookups succeed.
+		a.phoneAnswered("")
+	} else {
+		a.phoneAnswered(req.RequestID)
+	}
 	if conversation == nil {
 		failure := a.classifyMediaTransportError(
 			errors.New("get Google conversation: transport returned no conversation"),
@@ -807,6 +852,37 @@ func (a *Adapter) SendMedia(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
+	if req.Conversation.ExactPeers {
+		// Uploads can run for up to five minutes; revalidate exact-peer
+		// recipients against the phone immediately before sending the payload.
+		recheckCtx, cancelRecheck := context.WithTimeout(ctx, a.lookupTimeout())
+		refreshed, err := a.getConversationBounded(recheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+		cancelRecheck()
+		if err != nil {
+			failure := a.classifyMediaTransportError(
+				fmt.Errorf("recheck Google conversation after media upload: %w", err),
+				"google_conversation_get_failed",
+				bridge.DispatchNotCalled,
+			)
+			return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
+		}
+		a.phoneAnswered(req.RequestID)
+		if refreshed == nil {
+			failure := a.classifyMediaTransportError(
+				errors.New("recheck Google conversation after media upload: transport returned no conversation"),
+				"google_conversation_get_failed",
+				bridge.DispatchNotCalled,
+			)
+			return bridge.SendResult{}, failure
+		}
+		if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed); refused != nil {
+			return bridge.SendResult{}, *refused
+		}
+		if err := ctx.Err(); err != nil {
+			return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
+		}
+		conversation = refreshed
+	}
 	participantID, sim := app.ExtractSIMAndParticipant(conversation)
 	payload := app.BuildSendMediaPayloadWithTmpID(
 		req.Conversation.RemoteID,
@@ -849,13 +925,73 @@ func (a *Adapter) SendMedia(
 			),
 		}
 	}
-	// The image is out. Its echo can come while the caption's own call below
-	// still runs, so the caller is told now rather than when SendMedia returns.
+	// The image is out. Register the pre-caption gate before reporting
+	// MediaSent so a concurrent dispatcher timeout cannot miss the boundary.
+	caption := strings.TrimSpace(req.Caption)
+	var allowCaption func() bool
+	if caption != "" && req.Conversation.ExactPeers && req.StartPreCaptionCheck != nil {
+		allowCaption = req.StartPreCaptionCheck()
+	}
+	// Its echo can come while the caption's own call below still runs, so the
+	// caller is told now rather than when SendMedia returns.
 	if req.MediaSent != nil {
 		req.MediaSent()
 	}
 
-	if caption := strings.TrimSpace(req.Caption); caption != "" {
+	if caption != "" {
+		if req.Conversation.ExactPeers {
+			// The image SendMessage can take up to WholeCallTimeout; revalidate
+			// exact-peer recipients before sending the separate caption payload.
+			// Because the image was already delivered, always surface DispatchUncertain
+			// on failure so the dispatcher never treats the operation as undispatched
+			// or automatically re-sends the image.
+			captionRecheckCtx, cancelCaptionRecheck := context.WithTimeout(ctx, a.lookupTimeout())
+			refreshed, err := a.getConversationBounded(captionRecheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+			cancelCaptionRecheck()
+			if err != nil {
+				failure := a.classifyMediaTransportError(
+					fmt.Errorf("recheck Google conversation before media caption: %w", err),
+					"google_caption_conversation_get_failed",
+					bridge.DispatchUncertain,
+				)
+				failure.Operation = "send_media_caption_not_sent"
+				failure.Dispatch = bridge.DispatchUncertain
+				return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
+			}
+			a.phoneAnswered("")
+			if refreshed == nil {
+				failure := a.classifyMediaTransportError(
+					errors.New("recheck Google conversation before media caption: transport returned no conversation"),
+					"google_caption_conversation_get_failed",
+					bridge.DispatchUncertain,
+				)
+				failure.Operation = "send_media_caption_not_sent"
+				failure.Dispatch = bridge.DispatchUncertain
+				return bridge.SendResult{}, failure
+			}
+			if refused := a.refuseMovedThreadForCaption(req.AccountID, req.Conversation, refreshed); refused != nil {
+				return bridge.SendResult{}, *refused
+			}
+			if err := ctx.Err(); err != nil {
+				return bridge.SendResult{}, bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_media_caption_not_sent",
+					Fingerprint: "google_caption_context_done",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       err,
+				}
+			}
+			participantID, sim = app.ExtractSIMAndParticipant(refreshed)
+		}
+		if allowCaption != nil && !allowCaption() {
+			return bridge.SendResult{}, bridge.OpError{
+				Class:       bridge.FailureTransient,
+				Operation:   "send_media_caption_not_sent",
+				Fingerprint: "google_caption_context_done",
+				Dispatch:    bridge.DispatchUncertain,
+				Cause:       context.DeadlineExceeded,
+			}
+		}
 		replyToID := ""
 		if req.ReplyTo != nil {
 			replyToID = req.ReplyTo.RemoteID

@@ -23,8 +23,9 @@ type Store struct {
 	afterVacuumHook  func(context.Context, *sql.Conn) error
 	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
 	// begun. Tests cancel the pass's context here.
-	afterReclaimBeginHook func(context.Context) error
-	path                  string
+	afterReclaimBeginHook          func(context.Context) error
+	afterEditTargetMessageReadHook func(messageID string)
+	path                           string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
 	logger zerolog.Logger
@@ -64,27 +65,28 @@ type Conversation struct {
 }
 
 type Message struct {
-	MessageID       string
-	ConversationID  string
-	SenderName      string
-	SenderNumber    string
-	Body            string
-	TimestampMS     int64
-	Status          string
-	IsFromMe        bool
-	MentionsMe      bool   `json:"mentions_me,omitempty"`
-	MediaID         string `json:",omitempty"`
-	MimeType        string `json:",omitempty"`
-	DecryptionKey   string `json:"-"`          // hex-encoded, never exposed in API
-	Reactions       string `json:",omitempty"` // JSON array of {emoji, count}
-	ReplyToID       string `json:",omitempty"`
-	SourcePlatform  string `json:"source_platform,omitempty"` // sms, gchat, imessage, whatsapp, signal, telegram
-	SourceID        string `json:"source_id,omitempty"`       // platform-specific original ID for dedup
-	Transcript      string `json:"transcript,omitempty"`
-	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
-	TranscriptModel string `json:"transcript_model,omitempty"`
-	Edited          bool   `json:"edited,omitempty"`
-	ReplacedBy      string `json:"replaced_by,omitempty"`
+	MessageID          string
+	ConversationID     string
+	SenderName         string
+	SenderNumber       string
+	Body               string
+	TimestampMS        int64
+	Status             string
+	IsFromMe           bool
+	MentionsMe         bool   `json:"mentions_me,omitempty"`
+	MediaID            string `json:",omitempty"`
+	MimeType           string `json:",omitempty"`
+	DecryptionKey      string `json:"-"`          // hex-encoded, never exposed in API
+	Reactions          string `json:",omitempty"` // JSON array of {emoji, count}
+	ReplyToID          string `json:",omitempty"`
+	ReplyQuoteStanzaID string `json:"-"`                         // authoritative WhatsApp wire quote stanza ID, persisted separately from local reply_to_id
+	SourcePlatform     string `json:"source_platform,omitempty"` // sms, gchat, imessage, whatsapp, signal, telegram
+	SourceID           string `json:"source_id,omitempty"`       // platform-specific original ID for dedup
+	Transcript         string `json:"transcript,omitempty"`
+	TranscribedAtMS    int64  `json:"transcribed_at_ms,omitempty"`
+	TranscriptModel    string `json:"transcript_model,omitempty"`
+	Edited             bool   `json:"edited,omitempty"`
+	ReplacedBy         string `json:"replaced_by,omitempty"`
 
 	// MediaUnavailable is why the attachment cannot be downloaded: a
 	// download attempt found its platform client has no copy. Empty when it
@@ -667,6 +669,23 @@ func (s *Store) migrate() error {
 		after_seq INTEGER NOT NULL DEFAULT 0,
 		retired INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS conversation_id_aliases (
+		source_id TEXT PRIMARY KEY,
+		target_id TEXT NOT NULL,
+		merged_at_ms INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS deleted_message_tombstones (
+		message_id TEXT PRIMARY KEY,
+		deleted_at_ms INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS whatsapp_reply_quote_stanzas (
+		message_id TEXT PRIMARY KEY,
+		conversation_id TEXT NOT NULL,
+		stanza_id TEXT NOT NULL
 	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {

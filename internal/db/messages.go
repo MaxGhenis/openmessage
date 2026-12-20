@@ -468,13 +468,17 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 		return nil, fmt.Errorf("%s store is unavailable", params.Platform)
 	}
 
-	target, err := s.GetMessageByID(targetMessageID)
+	loadTarget := s.GetMessageByID
+	if params.Platform == "whatsapp" {
+		loadTarget = s.getMessageWithReplyQuoteStanzaByID
+	}
+	target, err := loadTarget(targetMessageID)
 	if err != nil {
 		return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
 	}
 	prefix := params.Platform + ":"
 	if target == nil && !strings.HasPrefix(targetMessageID, prefix) {
-		target, err = s.GetMessageByID(prefix + targetMessageID)
+		target, err = loadTarget(prefix + targetMessageID)
 		if err != nil {
 			return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
 		}
@@ -649,9 +653,25 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 			return err
 		}
 	}
+	if strings.HasPrefix(toStore.ReplyToID, "whatsapp:") {
+		stanzaID := strings.TrimSpace(strings.TrimPrefix(toStore.ReplyToID, "whatsapp:"))
+		if stanzaID != "" {
+			toStore.ReplyQuoteStanzaID = stanzaID
+			resolvedReplyID, rerr := resolveWhatsAppReplyToIDTx(tx, toStore.ConversationID, toStore.MessageID, toStore.ReplyToID, stanzaID)
+			if rerr != nil {
+				return rerr
+			}
+			toStore.ReplyToID = resolvedReplyID
+		}
+	}
 
 	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
 		return err
+	}
+	if toStore.ReplyQuoteStanzaID != "" {
+		if err := upsertWhatsAppReplyQuoteStanzaTx(tx, toStore.ConversationID, toStore.MessageID, toStore.ReplyQuoteStanzaID); err != nil {
+			return err
+		}
 	}
 	if toStore.IsFromMe {
 		if err := recordSendKeyDeliveryTx(tx, toStore.MessageID, toStore.MessageID, toStore.Status, 0); err != nil {
@@ -672,6 +692,12 @@ func (s *Store) RecordConfirmedSend(m *Message) error {
 		return err
 	}
 	defer tx.Rollback()
+	var tombstoned int
+	if terr := tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned); terr == nil {
+		return nil
+	} else if !errors.Is(terr, sql.ErrNoRows) {
+		return terr
+	}
 	send := *m
 	err = tx.QueryRow(`SELECT timestamp_ms, status FROM messages
 		WHERE message_id = ? AND conversation_id = ? AND timestamp_ms > 0 AND status != ''`,
@@ -686,6 +712,89 @@ func (s *Store) RecordConfirmedSend(m *Message) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RecordConfirmedSendPreservingConversation atomically records a confirmed send
+// without moving an already-stored message out of its current conversation or
+// overwriting an unrelated conversation's content on a cross-conversation ID
+// conflict. It returns the conversation_id the row is stored under.
+func (s *Store) RecordConfirmedSendPreservingConversation(m *Message) (string, error) {
+	convID, _, err := s.RecordConfirmedSendPreservingConversationWithGuard(m, nil)
+	return convID, err
+}
+
+// RecordConfirmedSendPreservingConversationWithGuard atomically records a
+// confirmed send while optionally validating the target conversation's
+// (participants, is_group, source_platform) inside the write transaction before
+// inserting a new row. Returns (storedConvID, wroteOrKept, err); wroteOrKept is
+// false when the guard permanently skips a confirmed recipient mismatch.
+func (s *Store) RecordConfirmedSendPreservingConversationWithGuard(
+	m *Message,
+	guard func(participants string, isGroup bool, sourcePlatform string) (allow bool, retryable bool),
+) (string, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+	var tombstoned int
+	if terr := tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned); terr == nil {
+		return "", false, nil
+	} else if !errors.Is(terr, sql.ErrNoRows) {
+		return "", false, terr
+	}
+	send := *m
+	var existingConvID, existingStatus string
+	var existingTS int64
+	err = tx.QueryRow(`SELECT conversation_id, timestamp_ms, status FROM messages
+		WHERE message_id = ?`, m.MessageID).Scan(&existingConvID, &existingTS, &existingStatus)
+	if err == nil {
+		if strings.TrimSpace(existingConvID) != "" && existingConvID != m.ConversationID {
+			// A different conversation already owns this message ID: leave its
+			// stored row and content completely untouched.
+			return existingConvID, true, nil
+		}
+		if existingTS > 0 && existingStatus != "" {
+			send.TimestampMS = existingTS
+			send.Status = existingStatus
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", false, err
+	}
+	if guard != nil {
+		var participants string
+		var isGroup bool
+		var sourcePlatform string
+		gerr := tx.QueryRow(`SELECT participants, is_group, COALESCE(source_platform, '') FROM conversations WHERE conversation_id = ?`, send.ConversationID).Scan(&participants, &isGroup, &sourcePlatform)
+		if errors.Is(gerr, sql.ErrNoRows) {
+			return "", false, ErrLegacyConversationUnavailable
+		}
+		if gerr != nil {
+			return "", false, gerr
+		}
+		allow, retryable := guard(participants, isGroup, sourcePlatform)
+		if !allow {
+			if retryable {
+				return "", false, ErrLegacyConversationUnavailable
+			}
+			return "", false, nil
+		}
+	}
+	if err := s.upsertMessageAndIndexTx(tx, &send); err != nil {
+		return "", false, err
+	}
+	if send.ReplyQuoteStanzaID != "" {
+		if err := upsertWhatsAppReplyQuoteStanzaTx(tx, send.ConversationID, send.MessageID, send.ReplyQuoteStanzaID); err != nil {
+			return "", false, err
+		}
+	}
+	if err := bumpConversationTimestampExec(tx, send.ConversationID, send.TimestampMS); err != nil {
+		return "", false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", false, err
+	}
+	return send.ConversationID, true, nil
 }
 
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
@@ -924,6 +1033,45 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 		}
 		return nil, err
 	}
+	return m, nil
+}
+
+// getMessageWithReplyQuoteStanzaByID loads a message and its authoritative
+// WhatsApp reply quote stanza in a single read transaction so concurrent
+// conversation merges or deletes cannot split the two reads, and stanza lookup
+// errors propagate instead of falling back to reply_to_id.
+func (s *Store) getMessageWithReplyQuoteStanzaByID(messageID string) (*Message, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRow(`
+		SELECT `+messageColumns+`
+		FROM messages WHERE message_id = ?
+	`, messageID)
+	m, err := scanMessageRow(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if s.afterEditTargetMessageReadHook != nil {
+		s.afterEditTargetMessageReadHook(m.MessageID)
+	}
+	var stanzaID string
+	err = tx.QueryRow(`
+		SELECT stanza_id
+		FROM whatsapp_reply_quote_stanzas
+		WHERE message_id = ?
+		LIMIT 1
+	`, m.MessageID).Scan(&stanzaID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("lookup whatsapp reply quote stanza for %q: %w", m.MessageID, err)
+	}
+	m.ReplyQuoteStanzaID = strings.TrimSpace(stanzaID)
 	return m, nil
 }
 
@@ -1178,6 +1326,21 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 
 	if _, err := s.deleteMessages(tx, `message_id = ?`, messageID); err != nil {
 		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
+		!strings.HasPrefix(trimmed, "tmp_") &&
+		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&
+		!strings.HasPrefix(trimmed, "signal:tmp_") {
+		if _, err := tx.Exec(`
+			INSERT INTO deleted_message_tombstones (message_id, deleted_at_ms)
+			VALUES (?, ?)
+			ON CONFLICT(message_id) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+		`, trimmed, time.Now().UnixMilli()); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1555,6 +1718,9 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, 
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
+	}
 	var hasIngestSeq bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM message_ingest_seq)`).Scan(&hasIngestSeq); err != nil {
 		return nil, err
@@ -1591,4 +1757,150 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		}
 	}
 	return res, nil
+}
+
+// GetMessageIDByConversationSourceID resolves the legacy message_id within
+// conversationID matching platform source_id (used when a migrated message's
+// legacy message_id differs from "<platform>:<source_id>").
+func (s *Store) GetMessageIDByConversationSourceID(conversationID, sourceID string) (string, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(conversationID) == "" || strings.TrimSpace(sourceID) == "" {
+		return "", nil
+	}
+	var messageID string
+	err := s.db.QueryRow(`
+		SELECT message_id
+		FROM messages
+		WHERE conversation_id = ? AND source_id = ?
+		ORDER BY timestamp_ms ASC, message_id ASC
+		LIMIT 1
+	`, conversationID, sourceID).Scan(&messageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup legacy message by conversation %q and source_id %q: %w", conversationID, sourceID, err)
+	}
+	return messageID, nil
+}
+
+func upsertWhatsAppReplyQuoteStanzaTx(tx *sql.Tx, conversationID, messageID, stanzaID string) error {
+	conversationID = strings.TrimSpace(conversationID)
+	messageID = strings.TrimSpace(messageID)
+	stanzaID = strings.TrimPrefix(strings.TrimSpace(stanzaID), "whatsapp:")
+	if conversationID == "" || messageID == "" || stanzaID == "" {
+		return nil
+	}
+	_, err := tx.Exec(`
+		INSERT INTO whatsapp_reply_quote_stanzas (message_id, conversation_id, stanza_id)
+		VALUES (?, ?, ?)
+		ON CONFLICT(message_id) DO UPDATE SET
+			conversation_id = excluded.conversation_id,
+			stanza_id = excluded.stanza_id
+	`, messageID, conversationID, stanzaID)
+	return err
+}
+
+// GetWhatsAppReplyQuoteStanzaID returns the authoritative wire quote stanza ID
+// stored independently of the local reply_to_id navigation link, keyed directly
+// by message_id so concurrent conversation merges cannot cause false misses.
+// found is false only when no separate stanza record exists (e.g. pre-upgrade rows).
+func (s *Store) GetWhatsAppReplyQuoteStanzaID(messageID string) (stanzaID string, found bool, err error) {
+	if s == nil || s.db == nil || strings.TrimSpace(messageID) == "" {
+		return "", false, nil
+	}
+	err = s.db.QueryRow(`
+		SELECT stanza_id
+		FROM whatsapp_reply_quote_stanzas
+		WHERE message_id = ?
+		LIMIT 1
+	`, messageID).Scan(&stanzaID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lookup whatsapp reply quote stanza for %q: %w", messageID, err)
+	}
+	return strings.TrimSpace(stanzaID), true, nil
+}
+
+func resolveWhatsAppReplyToIDTx(tx *sql.Tx, conversationID, messageID, candidateReplyID, stanzaID string) (string, error) {
+	// 1. Prefer authoritative conversation-scoped source_id match: check exact
+	// prefixed source_id first (e.g. migrated "whatsapp:<source>"), then bare stanzaID.
+	for _, srcCandidate := range []string{candidateReplyID, stanzaID} {
+		if srcCandidate == "" {
+			continue
+		}
+		var bySource string
+		err := tx.QueryRow(`
+			SELECT message_id
+			FROM messages
+			WHERE conversation_id = ? AND source_id = ?
+			ORDER BY timestamp_ms ASC, message_id ASC
+			LIMIT 1
+		`, conversationID, srcCandidate).Scan(&bySource)
+		if err == nil && bySource != "" {
+			return bySource, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+
+	// 2. Validate candidateReplyID if a row exists under that exact message_id.
+	var candidateSource string
+	err := tx.QueryRow(`
+		SELECT source_id
+		FROM messages
+		WHERE conversation_id = ? AND message_id = ?
+		LIMIT 1
+	`, conversationID, candidateReplyID).Scan(&candidateSource)
+	if err == nil {
+		trimmed := strings.TrimSpace(candidateSource)
+		if trimmed == "" || trimmed == candidateReplyID || trimmed == stanzaID {
+			return candidateReplyID, nil
+		}
+		// candidateReplyID collides with a distinct message (different source_id).
+		return existingVerifiedReplyToIDTx(tx, conversationID, messageID, "")
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+
+	// 3. Candidate does not exist yet: preserve an existing verified reply link
+	// on this message if present, otherwise keep candidateReplyID.
+	return existingVerifiedReplyToIDTx(tx, conversationID, messageID, candidateReplyID)
+}
+
+func existingVerifiedReplyToIDTx(tx *sql.Tx, conversationID, messageID, fallback string) (string, error) {
+	var existingReply string
+	err := tx.QueryRow(`
+		SELECT reply_to_id
+		FROM messages
+		WHERE conversation_id = ? AND message_id = ?
+		LIMIT 1
+	`, conversationID, messageID).Scan(&existingReply)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fallback, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	existingReply = strings.TrimSpace(existingReply)
+	if existingReply == "" {
+		return fallback, nil
+	}
+	var exists int
+	err = tx.QueryRow(`
+		SELECT 1
+		FROM messages
+		WHERE conversation_id = ? AND message_id = ?
+		LIMIT 1
+	`, conversationID, existingReply).Scan(&exists)
+	if err == nil {
+		return existingReply, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return fallback, nil
+	}
+	return "", err
 }

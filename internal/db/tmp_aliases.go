@@ -2241,10 +2241,27 @@ func (st messageSlotState) ownedByGoogleConversation(conversationID string) bool
 	return st.conversationID == conversationID && st.isFromMe && (plat == "" || plat == "sms")
 }
 
-// ProjectGoogleV2OutgoingMessage atomically projects a confirmed Google V2
+// ErrLegacyConversationUnavailable signals that a legacy conversation or its
+// participant roster was temporarily missing inside a guarded projection write
+// transaction so the caller can retry later.
+var ErrLegacyConversationUnavailable = errors.New("legacy conversation temporarily unavailable for guarded projection")
+
+// ProjectGoogleV2OutgoingMessage projects a confirmed Google V2 outgoing
 // outbox item into the legacy Store while reconciling pre-upgrade bare
 // TransportRequestID placeholders and existing ResultRemoteID canonical echoes.
 func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, resultRemoteID string) (GoogleV2ProjectionResult, error) {
+	return s.ProjectGoogleV2OutgoingMessageWithGuard(m, bareRequestID, resultRemoteID, nil)
+}
+
+// ProjectGoogleV2OutgoingMessageWithGuard runs ProjectGoogleV2OutgoingMessage
+// while validating the legacy conversation's (participants, is_group,
+// source_platform) inside the same SQLite write transaction when guard is
+// non-nil.
+func (s *Store) ProjectGoogleV2OutgoingMessageWithGuard(
+	m *Message,
+	bareRequestID, resultRemoteID string,
+	guard func(participants string, isGroup bool, sourcePlatform string) (allow bool, retryable bool),
+) (GoogleV2ProjectionResult, error) {
 	if m == nil {
 		return GoogleV2ProjectionResult{}, errors.New("project google v2 outgoing message: nil message")
 	}
@@ -2259,6 +2276,26 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 		return GoogleV2ProjectionResult{}, err
 	}
 	defer tx.Rollback()
+
+	if guard != nil {
+		var participants string
+		var isGroup bool
+		var sourcePlatform string
+		err := tx.QueryRow(`SELECT participants, is_group, COALESCE(source_platform, '') FROM conversations WHERE conversation_id = ?`, m.ConversationID).Scan(&participants, &isGroup, &sourcePlatform)
+		if errors.Is(err, sql.ErrNoRows) {
+			return GoogleV2ProjectionResult{}, ErrLegacyConversationUnavailable
+		}
+		if err != nil {
+			return GoogleV2ProjectionResult{}, err
+		}
+		allow, retryable := guard(participants, isGroup, sourcePlatform)
+		if !allow {
+			if retryable {
+				return GoogleV2ProjectionResult{}, ErrLegacyConversationUnavailable
+			}
+			return GoogleV2ProjectionResult{NotifyEvents: false}, nil
+		}
+	}
 
 	prefixedSlot, err := loadMessageSlotStateTx(tx, prefixedID)
 	if err != nil {
@@ -2430,6 +2467,28 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 			if merr := migrateMessageReferencesTx(tx, bareRequestID, prefixedID); merr != nil {
 				return GoogleV2ProjectionResult{}, merr
 			}
+		}
+	}
+	if strings.HasPrefix(m.ReplyToID, "tmp_v2_") {
+		var echoedReplyID string
+		rerr := tx.QueryRow(`
+			SELECT a.echoed_message_id
+			FROM outgoing_tmp_aliases a
+			WHERE a.local_message_id = ?
+				AND a.echoed_message_id != ''
+				AND a.match_kind = ?
+				AND EXISTS (
+					SELECT 1 FROM messages c
+					WHERE c.message_id = a.echoed_message_id
+						AND c.conversation_id = ?
+				)
+			ORDER BY a.matched_at DESC, a.created_at DESC, a.rowid DESC
+			LIMIT 1
+		`, m.ReplyToID, tmpMatchExact, m.ConversationID).Scan(&echoedReplyID)
+		if rerr == nil && echoedReplyID != "" {
+			m.ReplyToID = echoedReplyID
+		} else if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+			return GoogleV2ProjectionResult{}, rerr
 		}
 	}
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {

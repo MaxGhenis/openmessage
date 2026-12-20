@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	moderncsqlite "modernc.org/sqlite"
 )
@@ -1050,14 +1051,30 @@ func (s *Store) ReplaceConversationParticipants(
 	defer tx.Rollback()
 
 	var conversationAccountID string
+	var conversationKind ConversationKind
+	var conversationRemoteID string
+	var bridgeKey string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT account_id FROM conversations WHERE conversation_id = ?`,
+		`SELECT c.account_id, c.kind, COALESCE(c.remote_conversation_id, ''), COALESCE(a.bridge_key, '')
+		 FROM conversations c
+		 JOIN accounts a ON a.account_id = c.account_id
+		 WHERE c.conversation_id = ?`,
 		conversationID,
-	).Scan(&conversationAccountID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&conversationAccountID, &conversationKind, &conversationRemoteID, &bridgeKey); errors.Is(err, sql.ErrNoRows) {
 		return notFound("conversation", conversationID)
 	} else if err != nil {
 		return fmt.Errorf("replace participants for conversation %q: read account: %w", conversationID, err)
+	}
+
+	isGoogle := bridgeKey == "google_messages" || bridgeKey == "google"
+	var oldPeers map[string]struct{}
+	if isGoogle {
+		var err error
+		oldPeers, err = activePeerIdentityIDsTx(ctx, tx, conversationAccountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("replace participants for conversation %q: read existing peers: %w", conversationID, err)
+		}
 	}
 
 	if _, err := tx.ExecContext(
@@ -1155,6 +1172,92 @@ func (s *Store) ReplaceConversationParticipants(
 		}
 	}
 
+	if isGoogle && len(oldPeers) > 0 {
+		newPeers, err := activePeerIdentityIDsTx(ctx, tx, conversationAccountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("replace participants for conversation %q: read updated peers: %w", conversationID, err)
+		}
+		if googleRosterInvalidatesPendingSends(conversationKind, oldPeers, newPeers) {
+			type pendingOutboxRow struct {
+				outboxID          string
+				expectedTargetRaw sql.NullString
+			}
+			pendingRows, err := tx.QueryContext(ctx, `
+				SELECT outbox_id, expected_target_json
+				FROM outbox
+				WHERE account_id = ? AND conversation_id = ?
+				  AND kind IN ('text', 'media', 'reaction')
+				  AND (
+				      state IN ('queued', 'not_dispatched')
+				      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
+				  )
+			`, conversationAccountID, conversationID)
+			if err != nil {
+				return fmt.Errorf("replace participants for conversation %q: list pending google sends: %w", conversationID, err)
+			}
+			var pending []pendingOutboxRow
+			for pendingRows.Next() {
+				var row pendingOutboxRow
+				if err := pendingRows.Scan(&row.outboxID, &row.expectedTargetRaw); err != nil {
+					pendingRows.Close()
+					return fmt.Errorf("replace participants for conversation %q: scan pending google send: %w", conversationID, err)
+				}
+				pending = append(pending, row)
+			}
+			if err := pendingRows.Err(); err != nil {
+				pendingRows.Close()
+				return fmt.Errorf("replace participants for conversation %q: iterate pending google sends: %w", conversationID, err)
+			}
+			pendingRows.Close()
+
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, conversationAccountID)
+			if selfErr != nil {
+				return fmt.Errorf("replace participants for conversation %q: read self identities: %w", conversationID, selfErr)
+			}
+			nowMS := time.Now().UnixMilli()
+			for _, row := range pending {
+				if row.expectedTargetRaw.Valid && strings.TrimSpace(row.expectedTargetRaw.String) != "" {
+					raw := row.expectedTargetRaw.String
+					if target, parseErr := ParseExpectedTarget(&raw); parseErr == nil && target != nil {
+						filteredPeers, filterErr := activePeerIdentityIDsForExpectedTargetTx(
+							ctx,
+							tx,
+							conversationAccountID,
+							conversationID,
+							target,
+						)
+						if filterErr != nil {
+							return fmt.Errorf("replace participants for conversation %q: read filtered peers: %w", conversationID, filterErr)
+						}
+						if expectedTargetMatchesCurrent(target, conversationKind, conversationRemoteID, filteredPeers, learnedSelfIDs) {
+							continue
+						}
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE outbox
+					SET state = 'rejected',
+						error_class = 'recipient_mismatch',
+						error_code = 'google_roster_changed',
+						error_detail = 'google conversation peer roster cleared or replaced while send was queued',
+						next_attempt_at_ms = NULL,
+						lease_owner = NULL,
+						lease_token = NULL,
+						lease_expires_at_ms = NULL,
+						transport_called_at_ms = NULL,
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE outbox_id = ?
+					  AND (
+					      state IN ('queued', 'not_dispatched')
+					      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
+					  )
+				`, nowMS, row.outboxID); err != nil {
+					return fmt.Errorf("replace participants for conversation %q: invalidate pending google send %q: %w", conversationID, row.outboxID, err)
+				}
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		if isSQLiteErrorCode(err, sqliteConstraintForeignKeyCode) {
 			return fmt.Errorf(
@@ -1167,6 +1270,194 @@ func (s *Store) ReplaceConversationParticipants(
 		return fmt.Errorf("replace participants for conversation %q: commit: %w", conversationID, err)
 	}
 	return nil
+}
+
+func activePeerIdentityIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID, conversationID string,
+) (map[string]struct{}, error) {
+	return activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, nil)
+}
+
+func activePeerIdentityIDsForExpectedTargetTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID, conversationID string,
+	target *ExpectedTarget,
+) (map[string]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT p.identity_id, i.kind, i.canonical_value
+		FROM conversation_participants p
+		JOIN identities i
+		  ON i.account_id = p.account_id AND i.identity_id = p.identity_id
+		WHERE p.account_id = ? AND p.conversation_id = ?
+		  AND p.is_active = 1 AND i.is_self = 0
+	`, accountID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var excludeIDs, excludeKeys, excludePhoneCanonicals map[string]struct{}
+	if target != nil {
+		if len(target.SelfIdentityIDs) > 0 {
+			excludeIDs = make(map[string]struct{}, len(target.SelfIdentityIDs))
+			for _, id := range target.SelfIdentityIDs {
+				excludeIDs[id] = struct{}{}
+			}
+		}
+		if len(target.SelfKeys) > 0 {
+			excludeKeys = make(map[string]struct{}, len(target.SelfKeys))
+			excludePhoneCanonicals = make(map[string]struct{}, len(target.SelfKeys))
+			for _, k := range target.SelfKeys {
+				excludeKeys[k] = struct{}{}
+				if kind, canonical, ok := strings.Cut(k, "\x1f"); ok {
+					canonical = strings.TrimSpace(canonical)
+					if (kind == "e164" || kind == "phone") && canonical != "" {
+						excludePhoneCanonicals[canonical] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	peers := map[string]struct{}{}
+	for rows.Next() {
+		var id, kind, canonical string
+		if err := rows.Scan(&id, &kind, &canonical); err != nil {
+			return nil, err
+		}
+		if _, skip := excludeIDs[id]; skip {
+			continue
+		}
+		trimmedCanonical := strings.TrimSpace(canonical)
+		if _, skip := excludeKeys[kind+"\x1f"+trimmedCanonical]; skip {
+			continue
+		}
+		if (kind == "e164" || kind == "phone") && trimmedCanonical != "" {
+			if _, skip := excludePhoneCanonicals[trimmedCanonical]; skip {
+				continue
+			}
+		}
+		peers[id] = struct{}{}
+	}
+	return peers, rows.Err()
+}
+
+func selfIdentityIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+) (map[string]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT identity_id
+		FROM identities
+		WHERE account_id = ? AND is_self = 1
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	selfIDs := map[string]struct{}{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		selfIDs[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return selfIDs, nil
+}
+
+// PendingExpectedSelfExclusions returns the union of verified SelfIdentityIDs
+// and SelfKeys recorded on pending outbox rows for a conversation. Live ingest
+// uses this to recognize an unflagged owner identity without displacing a
+// verified direct thread binding.
+func (s *Store) PendingExpectedSelfExclusions(
+	accountID, conversationID string,
+) (map[string]struct{}, map[string]struct{}, error) {
+	rows, err := s.db.Query(`
+		SELECT expected_target_json
+		FROM outbox
+		WHERE account_id = ? AND conversation_id = ?
+		  AND kind IN ('text', 'media', 'reaction')
+		  AND state IN ('queued', 'not_dispatched', 'dispatching')
+		  AND expected_target_json IS NOT NULL
+	`, accountID, conversationID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load pending expected self exclusions for conversation %q: %w", conversationID, err)
+	}
+	defer rows.Close()
+
+	var selfIDs, selfKeys map[string]struct{}
+	for rows.Next() {
+		var raw sql.NullString
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, fmt.Errorf("scan pending expected self exclusions for conversation %q: %w", conversationID, err)
+		}
+		if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+			continue
+		}
+		text := raw.String
+		target, parseErr := ParseExpectedTarget(&text)
+		if parseErr != nil || target == nil {
+			continue
+		}
+		if len(target.SelfIdentityIDs) > 0 {
+			if selfIDs == nil {
+				selfIDs = make(map[string]struct{}, len(target.SelfIdentityIDs))
+			}
+			for _, id := range target.SelfIdentityIDs {
+				selfIDs[id] = struct{}{}
+			}
+		}
+		if len(target.SelfKeys) > 0 {
+			if selfKeys == nil {
+				selfKeys = make(map[string]struct{}, len(target.SelfKeys))
+			}
+			for _, key := range target.SelfKeys {
+				selfKeys[key] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate pending expected self exclusions for conversation %q: %w", conversationID, err)
+	}
+	return selfIDs, selfKeys, nil
+}
+
+func googleRosterInvalidatesPendingSends(
+	kind ConversationKind,
+	oldPeers, newPeers map[string]struct{},
+) bool {
+	if len(oldPeers) == 0 {
+		return false
+	}
+	if len(newPeers) == 0 {
+		return true
+	}
+	if kind == ConversationKindGroup {
+		for id := range oldPeers {
+			if _, ok := newPeers[id]; ok {
+				return false
+			}
+		}
+		return true
+	}
+	if len(oldPeers) != len(newPeers) {
+		return true
+	}
+	for id := range oldPeers {
+		if _, ok := newPeers[id]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ListParticipants returns typed participant rows in stable identity ID order.
