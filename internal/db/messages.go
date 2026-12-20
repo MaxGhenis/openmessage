@@ -1041,7 +1041,7 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 // conversation merges or deletes cannot split the two reads, and stanza lookup
 // errors propagate instead of falling back to reply_to_id.
 func (s *Store) getMessageWithReplyQuoteStanzaByID(messageID string) (*Message, error) {
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}

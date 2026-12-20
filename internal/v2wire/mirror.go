@@ -119,39 +119,67 @@ type mirroredConversation struct {
 
 // Package-internal test hooks for deterministic concurrent-ingest/rebind tests.
 var (
+	afterSubmitReplayCheck         func(accountID, legacyConversationID string)
 	beforeMirrorInitialNaturalKey  func(accountID, legacyConversationID string)
 	beforeMirrorConversationUpsert func(accountID, legacyConversationID string)
 	beforeMirrorAdoptionReturn     func(accountID, legacyConversationID, adoptedID string)
 	afterGoogleRosterVerified      func(legacyConversationID, v2ConversationID string)
 )
 
-func mirrorConversation(
+func loadLegacyConversationForMirror(
 	legacy *db.Store,
-	v2 *sqlite.Store,
 	legacyConversationID string,
-) (mirroredConversation, error) {
-	if v2 == nil {
-		return mirroredConversation{}, errors.New("mirror conversation: v2 store is nil")
-	}
+) (string, *db.Conversation, error) {
 	if legacy == nil {
-		return mirroredConversation{}, errors.New("route conversation: legacy store is nil")
+		return "", nil, errors.New("route conversation: legacy store is nil")
 	}
 	legacyConversationID = strings.TrimSpace(legacyConversationID)
 	if legacyConversationID == "" {
-		return mirroredConversation{}, errors.New("route conversation: conversation id is empty")
+		return "", nil, errors.New("route conversation: conversation id is empty")
 	}
 	conversation, err := legacy.GetConversation(legacyConversationID)
 	if err != nil {
-		return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
+		return "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 	}
 	accountID, ok := accountForLegacyConversationMeta(legacyConversationID, conversation.SourcePlatform)
 	if !ok {
-		return mirroredConversation{}, fmt.Errorf(
+		return "", nil, fmt.Errorf(
 			"%w: conversation %q uses platform %q",
 			ErrPlatformNotSendable,
 			legacyConversationID,
 			conversation.SourcePlatform,
 		)
+	}
+	return accountID, conversation, nil
+}
+
+func mirrorConversation(
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	legacyConversationID string,
+) (mirroredConversation, error) {
+	return mirrorConversationWithSnapshot(legacy, v2, legacyConversationID, "", nil)
+}
+
+func mirrorConversationWithSnapshot(
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	legacyConversationID string,
+	initialAccountID string,
+	initialConv *db.Conversation,
+) (mirroredConversation, error) {
+	if v2 == nil {
+		return mirroredConversation{}, errors.New("mirror conversation: v2 store is nil")
+	}
+	legacyConversationID = strings.TrimSpace(legacyConversationID)
+	accountID := initialAccountID
+	conversation := initialConv
+	if conversation == nil || accountID == "" {
+		var err error
+		accountID, conversation, err = loadLegacyConversationForMirror(legacy, legacyConversationID)
+		if err != nil {
+			return mirroredConversation{}, err
+		}
 	}
 	if beforeMirrorInitialNaturalKey != nil {
 		beforeMirrorInitialNaturalKey(accountID, legacyConversationID)

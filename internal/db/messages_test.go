@@ -2268,6 +2268,7 @@ func TestEditPlatformMessageWhatsAppAtomicSnapshotAndDeleteConversationStanzaCle
 	// pre-delete snapshot stanza "remote-2" (a split non-tx implementation would see
 	// sql.ErrNoRows and fall back to colliding reply_to_id "whatsapp:remote-1").
 	interleaved := false
+	var deletedStanzaRows, deletedMessageRows int64
 	store.afterEditTargetMessageReadHook = func(messageID string) {
 		if messageID != "whatsapp:reply-in-a" || interleaved {
 			return
@@ -2283,14 +2284,18 @@ func TestEditPlatformMessageWhatsAppAtomicSnapshotAndDeleteConversationStanzaCle
 			t.Errorf("hook busy_timeout: %v", oerr)
 			return
 		}
-		if _, oerr := other.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); oerr != nil {
+		res1, oerr := other.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID)
+		if oerr != nil {
 			t.Errorf("hook DELETE stanza: %v", oerr)
 			return
 		}
-		if _, oerr := other.Exec(`DELETE FROM messages WHERE message_id = ?`, messageID); oerr != nil {
+		deletedStanzaRows, _ = res1.RowsAffected()
+		res2, oerr := other.Exec(`DELETE FROM messages WHERE message_id = ?`, messageID)
+		if oerr != nil {
 			t.Errorf("hook DELETE message: %v", oerr)
 			return
 		}
+		deletedMessageRows, _ = res2.RowsAffected()
 	}
 	t.Cleanup(func() { store.afterEditTargetMessageReadHook = nil })
 
@@ -2318,8 +2323,8 @@ func TestEditPlatformMessageWhatsAppAtomicSnapshotAndDeleteConversationStanzaCle
 	if !errors.Is(err, errCaptured) {
 		t.Fatalf("EditPlatformMessage() err = %v, want %v", err, errCaptured)
 	}
-	if !interleaved {
-		t.Fatal("afterEditTargetMessageReadHook did not fire")
+	if !interleaved || deletedStanzaRows != 1 || deletedMessageRows != 1 {
+		t.Fatalf("interleaving hook state = (fired=%v, deletedStanzas=%d, deletedMessages=%d), want (true, 1, 1)", interleaved, deletedStanzaRows, deletedMessageRows)
 	}
 	if gotReplyToID != "whatsapp:remote-1" || gotStanzaID != "remote-2" {
 		t.Fatalf("atomic edit snapshot = (ReplyToID=%q, ReplyQuoteStanzaID=%q), want (%q, %q)", gotReplyToID, gotStanzaID, "whatsapp:remote-1", "remote-2")

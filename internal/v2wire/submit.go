@@ -52,19 +52,26 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
+	initialAccountID, initialConv, initialErr := loadLegacyConversationForMirror(deps.Legacy, input.ConversationID)
+	if sub, handled, replayErr := replayCommittedLegacyTextWithAccount(ctx, deps, input, initialAccountID); handled {
 		return sub, replayErr
 	}
-	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
+	if initialErr != nil {
+		return messaging.Submission{}, initialErr
+	}
+	if afterSubmitReplayCheck != nil {
+		afterSubmitReplayCheck(initialAccountID, strings.TrimSpace(input.ConversationID))
+	}
+	mirrored, err := mirrorConversationWithSnapshot(deps.Legacy, deps.V2, input.ConversationID, initialAccountID, initialConv)
 	if err != nil {
-		if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
+		if sub, handled, replayErr := replayCommittedLegacyTextWithAccount(ctx, deps, input, initialAccountID); handled {
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
 	}
 	expectedTarget, err := verifyAdoptedSendTarget(deps.Legacy, deps.V2, mirrored, input.ConversationID)
 	if err != nil {
-		if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
+		if sub, handled, replayErr := replayCommittedLegacyTextWithAccount(ctx, deps, input, initialAccountID); handled {
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
@@ -88,7 +95,7 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 			conversationID,
 		)
 		if err != nil {
-			if sub, handled, replayErr := replayCommittedLegacyText(ctx, deps, input); handled {
+			if sub, handled, replayErr := replayCommittedLegacyTextWithAccount(ctx, deps, input, initialAccountID); handled {
 				return sub, replayErr
 			}
 			return messaging.Submission{}, err
@@ -113,19 +120,26 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
+	initialAccountID, initialConv, initialErr := loadLegacyConversationForMirror(deps.Legacy, input.ConversationID)
+	if sub, handled, replayErr := replayCommittedLegacyMediaWithAccount(ctx, deps, &input, initialAccountID); handled {
 		return sub, replayErr
 	}
-	mirrored, err := mirrorConversation(deps.Legacy, deps.V2, input.ConversationID)
+	if initialErr != nil {
+		return messaging.Submission{}, initialErr
+	}
+	if afterSubmitReplayCheck != nil {
+		afterSubmitReplayCheck(initialAccountID, strings.TrimSpace(input.ConversationID))
+	}
+	mirrored, err := mirrorConversationWithSnapshot(deps.Legacy, deps.V2, input.ConversationID, initialAccountID, initialConv)
 	if err != nil {
-		if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
+		if sub, handled, replayErr := replayCommittedLegacyMediaWithAccount(ctx, deps, &input, initialAccountID); handled {
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
 	}
 	expectedTarget, err := verifyAdoptedSendTarget(deps.Legacy, deps.V2, mirrored, input.ConversationID)
 	if err != nil {
-		if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
+		if sub, handled, replayErr := replayCommittedLegacyMediaWithAccount(ctx, deps, &input, initialAccountID); handled {
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
@@ -149,7 +163,7 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 			conversationID,
 		)
 		if err != nil {
-			if sub, handled, replayErr := replayCommittedLegacyMedia(ctx, deps, &input); handled {
+			if sub, handled, replayErr := replayCommittedLegacyMediaWithAccount(ctx, deps, &input, initialAccountID); handled {
 				return sub, replayErr
 			}
 			return messaging.Submission{}, err
@@ -277,13 +291,17 @@ func resolveCommittedLegacyReplayTarget(
 	deps Deps,
 	legacyConversationID string,
 	idempotencyKey string,
+	knownAccountID string,
 ) (accountID string, conversationID string, found bool, err error) {
 	if strings.TrimSpace(idempotencyKey) == "" {
 		return "", "", false, nil
 	}
-	accountID, err = AccountForConversation(deps.Legacy, legacyConversationID)
-	if err != nil {
-		return "", "", false, nil
+	accountID = knownAccountID
+	if accountID == "" {
+		accountID, err = AccountForConversation(deps.Legacy, legacyConversationID)
+		if err != nil {
+			return "", "", false, nil
+		}
 	}
 	outboxRepo, err := sqlite.NewOutboxRepository(deps.V2, time.Now)
 	if err != nil {
@@ -416,8 +434,8 @@ func resolveMirroredReplyTargetCandidatesReadOnly(
 	return candidates, nil
 }
 
-func replayCommittedLegacyText(ctx context.Context, deps Deps, input TextInput) (messaging.Submission, bool, error) {
-	accountID, conversationID, found, err := resolveCommittedLegacyReplayTarget(ctx, deps, input.ConversationID, input.IdempotencyKey)
+func replayCommittedLegacyTextWithAccount(ctx context.Context, deps Deps, input TextInput, knownAccountID string) (messaging.Submission, bool, error) {
+	accountID, conversationID, found, err := resolveCommittedLegacyReplayTarget(ctx, deps, input.ConversationID, input.IdempotencyKey, knownAccountID)
 	if !found {
 		return messaging.Submission{}, false, nil
 	}
@@ -462,8 +480,8 @@ func replayCommittedLegacyText(ctx context.Context, deps Deps, input TextInput) 
 	return messaging.Submission{}, true, lastErr
 }
 
-func replayCommittedLegacyMedia(ctx context.Context, deps Deps, input *MediaInput) (messaging.Submission, bool, error) {
-	accountID, conversationID, found, err := resolveCommittedLegacyReplayTarget(ctx, deps, input.ConversationID, input.IdempotencyKey)
+func replayCommittedLegacyMediaWithAccount(ctx context.Context, deps Deps, input *MediaInput, knownAccountID string) (messaging.Submission, bool, error) {
+	accountID, conversationID, found, err := resolveCommittedLegacyReplayTarget(ctx, deps, input.ConversationID, input.IdempotencyKey, knownAccountID)
 	if !found {
 		return messaging.Submission{}, false, nil
 	}
