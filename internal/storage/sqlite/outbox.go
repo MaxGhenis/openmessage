@@ -82,11 +82,25 @@ func filterPeerIDMapExcluding(peers map[string]struct{}, exclude []string) map[s
 	return filtered
 }
 
+func filterExpectedPeerIDs(peerIDs []string, learnedSelfIDs map[string]struct{}) []string {
+	if len(peerIDs) == 0 || len(learnedSelfIDs) == 0 {
+		return peerIDs
+	}
+	filtered := make([]string, 0, len(peerIDs))
+	for _, id := range peerIDs {
+		if _, isSelf := learnedSelfIDs[id]; !isSelf {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
+}
+
 func expectedTargetMatchesCurrent(
 	target *ExpectedTarget,
 	currentKind ConversationKind,
 	currentRemoteID string,
 	currentPeers map[string]struct{},
+	learnedSelfIDs map[string]struct{},
 ) bool {
 	if target == nil {
 		return true
@@ -95,20 +109,24 @@ func expectedTargetMatchesCurrent(
 		return false
 	}
 	effectivePeers := filterPeerIDMapExcluding(currentPeers, target.SelfIdentityIDs)
+	expectedPeerIDs := filterExpectedPeerIDs(target.PeerIdentityIDs, learnedSelfIDs)
+	if len(target.PeerIdentityIDs) > 0 && len(expectedPeerIDs) == 0 {
+		return false
+	}
 	if target.ExactPeers {
 		if target.RemoteConversationID != "" && currentRemoteID != target.RemoteConversationID {
 			return false
 		}
-		if len(target.PeerIdentityIDs) > 0 && !peerIDSetExactMatch(target.PeerIdentityIDs, effectivePeers) {
+		if len(expectedPeerIDs) > 0 && !peerIDSetExactMatch(expectedPeerIDs, effectivePeers) {
 			return false
 		}
 		return true
 	}
-	if len(target.PeerIdentityIDs) == 0 {
+	if len(expectedPeerIDs) == 0 {
 		return true
 	}
-	expectedPeers := make(map[string]struct{}, len(target.PeerIdentityIDs))
-	for _, id := range target.PeerIdentityIDs {
+	expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
+	for _, id := range expectedPeerIDs {
 		expectedPeers[id] = struct{}{}
 	}
 	return !googleRosterInvalidatesPendingSends(currentKind, expectedPeers, effectivePeers)
@@ -755,7 +773,24 @@ func (r *OutboxRepository) enqueue(
 				if peerErr != nil {
 					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
 				}
-				if !peerIDSetExactMatch(item.ExpectedTarget.PeerIdentityIDs, currentPeers) {
+				learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, item.AccountID)
+				if selfErr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read self identities: %w", item.OutboxID, selfErr)
+				}
+				expectedPeerIDs := filterExpectedPeerIDs(item.ExpectedTarget.PeerIdentityIDs, learnedSelfIDs)
+				rosterMatches := len(expectedPeerIDs) > 0
+				if rosterMatches {
+					if item.ExpectedTarget.ExactPeers {
+						rosterMatches = peerIDSetExactMatch(expectedPeerIDs, currentPeers)
+					} else {
+						expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
+						for _, id := range expectedPeerIDs {
+							expectedPeers[id] = struct{}{}
+						}
+						rosterMatches = !googleRosterInvalidatesPendingSends(actualKind, expectedPeers, currentPeers)
+					}
+				}
+				if !rosterMatches {
 					return OutboxItem{}, "", fmt.Errorf(
 						"enqueue outbox item %q: conversation %q peer roster changed before send again: %w",
 						item.OutboxID,
@@ -800,7 +835,11 @@ func (r *OutboxRepository) enqueue(
 				if peerErr != nil {
 					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
 				}
-				if !expectedTargetMatchesCurrent(item.ExpectedTarget, actualKind, actualRemoteID, currentPeers) {
+				learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, item.AccountID)
+				if selfErr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read self identities: %w", item.OutboxID, selfErr)
+				}
+				if !expectedTargetMatchesCurrent(item.ExpectedTarget, actualKind, actualRemoteID, currentPeers, learnedSelfIDs) {
 					return OutboxItem{}, "", fmt.Errorf(
 						"enqueue outbox item %q: conversation %q peer roster changed before enqueue: %w",
 						item.OutboxID,
@@ -2068,8 +2107,12 @@ func (r *OutboxRepository) MarkTransportCalled(
 			if peerErr != nil {
 				return fmt.Errorf("mark transport called for outbox item %q: read active peers: %w", attempt.OutboxID, peerErr)
 			}
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, accountID)
+			if selfErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: read self identities: %w", attempt.OutboxID, selfErr)
+			}
 			if !currentRemoteID.Valid ||
-				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers) {
+				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers, learnedSelfIDs) {
 				return fmt.Errorf(
 					"mark transport called for outbox item %q: conversation %q kind/peers changed from expected target: %w",
 					attempt.OutboxID,
@@ -2229,19 +2272,28 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 		if err != nil {
 			return fmt.Errorf("mark outbox item %q not dispatched: read peers: %w", outboxID, err)
 		}
+		learnedSelfIDs, err := selfIdentityIDsTx(ctx, tx, accountID)
+		if err != nil {
+			return fmt.Errorf("mark outbox item %q not dispatched: read self identities: %w", outboxID, err)
+		}
 		if expectedTarget != nil {
 			if !currentRemoteID.Valid ||
-				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers) {
+				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers, learnedSelfIDs) {
 				invalidated = true
 			}
 		} else {
-			expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
-			for _, id := range expectedPeerIDs {
-				expectedPeers[id] = struct{}{}
-			}
-			if (expectedKind != "" && currentKind != expectedKind) ||
-				googleRosterInvalidatesPendingSends(expectedKind, expectedPeers, currentPeers) {
+			filteredExpectedPeerIDs := filterExpectedPeerIDs(expectedPeerIDs, learnedSelfIDs)
+			if len(filteredExpectedPeerIDs) == 0 {
 				invalidated = true
+			} else {
+				expectedPeers := make(map[string]struct{}, len(filteredExpectedPeerIDs))
+				for _, id := range filteredExpectedPeerIDs {
+					expectedPeers[id] = struct{}{}
+				}
+				if (expectedKind != "" && currentKind != expectedKind) ||
+					googleRosterInvalidatesPendingSends(expectedKind, expectedPeers, currentPeers) {
+					invalidated = true
+				}
 			}
 		}
 	}

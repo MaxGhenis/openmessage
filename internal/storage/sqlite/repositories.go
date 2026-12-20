@@ -1210,6 +1210,10 @@ func (s *Store) ReplaceConversationParticipants(
 			}
 			pendingRows.Close()
 
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, conversationAccountID)
+			if selfErr != nil {
+				return fmt.Errorf("replace participants for conversation %q: read self identities: %w", conversationID, selfErr)
+			}
 			nowMS := time.Now().UnixMilli()
 			for _, row := range pending {
 				if row.expectedTargetRaw.Valid && strings.TrimSpace(row.expectedTargetRaw.String) != "" {
@@ -1225,7 +1229,7 @@ func (s *Store) ReplaceConversationParticipants(
 						if filterErr != nil {
 							return fmt.Errorf("replace participants for conversation %q: read filtered peers: %w", conversationID, filterErr)
 						}
-						if expectedTargetMatchesCurrent(target, conversationKind, conversationRemoteID, filteredPeers) {
+						if expectedTargetMatchesCurrent(target, conversationKind, conversationRemoteID, filteredPeers, learnedSelfIDs) {
 							continue
 						}
 					}
@@ -1339,6 +1343,92 @@ func activePeerIdentityIDsForExpectedTargetTx(
 		peers[id] = struct{}{}
 	}
 	return peers, rows.Err()
+}
+
+func selfIdentityIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+) (map[string]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT identity_id
+		FROM identities
+		WHERE account_id = ? AND is_self = 1
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	selfIDs := map[string]struct{}{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		selfIDs[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return selfIDs, nil
+}
+
+// PendingExpectedSelfExclusions returns the union of verified SelfIdentityIDs
+// and SelfKeys recorded on pending outbox rows for a conversation. Live ingest
+// uses this to recognize an unflagged owner identity without displacing a
+// verified direct thread binding.
+func (s *Store) PendingExpectedSelfExclusions(
+	accountID, conversationID string,
+) (map[string]struct{}, map[string]struct{}, error) {
+	rows, err := s.db.Query(`
+		SELECT expected_target_json
+		FROM outbox
+		WHERE account_id = ? AND conversation_id = ?
+		  AND kind IN ('text', 'media', 'reaction')
+		  AND state IN ('queued', 'not_dispatched', 'dispatching')
+		  AND expected_target_json IS NOT NULL
+	`, accountID, conversationID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load pending expected self exclusions for conversation %q: %w", conversationID, err)
+	}
+	defer rows.Close()
+
+	var selfIDs, selfKeys map[string]struct{}
+	for rows.Next() {
+		var raw sql.NullString
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, fmt.Errorf("scan pending expected self exclusions for conversation %q: %w", conversationID, err)
+		}
+		if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+			continue
+		}
+		text := raw.String
+		target, parseErr := ParseExpectedTarget(&text)
+		if parseErr != nil || target == nil {
+			continue
+		}
+		if len(target.SelfIdentityIDs) > 0 {
+			if selfIDs == nil {
+				selfIDs = make(map[string]struct{}, len(target.SelfIdentityIDs))
+			}
+			for _, id := range target.SelfIdentityIDs {
+				selfIDs[id] = struct{}{}
+			}
+		}
+		if len(target.SelfKeys) > 0 {
+			if selfKeys == nil {
+				selfKeys = make(map[string]struct{}, len(target.SelfKeys))
+			}
+			for _, key := range target.SelfKeys {
+				selfKeys[key] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate pending expected self exclusions for conversation %q: %w", conversationID, err)
+	}
+	return selfIDs, selfKeys, nil
 }
 
 func googleRosterInvalidatesPendingSends(

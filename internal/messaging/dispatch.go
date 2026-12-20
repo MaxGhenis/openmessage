@@ -332,7 +332,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 
-	conversationRef, peerIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
+	conversationRef, peerIdentities, selfIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -352,7 +352,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities)
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
@@ -541,7 +541,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 
-	conversationRef, peerIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
+	conversationRef, peerIdentities, selfIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -561,7 +561,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities)
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
@@ -864,7 +864,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		)
 	}
 
-	conversationRef, peerIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
+	conversationRef, peerIdentities, selfIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -884,7 +884,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
-	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities)
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
 			ctx,
@@ -1612,14 +1612,14 @@ func (s *MessageService) markSendUncertain(
 // remote ID, kind and roster, plus this account's own identities, so an
 // adapter that looks the remote conversation up first can refuse one that now
 // names other people.
-func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversation) (bridge.ConversationRef, []sqlite.Identity, []string, error) {
+func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversation) (bridge.ConversationRef, []sqlite.Identity, []sqlite.Identity, []string, error) {
 	peers, err := s.roster.ListConversationPeerIdentities(conversation.AccountID, conversation.ConversationID)
 	if err != nil {
-		return bridge.ConversationRef{}, nil, nil, err
+		return bridge.ConversationRef{}, nil, nil, nil, err
 	}
 	self, err := s.roster.ListSelfIdentities(conversation.AccountID)
 	if err != nil {
-		return bridge.ConversationRef{}, nil, nil, err
+		return bridge.ConversationRef{}, nil, nil, nil, err
 	}
 	peerIDs := make([]string, 0, len(peers))
 	for _, peer := range peers {
@@ -1630,7 +1630,7 @@ func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversa
 		Kind:     string(conversation.Kind),
 		Peers:    identityKeyRefs(peers),
 		Self:     identityKeyRefs(self),
-	}, peers, peerIDs, nil
+	}, peers, self, peerIDs, nil
 }
 
 // missingDerivedGooglePeerRoster guards derived/adopted Google conversations
@@ -1654,6 +1654,7 @@ func expectedTargetMismatch(
 	item sqlite.OutboxItem,
 	conversation sqlite.Conversation,
 	currentPeers []sqlite.Identity,
+	selfIdentities []sqlite.Identity,
 ) (*sqlite.ExpectedTarget, error) {
 	expected, err := item.ExpectedTarget()
 	if err != nil {
@@ -1671,6 +1672,23 @@ func expectedTargetMismatch(
 		)
 	}
 	effectivePeerIDs := filterPeerIdentitiesExcludingExpectedSelf(conversation.AccountID, currentPeers, expected)
+	wantPeerIDs := expected.PeerIdentityIDs
+	if len(wantPeerIDs) > 0 && len(selfIdentities) > 0 {
+		learnedSelf := make(map[string]struct{}, len(selfIdentities))
+		for _, selfID := range selfIdentities {
+			learnedSelf[selfID.IdentityID] = struct{}{}
+		}
+		filteredWant := make([]string, 0, len(wantPeerIDs))
+		for _, id := range wantPeerIDs {
+			if _, isSelf := learnedSelf[id]; !isSelf {
+				filteredWant = append(filteredWant, id)
+			}
+		}
+		wantPeerIDs = filteredWant
+		if len(wantPeerIDs) == 0 {
+			return nil, fmt.Errorf("refuse send: conversation %q has no remaining non-self peer", conversation.ConversationID)
+		}
+	}
 	if expected.ExactPeers {
 		if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
 			return nil, fmt.Errorf(
@@ -1680,17 +1698,17 @@ func expectedTargetMismatch(
 				conversation.RemoteConversationID,
 			)
 		}
-		if len(expected.PeerIdentityIDs) > 0 && !exactPeerIDsMatch(expected.PeerIdentityIDs, effectivePeerIDs) {
+		if len(wantPeerIDs) > 0 && !exactPeerIDsMatch(wantPeerIDs, effectivePeerIDs) {
 			return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 		}
 		return expected, nil
 	}
-	if len(expected.PeerIdentityIDs) > 0 {
+	if len(wantPeerIDs) > 0 {
 		if conversation.Kind == sqlite.ConversationKindGroup {
-			if len(effectivePeerIDs) == 0 || !peerIDsOverlap(expected.PeerIdentityIDs, effectivePeerIDs) {
+			if len(effectivePeerIDs) == 0 || !peerIDsOverlap(wantPeerIDs, effectivePeerIDs) {
 				return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 			}
-		} else if !exactPeerIDsMatch(expected.PeerIdentityIDs, effectivePeerIDs) {
+		} else if !exactPeerIDsMatch(wantPeerIDs, effectivePeerIDs) {
 			return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
 		}
 	}
