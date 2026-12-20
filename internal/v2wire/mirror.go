@@ -1690,12 +1690,19 @@ func replyRemoteID(accountID string, target *db.Message) (string, error) {
 			break
 		}
 		if strings.HasPrefix(legacyID, "signal:") {
-			timestamp := strings.TrimPrefix(legacyID, "signal:")
-			if parsed, err := strconv.ParseInt(timestamp, 10, 64); err == nil && parsed > 0 {
+			rest := strings.TrimPrefix(legacyID, "signal:")
+			if parsed, err := strconv.ParseInt(rest, 10, 64); err == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == rest {
 				// Return the prefixed legacy ID so MirrorReplyTarget preserves
 				// existing legacy-reply copies and falls back to legacy quote
 				// lookup when no sender-bearing bare-ID v2 copy can be reused.
 				return legacyID, nil
+			}
+			if target.IsFromMe && strings.TrimSpace(target.SourceID) == rest {
+				if rawTS, suffix, ok := strings.Cut(rest, ":"); ok && v2keys.IsSignalIncomingSourceID(suffix) {
+					if parsed, err := strconv.ParseInt(rawTS, 10, 64); err == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == rawTS {
+						return legacyID, nil
+					}
+				}
 			}
 		}
 	}

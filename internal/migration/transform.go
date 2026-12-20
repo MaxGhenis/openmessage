@@ -1164,19 +1164,15 @@ func signalOutgoingCollisionTimestamp(m legacyMessage) (tsStr string, isComposit
 	if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 		return "", false, false
 	}
-	sourceID := strings.TrimSpace(m.SourceID)
-	if rawTS, suffix, cutOK := strings.Cut(sourceID, ":"); cutOK && isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
+	remoteID := strings.TrimSpace(deriveRemoteMessageID(m))
+	if rawTS, suffix, cutOK := strings.Cut(remoteID, ":"); cutOK && isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
 		return rawTS, true, true
 	}
-	if suffix, cutOK := strings.CutPrefix(sourceID, "local:"); cutOK && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
+	if suffix, cutOK := strings.CutPrefix(remoteID, "local:"); cutOK && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
 		return strconv.FormatInt(m.TimestampMS, 10), false, true
 	}
-	numericTS := strings.TrimPrefix(strings.TrimSpace(m.ID), "signal:")
-	if sourceID != "" && !strings.Contains(sourceID, ":") {
-		numericTS = sourceID
-	}
-	if isPositiveDecimalTimestamp(numericTS) {
-		return numericTS, false, true
+	if isPositiveDecimalTimestamp(remoteID) {
+		return remoteID, false, true
 	}
 	return "", false, false
 }
@@ -1185,11 +1181,13 @@ func signalOutgoingCollisionTimestamp(m legacyMessage) (tsStr string, isComposit
 // sharing a timestamp. Every colliding row preserves its explicit sender
 // identity (preventing cross-account alias overwrites during ingest), while
 // displaced senders are marked non-self based on authoritative composite
-// fallbacks or account activity recency (failing closed on ambiguous ties).
+// fallbacks or account activity recency using authoritative send timestamps
+// (failing closed on ambiguous ties).
 func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
 	maxTSBySender := map[string]int64{}
 	sendersByTS := map[string]map[string]struct{}{}
 	fallbackSendersByTS := map[string]map[string]struct{}{}
+	establishedFallbackOwners := map[string]struct{}{}
 	msgIDsByTS := map[string][]string{}
 
 	for _, m := range messages {
@@ -1200,10 +1198,16 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		if sender == "" {
 			continue
 		}
-		if m.TimestampMS > maxTSBySender[sender] {
-			maxTSBySender[sender] = m.TimestampMS
-		}
 		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
+		activityTS := m.TimestampMS
+		if ok {
+			if parsedTS, err := strconv.ParseInt(tsStr, 10, 64); err == nil && parsedTS > 0 {
+				activityTS = parsedTS
+			}
+		}
+		if activityTS > maxTSBySender[sender] {
+			maxTSBySender[sender] = activityTS
+		}
 		if !ok {
 			continue
 		}
@@ -1217,6 +1221,7 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 				fallbackSendersByTS[tsStr] = map[string]struct{}{}
 			}
 			fallbackSendersByTS[tsStr][sender] = struct{}{}
+			establishedFallbackOwners[sender] = struct{}{}
 		}
 	}
 
@@ -1237,9 +1242,29 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 			}
 			continue
 		}
-		// No composite fallback at this timestamp (e.g. numeric vs Desktop local):
-		// infer the active account from highest outgoing activity timestamp across
-		// the store, independent of which ID format arrived first; fail closed on ties.
+		// Prefer a sender already established as a composite fallback owner
+		// elsewhere in the store before falling back to recency comparison.
+		var establishedHere []string
+		for sender := range senders {
+			if _, ok := establishedFallbackOwners[sender]; ok {
+				establishedHere = append(establishedHere, sender)
+			}
+		}
+		if len(establishedHere) > 0 && len(establishedHere) < len(senders) {
+			establishedSet := map[string]struct{}{}
+			for _, s := range establishedHere {
+				establishedSet[s] = struct{}{}
+			}
+			for sender := range senders {
+				if _, ok := establishedSet[sender]; !ok {
+					displacedSenders[sender] = struct{}{}
+				}
+			}
+			continue
+		}
+		// No composite fallback owner distinguishes these senders: infer the
+		// active account from highest authoritative outgoing send timestamp
+		// across the store, failing closed on ties.
 		var bestTS int64 = -1
 		var winners []string
 		for sender := range senders {

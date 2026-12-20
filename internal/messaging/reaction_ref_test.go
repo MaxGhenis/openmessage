@@ -423,4 +423,37 @@ func TestReactionTargetRefMarksDisplacedPreviousAccountOutgoingNonSelf(t *testin
 	if reqs[0].Target.Outgoing || reqs[0].Target.AuthorID != "+15559990000" {
 		t.Fatalf("displaced reaction target = %+v, want Outgoing=false AuthorID=+15559990000", reqs[0].Target)
 	}
+
+	// Resolving a reply to a displaced numeric outgoing message whose
+	// OccurredAtMS drifted must use the authoritative numeric send timestamp.
+	driftedDisplaced := mustProjectDispatchMessage(t, store, clock, sqlite.Message{
+		MessageID:        "message-displaced-drifted",
+		ConversationID:   "conversation-1",
+		AccountID:        "account-1",
+		RemoteMessageID:  "1700000003000",
+		SenderIdentityID: &oldIdentityID,
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             "drifted displaced numeric",
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     1_700_000_004_500,
+	})
+	replyRemote := driftedDisplaced.RemoteMessageID
+	replyMsg := sqlite.Message{
+		MessageID:       "message-reply-to-drifted",
+		ConversationID:  "conversation-1",
+		AccountID:       "account-1",
+		RemoteMessageID: "1700000009000",
+		Direction:       sqlite.MessageDirectionOutgoing,
+		Body:            "replying",
+		ReplyToRemoteID: &replyRemote,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    1_700_000_009_000,
+	}
+	ref, err := ResolveReplyRef(context.Background(), store, replyMsg)
+	if err != nil || ref == nil {
+		t.Fatalf("ResolveReplyRef(drifted displaced) = %+v, %v", ref, err)
+	}
+	if ref.Outgoing || ref.AuthorID != "+15559990000" || ref.SentAt.UnixMilli() != 1_700_000_003_000 {
+		t.Fatalf("ResolveReplyRef(drifted displaced) = %+v, want Outgoing=false AuthorID=+15559990000 SentAt=1700000003000", ref)
+	}
 }

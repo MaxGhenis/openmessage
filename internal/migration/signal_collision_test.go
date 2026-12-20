@@ -99,7 +99,7 @@ func TestMigratedSignalCrossAccountCollisionPreservesDisplacedSenderOwnership(t 
 			Status:         "sent",
 			IsFromMe:       true,
 			SourcePlatform: "signal",
-			SourceID:       "local:" + v2keys.SignalIncomingSourceID(thread, "me", ts+5000),
+			SourceID:       "", // empty SourceID: deriveRemoteMessageID must still detect local:<hash>
 		},
 	} {
 		mustNoError(t, legacy.UpsertMessage(&msg))
@@ -153,6 +153,16 @@ func TestMigratedSignalCrossAccountCollisionPreservesDisplacedSenderOwnership(t 
 	if !fallbackIdentity.IsSelf || fallbackIdentity.CanonicalValue != me {
 		t.Fatalf("current account fallback identity = %+v, want IsSelf=true CanonicalValue=%q", fallbackIdentity, me)
 	}
+	// Empty-SourceID Desktop local row competing with oldMe's numeric row at ts+5000
+	// must also preserve its explicit self sender identity.
+	var emptySourceLocalSender sql.NullString
+	mustNoError(t, target.QueryRow(
+		`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
+		"local:"+v2keys.SignalIncomingSourceID(thread, "me", ts+5000),
+	).Scan(&emptySourceLocalSender))
+	if !emptySourceLocalSender.Valid || emptySourceLocalSender.String == "" {
+		t.Fatalf("empty-SourceID local row sender_identity_id = %+v, want explicit self identity", emptySourceLocalSender)
+	}
 }
 
 // When a legacy Signal store holds competing numeric and Desktop local:<hash>
@@ -191,6 +201,12 @@ func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testi
 				Participants:   `[{"name":"Taylor","number":"` + taylor + `"}]`,
 			}))
 			localHash := v2keys.SignalIncomingSourceID(thread, "me", ts)
+			// Give numeric row drifted confirmation TimestampMS when oldMe owns it
+			// to verify recency uses authoritative send timestamp rather than drift.
+			numericTS := ts
+			if tc.numericOwner == oldMe {
+				numericTS = ts + 999_999
+			}
 			for _, msg := range []legacydb.Message{
 				{
 					MessageID:      "signal:1700000005000",
@@ -198,7 +214,7 @@ func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testi
 					SenderName:     "Numeric",
 					SenderNumber:   tc.numericOwner,
 					Body:           "numeric outgoing",
-					TimestampMS:    ts,
+					TimestampMS:    numericTS,
 					Status:         "sent",
 					IsFromMe:       true,
 					SourcePlatform: "signal",

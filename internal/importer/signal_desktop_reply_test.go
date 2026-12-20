@@ -220,10 +220,12 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			foundReply := false
 			for _, message := range messages {
 				if message.Body != "reply" {
 					continue
 				}
+				foundReply = true
 				wantReplyTo := ""
 				if tc.includeNewOutgoing {
 					wantReplyTo = wantFallbackID
@@ -232,6 +234,9 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 					t.Fatalf("reply linked to %q, want %q", message.ReplyToID, wantReplyTo)
 				}
 				break
+			}
+			if !foundReply {
+				t.Fatal("the reply isn't stored")
 			}
 
 			if tc.includeNewOutgoing {

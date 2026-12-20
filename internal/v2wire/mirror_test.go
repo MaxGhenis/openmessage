@@ -613,3 +613,51 @@ func TestMirrorReplyTargetGoogleUnquotableWhitespaceSourceID(t *testing.T) {
 		t.Fatalf("MirrorReplyTarget(colliding source id 101) = (%q, %v), want ErrReplyTargetUnavailable (must not select v2-row-303)", got, err)
 	}
 }
+
+func TestMirrorReplyTargetAcceptsSignalOutgoingCollisionFallback(t *testing.T) {
+	legacy, v2 := openMirrorStores(t)
+	convID := "signal:+15551234567"
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: 1_700_000_000_000, Participants: `[{"name":"Taylor","number":"+15551234567"}]`,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	fallbackHash := "0123456789abcdef0123456789abcdef01234567"
+	fallbackSource := "1700000000000:" + fallbackHash
+	fallbackID := "signal:" + fallbackSource
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      fallbackID,
+		ConversationID: convID,
+		SenderNumber:   "+15551230000",
+		Body:           "current account fallback",
+		TimestampMS:    1_700_000_000_000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fallbackSource,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(fallback): %v", err)
+	}
+	mirroredID, err := MirrorReplyTarget(legacy, v2, fallbackID)
+	if err != nil || mirroredID == "" {
+		t.Fatalf("MirrorReplyTarget(%q) = (%q, %v), want non-empty mirrored id", fallbackID, mirroredID, err)
+	}
+	// Mismatched incoming/received row must still be rejected.
+	badID := "signal:1700000000001:" + fallbackHash
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      badID,
+		ConversationID: convID,
+		Body:           "non-outgoing mismatch",
+		TimestampMS:    1_700_000_000_001,
+		Status:         "received",
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+		SourceID:       "received:" + fallbackHash,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(bad): %v", err)
+	}
+	if _, err := MirrorReplyTarget(legacy, v2, badID); !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("MirrorReplyTarget(non-outgoing mismatch) = %v, want ErrReplyTargetUnavailable", err)
+	}
+}
