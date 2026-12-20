@@ -818,14 +818,25 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 	}
 	var exBody, exReactions, exEditTimes string
 	var exReactionServerTS int64
+	var exMentionsMe bool
 	exErr := tx.QueryRow(
-		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts, mentions_me FROM messages WHERE message_id = ?`,
 		copyMsg.MessageID,
-	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS)
+	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS, &exMentionsMe)
 	if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
 		return exErr
 	}
 	existedInTx := exErr == nil
+	var exDesktopEdited bool
+	var exDesktopEditTS int64
+	if existedInTx {
+		deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, copyMsg.MessageID).Scan(&exDesktopEditTS)
+		if deErr == nil {
+			exDesktopEdited = true
+		} else if !errors.Is(deErr, sql.ErrNoRows) {
+			return deErr
+		}
+	}
 	if strings.TrimSpace(placeholderID) == "" {
 		discoveredPH, dErr := findMatchingMissingEditPlaceholderTx(tx, &copyMsg, copyMsg.SenderNumber, allowedAliases, false)
 		if dErr != nil {
@@ -833,23 +844,22 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 		}
 		placeholderID = discoveredPH
 	}
-	phMerged, _, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, copyReplyTo, exEditTimes, 0)
+	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, copyReplyTo, exEditTimes, exDesktopEditTS)
 	if err != nil {
 		return err
 	}
-	// Protect existing Desktop-edited body text inside the transaction for both
-	// incoming and outgoing Signal replays, as well as older unmarked outgoing
+	// Protect existing Desktop-edited body text (and MentionsMe) inside the
+	// transaction for both incoming and outgoing Signal replays when no newer
+	// placeholder edit superseded it, as well as older unmarked outgoing
 	// numeric/composite rows carrying non-placeholder text.
-	if existedInTx && !phMerged && !copyMsg.Edited &&
+	if existedInTx && !phApplied && !copyMsg.Edited &&
 		strings.TrimSpace(exBody) != "" && !isSignalPlaceholderBody(exBody) {
-		var desktopEditedMark int
-		deErr := tx.QueryRow(`SELECT 1 FROM signal_desktop_edited WHERE message_id = ?`, copyMsg.MessageID).Scan(&desktopEditedMark)
-		if deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
-			return deErr
-		}
 		_, hasAuthTS := signalAuthoritativeSendTSFromID(copyMsg.MessageID)
-		if deErr == nil || (preserveExistingBody && hasAuthTS) {
+		if exDesktopEdited || (preserveExistingBody && hasAuthTS) {
 			copyMsg.Body = exBody
+			if exDesktopEdited {
+				copyMsg.MentionsMe = exMentionsMe
+			}
 		}
 	}
 	if !existedInTx && phMerged && strings.TrimSpace(copyMsg.Reactions) == "" && phReactions != "" {
@@ -1343,12 +1353,12 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 		return err
 	} else if requireExisting {
 		// Revalidate that the existing target was not concurrently reclassified
-		// as received-only or reassigned to another conversation/direction/sender.
+		// as received-only or reassigned to another conversation/direction/sender
+		// (including empty-to-identified sender transitions).
 		if strings.HasPrefix(strings.TrimSpace(exSourceID), "received:") ||
 			exConv != m.ConversationID ||
 			exIsFromMe != m.IsFromMe ||
-			(strings.TrimSpace(exSender) != "" && strings.TrimSpace(m.SenderNumber) != "" &&
-				!strings.EqualFold(strings.TrimSpace(exSender), strings.TrimSpace(m.SenderNumber))) {
+			!strings.EqualFold(strings.TrimSpace(exSender), strings.TrimSpace(m.SenderNumber)) {
 			return ErrMessageNotFound
 		}
 	}
@@ -1525,10 +1535,11 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	}
 	defer tx.Rollback()
 
-	// Reject stale replayed adds (both nearby and exact-target transitions)
-	// against an existing or retired redirect so an older add cannot reactivate
-	// removed=0, re-plant a removed reaction, or overwrite a newer reaction.
-	if targetTS != 0 && (recordNearby || clearRedirect) {
+	// Reject stale replayed events (nearby adds, exact-target transitions, and
+	// out-of-order removals) against an existing or retired per-actor record so
+	// an older event cannot reactivate removed=0, re-plant a removed reaction,
+	// or overwrite a newer reaction.
+	if targetTS != 0 {
 		var prevRemoved int
 		var prevLastTS int64
 		rErr := tx.QueryRow(`
@@ -1540,10 +1551,14 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 			return false, rErr
 		}
 		if rErr == nil {
-			if prevRemoved != 0 && (serverTS <= 0 || (prevLastTS > 0 && serverTS <= prevLastTS)) {
-				return false, nil
-			}
-			if prevRemoved == 0 && prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
+			if recordNearby || clearRedirect {
+				if prevRemoved != 0 && (serverTS <= 0 || (prevLastTS > 0 && serverTS <= prevLastTS)) {
+					return false, nil
+				}
+				if prevRemoved == 0 && prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
+					return false, nil
+				}
+			} else if prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
 				return false, nil
 			}
 		}
@@ -1635,6 +1650,22 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 				); err != nil {
 					return false, err
 				}
+			}
+		} else if serverTS > 0 {
+			// Direct removal with no prior redirect: persist a per-actor
+			// removal tombstone so a delayed older add cannot resurrect it.
+			if _, err := tx.Exec(`
+				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts)
+				VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+				ON CONFLICT(conversation_id, target_timestamp, target_author, actor_id)
+				DO UPDATE SET
+					message_id = excluded.message_id,
+					emoji = excluded.emoji,
+					removed = 1,
+					last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)`,
+				redirectConv, targetTS, targetAuthor, actorID, messageID, strings.TrimSpace(emoji), serverTS,
+			); err != nil {
+				return false, err
 			}
 		}
 	}

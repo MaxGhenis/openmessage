@@ -1371,6 +1371,51 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if dup, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, dupRevPhone); err == nil {
 		t.Fatalf("reverse alias replay duplicated ACI composite into %q: %+v", dupRevPhone, dup)
 	}
+
+	// A senderless incoming numeric row at T must NEVER be overwritten by an
+	// outgoing sync replay at T (must route to composite fallback) and must
+	// never capture a reaction targeting the outgoing message at T.
+	const incomingNumTS = int64(1_700_000_019_000)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "migrated-senderless-incoming-19000",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: "1700000019000",
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "senderless incoming numeric row",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    incomingNumTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(senderless incoming 19000): %v", err)
+	}
+	inNumReplay := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000019000,"syncMessage":{"sentMessage":{"timestamp":1700000019000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"outgoing at incoming numeric ts"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, inNumReplay, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(inNumReplay): %v", err)
+	}
+	wantInNumFB := "1700000019000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15551230000", incomingNumTS)
+	waitSignalCondition(t, "Signal outgoing replay routes to fallback instead of overwriting senderless incoming numeric row", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantInNumFB)
+		return err == nil && msg.Body == "outgoing at incoming numeric ts"
+	})
+	if keptIn, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000019000"); err != nil || keptIn.Direction != sqlite.MessageDirectionIncoming || keptIn.Body != "senderless incoming numeric row" {
+		t.Fatalf("senderless incoming numeric row was overwritten by outgoing replay: %+v, %v", keptIn, err)
+	}
+	beforeInNumRx := harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied
+	inNumReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000019500,"dataMessage":{"timestamp":1700000019500,"reaction":{"emoji":"⭐","target":{"timestamp":1700000019000,"authorNumber":"+15551230000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, inNumReact)); err != nil {
+		t.Fatalf("AppendIngress(inNumReact): %v", err)
+	}
+	waitSignalCondition(t, "Signal reaction targets outgoing fallback rather than senderless incoming numeric row", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforeInNumRx+1
+	})
+	fbRow, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantInNumFB)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(wantInNumFB): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, fbRow.MessageID, "⭐", "+16505550100", false)
+	assertNoActiveReactions(t, harness.reactions, "migrated-senderless-incoming-19000")
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

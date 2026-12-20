@@ -529,7 +529,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		desktopEditTS := row.DesktopEditTS
 		var upsertRes db.SignalDesktopUpsertResult
 		if existing == nil {
-			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivorWithEdited(msg, desktopEditTS > 0)
+			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivorWithEdited(msg, desktopEditTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue

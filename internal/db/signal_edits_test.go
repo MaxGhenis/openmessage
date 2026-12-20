@@ -1019,6 +1019,83 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if gotExact300, err := store.GetMessageByID("signal:exact-guard-target"); err != nil || gotExact300 == nil || gotExact300.Reactions != `[{"emoji":"🔥","count":1}]` {
 		t.Fatalf("stale replay overwrote exact replacement reaction: %+v, %v", gotExact300, err)
 	}
+
+	// Direct removal received before its add (serverTS 300 -> delayed add at 100)
+	// must persist a per-actor tombstone so the delayed add cannot resurrect it.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:rm-before-add-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "rm before add", TimestampMS: 19_500, SourcePlatform: "signal", SourceID: "rm-before-add-target",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-before-add-target", 300, "signal:+1", 19_500, "+1", "+4", "👍", false, false,
+		func(string) (string, bool, error) { return "", false, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-before-add-target", 100, "signal:+1", 19_500, "+1", "+4", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
+	); err != nil || changed {
+		t.Fatalf("delayed add at 100 after removal at 300 = (%v, %v), want (false, nil)", changed, err)
+	}
+	if gotRmFirst, err := store.GetMessageByID("signal:rm-before-add-target"); err != nil || gotRmFirst == nil || gotRmFirst.Reactions != "" {
+		t.Fatalf("delayed add resurrected reaction after prior removal: %+v, %v", gotRmFirst, err)
+	}
+
+	// Live placeholder completion must compare against signal_desktop_edited.edit_ts
+	// and preserve Desktop's newer body and MentionsMe=false when the placeholder
+	// is older.
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:20000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "newer desktop edit 20500", TimestampMS: 20_000, MentionsMe: false,
+		Status: "received", SourcePlatform: "signal", SourceID: "20000",
+	}, "+1", nil, true, "", "", "", "", "", 0, 20_500); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:missing-edit:older-live-ph-20000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "older live placeholder 20100", TimestampMS: 20_000, Edited: true, MentionsMe: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:older-live-ph-20000",
+	}, 20_100, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:20000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "unedited original 20000", TimestampMS: 20_000, MentionsMe: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "20000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotLiveDesk, err := store.GetMessageByID("signal:20000"); err != nil || gotLiveDesk == nil ||
+		gotLiveDesk.Body != "newer desktop edit 20500" || gotLiveDesk.Edited || gotLiveDesk.MentionsMe {
+		t.Fatalf("live placeholder completion overwrote newer Desktop edit: %+v, %v", gotLiveDesk, err)
+	}
+	if goneOldPH, _ := store.GetMessageByID("signal:missing-edit:older-live-ph-20000"); goneOldPH != nil {
+		t.Fatalf("older placeholder not cleaned up after live completion: %+v", goneOldPH)
+	}
+
+	// UpdateExistingSignalEdit must reject empty-to-identified sender transitions
+	// so a stale edit selected from a senderless row cannot overwrite a row
+	// concurrently assigned to a different account.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:21000", ConversationID: "signal:+1", SenderNumber: "+15559990000",
+		Body: "assigned to other account", TimestampMS: 21_000, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "21000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateExistingSignalEdit(&Message{
+		MessageID: "signal:21000", ConversationID: "signal:+1", SenderNumber: "",
+		Body: "stale edit from senderless snapshot", TimestampMS: 21_000, IsFromMe: true, Edited: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "21000",
+	}, 21_500, true); !errors.Is(err, ErrMessageNotFound) {
+		t.Fatalf("UpdateExistingSignalEdit(senderless -> identified) = %v, want ErrMessageNotFound", err)
+	}
+	if got21k, err := store.GetMessageByID("signal:21000"); err != nil || got21k == nil || got21k.Body != "assigned to other account" {
+		t.Fatalf("UpdateExistingSignalEdit mutated row after sender assignment: %+v, %v", got21k, err)
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup
@@ -1068,7 +1145,7 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 		MessageID: "signal:2000", ConversationID: "signal:+1", SenderNumber: "+15550001111",
 		Body: "much longer unedited original", TimestampMS: 2_000, IsFromMe: true, Status: "sent",
 		SourcePlatform: "signal", SourceID: "2000",
-	}, false); err != nil || surv != "signal:local:desktop-short" {
+	}, 0); err != nil || surv != "signal:local:desktop-short" {
 		t.Fatalf("SignalDuplicateSurvivorWithEdited = (%q, %v), want signal:local:desktop-short", surv, err)
 	}
 	if err := store.UpsertMessage(&Message{
@@ -1117,5 +1194,84 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	}
 	if gotAfterRm, err := store.GetMessageByID("signal:local:desktop-short"); err != nil || gotAfterRm == nil || gotAfterRm.Reactions != "" {
 		t.Fatalf("migrated reaction was not removed via transferred redirect: %+v, %v", gotAfterRm, err)
+	}
+
+	// Immutable dedupe mapping + latest-edit-ts precedence + scheduled_messages redirect:
+	// (a) Survivor with reactions (serverTS=100) vs loser with newer empty removal
+	//     (serverTS=200) must keep original survivor and redirect both messages
+	//     and scheduled_messages replies to it without flipping survivor mid-tx.
+	// (b) Within the same live-edit tier, a newer shorter edit (3500) must beat
+	//     an older longer edit (3100) and retain both edit timestamps.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:3000", ConversationID: "signal:+1", SenderNumber: "+15550001111",
+		Body: "keep-by-rx", TimestampMS: 3_000, IsFromMe: true, Status: "sent",
+		Reactions: `[{"emoji":"👍","count":1}]`, SourcePlatform: "signal", SourceID: "3000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 100 WHERE message_id = 'signal:3000'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000", ConversationID: "signal:+1", SenderNumber: "+15550001111",
+		Body: "loser-longer-body-with-newer-removal", TimestampMS: 3_000, IsFromMe: true, Status: "sent",
+		Reactions: "", SourcePlatform: "signal", SourceID: "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 200 WHERE message_id = 'signal:aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:reply-to-loser-3000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "reply to loser", TimestampMS: 3_100, ReplyToID: "signal:aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000",
+		SourcePlatform: "signal", SourceID: "reply-to-loser-3000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO scheduled_messages (id, conversation_id, body, reply_to_id, send_at, status) VALUES ('sched-dedupe-1', 'signal:+1', 'scheduled reply', 'signal:aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000', 999999, 'pending')`); err != nil {
+		t.Fatal(err)
+	}
+	// Live-edit timestamp precedence (newer shorter 4500 beats older longer 4100).
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:bbbb0000bbbb0000bbbb0000bbbb0000bbbb0000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "much longer older live edit", TimestampMS: 4_000, Edited: true,
+		SourcePlatform: "signal", SourceID: "bbbb0000bbbb0000bbbb0000bbbb0000bbbb0000",
+	}, 4_100, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:cccc0000cccc0000cccc0000cccc0000cccc0000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "new", TimestampMS: 4_000, Edited: true,
+		SourcePlatform: "signal", SourceID: "cccc0000cccc0000cccc0000cccc0000cccc0000",
+	}, 4_500, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if got3k, err := store.GetMessageByID("signal:3000"); err != nil || got3k == nil || got3k.Reactions != "" {
+		t.Fatalf("immutable survivor signal:3000 = %+v, %v; want kept with newer empty reactions", got3k, err)
+	}
+	if goneLoser3k, _ := store.GetMessageByID("signal:aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"); goneLoser3k != nil {
+		t.Fatalf("loser row survived dedupe: %+v", goneLoser3k)
+	}
+	if gotRep3k, err := store.GetMessageByID("signal:reply-to-loser-3000"); err != nil || gotRep3k == nil || gotRep3k.ReplyToID != "signal:3000" {
+		t.Fatalf("reply to loser after dedupe = %+v, %v; want ReplyToID=signal:3000", gotRep3k, err)
+	}
+	var schedReplyTo string
+	if err := store.db.QueryRow(`SELECT reply_to_id FROM scheduled_messages WHERE id = 'sched-dedupe-1'`).Scan(&schedReplyTo); err != nil || schedReplyTo != "signal:3000" {
+		t.Fatalf("scheduled_messages.reply_to_id after dedupe = (%q, %v), want signal:3000", schedReplyTo, err)
+	}
+	if gotNewerEdit, err := store.GetMessageByID("signal:cccc0000cccc0000cccc0000cccc0000cccc0000"); err != nil || gotNewerEdit == nil || gotNewerEdit.Body != "new" {
+		t.Fatalf("newer shorter live edit lost dedupe: %+v, %v", gotNewerEdit, err)
+	}
+	if byOlderEdit, err := store.SignalMessagesEditedAt("signal:+1", 4_100); err != nil || len(byOlderEdit) != 1 || byOlderEdit[0].MessageID != "signal:cccc0000cccc0000cccc0000cccc0000cccc0000" {
+		t.Fatalf("older live edit timestamp not unioned onto newer survivor: %+v, %v", byOlderEdit, err)
 	}
 }

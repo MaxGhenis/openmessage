@@ -720,7 +720,7 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mmSrc := "1700000095000:" + v2keys.SignalIncomingSourceID(thread, me, mmTS)
 	mmACISrc := "1700000096000:" + v2keys.SignalIncomingSourceID(thread, unrelatedACI, mmTS+1000)
 	for _, msg := range []legacydb.Message{
-		{MessageID: "signal:1700000095000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "real me", TimestampMS: mmTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000095000"},
+		{MessageID: "signal:1700000095000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "real me", TimestampMS: mmTS, Status: "sent", IsFromMe: true, Reactions: `[{"emoji":"👍","count":2,"actors":["` + me + `","` + oldMe + `"]}]`, SourcePlatform: "signal", SourceID: "1700000095000"},
 		{MessageID: "signal:" + mmSrc, ConversationID: thread, SenderName: "Old", SenderNumber: oldMe, Body: "mismatched author fallback", TimestampMS: mmTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: mmSrc},
 		{MessageID: "signal:1700000094000", ConversationID: thread, SenderName: "Other", SenderNumber: unrelatedACI, Body: "unrelated aci send", TimestampMS: mmTS - 1000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000094000"},
 		{MessageID: "signal:" + mmACISrc, ConversationID: thread, SenderName: "Old", SenderNumber: oldMe, Body: "mismatched aci fallback", TimestampMS: mmTS + 1000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: mmACISrc},
@@ -762,6 +762,13 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mustNoError(t, target6.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, oldMe).Scan(&oldMeIsSelf))
 	if meIsSelf != 1 || oldMeIsSelf != 0 {
 		t.Fatalf("mismatched composite distorted ownership: me is_self=%d, oldMe is_self=%d; want (1, 0)", meIsSelf, oldMeIsSelf)
+	}
+	// Displaced account oldMe must NOT collapse onto SelfReactorKey alongside me.
+	var selfRxCount, nonSelfRxCount int
+	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM reactions WHERE reactor_is_self = 1`).Scan(&selfRxCount))
+	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM reactions WHERE reactor_is_self = 0`).Scan(&nonSelfRxCount))
+	if selfRxCount != 1 || nonSelfRxCount != 1 {
+		t.Fatalf("reactions from current me and displaced oldMe = (self=%d, non_self=%d), want (1, 1)", selfRxCount, nonSelfRxCount)
 	}
 	var ambiguousAliasCount int
 	mustNoError(t, target6.QueryRow(`SELECT COUNT(*) FROM identities WHERE metadata_json LIKE '%signal_aliases%'`).Scan(&ambiguousAliasCount))

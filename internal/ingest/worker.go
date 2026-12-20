@@ -1903,7 +1903,10 @@ func (w *Worker) resolveReactionTarget(
 				conversation.ConversationID,
 				expectedFallbackID,
 			); ferr == nil {
-				if requireKnownOwner && (fallback.Direction != sqlite.MessageDirectionOutgoing || (!targetAuthorIsSelf && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == ""))) {
+				if fallback.Direction != sqlite.MessageDirectionOutgoing {
+					continue
+				}
+				if requireKnownOwner && !targetAuthorIsSelf && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
 					continue
 				}
 				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
@@ -1925,7 +1928,8 @@ func (w *Worker) resolveReactionTarget(
 			tsStr,
 		)
 		if err == nil {
-			allowRow := !requireKnownOwner || (target.Direction == sqlite.MessageDirectionOutgoing && (targetAuthorIsSelf || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "")))
+			allowRow := target.Direction == sqlite.MessageDirectionOutgoing &&
+				(!requireKnownOwner || targetAuthorIsSelf || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
 			if allowRow {
 				owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
 				if derr != nil {
@@ -1947,12 +1951,11 @@ func (w *Worker) resolveReactionTarget(
 			alias,
 		)
 		if err == nil {
-			// When the numeric row at this timestamp had an ownership
-			// conflict, or when falling back from an ACI target author that
-			// is not known to be a self identity, require positive sender
-			// ownership before selecting a local alias (never adopt a
-			// senderless row).
-			if requireKnownOwner && target.Direction != sqlite.MessageDirectionOutgoing {
+			// Require outgoing direction on all outgoing candidates, and when
+			// the numeric row at this timestamp had an ownership/direction
+			// conflict (or when falling back from a non-self ACI target author),
+			// require positive sender ownership before selecting a local alias.
+			if target.Direction != sqlite.MessageDirectionOutgoing {
 				return sqlite.Message{}, false, nil
 			}
 			if (displacedNumeric || (requireKnownOwner && !targetAuthorIsSelf)) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
@@ -2514,12 +2517,14 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 	displacedNumeric := false
 	if existing, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); getErr == nil {
-		owned, derr := w.signalRowOwnedBySender(existing.SenderIdentityID, sender)
-		if derr != nil {
-			return "", nil, derr
-		}
-		if owned {
-			return remoteMessageID, &existing, nil
+		if existing.Direction == sqlite.MessageDirectionOutgoing {
+			owned, derr := w.signalRowOwnedBySender(existing.SenderIdentityID, sender)
+			if derr != nil {
+				return "", nil, derr
+			}
+			if owned {
+				return remoteMessageID, &existing, nil
+			}
 		}
 		displacedNumeric = true
 	} else if !errors.Is(getErr, sqlite.ErrNotFound) {
@@ -2527,11 +2532,12 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
 	if aliased, aerr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); aerr == nil {
-		// When the numeric row at this timestamp had an ownership conflict,
-		// require positive sender ownership before reusing a local alias so
-		// a senderless Desktop row is never overwritten.
+		// Require outgoing direction on all outgoing candidates, and when the
+		// numeric row at this timestamp had an ownership/direction conflict,
+		// require positive sender ownership before reusing a local alias so a
+		// senderless Desktop row is never overwritten.
 		hasPositiveSender := aliased.SenderIdentityID != nil && strings.TrimSpace(*aliased.SenderIdentityID) != ""
-		if !displacedNumeric || hasPositiveSender {
+		if aliased.Direction == sqlite.MessageDirectionOutgoing && (!displacedNumeric || hasPositiveSender) {
 			owned, derr := w.signalRowOwnedBySender(aliased.SenderIdentityID, sender)
 			if derr != nil {
 				return "", nil, derr

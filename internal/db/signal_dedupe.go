@@ -27,10 +27,16 @@ const signalDuplicateEligible = `source_platform = 'signal'
 // Desktop copy while a shorter Desktop edit still beats an unedited original.
 const signalDuplicateEditRankExpr = `CASE WHEN edited != 0 THEN 2 WHEN EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id) THEN 1 ELSE 0 END`
 
+// signalDuplicateMaxEditTSExpr extracts the latest known edit timestamp for a
+// row from either messages.signal_edit_times (stored latest-first, comma-wrapped)
+// or signal_desktop_edited.edit_ts so newer shorter edits beat older longer edits
+// within the same edit tier.
+const signalDuplicateMaxEditTSExpr = `MAX(CASE WHEN signal_edit_times LIKE ',%,%' THEN CAST(substr(signal_edit_times, 2, instr(substr(signal_edit_times, 2), ',') - 1) AS INTEGER) ELSE 0 END, COALESCE((SELECT d.edit_ts FROM signal_desktop_edited d WHERE d.message_id = messages.message_id), 0))`
+
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: live-edited rows first, then Desktop-edited rows,
-// then most reactions, then longest body, then lowest message_id. kept_id is
-// the best one's message_id.
+// then latest edit timestamp, then most reactions, then longest body, then
+// lowest message_id. kept_id is the best one's message_id.
 const signalDuplicateRanks = `
 	SELECT
 		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id, reply_to_id,
@@ -42,7 +48,7 @@ const signalDuplicateRanks = `
 	WHERE ` + signalDuplicateEligible + `
 	WINDOW ranked AS (
 		PARTITION BY conversation_id, sender_number, timestamp_ms
-		ORDER BY ` + signalDuplicateEditRankExpr + ` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		ORDER BY ` + signalDuplicateEditRankExpr + ` DESC, ` + signalDuplicateMaxEditTSExpr + ` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 	)`
 
 func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int64) bool {
@@ -79,7 +85,6 @@ func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int
 // Desktop importer skips any message this would delete (see
 // SignalDuplicateWouldBeDropped).
 func (s *Store) dedupeSignalMessages() error {
-	const duplicates = `message_id IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)`
 	// Reads idx_messages_signal_identity in group order; ranking the rows, as
 	// the delete below does, would sort every Signal message on every open.
 	var found bool
@@ -100,31 +105,32 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	defer tx.Rollback()
+
+	// Materialize the ranked survivor/loser mapping once so subsequent reaction
+	// and edit-history merges cannot alter length(reactions) or edit timestamps
+	// and flip the survivor mid-transaction.
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS temp._signal_dedupe_ranks`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE TEMP TABLE _signal_dedupe_ranks AS ` + signalDuplicateRanks); err != nil {
+		return err
+	}
+	const duplicates = `message_id IN (SELECT message_id FROM _signal_dedupe_ranks WHERE rn > 1)`
+
 	if _, err := tx.Exec(`
 		WITH attachment AS (
-			SELECT *, MIN(rn) FROM (` + signalDuplicateRanks + `) WHERE media_id != ''
+			SELECT *, MIN(rn) FROM _signal_dedupe_ranks WHERE media_id != ''
 			GROUP BY conversation_id, sender_number, timestamp_ms
 		)
 		UPDATE messages SET media_id = attachment.media_id, mime_type = attachment.mime_type, decryption_key = attachment.decryption_key
 		FROM attachment
-		WHERE messages.source_platform = 'signal'
-			AND messages.timestamp_ms > 0
-			AND messages.message_id NOT LIKE 'signal:missing-edit:%'
-			AND trim(messages.source_id) NOT LIKE 'received:%'
-			AND (NOT (messages.message_id GLOB 'signal:[0-9]*' AND substr(messages.message_id, 8) NOT GLOB '*[^0-9]*')
-				OR messages.message_id = 'signal:' || messages.timestamp_ms)
-			AND NOT (messages.message_id GLOB 'signal:[0-9]*:*'
-				AND length(substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1)) > 0
-				AND substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
-			AND messages.media_id = ''
-			AND messages.conversation_id = attachment.conversation_id
-			AND messages.sender_number = attachment.sender_number
-			AND messages.timestamp_ms = attachment.timestamp_ms`); err != nil {
+		WHERE messages.message_id = attachment.kept_id
+			AND messages.media_id = ''`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`
 		UPDATE messages SET reply_to_id = copy.kept_id
-		FROM (` + signalDuplicateRanks + `) AS copy
+		FROM _signal_dedupe_ranks AS copy
 		WHERE copy.rn > 1
 			AND messages.conversation_id = copy.conversation_id
 			AND messages.message_id != copy.kept_id
@@ -146,9 +152,21 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	if _, err := tx.Exec(`
+		UPDATE scheduled_messages SET reply_to_id = copy.kept_id
+		FROM _signal_dedupe_ranks AS copy
+		WHERE copy.rn > 1
+			AND scheduled_messages.conversation_id = copy.conversation_id
+			AND scheduled_messages.reply_to_id = copy.message_id
+			AND copy.message_id NOT LIKE 'signal:missing-edit:%'
+			AND copy.kept_id NOT LIKE 'signal:missing-edit:%'
+			AND trim(copy.source_id) NOT LIKE 'received:%'
+			AND trim(copy.kept_source_id) NOT LIKE 'received:%'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
 		UPDATE messages SET reply_to_id = ''
 		WHERE source_platform = 'signal'
-			AND reply_to_id IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)`); err != nil {
+			AND reply_to_id IN (SELECT message_id FROM _signal_dedupe_ranks WHERE rn > 1)`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`
@@ -156,7 +174,7 @@ func (s *Store) dedupeSignalMessages() error {
 			SELECT
 				copy.kept_id,
 				MIN(copy.reply_to_id) AS reply_to_id
-			FROM (` + signalDuplicateRanks + `) AS copy
+			FROM _signal_dedupe_ranks AS copy
 			WHERE copy.rn > 1
 				AND copy.reply_to_id != ''
 				AND copy.reply_to_id != copy.kept_id
@@ -169,7 +187,7 @@ func (s *Store) dedupeSignalMessages() error {
 						AND target.conversation_id = copy.conversation_id
 						AND trim(target.source_id) NOT LIKE 'received:%'
 						AND target.message_id NOT LIKE 'signal:missing-edit:%'
-						AND target.message_id NOT IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)
+						AND target.message_id NOT IN (SELECT message_id FROM _signal_dedupe_ranks WHERE rn > 1)
 				)
 			GROUP BY copy.kept_id
 			HAVING COUNT(DISTINCT copy.reply_to_id) = 1
@@ -187,7 +205,7 @@ func (s *Store) dedupeSignalMessages() error {
 						AND cur.conversation_id = messages.conversation_id
 						AND trim(cur.source_id) NOT LIKE 'received:%'
 						AND cur.message_id NOT LIKE 'signal:missing-edit:%'
-						AND cur.message_id NOT IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)
+						AND cur.message_id NOT IN (SELECT message_id FROM _signal_dedupe_ranks WHERE rn > 1)
 				)
 			)`); err != nil {
 		return err
@@ -202,7 +220,7 @@ func (s *Store) dedupeSignalMessages() error {
 	}
 	mergeRows, err := tx.Query(`
 		SELECT kept_id, signal_edit_times, reactions, signal_reaction_server_ts
-		FROM (` + signalDuplicateRanks + `)
+		FROM _signal_dedupe_ranks
 		WHERE rn > 1`)
 	if err != nil {
 		return err
@@ -249,7 +267,7 @@ func (s *Store) dedupeSignalMessages() error {
 	if _, err := tx.Exec(`
 		UPDATE signal_nearby_reaction_targets
 		SET message_id = copy.kept_id
-		FROM (` + signalDuplicateRanks + `) AS copy
+		FROM _signal_dedupe_ranks AS copy
 		WHERE copy.rn > 1
 			AND signal_nearby_reaction_targets.message_id = copy.message_id`); err != nil {
 		return err
@@ -258,6 +276,9 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS temp._signal_dedupe_ranks`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -283,13 +304,13 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 // SignalDuplicateSurvivor returns the surviving (message_id, source_id) that
 // would outrank m in dedupeSignalMessages, or ("", "", nil) if m would survive.
 func (s *Store) SignalDuplicateSurvivor(m *Message) (string, string, error) {
-	return s.SignalDuplicateSurvivorWithEdited(m, false)
+	return s.SignalDuplicateSurvivorWithEdited(m, 0)
 }
 
 // SignalDuplicateSurvivorWithEdited is SignalDuplicateSurvivor taking into
-// account whether m carries Signal Desktop edit provenance (stored in
+// account Signal Desktop edit provenance and timestamp (stored in
 // signal_desktop_edited rather than messages.edited).
-func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEdited bool) (string, string, error) {
+func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEditTS int64) (string, string, error) {
 	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
 		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
 		signalMessageHasIncompatibleNumericSendID(m.MessageID, m.TimestampMS) {
@@ -298,7 +319,7 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEdited bool
 	editedRank := 0
 	if m.Edited {
 		editedRank = 2
-	} else if desktopEdited {
+	} else if desktopEditTS > 0 {
 		editedRank = 1
 	}
 	var survivorID, survivorSourceID string
@@ -310,15 +331,18 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEdited bool
 			AND message_id != ?
 			AND (`+signalDuplicateEditRankExpr+` > ?
 				OR (`+signalDuplicateEditRankExpr+` = ?
-					AND (length(reactions) > length(?)
-						OR (length(reactions) = length(?)
-							AND (length(body) > length(?)
-								OR (length(body) = length(?) AND message_id < ?))))))
-		ORDER BY `+signalDuplicateEditRankExpr+` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+					AND (`+signalDuplicateMaxEditTSExpr+` > ?
+						OR (`+signalDuplicateMaxEditTSExpr+` = ?
+							AND (length(reactions) > length(?)
+								OR (length(reactions) = length(?)
+									AND (length(body) > length(?)
+										OR (length(body) = length(?) AND message_id < ?))))))))
+		ORDER BY `+signalDuplicateEditRankExpr+` DESC, `+signalDuplicateMaxEditTSExpr+` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		LIMIT 1`,
 		m.ConversationID, m.SenderNumber, m.TimestampMS,
 		m.MessageID,
 		editedRank, editedRank,
+		desktopEditTS, desktopEditTS,
 		m.Reactions, m.Reactions,
 		m.Body, m.Body, m.MessageID,
 	).Scan(&survivorID, &survivorSourceID)

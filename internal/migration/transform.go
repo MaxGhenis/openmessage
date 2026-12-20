@@ -381,7 +381,7 @@ func buildTransformState(dataset legacyDataset, report *Report) (*transformState
 		}
 	}
 
-	planLegacyReactions(dataset, state, report)
+	planLegacyReactions(dataset, state, displacedSignalSenders, report)
 
 	if len(dataset.contacts) > 0 {
 		account, _ := accountForPlatform("sms")
@@ -483,15 +483,43 @@ type legacyReaction struct {
 	Actors []string `json:"actors,omitempty"`
 }
 
-func planLegacyReactions(dataset legacyDataset, state *transformState, report *Report) {
+func planLegacyReactions(dataset legacyDataset, state *transformState, displacedSignalSenders map[string]struct{}, report *Report) {
 	ownNumbers := map[string]map[string]struct{}{}
+	addOwn := func(platform, actor string) {
+		actor = strings.TrimSpace(actor)
+		if actor == "" {
+			return
+		}
+		if ownNumbers[platform] == nil {
+			ownNumbers[platform] = map[string]struct{}{}
+		}
+		ownNumbers[platform][normalizeLegacyReactionActor(platform, actor)] = struct{}{}
+	}
 	for _, message := range dataset.messages {
 		platform, number := normalizeLegacyPlatform(message.Platform), strings.TrimSpace(message.SenderNumber)
-		if message.IsFromMe && isE164(number) {
-			if ownNumbers[platform] == nil {
-				ownNumbers[platform] = map[string]struct{}{}
+		if !message.IsFromMe {
+			continue
+		}
+		if platform == "signal" {
+			if number == "" {
+				continue
 			}
-			ownNumbers[platform][number] = struct{}{}
+			lower := strings.ToLower(number)
+			if _, displaced := displacedSignalSenders[lower]; displaced {
+				continue
+			}
+			if isE164(number) || isSignalACI(number) {
+				addOwn(platform, number)
+				for _, alias := range state.signalVerifiedAliases[lower] {
+					if _, displaced := displacedSignalSenders[strings.ToLower(strings.TrimSpace(alias))]; !displaced {
+						addOwn(platform, alias)
+					}
+				}
+			}
+			continue
+		}
+		if isE164(number) {
+			addOwn(platform, number)
 		}
 	}
 	remoteByLegacyID := buildLegacyRemoteIDMap(dataset.messages, state.signalVerifiedAliases)
