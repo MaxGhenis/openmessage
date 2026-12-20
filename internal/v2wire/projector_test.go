@@ -2455,7 +2455,51 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	if err != nil || echoFirst == nil || echoFirst.ReplyToID != "whatsapp:wa-r5-lid" {
 		t.Fatalf("echo-first ReplyToID = (%+v, %v), want %q", echoFirst, err, "whatsapp:wa-r5-lid")
 	}
+
+	// Ingested bare WhatsApp quote followed by projector replay:
+	// Simulate v2 ingest overwriting ReplyToRemoteID with bare stanza ID
+	// "wa-r5-explicit-source" (as whatsappdecoder does) and replaying the
+	// projector from cursor(0); projection must STILL resolve to "whatsapp:wa-r5-lid"
+	// instead of overwriting with nonexistent "whatsapp:wa-r5-explicit-source".
+	bareQuote := "wa-r5-explicit-source"
+	if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID: "v2-wa-bare-quote-reply", AccountID: whatsappAccountID, ConversationID: waV2ID,
+			RemoteMessageID: "wa-reply-prefixed-1", Direction: sqlite.MessageDirectionOutgoing,
+			State: sqlite.MessageStateActive, Body: "replying to prefixed source",
+			ReplyToRemoteID: &bareQuote, OccurredAtMS: nowMS + 250, CreatedAtMS: nowMS + 250, UpdatedAtMS: nowMS + 250,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(bare quote overwrite): %v", err)
+	}
+	bareQuoteRow, err := outbox.FindByIdempotencyKey(context.Background(), whatsappAccountID, "wa-prefixed-src-reply-1")
+	if err != nil {
+		t.Fatalf("FindByIdempotencyKey(wa-prefixed-src-reply-1): %v", err)
+	}
+	// Point the confirmed outbox row's local message to the bare-quote message and replay.
+	replayCursor := newProjectorCursor(0)
+	if err := projector.projectMessageRow(context.Background(), msgRepo, sqlite.PendingRow{
+		OutboxItem: sqlite.OutboxItem{
+			OutboxID:       bareQuoteRow.OutboxID,
+			AccountID:      whatsappAccountID,
+			ConversationID: waV2ID,
+			Kind:           sqlite.OutboxKindText,
+			State:          sqlite.OutboxConfirmed,
+			LocalMessageID: ptrString("v2-wa-bare-quote-reply"),
+			ResultRemoteID: bareQuoteRow.ResultRemoteID,
+			UpdatedAtMS:    nowMS + 350,
+		},
+	}); err != nil {
+		t.Fatalf("projectMessageRow(bare quote replay): %v", err)
+	}
+	_ = replayCursor
+	afterBareReplay, err := legacy.GetMessageByID("whatsapp:wa-reply-prefixed-1")
+	if err != nil || afterBareReplay == nil || afterBareReplay.ReplyToID != "whatsapp:wa-r5-lid" {
+		t.Fatalf("after bare-quote projector replay ReplyToID = (%+v, %v), want %q", afterBareReplay, err, "whatsapp:wa-r5-lid")
+	}
 }
+
+func ptrString(s string) *string { return &s }
 
 func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarget(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)
@@ -2693,6 +2737,76 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 	}
 	if target, err := legacy.GetMessageByID(projectedReply2.ReplyToID); err != nil || target == nil || target.ConversationID != legacyID {
 		t.Fatalf("projected reply2 target %q = (%+v, %v), want existing message in %q", projectedReply2.ReplyToID, target, err, legacyID)
+	}
+
+	// 6. Reversed ordering: v2 reconciles parent3 to permanent parent3CanonID
+	// BEFORE reply3 is submitted, while legacy STILL holds tmpParent3ID (canonical
+	// legacy row has not arrived yet). Submission stores parent3CanonID and quotes
+	// it on transport; projection must resolve parent3CanonID back to existing
+	// tmpParent3ID so the reply links to a present legacy message.
+	parent3Sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "parent 3 msg", IdempotencyKey: "parent3-v2-before-submit",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(parent3): %v", err)
+	}
+	parent3Queued, err := outbox.FindByID(context.Background(), parent3Sub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(parent3): %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: parent3Queued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
+	})
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(parent3): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(parent3): %v", err)
+	}
+	tmpParent3ID := db.GoogleV2PlaceholderID(parent3Queued.TransportRequestID)
+
+	// Reconcile parent3 in v2 ONLY (legacy still holds tmpParent3ID, NOT parent3CanonID).
+	const parent3CanonID = "gm-parent3-reconciled-in-v2-only"
+	if _, err := outbox.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+		AccountID: googleAccountID, TransportRequestID: parent3Queued.TransportRequestID, ResultRemoteID: parent3CanonID,
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(parent3): %v", err)
+	}
+
+	reply3Sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "reply 3 after v2 reconcile before legacy echo",
+		ReplyToID: tmpParent3ID, IdempotencyKey: "reply3-v2-before-submit",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(reply3): %v", err)
+	}
+	reply3Queued, err := outbox.FindByID(context.Background(), reply3Sub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(reply3): %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: reply3Queued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
+	})
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(reply3): %v", err)
+	}
+	reqs = adapter.TextRequests()
+	if len(reqs) != 6 || reqs[5].ReplyTo == nil || reqs[5].ReplyTo.RemoteID != parent3CanonID {
+		t.Fatalf("dispatched reply3 request = %+v, want ReplyTo.RemoteID=%q", reqs, parent3CanonID)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(reply3): %v", err)
+	}
+	projectedReply3, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(reply3Queued.TransportRequestID))
+	if err != nil || projectedReply3 == nil {
+		t.Fatalf("projected reply3 = (%+v, %v), want present", projectedReply3, err)
+	}
+	if projectedReply3.ReplyToID != tmpParent3ID {
+		t.Fatalf("projected reply3 ReplyToID = %q, want existing legacy placeholder %q (canonical %q not in legacy yet)",
+			projectedReply3.ReplyToID, tmpParent3ID, parent3CanonID)
+	}
+	if target, err := legacy.GetMessageByID(projectedReply3.ReplyToID); err != nil || target == nil || target.ConversationID != legacyID {
+		t.Fatalf("projected reply3 target %q = (%+v, %v), want existing message in %q", projectedReply3.ReplyToID, target, err, legacyID)
 	}
 }
 

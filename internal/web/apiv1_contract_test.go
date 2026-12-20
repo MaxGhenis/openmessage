@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1365,6 +1366,46 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 
 		// Changed-target replay targeting Parent B (whatsapp:remote-1) MUST return 409 Conflict.
 		assertA3Status(t, postWAReply(t, "whatsapp:remote-1"), http.StatusConflict)
+
+		// Reverse cross-version upgrade collision: seed a historical base-scheme
+		// synthetic mirror ("legacy-reply:<sha256(wa, conv, whatsapp:remote-1)>")
+		// for Parent B (SourceID "remote-2"), commit a reply targeting B under that
+		// base synthetic ID, and assert replaying B's key & body targeting Parent A
+		// (SourceID "whatsapp:remote-1") returns 409 Conflict (because the new
+		// remote-ID derivation uses the disjoint "legacy-reply-remote:" namespace).
+		baseDigest := sha256.Sum256([]byte("whatsapp-primary\x00" + waV2ID + "\x00whatsapp:remote-1"))
+		baseHistID := fmt.Sprintf("legacy-reply:%x", baseDigest[:])
+		if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{
+			Message: sqlite.Message{
+				MessageID: baseHistID, AccountID: "whatsapp-primary", ConversationID: waV2ID,
+				RemoteMessageID: "remote-2-hist", Direction: sqlite.MessageDirectionIncoming,
+				State: sqlite.MessageStateActive, Body: "parent B base hist",
+				OccurredAtMS: nowMS - 1500, CreatedAtMS: nowMS - 1500, UpdatedAtMS: nowMS - 1500,
+			},
+		}); err != nil {
+			t.Fatalf("ImportMessage(baseHistID): %v", err)
+		}
+		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      "whatsapp-primary",
+				ConversationID: waV2ID,
+				IdempotencyKey: "wa-base-upgrade-collision-key",
+			},
+			Body:             "base upgrade reply body",
+			ReplyToMessageID: baseHistID,
+		}); err != nil {
+			t.Fatalf("SendText(baseHistID): %v", err)
+		}
+		upgradeReplayA, err := json.Marshal(map[string]any{
+			"conversation_id": waLegacyID,
+			"body":            "base upgrade reply body",
+			"reply_to_id":     "whatsapp:original",
+			"idempotency_key": "wa-base-upgrade-collision-key",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertA3Status(t, h.request(t, http.MethodPost, "/api/v1/outbox/text", "application/json", upgradeReplayA), http.StatusConflict)
 	})
 }
 

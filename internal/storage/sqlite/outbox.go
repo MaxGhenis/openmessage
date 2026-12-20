@@ -3691,6 +3691,37 @@ func (r *OutboxRepository) FindByTransportRequestID(
 	return item, nil
 }
 
+// FindByResultRemoteID returns the most recently updated outbox row in the
+// conversation whose reconciled result_remote_id matches resultRemoteID.
+func (r *OutboxRepository) FindByResultRemoteID(
+	ctx context.Context,
+	accountID, conversationID, resultRemoteID string,
+) (OutboxItem, error) {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(conversationID) == "" || strings.TrimSpace(resultRemoteID) == "" {
+		return OutboxItem{}, notFound("outbox result remote id", accountID+"/"+conversationID+"/"+resultRemoteID)
+	}
+	item, err := scanOutboxItem(r.store.db.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE account_id = ? AND conversation_id = ? AND result_remote_id = ?
+		ORDER BY updated_at_ms DESC, created_at_ms DESC, outbox_id DESC
+		LIMIT 1
+	`, accountID, conversationID, resultRemoteID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, notFound("outbox result remote id", accountID+"/"+conversationID+"/"+resultRemoteID)
+	}
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf(
+			"find outbox item for result remote id %q (account %q, conversation %q): %w",
+			resultRemoteID,
+			accountID,
+			conversationID,
+			err,
+		)
+	}
+	return item, nil
+}
+
 // FindPendingRowByTransportRequestID returns the enriched PendingRow carrying
 // the stable request ID supplied to the transport.
 func (r *OutboxRepository) FindPendingRowByTransportRequestID(

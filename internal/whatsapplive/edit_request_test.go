@@ -213,16 +213,50 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 	t.Cleanup(func() { _ = store.Close() })
 
 	const convoID = "whatsapp:15550004444@s.whatsapp.net"
+	nowMS := time.Now().UnixMilli()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convoID, Name: "Peer",
+		Participants:  `[{"name":"Peer","number":"+15550004444"}]`,
+		LastMessageTS: nowMS, SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
 	for _, m := range []*db.Message{
 		{
 			MessageID: "whatsapp:original", ConversationID: convoID,
-			Body: "bare source parent", TimestampMS: 1_700_000_000_000,
+			Body: "bare source parent", TimestampMS: nowMS - 10_000,
 			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-1",
 		},
 		{
+			// Colliding parent whose legacy message_id equals "whatsapp:" + original's source_id.
+			MessageID: "whatsapp:remote-1", ConversationID: convoID,
+			Body: "colliding parent", TimestampMS: nowMS - 9_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
+		},
+		{
 			MessageID: "whatsapp:wa-r5-lid", ConversationID: convoID,
-			Body: "prefixed source parent", TimestampMS: 1_700_000_001_000,
+			Body: "prefixed source parent", TimestampMS: nowMS - 8_000,
 			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "whatsapp:wa-r5-explicit-source",
+		},
+		{
+			MessageID: "whatsapp:reply-to-bare", ConversationID: convoID,
+			Body: "projected reply to bare source parent", TimestampMS: nowMS - 1_000,
+			Status: "sent", IsFromMe: true, ReplyToID: "whatsapp:original",
+			SourcePlatform: "whatsapp", SourceID: "reply-to-bare",
+		},
+		{
+			MessageID: "whatsapp:reply-to-prefixed", ConversationID: convoID,
+			Body: "projected reply to prefixed source parent", TimestampMS: nowMS - 900,
+			Status: "sent", IsFromMe: true, ReplyToID: "whatsapp:wa-r5-lid",
+			SourcePlatform: "whatsapp", SourceID: "reply-to-prefixed",
+		},
+		{
+			// Pre-upgrade reply storing wire stanza "whatsapp:remote-1" (quoting
+			// whatsapp:original whose SourceID is "remote-1", NOT colliding whatsapp:remote-1).
+			MessageID: "whatsapp:pre-upgrade-reply", ConversationID: convoID,
+			Body: "pre-upgrade reply", TimestampMS: nowMS - 800,
+			Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-1",
+			SourcePlatform: "whatsapp", SourceID: "pre-upgrade-reply",
 		},
 	} {
 		if err := store.UpsertMessage(m); err != nil {
@@ -230,21 +264,46 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 		}
 	}
 
-	b := &Bridge{store: store}
+	b := connectedMediaTestBridge()
+	b.store = store
+	b.logger = zerolog.Nop()
+
+	originalSend := sendTextMessage
+	originalIsConnected := clientIsConnected
+	defer func() {
+		sendTextMessage = originalSend
+		clientIsConnected = originalIsConnected
+	}()
+	clientIsConnected = func(*whatsmeow.Client) bool { return true }
+
+	var gotMessage *waE2E.Message
+	sendTextMessage = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID, message *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		gotMessage = message
+		return whatsmeow.SendResponse{ID: "edit-stanza-reply-test", Timestamp: time.Now()}, nil
+	}
+
 	cases := []struct {
 		name         string
-		storedReply  string
+		replyMsgID   string
 		wantStanzaID string
 	}{
-		{name: "bare source_id parent", storedReply: "whatsapp:original", wantStanzaID: "remote-1"},
-		{name: "prefixed source_id parent", storedReply: "whatsapp:wa-r5-lid", wantStanzaID: "wa-r5-explicit-source"},
+		{name: "projected reply to bare source_id parent", replyMsgID: "whatsapp:reply-to-bare", wantStanzaID: "remote-1"},
+		{name: "projected reply to prefixed source_id parent", replyMsgID: "whatsapp:reply-to-prefixed", wantStanzaID: "wa-r5-explicit-source"},
+		{name: "pre-upgrade reply with colliding wire stanza ID", replyMsgID: "whatsapp:pre-upgrade-reply", wantStanzaID: "remote-1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved := b.resolveWhatsAppReplyStanzaID(convoID, tc.storedReply)
-			ctxInfo := outgoingReplyContext(resolved)
-			if ctxInfo == nil || ctxInfo.GetStanzaID() != tc.wantStanzaID {
-				t.Fatalf("outgoingReplyContext(resolve(%q)) = %+v, want StanzaID=%q", tc.storedReply, ctxInfo, tc.wantStanzaID)
+			gotMessage = nil
+			if _, err := b.EditMessage(convoID, tc.replyMsgID, "edited body for "+tc.name); err != nil {
+				t.Fatalf("EditMessage(%q): %v", tc.replyMsgID, err)
+			}
+			pm := gotMessage.GetEditedMessage().GetMessage().GetProtocolMessage()
+			if pm == nil || pm.GetType() != waE2E.ProtocolMessage_MESSAGE_EDIT {
+				t.Fatalf("unexpected edit protocol message: %+v", gotMessage)
+			}
+			gotStanza := pm.GetEditedMessage().GetExtendedTextMessage().GetContextInfo().GetStanzaID()
+			if gotStanza != tc.wantStanzaID {
+				t.Fatalf("EditMessage(%q) outgoing StanzaID = %q, want %q", tc.replyMsgID, gotStanza, tc.wantStanzaID)
 			}
 		})
 	}

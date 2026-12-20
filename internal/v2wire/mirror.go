@@ -1049,8 +1049,8 @@ func legacyReplyMirrorKey(accountID, conversationID, legacyMessageID string) str
 	return fmt.Sprintf("%x", digest[:])
 }
 
-func legacyReplyMirrorMessageID(accountID, conversationID, legacyMessageID string) string {
-	return "legacy-reply:" + legacyReplyMirrorKey(accountID, conversationID, legacyMessageID)
+func legacyReplyMirrorMessageID(accountID, conversationID, remoteMessageID string) string {
+	return "legacy-reply-remote:" + legacyReplyMirrorKey(accountID, conversationID, remoteMessageID)
 }
 
 // MirrorReplyTarget ensures the legacy message being replied to has a matching
@@ -1106,8 +1106,8 @@ func MirrorReplyTarget(
 	target = resolvedTarget
 
 	key := legacyReplyMirrorKey(accountID, conversationID, remoteMessageID)
-	messageID := "legacy-reply:" + key
-	inboxID := "legacy-reply-inbox:" + key
+	messageID := "legacy-reply-remote:" + key
+	inboxID := "legacy-reply-remote-inbox:" + key
 	effectiveInboxID, err := repository.AppendInbox(ctx, sqlite.InboxRecord{
 		InboxID:      inboxID,
 		AccountID:    accountID,

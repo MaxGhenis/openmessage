@@ -317,7 +317,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			return s.rejectPreCall(
 				ctx,
 				item,
-				string(bridge.FailureInvalidRequest),
+				string(bridge.FailureUnsupported),
 				code,
 				err,
 			)
@@ -528,7 +528,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			return s.rejectPreCall(
 				ctx,
 				item,
-				string(bridge.FailureInvalidRequest),
+				string(bridge.FailureUnsupported),
 				code,
 				err,
 			)

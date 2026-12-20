@@ -822,8 +822,41 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 	})
 
 	t.Run("provisional google reply is uncarryable until parent reconciles", func(t *testing.T) {
-		old := seedGroupEndpoint(t, "old-prov-conv", "old-p-alice", "old-p-carol")
-		fresh := seedGroupEndpoint(t, "fresh-prov-conv", "fresh-p-alice", "fresh-p-carol")
+		seedSimpleGoogleEndpoint := func(t *testing.T, convID string) Endpoint {
+			t.Helper()
+			dir := t.TempDir()
+			store, err := sqlite.Open(filepath.Join(dir, "v2.sqlite3"))
+			if err != nil {
+				t.Fatalf("sqlite.Open(): %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			blobs, err := blob.New(filepath.Join(dir, "blobs"))
+			if err != nil {
+				t.Fatalf("blob.New(): %v", err)
+			}
+			ep, err := NewEndpoint(store, blobs, func() time.Time { return time.UnixMilli(carryTestNowMS) })
+			if err != nil {
+				t.Fatalf("NewEndpoint(): %v", err)
+			}
+			if err := ep.Store.UpsertAccount(sqlite.Account{
+				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatalf("UpsertAccount(): %v", err)
+			}
+			if err := ep.Store.UpsertConversation(sqlite.Conversation{
+				ConversationID: convID, AccountID: "google-primary", RemoteConversationID: "2899",
+				Kind: sqlite.ConversationKindDirect, Title: "Alice",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(): %v", err)
+			}
+			return ep
+		}
+		old := seedSimpleGoogleEndpoint(t, "old-prov-conv")
+		fresh := seedSimpleGoogleEndpoint(t, "fresh-prov-conv")
 		const parentReqID = "req-parent-provisional-1"
 
 		// Enqueue and provisionally confirm parent in old store (result_remote_id == transport_request_id).

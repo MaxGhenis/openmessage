@@ -786,20 +786,21 @@ func (p *Projector) resolveLegacyReplyID(
 		} else {
 			bareRemoteID = strings.TrimPrefix(remoteID, "signal:")
 		}
-		// Prefer the exact stored source_id first (preserving migrated prefixed
-		// WhatsApp source IDs such as "whatsapp:wa-r5-explicit-source"), then
-		// try the prefix-stripped form for bare source_id rows.
-		if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, remoteID); err == nil && existingID != "" {
-			return existingID
-		}
-		if bareRemoteID != remoteID {
-			if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, bareRemoteID); err == nil && existingID != "" {
+		// Prefer the exact stored source_id first, then check both the bare
+		// and platform-prefixed forms so ingested bare WhatsApp stanza IDs
+		// ("wa-r5-explicit-source") still match migrated prefixed source IDs
+		// ("whatsapp:wa-r5-explicit-source").
+		for _, candidate := range []string{remoteID, bareRemoteID, fallback} {
+			if candidate == "" {
+				continue
+			}
+			if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, candidate); err == nil && existingID != "" {
 				return existingID
 			}
 		}
 		if msg, err := p.Legacy.GetMessageByID(fallback); err == nil && msg != nil && msg.ConversationID == legacyConvID {
 			storedSource := strings.TrimSpace(msg.SourceID)
-			if storedSource == "" || storedSource == bareRemoteID || storedSource == remoteID {
+			if storedSource == "" || storedSource == bareRemoteID || storedSource == remoteID || storedSource == fallback {
 				return fallback
 			}
 			return ""
@@ -842,6 +843,21 @@ func (p *Projector) resolveLegacyReplyID(
 					}
 				}
 				return tmpV2ID
+			}
+			// If v2 reconciled the parent to its permanent result_remote_id BEFORE
+			// the reply was submitted while legacy still holds tmp_v2_<requestID>,
+			// resolve result_remote_id back to the parent's original request ID so
+			// the projected reply links to the still-visible legacy placeholder.
+			if parentByResult, err := p.Outbox.FindByResultRemoteID(ctx, googleAccountID, row.ConversationID, remoteID); err == nil {
+				parentTmpID := db.GoogleV2PlaceholderID(parentByResult.TransportRequestID)
+				if echoedID, eerr := p.Legacy.GetEchoedMessageIDForTmp(parentTmpID); eerr == nil && echoedID != "" {
+					if msg, merr := p.Legacy.GetMessageByID(echoedID); merr == nil && msg != nil && msg.ConversationID == legacyConvID {
+						return echoedID
+					}
+				}
+				if msg, merr := p.Legacy.GetMessageByID(parentTmpID); merr == nil && msg != nil && msg.ConversationID == legacyConvID {
+					return parentTmpID
+				}
 			}
 		}
 		if msg, err := p.Legacy.GetMessageByID(tmpV2ID); err == nil && msg != nil && msg.ConversationID == legacyConvID {

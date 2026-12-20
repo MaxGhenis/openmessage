@@ -346,7 +346,7 @@ func TestMirrorReplyTargetSignalBareIDReuse(t *testing.T) {
 					t.Fatalf("v2 messages in thread = %d, %v; want 1 (no legacy-reply copy)", len(all), err)
 				}
 			} else {
-				if !strings.HasPrefix(gotID, "legacy-reply:") || gotMsg.RemoteMessageID != tc.wantRemoteID {
+				if !strings.HasPrefix(gotID, "legacy-reply-remote:") || gotMsg.RemoteMessageID != tc.wantRemoteID {
 					t.Fatalf("MirrorReplyTarget() = %q (remote %q), want legacy-reply copy with remote %q", gotID, gotMsg.RemoteMessageID, tc.wantRemoteID)
 				}
 			}
