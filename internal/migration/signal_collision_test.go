@@ -643,12 +643,18 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	aci1 := "1700000090000:" + v2keys.SignalIncomingSourceID(thread, "11111111-1111-1111-1111-111111111111", ambigTS)
 	aci2 := "1700000090000:" + v2keys.SignalIncomingSourceID(thread, "22222222-2222-2222-2222-222222222222", ambigTS)
 	for _, msg := range []legacydb.Message{
-		{MessageID: "signal:" + aci1, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "first aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aci1},
-		{MessageID: "signal:" + aci2, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "second aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aci2},
+		{MessageID: "signal:" + aci1, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "first aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, Reactions: `[{"emoji":"👍","actors":["` + taylor + `"]}]`, SourcePlatform: "signal", SourceID: aci1},
+		{MessageID: "signal:" + aci2, ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "second aci fallback", TimestampMS: ambigTS, Status: "sent", IsFromMe: true, Reactions: `[{"emoji":"❤️","actors":["` + taylor + `"]}]`, SourcePlatform: "signal", SourceID: aci2},
 		{MessageID: "signal:1700000091000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "reply to first", TimestampMS: ambigTS + 1000, Status: "sent", IsFromMe: true, ReplyToID: "signal:" + aci1, SourcePlatform: "signal", SourceID: "1700000091000"},
 		{MessageID: "signal:1700000092000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "reply to second", TimestampMS: ambigTS + 2000, Status: "sent", IsFromMe: true, ReplyToID: "signal:" + aci2, SourcePlatform: "signal", SourceID: "1700000092000"},
 	} {
 		mustNoError(t, legacy5.UpsertMessage(&msg))
+	}
+	for _, sched := range []*legacydb.ScheduledMessage{
+		{ID: "sched-aci1", ConversationID: thread, Body: "scheduled reply 1", ReplyToID: "signal:" + aci1, SendAt: ambigTS + 60_000, Status: "pending", CreatedAt: ambigTS + 3000},
+		{ID: "sched-aci2", ConversationID: thread, Body: "scheduled reply 2", ReplyToID: "signal:" + aci2, SendAt: ambigTS + 61_000, Status: "pending", CreatedAt: ambigTS + 4000},
+	} {
+		mustNoError(t, legacy5.CreateScheduledMessage(sched))
 	}
 	mustNoError(t, legacy5.Close())
 	// Reopen legacy store to run startup dedupeSignalMessages before migration.
@@ -670,10 +676,21 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if msgCount5 != 2 {
 		t.Fatalf("ambiguous normalized ACI fallbacks migrated count = %d, want 2 disjoint rows", msgCount5)
 	}
+	var reactCount5 int
+	mustNoError(t, target5.QueryRow(`SELECT COUNT(*) FROM reactions r JOIN messages m ON m.message_id = r.message_id WHERE m.remote_message_id IN (?, ?)`, aci1, aci2).Scan(&reactCount5))
+	if reactCount5 != 2 {
+		t.Fatalf("migrated reactions on distinct ACI fallbacks = %d, want 2", reactCount5)
+	}
 	var rep1Target, rep2Target string
 	mustNoError(t, target5.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE remote_message_id = '1700000091000'`).Scan(&rep1Target))
 	mustNoError(t, target5.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE remote_message_id = '1700000092000'`).Scan(&rep2Target))
 	if rep1Target != aci1 || rep2Target != aci2 {
 		t.Fatalf("migrated reply targets after reopen = (%q, %q), want (%q, %q)", rep1Target, rep2Target, aci1, aci2)
+	}
+	var sched1Target, sched2Target string
+	mustNoError(t, target5.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE body = 'scheduled reply 1'`).Scan(&sched1Target))
+	mustNoError(t, target5.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE body = 'scheduled reply 2'`).Scan(&sched2Target))
+	if sched1Target != aci1 || sched2Target != aci2 {
+		t.Fatalf("migrated scheduled reply targets = (%q, %q), want (%q, %q)", sched1Target, sched2Target, aci1, aci2)
 	}
 }

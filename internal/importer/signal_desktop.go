@@ -492,6 +492,23 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				mergedPlaceholderID = placeholder.MessageID
 			}
 		}
+		var allowedSenderAliases []string
+		conflictFallbackID := ""
+		if msg.IsFromMe && importSender != "" {
+			allowedSenderAliases = signalDesktopAccountAliases(importSender, byServiceID, byE164)
+			if msg.TimestampMS > 0 {
+				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(importSender, byServiceID, byE164).Address)
+				fbSeed := firstNonEmpty(resolvedAddr, importSender)
+				if fbSeed != "" {
+					fbHash := v2keys.SignalIncomingSourceID(msg.ConversationID, fbSeed, msg.TimestampMS)
+					if isGenuineRow {
+						conflictFallbackID = "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + fbHash
+					} else {
+						conflictFallbackID = "signal:received:sent:" + fbHash
+					}
+				}
+			}
+		}
 		desktopReactions := msg.Reactions
 		var upsertRes db.SignalDesktopUpsertResult
 		if existing == nil {
@@ -505,7 +522,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -530,7 +547,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			var err error
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -1198,6 +1215,11 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		}
 		for _, candidate := range append([]string{author, quote.AuthorAci, quote.Author}, signalDesktopAccountAliases(myAddress, byServiceID, byE164)...) {
 			addCandidate(candidate)
+		}
+		if ownerAddr := firstNonEmpty(myAddress, author); ownerAddr != "" {
+			if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, conversationID, ownerAddr, quote.ID, byServiceID, byE164); fbCount == 1 && fb != nil {
+				ids = append(ids, fb.MessageID)
+			}
 		}
 		ids = append(ids, id, received)
 		ids = append(ids, altReceivedIDs...)

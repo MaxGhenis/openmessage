@@ -181,10 +181,11 @@ func ReplyTarget(ref *bridge.MessageRef) signallive.ReplyTarget {
 // signallive decides whether those name a message (ReactionTargetArgs).
 func ReactionTarget(ref bridge.MessageRef) signallive.ReactionTarget {
 	return signallive.ReactionTarget{
-		RemoteID: ref.RemoteID,
-		AuthorID: ref.AuthorID,
-		Outgoing: ref.Outgoing,
-		SentAt:   ref.SentAt,
+		RemoteID:          ref.RemoteID,
+		AuthorID:          ref.AuthorID,
+		Outgoing:          ref.Outgoing,
+		DisplacedOutgoing: ref.DisplacedOutgoing,
+		SentAt:            ref.SentAt,
 	}
 }
 

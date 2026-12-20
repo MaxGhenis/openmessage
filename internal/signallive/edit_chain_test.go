@@ -457,7 +457,8 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	}
 
 	// Exact-target arrival + replayed reaction add must atomically move the
-	// guessed reaction off X onto exact target A and clear the redirect.
+	// guessed reaction off X onto exact target A and clear the redirect — both
+	// for the same emoji and when the actor switches to a different emoji.
 	b6 := openChainBridge(t, t.TempDir())
 	chainStep{at: -2 * s, body: "X", mine: true}.receive(b6)
 	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b6)
@@ -465,5 +466,28 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	chainStep{at: 12 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b6)
 	if got, want := chainThread(t, b6), []string{"X", "A 👍1"}; !slices.Equal(got, want) {
 		t.Errorf("exact-target reaction replay left duplicate on guessed X: %q, want %q", got, want)
+	}
+
+	b7 := openChainBridge(t, t.TempDir())
+	chainStep{at: -2 * s, body: "X", mine: true}.receive(b7)
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b7)
+	chainStep{at: 0, body: "A", mine: true}.receive(b7)
+	chainStep{at: 12 * s, target: 0, body: "❤️", kind: "react", mine: true}.receive(b7)
+	if got, want := chainThread(t, b7), []string{"X", "A ❤️1"}; !slices.Equal(got, want) {
+		t.Errorf("changed-emoji exact-target reaction left duplicate on guessed X: %q, want %q", got, want)
+	}
+
+	// Received-only rows must stay excluded from nearby reaction matching too.
+	b8 := openChainBridge(t, t.TempDir())
+	if err := b8.store.UpsertMessage(&db.Message{
+		MessageID: "signal:received:1111111111111111111111111111111111111111", ConversationID: "signal:" + chainTaylor,
+		SenderNumber: chainTaylor, Body: "rec-only", TimestampMS: chainStart - s, Status: "received",
+		SourcePlatform: "signal", SourceID: "received:1111111111111111111111111111111111111111",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react"}.receive(b8)
+	if gotRec, err := b8.store.GetMessageByID("signal:received:1111111111111111111111111111111111111111"); err != nil || gotRec == nil || gotRec.Reactions != "" {
+		t.Errorf("received-only row accepted nearby reaction: %+v, %v", gotRec, err)
 	}
 }

@@ -462,6 +462,7 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, report *R
 			ownNumbers[platform][number] = struct{}{}
 		}
 	}
+	remoteByLegacyID := buildLegacyRemoteIDMap(dataset.messages)
 	for _, message := range dataset.messages {
 		raw := strings.TrimSpace(message.Reactions)
 		if raw == "" || raw == "null" || raw == "[]" {
@@ -476,8 +477,12 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, report *R
 		if conversation == nil {
 			continue
 		}
+		remoteID := remoteByLegacyID[message.ID]
+		if remoteID == "" {
+			remoteID = deriveRemoteMessageID(message)
+		}
 		messageID := v2keys.DeriveID("message", conversation.Account.AccountID,
-			message.ConversationID+"\x1f"+deriveRemoteMessageID(message))
+			message.ConversationID+"\x1f"+remoteID)
 		seen := map[string]struct{}{}
 		messageMalformed, messageUnmappable := false, false
 		before := len(state.reactions)
@@ -851,10 +856,7 @@ func writeScheduled(
 	clockMS *int64,
 	report *Report,
 ) error {
-	remoteByLegacyID := make(map[string]string, len(dataset.messages))
-	for _, message := range dataset.messages {
-		remoteByLegacyID[message.ID] = deriveRemoteMessageID(message)
-	}
+	remoteByLegacyID := buildLegacyRemoteIDMap(dataset.messages)
 	for _, scheduled := range dataset.scheduled {
 		conversation := state.conversations[scheduled.ConversationID]
 		switch scheduled.Status {

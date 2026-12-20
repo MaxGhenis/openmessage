@@ -440,7 +440,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:desktop-orig-6000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "original with @me", TimestampMS: 6_000, MentionsMe: true,
 		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-6000",
-	}, "+1", true, "", "signal:missing-edit:concurrent-ph", "", 0); err != nil {
+	}, "+1", nil, true, "", "", "signal:missing-edit:concurrent-ph", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	gotMerged, err := store.GetMessageByID("signal:desktop-orig-6000")
@@ -452,6 +452,18 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 	if byEdit, err := store.SignalMessagesEditedAt("signal:+1", 6_200); err != nil || len(byEdit) != 1 || byEdit[0].MessageID != "signal:desktop-orig-6000" {
 		t.Fatalf("SignalMessagesEditedAt(6200) = %+v, %v", byEdit, err)
+	}
+	// UpsertSignalMissingEditPlaceholder must detect an already-arrived original
+	// inside the transaction and avoid inserting a duplicate placeholder.
+	if existingID, err := store.UpsertSignalMissingEditPlaceholder(&Message{
+		MessageID: "signal:missing-edit:raced-orig", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "raced edit", TimestampMS: 6_000, Edited: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:raced-orig",
+	}, 6_250, true, nil); err != nil || existingID != "signal:desktop-orig-6000" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholder(original exists) = (%q, %v), want (%q, nil)", existingID, err, "signal:desktop-orig-6000")
+	}
+	if ghostPH, err := store.GetMessageByID("signal:missing-edit:raced-orig"); err != nil || ghostPH != nil {
+		t.Fatalf("raced placeholder was inserted despite existing original: %+v, %v", ghostPH, err)
 	}
 	// An unedited live replay of the already-edited row must preserve both its
 	// edited body and edited MentionsMe=false flag.
@@ -495,11 +507,45 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:race-rx-7000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "hello", TimestampMS: 7_000, Reactions: `[{"emoji":"👍"}]`,
 		Status: "received", SourcePlatform: "signal", SourceID: "race-rx-7000",
-	}, "+1", true, "", "", `[{"emoji":"👍"}]`, 8000); err != nil {
+	}, "+1", nil, true, "", "", "", `[{"emoji":"👍"}]`, 8000); err != nil {
 		t.Fatal(err)
 	}
 	if gotRx, err := store.GetMessageByID("signal:race-rx-7000"); err != nil || gotRx == nil || gotRx.Reactions != `[{"emoji":"🔥"}]` {
 		t.Fatalf("fresh-insert Desktop upsert overwrote newer live reactions: %+v, %v", gotRx, err)
+	}
+
+	// Older placeholder reactions must not reverse a newer live reaction removal
+	// (empty reactions JSON with higher signal_reaction_server_ts) on either
+	// live completion or Desktop completion.
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:newer-removal-7500", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "orig", TimestampMS: 7_500, Reactions: "",
+		Status: "received", SourcePlatform: "signal", SourceID: "newer-removal-7500",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 9800 WHERE message_id = 'signal:newer-removal-7500'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:missing-edit:older-rx", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "edited body", TimestampMS: 7_500, Edited: true, Reactions: `[{"emoji":"👍"}]`,
+		Status: "received", SourcePlatform: "signal", SourceID: "missing-edit:older-rx",
+	}, 7_600, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 8000 WHERE message_id = 'signal:missing-edit:older-rx'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalMessageCompletingPlaceholder(&Message{
+		MessageID: "signal:newer-removal-7500", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "orig", TimestampMS: 7_500,
+		Status: "received", SourcePlatform: "signal", SourceID: "newer-removal-7500",
+	}, "signal:missing-edit:older-rx", true); err != nil {
+		t.Fatal(err)
+	}
+	if gotNewerRm, err := store.GetMessageByID("signal:newer-removal-7500"); err != nil || gotNewerRm == nil || gotNewerRm.Reactions != "" {
+		t.Fatalf("older placeholder reactions reversed newer live removal: %+v, %v", gotNewerRm, err)
 	}
 
 	// Placeholder whose live reaction was removed (empty JSON with newer serverTS)
@@ -518,7 +564,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:desktop-orig-8000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "original", TimestampMS: 8_000, Reactions: `[{"emoji":"👍"}]`,
 		Status: "received", SourcePlatform: "signal", SourceID: "desktop-orig-8000",
-	}, "+1", true, "", "signal:missing-edit:rx-removed", `[{"emoji":"👍"}]`, 8500); err != nil {
+	}, "+1", nil, true, "", "", "signal:missing-edit:rx-removed", `[{"emoji":"👍"}]`, 8500); err != nil {
 		t.Fatal(err)
 	}
 	if gotRm, err := store.GetMessageByID("signal:desktop-orig-8000"); err != nil || gotRm == nil || gotRm.Reactions != "" {
@@ -526,7 +572,8 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 
 	// Senderless Desktop upsert must not overwrite an identified outgoing row
-	// inside the write transaction.
+	// inside the write transaction, and a concurrent identified import from
+	// another account must redirect to its conflictFallbackID instead.
 	if err := store.UpsertMessage(&Message{
 		MessageID: "signal:9000", ConversationID: "signal:+1", SenderNumber: "+15559990000",
 		Body: "identified original", TimestampMS: 9_000, IsFromMe: true, Status: "sent",
@@ -538,12 +585,23 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		MessageID: "signal:9000", ConversationID: "signal:+1", SenderNumber: "",
 		Body: "senderless overwrite", TimestampMS: 9_000, IsFromMe: true, Status: "sent",
 		SourcePlatform: "signal", SourceID: "9000",
-	}, "", true, "", "", "", 0)
+	}, "", nil, true, "", "", "", "", 0)
 	if err != nil || !skipRes.Skipped {
 		t.Fatalf("senderless UpsertSignalDesktopMessage = (%+v, %v), want Skipped=true", skipRes, err)
 	}
-	if keptOrig, err := store.GetMessageByID("signal:9000"); err != nil || keptOrig == nil || keptOrig.Body != "identified original" {
-		t.Fatalf("senderless UpsertSignalDesktopMessage overwrote identified outgoing row: %+v, %v", keptOrig, err)
+	redirRes, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:9000", ConversationID: "signal:+1", SenderNumber: "+15551112222",
+		Body: "second account concurrent msg", TimestampMS: 9_000, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "9000",
+	}, "+15551112222", []string{"+15551112222"}, true, "", "signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "", "", 0)
+	if err != nil || redirRes.Skipped || redirRes.FinalMessageID != "signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222" {
+		t.Fatalf("concurrent second-account UpsertSignalDesktopMessage = (%+v, %v), want redirect", redirRes, err)
+	}
+	if keptOrig, err := store.GetMessageByID("signal:9000"); err != nil || keptOrig == nil || keptOrig.Body != "identified original" || keptOrig.SenderNumber != "+15559990000" {
+		t.Fatalf("concurrent Desktop upsert overwrote identified outgoing row: %+v, %v", keptOrig, err)
+	}
+	if gotRedir, err := store.GetMessageByID("signal:9000:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"); err != nil || gotRedir == nil || gotRedir.Body != "second account concurrent msg" {
+		t.Fatalf("redirected second-account row = %+v, %v", gotRedir, err)
 	}
 }
 

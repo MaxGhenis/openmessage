@@ -97,12 +97,18 @@ func parseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
+	return upsertConversationExec(s.db, c)
+}
+
+func upsertConversationExec(execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}, c *Conversation) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := s.db.Exec(`
+	_, err := execer.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET

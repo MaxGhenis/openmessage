@@ -3040,10 +3040,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		placeholderID = placeholder.MessageID
 	}
-	if err := b.store.UpsertSignalMessageCompletingPlaceholder(msg, placeholderID, true); err != nil {
-		return err
-	}
-	if err := b.store.UpsertConversation(convo); err != nil {
+	if err := b.store.UpsertSignalIncomingMessageAndConversation(msg, convo, placeholderID, true); err != nil {
 		return err
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
@@ -3245,6 +3242,18 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	placeholderID := ""
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		placeholderID = placeholder.MessageID
+	}
+	// An unedited sentMessage replay carries only the original send text, never
+	// a later Desktop edit. When matching an existing composite fallback row
+	// that already holds non-placeholder text (such as an edited Desktop import
+	// without Edited=true) and no live placeholder edit is being merged, keep
+	// the existing text instead of overwriting it with the original replay.
+	if existingMsg != nil && placeholderID == "" {
+		if _, _, isFB := signalFallbackTimestamp(existingMsg.SourceID); isFB &&
+			strings.TrimSpace(existingMsg.Body) != "" &&
+			!bridge.IsReadReceiptPlaceholderBody(existingMsg.Body) {
+			msg.Body = existingMsg.Body
+		}
 	}
 	if err := b.store.UpsertSignalMessageCompletingPlaceholder(msg, placeholderID, existingMsg == nil || exactMatch); err != nil {
 		return err
@@ -3456,8 +3465,20 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 		msg.MimeType = strings.TrimSpace(args.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(args.DataMessage.Attachments[0].ID)
 	}
-	if err := b.store.UpsertSignalEdit(msg, args.EditedMS, args.EditedMS > 0); err != nil {
+	var senderAliases []string
+	if args.IsFromMe {
+		senderAliases = b.accountAliases(args.Account)
+	} else if resolved := b.resolveContactAddress(args.SenderNumber); resolved != "" {
+		senderAliases = []string{resolved}
+	}
+	existingTargetID, err := b.store.UpsertSignalMissingEditPlaceholder(msg, args.EditedMS, args.EditedMS > 0, senderAliases)
+	if err != nil {
 		return err
+	}
+	if existingTargetID != "" {
+		// Original message arrived concurrently before placeholder creation;
+		// apply the edit directly to the original instead.
+		return b.applySignalEdit(args.ConversationID, timestamp, args.EditedMS, args.SenderNumber, args.DataMessage, args.Account)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(args.ConversationID)
@@ -3571,6 +3592,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		targetTimestamp,
 		normTargetAuthor,
 		normActorID,
+		reaction.Emoji,
 		!reaction.IsRemove && match == signalTargetNearby,
 		!reaction.IsRemove && match != signalTargetNearby,
 		func(stored string) (string, bool, error) {
@@ -3580,9 +3602,13 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 			}
 			return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
 		},
-		func(prevStored string) (string, bool, error) {
-			if strings.TrimSpace(reaction.Emoji) != "" &&
-				!storedReactionsContainActorEmoji(prevStored, actorID, reaction.Emoji) {
+		func(prevStored, prevEmoji string) (string, bool, error) {
+			expectedEmoji := strings.TrimSpace(prevEmoji)
+			if expectedEmoji == "" {
+				expectedEmoji = strings.TrimSpace(reaction.Emoji)
+			}
+			if expectedEmoji != "" &&
+				!storedReactionsContainActorEmoji(prevStored, actorID, expectedEmoji) {
 				return prevStored, false, nil
 			}
 			return updateStoredReactions(prevStored, actorID, "")
@@ -3739,15 +3765,17 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, signalTargetNearby, err
 	}
-	if useEditTimes {
-		filtered := make([]*db.Message, 0, len(messages))
-		for _, m := range messages {
-			if !signalMessageHasDriftedSendTimestamp(m) {
-				filtered = append(filtered, m)
-			}
+	filtered := make([]*db.Message, 0, len(messages))
+	for _, m := range messages {
+		if m == nil || strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+			continue
 		}
-		messages = filtered
+		if useEditTimes && signalMessageHasDriftedSendTimestamp(m) {
+			continue
+		}
+		filtered = append(filtered, m)
 	}
+	messages = filtered
 	// Do not expand speculative nearby matches across aliases or trigger
 	// synchronous contact refreshes during candidate iteration.
 	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, nil), signalTargetNearby, nil

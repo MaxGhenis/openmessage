@@ -105,9 +105,10 @@ type ConversationRef struct {
 // message is an outgoing one still on its outbox request ID), so only its
 // RemoteID is meaningful.
 type MessageRef struct {
-	RemoteID string
-	AuthorID string
-	Outgoing bool
+	RemoteID          string
+	AuthorID          string
+	Outgoing          bool
+	DisplacedOutgoing bool
 	// ProvisionalRemoteID is set for this account's own message while RemoteID
 	// is still the request ID its send was given and the platform may yet
 	// give it its own: the send has not gone out, or went out (confirmed and

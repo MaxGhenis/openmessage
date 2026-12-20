@@ -1133,6 +1133,7 @@ func (s *MessageService) targetRefForLease(
 		RemoteID:            target.RemoteMessageID,
 		AuthorID:            authorID,
 		Outgoing:            target.Direction == sqlite.MessageDirectionOutgoing && isSelf,
+		DisplacedOutgoing:   target.Direction == sqlite.MessageDirectionOutgoing && !isSelf,
 		ProvisionalRemoteID: provisional,
 		SentAt:              time.UnixMilli(target.OccurredAtMS),
 	}, send, "", nil

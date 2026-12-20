@@ -14,10 +14,11 @@ import (
 // AuthorID its sender's canonical identity (empty when the store names none),
 // Outgoing whether this account sent it, and SentAt its stored occurred time.
 type ReactionTarget struct {
-	RemoteID string
-	AuthorID string
-	Outgoing bool
-	SentAt   time.Time
+	RemoteID          string
+	AuthorID          string
+	Outgoing          bool
+	DisplacedOutgoing bool
+	SentAt            time.Time
 }
 
 // ReactionTargetArgs builds signal-cli sendReaction's target arguments,
@@ -95,6 +96,12 @@ func resolveReactionTargetForAliases(conversationID string, target ReactionTarge
 		if ts, ok := signalTimestampID(target.RemoteID); ok {
 			timestampMS = ts
 		} else if ts, ok := signalEditableTimestampForAliases(conversationID, aliases, target.RemoteID); ok {
+			timestampMS = ts
+		}
+	} else if target.DisplacedOutgoing && author != "" {
+		if ts, ok := signalTimestampID(target.RemoteID); ok {
+			timestampMS = ts
+		} else if ts, ok := signalEditableTimestampForAliases(conversationID, []string{author}, target.RemoteID); ok {
 			timestampMS = ts
 		}
 	} else if v2keys.IsSignalIncomingSourceID(strings.TrimSpace(target.RemoteID)) && !target.SentAt.IsZero() {

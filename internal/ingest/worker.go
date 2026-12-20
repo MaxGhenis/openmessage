@@ -2320,7 +2320,25 @@ func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (b
 		return false, err
 	}
 	if sender := strings.TrimSpace(senderRaw); sender != "" {
-		return signallive.AddressesMatch(identity.CanonicalValue, sender), nil
+		if signallive.AddressesMatch(identity.CanonicalValue, sender) {
+			return true, nil
+		}
+		if identity.IsSelf {
+			if key, kerr := v2keys.IdentityKey(identity.AccountID, "signal", sender); kerr == nil {
+				senderIdentity, serr := w.store.GetIdentityByCanonical(
+					identity.AccountID,
+					sqlite.IdentityKind(key.Kind),
+					key.Canonical,
+				)
+				if serr == nil && senderIdentity.IsSelf {
+					return true, nil
+				}
+				if serr != nil && !errors.Is(serr, sqlite.ErrNotFound) {
+					return false, serr
+				}
+			}
+		}
+		return false, nil
 	}
 	return identity.IsSelf, nil
 }

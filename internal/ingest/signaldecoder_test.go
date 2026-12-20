@@ -1046,6 +1046,50 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("incoming replay erased migrated reply_to_remote_id: %+v, want %q", inAfter, inReplyParent)
 	}
 
+	// Verified self ACI alias equivalence: a migrated numeric row attributed to
+	// a self ACI identity (IsSelf=true) must match a live phone replay from a
+	// self E.164 identity (IsSelf=true) in place without creating a fallback.
+	const selfAliasTS = int64(1_700_000_009_800)
+	selfACIRec, err := harness.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "self-aci-identity",
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("signal_aci"),
+		CanonicalValue: "88888888-7777-6666-5555-444444444444",
+		RawValue:       "88888888-7777-6666-5555-444444444444",
+		IsSelf:         true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertIdentity(self ACI): %v", err)
+	}
+	selfACIID := selfACIRec.IdentityID
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-self-aci-numeric",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  "1700000009800",
+			SenderIdentityID: &selfACIID,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "self ACI original",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     selfAliasTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(self ACI numeric): %v", err)
+	}
+	selfAliasReplay := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000009800,"syncMessage":{"sentMessage":{"timestamp":1700000009800,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"self phone replay"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, selfAliasReplay, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(self alias replay): %v", err)
+	}
+	waitSignalCondition(t, "Signal self phone replay matches self ACI numeric row in place", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000009800")
+		return err == nil && msg.Body == "self phone replay"
+	})
+	dupSelfFallback := "1700000009800:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15551230000", selfAliasTS)
+	if dup, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, dupSelfFallback); err == nil {
+		t.Fatalf("self phone replay duplicated verified self ACI row into fallback %q: %+v", dupSelfFallback, dup)
+	}
+
 	// Freshly projected outgoing Signal sync transcripts (without migration
 	// fixtures) must persist account ownership so a second account's transcript
 	// at the same (conversation, timestamp) lands under its composite fallback

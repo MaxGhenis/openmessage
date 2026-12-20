@@ -783,10 +783,12 @@ func (s *Store) migrate() error {
 			target_author TEXT NOT NULL,
 			actor_id TEXT NOT NULL,
 			message_id TEXT NOT NULL,
+			emoji TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (conversation_id, target_timestamp, target_author, actor_id)
 		)`); err != nil {
 		return fmt.Errorf("create signal_nearby_reaction_targets table: %w", err)
 	}
+	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN emoji TEXT NOT NULL DEFAULT ''`)
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)

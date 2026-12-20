@@ -1104,35 +1104,70 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	chainStep{at: 110_000, body: "normalized ACI fallback replayed", mine: true}.receive(b)
+	chainStep{at: 110_000, body: "original unedited replay", mine: true}.receive(b)
 	uncachedPhoneDup := "signal:1700000110000:" + signalIncomingSourceID(thread, chainMe, uncachedACITS, "")
 	if dup, err := b.store.GetMessageByID(uncachedPhoneDup); err != nil || dup != nil {
 		t.Fatalf("live replay with incomplete alias cache duplicated %q alongside %q: %+v, %v", uncachedPhoneDup, uncachedFBID, dup, err)
 	}
-	if gotNorm, err := b.store.GetMessageByID(uncachedFBID); err != nil || gotNorm == nil || gotNorm.Body != "normalized ACI fallback replayed" {
-		t.Fatalf("normalized ACI fallback after replay = %+v, %v", gotNorm, err)
+	// Composite fallback replay must preserve existing non-placeholder Desktop
+	// edited text instead of overwriting it with the original replay body.
+	if gotNorm, err := b.store.GetMessageByID(uncachedFBID); err != nil || gotNorm == nil || gotNorm.Body != "normalized ACI fallback" {
+		t.Fatalf("normalized ACI fallback after replay = %+v, %v; want preserved text", gotNorm, err)
 	}
-	// An incoming phone-number-only quote and outbound replies (legacy & v2)
-	// must also resolve the uniquely owned uncached ACI composite fallback.
+	// Incoming phone-number-only quotes still resolve the uniquely owned
+	// normalized ACI fallback, while outbound quotes require verified alias
+	// provenance before dispatching an ACI-hashed composite fallback.
 	chainStep{
 		at:    115_000,
 		body:  "reply quoting uncached ACI fallback",
-		quote: map[string]any{"id": uncachedACITS, "author": chainMe, "authorNumber": chainMe, "text": "normalized ACI fallback replayed"},
+		quote: map[string]any{"id": uncachedACITS, "author": chainMe, "authorNumber": chainMe, "text": "normalized ACI fallback"},
 	}.receive(b)
 	incomingQuoteReplyID := "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+115_000, "")
 	if gotReply, err := b.store.GetMessageByID(incomingQuoteReplyID); err != nil || gotReply == nil || gotReply.ReplyToID != uncachedFBID {
 		t.Fatalf("incoming phone-only quote ReplyToID = %+v, %v; want %q", gotReply, err, uncachedFBID)
 	}
+	if _, err := b.signalQuoteSpec(thread, uncachedFBID, chainMe); err == nil {
+		t.Fatal("signalQuoteSpec(unverified uncached ACI fallback) succeeded, want error until alias provenance is verified")
+	}
+	b.mu.Lock()
+	if b.contactByACI == nil {
+		b.contactByACI = map[string]string{}
+	}
+	b.contactByACI[uncachedACI] = chainMe
+	b.mu.Unlock()
 	if spec, err := b.signalQuoteSpec(thread, uncachedFBID, chainMe); err != nil || spec.timestampMS != uncachedACITS || spec.author != chainMe {
-		t.Fatalf("signalQuoteSpec(uncached ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
+		t.Fatalf("signalQuoteSpec(verified ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
 	}
 	if spec, err := b.replyQuoteSpec(thread, ReplyTarget{
 		RemoteID: uncachedSource,
 		AuthorID: chainMe,
 		SentAt:   time.UnixMilli(uncachedACITS),
-		Text:     "normalized ACI fallback replayed",
+		Text:     "normalized ACI fallback",
 	}, chainMe); err != nil || spec.timestampMS != uncachedACITS || spec.author != chainMe {
-		t.Fatalf("replyQuoteSpec(uncached ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
+		t.Fatalf("replyQuoteSpec(verified ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
+	}
+	b.mu.Lock()
+	delete(b.contactByACI, uncachedACI)
+	b.mu.Unlock()
+
+	// Displaced outgoing v2 reaction targets (numeric and hash-verified
+	// composite) must resolve with the displaced author and authoritative send
+	// timestamp, while an unverified displaced composite must fail.
+	dispReactComp := fmt.Sprintf("%d:%s", uncachedACITS, signalIncomingSourceID(thread, oldMe, uncachedACITS, ""))
+	if args, err := ReactionTargetArgsForConversation(thread, ReactionTarget{
+		RemoteID: fmt.Sprint(uncachedACITS), AuthorID: oldMe, DisplacedOutgoing: true,
+	}, chainMe); err != nil || strings.Join(args, " ") != fmt.Sprintf("-a %s -t %d", oldMe, uncachedACITS) {
+		t.Fatalf("ReactionTargetArgsForConversation(displaced numeric) = (%q, %v)", args, err)
+	}
+	if args, err := ReactionTargetArgsForConversation(thread, ReactionTarget{
+		RemoteID: dispReactComp, AuthorID: oldMe, DisplacedOutgoing: true,
+	}, chainMe); err != nil || strings.Join(args, " ") != fmt.Sprintf("-a %s -t %d", oldMe, uncachedACITS) {
+		t.Fatalf("ReactionTargetArgsForConversation(displaced composite) = (%q, %v)", args, err)
+	}
+	if _, err := ReactionTargetArgsForConversation(thread, ReactionTarget{
+		RemoteID: fmt.Sprintf("%d:0000000000000000000000000000000000000000", uncachedACITS), AuthorID: oldMe, DisplacedOutgoing: true,
+	}, chainMe); err == nil {
+		t.Fatal("ReactionTargetArgsForConversation(unverified displaced composite) succeeded, want error")
 	}
 	// Uniqueness check must scan the complete timestamp bucket (not truncate at
 	// 10 rows) and require a non-empty account.

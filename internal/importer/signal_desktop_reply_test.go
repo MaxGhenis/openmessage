@@ -1747,10 +1747,15 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		}
 		support5 := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{
-				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tPhoneRescan},
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tPhoneRescan + 1_000},
 			},
 			Messages: []signalDesktopMessageRow{
 				{ID: "phone-rescan-out", ConversationID: "peer", Type: "outgoing", Body: "existing aci fallback updated", SentAt: tPhoneRescan, ReceivedAt: tPhoneRescan},
+				{
+					ID: "phone-rescan-reply", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "quoting normalized aci fallback", SentAt: tPhoneRescan + 1_000, ReceivedAt: tPhoneRescan + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tPhoneRescan, me),
+				},
 			},
 		})
 		if res, err := (&SignalDesktop{SupportDir: support5, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
@@ -1762,6 +1767,10 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		phoneDupID := fmt.Sprintf("signal:%d:%s", tPhoneRescan, v2keys.SignalIncomingSourceID(thread, me, tPhoneRescan))
 		if dup, err := store.GetMessageByID(phoneDupID); err != nil || dup != nil {
 			t.Fatalf("phone-only rescan created duplicate composite fallback %q: %+v, %v", phoneDupID, dup, err)
+		}
+		phoneReplyID, _ := signalDesktopMessageIDs(thread, taylor, tPhoneRescan+1_000, "", false)
+		if gotRep, err := store.GetMessageByID(phoneReplyID); err != nil || gotRep == nil || gotRep.ReplyToID != aciFallbackID {
+			t.Fatalf("phone-only Desktop quote ReplyToID = %+v, %v; want %q", gotRep, err, aciFallbackID)
 		}
 	})
 }

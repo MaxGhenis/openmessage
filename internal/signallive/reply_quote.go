@@ -195,34 +195,11 @@ func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, accoun
 	return b.resolveQuoteSpecWithStore(conversationID, reply, account)
 }
 
-// resolveQuoteSpecWithStore resolves quote parameters using known account
-// aliases first and falls back to SQLite's uniquely verified owned composite
-// fallback when an ACI-hashed fallback's alias isn't cached yet.
+// resolveQuoteSpecWithStore resolves quote parameters strictly against the
+// bridge's verified account aliases without overriding a failed composite hash
+// check.
 func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTarget, account string) (signalQuoteSpec, error) {
-	spec, err := resolveQuoteSpecForAliases(conversationID, target, account, b.accountAliases(account), b.resolveContactAddress)
-	if err == nil || b == nil || b.store == nil {
-		return spec, err
-	}
-	author := normalizeSignalAddress(target.AuthorID)
-	self := author == "" || addressesMatch(author, account)
-	if !self {
-		return spec, err
-	}
-	fbTS, _, isFallback := signalFallbackTimestamp(target.RemoteID)
-	if !isFallback {
-		return spec, err
-	}
-	ownedFB, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, fbTS)
-	if fbCount != 1 || ownedFB == nil {
-		return spec, err
-	}
-	wantRemote := strings.TrimPrefix(strings.TrimSpace(target.RemoteID), "signal:")
-	if ownedFB.SourceID != wantRemote && ownedFB.MessageID != strings.TrimSpace(target.RemoteID) {
-		return spec, err
-	}
-	verified := target
-	verified.RemoteID = strconv.FormatInt(fbTS, 10)
-	return resolveQuoteSpecForAliases(conversationID, verified, account, b.accountAliases(account), b.resolveContactAddress)
+	return resolveQuoteSpecForAliases(conversationID, target, account, b.accountAliases(account), b.resolveContactAddress)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message
