@@ -25,6 +25,10 @@ const signalMessagesEditedAtQuery = `
 // targeted a local row that was concurrently reclassified as received-only.
 var ErrSignalOutgoingReceivedConflict = errors.New("signal outgoing destination occupied by received-only row")
 
+// ErrSignalOutgoingOwnerConflict reports that an outgoing Signal message
+// targeted a row concurrently claimed by another conversation or account.
+var ErrSignalOutgoingOwnerConflict = errors.New("signal outgoing destination occupied by incompatible conversation or sender")
+
 // IsSignalDesktopEdited reports whether messageID carries Signal Desktop edit
 // provenance in signal_desktop_edited.
 func (s *Store) IsSignalDesktopEdited(messageID string) (bool, error) {
@@ -639,6 +643,60 @@ func (s *Store) RecordSignalAccountAlias(account, alias string) error {
 	return err
 }
 
+// GetVerifiedSignalAliases returns unambiguous 1:1 verified Signal aliases for
+// addr from signal_account_aliases (checking both directions). If addr maps to
+// multiple distinct peers (or its peer maps to multiple distinct peers), nil is
+// returned so ambiguous links never conflate separate accounts.
+func (s *Store) GetVerifiedSignalAliases(addr string) ([]string, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT account, alias FROM signal_account_aliases`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	edges := map[string]map[string]string{}
+	addEdge := func(a, b string) {
+		aTrim, bTrim := strings.TrimSpace(a), strings.TrimSpace(b)
+		if aTrim == "" || bTrim == "" || strings.EqualFold(aTrim, bTrim) {
+			return
+		}
+		aLower, bLower := strings.ToLower(aTrim), strings.ToLower(bTrim)
+		if edges[aLower] == nil {
+			edges[aLower] = map[string]string{}
+		}
+		edges[aLower][bLower] = bTrim
+		if edges[bLower] == nil {
+			edges[bLower] = map[string]string{}
+		}
+		edges[bLower][aLower] = aTrim
+	}
+	for rows.Next() {
+		var a, b string
+		if err := rows.Scan(&a, &b); err != nil {
+			return nil, err
+		}
+		addEdge(a, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	set := edges[strings.ToLower(addr)]
+	if len(set) != 1 {
+		return nil, nil
+	}
+	var peerKey, peerVal string
+	for k, v := range set {
+		peerKey, peerVal = k, v
+	}
+	if len(edges[peerKey]) != 1 {
+		return nil, nil
+	}
+	return []string{peerVal}, nil
+}
+
 func isSignalPlaceholderBody(body string) bool {
 	switch strings.TrimSpace(body) {
 	case "", "[Photo]", "[Video]", "[Audio]", "[Voice Note]", "[File]", "[Attachment]", "[Sticker]", "[GIF]", "[Media]", "[Contact]":
@@ -809,7 +867,7 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 				return ErrSignalOutgoingReceivedConflict
 			}
 			if incompat {
-				return fmt.Errorf("signal outgoing destination %s occupied by incompatible conversation or sender", copyMsg.MessageID)
+				return fmt.Errorf("%w: %s", ErrSignalOutgoingOwnerConflict, copyMsg.MessageID)
 			}
 		}
 	}
@@ -1132,7 +1190,10 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			}
 		}
 		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > curServerTS && desktopReactions != curReactions {
-			if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, desktopReactions, copyMsg.MessageID); err != nil {
+			if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = MAX(signal_reaction_server_ts, ?) WHERE message_id = ?`, desktopReactions, desktopServerTS, copyMsg.MessageID); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
+			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, desktopReactions, desktopServerTS); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
 		}
@@ -1655,20 +1716,34 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 				return false, prevErr
 			}
 			if prevErr == nil && prevRemoved == 0 && prevID != "" && prevID != messageID && removePrevious != nil {
-				var prevStored string
-				if err := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, prevID).Scan(&prevStored); err == nil {
-					nextPrev, prevChanged, err := removePrevious(prevStored, prevEmoji)
-					if err != nil {
-						return false, err
-					}
-					if prevChanged {
-						if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextPrev, prevID); err != nil {
+				// Do not erase prevID's reaction if another active record for
+				// this actor (from a distinct target) independently owns a
+				// reaction on prevID.
+				var otherActive int
+				if cErr := tx.QueryRow(`
+					SELECT COUNT(*) FROM signal_nearby_reaction_targets
+					WHERE message_id = ? AND actor_id = ? AND removed = 0
+						AND NOT (conversation_id = ? AND target_timestamp = ? AND target_author = ?)`,
+					prevID, actorID, redirectConv, targetTS, targetAuthor,
+				).Scan(&otherActive); cErr != nil {
+					return false, cErr
+				}
+				if otherActive == 0 {
+					var prevStored string
+					if err := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, prevID).Scan(&prevStored); err == nil {
+						nextPrev, prevChanged, err := removePrevious(prevStored, prevEmoji)
+						if err != nil {
 							return false, err
 						}
-						changed = true
+						if prevChanged {
+							if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextPrev, prevID); err != nil {
+								return false, err
+							}
+							changed = true
+						}
+					} else if !errors.Is(err, sql.ErrNoRows) {
+						return false, err
 					}
-				} else if !errors.Is(err, sql.ErrNoRows) {
-					return false, err
 				}
 			}
 			// Retain per-actor ordering state pointing at the exact message so
@@ -1788,6 +1863,33 @@ func (s *Store) RemoveSignalNearbyReactionTarget(
 	if mErr != nil {
 		return false, false, mErr
 	}
+	// Before removing the actor's reaction from messageID, verify no other
+	// active record (e.g. an independent exact reaction directly on messageID)
+	// owns a reaction by this actor on messageID. If another active record
+	// exists, retire this guessed redirect without mutating messages.reactions.
+	var otherActive int
+	if cErr := tx.QueryRow(`
+		SELECT COUNT(*) FROM signal_nearby_reaction_targets
+		WHERE message_id = ? AND actor_id = ? AND removed = 0
+			AND NOT (conversation_id = ? AND target_timestamp = ? AND target_author = ?)`,
+		messageID, actorID, conversationID, targetTS, targetAuthor,
+	).Scan(&otherActive); cErr != nil {
+		return false, false, cErr
+	}
+	if otherActive > 0 {
+		if _, err := tx.Exec(`
+			UPDATE signal_nearby_reaction_targets
+			SET removed = 1, last_server_ts = MAX(last_server_ts, ?)
+			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+			serverTS, conversationID, targetTS, targetAuthor, actorID,
+		); err != nil {
+			return false, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
 	nextReactions, didChange, matched, err := remove(stored, prevEmoji)
 	if err != nil {
 		return false, false, err
@@ -1898,6 +2000,88 @@ func parseSignalEditTimes(stored string) []int64 {
 		}
 	}
 	return times
+}
+
+func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions string, desktopServerTS int64) error {
+	if desktopServerTS <= 0 {
+		return nil
+	}
+	var items []struct {
+		Emoji  string   `json:"emoji"`
+		Actors []string `json:"actors"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(desktopReactions)), &items); err != nil {
+		return nil
+	}
+	desktopByActor := map[string]string{}
+	for _, item := range items {
+		emoji := strings.TrimSpace(item.Emoji)
+		if emoji == "" {
+			continue
+		}
+		for _, actor := range item.Actors {
+			key := strings.ToLower(strings.TrimSpace(actor))
+			if key != "" {
+				desktopByActor[key] = emoji
+			}
+		}
+	}
+	type targetRow struct {
+		convID   string
+		targetTS int64
+		author   string
+		actorID  string
+		removed  int
+		lastTS   int64
+	}
+	rows, err := tx.Query(`
+		SELECT conversation_id, target_timestamp, target_author, actor_id, removed, last_server_ts
+		FROM signal_nearby_reaction_targets
+		WHERE message_id = ?`, messageID)
+	if err != nil {
+		return err
+	}
+	var targets []targetRow
+	for rows.Next() {
+		var r targetRow
+		if err := rows.Scan(&r.convID, &r.targetTS, &r.author, &r.actorID, &r.removed, &r.lastTS); err != nil {
+			rows.Close()
+			return err
+		}
+		targets = append(targets, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range targets {
+		if r.lastTS >= desktopServerTS {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(r.actorID))
+		if newEmoji, active := desktopByActor[key]; active {
+			if _, err := tx.Exec(`
+				UPDATE signal_nearby_reaction_targets
+				SET emoji = ?, removed = 0, last_server_ts = ?
+				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+				newEmoji, desktopServerTS, r.convID, r.targetTS, r.author, r.actorID,
+			); err != nil {
+				return err
+			}
+		} else if r.removed == 0 {
+			if _, err := tx.Exec(`
+				UPDATE signal_nearby_reaction_targets
+				SET removed = 1, last_server_ts = ?
+				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+				desktopServerTS, r.convID, r.targetTS, r.author, r.actorID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func signalStoredReactionsContainActor(stored, actorID string) bool {

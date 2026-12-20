@@ -1843,4 +1843,50 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if gotSenderlessLocal == nil || gotSenderlessLocal.ReplyToID != "" {
 		t.Fatalf("reply quoting non-current author matched senderless local = %+v, want empty", gotSenderlessLocal)
 	}
+
+	// Historical phone-only quote targeting an ACI-owned local message after an
+	// account switch must resolve through verified signal_account_aliases.
+	const prevACI = "33334444-5555-6666-7777-888899990000"
+	if err := b.store.RecordSignalAccountAlias(prevAcct, prevACI); err != nil {
+		t.Fatal(err)
+	}
+	const prevACILocalTS = chainStart + 99_000
+	prevACILocalID := localOutgoingMessageID(thread, prevACILocalTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: prevACILocalID, ConversationID: thread, SenderName: "Old Me", SenderNumber: prevACI,
+		Body: "historical ACI-owned local", TimestampMS: prevACILocalTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(prevACILocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 100_000, body: "phone quote of historical ACI local", quote: quoteOf(99_000, prevAcct)}.receive(b)
+	allAfterAlias, err := b.store.GetMessagesByConversation(thread, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotAliasHist *db.Message
+	for _, msg := range allAfterAlias {
+		if msg.Body == "phone quote of historical ACI local" {
+			gotAliasHist = msg
+			break
+		}
+	}
+	if gotAliasHist == nil || gotAliasHist.ReplyToID != prevACILocalID {
+		t.Fatalf("phone-only quote of historical ACI local = %+v, want ReplyToID=%q", gotAliasHist, prevACILocalID)
+	}
+
+	// Mixed-case ACI actor IDs in reaction JSON must match case-insensitively
+	// across add, replace (no double-counting), and remove.
+	rx1, chg1, err := updateStoredReactions("", "AAAA1111-2222-3333-4444-555566667777", "👍")
+	if err != nil || !chg1 || !strings.Contains(rx1, `"count":1`) {
+		t.Fatalf("uppercase ACI reaction add = (%q, %v, %v)", rx1, chg1, err)
+	}
+	rx2, chg2, err := updateStoredReactions(rx1, "aaaa1111-2222-3333-4444-555566667777", "🔥")
+	if err != nil || !chg2 || strings.Contains(rx2, "👍") || !strings.Contains(rx2, `"count":1`) {
+		t.Fatalf("lowercase ACI reaction replace = (%q, %v, %v); want single 🔥 without 👍", rx2, chg2, err)
+	}
+	rx3, chg3, err := updateStoredReactions(rx2, "AaAa1111-2222-3333-4444-555566667777", "")
+	if err != nil || !chg3 || rx3 != "" {
+		t.Fatalf("mixed-case ACI reaction remove = (%q, %v, %v); want empty", rx3, chg3, err)
+	}
 }

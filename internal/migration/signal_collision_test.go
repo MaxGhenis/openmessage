@@ -797,8 +797,16 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		LastMessageTS: aciOnlyTS, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
 	}))
 	aciOnlyCompUpper := "1700000105000:" + v2keys.SignalIncomingSourceID(thread, aciOnlySelfUpper, aciOnlyTS)
+	// Colliding numeric row owned by another account + lowercase ACI sender with
+	// uppercase-derived composite hash: signalCollisionOwnership must recognize
+	// the differently-cased ACI hash so aciOnlySelf keeps is_self=1.
 	mustNoError(t, legacy7.UpsertMessage(&legacydb.Message{
-		MessageID: "signal:" + aciOnlyCompUpper, ConversationID: thread, SenderName: "Me", SenderNumber: aciOnlySelfUpper,
+		MessageID: "signal:1700000105000", ConversationID: thread, SenderName: "Old", SenderNumber: oldMe,
+		Body: "other account numeric at aciOnlyTS", TimestampMS: aciOnlyTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000105000",
+	}))
+	mustNoError(t, legacy7.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:" + aciOnlyCompUpper, ConversationID: thread, SenderName: "Me", SenderNumber: aciOnlySelf,
 		Body: "aci-only composite send", TimestampMS: aciOnlyTS, Status: "sent", IsFromMe: true,
 		SourcePlatform: "signal", SourceID: aciOnlyCompUpper,
 	}))

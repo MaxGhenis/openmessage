@@ -426,7 +426,25 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 				continue
 			}
 			prev, ok := tombstones[key]
-			if !ok || lastTS > prev.lastTS || (lastTS == prev.lastTS && removed != 0) {
+			// If an actor has both a retired guessed record (removed=1) and an
+			// independent active record (removed=0) on this message group, the
+			// active record must remain active rather than being suppressed by
+			// the unrelated retired redirect.
+			if !ok {
+				tombstones[key] = actorMeta{
+					emoji:   strings.TrimSpace(emoji),
+					removed: removed != 0,
+					lastTS:  lastTS,
+				}
+			} else if prev.removed && removed == 0 {
+				tombstones[key] = actorMeta{
+					emoji:   strings.TrimSpace(emoji),
+					removed: false,
+					lastTS:  lastTS,
+				}
+			} else if !prev.removed && removed != 0 {
+				// Keep the independent active record active.
+			} else if lastTS > prev.lastTS {
 				tombstones[key] = actorMeta{
 					emoji:   strings.TrimSpace(emoji),
 					removed: removed != 0,

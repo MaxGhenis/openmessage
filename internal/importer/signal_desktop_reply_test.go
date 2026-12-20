@@ -1942,5 +1942,39 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if gotRepSL, err := store.GetMessageByID(repSenderlessID); err != nil || gotRepSL == nil || gotRepSL.ReplyToID != "" {
 			t.Fatalf("Desktop reply quoting non-current author matched senderless local = %+v, %v; want empty", gotRepSL, err)
 		}
+		// Historical phone-only Desktop quote targeting an ACI-owned local row
+		// after an account switch must resolve through verified aliases.
+		const oldAcctACI = "99998888-7777-6666-5555-444433332222"
+		if err := store.RecordSignalAccountAlias(oldAcct, oldAcctACI); err != nil {
+			t.Fatal(err)
+		}
+		const tPrevACILocal = ts + 110_000
+		prevACILocalDeskID, _ := signalDesktopMessageIDs(thread, oldAcctACI, tPrevACILocal, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: prevACILocalDeskID, ConversationID: thread, SenderNumber: oldAcctACI,
+			Body: "historical ACI desktop local", TimestampMS: tPrevACILocal, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: strings.TrimPrefix(prevACILocalDeskID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support11 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tPrevACILocal + 2_000},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "reply-phone-to-prev-aci", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "desktop phone quote of prev ACI", SentAt: tPrevACILocal + 1_000, ReceivedAt: tPrevACILocal + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tPrevACILocal, oldAcct),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support11, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("prev ACI alias quote ImportFromDB = %+v, %v", res, err)
+		}
+		repPrevACIID, _ := signalDesktopMessageIDs(thread, taylor, tPrevACILocal+1_000, "", false)
+		if gotRepACI, err := store.GetMessageByID(repPrevACIID); err != nil || gotRepACI == nil || gotRepACI.ReplyToID != prevACILocalDeskID {
+			t.Fatalf("Desktop phone-only quote of historical ACI local = %+v, %v; want %q", gotRepACI, err, prevACILocalDeskID)
+		}
 	})
 }

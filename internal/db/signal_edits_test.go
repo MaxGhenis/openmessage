@@ -1267,6 +1267,81 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("raced direct removal stranded reaction on B: %+v, %v", gotRaceB, err)
 	}
 
+	// Desktop reaction refresh (serverTS=200 replacing 👍@100 with 🔥) must
+	// reconcile signal_nearby_reaction_targets in the same tx so a later live
+	// removal of 🔥@300 succeeds instead of failing an emoji mismatch.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:desk-rx-reconcile-22800", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "desktop rx reconcile", TimestampMS: 22_800, SourcePlatform: "signal", SourceID: "desk-rx-reconcile-22800",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:desk-rx-reconcile-22800", 100, "signal:+1", 22_800, "+1", "+9", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+9"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:desk-rx-reconcile-22800", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "desktop rx reconcile", TimestampMS: 22_800, SourcePlatform: "signal", SourceID: "desk-rx-reconcile-22800",
+	}, "+1", nil, true, "", "", "", "", `[{"emoji":"🔥","count":1,"actors":["+9"]}]`, 200, 0); err != nil {
+		t.Fatal(err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_800, "+1", "+9", 300,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🔥" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || !changed {
+		t.Fatalf("live removal of Desktop-replaced emoji = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+
+	// Reversed order: guessed reaction targeting missing T lands on X, then
+	// actor independently reacts directly to X (same emoji), then removal
+	// targeting T arrives -> must retire T's redirect WITHOUT erasing X's reaction.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:indep-exact-22900", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "message X", TimestampMS: 22_900, SourcePlatform: "signal", SourceID: "indep-exact-22900",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:indep-exact-22900", 100, "signal:+1", 22_950, "+1", "+10", "👍", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+10"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:indep-exact-22900", 200, "signal:+1", 22_900, "+1", "+10", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+10"]}]`, false, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_950, "+1", "+10", 300,
+		func(string, string) (string, bool, bool, error) { return "", true, true, nil },
+	); err != nil || !handled || changed {
+		t.Fatalf("removing guessed redirect while independent exact reaction exists = (%v, %v, %v), want (true, false, nil)", handled, changed, err)
+	}
+	if gotIndepX, err := store.GetMessageByID("signal:indep-exact-22900"); err != nil || gotIndepX == nil || !strings.Contains(gotIndepX.Reactions, "👍") {
+		t.Fatalf("guessed removal erased independent exact reaction on X: %+v, %v", gotIndepX, err)
+	}
+
+	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns
+	// ErrSignalOutgoingOwnerConflict when another account concurrently claimed
+	// the target row so callers can retry without carrying over borrowed fields.
+	if err := store.UpsertSignalOutgoingMessage(&Message{
+		MessageID: "signal:21000", ConversationID: "signal:+1", SenderNumber: "+15551112222",
+		Body: "account B retryable", TimestampMS: 21_000, IsFromMe: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "21000",
+	}, []string{"+15551112222"}, "", "", true); !errors.Is(err, ErrSignalOutgoingOwnerConflict) {
+		t.Fatalf("UpsertSignalOutgoingMessage(owner conflict, empty fallback) = %v, want ErrSignalOutgoingOwnerConflict", err)
+	}
+
 	// Surviving pre-v0.2.9 legacy body-hashed message sent at T must beat
 	// another message edited at T by the same author in SignalQuotedMessageID.
 	if err := store.UpsertSignalEdit(&Message{

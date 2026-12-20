@@ -1335,18 +1335,7 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 			_, suffix, hasSep := strings.Cut(strings.TrimSpace(rawRemoteMessageID(m)), ":")
 			parsedTS, parseErr := strconv.ParseInt(tsStr, 10, 64)
 			if hasSep && parseErr == nil && parsedTS > 0 {
-				if v2keys.SignalIncomingSourceID(m.ConversationID, strings.TrimSpace(m.SenderNumber), parsedTS) == suffix {
-					verifiedFB = true
-				} else {
-					for _, alias := range verifiedAliases[rawLower] {
-						if v2keys.SignalIncomingSourceID(m.ConversationID, alias, parsedTS) == suffix ||
-							v2keys.SignalIncomingSourceID(m.ConversationID, strings.ToLower(alias), parsedTS) == suffix ||
-							v2keys.SignalIncomingSourceID(m.ConversationID, strings.ToUpper(alias), parsedTS) == suffix {
-							verifiedFB = true
-							break
-						}
-					}
-				}
+				verifiedFB = signalCompositeHashMatchesSenderOrAlias(m.ConversationID, m.SenderNumber, parsedTS, suffix, verifiedAliases)
 			}
 		}
 		if !isFallback || verifiedFB {
@@ -1648,12 +1637,44 @@ func deriveRemoteMessageID(message legacyMessage) string {
 	return rawRemoteMessageID(message)
 }
 
+func signalCompositeHashMatchesSeed(conversationID, seed string, ts int64, suffix string) bool {
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		return false
+	}
+	if v2keys.SignalIncomingSourceID(conversationID, seed, ts) == suffix {
+		return true
+	}
+	if isSignalACI(seed) {
+		if v2keys.SignalIncomingSourceID(conversationID, strings.ToLower(seed), ts) == suffix ||
+			v2keys.SignalIncomingSourceID(conversationID, strings.ToUpper(seed), ts) == suffix {
+			return true
+		}
+	}
+	return false
+}
+
+func signalCompositeHashMatchesSenderOrAlias(conversationID, senderRaw string, ts int64, suffix string, verifiedAliases map[string][]string) bool {
+	sender := strings.TrimSpace(senderRaw)
+	if sender == "" {
+		return false
+	}
+	if signalCompositeHashMatchesSeed(conversationID, sender, ts, suffix) {
+		return true
+	}
+	for _, alias := range verifiedAliases[strings.ToLower(sender)] {
+		if signalCompositeHashMatchesSeed(conversationID, alias, ts, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func deriveRemoteMessageIDForAliases(message legacyMessage, verifiedAliases map[string][]string) string {
 	raw := rawRemoteMessageID(message)
 	// Canonicalize an ACI-hashed composite fallback ("<ts>:<40-hex>") to the
-	// normalized E.164 hash ONLY when the stored suffix is proven to come from
-	// a verified Signal ACI alias of that E.164 sender — never for unverified
-	// or mismatched phone-number hashes.
+	// normalized E.164 hash (or lowercase ACI hash) ONLY when the stored suffix
+	// is proven to come from the sender or a verified Signal ACI alias.
 	if message.IsFromMe && normalizeLegacyPlatform(message.Platform) == "signal" {
 		if rawTS, suffix, ok := strings.Cut(strings.TrimSpace(raw), ":"); ok &&
 			isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
@@ -1661,25 +1682,16 @@ func deriveRemoteMessageIDForAliases(message legacyMessage, verifiedAliases map[
 				if parsedTS, err := strconv.ParseInt(rawTS, 10, 64); err == nil && parsedTS > 0 {
 					if isE164(sender) {
 						for _, alias := range verifiedAliases[strings.ToLower(sender)] {
-							if isSignalACI(alias) && (v2keys.SignalIncomingSourceID(message.ConversationID, alias, parsedTS) == suffix ||
-								v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToLower(alias), parsedTS) == suffix ||
-								v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToUpper(alias), parsedTS) == suffix) {
+							if isSignalACI(alias) && signalCompositeHashMatchesSeed(message.ConversationID, alias, parsedTS, suffix) {
 								if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS); canonHash != suffix {
 									return rawTS + ":" + canonHash
 								}
 							}
 						}
-					} else if isSignalACI(sender) {
-						// Canonicalize an uppercase/mixed-case ACI-hashed composite
-						// to lowercase ACI (or verified E.164 hash if linked) so
-						// post-migration phone/ACI replays always match in place.
-						if v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS) == suffix ||
-							v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToUpper(sender), parsedTS) == suffix ||
-							v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToLower(sender), parsedTS) == suffix {
-							canonSeed := strings.ToLower(sender)
-							if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, canonSeed, parsedTS); canonHash != suffix {
-								return rawTS + ":" + canonHash
-							}
+					} else if isSignalACI(sender) && signalCompositeHashMatchesSeed(message.ConversationID, sender, parsedTS, suffix) {
+						canonSeed := strings.ToLower(sender)
+						if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, canonSeed, parsedTS); canonHash != suffix {
+							return rawTS + ":" + canonHash
 						}
 					}
 				}

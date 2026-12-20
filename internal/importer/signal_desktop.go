@@ -1257,19 +1257,28 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		ids = append(ids, id, received)
 		ids = append(ids, altReceivedIDs...)
 	} else {
-		// Also check outgoing numeric and author-hashed composite fallback IDs
-		// for explicitly identified historical authors (e.g. a previously linked
-		// account). Because mine is false, SignalQuotedMessageID enforces a
-		// positive matching sender and never matches senderless rows.
+		// Also check outgoing numeric, author-hashed composite fallback, and
+		// deterministic local IDs for explicitly identified historical authors
+		// (expanding through unambiguous verified aliases). Because mine is
+		// false, SignalQuotedMessageID enforces a positive matching sender and
+		// never matches senderless rows.
 		tsStr := strconv.FormatInt(quote.ID, 10)
 		ids = append(ids, "signal:"+tsStr)
+		expanded := append([]string{}, authors...)
+		for _, cand := range authors {
+			expanded = append(expanded, signalDesktopAccountAliases(cand, byServiceID, byE164)...)
+			if aliases, aErr := store.GetVerifiedSignalAliases(cand); aErr == nil {
+				expanded = append(expanded, aliases...)
+			}
+		}
 		seenFB := map[string]bool{}
-		for _, candidate := range authors {
+		for _, candidate := range expanded {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "" || seenFB[strings.ToLower(candidate)] {
 				continue
 			}
 			seenFB[strings.ToLower(candidate)] = true
+			authors = append(authors, candidate)
 			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
 		}
 		localOutID, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", true)

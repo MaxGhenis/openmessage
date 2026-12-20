@@ -3277,13 +3277,18 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			}
 		}
 		conflictFallbackID := ""
-		if timestamp > 0 {
+		// Only permit in-tx fallback redirection when msg was constructed fresh
+		// from the sync transcript (existingMsg == nil); if existingMsg was
+		// matched before tx began and another account concurrently claimed it,
+		// return ErrSignalOutgoingOwnerConflict so we retry cleanly without
+		// copying the other account's body/attachment/reply onto our fallback.
+		if existingMsg == nil && timestamp > 0 {
 			if normAcct := normalizeSignalAddress(account); normAcct != "" {
 				conflictFallbackID = "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAcct, timestamp, "")
 			}
 		}
 		if err := b.store.UpsertSignalOutgoingMessage(msg, b.accountAliases(account), conflictFallbackID, placeholderID, existingMsg == nil || exactMatch); err != nil {
-			if errors.Is(err, db.ErrSignalOutgoingReceivedConflict) && attempt == 0 {
+			if (errors.Is(err, db.ErrSignalOutgoingReceivedConflict) || errors.Is(err, db.ErrSignalOutgoingOwnerConflict)) && attempt == 0 {
 				continue
 			}
 			return err
@@ -4379,8 +4384,9 @@ func parseStoredReactions(value string) ([]storedReaction, error) {
 }
 
 func reactionActorIndex(actors []string, actorID string) int {
+	actorID = strings.TrimSpace(actorID)
 	for i, actor := range actors {
-		if actor == actorID {
+		if strings.EqualFold(strings.TrimSpace(actor), actorID) {
 			return i
 		}
 	}
@@ -4937,17 +4943,25 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	} else if len(authors) > 0 {
 		// A reply may also quote an outgoing message from a previously linked
-		// account (stored under signal:<ts> or its author-hashed composite
-		// fallback). SignalQuotedMessageID requires a positive matching stored
-		// sender when mine is false, keeping senderless rows restricted to mine.
+		// account (stored under signal:<ts>, its author-hashed composite
+		// fallback, or signal:local:<hash>). Expand through unambiguous verified
+		// phone <-> ACI aliases while keeping mine=false so senderless rows
+		// remain restricted to the current account.
 		ids = append(ids, "signal:"+tsStr)
+		expanded := append([]string{}, authors...)
+		for _, a := range authors {
+			if aliases, aErr := b.store.GetVerifiedSignalAliases(a); aErr == nil {
+				expanded = append(expanded, aliases...)
+			}
+		}
 		seenFB := map[string]bool{}
-		for _, author := range authors {
+		for _, author := range expanded {
 			author = normalizeSignalAddress(author)
 			if author == "" || seenFB[strings.ToLower(author)] {
 				continue
 			}
 			seenFB[strings.ToLower(author)] = true
+			authors = append(authors, author)
 			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
 		}
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
