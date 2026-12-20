@@ -672,7 +672,7 @@ func (p *Projector) projectMessageRow(
 	if err != nil {
 		return err
 	}
-	legacyMessage.ReplyToID = p.resolveLegacyReplyID(row.AccountID, legacyConvID, message.ReplyToRemoteID)
+	legacyMessage.ReplyToID = p.resolveLegacyReplyID(ctx, repository, row, legacyConvID, message.ReplyToRemoteID)
 	if row.Kind == sqlite.OutboxKindMedia {
 		attachment, err := p.Outbox.GetOutboxAttachment(ctx, row.OutboxID)
 		if err != nil {
@@ -763,19 +763,83 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message, legacyConvI
 	return projected, nil
 }
 
-func (p *Projector) resolveLegacyReplyID(accountID, legacyConvID string, replyToRemoteID *string) string {
-	fallback := legacyReplyID(accountID, replyToRemoteID)
+func (p *Projector) resolveLegacyReplyID(
+	ctx context.Context,
+	repository *sqlite.MessageRepository,
+	row sqlite.PendingRow,
+	legacyConvID string,
+	replyToRemoteID *string,
+) string {
+	fallback := legacyReplyID(row.AccountID, replyToRemoteID)
 	if fallback == "" || p == nil || p.Legacy == nil || replyToRemoteID == nil {
 		return fallback
 	}
 	remoteID := strings.TrimSpace(*replyToRemoteID)
-	if msg, err := p.Legacy.GetMessageByID(fallback); err == nil && msg != nil && msg.ConversationID == legacyConvID {
+	switch row.AccountID {
+	case whatsappAccountID, signalAccountID:
+		// Prefer authoritative conversation-scoped source_id lookup so a legacy
+		// message whose message_id happens to equal fallback with a different
+		// source_id can never be misselected.
+		if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, remoteID); err == nil && existingID != "" {
+			return existingID
+		}
+		if msg, err := p.Legacy.GetMessageByID(fallback); err == nil && msg != nil && msg.ConversationID == legacyConvID {
+			storedSource := strings.TrimSpace(msg.SourceID)
+			if storedSource == "" || storedSource == remoteID {
+				return fallback
+			}
+			return ""
+		}
+		return fallback
+	case googleAccountID:
+		if msg, err := p.Legacy.GetMessageByID(remoteID); err == nil && msg != nil && msg.ConversationID == legacyConvID {
+			return remoteID
+		}
+		tmpV2ID := db.GoogleV2PlaceholderID(remoteID)
+		if echoedID, err := p.Legacy.GetEchoedMessageIDForTmp(tmpV2ID); err == nil && echoedID != "" {
+			if msg, merr := p.Legacy.GetMessageByID(echoedID); merr == nil && msg != nil && msg.ConversationID == legacyConvID {
+				return echoedID
+			}
+		}
+		if p.Outbox != nil {
+			if parentRow, err := p.Outbox.FindPendingRowByTransportRequestID(ctx, googleAccountID, remoteID); err == nil && parentRow.ConversationID == row.ConversationID {
+				if parentRow.ResultRemoteID != nil {
+					if permID := strings.TrimSpace(*parentRow.ResultRemoteID); permID != "" && permID != remoteID {
+						if msg, merr := p.Legacy.GetMessageByID(permID); merr == nil && msg != nil && msg.ConversationID == legacyConvID {
+							return permID
+						}
+					}
+				}
+				if repository != nil && parentRow.LocalMessageID != nil && strings.TrimSpace(*parentRow.LocalMessageID) != "" {
+					if parentMsg, merr := repository.GetMessage(ctx, *parentRow.LocalMessageID); merr == nil && parentMsg.RemoteMessageID != nil {
+						if permID := strings.TrimSpace(*parentMsg.RemoteMessageID); permID != "" && permID != remoteID {
+							if msg, lerr := p.Legacy.GetMessageByID(permID); lerr == nil && msg != nil && msg.ConversationID == legacyConvID {
+								return permID
+							}
+						}
+					}
+				}
+				if msg, merr := p.Legacy.GetMessageByID(tmpV2ID); merr == nil && msg != nil && msg.ConversationID == legacyConvID {
+					return tmpV2ID
+				}
+				if parentRow.ResultRemoteID != nil {
+					if permID := strings.TrimSpace(*parentRow.ResultRemoteID); permID != "" && permID != remoteID {
+						return permID
+					}
+				}
+				return tmpV2ID
+			}
+		}
+		if msg, err := p.Legacy.GetMessageByID(tmpV2ID); err == nil && msg != nil && msg.ConversationID == legacyConvID {
+			return tmpV2ID
+		}
+		if echoedID, err := p.Legacy.GetEchoedMessageIDForTmp(tmpV2ID); err == nil && echoedID != "" {
+			return echoedID
+		}
+		return fallback
+	default:
 		return fallback
 	}
-	if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, remoteID); err == nil && existingID != "" {
-		return existingID
-	}
-	return fallback
 }
 
 func legacyReplyID(accountID string, replyToRemoteID *string) string {

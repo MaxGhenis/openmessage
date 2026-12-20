@@ -671,8 +671,15 @@ func ResolveConversationIDForRead(
 	}
 	accountID, err := AccountForConversation(legacy, conversationID)
 	if err != nil {
-		// Preserve direct v2 conversation-ID filters or unknown IDs.
-		return conversationID, nil
+		if errors.Is(err, sql.ErrNoRows) {
+			// Preserve direct v2 conversation-ID filters only when no legacy
+			// conversation exists under this ID.
+			return conversationID, nil
+		}
+		if errors.Is(err, ErrPlatformNotSendable) {
+			return "", fmt.Errorf("read pending for conversation %q: %w", conversationID, sqlite.ErrConversationIdentityConflict)
+		}
+		return "", err
 	}
 	_, adoptedID, err := mirrorNaturalKeyWithOptions(legacy, v2, accountID, conversationID, true)
 	if err != nil {

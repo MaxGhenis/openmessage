@@ -649,6 +649,16 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 			return err
 		}
 	}
+	if strings.HasPrefix(toStore.ReplyToID, "whatsapp:") {
+		stanzaID := strings.TrimSpace(strings.TrimPrefix(toStore.ReplyToID, "whatsapp:"))
+		if stanzaID != "" {
+			resolvedReplyID, rerr := resolveWhatsAppReplyToIDTx(tx, toStore.ConversationID, toStore.MessageID, toStore.ReplyToID, stanzaID)
+			if rerr != nil {
+				return rerr
+			}
+			toStore.ReplyToID = resolvedReplyID
+		}
+	}
 
 	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
 		return err
@@ -1711,4 +1721,79 @@ func (s *Store) GetMessageIDByConversationSourceID(conversationID, sourceID stri
 		return "", fmt.Errorf("lookup legacy message by conversation %q and source_id %q: %w", conversationID, sourceID, err)
 	}
 	return messageID, nil
+}
+
+func resolveWhatsAppReplyToIDTx(tx *sql.Tx, conversationID, messageID, candidateReplyID, stanzaID string) (string, error) {
+	// 1. Prefer authoritative conversation-scoped source_id match.
+	var bySource string
+	err := tx.QueryRow(`
+		SELECT message_id
+		FROM messages
+		WHERE conversation_id = ? AND source_id = ?
+		ORDER BY timestamp_ms ASC, message_id ASC
+		LIMIT 1
+	`, conversationID, stanzaID).Scan(&bySource)
+	if err == nil && bySource != "" {
+		return bySource, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+
+	// 2. Validate candidateReplyID if a row exists under that exact message_id.
+	var candidateSource string
+	err = tx.QueryRow(`
+		SELECT source_id
+		FROM messages
+		WHERE conversation_id = ? AND message_id = ?
+		LIMIT 1
+	`, conversationID, candidateReplyID).Scan(&candidateSource)
+	if err == nil {
+		if strings.TrimSpace(candidateSource) == "" || strings.TrimSpace(candidateSource) == stanzaID {
+			return candidateReplyID, nil
+		}
+		// candidateReplyID collides with a distinct message (different source_id).
+		return existingVerifiedReplyToIDTx(tx, conversationID, messageID, "")
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+
+	// 3. Candidate does not exist yet: preserve an existing verified reply link
+	// on this message if present, otherwise keep candidateReplyID.
+	return existingVerifiedReplyToIDTx(tx, conversationID, messageID, candidateReplyID)
+}
+
+func existingVerifiedReplyToIDTx(tx *sql.Tx, conversationID, messageID, fallback string) (string, error) {
+	var existingReply string
+	err := tx.QueryRow(`
+		SELECT reply_to_id
+		FROM messages
+		WHERE conversation_id = ? AND message_id = ?
+		LIMIT 1
+	`, conversationID, messageID).Scan(&existingReply)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fallback, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	existingReply = strings.TrimSpace(existingReply)
+	if existingReply == "" {
+		return fallback, nil
+	}
+	var exists int
+	err = tx.QueryRow(`
+		SELECT 1
+		FROM messages
+		WHERE conversation_id = ? AND message_id = ?
+		LIMIT 1
+	`, conversationID, existingReply).Scan(&exists)
+	if err == nil {
+		return existingReply, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return fallback, nil
+	}
+	return "", err
 }

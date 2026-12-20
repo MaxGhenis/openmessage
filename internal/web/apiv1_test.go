@@ -618,7 +618,7 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
 	leased, err := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
-		Owner: "test-worker", Limit: extraFilteredRows + 10, Duration: time.Minute,
+		Owner: "test-worker", Limit: extraFilteredRows + 10, Duration: time.Minute, Now: time.Now(),
 	})
 	if err != nil || len(leased) != extraFilteredRows+4 {
 		t.Fatalf("LeaseDue(alice sends) = (%d leases, %v), want %d", len(leased), err, extraFilteredRows+4)
@@ -700,19 +700,22 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 		t.Fatalf("GET /api/v1/outbox?conversation_id=%s&limit=1 = %+v, want [%q]", migratedLegacyID, bobLimited, bobSub.OutboxID)
 	}
 
-	// Introducing a shadowing legacy conversation literally named migratedV2ID must
+	// Introducing a shadowing legacy conversation literally named migratedV2ID
+	// (whether on sms or on an unsupported platform like imessage/gchat) must
 	// return empty (conflict) rather than bypassing filtering to leak pending rows.
-	if err := h.legacy.UpsertConversation(&db.Conversation{
-		ConversationID: migratedV2ID, Name: "Shadow Hash Thread",
-		Participants:  `[{"name":"Shadow","number":"+15550008888"}]`,
-		LastMessageTS: 1_700_000_003_000, SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	shadowResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedV2ID, "", nil)
-	assertA3Status(t, shadowResp, http.StatusOK)
-	if shadowPending := decodeA3JSON[[]v1PendingResponse](t, shadowResp.body); len(shadowPending) != 0 {
-		t.Fatalf("GET /api/v1/outbox?conversation_id=%s (shadowing Google hash) = %+v, want empty", migratedV2ID, shadowPending)
+	for _, shadowPlatform := range []string{"sms", "imessage", "gchat"} {
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: migratedV2ID, Name: "Shadow Hash Thread",
+			Participants:  `[{"name":"Shadow","number":"+15550008888"}]`,
+			LastMessageTS: 1_700_000_003_000, SourcePlatform: shadowPlatform,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		shadowResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedV2ID, "", nil)
+		assertA3Status(t, shadowResp, http.StatusOK)
+		if shadowPending := decodeA3JSON[[]v1PendingResponse](t, shadowResp.body); len(shadowPending) != 0 {
+			t.Fatalf("GET /api/v1/outbox?conversation_id=%s (shadowing %s hash) = %+v, want empty", migratedV2ID, shadowPlatform, shadowPending)
+		}
 	}
 }
 

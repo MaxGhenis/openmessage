@@ -192,6 +192,27 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 				t.Fatalf("projected %s ReplyToID %q resolved to (%+v, %v), want existing message in %q",
 					test.name, projectedRow.ReplyToID, target, err, test.legacyThread)
 			}
+			if test.accountID == r5WhatsAppAccountID {
+				// Subsequent live WhatsApp echo carries "whatsapp:" + stanzaID; it must
+				// resolve by source_id and preserve the verified legacy reply link.
+				if err := legacy.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
+					MessageID:      projectedRow.MessageID,
+					ConversationID: test.legacyThread,
+					Body:           body,
+					TimestampMS:    projectedRow.TimestampMS + 100,
+					Status:         "delivered",
+					IsFromMe:       true,
+					ReplyToID:      "whatsapp:" + test.wantQuotedID,
+					SourcePlatform: "whatsapp",
+					SourceID:       test.result,
+				}); err != nil {
+					t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(): %v", err)
+				}
+				afterEcho, err := legacy.GetMessageByID(projectedRow.MessageID)
+				if err != nil || afterEcho == nil || afterEcho.ReplyToID != test.wantLegacyReply {
+					t.Fatalf("after WhatsApp echo ReplyToID = (%+v, %v), want preserved %q", afterEcho, err, test.wantLegacyReply)
+				}
+			}
 			if stray, err := legacy.GetMessagesByConversation(v2ID, 10); err != nil || len(stray) != 0 {
 				t.Fatalf("legacy messages under the v2 hash %q = %+v, %v; want none", v2ID, stray, err)
 			}
