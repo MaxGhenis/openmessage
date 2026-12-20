@@ -163,9 +163,20 @@ func mergeDuplicateRows(
 				SET legacy_send_status = ` + legacySendStatusMergeSQL(
 				"messages.legacy_send_status",
 				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
-				"messages.updated_at_ms",
-				"(SELECT duplicate.updated_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+				"messages.legacy_send_status_at_ms",
+				"(SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
 			) + `,
+					legacy_send_status_at_ms = CASE
+						WHEN (` + legacySendStatusMergeSQL(
+				"messages.legacy_send_status",
+				"(SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+				"messages.legacy_send_status_at_ms",
+				"(SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)",
+			) + `) IS (SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)
+						 AND (SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id) >= messages.legacy_send_status_at_ms
+						THEN (SELECT duplicate.legacy_send_status_at_ms FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id)
+						ELSE messages.legacy_send_status_at_ms
+					END,
 					updated_at_ms = MAX(updated_at_ms, :now_ms)
 				WHERE message_id = :survivor_id
 				  AND (SELECT duplicate.legacy_send_status FROM messages AS duplicate WHERE duplicate.message_id = :duplicate_id) IS NOT NULL

@@ -622,6 +622,14 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	if err != nil {
 		return false, err
 	}
+	evidenceTS := int64(0)
+	if nullableTrimmedString(message.LegacySendStatus) != nil {
+		if message.UpdatedAtMS > 0 {
+			evidenceTS = message.UpdatedAtMS
+		} else if message.OccurredAtMS > 0 {
+			evidenceTS = message.OccurredAtMS
+		}
+	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -633,11 +641,12 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			legacy_send_status_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -649,6 +658,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		evidenceTS,
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -663,16 +673,21 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	}
 	if affected == 0 {
 		if incomingStatus := nullableTrimmedString(message.LegacySendStatus); incomingStatus != nil {
+			histMerged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.legacy_send_status_at_ms", "inc.incoming_ts")
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE messages
-				SET legacy_send_status = `+legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")+`,
+				SET legacy_send_status = `+histMerged+`,
+					legacy_send_status_at_ms = CASE
+						WHEN (`+histMerged+`) IS inc.incoming_status AND inc.incoming_ts >= messages.legacy_send_status_at_ms THEN inc.incoming_ts
+						ELSE messages.legacy_send_status_at_ms
+					END,
 					updated_at_ms = MAX(updated_at_ms, ?)
 				FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
 				WHERE messages.account_id = ?
 				  AND messages.conversation_id = ?
 				  AND messages.remote_message_id = ?
-				  AND messages.legacy_send_status IS NOT (`+legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")+`)
-			`, nowMS, *incomingStatus, nowMS, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
+				  AND messages.legacy_send_status IS NOT (`+histMerged+`)
+			`, nowMS, *incomingStatus, evidenceTS, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
 				return false, fmt.Errorf("insert historical message %q: preserve legacy send status: %w", message.MessageID, err)
 			}
 			if err := tx.Commit(); err != nil {
@@ -902,7 +917,7 @@ func (r *MessageRepository) upsertMessage(
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = `+mergedStatus+`,
 			legacy_send_status_at_ms = CASE
-				WHEN (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL THEN excluded.legacy_send_status_at_ms
+				WHEN (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL AND excluded.legacy_send_status_at_ms >= messages.legacy_send_status_at_ms THEN excluded.legacy_send_status_at_ms
 				ELSE messages.legacy_send_status_at_ms
 			END,
 			state = excluded.state,
@@ -963,15 +978,14 @@ func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
 	err := tx.QueryRowContext(ctx, `
 		SELECT m.body, m.reply_to_remote_id
 		FROM messages AS m
-		JOIN accounts AS a ON a.account_id = m.account_id
 		WHERE m.account_id = ?
 		  AND m.conversation_id = ?
 		  AND m.remote_message_id = ?
 		  AND m.direction = 'outgoing'
-		  AND a.bridge_key = 'google_messages'
+		  AND (m.body <> '' OR m.reply_to_remote_id IS NOT NULL)
 		  AND EXISTS (
 		      SELECT 1 FROM outbox AS o
-		      WHERE o.local_message_id = m.message_id AND o.kind = 'media'
+		      WHERE o.local_message_id = m.message_id
 		  )
 	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&body, &replyTo)
 	if errors.Is(err, sql.ErrNoRows) {

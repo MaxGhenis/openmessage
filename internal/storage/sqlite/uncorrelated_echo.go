@@ -176,8 +176,12 @@ const unsplitCaptionPredicate = `
 	o.kind = 'media'
 	AND m.body <> ''
 	AND o.caption_remote_id IS NULL
-	AND NOT (o.state = 'uncertain' AND COALESCE(o.error_code, '') IN ('send_media_caption_not_sent', 'transport_timeout_caption_not_sent'))
-	AND ` + sendWentOutPredicate
+	AND o.state IN ('confirmed', 'uncertain', 'store_failed')
+	AND m.direction = 'outgoing'
+	AND NOT (o.state = 'uncertain' AND EXISTS (
+		SELECT 1 FROM outbox AS again WHERE again.send_again_of_outbox_id = o.outbox_id
+	))
+	AND NOT (o.state = 'uncertain' AND COALESCE(o.error_code, '') IN ('send_media_caption_not_sent', 'transport_timeout_caption_not_sent'))`
 
 // mediaEchoPredicate and textEchoPredicate tell the two kinds of echo apart.
 // They expect the echo's message as e.
@@ -728,6 +732,15 @@ func (r *OutboxRepository) splitCaptionTx(
 	}
 	if affected != 1 {
 		return false, fmt.Errorf("claim caption echo %q for outbox item %q: its caption already has an echo", echoRemoteID, outboxID)
+	}
+	if heuristic {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET heuristic_echo = 1
+			WHERE outbox_id = ?
+		`, outboxID); err != nil {
+			return false, fmt.Errorf("record heuristic caption provenance for outbox item %q: %w", outboxID, err)
+		}
 	}
 	// Only a bound send settles: an unbound one's image may not have gone
 	// out, and its image's echo, when it comes, confirms it (reconcileConfirmTx).

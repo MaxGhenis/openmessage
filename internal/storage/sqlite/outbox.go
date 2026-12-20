@@ -2589,7 +2589,12 @@ func (r *OutboxRepository) MarkUncertain(
 	if err != nil {
 		return err
 	}
-	result, err := r.store.db.ExecContext(ctx, `
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q uncertain: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET state = 'uncertain',
 			error_class = ?,
@@ -2616,7 +2621,53 @@ func (r *OutboxRepository) MarkUncertain(
 	if err != nil {
 		return fmt.Errorf("mark outbox item %q uncertain: %w", outboxID, err)
 	}
-	return r.requireLeaseMutation(ctx, "mark uncertain", outboxID, result)
+	if err := r.requireLeaseMutation(ctx, "mark uncertain", outboxID, result); err != nil {
+		return err
+	}
+	var (
+		kind             OutboxKind
+		body             string
+		captionRemoteID  sql.NullString
+		bridgeKey        string
+		legacySendStatus sql.NullString
+		statusAtMS       int64
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT o.kind, COALESCE(m.body, ''), o.caption_remote_id, COALESCE(a.bridge_key, ''), m.legacy_send_status, m.legacy_send_status_at_ms
+		FROM outbox AS o
+		JOIN messages AS m ON m.message_id = o.local_message_id
+		LEFT JOIN accounts AS a ON a.account_id = o.account_id
+		WHERE o.outbox_id = ?
+		  AND o.result_remote_id IS NOT NULL
+		  AND o.result_remote_id <> ''
+		  AND o.result_remote_id <> o.transport_request_id
+	`, outboxID).Scan(&kind, &body, &captionRemoteID, &bridgeKey, &legacySendStatus, &statusAtMS)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("mark outbox item %q uncertain: check bound delivery evidence: %w", outboxID, err)
+	}
+	awaitsCaption := kind == OutboxKindMedia && captionText(body) != "" && !captionRemoteID.Valid && (bridgeKey == "google_messages" || bridgeKey == "google")
+	if err == nil && legacySendStatus.Valid && bridge.ClassifySendEvidence(legacySendStatus.String) == bridge.SendEvidenceDelivered && !awaitsCaption {
+		confirmedAtMS := statusAtMS
+		if confirmedAtMS <= 0 {
+			confirmedAtMS = nowMS
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET state = 'confirmed',
+				error_class = NULL,
+				error_code = NULL,
+				error_detail = NULL,
+				confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ? AND state = 'uncertain'
+		`, confirmedAtMS, nowMS, outboxID); err != nil {
+			return fmt.Errorf("mark outbox item %q uncertain: promote delivered bind: %w", outboxID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("mark outbox item %q uncertain: commit: %w", outboxID, err)
+	}
+	return nil
 }
 
 // Reject records a terminal rejection. A rejection may occur on either side of
@@ -3092,7 +3143,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			UPDATE outbox
 			SET state = 'confirmed',
 				result_remote_id = ?,
-				heuristic_echo = ?,
+				heuristic_echo = MAX(heuristic_echo, ?),
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -3110,14 +3161,14 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		}
 		if localMessageID.Valid &&
 			localRemoteMessageID.Valid &&
-			localRemoteMessageID.String == req.TransportRequestID &&
+			localRemoteMessageID.String != req.ResultRemoteID &&
 			req.ResultRemoteID != req.TransportRequestID {
 			if err := r.repointLocalMessage(
 				ctx,
 				tx,
 				req.AccountID,
 				localMessageID.String,
-				req.TransportRequestID,
+				localRemoteMessageID.String,
 				req.ResultRemoteID,
 			); err != nil {
 				return "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)

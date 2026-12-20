@@ -483,3 +483,183 @@ func TestEvidenceOrderingWithAdvancingClockAndHeuristicProvenance(t *testing.T) 
 		t.Fatalf("got (state=%q, result_remote_id=%q, heuristic_echo=%d), want (confirmed, perm-unc-1, 1)", uncState, resRemoteID, heur)
 	}
 }
+
+func TestRound15EchoProvenanceDispatchAndReplay(t *testing.T) {
+	ctx := context.Background()
+	store := openIdentityGraphTestStore(t)
+
+	now := int64(7000)
+	clock := func() time.Time { return time.UnixMilli(now) }
+	msgs, err := NewMessageRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	outbox, err := NewOutboxRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('acct', 'google_messages', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms) VALUES ('conv', 'acct', 'remote-conv', 'direct', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P0 #1: contentless OUTGOING_SENDING frame must not erase outgoing text or reply target.
+	replyTarget := "parent-1"
+	sendingStatus := "OUTGOING_SENDING"
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, reply_to_remote_id, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-text-keep', 'conv', 'acct', 'perm-text-keep', 'outgoing', 'important text', ?, 'active', 7000, 7000, 7000)
+	`, replyTarget); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, state, attempt_count, scheduled_for_ms, lease_owner, lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-text-keep', 'acct', 'conv', 'text', 'req-text-keep', 'idem-text-keep', 'hash-tk', 'send_text', 'msg-text-keep', 'perm-text-keep', 'dispatching', 1, 7000, 'w', 'l-tk', 60000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-status-only",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "perm-text-keep",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "",
+		LegacySendStatus: &sendingStatus,
+		State:            MessageStateActive,
+		OccurredAtMS:     7000,
+		UpdatedAtMS:      7100,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(contentless sending): %v", err)
+	}
+	kept, err := msgs.GetMessage(ctx, "msg-text-keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Body != "important text" || kept.ReplyToRemoteID == nil || *kept.ReplyToRemoteID != replyTarget {
+		t.Fatalf("kept = (%q, %v), want body=%q reply=%q", kept.Body, kept.ReplyToRemoteID, "important text", replyTarget)
+	}
+
+	// 2. P1 #3: store-failure repair preserves heuristic_echo=1.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-sf-1', 'conv', 'acct', 'perm-sf-1', 'outgoing', '', 'active', 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, heuristic_echo, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-sf-1', 'acct', 'conv', 'media', 'req-sf-1', 'idem-sf-1', 'hash-sf', 'send_media', 'msg-sf-1', 'perm-sf-1', 1, 'store_failed', 1, 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-sf-1",
+		ResultRemoteID:     "perm-sf-1",
+	})
+	if err != nil || outcome != ReconcileOutcomeReconciled {
+		t.Fatalf("ReconcileConfirm(store_failed repair) = (%q, %v), want (reconciled, nil)", outcome, err)
+	}
+	var heur int
+	if err := store.db.QueryRowContext(ctx, `SELECT heuristic_echo FROM outbox WHERE outbox_id = 'ob-sf-1'`).Scan(&heur); err != nil {
+		t.Fatal(err)
+	}
+	if heur != 1 {
+		t.Fatalf("store_failed repair heuristic_echo = %d, want 1 preserved", heur)
+	}
+
+	// 3. P1 #4(b): caption-first heuristic split preserves heuristic_echo=1 when image later confirms.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-capfirst-1', 'conv', 'acct', 'req-capfirst-1', 'outgoing', 'cap text', 'active', 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-capfirst-1', 'acct', 'conv', 'media', 'req-capfirst-1', 'idem-capfirst-1', 'hash-cf', 'send_media', 'msg-capfirst-1', 'uncertain', 1, 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := outbox.splitCaptionTx(ctx, tx, 7100, "ob-capfirst-1", "msg-capfirst-1", "cap text", "cap-echo-1", true)
+	if err != nil || !applied {
+		tx.Rollback()
+		t.Fatalf("splitCaptionTx = (%v, %v), want (true, nil)", applied, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-capfirst-1",
+		ResultRemoteID:     "img-exact-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT heuristic_echo FROM outbox WHERE outbox_id = 'ob-capfirst-1'`).Scan(&heur); err != nil {
+		t.Fatal(err)
+	}
+	if heur != 1 {
+		t.Fatalf("caption-first heuristic_echo = %d, want 1 preserved", heur)
+	}
+
+	// 4. P1 #5: MarkUncertain promotes already-delivered bound message to confirmed.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, legacy_send_status, legacy_send_status_at_ms, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-deliv-disp', 'conv', 'acct', 'perm-deliv-disp', 'outgoing', 'hi', 'OUTGOING_DELIVERED', 7200, 'active', 7000, 7000, 7200)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, state, attempt_count, scheduled_for_ms, lease_owner, lease_token, lease_expires_at_ms, transport_called_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-deliv-disp', 'acct', 'conv', 'text', 'req-deliv-disp', 'idem-deliv-disp', 'hash-dd', 'send_text', 'msg-deliv-disp', 'perm-deliv-disp', 'dispatching', 1, 7000, 'w', 'l-dd', 60000, 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.MarkUncertain(ctx, "ob-deliv-disp", "l-dd", "timeout", "transport_timeout", "timed out"); err != nil {
+		t.Fatalf("MarkUncertain: %v", err)
+	}
+	var ddState string
+	if err := store.db.QueryRowContext(ctx, `SELECT state FROM outbox WHERE outbox_id = 'ob-deliv-disp'`).Scan(&ddState); err != nil {
+		t.Fatal(err)
+	}
+	if ddState != "confirmed" {
+		t.Fatalf("ob-deliv-disp state = %q, want confirmed", ddState)
+	}
+
+	// 5. P1 #6: Conflicting permanent IDs (A -> B) repoint localMessage from A to B.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-conflict-1', 'conv', 'acct', 'perm-A', 'outgoing', 'hi', 'active', 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-conflict-1', 'acct', 'conv', 'text', 'req-conflict-1', 'idem-conflict-1', 'hash-c1', 'send_text', 'msg-conflict-1', 'perm-A', 'uncertain', 1, 7000, 7000, 7000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-conflict-1",
+		ResultRemoteID:     "perm-B",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(perm-B): %v", err)
+	}
+	repointed, err := msgs.GetMessage(ctx, "msg-conflict-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repointed.RemoteMessageID != "perm-B" {
+		t.Fatalf("repointed.RemoteMessageID = %q, want perm-B", repointed.RemoteMessageID)
+	}
+}
