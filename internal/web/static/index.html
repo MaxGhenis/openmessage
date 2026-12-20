@@ -14004,6 +14004,12 @@ html[data-theme="light"] .theme-icon-moon {
       return setKeyedRenderMetadata(node, item.key, item.signature);
     });
     const desiredSet = new Set(desiredNodes);
+    Array.from(container.children).forEach(child => {
+      if (!desiredSet.has(child)) {
+        cleanupPDFPreviewURLs(child);
+        child.remove();
+      }
+    });
     let cursor = container.firstElementChild;
     desiredNodes.forEach(node => {
       if (node === cursor) {
@@ -14011,12 +14017,6 @@ html[data-theme="light"] .theme-icon-moon {
         return;
       }
       container.insertBefore(node, cursor);
-    });
-    Array.from(container.children).forEach(child => {
-      if (!desiredSet.has(child)) {
-        cleanupPDFPreviewURLs(child);
-        child.remove();
-      }
     });
     return desiredNodes;
   }
