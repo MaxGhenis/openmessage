@@ -28,6 +28,16 @@ type ReadReceiptSettingsSnapshot struct {
 	Revision       uint64 `json:"revision"`
 	InstanceID     string `json:"instance_id,omitempty"`
 	TemporaryPause bool   `json:"temporary_pause,omitempty"`
+	LastMutationID string `json:"last_mutation_id,omitempty"`
+}
+
+// ReadReceiptMutationOptions configures optimistic concurrency checks and
+// mutation correlation when updating global read-receipt settings.
+type ReadReceiptMutationOptions struct {
+	ExpectedGlobalDefault *bool
+	ExpectedRevision      *uint64
+	ExpectedInstanceID    string
+	MutationID            string
 }
 
 // ReadReceiptSettingsStore persists the global read-receipt toggle in a
@@ -40,6 +50,7 @@ type ReadReceiptSettingsStore struct {
 	globalDefault      bool
 	pausedUntilPersist bool
 	revision           uint64
+	lastMutationID     string
 	closed             bool
 	nextSendID         uint64
 	activeSends        map[uint64]context.CancelFunc
@@ -159,14 +170,29 @@ func (s *ReadReceiptSettingsStore) GlobalEnabled() bool {
 // checking. Turning receipts off latches fail-closed in-memory pause and cancels
 // active send contexts even if SQLite persistence fails.
 func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool, expected *bool) (ReadReceiptSettingsSnapshot, error) {
+	return s.SetGlobalDefaultWithOptions(enabled, ReadReceiptMutationOptions{
+		ExpectedGlobalDefault: expected,
+	})
+}
+
+// SetGlobalDefaultWithOptions updates the global toggle with atomic checks on
+// expected global_default, revision, and instance_id, and records MutationID
+// on the resulting snapshot so callers can correlate SSE confirmations.
+func (s *ReadReceiptSettingsStore) SetGlobalDefaultWithOptions(enabled bool, opts ReadReceiptMutationOptions) (ReadReceiptSettingsSnapshot, error) {
 	if s == nil {
 		return ReadReceiptSettingsSnapshot{}, errors.New("read receipt settings store unavailable")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if opts.ExpectedInstanceID != "" && opts.ExpectedInstanceID != s.instanceID {
+		return s.snapshotLocked(), ErrGlobalDefaultMismatch
+	}
+	if opts.ExpectedRevision != nil && *opts.ExpectedRevision != s.revision {
+		return s.snapshotLocked(), ErrGlobalDefaultMismatch
+	}
 	current := s.globalEnabledLocked()
-	if expected != nil && *expected != current {
+	if opts.ExpectedGlobalDefault != nil && *opts.ExpectedGlobalDefault != current {
 		return s.snapshotLocked(), ErrGlobalDefaultMismatch
 	}
 
@@ -190,6 +216,7 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool, expected *bool
 			s.pausedUntilPersist = true
 			s.cancelActiveLocked()
 			s.revision++
+			s.lastMutationID = opts.MutationID
 		}
 		return s.snapshotLocked(), fmt.Errorf("persist read receipt settings: %w", err)
 	}
@@ -197,6 +224,7 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool, expected *bool
 	s.globalDefault = enabled
 	s.pausedUntilPersist = false
 	s.revision++
+	s.lastMutationID = opts.MutationID
 	if !enabled {
 		s.cancelActiveLocked()
 	}
@@ -243,6 +271,7 @@ func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot 
 		Revision:       s.revision,
 		InstanceID:     s.instanceID,
 		TemporaryPause: s.pausedUntilPersist,
+		LastMutationID: s.lastMutationID,
 	}
 }
 

@@ -486,3 +486,60 @@ func TestEventBrokerSettingsKeepsHighestRevision(t *testing.T) {
 		t.Fatalf("expected conversations after dropped stale rev 2, got %+v", second)
 	}
 }
+
+func TestReadReceiptSettingsStoreExpectedRevisionInstanceAndMutationID(t *testing.T) {
+	store, err := OpenReadReceiptSettingsStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	initSnap := store.Snapshot()
+	rev1 := initSnap.Revision
+	// Intervening Enable (rev 2) -> Pause (rev 3) returns global_default to false.
+	if _, err := store.SetGlobalDefaultWithOptions(true, ReadReceiptMutationOptions{
+		ExpectedGlobalDefault: boolPtr(false),
+		ExpectedRevision:      &rev1,
+		ExpectedInstanceID:    initSnap.InstanceID,
+		MutationID:            "tabB-1",
+	}); err != nil {
+		t.Fatalf("tabB enable: %v", err)
+	}
+	rev2 := rev1 + 1
+	snap3, err := store.SetGlobalDefaultWithOptions(false, ReadReceiptMutationOptions{
+		ExpectedGlobalDefault: boolPtr(true),
+		ExpectedRevision:      &rev2,
+		ExpectedInstanceID:    initSnap.InstanceID,
+		MutationID:            "tabB-2",
+	})
+	if err != nil {
+		t.Fatalf("tabB pause: %v", err)
+	}
+	if snap3.LastMutationID != "tabB-2" {
+		t.Fatalf("LastMutationID = %q, want tabB-2", snap3.LastMutationID)
+	}
+
+	// Delayed Tab A Enable from rev1 must be rejected even though global_default is false again.
+	if _, err := store.SetGlobalDefaultWithOptions(true, ReadReceiptMutationOptions{
+		ExpectedGlobalDefault: boolPtr(false),
+		ExpectedRevision:      &rev1,
+		ExpectedInstanceID:    initSnap.InstanceID,
+		MutationID:            "tabA-stale",
+	}); !errors.Is(err, ErrGlobalDefaultMismatch) {
+		t.Fatalf("expected ErrGlobalDefaultMismatch for stale revision, got %v", err)
+	}
+	if store.GlobalEnabled() {
+		t.Fatal("stale revision Enable overwrote newer Pause")
+	}
+
+	// Wrong instance_id must also be rejected.
+	rev3 := snap3.Revision
+	if _, err := store.SetGlobalDefaultWithOptions(true, ReadReceiptMutationOptions{
+		ExpectedGlobalDefault: boolPtr(false),
+		ExpectedRevision:      &rev3,
+		ExpectedInstanceID:    "wrong-instance",
+		MutationID:            "tabA-wrong-inst",
+	}); !errors.Is(err, ErrGlobalDefaultMismatch) {
+		t.Fatalf("expected ErrGlobalDefaultMismatch for wrong instance, got %v", err)
+	}
+}

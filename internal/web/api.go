@@ -3141,8 +3141,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			var req struct {
 				ReadReceipts *struct {
-					GlobalDefault         *bool `json:"global_default"`
-					ExpectedGlobalDefault *bool `json:"expected_global_default"`
+					GlobalDefault         *bool   `json:"global_default"`
+					ExpectedGlobalDefault *bool   `json:"expected_global_default"`
+					ExpectedRevision      *uint64 `json:"expected_revision"`
+					ExpectedInstanceID    string  `json:"expected_instance_id"`
+					MutationID            string  `json:"mutation_id"`
 				} `json:"read_receipts"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -3155,7 +3158,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			settingsMu.Lock()
 			before := opts.ReadReceiptSettings.Snapshot()
-			snap, err := opts.ReadReceiptSettings.SetGlobalDefault(*req.ReadReceipts.GlobalDefault, req.ReadReceipts.ExpectedGlobalDefault)
+			snap, err := opts.ReadReceiptSettings.SetGlobalDefaultWithOptions(*req.ReadReceipts.GlobalDefault, ReadReceiptMutationOptions{
+				ExpectedGlobalDefault: req.ReadReceipts.ExpectedGlobalDefault,
+				ExpectedRevision:      req.ReadReceipts.ExpectedRevision,
+				ExpectedInstanceID:    req.ReadReceipts.ExpectedInstanceID,
+				MutationID:            req.ReadReceipts.MutationID,
+			})
 			if err == nil || (!*req.ReadReceipts.GlobalDefault && snap.Revision != before.Revision) {
 				publishSettings(snap)
 			}

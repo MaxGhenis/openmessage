@@ -1026,44 +1026,71 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   await page.unroute('**/api/settings');
 
-  // (e) Queued Enable in Tab A must be superseded when a newer cross-tab Pause arrives at rev > originRev + 1.
+  // (e) Queued Enable in Tab A must be superseded when another tab pauses at R+1 (or R+3), without sending Enable POST.
   await setLocalReadReceipts(page, true);
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  const startSnap = (await (await request.get('/api/settings')).json()).read_receipts;
   let releaseDelayedPause;
   const delayedPauseGate = new Promise(resolve => { releaseDelayedPause = resolve; });
   let heldDelayedPause = false;
+  const postedPayloads = [];
   await page.route('**/api/settings', async (route) => {
-    if (route.request().method() === 'POST' && !heldDelayedPause) {
-      heldDelayedPause = true;
-      await delayedPauseGate;
-      await route.continue();
-      return;
+    if (route.request().method() === 'POST') {
+      postedPayloads.push(route.request().postDataJSON());
+      if (!heldDelayedPause) {
+        heldDelayedPause = true;
+        await delayedPauseGate;
+        await route.continue();
+        return;
+      }
     }
     await route.continue();
   });
   await page.locator('#read-receipts-btn').click(); // Pause in-flight (held before reaching server)
   await expect.poll(() => heldDelayedPause).toBe(true);
-  await page.locator('#read-receipts-btn').click(); // Queue Enable (originRev = startSnap.revision)
-  // Simulate coalesced cross-tab Enable (R+2) -> Pause (R+3) arriving while Tab A's Pause is still pending.
+  await page.locator('#read-receipts-btn').click(); // Queue Enable
+  // Real cross-tab Pause on the server (R+1) while Tab A's Pause is still pending.
   await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
-  await page.evaluate((snap) => {
-    window.__openMessageTestHooks.applyAppStatus({
-      read_receipts: {
-        global_default: false,
-        revision: Number(snap.revision) + 3,
-        instance_id: snap.instance_id,
-      },
-    });
-  }, startSnap);
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   releaseDelayedPause();
   await page.waitForTimeout(150);
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   expect((await (await request.get('/api/settings')).json()).read_receipts.global_default).toBe(false);
+  expect(postedPayloads.some(p => p?.read_receipts?.global_default === true)).toBe(false);
   await page.unroute('**/api/settings');
 
-  // (f) Delayed initial /api/status from old instance must not retire the live instance after restart.
+  // (e2) Delayed Enable POST held while Off must be rejected (409) after Tab B enables and pauses.
+  await setLocalReadReceipts(page, false);
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  let releaseDelayedEnable;
+  const delayedEnableGate = new Promise(resolve => { releaseDelayedEnable = resolve; });
+  let heldDelayedEnable = false;
+  let delayedEnableStatus = 0;
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST' && !heldDelayedEnable) {
+      heldDelayedEnable = true;
+      await delayedEnableGate;
+      const response = await route.fetch();
+      delayedEnableStatus = response.status();
+      await route.fulfill({ response });
+      return;
+    }
+    await route.continue();
+  });
+  await page.locator('#read-receipts-btn').click(); // Enable in-flight (held)
+  await expect.poll(() => heldDelayedEnable).toBe(true);
+  await pageB.locator('#read-receipts-btn').click(); // Tab B enables
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await pageB.locator('#read-receipts-btn').click(); // Tab B pauses
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  releaseDelayedEnable();
+  await expect.poll(() => delayedEnableStatus).toBe(409);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  expect((await (await request.get('/api/settings')).json()).read_receipts.global_default).toBe(false);
+  await page.unroute('**/api/settings');
+
+  // (f) Delayed initial /api/status from old instance must not retire the live instance (including after opening Platforms),
+  // and overlapping initial + reconnect /api/status resolving out of order must not discard newer state.
+  const startSnap = (await (await request.get('/api/settings')).json()).read_receipts;
   const pageC = await context.newPage();
   let releaseFirstStatus;
   const firstStatusGate = new Promise(resolve => { releaseFirstStatus = resolve; });
@@ -1095,6 +1122,10 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   await expect(pageC.locator('#read-receipts-btn')).toBeEnabled();
   releaseFirstStatus();
   await pageC.waitForTimeout(100);
+  // Opening Platforms triggers refreshBackfillStatus -> applyAppStatus({ ...appStatus, backfill });
+  // it must not re-apply the skipped old-instance-A snapshot and retire live-instance-B.
+  await pageC.evaluate(() => window.openWhatsAppOverlay());
+  await pageC.waitForTimeout(100);
   await pageC.evaluate((snap) => {
     window.__openMessageTestHooks.applyAppStatus({
       read_receipts: {
@@ -1107,6 +1138,77 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   await expect(pageC.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
   await pageC.unroute('**/api/status');
   await pageC.close();
+
+  // (f2) Overlapping /api/status where oldest resolves first must not discard newer /api/status response.
+  const pageD = await context.newPage();
+  let dCallCount = 0;
+  let releaseSecondStatus;
+  const secondStatusGate = new Promise(resolve => { releaseSecondStatus = resolve; });
+  await pageD.route('**/api/status', async (route) => {
+    dCallCount += 1;
+    const callNum = dCallCount;
+    if (callNum === 1) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          connected: true,
+          read_receipts: { global_default: false, revision: 1, instance_id: 'inst-overlap' },
+        }),
+      });
+      return;
+    }
+    await secondStatusGate;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        connected: true,
+        read_receipts: { global_default: true, revision: 2, instance_id: 'inst-overlap' },
+      }),
+    });
+  });
+  await pageD.goto('/');
+  await expect.poll(() => dCallCount).toBeGreaterThanOrEqual(2);
+  await expect(pageD.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  releaseSecondStatus();
+  await expect(pageD.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await pageD.unroute('**/api/status');
+  await pageD.close();
+
+  // (g) Explicit Enable after a failed SQLite Pause + server restart with persisted On clears local pause latch on 409.
+  await setLocalReadReceipts(page, true);
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      if (body?.read_receipts?.global_default === false) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'persist failed',
+            read_receipts: { global_default: false, revision: 2, instance_id: startSnap.instance_id, temporary_pause: true },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'conflict',
+          read_receipts: { global_default: true, revision: 1, instance_id: 'restarted-instance-Z' },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.locator('#read-receipts-btn').click(); // Failed Pause -> latches readReceiptsFailedPauseInTab
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await page.locator('#read-receipts-btn').click(); // Explicit Enable -> 409 with rev 1, global_default: true
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.unroute('**/api/settings');
   await pageB.close();
 });
 
