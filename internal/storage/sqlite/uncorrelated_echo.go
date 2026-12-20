@@ -634,6 +634,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 			CorrelateOnly:      bridge.IsNonEditableSendStatus(pair.echo.status),
 			Heuristic:          true,
 			Evidence:           bridge.ClassifySendEvidence(pair.echo.status),
+			FromEcho:           true,
 			DisplacedEcho:      displaced,
 		})
 		if err != nil {
@@ -896,12 +897,33 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 		return ReconcileOutcomeNoop, nil
 	}
 	if claimed.Valid {
-		if captionHeuristic == 0 || req.CorrelateOnly {
+		if captionHeuristic == 0 {
 			return ReconcileOutcomeNoop, nil
 		}
-		nowMS, err := r.nowMS("upgrade heuristic caption echo")
+		nowMS, err := r.nowMS("reconcile heuristic caption echo")
 		if err != nil {
 			return "", err
+		}
+		if req.CorrelateOnly {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE outbox
+				SET caption_remote_id = NULL,
+					caption_heuristic = 0,
+					caption_failed = 1,
+					unresolved_caption = 1,
+					state = CASE WHEN state = 'confirmed' THEN 'uncertain' ELSE state END,
+					error_class = CASE WHEN state = 'confirmed' THEN 'transient' ELSE error_class END,
+					error_code = CASE WHEN state = 'confirmed' THEN 'send_media_caption_not_sent' ELSE error_code END,
+					error_detail = CASE WHEN state = 'confirmed' THEN 'tagged caption delivery failed after heuristic pairing' ELSE error_detail END,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE outbox_id = ?
+			`, nowMS, outboxID); err != nil {
+				return "", fmt.Errorf("reconcile caption echo: fail heuristic caption: %w", err)
+			}
+			if err := commitReconcile(tx, ReconcileOutcomeReconciled, req.TransportRequestID); err != nil {
+				return "", err
+			}
+			return ReconcileOutcomeReconciled, nil
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE outbox
@@ -946,7 +968,23 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	case OutboxConfirmed, OutboxUncertain, OutboxStoreFailed:
 	case OutboxDispatching:
 		if !req.CorrelateOnly {
-			return ReconcileOutcomeNoop, nil
+			nowMS, err := r.nowMS("record early caption echo")
+			if err != nil {
+				return "", err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE outbox
+				SET early_caption_remote_id = ?,
+					early_caption_evidence = ?,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE outbox_id = ? AND state = 'dispatching' AND early_caption_remote_id IS NULL
+			`, req.ResultRemoteID, bridge.SendEvidenceDelivered, nowMS, outboxID); err != nil {
+				return "", fmt.Errorf("reconcile caption echo: record early caption: %w", err)
+			}
+			if err := commitReconcile(tx, ReconcileOutcomeEnriched, req.TransportRequestID); err != nil {
+				return "", err
+			}
+			return ReconcileOutcomeEnriched, nil
 		}
 	default:
 		return ReconcileOutcomeNoop, nil
@@ -1005,9 +1043,15 @@ func (r *OutboxRepository) ConfirmBoundUncertain(
 	if bridge.ClassifySendEvidence(req.Status) != bridge.SendEvidenceDelivered {
 		return ReconcileOutcomeNotFound, nil
 	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("confirm bound uncertain: begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
 	var boundUncertainReqID string
 	var boundHeuristicEcho int
-	err := r.store.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT o.transport_request_id, o.heuristic_echo
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
@@ -1034,14 +1078,24 @@ func (r *OutboxRepository) ConfirmBoundUncertain(
 	if confirmedAtMS <= 0 {
 		confirmedAtMS = req.SeenAtMS
 	}
-	return r.ReconcileConfirm(ctx, ReconcileRequest{
+	outcome, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
 		AccountID:          req.AccountID,
 		TransportRequestID: boundUncertainReqID,
 		ResultRemoteID:     req.RemoteMessageID,
 		ConfirmedAtMS:      confirmedAtMS,
 		Heuristic:          boundHeuristicEcho != 0,
 		Evidence:           bridge.ClassifySendEvidence(req.Status),
+		FromEcho:           true,
 	})
+	if err != nil {
+		return "", err
+	}
+	if outcome != ReconcileOutcomeNotFound && outcome != ReconcileOutcomeNoop {
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("confirm bound uncertain: commit: %w", err)
+		}
+	}
+	return outcome, nil
 }
 
 func (r *OutboxRepository) ReconcileUncorrelatedEcho(

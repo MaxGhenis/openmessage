@@ -825,7 +825,7 @@ func (r *MessageRepository) ProjectMessage(
 			message.RemoteMessageID,
 		))
 		contentMatch := existing.Body == message.Body && optionalStringEqual(existing.ReplyToRemoteID, message.ReplyToRemoteID)
-		if !contentMatch && naturalKeyExists {
+		if naturalKeyExists {
 			var displacedRaw sql.NullString
 			if dErr := tx.QueryRowContext(ctx, `
 				SELECT displaced_echo_json FROM outbox

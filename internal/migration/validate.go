@@ -28,7 +28,7 @@ const (
 	migration0012Checksum = "2036294984a86c2a23ff623678de7b8d6b151874bb8f424344ae6fabd67ad485"
 	migration0013Checksum = "42ea31dad26fce1270a77b2ec1e493f3ad8004c7c0599479bd52b41a5349257a"
 	migration0014Checksum = "b62a1350768e394853097918b2a741ffef196a512795f729560ea94513f87838"
-	migration0015Checksum = "59626ce2f6324dc01324d549c9cfcfb79a83d222c4effbc0a5abeae5c19f9e61"
+	migration0015Checksum = "2928362bafb65558c0cd05042e5697bad70447f3c5359ef5abae95d5914e34a8"
 )
 
 func checkpointAndSyncSQLite(ctx context.Context, path string) error {

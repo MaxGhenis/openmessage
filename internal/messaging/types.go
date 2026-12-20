@@ -132,6 +132,7 @@ type TransportEcho struct {
 type EchoAttachment struct {
 	Ordinal   int
 	RemoteID  string
+	RemoteRef []byte
 	Filename  string
 	MIME      string
 	SizeBytes int64

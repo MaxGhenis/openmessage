@@ -2056,10 +2056,12 @@ func (w *Worker) observeUncorrelatedEcho(
 	var attachments []messaging.EchoAttachment
 	for i, att := range event.Attachments {
 		attachments = append(attachments, messaging.EchoAttachment{
-			RemoteID: att.RemoteID,
-			Filename: att.Filename,
-			MIME:     att.MIME,
-			Ordinal:  i,
+			RemoteID:  att.RemoteID,
+			RemoteRef: att.RemoteRef,
+			Filename:  att.Filename,
+			MIME:      att.MIME,
+			SizeBytes: att.Size,
+			Ordinal:   i,
 		})
 	}
 	outcome, err := observer.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{

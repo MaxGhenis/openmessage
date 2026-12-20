@@ -1292,16 +1292,12 @@ func TestRound19ReviewFixes(t *testing.T) {
 		t.Fatalf("legacy_send_status_at_ms = (%d, %v), want 2000", ts, err)
 	}
 
-	// 4. P0 #2 + P2 #8: Exact echo confirming same heuristic ID merges parked dependencies and clears heuristic_echo=0.
+	// 4. P0 #2 + P1 #6 + P2 #8/#13: Exact echo confirming same heuristic ID merges production JSON dependencies and records failure status.
 	if _, err := store.db.ExecContext(ctx, `
-		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
-		VALUES ('msg-same-parked', 'conv', 'acct', '__displaced__:msg-same-id:same-A', 'outgoing', 'hi', 'active', 20000, 20000, 20000);
-		INSERT INTO reactions (message_id, reactor_key, account_id, conversation_id, reactor_is_self, reactor_label, emoji, state, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms)
-		VALUES ('msg-same-parked', 'self', 'acct', 'conv', 1, 'Me', '❤️', 'active', 20100, 20100, 20100, 20100);
 		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
 		VALUES ('msg-same-id', 'conv', 'acct', 'same-A', 'outgoing', 'hi', 'active', 20000, 20000, 20000);
 		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, heuristic_echo, displaced_echo_json, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
-		VALUES ('ob-same-id', 'acct', 'conv', 'text', 'req-same-id', 'idem-same-id', 'hash-si', 'send_text', 'msg-same-id', 'same-A', 1, '{"parked_message_id":"msg-same-parked","remote_message_id":"same-A"}', 'confirmed', 1, 20000, 20000, 20000);
+		VALUES ('ob-same-id', 'acct', 'conv', 'text', 'req-same-id', 'idem-same-id', 'hash-si', 'send_text', 'msg-same-id', 'same-A', 1, '{"message_id":"msg-disp-same","conversation_id":"conv","account_id":"acct","remote_message_id":"same-A","direction":"outgoing","body":"hi","state":"active","occurred_at_ms":20000,"created_at_ms":20000,"updated_at_ms":20000,"reactions":[{"reactor_key":"self","label":"Me","emoji":"❤️","state":"active","is_self":true,"occurred_at_ms":20100,"source_seq_ms":20100,"created_at_ms":20100,"updated_at_ms":20100}]}', 'confirmed', 1, 20000, 20000, 20000);
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -1310,7 +1306,8 @@ func TestRound19ReviewFixes(t *testing.T) {
 		TransportRequestID: "req-same-id",
 		ResultRemoteID:     "same-A",
 		Heuristic:          false,
-		Evidence:           "delivered",
+		Evidence:           "failed",
+		FromEcho:           true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1321,5 +1318,9 @@ func TestRound19ReviewFixes(t *testing.T) {
 	var mergedEmoji string
 	if err := store.db.QueryRowContext(ctx, `SELECT emoji FROM reactions WHERE message_id = 'msg-same-id'`).Scan(&mergedEmoji); err != nil || mergedEmoji != "❤️" {
 		t.Fatalf("same-ID authoritative upgrade merged reaction = (%q, %v), want ❤️", mergedEmoji, err)
+	}
+	var sameFailStatus string
+	if err := store.db.QueryRowContext(ctx, `SELECT legacy_send_status FROM messages WHERE message_id = 'msg-same-id'`).Scan(&sameFailStatus); err != nil || sameFailStatus != "OUTGOING_FAILED" {
+		t.Fatalf("same-ID authoritative failure status = (%q, %v), want OUTGOING_FAILED", sameFailStatus, err)
 	}
 }

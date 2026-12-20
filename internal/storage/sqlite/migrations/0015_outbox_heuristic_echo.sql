@@ -3,6 +3,10 @@ ALTER TABLE outbox ADD COLUMN caption_heuristic INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN caption_failed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN unresolved_caption INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN displaced_echo_json TEXT;
+ALTER TABLE outbox ADD COLUMN early_echo_remote_id TEXT;
+ALTER TABLE outbox ADD COLUMN early_echo_evidence TEXT;
+ALTER TABLE outbox ADD COLUMN early_caption_remote_id TEXT;
+ALTER TABLE outbox ADD COLUMN early_caption_evidence TEXT;
 ALTER TABLE outbox ADD COLUMN resend_payload_json TEXT;
 UPDATE outbox
 SET heuristic_echo = 1

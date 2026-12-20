@@ -420,6 +420,7 @@ type ReconcileRequest struct {
 	// transport request ID (used to withhold media idempotency keys).
 	Heuristic     bool
 	Evidence      string
+	FromEcho      bool
 	DisplacedEcho *DisplacedEchoSnapshot
 }
 
@@ -2688,6 +2689,14 @@ func (r *OutboxRepository) MarkUncertain(
 	ctx context.Context,
 	outboxID, leaseToken, class, code, detail string,
 ) error {
+	return r.MarkUncertainWithMediaSentAt(ctx, outboxID, leaseToken, class, code, detail, 0)
+}
+
+func (r *OutboxRepository) MarkUncertainWithMediaSentAt(
+	ctx context.Context,
+	outboxID, leaseToken, class, code, detail string,
+	mediaSentAtMS int64,
+) error {
 	nowMS, err := r.nowMS("mark outbox item uncertain")
 	if err != nil {
 		return err
@@ -2736,30 +2745,13 @@ func (r *OutboxRepository) MarkUncertain(
 	if err := promoteDeliveredBoundOutbox(ctx, tx, outboxID, nowMS); err != nil {
 		return fmt.Errorf("mark outbox item %q uncertain: %w", outboxID, err)
 	}
-	var earlyRaw sql.NullString
-	var earlyAcct, earlyReqID string
-	if eErr := tx.QueryRowContext(ctx, `
-		SELECT account_id, transport_request_id, displaced_echo_json
-		FROM outbox
-		WHERE outbox_id = ? AND state = 'uncertain' AND displaced_echo_json IS NOT NULL
-	`, outboxID).Scan(&earlyAcct, &earlyReqID, &earlyRaw); eErr == nil && earlyRaw.Valid && earlyRaw.String != "" {
-		var disp DisplacedEchoSnapshot
-		if json.Unmarshal([]byte(earlyRaw.String), &disp) == nil && disp.EarlyEchoRemoteID != "" {
-			if _, cErr := tx.ExecContext(ctx, `UPDATE outbox SET displaced_echo_json = NULL WHERE outbox_id = ?`, outboxID); cErr != nil {
-				return fmt.Errorf("mark outbox item %q uncertain: clear early echo: %w", outboxID, cErr)
-			}
-			if _, rErr := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
-				AccountID:          earlyAcct,
-				TransportRequestID: earlyReqID,
-				ResultRemoteID:     disp.EarlyEchoRemoteID,
-				ConfirmedAtMS:      nowMS,
-				Evidence:           disp.EarlyEvidence,
-			}); rErr != nil {
-				return fmt.Errorf("mark outbox item %q uncertain: promote early echo: %w", outboxID, rErr)
-			}
-		}
+	if err := consumeEarlyCorrelationTx(ctx, tx, r, outboxID, nowMS); err != nil {
+		return fmt.Errorf("mark outbox item %q uncertain: %w", outboxID, err)
 	}
-	if err := r.pairUncertainInTx(ctx, tx, outboxID, pairCalledAtMS); err != nil {
+	if mediaSentAtMS > 0 {
+		pairCalledAtMS = mediaSentAtMS
+	}
+	if err := r.pairUncertainInTx(ctx, tx, outboxID, pairCalledAtMS, mediaSentAtMS); err != nil {
 		return fmt.Errorf("mark outbox item %q uncertain: pair stored echo: %w", outboxID, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -3095,17 +3087,21 @@ func (r *OutboxRepository) Confirm(
 		return err
 	}
 
+	if err := consumeEarlyCorrelationTx(ctx, tx, r, confirmation.OutboxID, nowMS); err != nil {
+		return fmt.Errorf("confirm outbox item %q: consume early correlation: %w", confirmation.OutboxID, err)
+	}
 	var (
 		accountID          string
 		localMessageID     sql.NullString
 		transportRequestID string
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT account_id, local_message_id, transport_request_id
+		SELECT account_id, COALESCE(NULLIF(result_remote_id, ''), ?), local_message_id, transport_request_id
 		FROM outbox
 		WHERE outbox_id = ?
-	`, confirmation.OutboxID).Scan(
+	`, resultRemoteID, confirmation.OutboxID).Scan(
 		&accountID,
+		&resultRemoteID,
 		&localMessageID,
 		&transportRequestID,
 	); err != nil {
@@ -3310,7 +3306,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		}
 		if state == OutboxUncertain &&
 			(bridgeKey == "google_messages" || bridgeKey == "google") &&
-			req.Evidence != "" &&
+			req.FromEcho &&
 			req.Evidence != bridge.SendEvidenceDelivered {
 			if localMessageID.Valid &&
 				localRemoteMessageID.Valid &&
@@ -3429,6 +3425,24 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			); err != nil {
 				return "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
 			}
+		} else if existingHeuristicEcho != 0 && !req.Heuristic && localMessageID.Valid {
+			if err := r.mergeAndClearDisplacedTx(ctx, tx, localMessageID.String, nowMS); err != nil {
+				return "", fmt.Errorf("reconcile outbox item %q: merge displaced dependencies: %w", outboxID, err)
+			}
+			if _, dErr := tx.ExecContext(ctx, `UPDATE outbox SET displaced_echo_json = NULL WHERE outbox_id = ?`, outboxID); dErr != nil {
+				return "", fmt.Errorf("reconcile outbox item %q: clear displaced snapshot: %w", outboxID, dErr)
+			}
+			if req.Evidence == bridge.SendEvidenceFailed {
+				if _, fErr := tx.ExecContext(ctx, `
+					UPDATE messages
+					SET legacy_send_status = 'OUTGOING_FAILED',
+						legacy_send_status_at_ms = MAX(legacy_send_status_at_ms, ?),
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE message_id = ?
+				`, nowMS, nowMS, localMessageID.String); fErr != nil {
+					return "", fmt.Errorf("reconcile outbox item %q: record failed status: %w", outboxID, fErr)
+				}
+			}
 		}
 		return ReconcileOutcomeReconciled, nil
 
@@ -3442,6 +3456,17 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				if localMessageID.Valid {
 					if err := r.mergeAndClearDisplacedTx(ctx, tx, localMessageID.String, nowMS); err != nil {
 						return "", fmt.Errorf("reconcile outbox item %q: merge displaced dependencies: %w", outboxID, err)
+					}
+					if req.Evidence == bridge.SendEvidenceFailed {
+						if _, fErr := tx.ExecContext(ctx, `
+							UPDATE messages
+							SET legacy_send_status = 'OUTGOING_FAILED',
+								legacy_send_status_at_ms = MAX(legacy_send_status_at_ms, ?),
+								updated_at_ms = MAX(updated_at_ms, ?)
+							WHERE message_id = ?
+						`, nowMS, nowMS, localMessageID.String); fErr != nil {
+							return "", fmt.Errorf("reconcile outbox item %q: record failed status: %w", outboxID, fErr)
+						}
 					}
 				}
 				if _, err := tx.ExecContext(ctx, `
@@ -3527,19 +3552,13 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			if err != nil {
 				return "", err
 			}
-			earlyRaw, mErr := json.Marshal(DisplacedEchoSnapshot{
-				EarlyEchoRemoteID: req.ResultRemoteID,
-				EarlyEvidence:     req.Evidence,
-			})
-			if mErr != nil {
-				return "", fmt.Errorf("record early dispatch echo %q: %w", outboxID, mErr)
-			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE outbox
-				SET displaced_echo_json = ?,
+				SET early_echo_remote_id = ?,
+					early_echo_evidence = ?,
 					updated_at_ms = MAX(updated_at_ms, ?)
-				WHERE outbox_id = ? AND state = 'dispatching' AND displaced_echo_json IS NULL
-			`, string(earlyRaw), nowMS, outboxID); err != nil {
+				WHERE outbox_id = ? AND state = 'dispatching' AND early_echo_remote_id IS NULL
+			`, req.ResultRemoteID, req.Evidence, nowMS, outboxID); err != nil {
 				return "", fmt.Errorf("record early dispatch echo %q: %w", outboxID, err)
 			}
 			return ReconcileOutcomeEnriched, nil
@@ -3668,30 +3687,134 @@ func (r *OutboxRepository) GetResendPayload(
 	ctx context.Context,
 	outboxID string,
 ) (OutboxResendPayload, bool, error) {
+	payload, _, ok, err := r.GetResendPayloadWithProvenance(ctx, outboxID)
+	return payload, ok, err
+}
+
+func (r *OutboxRepository) GetResendPayloadWithProvenance(
+	ctx context.Context,
+	outboxID string,
+) (OutboxResendPayload, bool, bool, error) {
 	var raw, kind, captionRemoteID sql.NullString
+	var capHeur int
 	err := r.store.db.QueryRowContext(ctx, `
-		SELECT resend_payload_json, kind, caption_remote_id FROM outbox WHERE outbox_id = ?
-	`, outboxID).Scan(&raw, &kind, &captionRemoteID)
+		SELECT resend_payload_json, kind, caption_remote_id, caption_heuristic FROM outbox WHERE outbox_id = ?
+	`, outboxID).Scan(&raw, &kind, &captionRemoteID, &capHeur)
 	if errors.Is(err, sql.ErrNoRows) {
-		return OutboxResendPayload{}, false, err
+		return OutboxResendPayload{}, false, false, err
 	}
 	if err != nil {
-		return OutboxResendPayload{}, false, fmt.Errorf("read resend payload for outbox item %q: %w", outboxID, err)
+		return OutboxResendPayload{}, false, false, fmt.Errorf("read resend payload for outbox item %q: %w", outboxID, err)
 	}
 	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
 		if kind.String == string(OutboxKindMedia) && captionRemoteID.Valid && strings.TrimSpace(captionRemoteID.String) != "" {
-			return OutboxResendPayload{}, false, fmt.Errorf("%w: split caption %q for outbox item %q has no resend payload", ErrInvalidOutboxState, captionRemoteID.String, outboxID)
+			return OutboxResendPayload{}, false, false, fmt.Errorf("%w: split caption %q for outbox item %q has no resend payload", ErrInvalidOutboxState, captionRemoteID.String, outboxID)
 		}
-		return OutboxResendPayload{}, false, nil
+		return OutboxResendPayload{}, capHeur != 0, false, nil
 	}
 	var payload OutboxResendPayload
 	if uErr := json.Unmarshal([]byte(raw.String), &payload); uErr != nil {
-		return OutboxResendPayload{}, false, fmt.Errorf("unmarshal resend payload for outbox item %q: %w", outboxID, uErr)
+		return OutboxResendPayload{}, false, false, fmt.Errorf("unmarshal resend payload for outbox item %q: %w", outboxID, uErr)
 	}
-	return payload, true, nil
+	return payload, capHeur != 0, true, nil
 }
 
-func (r *OutboxRepository) pairUncertainInTx(ctx context.Context, tx *sql.Tx, outboxID string, nowMS int64) error {
+func consumeEarlyCorrelationTx(ctx context.Context, q outboxExecQueryer, r *OutboxRepository, outboxID string, nowMS int64) error {
+	var (
+		accountID, reqID, state, kind, body string
+		localMessageID                      sql.NullString
+		earlyEchoID, earlyEchoEv            sql.NullString
+		earlyCapID, earlyCapEv              sql.NullString
+	)
+	err := q.QueryRowContext(ctx, `
+		SELECT o.account_id, o.transport_request_id, o.state, o.kind, COALESCE(m.body, ''), o.local_message_id,
+		       o.early_echo_remote_id, o.early_echo_evidence, o.early_caption_remote_id, o.early_caption_evidence
+		FROM outbox AS o
+		LEFT JOIN messages AS m ON m.message_id = o.local_message_id
+		WHERE o.outbox_id = ?
+	`, outboxID).Scan(&accountID, &reqID, &state, &kind, &body, &localMessageID, &earlyEchoID, &earlyEchoEv, &earlyCapID, &earlyCapEv)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !earlyEchoID.Valid && !earlyCapID.Valid {
+		return nil
+	}
+	if _, cErr := q.ExecContext(ctx, `
+		UPDATE outbox
+		SET early_echo_remote_id = NULL,
+			early_echo_evidence = NULL,
+			early_caption_remote_id = NULL,
+			early_caption_evidence = NULL
+		WHERE outbox_id = ?
+	`, outboxID); cErr != nil {
+		return cErr
+	}
+	if earlyEchoID.Valid && earlyEchoID.String != "" && earlyEchoEv.String == bridge.SendEvidenceDelivered {
+		if state == string(OutboxUncertain) || state == string(OutboxConfirmed) {
+			if tx, ok := q.(*sql.Tx); ok && r != nil {
+				if _, rErr := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
+					AccountID:          accountID,
+					TransportRequestID: reqID,
+					ResultRemoteID:     earlyEchoID.String,
+					ConfirmedAtMS:      nowMS,
+					Evidence:           earlyEchoEv.String,
+				}); rErr != nil {
+					return rErr
+				}
+			} else if state == string(OutboxConfirmed) {
+				if _, uErr := q.ExecContext(ctx, `
+					UPDATE outbox
+					SET result_remote_id = CASE WHEN result_remote_id = transport_request_id OR result_remote_id IS NULL OR result_remote_id = '' THEN ? ELSE result_remote_id END,
+						heuristic_echo = 0,
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE outbox_id = ?
+				`, earlyEchoID.String, nowMS, outboxID); uErr != nil {
+					return uErr
+				}
+			} else if state == string(OutboxUncertain) {
+				if _, uErr := q.ExecContext(ctx, `
+					UPDATE outbox
+					SET state = 'confirmed',
+						result_remote_id = ?,
+						heuristic_echo = 0,
+						error_class = NULL,
+						error_code = NULL,
+						error_detail = NULL,
+						confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE outbox_id = ? AND state = 'uncertain'
+				`, earlyEchoID.String, nowMS, nowMS, outboxID); uErr != nil {
+					return uErr
+				}
+			}
+		}
+	}
+	if earlyCapID.Valid && earlyCapID.String != "" && earlyCapEv.String == bridge.SendEvidenceDelivered && localMessageID.Valid {
+		if tx, ok := q.(*sql.Tx); ok && r != nil && kind == string(OutboxKindMedia) {
+			if _, sErr := r.splitCaptionTx(ctx, tx, nowMS, outboxID, localMessageID.String, body, earlyCapID.String, false); sErr != nil {
+				return sErr
+			}
+		} else if kind == string(OutboxKindMedia) {
+			if _, uErr := q.ExecContext(ctx, `
+				UPDATE outbox
+				SET caption_remote_id = COALESCE(caption_remote_id, ?),
+					caption_heuristic = 0,
+					caption_failed = 0,
+					unresolved_caption = 0,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE outbox_id = ?
+			`, earlyCapID.String, nowMS, outboxID); uErr != nil {
+				return uErr
+			}
+		}
+	}
+	return nil
+}
+
+func (r *OutboxRepository) pairUncertainInTx(ctx context.Context, tx *sql.Tx, outboxID string, calledAtMS int64, mediaSentAtMS int64) error {
 	var accountID, conversationID, requestID, kind, body string
 	err := tx.QueryRowContext(ctx, `
 		SELECT o.account_id, m.conversation_id, o.transport_request_id, o.kind, COALESCE(m.body, '')
@@ -3716,10 +3839,14 @@ func (r *OutboxRepository) pairUncertainInTx(ctx context.Context, tx *sql.Tx, ou
 	if !grp.media {
 		grp.body = body
 	}
+	sentAtMS := calledAtMS
+	if mediaSentAtMS > 0 {
+		sentAtMS = mediaSentAtMS
+	}
 	_, _, err = r.reconcileEchoGroupTx(ctx, tx, accountID, grp, nil, &finalizedSend{
 		requestID:  requestID,
-		calledAtMS: nowMS,
-		sentAtMS:   nowMS,
+		calledAtMS: calledAtMS,
+		sentAtMS:   sentAtMS,
 	})
 	return err
 }
@@ -3758,15 +3885,41 @@ func (r *OutboxRepository) mergeAndClearDisplacedTx(
 		if ref == nil {
 			ref = []byte{}
 		}
+		state := a.State
+		if state != "pending" && state != "downloaded" {
+			state = "pending"
+		}
+		createdAt := a.CreatedAtMS
+		if createdAt <= 0 {
+			createdAt = nowMS
+		}
+		updatedAt := a.UpdatedAtMS
+		if updatedAt < createdAt {
+			updatedAt = createdAt
+		}
 		if _, aErr := tx.ExecContext(ctx, `
 			INSERT INTO message_attachments (message_id, ordinal, remote_id, filename, mime, state, remote_ref, blob_hash, last_error, size_bytes, created_at_ms, updated_at_ms)
 			VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, x''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?)
-			ON CONFLICT DO NOTHING
-		`, localMessageID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, a.State, ref, a.BlobHash, a.LastError, a.SizeBytes, a.CreatedAtMS, a.UpdatedAtMS); aErr != nil {
+			ON CONFLICT(message_id, ordinal) DO UPDATE SET
+				remote_id = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.remote_id ELSE message_attachments.remote_id END,
+				filename = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.filename ELSE message_attachments.filename END,
+				mime = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.mime ELSE message_attachments.mime END,
+				state = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.state ELSE message_attachments.state END,
+				remote_ref = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.remote_ref ELSE message_attachments.remote_ref END,
+				blob_hash = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.blob_hash ELSE message_attachments.blob_hash END,
+				last_error = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.last_error ELSE message_attachments.last_error END,
+				size_bytes = CASE WHEN excluded.state = 'downloaded' AND message_attachments.state <> 'downloaded' THEN excluded.size_bytes ELSE message_attachments.size_bytes END,
+				updated_at_ms = MAX(message_attachments.updated_at_ms, excluded.updated_at_ms)
+		`, localMessageID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, state, ref, a.BlobHash, a.LastError, a.SizeBytes, createdAt, updatedAt); aErr != nil {
 			return mapConstraintError(aErr)
 		}
 	}
+	var survivorFence sql.NullInt64
+	_ = tx.QueryRowContext(ctx, `SELECT source_seq_ms FROM reaction_snapshot_fences WHERE message_id = ?`, localMessageID).Scan(&survivorFence)
 	for _, rx := range disp.Reactions {
+		if survivorFence.Valid && rx.SourceSeqMS < survivorFence.Int64 {
+			continue
+		}
 		if _, rErr := tx.ExecContext(ctx, `
 			INSERT INTO reactions (message_id, reactor_key, account_id, conversation_id, reactor_identity_id, reactor_is_self, reactor_label, emoji, state, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms)
 			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3794,6 +3947,14 @@ func (r *OutboxRepository) mergeAndClearDisplacedTx(
 				updated_at_ms = MAX(reaction_snapshot_fences.updated_at_ms, excluded.updated_at_ms)
 		`, localMessageID, *disp.ReactionSnapshotFenceMS, fenceUpdated); fErr != nil {
 			return mapConstraintError(fErr)
+		}
+		if _, tErr := tx.ExecContext(ctx, `
+			UPDATE reactions
+			SET state = 'removed',
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE message_id = ? AND source_seq_ms < ? AND state = 'active'
+		`, nowMS, localMessageID, *disp.ReactionSnapshotFenceMS); tErr != nil {
+			return mapConstraintError(tErr)
 		}
 	}
 	return nil
@@ -3870,6 +4031,16 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 	}
 	if err == nil && collisionMessageID != localMessageID {
 		if saveDisplaced {
+			var ownerExists int
+			oErr := tx.QueryRowContext(ctx, `
+				SELECT 1 FROM outbox WHERE account_id = ? AND local_message_id = ? LIMIT 1
+			`, accountID, collisionMessageID).Scan(&ownerExists)
+			if oErr != nil && !errors.Is(oErr, sql.ErrNoRows) {
+				return fmt.Errorf("repoint local message %q: check displaced collision owner: %w", localMessageID, oErr)
+			}
+			if oErr == nil {
+				return fmt.Errorf("repoint local message %q: %w: cannot heuristically displace outbox-owned message %q", localMessageID, ErrInvalidOutboxState, collisionMessageID)
+			}
 			var disp DisplacedEchoSnapshot
 			var senderID, replyTo, legacyStatus sql.NullString
 			if scanErr := tx.QueryRowContext(ctx, `
@@ -3955,11 +4126,36 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 			if mErr != nil {
 				return fmt.Errorf("repoint local message %q: marshal displaced echo %q: %w", localMessageID, collisionMessageID, mErr)
 			}
-			if _, uErr := tx.ExecContext(ctx, `
+			res, uErr := tx.ExecContext(ctx, `
 				UPDATE outbox SET displaced_echo_json = ?
 				WHERE local_message_id = ? AND displaced_echo_json IS NULL
-			`, string(rawDisp), localMessageID); uErr != nil {
+			`, string(rawDisp), localMessageID)
+			if uErr != nil {
 				return fmt.Errorf("repoint local message %q: persist displaced echo %q: %w", localMessageID, collisionMessageID, uErr)
+			}
+			aff, aErr := res.RowsAffected()
+			if aErr != nil {
+				return fmt.Errorf("repoint local message %q: read displaced echo rows affected: %w", localMessageID, aErr)
+			}
+			if aff == 0 {
+				return fmt.Errorf("repoint local message %q: %w: displaced_echo_json already populated", localMessageID, ErrInvalidOutboxState)
+			}
+			for _, refStmt := range []struct {
+				name, q string
+			}{
+				{"repoint read cursors", `UPDATE read_cursors SET last_read_message_id = ? WHERE conversation_id = ? AND last_read_message_id = ?`},
+				{"repoint reaction intents", `UPDATE outbox_reactions SET target_message_id = ? WHERE target_message_id = ?`},
+				{"repoint read receipt intents", `UPDATE outbox_read_receipts SET last_read_message_id = ? WHERE last_read_message_id = ?`},
+			} {
+				var rErr error
+				if refStmt.name == "repoint read cursors" {
+					_, rErr = tx.ExecContext(ctx, refStmt.q, localMessageID, localConversationID, collisionMessageID)
+				} else {
+					_, rErr = tx.ExecContext(ctx, refStmt.q, localMessageID, collisionMessageID)
+				}
+				if rErr != nil {
+					return fmt.Errorf("repoint local message %q: %s for %q: %w", localMessageID, refStmt.name, collisionMessageID, mapConstraintError(rErr))
+				}
 			}
 			if _, dErr := tx.ExecContext(ctx, `DELETE FROM messages WHERE message_id = ?`, collisionMessageID); dErr != nil {
 				return fmt.Errorf("repoint local message %q: delete displaced echo %q: %w", localMessageID, collisionMessageID, mapConstraintError(dErr))
@@ -4008,22 +4204,53 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 					var otherDisp DisplacedEchoSnapshot
 					if json.Unmarshal([]byte(otherDispJSON.String), &otherDisp) == nil && otherDisp.RemoteMessageID == realID {
 						for _, rx := range otherDisp.Reactions {
-							_, _ = tx.ExecContext(ctx, `
+							if _, rErr := tx.ExecContext(ctx, `
 								INSERT INTO reactions (message_id, reactor_key, account_id, conversation_id, reactor_identity_id, reactor_is_self, reactor_label, emoji, state, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms)
 								VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?)
 								ON CONFLICT DO NOTHING
-							`, localMessageID, rx.ReactorKey, accountID, localConversationID, rx.IdentityID, boolToInt(rx.IsSelf), rx.Label, rx.Emoji, rx.State, rx.OccurredAtMS, rx.SourceSeqMS, rx.CreatedAtMS, rx.UpdatedAtMS)
+							`, localMessageID, rx.ReactorKey, accountID, localConversationID, rx.IdentityID, boolToInt(rx.IsSelf), rx.Label, rx.Emoji, rx.State, rx.OccurredAtMS, rx.SourceSeqMS, rx.CreatedAtMS, rx.UpdatedAtMS); rErr != nil {
+								return fmt.Errorf("repoint local message %q: transfer displaced reaction %q: %w", localMessageID, rx.ReactorKey, mapConstraintError(rErr))
+							}
 						}
 						for _, a := range otherDisp.Attachments {
 							ref := a.RemoteRef
 							if ref == nil {
 								ref = []byte{}
 							}
-							_, _ = tx.ExecContext(ctx, `
+							state := a.State
+							if state != "pending" && state != "downloaded" {
+								state = "pending"
+							}
+							createdAt := a.CreatedAtMS
+							if createdAt <= 0 {
+								createdAt = nowMS
+							}
+							updatedAt := a.UpdatedAtMS
+							if updatedAt < createdAt {
+								updatedAt = createdAt
+							}
+							if _, aErr := tx.ExecContext(ctx, `
 								INSERT INTO message_attachments (message_id, ordinal, remote_id, filename, mime, state, remote_ref, blob_hash, last_error, size_bytes, created_at_ms, updated_at_ms)
 								VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, x''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?)
 								ON CONFLICT DO NOTHING
-							`, localMessageID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, a.State, ref, a.BlobHash, a.LastError, a.SizeBytes, a.CreatedAtMS, a.UpdatedAtMS)
+							`, localMessageID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, state, ref, a.BlobHash, a.LastError, a.SizeBytes, createdAt, updatedAt); aErr != nil {
+								return fmt.Errorf("repoint local message %q: transfer displaced attachment %d: %w", localMessageID, a.Ordinal, mapConstraintError(aErr))
+							}
+						}
+						if otherDisp.ReactionSnapshotFenceMS != nil {
+							fenceUpdated := otherDisp.ReactionSnapshotFenceUpdatedMS
+							if fenceUpdated <= 0 {
+								fenceUpdated = nowMS
+							}
+							if _, fErr := tx.ExecContext(ctx, `
+								INSERT INTO reaction_snapshot_fences (message_id, source_seq_ms, updated_at_ms)
+								VALUES (?, ?, ?)
+								ON CONFLICT(message_id) DO UPDATE SET
+									source_seq_ms = MAX(reaction_snapshot_fences.source_seq_ms, excluded.source_seq_ms),
+									updated_at_ms = MAX(reaction_snapshot_fences.updated_at_ms, excluded.updated_at_ms)
+							`, localMessageID, *otherDisp.ReactionSnapshotFenceMS, fenceUpdated); fErr != nil {
+								return fmt.Errorf("repoint local message %q: transfer displaced fence: %w", localMessageID, mapConstraintError(fErr))
+							}
 						}
 					}
 				}
@@ -4152,10 +4379,22 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 					if ref == nil {
 						ref = []byte{}
 					}
+					state := a.State
+					if state != "pending" && state != "downloaded" {
+						state = "pending"
+					}
+					createdAt := a.CreatedAtMS
+					if createdAt <= 0 {
+						createdAt = nowMS
+					}
+					updatedAt := a.UpdatedAtMS
+					if updatedAt < createdAt {
+						updatedAt = createdAt
+					}
 					if _, aInsErr := tx.ExecContext(ctx, `
 						INSERT INTO message_attachments (message_id, ordinal, remote_id, filename, mime, state, remote_ref, blob_hash, last_error, size_bytes, created_at_ms, updated_at_ms)
 						VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, x''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?)
-					`, restoreID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, a.State, ref, a.BlobHash, a.LastError, a.SizeBytes, a.CreatedAtMS, a.UpdatedAtMS); aInsErr != nil {
+					`, restoreID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, state, ref, a.BlobHash, a.LastError, a.SizeBytes, createdAt, updatedAt); aInsErr != nil {
 						return fmt.Errorf("repoint local message %q: restore displaced attachment %d: %w", localMessageID, a.Ordinal, mapConstraintError(aInsErr))
 					}
 				}
@@ -4563,6 +4802,9 @@ func recoverOutboxLease(
 	case 1:
 		if transportCalled {
 			if err := promoteDeliveredBoundOutbox(ctx, conn, id, nowMS); err != nil {
+				return fmt.Errorf("recover %s outbox lease %q: %w", phase, id, err)
+			}
+			if err := consumeEarlyCorrelationTx(ctx, conn, nil, id, nowMS); err != nil {
 				return fmt.Errorf("recover %s outbox lease %q: %w", phase, id, err)
 			}
 		}

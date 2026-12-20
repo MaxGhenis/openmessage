@@ -887,11 +887,18 @@ func (s *MessageService) SendAgain(
 
 	resendBody := message.Body
 	resendReplyTo := message.ReplyToRemoteID
-	if payload, hasPayload, pErr := s.outbox.GetResendPayload(ctx, item.OutboxID); pErr != nil {
+	if payload, capHeur, hasPayload, pErr := s.outbox.GetResendPayloadWithProvenance(ctx, item.OutboxID); pErr != nil {
 		return Submission{}, mapEnqueueError("send again: read prior resend payload", pErr)
 	} else if hasPayload {
 		resendBody = payload.Body
 		resendReplyTo = payload.ReplyToRemoteID
+		if item.Kind == sqlite.OutboxKindMedia && capHeur && item.PayloadHash != "" {
+			if att, aErr := s.outbox.GetOutboxAttachment(ctx, item.OutboxID); aErr == nil {
+				if reconstructedHash, hErr := mediaPayloadHash(att.BlobHash, att.SizeBytes, att.MIME, att.Filename, resendBody, stringValue(resendReplyTo)); hErr == nil && reconstructedHash != item.PayloadHash {
+					return Submission{}, fmt.Errorf("%w: migrated caption payload for outbox item %q failed intent hash validation", ErrInvalidState, item.OutboxID)
+				}
+			}
+		}
 	}
 
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
@@ -1010,6 +1017,7 @@ func (s *MessageService) ObserveTransportEcho(
 		ResultRemoteID:     echo.RemoteMessageID,
 		CorrelateOnly:      bridge.IsNonEditableSendStatus(echo.Status),
 		Evidence:           evidence,
+		FromEcho:           true,
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
@@ -1052,15 +1060,30 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 	if ctx == nil {
 		return "", fmt.Errorf("observe uncorrelated echo: context is nil")
 	}
+	attTS := echo.OccurredAt.UnixMilli()
+	if attTS <= 0 {
+		attTS = echo.SeenAt.UnixMilli()
+	}
+	if attTS <= 0 {
+		attTS = 1
+	}
 	var attachments []sqlite.DisplacedAttachmentSnapshot
 	for _, a := range echo.Attachments {
+		ref := a.RemoteRef
+		if ref == nil {
+			ref = []byte{}
+		}
+		sizeBytes := a.SizeBytes
 		attachments = append(attachments, sqlite.DisplacedAttachmentSnapshot{
-			Ordinal:   a.Ordinal,
-			RemoteID:  a.RemoteID,
-			Filename:  a.Filename,
-			MIME:      a.MIME,
-			State:     "remote",
-			RemoteRef: []byte{},
+			Ordinal:     a.Ordinal,
+			RemoteID:    a.RemoteID,
+			Filename:    a.Filename,
+			MIME:        a.MIME,
+			State:       "pending",
+			RemoteRef:   ref,
+			SizeBytes:   &sizeBytes,
+			CreatedAtMS: attTS,
+			UpdatedAtMS: attTS,
 		})
 	}
 	outcome, err := s.outbox.ReconcileUncorrelatedEcho(ctx, sqlite.UncorrelatedEchoRequest{
