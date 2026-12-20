@@ -137,21 +137,28 @@ func TestMigratedSignalCrossAccountCollisionPreservesDisplacedSenderOwnership(t 
 		t.Fatalf("displaced sender identity = %+v, want IsSelf=false CanonicalValue=%q", identity, oldMe)
 	}
 
-	// Current account's fallback row must keep its composite remote_message_id and nil sender_identity_id.
+	// Current account's fallback row must keep its composite remote_message_id
+	// and preserve its explicit self sender identity so reverse-alias replays
+	// cannot overwrite it.
 	var fallbackSender sql.NullString
 	mustNoError(t, target.QueryRow(
 		`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
 		fallbackSourceID,
 	).Scan(&fallbackSender))
-	if fallbackSender.Valid {
-		t.Fatalf("current account fallback sender_identity_id = %+v, want NULL", fallbackSender)
+	if !fallbackSender.Valid || fallbackSender.String == "" {
+		t.Fatalf("current account fallback sender_identity_id = %+v, want explicit self identity", fallbackSender)
+	}
+	fallbackIdentity, err := store.GetIdentity(fallbackSender.String)
+	mustNoError(t, err)
+	if !fallbackIdentity.IsSelf || fallbackIdentity.CanonicalValue != me {
+		t.Fatalf("current account fallback identity = %+v, want IsSelf=true CanonicalValue=%q", fallbackIdentity, me)
 	}
 }
 
-// When a legacy Signal store holds a previous account's numeric outgoing row
-// competing with the current account's Desktop local:<hash> row at the same
-// timestamp (with no composite fallback), migration must still mark the
-// previous account's numeric row with a non-self sender_identity_id.
+// When a legacy Signal store holds competing numeric and Desktop local:<hash>
+// rows from two different accounts at the same timestamp (with no composite
+// fallback), migration must preserve both explicit sender identities and infer
+// the active self account from outgoing recency independent of ID format.
 func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testing.T) {
 	const (
 		oldMe  = "+15559990000"
@@ -160,82 +167,115 @@ func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testi
 		thread = "signal:" + taylor
 		ts     = int64(1700000005000)
 	)
-	root := t.TempDir()
-	legacyPath := filepath.Join(root, "messages.db")
-	legacy, err := legacydb.New(legacyPath)
-	mustNoError(t, err)
-	mustNoError(t, legacy.UpsertConversation(&legacydb.Conversation{
-		ConversationID: thread,
-		Name:           "Taylor",
-		SourcePlatform: "signal",
-		LastMessageTS:  ts,
-		Participants:   `[{"name":"Taylor","number":"` + taylor + `"}]`,
-	}))
-	localHash := v2keys.SignalIncomingSourceID(thread, "me", ts)
-	for _, msg := range []legacydb.Message{
-		{
-			MessageID:      "signal:1700000005000",
-			ConversationID: thread,
-			SenderName:     "Old Me",
-			SenderNumber:   oldMe,
-			Body:           "previous account numeric",
-			TimestampMS:    ts,
-			Status:         "sent",
-			IsFromMe:       true,
-			SourcePlatform: "signal",
-			SourceID:       "1700000005000",
-		},
-		{
-			MessageID:      "signal:local:" + localHash,
-			ConversationID: thread,
-			SenderName:     "Me",
-			SenderNumber:   me,
-			Body:           "current account desktop local",
-			TimestampMS:    ts,
-			Status:         "sent",
-			IsFromMe:       true,
-			SourcePlatform: "signal",
-			SourceID:       "local:" + localHash,
-		},
+	for _, tc := range []struct {
+		name         string
+		numericOwner string
+		localOwner   string
+		newerOwner   string
+		wantSelf     string
+		wantDisplace string
+	}{
+		{"old numeric + newer desktop local", oldMe, me, me, me, oldMe},
+		{"old desktop local + newer live numeric", me, oldMe, me, me, oldMe},
 	} {
-		mustNoError(t, legacy.UpsertMessage(&msg))
-	}
-	mustNoError(t, legacy.Close())
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			legacyPath := filepath.Join(root, "messages.db")
+			legacy, err := legacydb.New(legacyPath)
+			mustNoError(t, err)
+			mustNoError(t, legacy.UpsertConversation(&legacydb.Conversation{
+				ConversationID: thread,
+				Name:           "Taylor",
+				SourcePlatform: "signal",
+				LastMessageTS:  ts + 10_000,
+				Participants:   `[{"name":"Taylor","number":"` + taylor + `"}]`,
+			}))
+			localHash := v2keys.SignalIncomingSourceID(thread, "me", ts)
+			for _, msg := range []legacydb.Message{
+				{
+					MessageID:      "signal:1700000005000",
+					ConversationID: thread,
+					SenderName:     "Numeric",
+					SenderNumber:   tc.numericOwner,
+					Body:           "numeric outgoing",
+					TimestampMS:    ts,
+					Status:         "sent",
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "1700000005000",
+				},
+				{
+					MessageID:      "signal:local:" + localHash,
+					ConversationID: thread,
+					SenderName:     "Local",
+					SenderNumber:   tc.localOwner,
+					Body:           "desktop local outgoing",
+					TimestampMS:    ts,
+					Status:         "sent",
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "local:" + localHash,
+				},
+				{
+					MessageID:      "signal:1700000015000",
+					ConversationID: thread,
+					SenderName:     "Current",
+					SenderNumber:   tc.newerOwner,
+					Body:           "newer active account message",
+					TimestampMS:    ts + 10_000,
+					Status:         "sent",
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "1700000015000",
+				},
+			} {
+				mustNoError(t, legacy.UpsertMessage(&msg))
+			}
+			mustNoError(t, legacy.Close())
 
-	staged := filepath.Join(root, "store.sqlite3.tmp")
-	_, err = Transform(context.Background(), Options{
-		SourcePath:      legacyPath,
-		TempStorePath:   staged,
-		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
-		TargetPath:      filepath.Join(root, "canonical"),
-		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
-		Check:           true,
-	})
-	mustNoError(t, err)
-	store, err := sqlite.Open(staged)
-	mustNoError(t, err)
-	defer store.Close()
+			staged := filepath.Join(root, "store.sqlite3.tmp")
+			_, err = Transform(context.Background(), Options{
+				SourcePath:      legacyPath,
+				TempStorePath:   staged,
+				TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+				TargetPath:      filepath.Join(root, "canonical"),
+				TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+				Check:           true,
+			})
+			mustNoError(t, err)
+			store, err := sqlite.Open(staged)
+			mustNoError(t, err)
+			defer store.Close()
 
-	target := openReadOnlyTestDB(t, staged)
-	var displacedSender sql.NullString
-	mustNoError(t, target.QueryRow(
-		`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
-		"1700000005000",
-	).Scan(&displacedSender))
-	if !displacedSender.Valid || displacedSender.String == "" {
-		t.Fatalf("displaced numeric row sender_identity_id = %+v, want non-empty non-self identity", displacedSender)
-	}
-	identity, err := store.GetIdentity(displacedSender.String)
-	mustNoError(t, err)
-	if identity.IsSelf || identity.CanonicalValue != oldMe {
-		t.Fatalf("displaced sender identity = %+v, want IsSelf=false CanonicalValue=%q", identity, oldMe)
-	}
-	var localSender sql.NullString
-	mustNoError(t, target.QueryRow(
-		`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
-		"local:"+localHash,
-	).Scan(&localSender))
-	if localSender.Valid {
-		t.Fatalf("current account local row sender_identity_id = %+v, want NULL", localSender)
+			target := openReadOnlyTestDB(t, staged)
+			checkRow := func(remoteID, wantOwner string, wantSelf bool) {
+				t.Helper()
+				var senderID sql.NullString
+				mustNoError(t, target.QueryRow(
+					`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
+					remoteID,
+				).Scan(&senderID))
+				if !senderID.Valid || senderID.String == "" {
+					t.Fatalf("remote %q sender_identity_id = %+v, want explicit identity", remoteID, senderID)
+				}
+				identity, err := store.GetIdentity(senderID.String)
+				mustNoError(t, err)
+				if identity.IsSelf != wantSelf || identity.CanonicalValue != wantOwner {
+					t.Fatalf("remote %q identity = %+v, want IsSelf=%v CanonicalValue=%q", remoteID, identity, wantSelf, wantOwner)
+				}
+			}
+			checkRow("1700000005000", tc.numericOwner, tc.numericOwner == tc.wantSelf)
+			checkRow("local:"+localHash, tc.localOwner, tc.localOwner == tc.wantSelf)
+
+			// Active account's unrelated newer message must remain editable (sender_identity_id NULL).
+			var newerSender sql.NullString
+			mustNoError(t, target.QueryRow(
+				`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
+				"1700000015000",
+			).Scan(&newerSender))
+			if newerSender.Valid {
+				t.Fatalf("unrelated active account message sender_identity_id = %+v, want NULL", newerSender)
+			}
+		})
 	}
 }

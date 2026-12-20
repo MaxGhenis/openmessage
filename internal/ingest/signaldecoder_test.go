@@ -856,6 +856,91 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if oldLocalAfter.Body != "oldMe desktop local row" || oldLocalAfter.SenderIdentityID == nil || *oldLocalAfter.SenderIdentityID != displacedIdentityID {
 		t.Fatalf("displaced local alias was overwritten: %+v", oldLocalAfter)
 	}
+
+	// Reverse alias replay: previous account's numeric row was stored under its
+	// ACI while the current account's Desktop local row preserves its explicit
+	// self sender identity (+15551230000). Replaying the previous account via its
+	// phone number (+15559990000) must NOT overwrite the current account's local row.
+	const reverseTS = int64(1_700_000_008_000)
+	const oldACIIdentityID = "signal-old-me-aci-identity"
+	const selfIdentityID = "signal-current-me-identity"
+	if err := harness.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     oldACIIdentityID,
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("signal_aci"),
+		CanonicalValue: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		RawValue:       "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		DisplayName:    "Old Me ACI",
+		IsSelf:         false,
+		MetadataJSON:   `{}`,
+		CreatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+		UpdatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(oldACI): %v", err)
+	}
+	if err := harness.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     selfIdentityID,
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15551230000",
+		RawValue:       "+15551230000",
+		DisplayName:    "Current Me",
+		IsSelf:         true,
+		MetadataJSON:   `{}`,
+		CreatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+		UpdatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(self): %v", err)
+	}
+	oldACISender := oldACIIdentityID
+	currentSelfSender := selfIdentityID
+	reverseAlias := v2keys.SignalLocalAlias(remoteConversationID, reverseTS)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-old-aci-numeric",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  "1700000008000",
+			SenderIdentityID: &oldACISender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "oldMe ACI numeric row",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     reverseTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(old ACI numeric): %v", err)
+	}
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-current-me-local",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  reverseAlias,
+			SenderIdentityID: &currentSelfSender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "currentMe desktop local row",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     reverseTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(currentMe local): %v", err)
+	}
+	reverseOldSync := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+15559990000","timestamp":1700000008000,"syncMessage":{"sentMessage":{"timestamp":1700000008000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"oldMe phone replay"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, reverseOldSync, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(reverse old sync): %v", err)
+	}
+	wantReverseFallback := "1700000008000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15559990000", reverseTS)
+	waitSignalCondition(t, "Signal reverse alias replay creates fallback without overwriting currentMe local row", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantReverseFallback)
+		return err == nil && msg.Body == "oldMe phone replay"
+	})
+	currentLocalAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, reverseAlias)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(currentMe local): %v", err)
+	}
+	if currentLocalAfter.Body != "currentMe desktop local row" || currentLocalAfter.SenderIdentityID == nil || *currentLocalAfter.SenderIdentityID != selfIdentityID {
+		t.Fatalf("currentMe local row was overwritten by reverse-alias replay: %+v", currentLocalAfter)
+	}
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

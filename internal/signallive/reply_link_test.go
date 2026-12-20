@@ -656,6 +656,40 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if capturedQuoteTS != chainStart || capturedQuoteAuthor != oldMe {
 		t.Fatalf("displaced numeric quote params = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, chainStart, oldMe)
 	}
+	// Even when the displaced numeric row's TimestampMS drifted from its send
+	// timestamp, legacy quoting must use the authoritative send timestamp and oldMe.
+	const driftedTS = chainStart + 4_500
+	driftedID := "signal:1700000003000"
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: driftedID, ConversationID: thread, SenderNumber: oldMe,
+		Body: "drifted old numeric", TimestampMS: driftedTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000003000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capturedQuoteTS, capturedQuoteAuthor = 0, ""
+	if _, err := b.SendTextRequest(thread, "replying to drifted numeric", ReplyTarget{RemoteID: driftedID}); err != nil {
+		t.Fatalf("SendTextRequest(drifted displaced numeric) = %v, want nil", err)
+	}
+	if capturedQuoteTS != 1700000003000 || capturedQuoteAuthor != oldMe {
+		t.Fatalf("drifted displaced numeric quote = (%d, %q), want (1700000003000, %q)", capturedQuoteTS, capturedQuoteAuthor, oldMe)
+	}
+	// A displaced Desktop local row must also retain oldMe as quoteAuthor.
+	displacedLocalID := localOutgoingMessageID(thread, chainStart+4_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: displacedLocalID, ConversationID: thread, SenderNumber: oldMe,
+		Body: "old desktop local", TimestampMS: chainStart + 4_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(displacedLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capturedQuoteTS, capturedQuoteAuthor = 0, ""
+	if _, err := b.SendTextRequest(thread, "replying to displaced local", ReplyTarget{RemoteID: displacedLocalID}); err != nil {
+		t.Fatalf("SendTextRequest(displaced local quote) = %v, want nil", err)
+	}
+	if capturedQuoteTS != chainStart+4_000 || capturedQuoteAuthor != oldMe {
+		t.Fatalf("displaced local quote = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, chainStart+4_000, oldMe)
+	}
 	capturedQuoteTS = 0
 	if _, err := b.SendTextRequest("signal:+15558887777", "wrong chat quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err == nil {
 		t.Fatal("SendTextRequest(legacy fallback quote in wrong chat) succeeded, want error")
@@ -694,10 +728,7 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	replayStep := chainStep{at: 20_000, body: "child with dangling link", mine: true, quote: quoteOf(10_000, chainMe)}
-	if err := b.processReceiveLine(chainEnvelope(t, replayStep)); err != nil {
-		t.Fatalf("processReceiveLine(dangling repair): %v", err)
-	}
+	chainStep{at: 20_000, body: "child with dangling link", mine: true, quote: quoteOf(10_000, chainMe)}.receive(b)
 	repaired, err := b.store.GetMessageByID(childID)
 	if err != nil || repaired == nil {
 		t.Fatalf("repaired child row = %+v, %v", repaired, err)

@@ -172,14 +172,14 @@ func (s *Store) ClearSignalRepliesTo(messageID string) ([]string, error) {
 	return ids, nil
 }
 
-type rowQuerier interface {
+type signalReplyTargetQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
 // validateSignalReplyTarget returns replyToID only if it currently points to
 // an existing, eligible Signal message in conversationID (not self, not
 // received:-only, not a missing-edit placeholder), or "" otherwise.
-func validateSignalReplyTarget(q rowQuerier, conversationID, messageID, replyToID string) (string, error) {
+func validateSignalReplyTarget(q signalReplyTargetQuerier, conversationID, messageID, replyToID string) (string, error) {
 	replyToID = strings.TrimSpace(replyToID)
 	if replyToID == "" || replyToID == strings.TrimSpace(messageID) || strings.HasPrefix(replyToID, "signal:missing-edit:") {
 		return "", nil

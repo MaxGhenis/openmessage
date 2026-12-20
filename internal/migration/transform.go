@@ -360,7 +360,7 @@ func buildTransformState(dataset legacyDataset, report *Report) (*transformState
 		state.conversations[legacy.ID] = plan
 	}
 
-	displacedSignalSenders, _ := displacedSignalOutgoingSenders(dataset.messages)
+	displacedSignalSenders, _ := signalCollisionOwnership(dataset.messages)
 	for _, message := range dataset.messages {
 		account, _ := accountForPlatform(normalizeLegacyPlatform(message.Platform))
 		state.accounts[account.Platform] = account
@@ -744,7 +744,7 @@ func writeHistory(
 		remoteByLegacyID[message.ID] = deriveRemoteMessageID(message)
 	}
 	collisionGroups := map[string][]string{}
-	displacedSignalSenders, displacedSignalMsgIDs := displacedSignalOutgoingSenders(dataset.messages)
+	displacedSignalSenders, preserveSignalMsgIDs := signalCollisionOwnership(dataset.messages)
 	for _, legacy := range dataset.messages {
 		conversation := state.conversations[legacy.ConversationID]
 		remoteID := deriveRemoteMessageID(legacy)
@@ -767,7 +767,7 @@ func writeHistory(
 		preserveDisplacedSignalSender := legacy.IsFromMe && conversation.Account.Platform == "signal" &&
 			strings.TrimSpace(legacy.SenderNumber) != "" &&
 			(func() bool {
-				if _, ok := displacedSignalMsgIDs[legacy.ID]; ok {
+				if _, ok := preserveSignalMsgIDs[legacy.ID]; ok {
 					return true
 				}
 				_, ok := displacedSignalSenders[strings.ToLower(strings.TrimSpace(legacy.SenderNumber))]
@@ -1160,9 +1160,38 @@ func isPositiveDecimalTimestamp(raw string) bool {
 	return err == nil && ts > 0 && strconv.FormatInt(ts, 10) == raw
 }
 
-func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
+func signalOutgoingCollisionTimestamp(m legacyMessage) (tsStr string, isCompositeFallback bool, ok bool) {
+	if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
+		return "", false, false
+	}
+	sourceID := strings.TrimSpace(m.SourceID)
+	if rawTS, suffix, cutOK := strings.Cut(sourceID, ":"); cutOK && isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
+		return rawTS, true, true
+	}
+	if suffix, cutOK := strings.CutPrefix(sourceID, "local:"); cutOK && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
+		return strconv.FormatInt(m.TimestampMS, 10), false, true
+	}
+	numericTS := strings.TrimPrefix(strings.TrimSpace(m.ID), "signal:")
+	if sourceID != "" && !strings.Contains(sourceID, ":") {
+		numericTS = sourceID
+	}
+	if isPositiveDecimalTimestamp(numericTS) {
+		return numericTS, false, true
+	}
+	return "", false, false
+}
+
+// signalCollisionOwnership identifies cross-account Signal outgoing collisions
+// sharing a timestamp. Every colliding row preserves its explicit sender
+// identity (preventing cross-account alias overwrites during ingest), while
+// displaced senders are marked non-self based on authoritative composite
+// fallbacks or account activity recency (failing closed on ambiguous ties).
+func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
+	maxTSBySender := map[string]int64{}
+	sendersByTS := map[string]map[string]struct{}{}
 	fallbackSendersByTS := map[string]map[string]struct{}{}
-	localSendersByTS := map[string]map[string]struct{}{}
+	msgIDsByTS := map[string][]string{}
+
 	for _, m := range messages {
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 			continue
@@ -1171,72 +1200,74 @@ func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct
 		if sender == "" {
 			continue
 		}
-		sourceID := strings.TrimSpace(m.SourceID)
-		if rawTS, suffix, ok := strings.Cut(sourceID, ":"); ok && isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
-			if fallbackSendersByTS[rawTS] == nil {
-				fallbackSendersByTS[rawTS] = map[string]struct{}{}
-			}
-			fallbackSendersByTS[rawTS][sender] = struct{}{}
+		if m.TimestampMS > maxTSBySender[sender] {
+			maxTSBySender[sender] = m.TimestampMS
+		}
+		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
+		if !ok {
 			continue
 		}
-		if suffix, ok := strings.CutPrefix(sourceID, "local:"); ok && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
-			tsStr := strconv.FormatInt(m.TimestampMS, 10)
-			if localSendersByTS[tsStr] == nil {
-				localSendersByTS[tsStr] = map[string]struct{}{}
+		if sendersByTS[tsStr] == nil {
+			sendersByTS[tsStr] = map[string]struct{}{}
+		}
+		sendersByTS[tsStr][sender] = struct{}{}
+		msgIDsByTS[tsStr] = append(msgIDsByTS[tsStr], m.ID)
+		if isFallback {
+			if fallbackSendersByTS[tsStr] == nil {
+				fallbackSendersByTS[tsStr] = map[string]struct{}{}
 			}
-			localSendersByTS[tsStr][sender] = struct{}{}
+			fallbackSendersByTS[tsStr][sender] = struct{}{}
 		}
 	}
-	if len(fallbackSendersByTS) == 0 && len(localSendersByTS) == 0 {
+
+	displacedSenders := map[string]struct{}{}
+	preserveMsgIDs := map[string]struct{}{}
+	for tsStr, senders := range sendersByTS {
+		if len(senders) < 2 {
+			continue
+		}
+		for _, id := range msgIDsByTS[tsStr] {
+			preserveMsgIDs[id] = struct{}{}
+		}
+		if fbOwners := fallbackSendersByTS[tsStr]; len(fbOwners) > 0 {
+			for sender := range senders {
+				if _, ownsFallback := fbOwners[sender]; !ownsFallback {
+					displacedSenders[sender] = struct{}{}
+				}
+			}
+			continue
+		}
+		// No composite fallback at this timestamp (e.g. numeric vs Desktop local):
+		// infer the active account from highest outgoing activity timestamp across
+		// the store, independent of which ID format arrived first; fail closed on ties.
+		var bestTS int64 = -1
+		var winners []string
+		for sender := range senders {
+			sTS := maxTSBySender[sender]
+			if sTS > bestTS {
+				bestTS = sTS
+				winners = []string{sender}
+			} else if sTS == bestTS {
+				winners = append(winners, sender)
+			}
+		}
+		if len(winners) == 1 {
+			winner := winners[0]
+			for sender := range senders {
+				if sender != winner {
+					displacedSenders[sender] = struct{}{}
+				}
+			}
+		} else {
+			for sender := range senders {
+				displacedSenders[sender] = struct{}{}
+			}
+		}
+	}
+	if len(displacedSenders) == 0 && len(preserveMsgIDs) == 0 {
 		return nil, nil
 	}
-	displacedSenders := map[string]struct{}{}
-	displacedMsgIDs := map[string]struct{}{}
-	for _, m := range messages {
-		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
-			continue
-		}
-		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
-		if sender == "" {
-			continue
-		}
-		sourceID := strings.TrimSpace(m.SourceID)
-		if suffix, ok := strings.CutPrefix(sourceID, "local:"); ok && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
-			tsStr := strconv.FormatInt(m.TimestampMS, 10)
-			if owners, hasFallback := fallbackSendersByTS[tsStr]; hasFallback {
-				if _, ownsAtTS := owners[sender]; !ownsAtTS {
-					displacedSenders[sender] = struct{}{}
-					displacedMsgIDs[m.ID] = struct{}{}
-				}
-			}
-			continue
-		}
-		numericTS := strings.TrimPrefix(strings.TrimSpace(m.ID), "signal:")
-		if sourceID != "" && !strings.Contains(sourceID, ":") {
-			numericTS = sourceID
-		}
-		if !isPositiveDecimalTimestamp(numericTS) {
-			continue
-		}
-		displaced := false
-		if owners, hasFallback := fallbackSendersByTS[numericTS]; hasFallback {
-			if _, ownsAtTS := owners[sender]; !ownsAtTS {
-				displaced = true
-			}
-		}
-		if !displaced {
-			if localOwners, hasLocal := localSendersByTS[numericTS]; hasLocal {
-				if _, ownsAtTS := localOwners[sender]; !ownsAtTS {
-					displaced = true
-				}
-			}
-		}
-		if displaced {
-			displacedSenders[sender] = struct{}{}
-			displacedMsgIDs[m.ID] = struct{}{}
-		}
-	}
-	return displacedSenders, displacedMsgIDs
+	return displacedSenders, preserveMsgIDs
 }
 
 func deriveRemoteMessageID(message legacyMessage) string {

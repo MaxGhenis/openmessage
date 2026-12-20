@@ -5052,7 +5052,11 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 	}
 	replyTarget := legacyReplyTarget(target)
 	if target.IsFromMe && !b.signalMessageOwnedByAccount(target, account) {
-		if _, _, isNumeric := legacySignalOutgoingTimestamp(target); isNumeric {
+		if numericTS, _, isNumeric := legacySignalOutgoingTimestamp(target); isNumeric {
+			replyTarget.AuthorID = target.SenderNumber
+			replyTarget.RemoteID = ""
+			replyTarget.SentAt = time.UnixMilli(numericTS)
+		} else if strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:local:") {
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""
 		}

@@ -321,8 +321,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				msg.MessageID = "signal:" + sourceID
 				msg.SourceID = sourceID
 			} else {
-				msg.MessageID = "signal:received:" + fallbackHash
-				msg.SourceID = "received:" + fallbackHash
+				sourceID := "received:sent:" + fallbackHash
+				msg.MessageID = "signal:" + sourceID
+				msg.SourceID = sourceID
 			}
 			existing, _ = store.GetMessageByID(msg.MessageID)
 			if existing != nil && (!existing.IsFromMe ||

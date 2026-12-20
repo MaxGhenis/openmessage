@@ -2290,13 +2290,10 @@ func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (b
 	if err != nil {
 		return false, err
 	}
-	if identity.IsSelf {
-		return true, nil
+	if sender := strings.TrimSpace(senderRaw); sender != "" {
+		return signallive.AddressesMatch(identity.CanonicalValue, sender), nil
 	}
-	if sender := strings.TrimSpace(senderRaw); sender != "" && signallive.AddressesMatch(identity.CanonicalValue, sender) {
-		return true, nil
-	}
-	return false, nil
+	return identity.IsSelf, nil
 }
 
 func (w *Worker) signalOutgoingRemoteID(

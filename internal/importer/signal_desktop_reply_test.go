@@ -231,9 +231,63 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				if message.ReplyToID != wantReplyTo {
 					t.Fatalf("reply linked to %q, want %q", message.ReplyToID, wantReplyTo)
 				}
-				return
+				break
 			}
-			t.Fatal("the reply isn't stored")
+
+			if tc.includeNewOutgoing {
+				// Received-only (SentAt==0) cross-account collision must also
+				// import under a disjoint "received:sent:<hash>" source_id
+				// even when an incoming "received:<hash>" row already exists.
+				const recTS = sent + 30_000
+				recLocalID, recLocalSource := signalDesktopMessageIDs(thread, oldMe, recTS, "", true)
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      recLocalID,
+					ConversationID: thread,
+					Body:           "old received-only local",
+					TimestampMS:    recTS,
+					SenderNumber:   oldMe,
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "received:" + recLocalSource,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				recHash := v2keys.SignalIncomingSourceID(thread, me, recTS)
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      "signal:" + recHash,
+					ConversationID: thread,
+					Body:           "incoming received-only at recTS",
+					TimestampMS:    recTS,
+					SenderNumber:   me,
+					IsFromMe:       false,
+					SourcePlatform: "signal",
+					SourceID:       "received:" + recHash,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				recDir := stubSignalDesktopExport(t, signalDesktopExport{
+					Conversations: []signalDesktopConversationRow{
+						{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: recTS},
+						{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+					},
+					Messages: []signalDesktopMessageRow{{
+						ID:             "rec-outgoing",
+						ConversationID: "peer",
+						Type:           "outgoing",
+						Body:           "current received-only outgoing",
+						ReceivedAt:     recTS,
+					}},
+				})
+				recResult, err := (&SignalDesktop{SupportDir: recDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+				if err != nil || len(recResult.Errors) != 0 {
+					t.Fatalf("ImportFromDB(received-only collision) = %+v, %v", recResult, err)
+				}
+				wantRecFallback := "signal:received:sent:" + recHash
+				gotRec, err := store.GetMessageByID(wantRecFallback)
+				if err != nil || gotRec == nil || gotRec.SourceID != "received:sent:"+recHash || gotRec.Body != "current received-only outgoing" {
+					t.Fatalf("received-only outgoing fallback = %+v, %v", gotRec, err)
+				}
+			}
 		})
 	}
 }
