@@ -1369,7 +1369,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			if err != nil {
 				return err
 			}
-			if account != "" && !addressesMatch(b.resolveContactAddress(resolvedAccount), b.resolveContactAddress(account)) {
+			if account != "" && !addressesMatch(resolvedAccount, account) && !b.ownsAddressForAccount(resolvedAccount, account) {
 				return ErrEditNotEditable
 			}
 			if !b.signalMessageOwnedByAccount(target, resolvedAccount) {
@@ -3640,6 +3640,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		reaction.Emoji,
 		!reaction.IsRemove && match == signalTargetNearby,
 		!reaction.IsRemove && match != signalTargetNearby,
+		match != signalTargetNearby,
 		func(stored string) (string, bool, error) {
 			if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
 				!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
@@ -3785,11 +3786,13 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 		return target, signalTargetSent, nil
 	}
+	var editedCandidates []*db.Message
 	if useEditTimes && targetAuthor != "" {
 		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
 		if err != nil {
 			return nil, signalTargetNearby, err
 		}
+		editedCandidates = edited
 		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 			return target, signalTargetEdited, nil
 		}
@@ -3802,11 +3805,20 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			}
 		}
 	}
-	if useEditTimes && hasUnresolvedExactEditCandidate(authCandidates, exactCandidates, targetAuthor, isSelfAuthor) {
-		// An exact-timestamp candidate exists with unresolved or conflicting
-		// ownership (e.g. cold contact cache with an ACI sender): fail closed
-		// rather than speculatively editing an unrelated nearby message.
-		return nil, signalTargetNearby, nil
+	if useEditTimes {
+		var compositeCandidates []*db.Message
+		if targetTimestamp > 0 {
+			if cands, cErr := b.store.GetSignalCompositeFallbacksBySentTimestamp(conversationID, targetTimestamp); cErr == nil {
+				compositeCandidates = cands
+			}
+		}
+		if hasUnresolvedExactEditCandidate(authCandidates, exactCandidates, editedCandidates, compositeCandidates, targetAuthor, isSelfAuthor) {
+			// An exact-timestamp, edit-time, or composite-fallback candidate
+			// exists with unresolved or conflicting ownership (e.g. cold
+			// contact cache with an ACI sender): fail closed rather than
+			// speculatively editing an unrelated nearby message.
+			return nil, signalTargetNearby, nil
+		}
 	}
 	windowMS := int64(reactionMatchWindow / time.Millisecond)
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
@@ -4604,11 +4616,11 @@ func signalFallbackTimestamp(raw string) (int64, string, bool) {
 	return ts, suffix, true
 }
 
-// hasUnresolvedExactEditCandidate reports whether exact-timestamp candidates
-// exist whose ownership relative to targetAuthor is unresolved or conflicting,
-// so edit dispatch must fail closed instead of speculatively editing a nearby
-// message.
-func hasUnresolvedExactEditCandidate(authCandidates, exactCandidates []*db.Message, targetAuthor string, isSelfAuthor bool) bool {
+// hasUnresolvedExactEditCandidate reports whether exact-timestamp, edit-time,
+// or composite-fallback candidates exist whose ownership relative to
+// targetAuthor is unresolved or conflicting, so edit dispatch must fail closed
+// instead of speculatively editing a nearby message.
+func hasUnresolvedExactEditCandidate(authCandidates, exactCandidates, editedCandidates, compositeCandidates []*db.Message, targetAuthor string, isSelfAuthor bool) bool {
 	normTarget := normalizeSignalAddress(targetAuthor)
 	targetIsPhone := strings.HasPrefix(normTarget, "+")
 	for _, m := range authCandidates {
@@ -4616,22 +4628,25 @@ func hasUnresolvedExactEditCandidate(authCandidates, exactCandidates []*db.Messa
 			return true
 		}
 	}
-	for _, m := range exactCandidates {
-		if m == nil {
-			continue
+	checkUnresolved := func(cands []*db.Message) bool {
+		for _, m := range cands {
+			if m == nil {
+				continue
+			}
+			sender := normalizeSignalAddress(m.SenderNumber)
+			if sender == "" {
+				continue
+			}
+			if m.IsFromMe && isSelfAuthor {
+				return true
+			}
+			if normTarget != "" && strings.HasPrefix(sender, "+") != targetIsPhone {
+				return true
+			}
 		}
-		sender := normalizeSignalAddress(m.SenderNumber)
-		if sender == "" {
-			continue
-		}
-		if m.IsFromMe && isSelfAuthor {
-			return true
-		}
-		if normTarget != "" && strings.HasPrefix(sender, "+") != targetIsPhone {
-			return true
-		}
+		return false
 	}
-	return false
+	return checkUnresolved(exactCandidates) || checkUnresolved(editedCandidates) || checkUnresolved(compositeCandidates)
 }
 
 // accountAliases returns account along with any unambiguous verified ACI/phone
@@ -4769,8 +4784,15 @@ func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool
 	if sender == "" || account == "" {
 		return true
 	}
-	return addressesMatch(b.resolveContactAddress(sender), b.resolveContactAddress(account)) ||
-		b.ownsAddressForAccount(sender, account)
+	if addressesMatch(sender, account) {
+		return true
+	}
+	// Warm the contact cache when needed, then enforce unified bidirectional
+	// 1:1 alias uniqueness across cached and persisted mappings so conflicting
+	// aliases never authorize cross-account edits.
+	_ = b.resolveContactAddress(sender)
+	_ = b.resolveContactAddress(account)
+	return b.ownsAddressForAccount(sender, account)
 }
 
 // OwnsAccountAddress reports whether addr matches the connected Signal account

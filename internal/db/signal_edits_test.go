@@ -817,7 +817,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:nearby-stale-target", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", true, false,
+		"signal:nearby-stale-target", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || !changed {
 		t.Fatalf("initial nearby reaction add = (%v, %v), want (true, nil)", changed, err)
@@ -829,7 +829,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("nearby reaction remove = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:nearby-stale-target", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", true, false,
+		"signal:nearby-stale-target", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || changed {
 		t.Fatalf("stale replayed nearby add = (%v, %v), want (false, nil)", changed, err)
@@ -842,7 +842,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("stale replayed nearby add re-planted reaction: %+v, %v", gotStale, err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:nearby-stale-target", 15_300, "signal:+1", 15_050, "+1", "+2", "❤️", true, false,
+		"signal:nearby-stale-target", 15_300, "signal:+1", 15_050, "+1", "+2", "❤️", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"❤️","count":1}]`, true, nil }, nil,
 	); err != nil || !changed {
 		t.Fatalf("newer nearby reaction re-add = (%v, %v), want (true, nil)", changed, err)
@@ -876,7 +876,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("newer nearby remove before exact transition = (%v, %v, %v)", handled, changed, err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:exact-arrived-15050", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", false, true,
+		"signal:exact-arrived-15050", 15_100, "signal:+1", 15_050, "+1", "+2", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || changed {
 		t.Fatalf("stale replayed add on exact target = (%v, %v), want (false, nil)", changed, err)
@@ -998,20 +998,20 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:nearby-guard-orig", 100, "signal:+1", 19_050, "+1", "+3", "👍", true, false,
+		"signal:nearby-guard-orig", 100, "signal:+1", 19_050, "+1", "+3", "👍", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || !changed {
 		t.Fatalf("nearby add at 100 = (%v, %v), want (true, nil)", changed, err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:exact-guard-target", 300, "signal:+1", 19_050, "+1", "+3", "🔥", false, true,
+		"signal:exact-guard-target", 300, "signal:+1", 19_050, "+1", "+3", "🔥", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1}]`, true, nil },
 		func(string, string) (string, bool, error) { return "", true, nil },
 	); err != nil || !changed {
 		t.Fatalf("exact replacement at 300 = (%v, %v), want (true, nil)", changed, err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:exact-guard-target", 100, "signal:+1", 19_050, "+1", "+3", "👍", false, true,
+		"signal:exact-guard-target", 100, "signal:+1", 19_050, "+1", "+3", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || changed {
 		t.Fatalf("stale replay at 100 after exact replacement at 300 = (%v, %v), want (false, nil)", changed, err)
@@ -1029,13 +1029,13 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-before-add-target", 300, "signal:+1", 19_500, "+1", "+4", "👍", false, false,
+		"signal:rm-before-add-target", 300, "signal:+1", 19_500, "+1", "+4", "👍", false, false, true,
 		func(string) (string, bool, error) { return "", false, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-before-add-target", 100, "signal:+1", 19_500, "+1", "+4", "👍", false, true,
+		"signal:rm-before-add-target", 100, "signal:+1", 19_500, "+1", "+4", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || changed {
 		t.Fatalf("delayed add at 100 after removal at 300 = (%v, %v), want (false, nil)", changed, err)
@@ -1052,7 +1052,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-advance-target", 100, "signal:+1", 19_600, "+1", "+5", "👍", false, false,
+		"signal:rm-advance-target", 100, "signal:+1", 19_600, "+1", "+5", "👍", false, false, true,
 		func(string) (string, bool, error) { return "", false, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1064,7 +1064,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("second removal advancing tombstone = (%v, %v, %v), want (true, false, nil)", handled, changed, err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-advance-target", 200, "signal:+1", 19_600, "+1", "+5", "👍", false, true,
+		"signal:rm-advance-target", 200, "signal:+1", 19_600, "+1", "+5", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
 	); err != nil || changed {
 		t.Fatalf("delayed add at 200 after second removal at 300 = (%v, %v), want (false, nil)", changed, err)
@@ -1195,13 +1195,13 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		}
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:redir-exact-22500", 100, "signal:+1", 22_500, "+1", "+6", "👍", false, true,
+		"signal:redir-exact-22500", 100, "signal:+1", 22_500, "+1", "+6", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+6"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:redir-stale-22500", 200, "signal:+1", 22_500, "+1", "+6", "🔥", true, false,
+		"signal:redir-stale-22500", 200, "signal:+1", 22_500, "+1", "+6", "🔥", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+6"]}]`, true, nil }, nil,
 	); err != nil || !changed {
 		t.Fatalf("raced nearby write = (%v, %v), want (true, nil)", changed, err)
@@ -1225,13 +1225,13 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-mismatch-22600", 100, "signal:+1", 22_600, "+1", "+7", "🔥", false, false,
+		"signal:rm-mismatch-22600", 100, "signal:+1", 22_600, "+1", "+7", "🔥", false, false, true,
 		func(stored string) (string, bool, error) { return stored, false, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-mismatch-22600", 150, "signal:+1", 22_600, "+1", "+7", "👍", false, false,
+		"signal:rm-mismatch-22600", 150, "signal:+1", 22_600, "+1", "+7", "👍", false, false, true,
 		func(string) (string, bool, error) { return "", true, nil }, nil,
 	); err != nil || !changed {
 		t.Fatalf("valid removal after mismatched removal = (%v, %v), want (true, nil)", changed, err)
@@ -1252,13 +1252,13 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		}
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-race-b", 100, "signal:+1", 22_700, "+1", "+8", "👍", true, false,
+		"signal:rm-race-b", 100, "signal:+1", 22_700, "+1", "+8", "👍", true, false, false,
 		func(stored string) (string, bool, error) { return stored, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:rm-race-a", 200, "signal:+1", 22_700, "+1", "+8", "👍", false, false,
+		"signal:rm-race-a", 200, "signal:+1", 22_700, "+1", "+8", "👍", false, false, true,
 		func(string) (string, bool, error) { return "", true, nil }, nil,
 	); err != nil || !changed {
 		t.Fatalf("raced direct removal = (%v, %v), want (true, nil)", changed, err)
@@ -1277,7 +1277,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:desk-rx-reconcile-22800", 100, "signal:+1", 22_800, "+1", "+9", "👍", false, true,
+		"signal:desk-rx-reconcile-22800", 100, "signal:+1", 22_800, "+1", "+9", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+9"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1310,13 +1310,13 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:indep-exact-22900", 100, "signal:+1", 22_950, "+1", "+10", "👍", true, false,
+		"signal:indep-exact-22900", 100, "signal:+1", 22_950, "+1", "+10", "👍", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+10"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:indep-exact-22900", 200, "signal:+1", 22_900, "+1", "+10", "👍", false, true,
+		"signal:indep-exact-22900", 200, "signal:+1", 22_900, "+1", "+10", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+10"]}]`, false, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1341,13 +1341,13 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:restore-x-22910", 100, "signal:+1", 22_910, "+1", "+11", "👍", false, true,
+		"signal:restore-x-22910", 100, "signal:+1", 22_910, "+1", "+11", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+11"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:restore-x-22910", 200, "signal:+1", 22_955, "+1", "+11", "🔥", true, false,
+		"signal:restore-x-22910", 200, "signal:+1", 22_955, "+1", "+11", "🔥", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+11"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1393,7 +1393,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 	// 1) Guessed reaction on missing 22999 lands on X and is retired.
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:no-resurrect-22920", 100, "signal:+1", 22_999, "+1", "+12", "😮", true, false,
+		"signal:no-resurrect-22920", 100, "signal:+1", 22_999, "+1", "+12", "😮", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"😮","count":1,"actors":["+12"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1406,7 +1406,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 	// 2) Exact reaction on X at 200, then Desktop replaces with 🎉 at 300.
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:no-resurrect-22920", 200, "signal:+1", 22_920, "+1", "+12", "👍", false, true,
+		"signal:no-resurrect-22920", 200, "signal:+1", 22_920, "+1", "+12", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+12"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1434,17 +1434,18 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 
 	// Desktop fresh insert completing a missing-edit placeholder with a newer
-	// Desktop emoji must persist desktopServerTS and reconcile transferred
-	// placeholder reaction targets so later live removal of the Desktop emoji succeeds.
+	// Desktop emoji must reconcile transferred placeholder reaction targets
+	// (while keeping messages.signal_reaction_server_ts at the live watermark)
+	// so later live removal of the Desktop emoji succeeds.
 	if err := store.UpsertMessage(&Message{
-		MessageID: "signal:edit-ph-22930", ConversationID: "signal:+1", SenderNumber: "+1",
+		MessageID: "signal:missing-edit:22930", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "edited placeholder body", TimestampMS: 22_930, Edited: true,
-		SourcePlatform: "signal", SourceID: "edit:22930",
+		SourcePlatform: "signal", SourceID: "missing-edit:22930",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:edit-ph-22930", 100, "signal:+1", 22_930, "+1", "+13", "👍", false, true,
+		"signal:missing-edit:22930", 100, "signal:+1", 22_930, "+1", "+13", "👍", false, true, true,
 		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+13"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
@@ -1452,12 +1453,12 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if _, err := store.UpsertSignalDesktopMessage(&Message{
 		MessageID: "signal:orig-from-ph-22930", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "original body", TimestampMS: 22_930, SourcePlatform: "signal", SourceID: "orig-from-ph-22930",
-	}, "+1", nil, true, "", "", "", "signal:edit-ph-22930", `[{"emoji":"🚀","count":1,"actors":["+13"]}]`, 250, 0); err != nil {
+	}, "+1", nil, true, "", "", "", "signal:missing-edit:22930", `[{"emoji":"🚀","count":1,"actors":["+13"]}]`, 250, 0); err != nil {
 		t.Fatal(err)
 	}
 	var phCompletedTS int64
-	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = 'signal:orig-from-ph-22930'`).Scan(&phCompletedTS); err != nil || phCompletedTS != 250 {
-		t.Fatalf("placeholder-completed message signal_reaction_server_ts = %d, %v; want 250", phCompletedTS, err)
+	if err := store.db.QueryRow(`SELECT signal_reaction_server_ts FROM messages WHERE message_id = 'signal:orig-from-ph-22930'`).Scan(&phCompletedTS); err != nil || phCompletedTS != 100 {
+		t.Fatalf("placeholder-completed message live signal_reaction_server_ts = %d, %v; want 100", phCompletedTS, err)
 	}
 	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
 		"signal:+1", 22_930, "+1", "+13", 300,
@@ -1472,6 +1473,175 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 	if gotPHDone, err := store.GetMessageByID("signal:orig-from-ph-22930"); err != nil || gotPHDone == nil || gotPHDone.Reactions != "" {
 		t.Fatalf("placeholder-completed reaction not cleared on live removal: %+v, %v", gotPHDone, err)
+	}
+
+	// Removal-before-add targeting missing T that resolves to nearby X must keep
+	// is_exact=0 so Desktop replacement of an independent exact reaction on X
+	// never reactivates T's tombstone.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:rm-before-nearby-22940", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "nearby rm-before-add X", TimestampMS: 22_940, SourcePlatform: "signal", SourceID: "rm-before-nearby-22940",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-before-nearby-22940", 100, "signal:+1", 22_998, "+1", "+14", "😮", false, false, false,
+		func(stored string) (string, bool, error) { return stored, false, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-before-nearby-22940", 200, "signal:+1", 22_940, "+1", "+14", "👍", false, true, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+14"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:rm-before-nearby-22940", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "nearby rm-before-add X", TimestampMS: 22_940, SourcePlatform: "signal", SourceID: "rm-before-nearby-22940",
+	}, "+1", nil, true, "", "", "", "", `[{"emoji":"🎯","count":1,"actors":["+14"]}]`, 300, 0); err != nil {
+		t.Fatal(err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_940, "+1", "+14", 400,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🎯" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || !changed {
+		t.Fatalf("exact removal after nearby removal-before-add + Desktop replace = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if gotNearRm, err := store.GetMessageByID("signal:rm-before-nearby-22940"); err != nil || gotNearRm == nil || gotNearRm.Reactions != "" {
+		t.Fatalf("exact removal left resurrected nearby tombstone reaction: %+v, %v", gotNearRm, err)
+	}
+
+	// Desktop-only reaction on X (no prior signal_nearby_reaction_targets row)
+	// overwritten by a guessed reaction targeting missing T must be restored on
+	// BOTH removal of T and relocation of T when T arrives.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:desk-only-x-22950", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "desktop-only rx X", TimestampMS: 22_950, Reactions: `[{"emoji":"❤️","count":1,"actors":["+15"]}]`,
+		SourcePlatform: "signal", SourceID: "desk-only-x-22950",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Guessed T1 lands on X, replacing Desktop ❤️ with 🔥; removing T1 restores ❤️.
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:desk-only-x-22950", 200, "signal:+1", 22_951, "+1", "+15", "🔥", true, false, false,
+		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+15"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 22_951, "+1", "+15", 250,
+		func(stored, prevEmoji string) (string, bool, bool, error) {
+			if prevEmoji != "🔥" {
+				return stored, false, false, nil
+			}
+			return "", true, true, nil
+		},
+	); err != nil || !handled || !changed {
+		t.Fatalf("remove guessed 🔥 over Desktop-only ❤️ = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if gotDeskX, err := store.GetMessageByID("signal:desk-only-x-22950"); err != nil || gotDeskX == nil ||
+		!strings.Contains(gotDeskX.Reactions, "❤️") || strings.Contains(gotDeskX.Reactions, "🔥") {
+		t.Fatalf("removing guessed reaction did not restore Desktop-only ❤️: %+v, %v", gotDeskX, err)
+	}
+	// Guessed T2 lands on X, replacing ❤️ with 🎉; T2 arrives and exact add
+	// relocates 🎉 to T2, restoring ❤️ on X.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:desk-only-t2-22952", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "arriving exact T2", TimestampMS: 22_952, SourcePlatform: "signal", SourceID: "desk-only-t2-22952",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:desk-only-x-22950", 300, "signal:+1", 22_952, "+1", "+15", "🎉", true, false, false,
+		func(string) (string, bool, error) { return `[{"emoji":"🎉","count":1,"actors":["+15"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:desk-only-t2-22952", 350, "signal:+1", 22_952, "+1", "+15", "🎉", false, true, true,
+		func(string) (string, bool, error) { return `[{"emoji":"🎉","count":1,"actors":["+15"]}]`, true, nil },
+		func(string, string) (string, bool, error) { return "", true, nil },
+	); err != nil {
+		t.Fatal(err)
+	}
+	if gotDeskX2, err := store.GetMessageByID("signal:desk-only-x-22950"); err != nil || gotDeskX2 == nil ||
+		!strings.Contains(gotDeskX2.Reactions, "❤️") || strings.Contains(gotDeskX2.Reactions, "🎉") {
+		t.Fatalf("relocating guessed reaction did not restore Desktop-only ❤️ on X: %+v, %v", gotDeskX2, err)
+	}
+
+	// Concurrent direct removal (via UpdateSignalMessageReactionsAndRedirect)
+	// matching a guessed redirect must share surviving-emoji restoration.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:conc-restore-x-22960", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "concurrent restore X", TimestampMS: 22_960, SourcePlatform: "signal", SourceID: "conc-restore-x-22960",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:conc-restore-x-22960", 100, "signal:+1", 22_960, "+1", "+16", "👍", false, true, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+16"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:conc-restore-x-22960", 200, "signal:+1", 22_965, "+1", "+16", "🔥", true, false, false,
+		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+16"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:conc-restore-x-22960", 300, "signal:+1", 22_965, "+1", "+16", "🔥", false, false, false,
+		func(string) (string, bool, error) { return "", true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("concurrent direct removal restoring exact 👍 = (%v, %v), want (true, nil)", changed, err)
+	}
+	if gotConcX, err := store.GetMessageByID("signal:conc-restore-x-22960"); err != nil || gotConcX == nil ||
+		!strings.Contains(gotConcX.Reactions, "👍") || strings.Contains(gotConcX.Reactions, "🔥") {
+		t.Fatalf("concurrent direct removal did not restore 👍: %+v, %v", gotConcX, err)
+	}
+
+	// Permanent deletion (DeleteMessageByID and DeleteConversation) must remove
+	// associated Signal metadata from signal_nearby_reaction_targets,
+	// signal_genuine_sends, and signal_desktop_edited.
+	if err := store.UpsertConversation(&Conversation{ConversationID: "signal:+delconv", Name: "Del", SourcePlatform: "signal"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:del-msg-1", ConversationID: "signal:+delconv", SenderNumber: "+1",
+		Body: "delete me", TimestampMS: 23_001, SourcePlatform: "signal", SourceID: "23001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkSignalGenuineSend("signal:del-msg-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO signal_desktop_edited (message_id, edit_ts) VALUES ('signal:del-msg-1', 23005)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:del-msg-1", 100, "signal:+delconv", 23_001, "+1", "+17", "👍", false, true, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+17"]}]`, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteConversation("signal:+delconv"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM signal_nearby_reaction_targets WHERE conversation_id = 'signal:+delconv' OR message_id = 'signal:del-msg-1'`,
+		`SELECT COUNT(*) FROM signal_genuine_sends WHERE message_id = 'signal:del-msg-1'`,
+		`SELECT COUNT(*) FROM signal_desktop_edited WHERE message_id = 'signal:del-msg-1'`,
+	} {
+		var cnt int
+		if err := store.db.QueryRow(q).Scan(&cnt); err != nil || cnt != 0 {
+			t.Fatalf("DeleteConversation left stale metadata (%s): count=%d, err=%v", q, cnt, err)
+		}
 	}
 
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns
@@ -1568,7 +1738,7 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
-		"signal:2000", 2_600, "signal:+1", 2_010, "+15550001111", "+1", "🔥", true, false,
+		"signal:2000", 2_600, "signal:+1", 2_010, "+15550001111", "+1", "🔥", true, false, false,
 		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)

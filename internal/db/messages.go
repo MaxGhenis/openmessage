@@ -1374,6 +1374,15 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM signal_nearby_reaction_targets WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_genuine_sends WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
 	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
 		!strings.HasPrefix(trimmed, "tmp_") &&
 		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&

@@ -2031,5 +2031,43 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 			gotACIBOut.Body != "ACI B outgoing must stay intact" || gotACIBOut.SenderNumber != aciB {
 			t.Fatalf("ACI A outgoing overwrote ACI B outgoing under ambiguous phone mapping: %+v, %v", gotACIBOut, err)
 		}
+
+		// Even when persisted signal_account_aliases already has (sharedPhone, aciA),
+		// a Desktop archive mapping both aciA and aciB to sharedPhone must keep
+		// the combined uniqueness result through deferred quote resolution so a
+		// quote naming aciA never links to a message stored under sharedPhone.
+		if err := store.RecordSignalAccountAlias(sharedPhone, aciA); err != nil {
+			t.Fatal(err)
+		}
+		const tAmbigPhoneStored = ts + 130_000
+		storedPhoneID, _ := signalDesktopMessageIDs(thread, sharedPhone, tAmbigPhoneStored, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: storedPhoneID, ConversationID: thread, SenderNumber: sharedPhone,
+			Body: "sharedPhone historical message", TimestampMS: tAmbigPhoneStored, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: strings.TrimPrefix(storedPhoneID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support13 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tAmbigPhoneStored + 2_000},
+				{ID: "acct-a", Type: "private", ProfileFullName: "Account A", E164: sharedPhone, ServiceID: aciA},
+				{ID: "acct-b", Type: "private", ProfileFullName: "Account B", E164: sharedPhone, ServiceID: aciB},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "quote-aci-a-persisted-conflict", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "quote naming ACI A despite persisted alias", SentAt: tAmbigPhoneStored + 1_000, ReceivedAt: tAmbigPhoneStored + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"authorAci":%q}`, tAmbigPhoneStored, aciA),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support13, MyAddress: aciA, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("persisted-vs-Desktop ambiguous ImportFromDB = %+v, %v", res, err)
+		}
+		repAmbigPersistedID, _ := signalDesktopMessageIDs(thread, taylor, tAmbigPhoneStored+1_000, "", false)
+		if gotRepPers, err := store.GetMessageByID(repAmbigPersistedID); err != nil || gotRepPers == nil || gotRepPers.ReplyToID != "" {
+			t.Fatalf("deferred quote reconstructed ambiguous alias via persisted A->P: %+v, %v", gotRepPers, err)
+		}
 	})
 }

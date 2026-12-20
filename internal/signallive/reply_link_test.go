@@ -1147,10 +1147,9 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatal("signalQuoteSpec(unverified uncached ACI fallback) succeeded, want error until alias provenance is verified")
 	}
 	b.mu.Lock()
-	if b.contactByACI == nil {
-		b.contactByACI = map[string]string{}
-	}
-	b.contactByACI[uncachedACI] = chainMe
+	// Isolate the contact cache for uncachedACI so an earlier test ACI for
+	// chainMe does not make the phone <-> ACI mapping ambiguous.
+	b.contactByACI = map[string]string{uncachedACI: chainMe}
 	b.mu.Unlock()
 	if spec, err := b.signalQuoteSpec(thread, uncachedFBID, chainMe); err != nil || spec.timestampMS != uncachedACITS || spec.author != chainMe {
 		t.Fatalf("signalQuoteSpec(verified ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
@@ -1894,7 +1893,7 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	// self-edits and phone-only quotes of an ACI-sender outgoing message, and an
 	// exact-timestamp candidate with unresolved ownership must fail closed
 	// instead of speculatively editing a nearby phone-number message.
-	const coldACI = "55556666-7777-8888-9999-000011112222"
+	const coldACI = "5555aaaa-7777-8888-9999-00001111bbbb"
 	if err := b.store.RecordSignalAccountAlias(chainMe, coldACI); err != nil {
 		t.Fatal(err)
 	}
@@ -1989,5 +1988,104 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	// composite fallback when only the lowercase persisted alias is known.
 	if gotTS, ok := b.signalEditableTimestampForAccount(thread, chainMe, fmt.Sprintf("%d:%s", caseTS, signalIncomingSourceID(thread, strings.ToUpper(coldACI), caseTS, ""))); !ok || gotTS != caseTS {
 		t.Fatalf("bridge.signalEditableTimestampForAccount(uppercase-ACI composite via cold persisted alias) = (%d, %v), want (%d, true)", gotTS, ok, caseTS)
+	}
+
+	// Chained edit with unresolved edit-time candidate (ACI-owned message edited
+	// at E, cold cache without mapping, unrelated phone message at E+2s) must
+	// fail closed rather than overwriting the nearby phone message.
+	const chainEditACI = "7777aaaa-8888-9999-0000-11112222cccc"
+	const chainOrigTS = chainStart + 140_000
+	const chainEditOff = int64(141_000)
+	const chainEditTS = chainStart + chainEditOff
+	chainEditOrigID := fmt.Sprintf("signal:%d", chainOrigTS)
+	chainEditNearID := fmt.Sprintf("signal:%d", chainEditTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: chainEditOrigID, ConversationID: thread, SenderName: "Other", SenderNumber: chainEditACI,
+		Body: "first edited body", TimestampMS: chainOrigTS, Status: "sent", IsFromMe: true, Edited: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", chainOrigTS),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpdateExistingSignalEdit(&db.Message{
+		MessageID: chainEditOrigID, ConversationID: thread, SenderName: "Other", SenderNumber: chainEditACI,
+		Body: "first edited body", TimestampMS: chainOrigTS, Status: "sent", IsFromMe: true, Edited: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", chainOrigTS),
+	}, chainEditTS, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: chainEditNearID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "chained edit nearby untouched", TimestampMS: chainEditTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", chainEditTS+2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: chainEditOff + 5_000, target: chainEditOff, body: "must not overwrite chained nearby", kind: "edit", mine: true}.receive(b)
+	if gotNear, err := b.store.GetMessageByID(chainEditNearID); err != nil || gotNear == nil || gotNear.Body != "chained edit nearby untouched" {
+		t.Fatalf("chained edit with unresolved ACI edit-time candidate overwrote nearby send: %+v, %v", gotNear, err)
+	}
+
+	// Drifted composite fallback (authoritative send TS = T, confirmation
+	// TimestampMS = T+5000, unresolved ACI sender) must also prevent editing an
+	// unrelated nearby phone message at T+2s.
+	const driftCompACI = "8888bbbb-9999-0000-1111-22223333dddd"
+	const driftCompOff = int64(150_000)
+	const driftCompTS = chainStart + driftCompOff
+	driftCompSource := fmt.Sprintf("%d:%s", driftCompTS, signalIncomingSourceID(thread, driftCompACI, driftCompTS, ""))
+	driftCompNearID := fmt.Sprintf("signal:%d", driftCompTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: "signal:" + driftCompSource, ConversationID: thread, SenderName: "Other", SenderNumber: driftCompACI,
+		Body: "drifted composite original", TimestampMS: driftCompTS + 5_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: driftCompSource,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: driftCompNearID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "drifted composite nearby untouched", TimestampMS: driftCompTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", driftCompTS+2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: driftCompOff + 7_000, target: driftCompOff, body: "must not overwrite drifted composite nearby", kind: "edit", mine: true}.receive(b)
+	if gotNear, err := b.store.GetMessageByID(driftCompNearID); err != nil || gotNear == nil || gotNear.Body != "drifted composite nearby untouched" {
+		t.Fatalf("drifted composite fallback with unresolved ACI overwrote nearby send: %+v, %v", gotNear, err)
+	}
+
+	// Legacy outgoing edit authorization must enforce unified 1:1 alias
+	// uniqueness across cached and persisted mappings: conflicting cached A->P
+	// + cached B->P, or cached A->P + persisted B->P, must reject EditMessage
+	// with ErrEditNotEditable.
+	const conflictPhone = "+15550008899"
+	const conflictACIA = "aaaa1111-bbbb-2222-cccc-333344445555"
+	const conflictACIB = "bbbb2222-cccc-3333-dddd-444455556666"
+	const conflictEditTS = chainStart + 160_000
+	conflictMsgID := fmt.Sprintf("signal:%d", conflictEditTS)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: conflictMsgID, ConversationID: thread, SenderName: "Acct A", SenderNumber: conflictACIA,
+		Body: "acct A numeric outgoing", TimestampMS: conflictEditTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", conflictEditTS),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	b.account = conflictPhone
+	b.contactByACI = map[string]string{
+		conflictACIA: conflictPhone,
+		conflictACIB: conflictPhone,
+	}
+	b.mu.Unlock()
+	if _, err := b.EditMessage(thread, conflictMsgID, "should fail cached conflict"); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("EditMessage(conflicting cached ACIs) = %v, want ErrEditNotEditable", err)
+	}
+	// Also test cached A->P conflicting with persisted B->P.
+	if err := b.store.RecordSignalAccountAlias(conflictPhone, conflictACIB); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	b.contactByACI = map[string]string{conflictACIA: conflictPhone}
+	b.mu.Unlock()
+	if _, err := b.EditMessage(thread, conflictMsgID, "should fail cached-vs-persisted conflict"); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("EditMessage(cached A->P vs persisted B->P) = %v, want ErrEditNotEditable", err)
 	}
 }

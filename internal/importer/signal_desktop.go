@@ -202,20 +202,23 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	// Enforce bidirectional 1:1 uniqueness across Desktop and persisted
+	// signal_account_aliases BEFORE recording any self alias or pruning
+	// ambiguous Desktop entries, so ambiguous mappings are neither persisted
+	// nor reconstructed during deferred quote resolution.
+	persistedAliases, _ := store.SignalAccountAliasPairs()
+	uniqueAliases := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases)
 	if myAddr := strings.TrimSpace(s.MyAddress); myAddr != "" {
 		for _, c := range exported.Conversations {
 			e164 := strings.TrimSpace(c.E164)
 			sid := strings.TrimSpace(c.ServiceID)
-			if e164 != "" && sid != "" && (strings.EqualFold(e164, myAddr) || strings.EqualFold(sid, myAddr)) {
+			if e164 != "" && sid != "" &&
+				(strings.EqualFold(e164, myAddr) || strings.EqualFold(sid, myAddr)) &&
+				strings.EqualFold(uniqueAliases[strings.ToLower(sid)], e164) {
 				_ = store.RecordSignalAccountAlias(e164, sid)
 			}
 		}
 	}
-	// Enforce bidirectional 1:1 uniqueness across Desktop and persisted
-	// signal_account_aliases before any alias resolution or expansion so
-	// distinct accounts sharing a phone number are never conflated.
-	persistedAliases, _ := store.SignalAccountAliasPairs()
-	uniqueAliases := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases)
 	for sid, ident := range byServiceID {
 		identAddr := strings.TrimSpace(ident.Address)
 		if identAddr != "" && !strings.EqualFold(sid, identAddr) &&
@@ -652,7 +655,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	// valid links or concurrent live updates to other columns.
 	myAddress := strings.TrimSpace(s.MyAddress)
 	for _, pending := range deferredReplies {
-		replyToID := signalDesktopReplyToID(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, myAddress, skippedToSurvivor)
+		replyToID := signalDesktopReplyToIDWithAliases(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, uniqueAliases, myAddress, skippedToSurvivor)
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
@@ -1270,6 +1273,15 @@ func signalDesktopSameAccount(a, b string, byServiceID, byE164 map[string]signal
 // replies until the rest of the batch is imported so speculative IDs never bind
 // to later received-only or cross-account rows.
 func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string, skippedToSurvivor map[string]string) string {
+	var persisted [][2]string
+	if store != nil {
+		persisted, _ = store.SignalAccountAliasPairs()
+	}
+	unique := signalDesktopUniqueAliasMap(byServiceID, byE164, persisted)
+	return signalDesktopReplyToIDWithAliases(store, conversationID, quoteJSON, byServiceID, byE164, unique, myAddress, skippedToSurvivor)
+}
+
+func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, unique map[string]string, myAddress string, skippedToSurvivor map[string]string) string {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
 		return ""
@@ -1287,11 +1299,6 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 	if rawAuthor == "" {
 		return ""
 	}
-	var persisted [][2]string
-	if store != nil {
-		persisted, _ = store.SignalAccountAliasPairs()
-	}
-	unique := signalDesktopUniqueAliasMap(byServiceID, byE164, persisted)
 	expandUnique := func(addr string) []string {
 		addr = strings.TrimSpace(addr)
 		if addr == "" {
