@@ -226,10 +226,6 @@ func (p *Projector) buildLegacyExpectedTargetGuard(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
-	want := make(map[string]struct{}, len(expected.PeerKeys))
-	for _, k := range expected.PeerKeys {
-		want[k] = struct{}{}
-	}
 	return func(participants string, isGroup bool, sourcePlatform string) (bool, bool) {
 		if routedAcct, ok := accountForLegacyConversationMeta(expected.RemoteConversationID, sourcePlatform); !ok || routedAcct != googleAccountID {
 			return false, false
@@ -237,8 +233,13 @@ func (p *Projector) buildLegacyExpectedTargetGuard(
 		if isGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 			return false, false
 		}
-		legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, participants, selfKeys)
-		switch compareLegacyPeerKeys(legacyPeerKeys, parseState, want) {
+		txSelfKeys := mergeLegacySelfKeysFromJSON(selfKeys, participants)
+		txWant := filterOutKeyMap(expected.PeerKeys, txSelfKeys)
+		if len(txWant) == 0 {
+			return false, true
+		}
+		legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, participants, txSelfKeys)
+		switch compareLegacyPeerKeys(legacyPeerKeys, parseState, txWant) {
 		case googleRosterMatch:
 			return true, false
 		case googleRosterMismatch:

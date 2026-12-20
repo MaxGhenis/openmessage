@@ -12,9 +12,13 @@ import (
 	"testing/quick"
 	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/ingest"
 	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -1438,7 +1442,8 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			ConversationID: legacyID,
 			Name:           "Alice",
 			IsGroup:        false,
-			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Me","number":"+15550009090","is_me":true}]`,
+			// Exercise camelCase isMe + phone legacy participant format.
+			Participants:   `[{"name":"Alice","phone":"+15550001111"},{"name":"Me","phone":"+15550009090","isMe":true}]`,
 			LastMessageTS:  ts,
 			SourcePlatform: "sms",
 		}); err != nil {
@@ -1472,7 +1477,7 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		isGroup := false
 		sub, err := SubmitText(context.Background(), deps, TextInput{
 			ConversationID:  legacyID,
-			Body:            "valid send when only legacy marks owner is_me",
+			Body:            "valid send when only legacy marks owner isMe",
 			IdempotencyKey:  "legacy-only-self-ok-key",
 			ExpectedIsGroup: &isGroup,
 			ExpectedPeers:   []string{"+15550001111", "+15550009090"},
@@ -1491,8 +1496,66 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			t.Fatalf("NewOutboxRepository(): %v", err)
 		}
 		row, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "legacy-only-self-ok-key")
-		if err != nil || row.State != sqlite.OutboxStateConfirmed {
+		if err != nil || row.State != sqlite.OutboxConfirmed {
 			t.Fatalf("FindByIdempotencyKey(legacy-only self) = (%+v, %v), want confirmed", row, err)
+		}
+		// Verify the ConversationRef handed to the transport adapter passes the real
+		// Google CheckGoogleSendTarget for both flagged and unflagged remote self,
+		// and still rejects a changed recipient (Bob).
+		sentReqs := adapter.TextRequests()
+		if len(sentReqs) != 1 {
+			t.Fatalf("adapter.TextRequests() = %d, want 1", len(sentReqs))
+		}
+		ref := sentReqs[0].Conversation
+		for _, tc := range []struct {
+			name           string
+			participants   []*gmproto.Participant
+			wantContradict bool
+		}{
+			{
+				name: "remote flags owner IsMe",
+				participants: []*gmproto.Participant{
+					{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15550001111"}},
+					{FullName: "Me", IsMe: true, ID: &gmproto.SmallInfo{Number: "+15550009090"}},
+				},
+				wantContradict: false,
+			},
+			{
+				name: "remote omits owner IsMe",
+				participants: []*gmproto.Participant{
+					{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15550001111"}},
+					{FullName: "Me", IsMe: false, ID: &gmproto.SmallInfo{Number: "+15550009090"}},
+				},
+				wantContradict: false,
+			},
+			{
+				name: "remote replaced Alice with Bob",
+				participants: []*gmproto.Participant{
+					{FullName: "Bob", ID: &gmproto.SmallInfo{Number: "+15550002222"}},
+					{FullName: "Me", IsMe: true, ID: &gmproto.SmallInfo{Number: "+15550009090"}},
+				},
+				wantContradict: true,
+			},
+		} {
+			check := ingest.CheckGoogleSendTarget(googleAccountID, ref, &gmproto.Conversation{
+				ConversationID: legacyID,
+				IsGroupChat:    false,
+				Participants:   tc.participants,
+			})
+			if check.Contradicts != tc.wantContradict {
+				t.Fatalf("CheckGoogleSendTarget(%s) Contradicts = %v, want %v (check=%+v, ref=%+v)", tc.name, check.Contradicts, tc.wantContradict, check, ref)
+			}
+		}
+		// Verify transactional projection writes the confirmed send into legacy (does
+		// not skip it due to the legacy-only owner entry).
+		projector := Projector{V2Store: v2, Outbox: outboxRepo, Legacy: legacy, Logger: zerolog.Nop()}
+		cursor := newProjectorCursor(0)
+		if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+			t.Fatalf("projectConfirmedSince(legacy-only self): %v", err)
+		}
+		projected, err := legacy.GetMessageByID("gm-legacy-self-ok")
+		if err != nil || projected == nil || projected.ConversationID != legacyID {
+			t.Fatalf("projected message = (%+v, %v), want present in %q", projected, err, legacyID)
 		}
 		// Mismatched non-self peer must still be rejected.
 		if _, err := SubmitText(context.Background(), deps, TextInput{

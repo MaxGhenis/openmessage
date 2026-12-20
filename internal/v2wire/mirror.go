@@ -540,9 +540,13 @@ func checkGoogleLegacyRoster(
 		return googleRosterUnavailable, nil, nil
 	}
 	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
-	v2PeerKeys := filterOutKeyMap(expected.PeerKeys, selfKeys)
-	if len(v2PeerKeys) == 0 {
+	filteredPeerKeys := filterOutKeys(expected.PeerKeys, selfKeys)
+	if len(filteredPeerKeys) == 0 {
 		return googleRosterUnavailable, expected, nil
+	}
+	v2PeerKeys := make(map[string]struct{}, len(filteredPeerKeys))
+	for _, k := range filteredPeerKeys {
+		v2PeerKeys[k] = struct{}{}
 	}
 	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
 	switch compareLegacyPeerKeys(legacyPeerKeys, parseState, v2PeerKeys) {
@@ -553,6 +557,7 @@ func checkGoogleLegacyRoster(
 	case googleRosterUnavailable:
 		return googleRosterUnavailable, expected, nil
 	}
+	expected.PeerKeys = filteredPeerKeys
 	expected.ExactPeers = true
 	return googleRosterMatch, expected, nil
 }
@@ -813,22 +818,45 @@ func expectedTargetsMatch(a, b *sqlite.ExpectedTarget) bool {
 }
 
 func mergeLegacySelfKeys(base map[string]struct{}, legacyConv *db.Conversation) map[string]struct{} {
+	if legacyConv == nil {
+		return mergeLegacySelfKeysFromJSON(base, "")
+	}
+	return mergeLegacySelfKeysFromJSON(base, legacyConv.Participants)
+}
+
+func mergeLegacySelfKeysFromJSON(base map[string]struct{}, participantsJSON string) map[string]struct{} {
 	merged := make(map[string]struct{}, len(base))
 	for k := range base {
 		merged[k] = struct{}{}
 	}
-	if legacyConv == nil || strings.TrimSpace(legacyConv.Participants) == "" {
+	raw := strings.TrimSpace(participantsJSON)
+	if raw == "" || raw == "[]" || raw == "null" {
 		return merged
 	}
-	var participants []struct {
-		Number string `json:"number"`
-		IsMe   bool   `json:"is_me"`
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rawElems); err != nil {
+		return merged
 	}
-	if err := json.Unmarshal([]byte(legacyConv.Participants), &participants); err == nil {
-		for _, p := range participants {
-			if p.IsMe && strings.TrimSpace(p.Number) != "" {
-				merged[googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), p.Number)] = struct{}{}
-			}
+	for _, elem := range rawElems {
+		var p legacyParticipantJSON
+		if err := json.Unmarshal(elem, &p); err != nil {
+			continue
+		}
+		if !p.IsMe && !p.IsMeCamel {
+			continue
+		}
+		val := strings.TrimSpace(p.Number)
+		if val == "" {
+			val = strings.TrimSpace(p.Phone)
+		}
+		if val == "" {
+			val = strings.TrimSpace(p.Email)
+		}
+		if val == "" || strings.EqualFold(val, "me") {
+			continue
+		}
+		if key, err := v2keys.IdentityKey(googleAccountID, "sms", val); err == nil {
+			merged[key.Kind+"\x1f"+key.Canonical] = struct{}{}
 		}
 	}
 	return merged

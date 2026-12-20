@@ -515,10 +515,17 @@ func verifyCarryExpectedTarget(
 		return nil, "fresh conversation has no peer roster matching expected recipient", nil
 	}
 	want := make(map[string]struct{}, len(expected.PeerKeys))
+	filteredPeerKeys := make([]string, 0, len(expected.PeerKeys))
 	for _, k := range expected.PeerKeys {
-		want[k] = struct{}{}
+		if _, isSelf := selfKeys[k]; isSelf {
+			continue
+		}
+		if _, seen := want[k]; !seen {
+			want[k] = struct{}{}
+			filteredPeerKeys = append(filteredPeerKeys, k)
+		}
 	}
-	if len(freshPeerKeys) != len(want) {
+	if len(want) == 0 || len(freshPeerKeys) != len(want) {
 		return nil, "fresh conversation peer roster does not match expected recipient", nil
 	}
 	for k := range freshPeerKeys {
@@ -530,7 +537,7 @@ func verifyCarryExpectedTarget(
 		Kind:                 conversation.Kind,
 		RemoteConversationID: conversation.RemoteConversationID,
 		PeerIdentityIDs:      freshPeerIDs,
-		PeerKeys:             append([]string(nil), expected.PeerKeys...),
+		PeerKeys:             filteredPeerKeys,
 		ExactPeers:           expected.ExactPeers,
 	}, "", nil
 }

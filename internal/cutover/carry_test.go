@@ -939,4 +939,88 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 			t.Fatalf("carried reply message = (%+v, %v), want ReplyToRemoteID=%q", carriedMsg, err, permID)
 		}
 	})
+
+	t.Run("carries adopted google send when fresh migration recognizes legacy-only self identity", func(t *testing.T) {
+		ctx := context.Background()
+		old := newCarryTestEndpoint(t, "old")
+		fresh := newCarryTestEndpoint(t, "fresh")
+		const remoteConv = "google-thread-self-carry"
+		oldConvID := v2keys.DeriveID("conversation", "google-primary", remoteConv)
+		freshConvID := v2keys.DeriveID("conversation", "google-primary", remoteConv)
+
+		seedEndpoint := func(ep carryTestEndpoint, convID string, ownerIsSelf bool) (aliceID, ownerID string) {
+			if err := ep.Store.UpsertAccount(sqlite.Account{
+				AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google",
+				Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ep.Store.UpsertConversation(sqlite.Conversation{
+				ConversationID: convID, AccountID: "google-primary", RemoteConversationID: remoteConv,
+				Kind: sqlite.ConversationKindDirect, Title: "Alice",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			aliceID = v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550001111")
+			ownerID = v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550009090")
+			for _, id := range []sqlite.Identity{
+				{IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice", IsSelf: false, MetadataJSON: "{}", CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS},
+				{IdentityID: ownerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550009090", RawValue: "+15550009090", DisplayName: "Me", IsSelf: ownerIsSelf, MetadataJSON: "{}", CreatedAtMS: carryTestNowMS, UpdatedAtMS: carryTestNowMS},
+			} {
+				if err := ep.Store.UpsertIdentity(id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ep.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+				{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: "google-primary", ConversationID: convID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return aliceID, ownerID
+		}
+
+		oldAliceID, oldOwnerID := seedEndpoint(old, oldConvID, false)
+		seedEndpoint(fresh, freshConvID, true)
+
+		if _, err := old.OutboxRepository.EnqueueText(ctx, sqlite.EnqueueTextParams{
+			OutboxID:           "old-outbox-self-carry",
+			AccountID:          "google-primary",
+			ConversationID:     oldConvID,
+			LocalMessageID:     "old-msg-self-carry",
+			TransportRequestID: "old-req-self-carry",
+			IdempotencyKey:     "key-self-carry",
+			Body:               "hello alice",
+			PayloadHash:        "hash-self-carry",
+			ExpectedTarget: &sqlite.ExpectedTarget{
+				Kind:                 sqlite.ConversationKindDirect,
+				RemoteConversationID: remoteConv,
+				PeerIdentityIDs:      []string{oldAliceID, oldOwnerID},
+				PeerKeys:             []string{"e164\x1f+15550001111", "e164\x1f+15550009090"},
+				ExactPeers:           true,
+			},
+			NowMS: carryTestNowMS,
+		}); err != nil {
+			t.Fatalf("EnqueueText(old): %v", err)
+		}
+
+		rep, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(): %v", err)
+		}
+		if len(rep.Carried) != 1 || len(rep.Uncarryable) != 0 {
+			t.Fatalf("rep = %+v, want 1 carried and 0 uncarryable", rep)
+		}
+		carriedRow, err := fresh.OutboxRepository.FindByIdempotencyKey(ctx, "google-primary", "key-self-carry")
+		if err != nil {
+			t.Fatalf("FindByIdempotencyKey(fresh): %v", err)
+		}
+		carriedTarget, err := carriedRow.ExpectedTarget()
+		if err != nil || carriedTarget == nil || len(carriedTarget.PeerKeys) != 1 || carriedTarget.PeerKeys[0] != "e164\x1f+15550001111" {
+			t.Fatalf("carried ExpectedTarget = (%+v, %v), want sole non-self PeerKey e164\\x1f+15550001111", carriedTarget, err)
+		}
+	})
 }
