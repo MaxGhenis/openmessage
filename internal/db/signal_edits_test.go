@@ -2696,6 +2696,40 @@ func TestSignalQuotedMessageIDMatchesDesktopOnlyEditTimestamp(t *testing.T) {
 	if err != nil || gotWrongAuthor != "" {
 		t.Fatalf("SignalQuotedMessageID(desktop editTS wrong author) = (%q, %v), want empty", gotWrongAuthor, err)
 	}
+
+	// Composite outgoing collision fallback (signal:<sentTS>:<hash>) edited on
+	// Desktop only must also resolve when quoted by its Desktop edit timestamp.
+	const (
+		compSentTS = int64(1_700_000_066_000)
+		compEditTS = int64(1_700_000_068_000)
+		compSender = "+15559990000"
+		compSrcID  = "1700000066000:cccccccccccccccccccccccccccccccccccccccc"
+		compMsgID  = "signal:" + compSrcID
+	)
+	if _, err := store.UpsertSignalDesktopMessage(
+		&Message{
+			MessageID:      compMsgID,
+			ConversationID: convID,
+			SenderName:     "Me",
+			SenderNumber:   compSender,
+			Body:           "composite outgoing edited on desktop",
+			TimestampMS:    compSentTS,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       compSrcID,
+		},
+		compSender,
+		[]string{compSender},
+		true,
+		"", "", "", "", "", 0, compEditTS,
+	); err != nil {
+		t.Fatalf("UpsertSignalDesktopMessage(composite outgoing): %v", err)
+	}
+	gotComp, err := store.SignalQuotedMessageID(convID, nil, []string{compSender}, true, compEditTS)
+	if err != nil || gotComp != compMsgID {
+		t.Fatalf("SignalQuotedMessageID(desktop editTS composite outgoing) = (%q, %v), want %q", gotComp, err, compMsgID)
+	}
 }
 
 func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *testing.T) {
@@ -2716,14 +2750,14 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	// startup dedupe must transfer aciA to the survivor.
 	for _, m := range []*Message{
 		{
-			MessageID: "signal:1000000000000000000000000000000000000001", ConversationID: convID,
+			MessageID: "signal:100000000000000000000000000000000000a001", ConversationID: convID,
 			SenderNumber: phone, Body: "longer legacy survivor body", TimestampMS: tsClean,
-			SourcePlatform: "signal", SourceID: "1000000000000000000000000000000000000001",
+			SourcePlatform: "signal", SourceID: "100000000000000000000000000000000000a001",
 		},
 		{
-			MessageID: "signal:1000000000000000000000000000000000000002", ConversationID: convID,
+			MessageID: "signal:100000000000000000000000000000000000a002", ConversationID: convID,
 			SenderNumber: phone, Body: "short live", TimestampMS: tsClean,
-			SourcePlatform: "signal", SourceID: "1000000000000000000000000000000000000002",
+			SourcePlatform: "signal", SourceID: "100000000000000000000000000000000000a002",
 		},
 	} {
 		if err := store.UpsertMessage(m); err != nil {
@@ -2732,7 +2766,7 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	}
 	if _, err := store.db.Exec(
 		`INSERT INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci) VALUES (?, ?, ?, ?)`,
-		"signal:1000000000000000000000000000000000000002", convID, tsClean, aciA,
+		"signal:100000000000000000000000000000000000a002", convID, tsClean, aciA,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -2740,14 +2774,14 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	// startup dedupe must reject conflicting evidence on the survivor.
 	for _, m := range []*Message{
 		{
-			MessageID: "signal:2000000000000000000000000000000000000001", ConversationID: convID,
+			MessageID: "signal:200000000000000000000000000000000000b001", ConversationID: convID,
 			SenderNumber: phone, Body: "longer conflicting survivor", TimestampMS: tsConf,
-			SourcePlatform: "signal", SourceID: "2000000000000000000000000000000000000001",
+			SourcePlatform: "signal", SourceID: "200000000000000000000000000000000000b001",
 		},
 		{
-			MessageID: "signal:2000000000000000000000000000000000000002", ConversationID: convID,
+			MessageID: "signal:200000000000000000000000000000000000b002", ConversationID: convID,
 			SenderNumber: phone, Body: "short conflicting", TimestampMS: tsConf,
-			SourcePlatform: "signal", SourceID: "2000000000000000000000000000000000000002",
+			SourcePlatform: "signal", SourceID: "200000000000000000000000000000000000b002",
 		},
 	} {
 		if err := store.UpsertMessage(m); err != nil {
@@ -2756,8 +2790,8 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	}
 	if _, err := store.db.Exec(
 		`INSERT INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci) VALUES (?, ?, ?, ?), (?, ?, ?, ?)`,
-		"signal:2000000000000000000000000000000000000001", convID, tsConf, aciA,
-		"signal:2000000000000000000000000000000000000002", convID, tsConf, aciB,
+		"signal:200000000000000000000000000000000000b001", convID, tsConf, aciA,
+		"signal:200000000000000000000000000000000000b002", convID, tsConf, aciB,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -2771,7 +2805,7 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	defer store.Close()
 
 	foundClean, err := store.FindSignalMessageByAuthorACI(convID, aciA, tsClean)
-	if err != nil || foundClean == nil || foundClean.MessageID != "signal:1000000000000000000000000000000000000001" {
+	if err != nil || foundClean == nil || foundClean.MessageID != "signal:100000000000000000000000000000000000a001" {
 		t.Fatalf("FindSignalMessageByAuthorACI(transferred) = (%+v, %v), want survivor", foundClean, err)
 	}
 	foundConfA, err := store.FindSignalMessageByAuthorACI(convID, aciA, tsConf)

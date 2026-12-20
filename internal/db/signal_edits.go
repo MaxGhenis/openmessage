@@ -205,7 +205,8 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 	}
 	// Quotes naming a Desktop-only edit timestamp (persisted in
 	// signal_desktop_edited.edit_ts rather than live signal_edit_times) still
-	// resolve through the same eligibility and author checks.
+	// resolve through the same eligibility (including validated composite
+	// outgoing fallbacks) and author checks.
 	if timeMS > 0 {
 		rows, dErr := s.db.Query(`
 			SELECT `+messageColumns+`
@@ -216,7 +217,9 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 				WHERE edit_ts = ?
 			)
 				AND conversation_id = ?
-				AND `+signalDuplicateEligible+`
+				AND source_platform = 'signal'
+				AND trim(source_id) NOT LIKE 'received:%'
+				AND message_id NOT LIKE 'signal:missing-edit:%'
 			ORDER BY message_id ASC`,
 			timeMS, conversationID,
 		)
@@ -1081,6 +1084,54 @@ func messageMatchesAuthorACIQueryer(q signalReplyTargetQuerier, messageID string
 		}
 	}
 	return false, nil
+}
+
+// RecordSignalMessageAuthorACI durably associates an eligible Signal message
+// with an explicit incoming author ACI when no author ACI is already recorded
+// on that message (using INSERT OR IGNORE so existing author proof is never
+// silently overwritten by another ACI).
+func (s *Store) RecordSignalMessageAuthorACI(messageID, conversationID string, timestampMS int64, authorACI string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	messageID = strings.TrimSpace(messageID)
+	conversationID = strings.TrimSpace(conversationID)
+	authorACI = strings.ToLower(strings.TrimSpace(authorACI))
+	if messageID == "" || conversationID == "" || timestampMS <= 0 ||
+		authorACI == "" || strings.HasPrefix(authorACI, "+") ||
+		strings.HasPrefix(messageID, "signal:missing-edit:") {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		INSERT OR IGNORE INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
+		VALUES (?, ?, ?, ?)`,
+		messageID, conversationID, timestampMS, authorACI,
+	)
+	return err
+}
+
+// HasExclusiveSignalAuthorACIInConversation reports whether conversationID
+// already holds at least one durable author-ACI record for authorACI and ZERO
+// records for any other author ACI.
+func (s *Store) HasExclusiveSignalAuthorACIInConversation(conversationID, authorACI string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, nil
+	}
+	conversationID = strings.TrimSpace(conversationID)
+	authorACI = strings.ToLower(strings.TrimSpace(authorACI))
+	if conversationID == "" || authorACI == "" || strings.HasPrefix(authorACI, "+") {
+		return false, nil
+	}
+	var hasSelf, hasOther bool
+	if err := s.db.QueryRow(`
+		SELECT
+			EXISTS(SELECT 1 FROM signal_message_author_acis WHERE conversation_id = ? AND author_aci = ?),
+			EXISTS(SELECT 1 FROM signal_message_author_acis WHERE conversation_id = ? AND author_aci <> ?)`,
+		conversationID, authorACI, conversationID, authorACI,
+	).Scan(&hasSelf, &hasOther); err != nil {
+		return false, err
+	}
+	return hasSelf && !hasOther, nil
 }
 
 func recordSignalMessageAuthorACITx(tx *sql.Tx, m *Message, authorACI string) error {

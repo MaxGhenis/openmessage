@@ -525,4 +525,183 @@ func TestSignalDesktopImportRespectsLiveObservedPhoneAmbiguityAndAuthorACI(t *te
 	if gotQB, err := store.GetMessageByID(deskQuoteBID); err != nil || gotQB == nil || gotQB.ReplyToID != "" {
 		t.Fatalf("B quote in export2 wrongly matched Desktop A message: %+v, err=%v", gotQB, err)
 	}
+
+	// Skipped legacy duplicate survivor path: when a longer legacy row already
+	// exists without author ACI, importing Desktop's copy carrying explicit ACI
+	// must record that ACI on the validated survivor so a later ACI-only quote
+	// resolves after phone reuse.
+	const (
+		survPhone = "+15558885555"
+		survACIA  = "55555555-aaaa-4444-8888-555555555555"
+		survACIB  = "66666666-bbbb-4444-8888-666666666666"
+		survTS    = int64(1_700_000_056_000)
+		survID    = "signal:555555555555555555555555555555555555a001"
+	)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      survID,
+		ConversationID: groupConvID,
+		SenderName:     "A Legacy",
+		SenderNumber:   survPhone,
+		Body:           "longer pre-existing legacy survivor body",
+		TimestampMS:    survTS,
+		Status:         "received",
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+		SourceID:       "555555555555555555555555555555555555a001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	survExportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "grp", Type: "group", Name: "Ambig Group", GroupID: groupID},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:              "desk-shorter-dup",
+				ConversationID:  "grp",
+				Type:            "incoming",
+				Source:          survPhone,
+				SourceServiceID: survACIA,
+				Body:            "short dup",
+				SentAt:          survTS,
+			},
+		},
+	})
+	if _, err := (&SignalDesktop{SupportDir: survExportDir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(survExport): %v", err)
+	}
+	if err := store.RecordSignalObservedPhoneACI(survPhone, survACIB); err != nil {
+		t.Fatal(err)
+	}
+	survQuoteDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "grp", Type: "group", Name: "Ambig Group", GroupID: groupID},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "surv-quote-a",
+				ConversationID: "grp",
+				Type:           "incoming",
+				Source:         "+15551110005",
+				Body:           "aci-only quote of legacy survivor",
+				SentAt:         survTS + 1_000,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q,"text":"longer pre-existing legacy survivor body"}`, survTS, survACIA),
+			},
+		},
+	})
+	if _, err := (&SignalDesktop{SupportDir: survQuoteDir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(survQuote): %v", err)
+	}
+	survQuoteID := "signal:" + v2keys.SignalIncomingSourceID(groupConvID, "+15551110005", survTS+1_000)
+	if gotSQ, err := store.GetMessageByID(survQuoteID); err != nil || gotSQ == nil || gotSQ.ReplyToID != survID {
+		t.Fatalf("ACI-only quote of skipped legacy survivor = %+v, want ReplyToID=%q, err=%v", gotSQ, survID, err)
+	}
+
+	// DM rescan + reply linking after incremental phone ambiguity: A's prior DM
+	// lives exclusively in signal:dmPhone; after B reuses dmPhone, rescanning
+	// A's DM + a new reply quoting A keeps both in signal:dmPhone (no duplicate
+	// in signal:dmACIA and reply links cleanly to A's original), while B's DM
+	// stays isolated in signal:dmACIB.
+	const (
+		dmPhone  = "+15558884444"
+		dmConvP  = "signal:" + dmPhone
+		dmACIA   = "77777777-aaaa-4444-8888-777777777777"
+		dmACIB   = "88888888-bbbb-4444-8888-888888888888"
+		dmOrigTS = int64(1_700_000_058_000)
+	)
+	dmOrigSrc := v2keys.SignalIncomingSourceID(dmConvP, dmPhone, dmOrigTS)
+	dmOrigID := "signal:" + dmOrigSrc
+	if err := store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(
+		&db.Message{
+			MessageID:      dmOrigID,
+			ConversationID: dmConvP,
+			SenderName:     "DM A",
+			SenderNumber:   dmPhone,
+			Body:           "DM A original",
+			TimestampMS:    dmOrigTS,
+			Status:         "received",
+			IsFromMe:       false,
+			SourcePlatform: "signal",
+			SourceID:       dmOrigSrc,
+		},
+		&db.Conversation{
+			ConversationID: dmConvP,
+			Name:           "DM A",
+			IsGroup:        false,
+			LastMessageTS:  dmOrigTS,
+			SourcePlatform: "signal",
+			Participants:   "[]",
+		},
+		"",
+		true,
+		nil,
+		dmACIA,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSignalObservedPhoneACI(dmPhone, dmACIA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSignalObservedPhoneACI(dmPhone, dmACIB); err != nil {
+		t.Fatal(err)
+	}
+	dmRescanDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "dm-a", Type: "private", ProfileFullName: "DM A", E164: dmPhone, ServiceID: dmACIA},
+			{ID: "dm-b", Type: "private", ProfileFullName: "DM B", E164: dmPhone, ServiceID: dmACIB},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:              "dm-a-orig-rescan",
+				ConversationID:  "dm-a",
+				Type:            "incoming",
+				Source:          dmPhone,
+				SourceServiceID: dmACIA,
+				Body:            "DM A original",
+				SentAt:          dmOrigTS,
+			},
+			{
+				ID:             "dm-a-reply",
+				ConversationID: "dm-a",
+				Type:           "outgoing",
+				Body:           "replying to DM A",
+				SentAt:         dmOrigTS + 1_000,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"author":%q,"authorAci":%q,"text":"DM A original"}`, dmOrigTS, dmPhone, dmACIA),
+			},
+			{
+				ID:              "dm-b-msg",
+				ConversationID:  "dm-b",
+				Type:            "incoming",
+				Source:          dmPhone,
+				SourceServiceID: dmACIB,
+				Body:            "DM B isolated",
+				SentAt:          dmOrigTS + 2_000,
+			},
+		},
+	})
+	if _, err := (&SignalDesktop{SupportDir: dmRescanDir, SinceMS: -1}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB(dmRescan): %v", err)
+	}
+	dmPMsgs, err := store.GetMessagesByConversation(dmConvP, 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(dmConvP): %v", err)
+	}
+	if len(dmPMsgs) != 2 {
+		t.Fatalf("DM signal:%s message count after rescan+reply = %d, want 2", dmPhone, len(dmPMsgs))
+	}
+	var dmAReply *db.Message
+	for _, m := range dmPMsgs {
+		if m.Body == "replying to DM A" {
+			dmAReply = m
+		}
+	}
+	if dmAReply == nil || dmAReply.ReplyToID != dmOrigID {
+		t.Fatalf("DM A reply = %+v, want ReplyToID=%q in %q", dmAReply, dmOrigID, dmConvP)
+	}
+	if dmACIAMsgs, err := store.GetMessagesByConversation("signal:"+dmACIA, 20); err != nil || len(dmACIAMsgs) != 0 {
+		t.Fatalf("DM A rescan leaked messages into signal:%s: %+v, %v", dmACIA, dmACIAMsgs, err)
+	}
+	if dmACIBMsgs, err := store.GetMessagesByConversation("signal:"+dmACIB, 20); err != nil || len(dmACIBMsgs) != 1 || dmACIBMsgs[0].Body != "DM B isolated" {
+		t.Fatalf("DM B was not isolated in signal:%s: %+v, %v", dmACIB, dmACIBMsgs, err)
+	}
 }

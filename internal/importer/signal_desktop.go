@@ -272,6 +272,25 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	}
 
 	aliasIdx := newSignalDesktopAliasIndex(byServiceID, byE164, uniqueAliases, ambiguousPhones)
+	// When a private conversation's phone number became ambiguous, keep that
+	// conversation bound to its existing signal:<phone> thread ONLY when the
+	// store exclusively holds durable author-ACI provenance for this contact's
+	// ServiceID in signal:<phone>. That keeps rescans and new replies in the
+	// same thread while isolating any conflicting ACI under signal:<aci>.
+	for _, c := range exported.Conversations {
+		if strings.EqualFold(strings.TrimSpace(c.Type), "group") {
+			continue
+		}
+		e164 := strings.TrimSpace(c.E164)
+		sid := strings.TrimSpace(c.ServiceID)
+		if e164 == "" || sid == "" || !ambiguousPhones[strings.ToLower(e164)] {
+			continue
+		}
+		phoneConv := "signal:" + e164
+		if exclusive, err := store.HasExclusiveSignalAuthorACIInConversation(phoneConv, sid); err == nil && exclusive {
+			aliasIdx.dmConvOverride[strings.TrimSpace(c.ID)] = phoneConv
+		}
+	}
 
 	referenced := map[string]struct{}{}
 	latestByConversation := map[string]int64{}
@@ -632,8 +651,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if survivorID != "" {
 				result.MessagesDuplicate++
 				skippedToSurvivor[msg.MessageID] = survivorID
+				surv, _ := store.GetMessageByID(survivorID)
+				if surv != nil && !surv.IsFromMe && !msg.IsFromMe && !incomingReceived && explicitACI != "" &&
+					!strings.HasPrefix(strings.TrimSpace(surv.SourceID), "received:") &&
+					(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
+						signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx)) {
+					_ = store.RecordSignalMessageAuthorACI(survivorID, surv.ConversationID, surv.TimestampMS, explicitACI)
+				}
 				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
-					surv, _ := store.GetMessageByID(survivorID)
 					if surv != nil && surv.IsFromMe == msg.IsFromMe &&
 						(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
 							signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx)) {
@@ -1144,6 +1169,11 @@ func signalDesktopConversationIDWithAliases(raw signalDesktopConversationRow, al
 		}
 		return "signal-group:" + groupID
 	}
+	if aliasIdx != nil {
+		if override := strings.TrimSpace(aliasIdx.dmConvOverride[strings.TrimSpace(raw.ID)]); override != "" {
+			return override
+		}
+	}
 	address := signalDesktopBestAddressWithAliases(raw, aliasIdx)
 	if address == "" {
 		return ""
@@ -1190,6 +1220,7 @@ type signalDesktopAliasIndex struct {
 	byE164           map[string]signalDesktopIdentity
 	unique           map[string]string
 	ambiguousPhones  map[string]bool
+	dmConvOverride   map[string]string
 }
 
 func newSignalDesktopAliasIndex(byServiceID, byE164 map[string]signalDesktopIdentity, unique map[string]string, ambiguousPhones map[string]bool) *signalDesktopAliasIndex {
@@ -1205,6 +1236,7 @@ func newSignalDesktopAliasIndex(byServiceID, byE164 map[string]signalDesktopIden
 		byE164:           byE164,
 		unique:           unique,
 		ambiguousPhones:  ambiguousPhones,
+		dmConvOverride:   map[string]string{},
 	}
 }
 
