@@ -270,19 +270,30 @@ func TestSignalOutgoingReplyRemainsEditableAfterIncompatibleDedupeRestart(t *tes
 		t.Fatal(err)
 	}
 
-	// Reopen runs startup dedupeSignalMessages().
+	// Reopen runs startup dedupeSignalMessages(). Because signal:1700000000000
+	// carries an authoritative send timestamp different from its confirmation
+	// TimestampMS (t2), it is a distinct send and must NOT be deleted as a
+	// duplicate of signal:1700000004000; the reply stays linked to it and remains editable.
 	store, err = db.New(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
+	keptEarlier, err := store.GetMessageByID("signal:1700000000000")
+	if err != nil || keptEarlier == nil || keptEarlier.Body != "short" {
+		t.Fatalf("distinct send with drifted confirmation time was deleted: %+v, %v", keptEarlier, err)
+	}
+	keptNewer, err := store.GetMessageByID("signal:1700000004000")
+	if err != nil || keptNewer == nil || keptNewer.Body != "longer newer send" {
+		t.Fatalf("newer send = %+v, %v", keptNewer, err)
+	}
 	reply, err := store.GetMessageByID("signal:1700000010000")
 	if err != nil || reply == nil {
 		t.Fatalf("reply after restart = %+v, %v", reply, err)
 	}
-	if reply.ReplyToID != "" {
-		t.Fatalf("reply.ReplyToID after incompatible dedupe = %q, want cleared", reply.ReplyToID)
+	if reply.ReplyToID != "signal:1700000000000" {
+		t.Fatalf("reply.ReplyToID after restart = %q, want %q", reply.ReplyToID, "signal:1700000000000")
 	}
 
 	origNow := now
@@ -946,10 +957,12 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 
 	// Authoritative send ID priority over nearby timestamp proximity: an edit
 	// targeting T where signal:T has confirmation drift T+4s must update
-	// signal:T, NOT a closer unrelated ACI-sender Desktop local row at T+2s.
+	// signal:T, NOT closer unrelated rows at T+2s (both same raw phone sender
+	// and ACI sender).
 	const driftT = chainStart + 80_000
 	driftNumericID := "signal:1700000080000"
-	closerACILocalID := localOutgoingMessageID(thread, driftT+2_000, "")
+	closerSamePhoneID := localOutgoingMessageID(thread, driftT+2_000, "")
+	closerACILocalID := localOutgoingMessageID(thread, driftT+2_500, "")
 	if err := b.store.UpsertMessage(&db.Message{
 		MessageID: driftNumericID, ConversationID: thread, SenderNumber: chainMe,
 		Body: "intended drifted send", TimestampMS: driftT + 4_000, Status: "sent",
@@ -958,8 +971,15 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatal(err)
 	}
 	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: closerSamePhoneID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "unrelated closer same-phone local", TimestampMS: driftT + 2_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(closerSamePhoneID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
 		MessageID: closerACILocalID, ConversationID: thread, SenderNumber: myACI,
-		Body: "unrelated closer ACI local", TimestampMS: driftT + 2_000, Status: "sent",
+		Body: "unrelated closer ACI local", TimestampMS: driftT + 2_500, Status: "sent",
 		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(closerACILocalID, "signal:"),
 	}); err != nil {
 		t.Fatal(err)
@@ -968,8 +988,39 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if gotIntended, err := b.store.GetMessageByID(driftNumericID); err != nil || gotIntended == nil || gotIntended.Body != "intended drifted edited" {
 		t.Fatalf("drifted send row = %+v, %v; want edited body", gotIntended, err)
 	}
+	if gotSamePhone, err := b.store.GetMessageByID(closerSamePhoneID); err != nil || gotSamePhone == nil || gotSamePhone.Body != "unrelated closer same-phone local" || gotSamePhone.Edited {
+		t.Fatalf("unrelated closer same-phone local row was overwritten: %+v, %v", gotSamePhone, err)
+	}
 	if gotCloser, err := b.store.GetMessageByID(closerACILocalID); err != nil || gotCloser == nil || gotCloser.Body != "unrelated closer ACI local" || gotCloser.Edited {
 		t.Fatalf("unrelated closer ACI local row was overwritten: %+v, %v", gotCloser, err)
+	}
+
+	// Senderless outbox message signal:T confirmed at T+4s alongside a closer
+	// normalized same-phone Desktop row at T+2s: edit targeting T must update
+	// the verified senderless outbox row, NOT overwrite the closer Desktop row.
+	const outboxT = chainStart + 90_000
+	outboxID := "signal:1700000090000"
+	closerDesktopID := localOutgoingMessageID(thread, outboxT+2_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: outboxID, ConversationID: thread, SenderNumber: "",
+		Body: "senderless outbox send", TimestampMS: outboxT + 4_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000090000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: closerDesktopID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "unrelated desktop msg", TimestampMS: outboxT + 2_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(closerDesktopID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 96_000, target: 90_000, kind: "edit", body: "senderless outbox edited", mine: true}.receive(b)
+	if gotOutbox, err := b.store.GetMessageByID(outboxID); err != nil || gotOutbox == nil || gotOutbox.Body != "senderless outbox edited" {
+		t.Fatalf("senderless outbox row = %+v, %v; want edited body", gotOutbox, err)
+	}
+	if gotDesktop, err := b.store.GetMessageByID(closerDesktopID); err != nil || gotDesktop == nil || gotDesktop.Body != "unrelated desktop msg" || gotDesktop.Edited {
+		t.Fatalf("unrelated closer desktop row was overwritten instead of senderless outbox row: %+v, %v", gotDesktop, err)
 	}
 }
 

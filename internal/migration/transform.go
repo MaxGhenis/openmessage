@@ -1164,7 +1164,7 @@ func signalOutgoingCollisionTimestamp(m legacyMessage) (tsStr string, isComposit
 	if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 		return "", false, false
 	}
-	remoteID := strings.TrimSpace(deriveRemoteMessageID(m))
+	remoteID := strings.TrimSpace(rawRemoteMessageID(m))
 	if rawTS, suffix, cutOK := strings.Cut(remoteID, ":"); cutOK && isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
 		return rawTS, true, true
 	}
@@ -1208,7 +1208,7 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		if sender == "" {
 			continue
 		}
-		_, suffix, hasSep := strings.Cut(strings.TrimSpace(deriveRemoteMessageID(m)), ":")
+		_, suffix, hasSep := strings.Cut(strings.TrimSpace(rawRemoteMessageID(m)), ":")
 		parsedTS, parseErr := strconv.ParseInt(tsStr, 10, 64)
 		if !hasSep || parseErr != nil || parsedTS <= 0 {
 			continue
@@ -1246,7 +1246,7 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 			continue
 		}
-		if strings.HasPrefix(strings.TrimSpace(deriveRemoteMessageID(m)), "received:") {
+		if strings.HasPrefix(strings.TrimSpace(rawRemoteMessageID(m)), "received:") {
 			continue
 		}
 		rawLower := strings.ToLower(strings.TrimSpace(m.SenderNumber))
@@ -1371,11 +1371,15 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 	return displacedSenders, preserveMsgIDs
 }
 
-func deriveRemoteMessageID(message legacyMessage) string {
-	raw := stripPlatformPrefix(message.ID)
+func rawRemoteMessageID(message legacyMessage) string {
 	if message.SourceID != "" {
-		raw = message.SourceID
+		return message.SourceID
 	}
+	return stripPlatformPrefix(message.ID)
+}
+
+func deriveRemoteMessageID(message legacyMessage) string {
+	raw := rawRemoteMessageID(message)
 	// If an outgoing Signal composite fallback ("<ts>:<40-hex>") was originally
 	// hashed under an ACI and later normalized to a canonical E.164 phone
 	// sender, canonicalize its migrated remote_message_id to the E.164 hash so

@@ -457,4 +457,59 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if !replyTo.Valid || replyTo.String != wantPhoneSource {
 		t.Fatalf("reply_to_remote_id = %+v, want %q", replyTo, wantPhoneSource)
 	}
+
+	// Reverse same-account cross-chat collision: numeric row carries meACI while
+	// composite fallback in chat2 was hashed under meACI and later normalized to
+	// me (E.164). Alias discovery must inspect the original ACI hash so meACI is
+	// NOT displaced when canonicalizing the fallback's output remote_message_id.
+	const other = "+15558887777"
+	const chat2 = "signal:" + other
+	const ts2 = int64(1700000040000)
+	root2 := t.TempDir()
+	legacyPath2 := filepath.Join(root2, "messages.db")
+	legacy2, err := legacydb.New(legacyPath2)
+	mustNoError(t, err)
+	for _, c := range []*legacydb.Conversation{
+		{ConversationID: thread, Name: "Taylor", SourcePlatform: "signal", LastMessageTS: ts2, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`},
+		{ConversationID: chat2, Name: "Other", SourcePlatform: "signal", LastMessageTS: ts2, Participants: `[{"name":"Other","number":"` + other + `"}]`},
+	} {
+		mustNoError(t, legacy2.UpsertConversation(c))
+	}
+	aciFB2 := "1700000040000:" + v2keys.SignalIncomingSourceID(chat2, meACI, ts2)
+	wantPhoneFB2 := "1700000040000:" + v2keys.SignalIncomingSourceID(chat2, me, ts2)
+	for _, msg := range []legacydb.Message{
+		{
+			MessageID: "signal:1700000040000", ConversationID: thread,
+			SenderName: "Me", SenderNumber: meACI, Body: "same account ACI numeric",
+			TimestampMS: ts2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000040000",
+		},
+		{
+			MessageID: "signal:" + aciFB2, ConversationID: chat2,
+			SenderName: "Me", SenderNumber: me, Body: "same account normalized fallback",
+			TimestampMS: ts2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aciFB2,
+		},
+	} {
+		mustNoError(t, legacy2.UpsertMessage(&msg))
+	}
+	mustNoError(t, legacy2.Close())
+
+	staged2 := filepath.Join(root2, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath2, TempStorePath: staged2,
+		TempBlobPath: filepath.Join(root2, "blobs.tmp"),
+		TargetPath:   filepath.Join(root2, "canonical"), TargetStorePath: filepath.Join(root2, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target2 := openReadOnlyTestDB(t, staged2)
+	for _, remoteID := range []string{"1700000040000", wantPhoneFB2} {
+		var senderID sql.NullString
+		mustNoError(t, target2.QueryRow(
+			`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`,
+			remoteID,
+		).Scan(&senderID))
+		if senderID.Valid {
+			t.Fatalf("same-account reverse alias row %q got sender_identity_id=%q, want NULL", remoteID, senderID.String)
+		}
+	}
 }

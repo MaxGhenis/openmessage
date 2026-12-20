@@ -1,12 +1,24 @@
 package db
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
+
+// signalDuplicateEligible selects Signal rows eligible for sent-time
+// deduplication: rows with a positive timestamp, not marked "received:", and
+// not carrying an authoritative numeric send ID ("signal:<T1>") that disagrees
+// with the stored confirmation timestamp_ms (which identifies a distinct send
+// confirmed at another time, not a duplicate of a message sent then).
+const signalDuplicateEligible = `source_platform = 'signal'
+	AND timestamp_ms > 0
+	AND trim(source_id) NOT LIKE 'received:%'
+	AND (NOT (message_id GLOB 'signal:[0-9]*' AND substr(message_id, 8) NOT GLOB '*[^0-9]*')
+		OR message_id = 'signal:' || timestamp_ms)`
 
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: edited rows first, then most reactions, then
 // longest body, then lowest message_id. kept_id is the best one's message_id.
-// Rows marked with a "received:" source_id only have a received timestamp (not
-// a Signal send timestamp), so they are excluded from sent-time deduplication.
 const signalDuplicateRanks = `
 	SELECT
 		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id,
@@ -14,11 +26,24 @@ const signalDuplicateRanks = `
 		FIRST_VALUE(message_id) OVER ranked AS kept_id,
 		FIRST_VALUE(source_id) OVER ranked AS kept_source_id
 	FROM messages
-	WHERE source_platform = 'signal' AND timestamp_ms > 0 AND trim(source_id) NOT LIKE 'received:%'
+	WHERE ` + signalDuplicateEligible + `
 	WINDOW ranked AS (
 		PARTITION BY conversation_id, sender_number, timestamp_ms
 		ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 	)`
+
+func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int64) bool {
+	raw, ok := strings.CutPrefix(strings.TrimSpace(messageID), "signal:")
+	if !ok || raw == "" {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return raw != strconv.FormatInt(timestampMS, 10)
+}
 
 // dedupeSignalMessages keeps the best-ranked row of each group of Signal rows
 // that share a conversation, sender and timestamp, and deletes the rest with
@@ -35,7 +60,7 @@ func (s *Store) dedupeSignalMessages() error {
 	if err := s.db.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
-			WHERE source_platform = 'signal' AND timestamp_ms > 0 AND trim(source_id) NOT LIKE 'received:%'
+			WHERE ` + signalDuplicateEligible + `
 			GROUP BY conversation_id, sender_number, timestamp_ms
 			HAVING count(*) > 1
 		)`).Scan(&found); err != nil {
@@ -56,7 +81,12 @@ func (s *Store) dedupeSignalMessages() error {
 		)
 		UPDATE messages SET media_id = attachment.media_id, mime_type = attachment.mime_type, decryption_key = attachment.decryption_key
 		FROM attachment
-		WHERE messages.source_platform = 'signal' AND messages.timestamp_ms > 0 AND trim(messages.source_id) NOT LIKE 'received:%' AND messages.media_id = ''
+		WHERE messages.source_platform = 'signal'
+			AND messages.timestamp_ms > 0
+			AND trim(messages.source_id) NOT LIKE 'received:%'
+			AND (NOT (messages.message_id GLOB 'signal:[0-9]*' AND substr(messages.message_id, 8) NOT GLOB '*[^0-9]*')
+				OR messages.message_id = 'signal:' || messages.timestamp_ms)
+			AND messages.media_id = ''
 			AND messages.conversation_id = attachment.conversation_id
 			AND messages.sender_number = attachment.sender_number
 			AND messages.timestamp_ms = attachment.timestamp_ms`); err != nil {
@@ -104,7 +134,9 @@ func (s *Store) dedupeSignalMessages() error {
 // periodic full rescan from inserting rows that the next store open deletes
 // again.
 func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
-	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 || strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
+		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
+		signalMessageHasIncompatibleNumericSendID(m.MessageID, m.TimestampMS) {
 		return false, nil
 	}
 	editedInt := 0
@@ -115,7 +147,7 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 	err := s.db.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
-			WHERE source_platform = 'signal' AND trim(source_id) NOT LIKE 'received:%'
+			WHERE `+signalDuplicateEligible+`
 				AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 				AND message_id != ?
 				AND ((edited != 0) > ?

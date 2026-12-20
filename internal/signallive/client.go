@@ -3130,7 +3130,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
 		sourceID = strconv.FormatInt(timestamp, 10)
 		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil &&
-			(occupied.ConversationID != conversationID || !b.signalMessageOwnedByAccount(occupied, account)) {
+			(occupied.ConversationID != conversationID || !b.signalMessageOwnedByAccountAtCapture(occupied, account)) {
 			fallbackHash := signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
 			sourceID = strconv.FormatInt(timestamp, 10) + ":" + fallbackHash
 			messageID = "signal:" + sourceID
@@ -3327,7 +3327,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), true)
+	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), account, true)
 	if err != nil {
 		return err
 	}
@@ -3522,7 +3522,7 @@ func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReact
 		return nil, nil
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, false)
+	target, _, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, account, false)
 	return target, err
 }
 
@@ -3539,7 +3539,7 @@ const (
 // targetTimestamp: the author's message sent then, else, with useEditTimes, the
 // author's message edited then, else the author's nearest message. A payload
 // that names no author can't use edit times, which could be anyone's in a group.
-func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
+func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int64, targetAuthor, account string, useEditTimes bool) (*db.Message, signalTargetMatch, error) {
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, signalTargetNearby, nil
 	}
@@ -3547,23 +3547,40 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		// Prioritize authoritative verified send IDs ("signal:<T>" and
 		// "signal:<T>:<aliasHash>") before timestamp proximity so a message
 		// whose stored confirmation TimestampMS drifted cannot be beaten by an
-		// unrelated nearby message.
+		// unrelated nearby message. Verified senderless outgoing outbox rows
+		// ("signal:<T>" with IsFromMe && SenderNumber=="") also match when
+		// targetAuthor is this account so reaction add/remove and edits target
+		// the outbox row consistently before and after sync arrives.
 		tsStr := strconv.FormatInt(targetTimestamp, 10)
 		authIDs := []string{"signal:" + tsStr}
 		for _, alias := range b.accountAliases(targetAuthor) {
 			authIDs = append(authIDs, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, alias, targetTimestamp, ""))
 		}
+		isSelfAuthor := account != "" && addressesMatch(
+			firstNonEmpty(b.resolveContactAddressAtCapture(targetAuthor), normalizeSignalAddress(targetAuthor)),
+			firstNonEmpty(b.resolveContactAddressAtCapture(account), normalizeSignalAddress(account)),
+		)
 		var authCandidates []*db.Message
+		var senderlessSelf *db.Message
 		for _, id := range authIDs {
 			if m, gErr := b.store.GetMessageByID(id); gErr == nil && m != nil &&
 				m.ConversationID == conversationID &&
 				m.SourcePlatform == "signal" &&
 				!signalMessageSentAtConflicts(m, targetTimestamp) {
+				if strings.TrimSpace(m.SenderNumber) == "" {
+					if isSelfAuthor && m.IsFromMe && senderlessSelf == nil {
+						senderlessSelf = m
+					}
+					continue
+				}
 				authCandidates = append(authCandidates, m)
 			}
 		}
 		if target := pickReactionTargetMessage(authCandidates, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
 			return target, signalTargetSent, nil
+		}
+		if senderlessSelf != nil {
+			return senderlessSelf, signalTargetSent, nil
 		}
 	}
 	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
@@ -4422,6 +4439,23 @@ func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool
 	return addressesMatch(b.resolveContactAddress(sender), b.resolveContactAddress(account))
 }
 
+// signalMessageOwnedByAccountAtCapture checks account ownership using only
+// cached contact aliases (never issuing synchronous listContacts RPCs during
+// receive-batch candidate iteration).
+func (b *Bridge) signalMessageOwnedByAccountAtCapture(m *db.Message, account string) bool {
+	if m == nil {
+		return false
+	}
+	sender := strings.TrimSpace(m.SenderNumber)
+	account = strings.TrimSpace(account)
+	if sender == "" || account == "" {
+		return true
+	}
+	resolvedSender := firstNonEmpty(b.resolveContactAddressAtCapture(sender), normalizeSignalAddress(sender))
+	resolvedAccount := firstNonEmpty(b.resolveContactAddressAtCapture(account), normalizeSignalAddress(account))
+	return addressesMatch(resolvedSender, resolvedAccount)
+}
+
 func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestamp int64) *db.Message {
 	if b == nil {
 		return nil
@@ -4445,7 +4479,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 	numericConflict := false
 	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil {
 		if exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
-			b.signalMessageOwnedByAccount(exact, account) {
+			b.signalMessageOwnedByAccountAtCapture(exact, account) {
 			return exact, true
 		}
 		numericConflict = true
@@ -4456,7 +4490,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			fallbackID := "signal:" + tsStr + ":" + signalIncomingSourceID(conversationID, alias, timestamp, "")
 			if exact, err := b.store.GetMessageByID(fallbackID); err == nil && exact != nil &&
 				exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
-				b.signalMessageOwnedByAccount(exact, account) {
+				b.signalMessageOwnedByAccountAtCapture(exact, account) {
 				return exact, true
 			}
 		}
@@ -4474,7 +4508,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 				exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
 				!strings.HasPrefix(strings.TrimSpace(exact.SourceID), "received:") &&
 				strings.TrimSpace(exact.SenderNumber) != "" &&
-				b.signalMessageOwnedByAccount(exact, account) {
+				b.signalMessageOwnedByAccountAtCapture(exact, account) {
 				return exact, true
 			}
 		}
@@ -4494,13 +4528,13 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
 			continue
 		}
-		if !b.signalMessageOwnedByAccount(msg, account) {
-			continue
-		}
 		if !strings.HasPrefix(msg.MessageID, "signal:local:") {
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
+			continue
+		}
+		if !b.signalMessageOwnedByAccountAtCapture(msg, account) {
 			continue
 		}
 		trimmed := strings.TrimSpace(msg.Body)
