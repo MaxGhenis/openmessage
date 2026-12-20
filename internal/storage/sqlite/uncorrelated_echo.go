@@ -478,6 +478,9 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		echo.class = mediaClass(mime)
 		if isCurrentIncoming {
 			incomingIsRow = true
+			if incoming.status != "" {
+				echo.status = incoming.status
+			}
 		}
 		echoes = append(echoes, echo)
 	}
@@ -593,11 +596,15 @@ func (r *OutboxRepository) applyEchoPairTx(
 			ResultRemoteID:     pair.echo.remoteMessageID,
 			ConfirmedAtMS:      confirmedAtMS,
 			CorrelateOnly:      bridge.IsNonEditableSendStatus(pair.echo.status),
+			Heuristic:          true,
 		})
 		if err != nil {
 			return false, err
 		}
 		return outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched, nil
+	}
+	if bridge.IsFailedSendStatus(pair.echo.status) {
+		return false, nil
 	}
 	nowMS, err := r.nowMS("split caption")
 	if err != nil {
@@ -855,6 +862,39 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 	}
 	if req.Media && strings.TrimSpace(req.Body) != "" {
 		return ReconcileOutcomeNotFound, nil
+	}
+
+	if bridge.ClassifySendEvidence(req.Status) == bridge.SendEvidenceDelivered {
+		var boundUncertainReqID, boundConvID string
+		err := r.store.db.QueryRowContext(ctx, `
+			SELECT o.transport_request_id, m.conversation_id
+			FROM outbox AS o
+			JOIN messages AS m ON m.message_id = o.local_message_id
+			JOIN conversations AS c ON c.conversation_id = m.conversation_id
+			WHERE o.account_id = ?
+			  AND c.remote_conversation_id = ?
+			  AND m.remote_message_id = ?
+			  AND o.state = 'uncertain'
+			  AND NOT EXISTS (
+				SELECT 1 FROM outbox AS again WHERE again.send_again_of_outbox_id = o.outbox_id
+			  )
+			LIMIT 1
+		`, req.AccountID, req.RemoteConversationID, req.RemoteMessageID).Scan(&boundUncertainReqID, &boundConvID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("reconcile uncorrelated echo: read bound uncertain: %w", err)
+		}
+		if err == nil && boundUncertainReqID != "" {
+			confirmedAtMS := req.OccurredAtMS
+			if confirmedAtMS <= 0 {
+				confirmedAtMS = req.SeenAtMS
+			}
+			return r.ReconcileConfirm(ctx, ReconcileRequest{
+				AccountID:          req.AccountID,
+				TransportRequestID: boundUncertainReqID,
+				ResultRemoteID:     req.RemoteMessageID,
+				ConfirmedAtMS:      confirmedAtMS,
+			})
+		}
 	}
 
 	// Most outgoing frames (sent from the phone, or status re-deliveries of a

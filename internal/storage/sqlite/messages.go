@@ -869,6 +869,11 @@ func (r *MessageRepository) upsertMessage(
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
+	incomingTS := message.UpdatedAtMS
+	if incomingTS < nowMS {
+		incomingTS = nowMS
+	}
+	mergedStatus := legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status", "messages.updated_at_ms", "excluded.updated_at_ms")
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -890,10 +895,16 @@ func (r *MessageRepository) upsertMessage(
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
-			legacy_send_status = ` + legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status", "messages.updated_at_ms", "excluded.updated_at_ms") + `,
+			legacy_send_status = ` + mergedStatus + `,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
-			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
+			updated_at_ms = CASE
+				WHEN excluded.legacy_send_status IS NOT NULL
+				 AND (` + mergedStatus + `) IS messages.legacy_send_status
+				 AND excluded.legacy_send_status IS NOT messages.legacy_send_status
+				THEN messages.updated_at_ms
+				ELSE MAX(messages.updated_at_ms, excluded.updated_at_ms)
+			END
 		WHERE (messages.state != 'edited' OR excluded.state != 'active')
 		  AND (
 			messages.sender_identity_id IS NOT excluded.sender_identity_id
@@ -917,7 +928,7 @@ func (r *MessageRepository) upsertMessage(
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
-		nowMS,
+		incomingTS,
 	); err != nil {
 		return r.mapMessageWriteError(ctx, tx, message, err)
 	}
@@ -1318,29 +1329,33 @@ func legacySendStatusMergeSQL(existingCol, incomingCol, existingTSCol, incomingT
 }
 
 // PreserveHistoricalSendStatus monotonically enriches legacy_send_status on an
-// existing historical message row without modifying body, edits, or deletion state.
+// existing historical message row (scoped to its primary key) without modifying
+// body, edits, or deletion state.
 func (r *MessageRepository) PreserveHistoricalSendStatus(
 	ctx context.Context,
-	accountID, remoteMessageID, status string,
+	messageID, status string,
+	evidenceAtMS int64,
 ) error {
 	trimmed := strings.TrimSpace(status)
-	if trimmed == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(remoteMessageID) == "" {
+	if trimmed == "" || strings.TrimSpace(messageID) == "" {
 		return nil
 	}
-	nowMS, err := r.nowMS("preserve historical send status")
-	if err != nil {
-		return err
+	if evidenceAtMS <= 0 {
+		var err error
+		evidenceAtMS, err = r.nowMS("preserve historical send status")
+		if err != nil {
+			return err
+		}
 	}
 	merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")
-	_, err = r.store.db.ExecContext(ctx, `
+	_, err := r.store.db.ExecContext(ctx, `
 		UPDATE messages
 		SET legacy_send_status = `+merged+`,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
-		WHERE messages.account_id = ?
-		  AND messages.remote_message_id = ?
+		WHERE messages.message_id = ?
 		  AND messages.direction = 'outgoing'
 		  AND messages.legacy_send_status IS NOT (`+merged+`)
-	`, nowMS, trimmed, nowMS, accountID, remoteMessageID)
+	`, evidenceAtMS, trimmed, evidenceAtMS, messageID)
 	return err
 }

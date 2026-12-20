@@ -1580,14 +1580,14 @@ func (w *Worker) historyMessage(
 	if message, ok := progress.insertedMessage(key); ok {
 		return message, true, nil
 	}
-	exists, err := w.historyMessageExists(ctx, accountID, platform, event)
+	existingMessageID, exists, err := w.historyMessageExists(ctx, accountID, platform, event)
 	if err != nil {
 		return sqlite.Message{}, false, err
 	}
 	if exists {
 		if sqlite.MessageDirection(strings.TrimSpace(event.Direction)) == sqlite.MessageDirectionOutgoing &&
 			bridge.ClassifySendEvidence(event.Status) == bridge.SendEvidenceDelivered {
-			if err := w.messages.PreserveHistoricalSendStatus(ctx, accountID, strings.TrimSpace(event.RemoteMessageID), event.Status); err != nil {
+			if err := w.messages.PreserveHistoricalSendStatus(ctx, existingMessageID, event.Status, event.OccurredAt.UnixMilli()); err != nil {
 				return sqlite.Message{}, false, err
 			}
 		}
@@ -1676,31 +1676,31 @@ func (w *Worker) historyMessageExists(
 	accountID string,
 	platform bridge.Platform,
 	event bridge.MessageEvent,
-) (bool, error) {
+) (string, bool, error) {
 	remoteMessageID := strings.TrimSpace(event.RemoteMessageID)
 	remoteConversationID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 	if remoteMessageID == "" || strings.TrimSpace(remoteConversationID) == "" {
-		return false, nil
+		return "", false, nil
 	}
 	derivedID := v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID)
 	if _, err := w.messages.GetMessage(ctx, derivedID); err == nil {
-		return true, nil
+		return derivedID, true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return false, err
+		return "", false, err
 	}
 	conversation, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
-		return true, nil
+	if existing, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
+		return existing.MessageID, true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return false, err
+		return "", false, err
 	}
-	return false, nil
+	return "", false, nil
 }
 
 func (w *Worker) resolveIdentity(
@@ -2226,6 +2226,10 @@ func (w *Worker) messageProjection(
 		legacySendStatus = &status
 	}
 
+	var evidenceTS int64
+	if direction == sqlite.MessageDirectionOutgoing && legacySendStatus != nil && !event.OccurredAt.IsZero() {
+		evidenceTS = event.OccurredAt.UnixMilli()
+	}
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
@@ -2240,6 +2244,7 @@ func (w *Worker) messageProjection(
 			LegacySendStatus: legacySendStatus,
 			State:            sqlite.MessageStateActive,
 			OccurredAtMS:     occurredAtMS,
+			UpdatedAtMS:      evidenceTS,
 		},
 		Attachments: attachments,
 	}, nil, nil

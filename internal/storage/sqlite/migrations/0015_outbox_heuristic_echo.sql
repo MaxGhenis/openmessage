@@ -1,0 +1,1 @@
+ALTER TABLE outbox ADD COLUMN heuristic_echo INTEGER NOT NULL DEFAULT 0;

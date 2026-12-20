@@ -416,6 +416,9 @@ type ReconcileRequest struct {
 	// CorrelateOnly repoints the optimistic local message to ResultRemoteID
 	// without transitioning an unconfirmed outbox item to confirmed.
 	CorrelateOnly bool
+	// Heuristic marks an echo paired by timing/content without an exact
+	// transport request ID (used to withhold media idempotency keys).
+	Heuristic bool
 }
 
 // ReconcileOutcome describes whether a transport result changed durable
@@ -2852,7 +2855,22 @@ func (r *OutboxRepository) Confirm(
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET state = 'confirmed',
-			result_remote_id = ?,
+			result_remote_id = CASE
+				WHEN result_remote_id IS NOT NULL
+				 AND result_remote_id != ''
+				 AND result_remote_id != transport_request_id
+				 AND ? = transport_request_id
+				THEN result_remote_id
+				ELSE ?
+			END,
+			heuristic_echo = CASE
+				WHEN result_remote_id IS NOT NULL
+				 AND result_remote_id != ''
+				 AND result_remote_id != transport_request_id
+				 AND ? = transport_request_id
+				THEN heuristic_echo
+				ELSE 0
+			END,
 			error_class = NULL,
 			error_code = NULL,
 			error_detail = NULL,
@@ -2867,7 +2885,7 @@ func (r *OutboxRepository) Confirm(
 		  AND state = 'dispatching'
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
-	`, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
+	`, resultRemoteID, resultRemoteID, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
 	if err != nil {
 		return fmt.Errorf("confirm outbox item %q: update: %w", confirmation.OutboxID, err)
 	}
@@ -3060,6 +3078,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			UPDATE outbox
 			SET state = 'confirmed',
 				result_remote_id = ?,
+				heuristic_echo = ?,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -3068,7 +3087,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state IN ('uncertain', 'store_failed')
-		`, req.ResultRemoteID, confirmedAtMS, nowMS, outboxID)
+		`, req.ResultRemoteID, boolToInt(req.Heuristic), confirmedAtMS, nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
 		}
@@ -3158,6 +3177,19 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			localRemoteMessageID.String != req.TransportRequestID ||
 			req.ResultRemoteID == req.TransportRequestID {
 			return ReconcileOutcomeNoop, nil
+		}
+		nowMS, err := r.nowMS("correlate dispatching outbox item")
+		if err != nil {
+			return "", err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET result_remote_id = ?,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+			  AND state = 'dispatching'
+		`, req.ResultRemoteID, nowMS, outboxID); err != nil {
+			return "", fmt.Errorf("correlate dispatching outbox item %q: %w", outboxID, err)
 		}
 		if err := r.repointLocalMessage(
 			ctx,
@@ -3731,7 +3763,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
+	SELECT state, kind, heuristic_echo, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3742,6 +3774,8 @@ const latestOutboxStateQuery = `
 // local outgoing message.
 type LocalMessageDelivery struct {
 	State          OutboxState
+	Kind           OutboxKind
+	HeuristicEcho  bool
 	ConfirmedAtMS  int64
 	UpdatedAtMS    int64
 	ResultRemoteID string
@@ -3819,10 +3853,11 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
 ) (delivery LocalMessageDelivery, ok bool, err error) {
-	var value string
+	var value, kind string
+	var heuristicInt int
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
+	).Scan(&value, &kind, &heuristicInt, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}
@@ -3835,7 +3870,16 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 		)
 	}
 	delivery.State = OutboxState(value)
+	delivery.Kind = OutboxKind(kind)
+	delivery.HeuristicEcho = heuristicInt != 0
 	return delivery, true, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // LatestStateForLocalMessage returns the delivery state of the most recent

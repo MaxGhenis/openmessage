@@ -276,4 +276,70 @@ func TestUpsertMessageMonotonicLegacySendStatus(t *testing.T) {
 	if gotRetry.LegacySendStatus == nil || *gotRetry.LegacySendStatus != retrying {
 		t.Fatalf("LegacySendStatus = %v, want %q after genuine retry", gotRetry.LegacySendStatus, retrying)
 	}
+
+	// Out-of-order delayed older retry (UpdatedAtMS=1000) must not overwrite newer failure (UpdatedAtMS=2000).
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-ooo",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-ooo",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "ooo status",
+		LegacySendStatus: &failed,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+		UpdatedAtMS:      2000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(newer failed): %v", err)
+	}
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-ooo",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-ooo",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "ooo status",
+		LegacySendStatus: &retrying,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+		UpdatedAtMS:      1000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(older delayed retry): %v", err)
+	}
+	gotOOO, err := msgs.GetMessageByRemote(ctx, "acct", "conv", "remote-mono-ooo")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(ooo): %v", err)
+	}
+	if gotOOO.LegacySendStatus == nil || *gotOOO.LegacySendStatus != failed {
+		t.Fatalf("LegacySendStatus = %v, want %q preserved over older delayed retry", gotOOO.LegacySendStatus, failed)
+	}
+
+	// PreserveHistoricalSendStatus must be scoped to message_id so another thread sharing remote_message_id is untouched.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms) VALUES ('conv-other', 'acct', 'remote-conv-other', 'direct', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-shared-b",
+		ConversationID:   "conv-other",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-ooo",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "shared remote id in B",
+		LegacySendStatus: &failed,
+		State:            MessageStateActive,
+		OccurredAtMS:     3000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(conv-other): %v", err)
+	}
+	if err := msgs.PreserveHistoricalSendStatus(ctx, "msg-mono-ooo", delivered, 4000); err != nil {
+		t.Fatalf("PreserveHistoricalSendStatus(): %v", err)
+	}
+	gotA, _ := msgs.GetMessage(ctx, "msg-mono-ooo")
+	gotB, _ := msgs.GetMessage(ctx, "msg-shared-b")
+	if gotA.LegacySendStatus == nil || *gotA.LegacySendStatus != delivered {
+		t.Fatalf("conv A LegacySendStatus = %v, want %q", gotA.LegacySendStatus, delivered)
+	}
+	if gotB.LegacySendStatus == nil || *gotB.LegacySendStatus != failed {
+		t.Fatalf("conv B LegacySendStatus = %v, want %q untouched", gotB.LegacySendStatus, failed)
+	}
 }

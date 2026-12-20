@@ -79,6 +79,9 @@ var migration0013SQL string
 //go:embed migrations/0014_outbox_expected_target.sql
 var migration0014SQL string
 
+//go:embed migrations/0015_outbox_heuristic_echo.sql
+var migration0015SQL string
+
 var embeddedMigrations = []migration{
 	newMigration(1, "storage_shell", migration0001SQL, newStorageShellArguments),
 	newMigration(2, "identity_graph", migration0002SQL, nil),
@@ -94,6 +97,7 @@ var embeddedMigrations = []migration{
 	newMigration(12, "outbox_caption_echo", migration0012SQL, nil),
 	newMigration(13, "edit_window_and_migrated_status", migration0013SQL, nil),
 	newMigration(14, "outbox_expected_target", migration0014SQL, nil),
+	newMigration(15, "outbox_heuristic_echo", migration0015SQL, nil),
 }
 
 func newMigration(

@@ -534,18 +534,23 @@ test('a state update that could not be saved goes with the next save', async ({ 
   await queueText(page, texts[0]);
   expect(await savedTexts(page)).toEqual([texts[0]]);
 
-  await page.evaluate(key => {
-    const setItem = Storage.prototype.setItem;
-    Storage.prototype.setItem = function (name, value) {
-      if (name === key) throw new DOMException('full', 'QuotaExceededError');
-      return setItem.call(this, name, value);
-    };
-    window.__makeRoom = () => { Storage.prototype.setItem = setItem; };
-  }, LIST);
+  // Allow durable sending claim to persist, then fail localStorage writes before removal commits.
+  await page.route(SEND_TEXT, async route => {
+    await page.evaluate(key => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (name === key) throw new DOMException('full', 'QuotaExceededError');
+        return setItem.call(this, name, value);
+      };
+      window.__makeRoom = () => { Storage.prototype.setItem = setItem; };
+    }, LIST);
+    await route.continue();
+  });
   await goOnline(page);
   await expect.poll(() => delivered(page, threadID, [texts[0]])).toEqual([1]);
   expect(await savedTexts(page)).toEqual([texts[0]]);
 
+  await page.unroute(SEND_TEXT);
   await page.evaluate(() => window.__makeRoom());
   await goOffline(page);
   await queueText(page, texts[1]);

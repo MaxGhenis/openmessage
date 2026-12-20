@@ -414,19 +414,23 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
 		status := db.OutgoingSendStatusSent
+		idempotencyKey := delivery.IdempotencyKey
+		if delivery.HeuristicEcho && delivery.Kind == sqlite.OutboxKindMedia {
+			idempotencyKey = ""
+		}
 		if message.LegacySendStatus != nil {
 			raw := strings.TrimSpace(*message.LegacySendStatus)
 			if bridge.IsFailedSendStatus(raw) {
 				return db.OutgoingSendStatusFailed, 0, "", "", nil
 			}
 			if bridge.IsSendingSendStatus(raw) {
-				return db.OutgoingSendStatusSending, 0, "", delivery.IdempotencyKey, nil
+				return db.OutgoingSendStatusSending, 0, "", idempotencyKey, nil
 			}
 			if raw != "" {
 				status = raw
 			}
 		}
-		return status, sentAtMS, repairedRemoteID, delivery.IdempotencyKey, nil
+		return status, sentAtMS, repairedRemoteID, idempotencyKey, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
 		return db.OutgoingSendStatusFailed, 0, "", "", nil
 	default:
