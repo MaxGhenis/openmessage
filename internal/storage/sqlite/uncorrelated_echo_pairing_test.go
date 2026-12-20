@@ -1,11 +1,13 @@
 package sqlite
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"testing"
 	"testing/quick"
+	"time"
 )
 
 // TestPairEchoesFindsEveryTrueEchoProperty generates sends at least 2 s
@@ -164,5 +166,55 @@ func TestEchoPairCostRefusesAnotherMediaKind(t *testing.T) {
 	pairs := pairEchoes(intents, echoes)
 	if len(pairs) != 1 || pairs[0].echo.remoteMessageID != "echo" {
 		t.Fatalf("pairs = %+v, want only image->echo", pairs)
+	}
+}
+
+func TestUpsertMessageMonotonicLegacySendStatus(t *testing.T) {
+	ctx := context.Background()
+	store := openIdentityGraphTestStore(t)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('acct', 'google_messages', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms) VALUES ('conv', 'acct', 'remote-conv', 'direct', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := NewMessageRepository(store, func() time.Time { return time.UnixMilli(1000) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	delivered := "OUTGOING_DELIVERED"
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-1",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-1",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "delivered first",
+		LegacySendStatus: &delivered,
+		State:            MessageStateActive,
+		OccurredAtMS:     1000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(delivered): %v", err)
+	}
+	sending := "OUTGOING_SENDING"
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-mono-1",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "remote-mono-1",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "delivered first",
+		LegacySendStatus: &sending,
+		State:            MessageStateActive,
+		OccurredAtMS:     1000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(delayed sending): %v", err)
+	}
+	got, err := msgs.GetMessageByRemote(ctx, "acct", "conv", "remote-mono-1")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(): %v", err)
+	}
+	if got.LegacySendStatus == nil || *got.LegacySendStatus != delivered {
+		t.Fatalf("LegacySendStatus = %v, want %q preserved over delayed sending", got.LegacySendStatus, delivered)
 	}
 }

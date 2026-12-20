@@ -14862,6 +14862,44 @@ test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on l
   await expect(page.locator('#messages-area')).toContainText('Hey! Are you free for dinner tonight?');
 });
 
+test('prunes projected V2 lowercase sending row when reconciled on latest refresh', async ({ page, request }) => {
+  const sendingID = 'derived-v2-sending-row';
+  let phase = 'before_delivery';
+  await page.route('/api/conversations/*/messages*', async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const list = Array.isArray(payload) ? payload : [];
+    const now = Date.now();
+    const extra = phase === 'before_delivery'
+      ? [{
+          MessageID: sendingID,
+          ConversationID: list[0]?.ConversationID || 'conv1',
+          Body: 'v2 sending echo',
+          IsFromMe: true,
+          TimestampMS: now,
+          Status: 'sending',
+          SourcePlatform: 'sms',
+        }]
+      : [{
+          MessageID: 'canon-v2-delivered-row',
+          ConversationID: list[0]?.ConversationID || 'conv1',
+          Body: 'v2 sending echo',
+          IsFromMe: true,
+          TimestampMS: now,
+          Status: 'sent',
+          SourcePlatform: 'sms',
+        }];
+    await route.fulfill({ response, json: [...extra, ...list] });
+  });
+  await page.goto('/');
+  await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${sendingID}"]`)).toHaveCount(1);
+  phase = 'after_delivery';
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now());
+  await expect(page.locator('#messages-area .msg[data-msg-id="canon-v2-delivered-row"]')).toHaveCount(1);
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${sendingID}"]`)).toHaveCount(0);
+});
+
 test('keeps confirmed non-tmp OUTGOING_SENT message when shifted below newest 100', async ({ page, request }) => {
   const sentID = 'canon-r3-outgoing-sent-1';
   let phase = 'initial';

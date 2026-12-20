@@ -229,6 +229,7 @@ test('an in-flight retry survives another tab that finds the message already sen
 
 test('an abandoned sending entry is removed once confirmed', async ({ page, context, request }) => {
   const text = unique('abandoned mid-send');
+  await forceLegacyStatus(page);
   await openThread(page);
   await queueFailedText(page, text);
   const [{ id }] = await saved(page);
@@ -276,6 +277,7 @@ test('an abandoned sending entry is removed once confirmed', async ({ page, cont
 
 test('a confirmed retry is removed after its sending tab closes even without a matching message on the next fetch', async ({ page, context, request }) => {
   const text = unique('confirmed then closed');
+  await forceLegacyStatus(page);
   await openThread(page);
   await queueFailedText(page, text);
   const [{ id }] = await saved(page);
@@ -341,6 +343,7 @@ test('a confirmed retry is removed after its sending tab closes even without a m
 
 test('one confirming fetch removes failed and abandoned retries while keeping a held retry', async ({ page, context, request }) => {
   const texts = [unique('retried in flight'), unique('abandoned retry'), unique('confirmed failed')];
+  await forceLegacyStatus(page);
   const threadID = await openThread(page);
   await queueFailedText(page, texts[0]);
   await queueFailedText(page, texts[1]);
@@ -731,6 +734,7 @@ test('a photo is saved in the browser once storage that would not open recovers'
 
 test('an earlier identical echo or unkeyed echo does not delete a held failed retry', async ({ page, request }) => {
   const text = unique('identical text');
+  await forceLegacyStatus(page);
   const threadID = await openThread(page);
   await queueFailedText(page, text);
   await page.route(SEND_TEXT, route => route.fulfill({ status: 500, json: { error: 'local persistence failed' } }));
@@ -773,6 +777,8 @@ test('an earlier identical echo or unkeyed echo does not delete a held failed re
   await expect(secondBubble).toHaveCount(1);
   await expect(secondBubble.locator('.msg-retry-send')).toBeVisible();
 
+  await page.unroute('/api/status');
+  await openThread(page);
   await secondBubble.locator('.msg-retry-send').click();
   await expect.poll(() => saved(page)).toEqual([]);
   await expect.poll(() => delivered(page, threadID, [text])).toEqual([3]);
@@ -780,6 +786,7 @@ test('an earlier identical echo or unkeyed echo does not delete a held failed re
 
 test('a Google failure report on a keyed media send preserves the failed retry and stored attachment', async ({ page, request }) => {
   const photo = newPhoto();
+  await forceLegacyStatus(page);
   const threadID = await openThread(page);
   await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
     route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
@@ -903,10 +910,12 @@ test('an in-flight attachment retry keeps its stored bytes when another tab sees
   await inFlight;
   await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
 
-  // Age sending_at past 60s; with live Web Locks held, other tab must still keep it.
+  // Age both sending_at and lease_at past 60s; with live Web Locks held, other tab must still keep it.
   await page.evaluate((targetID) => {
     const raw = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
-    const updated = raw.map(item => item && item.id === targetID ? { ...item, sending_at: Date.now() - 120_000 } : item);
+    const updated = raw.map(item => item && item.id === targetID
+      ? { ...item, sending_at: Date.now() - 120_000, lease_at: Date.now() - 120_000 }
+      : item);
     localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
   }, id);
 
@@ -962,6 +971,7 @@ test('a V2 rejected replay rotates the key on Send again, clears even if respons
   await expect(failedBubble.locator('.msg-retry-send')).toHaveText('Retry');
 
   await page.unroute(/\/api\/v1\/outbox\/messages$/);
+  await forceLegacyStatus(page);
   await page.route(new RegExp(`/api/conversations/${encodeURIComponent(threadID)}/messages\\?`), async route => {
     const response = await route.fetch();
     const msgs = await response.json();
@@ -1033,8 +1043,15 @@ test('without Web Locks query, another tab does not prune an active sending atta
   await inFlight;
   await expect.poll(() => savedStatuses(page)).toEqual(['sending']);
 
-  // While held is still active and lease_at is fresh (even without navigator.locks.query),
-  // other tab must not prune the active upload or its attachment bytes.
+  // While held is still active, age sending_at past 60s while keeping lease_at fresh
+  // (simulating heartbeat renewal without navigator.locks.query): other tab must NOT prune it.
+  await page.evaluate((targetID) => {
+    const raw = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+    const updated = raw.map(item => item && item.id === targetID
+      ? { ...item, sending_at: Date.now() - 120_000, lease_at: Date.now() }
+      : item);
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
+  }, id);
   await request.post('/_e2e/messages', {
     data: {
       body: '[Photo]',
@@ -1099,4 +1116,47 @@ test('without Web Locks query, another tab does not prune an active sending atta
   await openThread(other);
   await expect.poll(() => saved(other)).toEqual([]);
   await expect.poll(() => storedFiles(other)).toEqual([]);
+});
+
+test('concurrent Retry and Dismiss without Web Locks preserves the retried attachment', async ({ page, context }) => {
+  const photo = newPhoto();
+  const disableLocks = p => p.addInitScript(() => {
+    Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
+  });
+  await disableLocks(page);
+  await openThread(page);
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, route =>
+    route.fulfill({ status: 500, json: { error: 'media upload failed' } }));
+  await page.locator('#file-input').setInputFiles({ name: 'concurrent-nolock.png', mimeType: 'image/png', buffer: photo });
+  await page.locator('#send-btn').click();
+  const failedBubble = page.locator('#messages-area .msg').filter({ has: page.locator('.msg-retry-send') });
+  await expect(failedBubble).toHaveCount(1);
+  await page.unroute(/\/api\/(send-media|v1\/outbox\/media)$/);
+
+  const other = await context.newPage();
+  await disableLocks(other);
+  await openThread(other);
+  const otherFailedBubble = other.locator('#messages-area .msg').filter({ has: other.locator('.msg-dismiss-send') });
+  await expect(otherFailedBubble).toHaveCount(1);
+
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(/\/api\/(send-media|v1\/outbox\/media)$/, async route => {
+    await held;
+    await route.fulfill({ status: 202, json: { outbox_id: 'ob-concurrent', local_message_id: 'loc-concurrent', state: 'queued', status: 'SUCCESS', success: true } });
+  });
+  const inFlight = page.waitForRequest(/\/api\/(send-media|v1\/outbox\/media)$/);
+  await Promise.all([
+    failedBubble.locator('.msg-retry-send').click(),
+    otherFailedBubble.locator('.msg-dismiss-send').click(),
+  ]);
+  await inFlight;
+  expect(await savedStatuses(page)).toEqual(['sending']);
+  expect(await storedFiles(page)).toEqual([photo.toString('base64')]);
+
+  const answered = page.waitForResponse(/\/api\/(send-media|v1\/outbox\/media)$/);
+  release();
+  expect((await answered).ok()).toBe(true);
+  await expect.poll(() => saved(page)).toEqual([]);
+  await expect.poll(() => storedFiles(page)).toEqual([]);
 });

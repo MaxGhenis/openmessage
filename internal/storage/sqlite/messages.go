@@ -873,7 +873,32 @@ func (r *MessageRepository) upsertMessage(
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
-			legacy_send_status = excluded.legacy_send_status,
+			legacy_send_status = CASE
+				WHEN excluded.legacy_send_status IS NULL THEN messages.legacy_send_status
+				WHEN messages.legacy_send_status IS NOT NULL
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%SENDING%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%PENDING%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%QUEUED%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%YET_TO_SEND%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%RESENDING%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%AWAITING_RETRY%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%VALIDATING%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%SEND_AFTER_PROCESSING%'
+				 AND UPPER(messages.legacy_send_status) NOT LIKE '%NOT_DELIVERED%'
+				 AND (
+					UPPER(excluded.legacy_send_status) LIKE '%SENDING%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%PENDING%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%QUEUED%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%YET_TO_SEND%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%RESENDING%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%AWAITING_RETRY%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%VALIDATING%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%SEND_AFTER_PROCESSING%'
+					OR UPPER(excluded.legacy_send_status) LIKE '%NOT_DELIVERED%'
+				 )
+				THEN messages.legacy_send_status
+				ELSE excluded.legacy_send_status
+			END,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)

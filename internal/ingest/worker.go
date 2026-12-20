@@ -2214,8 +2214,7 @@ func (w *Worker) messageProjection(
 	}
 
 	var legacySendStatus *string
-	if bridge.IsNonEditableSendStatus(event.Status) {
-		status := strings.TrimSpace(event.Status)
+	if status := strings.TrimSpace(event.Status); status != "" {
 		legacySendStatus = &status
 	}
 
