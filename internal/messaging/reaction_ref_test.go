@@ -425,7 +425,9 @@ func TestReactionTargetRefMarksDisplacedPreviousAccountOutgoingNonSelf(t *testin
 	}
 
 	// Resolving a reply to a displaced numeric outgoing message whose
-	// OccurredAtMS drifted must use the authoritative numeric send timestamp.
+	// OccurredAtMS drifted must preserve the transport-neutral SentAt contract
+	// (OccurredAtMS) while marking DisplacedOutgoing=true and preserving
+	// RemoteID so Signal's quote adapter resolves the authoritative numeric timestamp.
 	driftedDisplaced := mustProjectDispatchMessage(t, store, clock, sqlite.Message{
 		MessageID:        "message-displaced-drifted",
 		ConversationID:   "conversation-1",
@@ -453,7 +455,7 @@ func TestReactionTargetRefMarksDisplacedPreviousAccountOutgoingNonSelf(t *testin
 	if err != nil || ref == nil {
 		t.Fatalf("ResolveReplyRef(drifted displaced) = %+v, %v", ref, err)
 	}
-	if ref.Outgoing || ref.AuthorID != "+15559990000" || ref.SentAt.UnixMilli() != 1_700_000_003_000 {
-		t.Fatalf("ResolveReplyRef(drifted displaced) = %+v, want Outgoing=false AuthorID=+15559990000 SentAt=1700000003000", ref)
+	if ref.Outgoing || !ref.DisplacedOutgoing || ref.RemoteID != "1700000003000" || ref.AuthorID != "+15559990000" || ref.SentAt.UnixMilli() != 1_700_000_004_500 {
+		t.Fatalf("ResolveReplyRef(drifted displaced) = %+v, want Outgoing=false DisplacedOutgoing=true RemoteID=1700000003000 AuthorID=+15559990000 SentAt=1700000004500", ref)
 	}
 }
