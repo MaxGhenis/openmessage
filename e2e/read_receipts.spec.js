@@ -1972,12 +1972,13 @@ test('preserves pending pause across server restarts, reconciles stale 200s, han
       if (route.request().method() === 'POST') {
         const body = route.request().postDataJSON();
         if (body?.read_receipts?.global_default === false) {
+          const mutId = body?.read_receipts?.mutation_id || '';
           await route.fulfill({
             status: 500,
             contentType: 'application/json',
             body: JSON.stringify({
               error: 'persist failed',
-              read_receipts: { global_default: false, revision: pFailRev, instance_id: pSnap.instance_id, temporary_pause: true },
+              read_receipts: { global_default: false, revision: pFailRev, instance_id: pSnap.instance_id, temporary_pause: true, last_mutation_id: mutId },
             }),
           });
           return;
@@ -2020,6 +2021,11 @@ test('preserves pending pause across server restarts, reconciles stale 200s, han
       });
     });
     await pageP.locator('#read-receipts-btn').click(); // Failed Pause
+    await expect.poll(async () => pageP.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      failedPauseInTab: true,
+      pendingPauseSeq: 0,
+      revision: pFailRev,
+    });
     await expect(pageP.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
     await pageP.locator('#read-receipts-btn').click(); // Explicit Enable
     await pEnableStartedPromise;
@@ -2051,48 +2057,285 @@ test('preserves pending pause across server restarts, reconciles stale 200s, han
     await pageP.close();
   }
 
-  // (q) Transport/network failure on Pause across SSE reconnect finalizes pending pause, shows warning, and recovers on later cross-tab Off -> On.
-  const pageQ = await context.newPage();
-  await pageQ.goto('/');
-  await setLocalReadReceipts(pageQ, true);
-  await openConversation(pageQ, 'Lisa Rodriguez');
-  let releaseQFail;
-  const qFailGate = new Promise((r) => { releaseQFail = r; });
-  let qPauseStarted;
-  const qPauseStartedPromise = new Promise((r) => { qPauseStarted = r; });
-  await pageQ.route('**/api/settings', async (route) => {
+  // (q) Transport/network failure on Pause across SSE reconnect to a restarted server (rev 3 On) in both status-first and fail-first orderings must not leak receipts, and recovers on later Off -> On.
+  for (const variant of [
+    { name: 'status-first', inst: 'restart-q-status-first', statusFirst: true },
+    { name: 'fail-first', inst: 'restart-q-fail-first', statusFirst: false },
+  ]) {
+    const pageQ = await context.newPage();
+    const capturedQ = await captureReadReceiptRequests(pageQ);
+    await pageQ.goto('/');
+    await setLocalReadReceipts(pageQ, true);
+    await openConversation(pageQ, 'Lisa Rodriguez');
+    let releaseQFail;
+    const qFailGate = new Promise((r) => { releaseQFail = r; });
+    let qPauseStarted;
+    const qPauseStartedPromise = new Promise((r) => { qPauseStarted = r; });
+    await pageQ.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        qPauseStarted();
+        await qFailGate;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+    let qArmStatus = false;
+    await pageQ.route('**/api/status', async (route) => {
+      if (!qArmStatus) {
+        await route.continue();
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          connected: true,
+          read_receipts: { global_default: true, revision: 3, instance_id: variant.inst },
+        }),
+      });
+    });
+    const qNow = Date.now() + 84000 + (variant.statusFirst ? 0 : 500);
+    await pageQ.locator('#read-receipts-btn').click();
+    await qPauseStartedPromise;
+    const qMsg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Snapshotless network fail ${variant.name} ${qNow}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: qNow,
+    });
+    await expect(pageQ.locator('#messages-area')).toContainText(`Snapshotless network fail ${variant.name} ${qNow}`);
+
+    if (variant.statusFirst) {
+      qArmStatus = true;
+      const qReconnectStatus = pageQ.waitForResponse((res) => res.url().includes('/api/status') && res.status() === 200);
+      await pageQ.evaluate(() => {
+        window.__openMessageTestHooks.reconnectEventStream();
+      });
+      await qReconnectStatus;
+      releaseQFail();
+    } else {
+      releaseQFail();
+      await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+        pendingPauseSeq: 0,
+        pausedInTab: true,
+        failedPauseInTab: true,
+      });
+      qArmStatus = true;
+      const qReconnectStatus = pageQ.waitForResponse((res) => res.url().includes('/api/status') && res.status() === 200);
+      await pageQ.evaluate(() => {
+        window.__openMessageTestHooks.reconnectEventStream();
+      });
+      await qReconnectStatus;
+    }
+
+    await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: variant.inst,
+      revision: 3,
+      pendingPauseSeq: 0,
+      pausedInTab: true,
+      failedPauseInTab: true,
+    });
+    await pageQ.waitForTimeout(160);
+    expect(askedMessageIDs(capturedQ)).not.toContain(qMsg.v2_message_id);
+    await expect(pageQ.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+    await expect(pageQ.locator('#thread-feedback')).toContainText('Unable to save read-receipt pause; read receipts paused in this tab.');
+
+    // Later server decision on the new instance (rev 4 Off -> rev 5 On) clears failed local pause.
+    await pageQ.unroute('**/api/status');
+    await pageQ.unroute('**/api/settings');
+    await pageQ.evaluate((inst) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        connected: true,
+        read_receipts: { global_default: false, revision: 4, instance_id: inst },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        connected: true,
+        read_receipts: { global_default: true, revision: 5, instance_id: inst },
+      });
+    }, variant.inst);
+    await expect(pageQ.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      pausedInTab: false,
+      failedPauseInTab: false,
+    });
+    await pageQ.close();
+  }
+
+  // (r) Delayed SQLite 500 from a retired instance does not override a newer Enable on the replacement instance.
+  const pageR = await context.newPage();
+  await pageR.goto('/');
+  await setLocalReadReceipts(pageR, true);
+  const rSnap = (await (await request.get('/api/settings')).json()).read_receipts;
+  const rFailRev = Number(rSnap.revision || 1) + 1;
+  let releaseR500;
+  const r500Gate = new Promise((r) => { releaseR500 = r; });
+  let rPauseStarted;
+  const rPauseStartedPromise = new Promise((r) => { rPauseStarted = r; });
+  let rMutId = '';
+  await pageR.route('**/api/settings', async (route) => {
     if (route.request().method() === 'POST') {
-      qPauseStarted();
-      await qFailGate;
-      await route.abort('failed');
+      const body = route.request().postDataJSON();
+      rMutId = body?.read_receipts?.mutation_id || '';
+      rPauseStarted();
+      await r500Gate;
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'persist failed',
+          read_receipts: { global_default: false, revision: rFailRev, instance_id: rSnap.instance_id, temporary_pause: true, last_mutation_id: rMutId },
+        }),
+      });
       return;
     }
     await route.continue();
   });
-  await pageQ.locator('#read-receipts-btn').click();
-  await qPauseStartedPromise;
-  const qReconnectStatus = pageQ.waitForResponse((res) => res.url().includes('/api/status') && res.status() === 200);
-  await pageQ.evaluate(() => {
-    window.__openMessageTestHooks.reconnectEventStream();
-  });
-  await qReconnectStatus;
-  releaseQFail();
-  await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
-    pendingPauseSeq: 0,
-    pausedInTab: true,
-    failedPauseInTab: true,
-  });
-  await expect(pageQ.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-  await expect(pageQ.locator('#thread-feedback')).toContainText('Unable to save read-receipt pause; read receipts paused in this tab.');
-  await pageQ.unroute('**/api/settings');
-  await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
-  await request.post('/api/settings', { data: { read_receipts: { global_default: true } } });
-  await expect(pageQ.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+  await pageR.locator('#read-receipts-btn').click();
+  await rPauseStartedPromise;
+  await pageR.evaluate(({ instA, failRev, mutId }) => {
+    window.__openMessageTestHooks.applyAppStatus({
+      connected: true,
+      read_receipts: { global_default: false, revision: failRev, instance_id: instA, temporary_pause: true, last_mutation_id: mutId },
+    });
+    window.__openMessageTestHooks.applyAppStatus({
+      connected: true,
+      read_receipts: { global_default: true, revision: 1, instance_id: 'replacement-inst-r' },
+    });
+    window.__openMessageTestHooks.applyAppStatus({
+      connected: true,
+      read_receipts: { global_default: false, revision: 2, instance_id: 'replacement-inst-r' },
+    });
+    window.__openMessageTestHooks.applyAppStatus({
+      connected: true,
+      read_receipts: { global_default: true, revision: 3, instance_id: 'replacement-inst-r' },
+    });
+  }, { instA: rSnap.instance_id, failRev: rFailRev, mutId: rMutId });
+  await expect(pageR.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  releaseR500();
+  await pageR.waitForTimeout(120);
+  await expect(pageR.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(async () => pageR.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    instanceId: 'replacement-inst-r',
     pausedInTab: false,
     failedPauseInTab: false,
   });
-  await pageQ.close();
+  await pageR.unroute('**/api/settings');
+  await pageR.close();
+
+  // (s) Rejected Pause (409 rev 4 On) cannot override a subsequent queued Enable that was already satisfied by rev 4 On.
+  const pageS = await context.newPage();
+  await pageS.goto('/');
+  await setLocalReadReceipts(pageS, true);
+  const sSnap = (await (await request.get('/api/settings')).json()).read_receipts;
+  const sRev = Number(sSnap.revision || 1);
+  let releaseS409;
+  const s409Gate = new Promise((r) => { releaseS409 = r; });
+  let sPauseStarted;
+  const sPauseStartedPromise = new Promise((r) => { sPauseStarted = r; });
+  await pageS.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      sPauseStarted();
+      await s409Gate;
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'conflict',
+          read_receipts: { global_default: true, revision: sRev + 2, instance_id: sSnap.instance_id },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await pageS.locator('#read-receipts-btn').click(); // Pause
+  await sPauseStartedPromise;
+  await pageS.locator('#read-receipts-btn').click(); // Queued Enable
+  await pageS.evaluate(({ inst, baseRev }) => {
+    window.__openMessageTestHooks.applyAppStatus({
+      connected: true,
+      read_receipts: { global_default: false, revision: baseRev + 1, instance_id: inst },
+    });
+    window.__openMessageTestHooks.applyAppStatus({
+      connected: true,
+      read_receipts: { global_default: true, revision: baseRev + 2, instance_id: inst },
+    });
+  }, { inst: sSnap.instance_id, baseRev: sRev });
+  await expect(pageS.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  releaseS409();
+  await pageS.waitForTimeout(120);
+  await expect(pageS.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(async () => pageS.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    pausedInTab: false,
+    failedPauseInTab: false,
+  });
+  await pageS.unroute('**/api/settings');
+  await pageS.close();
+
+  // (t) Failed Pause keeps an accessible temporary-pause indicator after feedback timeout and offers keyboard-accessible Retry Pause.
+  const pageT = await context.newPage();
+  await pageT.goto('/');
+  await setLocalReadReceipts(pageT, true);
+  const tSnap = (await (await request.get('/api/settings')).json()).read_receipts;
+  const tFailRev = Number(tSnap.revision || 1) + 1;
+  let tFailOnce = true;
+  const tPostedTargets = [];
+  await pageT.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      tPostedTargets.push(body?.read_receipts?.global_default);
+      if (tFailOnce) {
+        tFailOnce = false;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'persist failed',
+            read_receipts: {
+              global_default: false,
+              revision: tFailRev,
+              instance_id: tSnap.instance_id,
+              temporary_pause: true,
+              last_mutation_id: body?.read_receipts?.mutation_id || '',
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          read_receipts: {
+            global_default: false,
+            revision: tFailRev + 1,
+            instance_id: tSnap.instance_id,
+            last_mutation_id: body?.read_receipts?.mutation_id || '',
+          },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await pageT.locator('#read-receipts-btn').click();
+  await expect(pageT.locator('#read-receipts-btn')).toHaveAttribute('data-pause-state', 'temporary');
+  await expect(pageT.locator('#read-receipts-btn')).toHaveAttribute('aria-label', /save failed.*Retry Pause/i);
+  await expect(pageT.locator('#read-receipts-retry-btn')).toBeVisible();
+  // Wait past the 6s transient feedback timeout; persistent indicator and Retry Pause remain.
+  await expect(pageT.locator('#thread-feedback')).not.toHaveClass(/active/, { timeout: 8000 });
+  await expect(pageT.locator('#read-receipts-btn')).toHaveAttribute('data-pause-state', 'temporary');
+  await expect(pageT.locator('#read-receipts-retry-btn')).toBeVisible();
+  await pageT.locator('#read-receipts-retry-btn').focus();
+  await pageT.keyboard.press('Enter');
+  await expect(pageT.locator('#read-receipts-btn')).toHaveAttribute('data-pause-state', 'global');
+  await expect(pageT.locator('#read-receipts-retry-bar')).toBeHidden();
+  expect(tPostedTargets).toEqual([false, false]);
+  await pageT.unroute('**/api/settings');
+  await pageT.close();
 });
 
 test('keeps all five 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {

@@ -5618,6 +5618,46 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+.read-receipts-retry-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 16px 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(220, 80, 60, 0.08);
+  border: 1px solid rgba(220, 80, 60, 0.16);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--bad-text);
+}
+
+.read-receipts-retry-bar.active {
+  display: flex;
+}
+
+.read-receipts-retry-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(220, 80, 60, 0.35);
+  background: var(--bg-elevated);
+  color: var(--bad-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.read-receipts-retry-btn:hover {
+  background: rgba(220, 80, 60, 0.14);
+}
+
+.read-receipts-retry-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .draft-banner {
   position: relative;
   margin: 0 24px 10px;
@@ -6846,6 +6886,10 @@ html[data-theme="light"] .theme-icon-moon {
         </div>
         </div>
     </div>
+    <div class="read-receipts-retry-bar" id="read-receipts-retry-bar" role="status" aria-live="polite" hidden>
+      <span>Read receipts paused locally (save failed).</span>
+      <button class="read-receipts-retry-btn" id="read-receipts-retry-btn" type="button">Retry Pause</button>
+    </div>
     <div class="sidebar-feedback" id="sidebar-feedback" role="status" aria-live="polite"></div>
     <div class="search-box">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -7364,10 +7408,13 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptMutationSeq = 0;
   let readReceiptsPausedInTab = false;
   let readReceiptsFailedPauseInTab = false;
+  let readReceiptTemporaryPause = false;
   let readReceiptToggleInFlight = false;
   let readReceiptInFlightConfirmedByServer = false;
   let readReceiptToggleEpoch = 0;
   let readReceiptUserIntentSeq = 0;
+  let readReceiptExplicitIntentSeq = 0;
+  let readReceiptLatestExplicitTarget = null;
   let readReceiptPendingPauseSeq = 0;
   let readReceiptInFlightTarget = null;
   let readReceiptInFlightOriginInst = '';
@@ -7548,6 +7595,8 @@ html[data-theme="light"] .theme-icon-moon {
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
   const $readReceiptsBtn = document.getElementById('read-receipts-btn');
+  const $readReceiptsRetryBar = document.getElementById('read-receipts-retry-bar');
+  const $readReceiptsRetryBtn = document.getElementById('read-receipts-retry-btn');
   const $editIndicator = document.getElementById('edit-indicator');
   const $editPreviewText = document.getElementById('edit-preview-text');
   const $editClose = document.getElementById('edit-close');
@@ -11261,7 +11310,7 @@ html[data-theme="light"] .theme-icon-moon {
         readReceiptsFailedPauseInTab = false;
       }
     } else if (instanceChanged || allowLegacyRestart) {
-      if (rev > 1) {
+      if (!readReceiptsFailedPauseInTab && rev > 1) {
         readReceiptsPausedInTab = false;
         readReceiptsFailedPauseInTab = false;
       }
@@ -11269,6 +11318,7 @@ html[data-theme="light"] .theme-icon-moon {
       readReceiptsPausedInTab = false;
       readReceiptsFailedPauseInTab = false;
     }
+    readReceiptTemporaryPause = isTemporaryPause;
 
     const clearedLocalPause = (wasPausedInTab && !readReceiptsPausedInTab)
       || (wasFailedPauseInTab && !readReceiptsFailedPauseInTab);
@@ -11287,7 +11337,7 @@ html[data-theme="light"] .theme-icon-moon {
       pauseReadReceiptsInTab();
     }
     if (dispatchQueuedAfterRelease !== null) {
-      void toggleReadReceiptsWithTarget(dispatchQueuedAfterRelease);
+      void toggleReadReceiptsWithTarget(dispatchQueuedAfterRelease, { isQueuedDispatch: true });
     }
     return true;
   }
@@ -11296,21 +11346,37 @@ html[data-theme="light"] .theme-icon-moon {
     if (!$readReceiptsBtn) return;
     $readReceiptsBtn.disabled = !readReceiptSettingsLoaded;
     if (!readReceiptSettingsLoaded) {
-      $readReceiptsBtn.classList.remove('active');
+      $readReceiptsBtn.classList.remove('active', 'blocked');
+      delete $readReceiptsBtn.dataset.pauseState;
       $readReceiptsBtn.setAttribute('aria-pressed', 'false');
       const loadingLabel = 'Loading read-receipt setting…';
       $readReceiptsBtn.title = loadingLabel;
       $readReceiptsBtn.setAttribute('aria-label', loadingLabel);
+      if ($readReceiptsRetryBar) {
+        $readReceiptsRetryBar.hidden = true;
+        $readReceiptsRetryBar.classList.remove('active');
+      }
       return;
     }
     const enabled = readReadReceiptsPreference();
+    const failedOrTemporaryPause = !enabled && (readReceiptsFailedPauseInTab || readReceiptTemporaryPause);
     $readReceiptsBtn.classList.toggle('active', enabled);
+    $readReceiptsBtn.classList.toggle('blocked', failedOrTemporaryPause);
     $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    $readReceiptsBtn.dataset.pauseState = enabled
+      ? 'enabled'
+      : (failedOrTemporaryPause ? 'temporary' : 'global');
     const label = enabled
       ? 'Send read receipts (enabled — click to pause)'
-      : 'Send read receipts (paused — click to enable)';
+      : (failedOrTemporaryPause
+        ? 'Send read receipts (paused in this tab; save failed — click to enable, or use Retry Pause)'
+        : 'Send read receipts (paused — click to enable)');
     $readReceiptsBtn.title = label;
     $readReceiptsBtn.setAttribute('aria-label', label);
+    if ($readReceiptsRetryBar) {
+      $readReceiptsRetryBar.hidden = !failedOrTemporaryPause;
+      $readReceiptsRetryBar.classList.toggle('active', failedOrTemporaryPause);
+    }
   }
 
   function rememberSentReadReceiptKey(key) {
@@ -11360,8 +11426,10 @@ html[data-theme="light"] .theme-icon-moon {
     const opRev = readReceiptSettingsRevision;
     const opAppliedSeq = readReceiptSettingsAppliedSeq;
     const opUserIntentSeq = readReceiptUserIntentSeq;
+    const opExplicitIntentSeq = readReceiptExplicitIntentSeq;
     const opStreamOpenSeq = readReceiptStreamOpenSeq;
-    const hasNewerUserIntent = () => opUserIntentSeq !== readReceiptUserIntentSeq;
+    const hasNewerUserIntent = () => opUserIntentSeq !== readReceiptUserIntentSeq
+      || (opExplicitIntentSeq !== readReceiptExplicitIntentSeq && queuedReadReceiptIntent === null);
     const opMutationId = `${readReceiptClientId}:${++readReceiptMutationSeq}`;
     readReceiptInFlightOriginInst = opInst;
     readReceiptInFlightOriginRev = opRev;
@@ -11449,6 +11517,10 @@ html[data-theme="light"] .theme-icon-moon {
       if (!nextEnabled && readReceiptPendingPauseSeq === opUserIntentSeq) {
         readReceiptPendingPauseSeq = 0;
       }
+      if (discardRespSnap) {
+        reconcileStalePauseResponse();
+        return;
+      }
       const sameInstance = !opInst || !readReceiptSettingsInstanceId || readReceiptSettingsInstanceId === opInst;
       const respMatchesCurrentInst = !respInst || !readReceiptSettingsInstanceId || respInst === readReceiptSettingsInstanceId;
       const respRev = respSnap ? Number(respSnap.revision || 0) : 0;
@@ -11464,10 +11536,13 @@ html[data-theme="light"] .theme-icon-moon {
         reconcileStalePauseResponse();
         return;
       }
+      const supersededByExplicitEnable = !nextEnabled
+        && readReceiptExplicitIntentSeq > opExplicitIntentSeq
+        && readReceiptLatestExplicitTarget === true;
       if (err && err.status === 409 && respSnap) {
         const isTemporaryPause = respSnap.temporary_pause === true;
         const clearOnExplicitEnable = nextEnabled === true && respSnap.global_default === true;
-        const preserveLocalPause = !nextEnabled && (respSnap.global_default === true || isTemporaryPause);
+        const preserveLocalPause = !nextEnabled && !supersededByExplicitEnable && (respSnap.global_default === true || isTemporaryPause);
         const applied = applyReadReceiptSettings(respSnap, {
           fromMutation: clearOnExplicitEnable,
           preserveLocalPause,
@@ -11485,7 +11560,7 @@ html[data-theme="light"] .theme-icon-moon {
           }
         }
       } else if (!nextEnabled && respSnap && respSnap.global_default === false && respSnap.temporary_pause === true) {
-        applyReadReceiptSettings(respSnap, { preserveLocalPause: true });
+        applyReadReceiptSettings(respSnap, { preserveLocalPause: !supersededByExplicitEnable });
       }
 
       const isConflict = Boolean(err && err.status === 409);
@@ -11496,7 +11571,7 @@ html[data-theme="light"] .theme-icon-moon {
         && readReceiptSettingsRevision > opRev;
 
       if (!nextEnabled) {
-        if (queuedReadReceiptIntent === null && !newerServerEnable) {
+        if (!supersededByExplicitEnable && queuedReadReceiptIntent === null && !newerServerEnable) {
           readReceiptsPausedInTab = true;
           readReceiptsFailedPauseInTab = true;
           pauseReadReceiptsInTab();
@@ -11550,7 +11625,16 @@ html[data-theme="light"] .theme-icon-moon {
     return toggleReadReceiptsWithTarget(!readReadReceiptsPreference());
   }
 
-  async function toggleReadReceiptsWithTarget(desired) {
+  function retryReadReceiptPause() {
+    if (!readReceiptSettingsLoaded) return;
+    return toggleReadReceiptsWithTarget(false);
+  }
+
+  async function toggleReadReceiptsWithTarget(desired, { isQueuedDispatch = false } = {}) {
+    if (!isQueuedDispatch) {
+      readReceiptExplicitIntentSeq += 1;
+      readReceiptLatestExplicitTarget = desired;
+    }
     if (readReceiptToggleInFlight && !readReceiptInFlightConfirmedByServer) {
       if (queuedReadReceiptIntent === null
         && desired === readReceiptInFlightTarget
@@ -23405,6 +23489,7 @@ html[data-theme="light"] .theme-icon-moon {
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
   if ($readReceiptsBtn) $readReceiptsBtn.addEventListener('click', toggleReadReceipts);
+  if ($readReceiptsRetryBtn) $readReceiptsRetryBtn.addEventListener('click', retryReadReceiptPause);
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));
@@ -23551,6 +23636,7 @@ html[data-theme="light"] .theme-icon-moon {
           instanceId: readReceiptSettingsInstanceId,
           pausedInTab: readReceiptsPausedInTab,
           failedPauseInTab: readReceiptsFailedPauseInTab,
+          temporaryPause: readReceiptTemporaryPause,
           pendingPauseSeq: readReceiptPendingPauseSeq,
         };
       },

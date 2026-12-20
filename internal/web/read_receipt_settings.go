@@ -44,6 +44,7 @@ type ReadReceiptMutationOptions struct {
 // dedicated sidecar SQLite database with fail-closed opt-out and context
 // cancellation for in-flight dispatches.
 type ReadReceiptSettingsStore struct {
+	writeMu            sync.Mutex
 	mu                 sync.Mutex
 	db                 *sql.DB
 	instanceID         string
@@ -182,35 +183,55 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefaultWithOptions(enabled bool, opt
 	if s == nil {
 		return ReadReceiptSettingsSnapshot{}, errors.New("read receipt settings store unavailable")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
+	s.mu.Lock()
 	if opts.ExpectedInstanceID != "" && opts.ExpectedInstanceID != s.instanceID {
-		return s.snapshotLocked(), ErrGlobalDefaultMismatch
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		return snap, ErrGlobalDefaultMismatch
 	}
 	if opts.ExpectedRevision != nil && *opts.ExpectedRevision != s.revision {
-		return s.snapshotLocked(), ErrGlobalDefaultMismatch
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		return snap, ErrGlobalDefaultMismatch
 	}
 	current := s.globalEnabledLocked()
 	if opts.ExpectedGlobalDefault != nil && *opts.ExpectedGlobalDefault != current {
-		return s.snapshotLocked(), ErrGlobalDefaultMismatch
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		return snap, ErrGlobalDefaultMismatch
 	}
+	if !enabled {
+		// Latch in-memory opt-out and cancel active sends before SQLite
+		// persistence so busy-timeout contention cannot let in-flight receipts
+		// proceed.
+		s.pausedUntilPersist = true
+		s.cancelActiveLocked()
+	}
+	closed := s.closed
+	db := s.db
+	s.mu.Unlock()
 
 	var err error
-	if s.closed || s.db == nil {
+	if closed || db == nil {
 		err = errors.New("read receipt settings store is closed")
 	} else {
 		enabledVal := 0
 		if enabled {
 			enabledVal = 1
 		}
-		_, err = s.db.Exec(
+		_, err = db.Exec(
 			`INSERT INTO read_receipt_global (id, enabled, updated_at) VALUES (1, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
 			enabledVal,
 			time.Now().UnixMilli(),
 		)
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err != nil {
 		if !enabled {
 			s.pausedUntilPersist = true

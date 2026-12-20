@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,6 +162,77 @@ func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
 	}
 	if !snap.GlobalDefault || snap.TemporaryPause || !store.GlobalEnabled() {
 		t.Fatalf("expected recovery after successful write: snap=%+v enabled=%v", snap, store.GlobalEnabled())
+	}
+}
+
+func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if _, err := store.SetGlobalDefault(true, nil); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	sendCtx, stopSend := store.ContextForSend(context.Background())
+	defer stopSend()
+
+	// Hold an external SQLite writer lock so store persistence blocks on busy_timeout.
+	dbPath := filepath.Join(dataDir, readReceiptSettingsFilename)
+	locker, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open locker db: %v", err)
+	}
+	defer func() { _ = locker.Close() }()
+	tx, err := locker.Begin()
+	if err != nil {
+		t.Fatalf("begin locker tx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO read_receipt_global (id, enabled, updated_at) VALUES (1, 1, 0)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("acquire writer lock: %v", err)
+	}
+
+	type result struct {
+		snap ReadReceiptSettingsSnapshot
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		snap, err := store.SetGlobalDefault(false, boolPtr(true))
+		done <- result{snap: snap, err: err}
+	}()
+
+	select {
+	case <-sendCtx.Done():
+	case <-time.After(500 * time.Millisecond):
+		_ = tx.Rollback()
+		t.Fatal("active send context was not canceled before SQLite writer lock release")
+	}
+
+	if store.GlobalEnabled() {
+		_ = tx.Rollback()
+		t.Fatal("expected GlobalEnabled() == false while persistence waits on writer lock")
+	}
+	if blockedCtx, cancelBlocked := store.ContextForSend(context.Background()); blockedCtx.Err() == nil {
+		cancelBlocked()
+		_ = tx.Rollback()
+		t.Fatal("expected new ContextForSend() to be canceled while pause is latched")
+	} else {
+		cancelBlocked()
+	}
+
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback locker tx: %v", err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("SetGlobalDefault(false) after lock release: %v", res.err)
+	}
+	if res.snap.GlobalDefault || res.snap.TemporaryPause {
+		t.Fatalf("unexpected snapshot after lock release: %+v", res.snap)
 	}
 }
 
