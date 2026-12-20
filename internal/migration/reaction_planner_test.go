@@ -72,28 +72,45 @@ func TestPlanLegacyReactionMalformedAndUnmappableBranches(t *testing.T) {
 
 func TestPlanLegacyReactionsMatchesMixedCaseSignalSelfACI(t *testing.T) {
 	signal := platformAccounts["signal"]
-	state := reactionPlannerState(map[string]accountSpec{"signal": signal})
-	state.signalVerifiedAliases = map[string][]string{
-		"11111111-2222-3333-4444-555555555555": {"+15551112222"},
-		"+15551112222":                         {"11111111-2222-3333-4444-555555555555"},
-	}
-	dataset := legacyDataset{messages: []legacyMessage{
-		{ID: "own-aci", ConversationID: "signal", Platform: "signal", SenderNumber: "11111111-2222-3333-4444-555555555555", IsFromMe: true, TimestampMS: 100},
-		{ID: "rx-upper-aci", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"🔥","count":1,"actors":["11111111-2222-3333-4444-555555555555"]}]`, TimestampMS: 200},
-		{ID: "rx-mixed-aci", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"👍","count":1,"actors":["11111111-2222-3333-4444-555555555555"]}]`, TimestampMS: 250},
-		{ID: "rx-upper-hex", ConversationID: "signal", Platform: "signal", SenderNumber: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", IsFromMe: true, TimestampMS: 280},
-		{ID: "rx-upper-actor", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"🎉","count":1,"actors":["AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"]}]`, TimestampMS: 300},
-	}}
-	report := &Report{}
-	planLegacyReactions(dataset, state, nil, report)
-	if len(state.reactions) != 3 {
-		t.Fatalf("rows = %d, want 3", len(state.reactions))
-	}
-	for i, r := range state.reactions {
-		if !r.Row.ReactorIsSelf || r.Row.ReactorKey != "self" {
-			t.Errorf("row %d = %+v, want self reaction", i, r.Row)
+
+	t.Run("verified alias mixed case", func(t *testing.T) {
+		state := reactionPlannerState(map[string]accountSpec{"signal": signal})
+		state.signalVerifiedAliases = map[string][]string{
+			"11111111-2222-3333-4444-555555555555": {"+15551112222"},
+			"+15551112222":                         {"11111111-2222-3333-4444-555555555555"},
 		}
-	}
+		dataset := legacyDataset{messages: []legacyMessage{
+			{ID: "own-aci", ConversationID: "signal", Platform: "signal", SenderNumber: "11111111-2222-3333-4444-555555555555", IsFromMe: true, TimestampMS: 100},
+			{ID: "rx-lower-aci", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"🔥","count":1,"actors":["11111111-2222-3333-4444-555555555555"]}]`, TimestampMS: 200},
+			{ID: "rx-alias-phone", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"👍","count":1,"actors":["+15551112222"]}]`, TimestampMS: 250},
+		}}
+		report := &Report{}
+		planLegacyReactions(dataset, state, nil, report)
+		if len(state.reactions) != 2 {
+			t.Fatalf("rows = %d, want 2", len(state.reactions))
+		}
+		for i, r := range state.reactions {
+			if !r.Row.ReactorIsSelf || r.Row.ReactorKey != "self" {
+				t.Errorf("row %d = %+v, want self reaction", i, r.Row)
+			}
+		}
+	})
+
+	t.Run("uppercase hex actor matches lowercase self ACI", func(t *testing.T) {
+		state := reactionPlannerState(map[string]accountSpec{"signal": signal})
+		dataset := legacyDataset{messages: []legacyMessage{
+			{ID: "own-hex", ConversationID: "signal", Platform: "signal", SenderNumber: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", IsFromMe: true, TimestampMS: 280},
+			{ID: "rx-upper-actor", ConversationID: "signal", Platform: "signal", Reactions: `[{"emoji":"🎉","count":1,"actors":["AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"]}]`, TimestampMS: 300},
+		}}
+		report := &Report{}
+		planLegacyReactions(dataset, state, nil, report)
+		if len(state.reactions) != 1 {
+			t.Fatalf("rows = %d, want 1", len(state.reactions))
+		}
+		if !state.reactions[0].Row.ReactorIsSelf || state.reactions[0].Row.ReactorKey != "self" {
+			t.Errorf("row 0 = %+v, want self reaction", state.reactions[0].Row)
+		}
+	})
 }
 
 func reactionPlannerState(conversations map[string]accountSpec) *transformState {

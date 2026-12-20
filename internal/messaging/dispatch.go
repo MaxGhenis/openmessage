@@ -920,6 +920,20 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		Action:       bridge.ReactionAction(reaction.Action),
 		RequestID:    item.TransportRequestID,
 	}
+	var reactionActorIdentityID string
+	if dispatchLease.Platform == bridge.PlatformSignal {
+		if selfIdents, selfErr := s.store.ListSelfIdentities(item.AccountID); selfErr == nil && len(selfIdents) > 0 {
+			chosen := selfIdents[0]
+			for _, ident := range selfIdents[1:] {
+				if ident.Kind == sqlite.IdentityKind("e164") && chosen.Kind != sqlite.IdentityKind("e164") {
+					chosen = ident
+				} else if ident.Kind == chosen.Kind && ident.IdentityID < chosen.IdentityID {
+					chosen = ident
+				}
+			}
+			reactionActorIdentityID = strings.TrimSpace(chosen.IdentityID)
+		}
+	}
 	closeLease = false
 	result, sendErr := callTransport(s, ctx, item, reactionOperation, s.transportTimeout,
 		func(callCtx context.Context) (bridge.SendResult, error) {
@@ -943,10 +957,11 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		occurredAt = s.clock.Now()
 	}
 	if _, err := s.outbox.ConfirmReaction(mutationCtx, sqlite.ReactionConfirmation{
-		OutboxID:       item.OutboxID,
-		LeaseToken:     *item.LeaseToken,
-		ResultRemoteID: result.RemoteMessageID,
-		OccurredAt:     occurredAt,
+		OutboxID:        item.OutboxID,
+		LeaseToken:      *item.LeaseToken,
+		ResultRemoteID:  result.RemoteMessageID,
+		OccurredAt:      occurredAt,
+		ActorIdentityID: reactionActorIdentityID,
 	}); err != nil {
 		// The row stays leased and called, so lease recovery settles it as
 		// uncertain: the reaction went out, and nothing here may send it again.

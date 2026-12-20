@@ -128,7 +128,7 @@ func (r *MessageRepository) AppendInbox(
 			var legacyPayload []byte
 			lErr := r.store.db.QueryRowContext(
 				ctx,
-				`SELECT inbox_id, payload FROM inbox WHERE account_id = ? AND dedupe_key = ?`,
+				`SELECT inbox_id, payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
 				record.AccountID,
 				legacyKey,
 			).Scan(&legacyInboxID, &legacyPayload)
@@ -246,6 +246,23 @@ func storedSignalPayloadMatchesACI(payload []byte, targetACI string) bool {
 		}
 	}
 	return storedACI != "" && strings.EqualFold(storedACI, strings.TrimSpace(targetACI))
+}
+
+// GetInboxRecord returns the durable inbox record for inboxID, or ErrNotFound.
+func (r *MessageRepository) GetInboxRecord(ctx context.Context, inboxID string) (InboxRecord, error) {
+	row := r.store.db.QueryRowContext(ctx, `
+		SELECT `+inboxColumns+`
+		FROM inbox
+		WHERE inbox_id = ?
+	`, inboxID)
+	rec, err := scanInboxRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return InboxRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return InboxRecord{}, fmt.Errorf("get inbox record %q: %w", inboxID, err)
+	}
+	return rec, nil
 }
 
 // Unprocessed returns durable frames in receipt order. Multiple workers may

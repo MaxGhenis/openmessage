@@ -2991,6 +2991,13 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
 	}
 	name := firstNonEmpty(strings.TrimSpace(env.SourceName), source)
+	explicitACI := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(env.SourceServiceID),
+		strings.TrimSpace(env.SourceUUID),
+	))
+	if strings.HasPrefix(explicitACI, "+") {
+		explicitACI = ""
+	}
 	sourceID := signalIncomingSourceID(conversationID, source, timestamp, body)
 	messageID := "signal:" + sourceID
 	existingMsg, _ := b.store.GetMessageByID(messageID)
@@ -2999,6 +3006,17 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		// UpsertSignalMessage will relocate; never inherit its attachment or
 		// suppress unread count / incoming callbacks for the genuine message.
 		existingMsg = nil
+	}
+	if existingMsg == nil && explicitACI != "" && timestamp > 0 {
+		// If this message originally arrived when its phone was unambiguous
+		// (stored under the phone hash) and is replayed after another ACI
+		// made the phone ambiguous, reuse the original stored message ID so
+		// replays update in place instead of creating a duplicate row.
+		if byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, explicitACI, timestamp); aciErr == nil && byACI != nil {
+			existingMsg = byACI
+			messageID = byACI.MessageID
+			sourceID = byACI.SourceID
+		}
 	}
 
 	existing, _ := b.store.GetConversation(conversationID)
@@ -3063,7 +3081,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		placeholderID = placeholder.MessageID
 	}
-	if err := b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuth(msg, convo, placeholderID, true, replyAuth); err != nil {
+	if err := b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(msg, convo, placeholderID, true, replyAuth, explicitACI); err != nil {
 		return err
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
@@ -3840,6 +3858,11 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	}
 	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
 		return target, signalTargetSent, nil
+	}
+	if targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
+		if byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, targetAuthor, targetTimestamp); aciErr == nil && byACI != nil && !signalMessageSentAtConflicts(byACI, targetTimestamp) {
+			return byACI, signalTargetSent, nil
+		}
 	}
 	var editedCandidates []*db.Message
 	if useEditTimes && targetAuthor != "" {
@@ -4771,11 +4794,6 @@ func (b *Bridge) accountAliases(account string) []string {
 		for aci, phone := range b.contactByACI {
 			addEdge(aci, phone)
 		}
-		for phone, acis := range b.observedPhoneACIs {
-			for aci := range acis {
-				addEdge(aci, phone)
-			}
-		}
 		b.mu.RUnlock()
 		if b.store != nil {
 			if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
@@ -4791,7 +4809,15 @@ func (b *Bridge) accountAliases(account string) []string {
 				peerKey, peerVal = k, v
 			}
 			if len(edges[peerKey]) == 1 {
-				addAlias(peerVal)
+				phoneToCheck := ""
+				if strings.HasPrefix(normAccount, "+") {
+					phoneToCheck = normAccount
+				} else if strings.HasPrefix(peerVal, "+") {
+					phoneToCheck = peerVal
+				}
+				if phoneToCheck == "" || !b.isAmbiguousPhoneNumber(phoneToCheck) {
+					addAlias(peerVal)
+				}
 			}
 		}
 	}
@@ -5242,7 +5268,7 @@ func (b *Bridge) observePhoneACI(phone, aci string) {
 	store := b.store
 	b.mu.Unlock()
 	if store != nil {
-		_ = store.RecordSignalAccountAlias(normPhone, normACI)
+		_ = store.RecordSignalObservedPhoneACI(normPhone, normACI)
 	}
 }
 
@@ -5299,6 +5325,13 @@ func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 		return true
 	}
 	if b.store != nil {
+		if pairs, err := b.store.SignalObservedPhoneACIPairs(); err == nil {
+			for _, p := range pairs {
+				if addressesMatch(p[0], normPhone) && p[1] != "" && !strings.HasPrefix(p[1], "+") {
+					acis[strings.ToLower(p[1])] = struct{}{}
+				}
+			}
+		}
 		if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
 			for _, p := range pairs {
 				a, c := normalizeSignalAddress(p[0]), normalizeSignalAddress(p[1])
@@ -5380,8 +5413,14 @@ func (b *Bridge) resolveReactionTargetAtCapture(reaction *signalReaction) string
 		reaction.TargetAuthorServiceID,
 		reaction.TargetAuthorUUID,
 	))
-	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
-		return aci
+	if aci != "" && !strings.HasPrefix(aci, "+") {
+		if phone != "" {
+			if b.isAmbiguousPhoneNumber(phone) {
+				return aci
+			}
+			return ""
+		}
+		return b.resolveContactAddressAtCapture(aci)
 	}
 	return ""
 }

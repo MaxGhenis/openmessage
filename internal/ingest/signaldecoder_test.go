@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1396,7 +1397,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		Generation:   1,
 		DedupeKey:    fmt.Sprintf("env:%s:%d", upgPhone, upgTS),
 		Codec:        SignalJSONRPCCodec,
-		CodecVersion: SignalJSONRPCCodecVersion,
+		CodecVersion: int64(SignalJSONRPCCodecVersion),
 		Payload:      recUpgA.Payload,
 	})
 	if err != nil || legacyInboxID != "legacy-upg-a" {
@@ -1408,7 +1409,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		Generation:   2,
 		DedupeKey:    recUpgA.DedupeKey,
 		Codec:        SignalJSONRPCCodec,
-		CodecVersion: SignalJSONRPCCodecVersion,
+		CodecVersion: int64(SignalJSONRPCCodecVersion),
 		Payload:      recUpgA.Payload,
 	})
 	if err != nil || replayedID != "legacy-upg-a" {
@@ -1424,11 +1425,139 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		Generation:   2,
 		DedupeKey:    recUpgB.DedupeKey,
 		Codec:        SignalJSONRPCCodec,
-		CodecVersion: SignalJSONRPCCodecVersion,
+		CodecVersion: int64(SignalJSONRPCCodecVersion),
 		Payload:      recUpgB.Payload,
 	})
 	if err != nil || distinctID != "upgraded-distinct-b" {
 		t.Fatalf("AppendInbox(distinct ACI B) = (%q, %v), want new inbox row upgraded-distinct-b", distinctID, err)
+	}
+
+	// End-to-end sink-to-worker WAL compatibility replay: a previously processed
+	// reaction stored under legacy env:<phone>:<ts> with ResolvedSource=P must
+	// replay the durable stored capture (not drifted ResolvedSource=A) so it
+	// cannot create a second reaction row under A.
+	const walGroupID = "d2FsLXJlcGxheS1ncm91cA=="
+	const walGroupRemote = "signal-group:" + walGroupID
+	const walGroupConvID = "signal-wal-group-conv"
+	const walMsgTS = int64(1_700_000_015_460)
+	const walReactTS = int64(1_700_000_015_470)
+	seedSignalConversation(t, harness.store, walGroupConvID, walGroupRemote)
+	walTargetRemoteID := v2keys.SignalIncomingSourceID(walGroupRemote, "+16505550100", walMsgTS)
+	if _, err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "wal-group-target",
+			ConversationID:  walGroupConvID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: walTargetRemoteID,
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "wal group target",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    walMsgTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(wal-group-target): %v", err)
+	}
+	walReactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015470,"dataMessage":{"timestamp":1700000015470,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"reaction":{"emoji":"❤️","target":{"timestamp":1700000015460,"authorNumber":"+16505550100"}}}}}`)
+	recWalOrig, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, walReactLine, upgPhone, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(walReact orig): %v", err)
+	}
+	if _, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      "legacy-wal-react-a",
+		AccountID:    signalDecoderAccountID,
+		Generation:   1,
+		DedupeKey:    fmt.Sprintf("env:%s:%d", upgPhone, walReactTS),
+		Codec:        SignalJSONRPCCodec,
+		CodecVersion: int64(SignalJSONRPCCodecVersion),
+		Payload:      recWalOrig.Payload,
+	}); err != nil {
+		t.Fatalf("AppendInbox(legacy-wal-react-a): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(after legacy wal react): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, "wal-group-target", "❤️", upgPhone, false)
+	recWalReplay, _, err := BuildSignalIngress(signalDecoderAccountID, 2, signalSelf, walReactLine, upgACIA, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(walReact replay): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recWalReplay); err != nil {
+		t.Fatalf("AppendIngress(walReact replay): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(after walReact replay): %v", err)
+	}
+	if gotCount := countSignalReactionRows(t, harness.path, "wal-group-target"); gotCount != 1 {
+		t.Fatalf("reaction rows on wal-group-target after WAL replay = %d, want 1 (no duplicate under ACI)", gotCount)
+	}
+	assertSingleActiveReaction(t, harness.reactions, "wal-group-target", "❤️", upgPhone, false)
+
+	// ACI-only reaction target resolved to phone at capture must hit the
+	// incoming group message stored under that phone (not orphan).
+	const aciOnlyTargetTS = int64(1_700_000_015_480)
+	aciOnlyTargetRemote := v2keys.SignalIncomingSourceID(walGroupRemote, "+16505550100", aciOnlyTargetTS)
+	if _, err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "wal-aci-target-msg",
+			ConversationID:  walGroupConvID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: aciOnlyTargetRemote,
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "incoming stored under phone",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    aciOnlyTargetTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(wal-aci-target-msg): %v", err)
+	}
+	aciOnlyReactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","timestamp":1700000015485,"dataMessage":{"timestamp":1700000015485,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"reaction":{"emoji":"🎯","target":{"timestamp":1700000015480,"authorUuid":"7a81fd95-20f1-4437-86e2-d5c93ba18851"}}}}}`)
+	recACIOnlyReact, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 2, signalSelf, aciOnlyReactLine, "", "", "+16505550100", nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithMetadata(aci-only): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recACIOnlyReact); err != nil {
+		t.Fatalf("AppendIngress(aci-only react): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(aci-only react): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, "wal-aci-target-msg", "🎯", upgPhone, false)
+
+	// Stale outgoing sync from displaced account A must NOT overwrite a
+	// senderless outgoing outbox row owned by currently connected account B.
+	const senderlessOutTS = int64(1_700_000_015_490)
+	if _, err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "b-senderless-outbox-row",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: strconv.FormatInt(senderlessOutTS, 10),
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "From B",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    senderlessOutTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(b-senderless-outbox-row): %v", err)
+	}
+	staleASync := []byte(`{"account":"+15557778888","envelope":{"sourceNumber":"+15557778888","timestamp":1700000015490,"syncMessage":{"sentMessage":{"timestamp":1700000015490,"destinationNumber":"+16505550100","message":"From A"}}}}`)
+	recStaleASync, _, err := BuildSignalIngress(signalDecoderAccountID, 1, "+15557778888", staleASync, "", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(staleASync): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recStaleASync); err != nil {
+		t.Fatalf("AppendIngress(staleASync): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(staleASync): %v", err)
+	}
+	bRowAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, strconv.FormatInt(senderlessOutTS, 10))
+	if err != nil || bRowAfter.Body != "From B" || bRowAfter.SenderIdentityID != nil {
+		t.Fatalf("senderless B outbox row overwritten by stale A sync: %+v, %v", bRowAfter, err)
+	}
+	wantStaleAFB := strconv.FormatInt(senderlessOutTS, 10) + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15557778888", senderlessOutTS)
+	if aRowFB, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantStaleAFB); err != nil || aRowFB.Body != "From A" {
+		t.Fatalf("stale A sync did not route to composite fallback %q: %+v, %v", wantStaleAFB, aRowFB, err)
 	}
 	// Reset connected pin so subsequent legacy multi-account test sections
 	// exercising revPhone (+15557778888) continue freely.

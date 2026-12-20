@@ -876,7 +876,7 @@ func TestV2StackRegisterAlreadyConnectedSignalAdapterDoesNotDeadlock(t *testing.
 	if err != nil {
 		t.Fatalf("newV2Stack(): %v", err)
 	}
-	t.Cleanup(func() { _ = stack.Close() })
+	t.Cleanup(func() { _ = stack.Store.Close() })
 
 	done := make(chan error, 1)
 	go func() {

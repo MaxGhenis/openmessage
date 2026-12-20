@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 )
@@ -187,5 +189,135 @@ func TestReconcileActiveSignalSelfMigratesReactionsAndAliases(t *testing.T) {
 	}
 	if len(byMsg2["signal-msg-2"]) != 2 {
 		t.Fatalf("reactions on msg-2 after A -> new C -> A = %+v, want both A (🎉) and C (🚀)", byMsg2["signal-msg-2"])
+	}
+}
+
+func TestConfirmReactionPreservesNewAccountSelfAfterSignalSwitch(t *testing.T) {
+	f := newConfirmReactionFixture(t)
+	const acctA = "+15551110000"
+	const acctB = "+15552220000"
+	for _, ident := range []Identity{
+		{
+			IdentityID:     "ident-a-outbox",
+			AccountID:      "account-a",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: acctA,
+			RawValue:       acctA,
+			DisplayName:    "Account A",
+			IsSelf:         true,
+			MetadataJSON:   `{}`,
+			CreatedAtMS:    confirmReactionTimeMS,
+			UpdatedAtMS:    confirmReactionTimeMS,
+		},
+		{
+			IdentityID:     "ident-b-outbox",
+			AccountID:      "account-a",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: acctB,
+			RawValue:       acctB,
+			DisplayName:    "Account B",
+			IsSelf:         false,
+			MetadataJSON:   `{}`,
+			CreatedAtMS:    confirmReactionTimeMS,
+			UpdatedAtMS:    confirmReactionTimeMS,
+		},
+	} {
+		if err := f.store.UpsertIdentity(ident); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", ident.IdentityID, err)
+		}
+	}
+	identBID := "ident-b-outbox"
+	if _, err := f.reactions.ApplyReaction(context.Background(), ReactionApply{
+		AccountID:         "account-a",
+		ConversationID:    "conversation-a",
+		MessageID:         f.targetID,
+		ReactorKey:        identBID,
+		ReactorIdentityID: &identBID,
+		ReactorIsSelf:     false,
+		ReactorLabel:      "Account B",
+		Emoji:             "🔥",
+		Action:            bridge.ReactionAdd,
+		OccurredAtMS:      confirmReactionTimeMS + 100,
+		SourceSeqMS:       confirmReactionTimeMS + 100,
+	}); err != nil {
+		t.Fatalf("ApplyReaction(B): %v", err)
+	}
+	// Account A dispatches a reaction removal before switching to B.
+	outboxID, leaseToken := f.called("👍", bridge.ReactionRemove)
+	// Account B connects and reconciliation promotes B's reaction to 'self'.
+	if err := f.store.ReconcileActiveSignalSelf("account-a", acctB); err != nil {
+		t.Fatalf("ReconcileActiveSignalSelf(B): %v", err)
+	}
+	// A's delayed confirmation arrives with A's ActorIdentityID and a newer
+	// timestamp; it must write under A's demoted reactor key and NEVER erase
+	// B's promoted 'self' reaction.
+	f.clock.Set(confirmReactionTimeMS + 500)
+	if _, err := f.outbox.ConfirmReaction(context.Background(), ReactionConfirmation{
+		OutboxID:        outboxID,
+		LeaseToken:      leaseToken,
+		OccurredAt:      time.UnixMilli(confirmReactionTimeMS + 400),
+		ActorIdentityID: "ident-a-outbox",
+	}); err != nil {
+		t.Fatalf("ConfirmReaction(delayed A): %v", err)
+	}
+	byMsg, err := f.reactions.ReactionsForMessages(context.Background(), []string{f.targetID})
+	if err != nil {
+		t.Fatalf("ReactionsForMessages(): %v", err)
+	}
+	active := byMsg[f.targetID]
+	if len(active) != 1 || active[0].Emoji != "🔥" || !active[0].ReactorIsSelf {
+		t.Fatalf("active reactions after delayed A confirmation = %+v, want B's 🔥 still active as self", active)
+	}
+	demotedA := readStoredReaction(t, f.store, f.targetID, "ident-a-outbox")
+	if demotedA.State != "removed" || demotedA.ReactorIsSelf {
+		t.Fatalf("demoted A reaction row = %+v, want removed non-self row", demotedA)
+	}
+}
+
+func TestSignalReceivePathQueryPlanUsesInboxDedupeIndex(t *testing.T) {
+	clock := newMessageTestClock(reactionTestTimeMS)
+	store, _ := openReactionTestRepository(t, clock.Now)
+	rows, err := store.db.Query(`
+		EXPLAIN QUERY PLAN
+		SELECT inbox_id, payload
+		FROM inbox
+		WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''
+	`, "account-a", "env:+15551234567:1700000000000")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	joined := strings.Join(details, " | ")
+	if !strings.Contains(joined, "inbox_dedupe_uq") || strings.Contains(joined, "SCAN inbox") {
+		t.Fatalf("legacy signal dedupe query plan = %q, want SEARCH using inbox_dedupe_uq without SCAN inbox", joined)
+	}
+
+	// Verify unchanged ReconcileActiveSignalSelf is an immediate no-op.
+	const activePhone = "+15554440000"
+	if err := store.ReconcileActiveSignalSelf("account-a", activePhone); err != nil {
+		t.Fatalf("first ReconcileActiveSignalSelf(): %v", err)
+	}
+	before, err := store.GetIdentityByCanonical("account-a", IdentityKind("e164"), activePhone)
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(): %v", err)
+	}
+	if err := store.ReconcileActiveSignalSelf("account-a", activePhone); err != nil {
+		t.Fatalf("repeat ReconcileActiveSignalSelf(): %v", err)
+	}
+	after, err := store.GetIdentityByCanonical("account-a", IdentityKind("e164"), activePhone)
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical() after repeat: %v", err)
+	}
+	if after.UpdatedAtMS != before.UpdatedAtMS || !after.IsSelf {
+		t.Fatalf("unchanged ReconcileActiveSignalSelf mutated identity: before=%+v after=%+v", before, after)
 	}
 }

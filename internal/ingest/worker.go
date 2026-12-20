@@ -122,11 +122,12 @@ type Worker struct {
 	changeMu sync.Mutex
 	changed  chan struct{}
 
-	signalSwitchMu         sync.Mutex
-	currentSignalGen       bridge.Generation
-	signalActiveMu         sync.Mutex
-	signalConnectedAccount map[string]string
-	signalMaxGeneration    map[string]bridge.Generation
+	signalSwitchMu          sync.Mutex
+	currentSignalGen        bridge.Generation
+	signalActiveMu          sync.Mutex
+	signalConnectedAccount  map[string]string
+	signalReconciledAccount map[string]string
+	signalMaxGeneration     map[string]bridge.Generation
 
 	// retryEvery is how often Run looks for frames left unprocessed.
 	retryEvery time.Duration
@@ -271,7 +272,23 @@ func (w *Worker) Run(ctx context.Context) error {
 			// is absent from Unprocessed once processed, so re-decode the stable
 			// dedupe-equivalent frame to exercise stale-replay classification.
 			if item.replay {
-				w.handleRecord(ctx, item.inboxID, item.record)
+				rec := item.record
+				if rec.Codec == SignalJSONRPCCodec && w.messages != nil {
+					// Reuse the original durable inbox payload on deduplicated
+					// Signal replays (including legacy env:P:T -> env:P:A:T
+					// upgrades) so drifted contact/ambiguity resolution on the
+					// replayed envelope cannot re-attribute an already-stored
+					// reaction or message under a second key.
+					if stored, err := w.messages.GetInboxRecord(ctx, item.inboxID); err == nil {
+						rec.Payload = stored.Payload
+						rec.DedupeKey = stored.DedupeKey
+						rec.Generation = bridge.Generation(stored.Generation)
+						rec.Codec = stored.Codec
+						rec.CodecVersion = uint32(stored.CodecVersion)
+						rec.ReceivedAt = time.UnixMilli(stored.ReceivedAtMS).UTC()
+					}
+				}
+				w.handleRecord(ctx, item.inboxID, rec)
 			}
 			w.drain(ctx)
 		}
@@ -683,12 +700,38 @@ func (w *Worker) SetActiveSignalAccount(accountID, connectedAccount string) {
 	w.signalActiveMu.Lock()
 	if connectedAccount == "" {
 		delete(w.signalConnectedAccount, accountID)
+		delete(w.signalReconciledAccount, accountID)
 	} else {
 		if w.signalConnectedAccount == nil {
 			w.signalConnectedAccount = map[string]string{}
 		}
 		w.signalConnectedAccount[accountID] = connectedAccount
+		if prev := w.signalReconciledAccount[accountID]; prev != "" && !signallive.AddressesMatch(prev, connectedAccount) {
+			delete(w.signalReconciledAccount, accountID)
+		}
 	}
+	w.signalActiveMu.Unlock()
+}
+
+func (w *Worker) isSignalAccountReconciled(accountID, candidateAccount string) bool {
+	if w == nil || strings.TrimSpace(candidateAccount) == "" {
+		return false
+	}
+	w.signalActiveMu.Lock()
+	defer w.signalActiveMu.Unlock()
+	prev := strings.TrimSpace(w.signalReconciledAccount[accountID])
+	return prev != "" && signallive.AddressesMatch(prev, candidateAccount)
+}
+
+func (w *Worker) markSignalAccountReconciled(accountID, activeAccount string) {
+	if w == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(activeAccount) == "" {
+		return
+	}
+	w.signalActiveMu.Lock()
+	if w.signalReconciledAccount == nil {
+		w.signalReconciledAccount = map[string]string{}
+	}
+	w.signalReconciledAccount[accountID] = strings.TrimSpace(activeAccount)
 	w.signalActiveMu.Unlock()
 }
 
@@ -708,6 +751,7 @@ func (w *Worker) ReconcileActiveSignalAccount(accountID, connectedAccount string
 		}
 	}
 	w.SetActiveSignalAccount(accountID, connectedAccount)
+	w.markSignalAccountReconciled(accountID, connectedAccount)
 	return nil
 }
 
@@ -763,10 +807,12 @@ func (w *Worker) applyEvents(
 	accountID := record.AccountID
 	if !history && platform == bridge.PlatformSignal && len(record.Payload) > 0 {
 		if capturedAccount := signalCapturedAccountFromPayload(record.Payload); capturedAccount != "" &&
-			w.canReconcileSignalSelf(accountID, capturedAccount, record.Generation) {
+			w.canReconcileSignalSelf(accountID, capturedAccount, record.Generation) &&
+			!w.isSignalAccountReconciled(accountID, capturedAccount) {
 			if err := w.reconcileActiveSignalSelf(accountID, capturedAccount); err != nil {
 				return false, err
 			}
+			w.markSignalAccountReconciled(accountID, capturedAccount)
 		}
 	}
 	changed := false
@@ -2405,15 +2451,17 @@ func (w *Worker) messageProjection(
 					if ownErr != nil {
 						return sqlite.MessageProjection{}, nil, ownErr
 					}
-					if existingIdent, gErr := w.store.GetIdentity(preservedSender); gErr == nil && !existingIdent.IsSelf {
-						existingIdent.IsSelf = true
-						existingIdent.UpdatedAtMS = time.Now().UTC().UnixMilli()
-						if uErr := w.store.UpsertIdentity(existingIdent); uErr != nil {
-							return sqlite.MessageProjection{}, nil, uErr
+					needsReconcile := !w.isSignalAccountReconciled(accountID, identityRaw(event.Sender))
+					if !needsReconcile {
+						if existingIdent, gErr := w.store.GetIdentity(preservedSender); gErr == nil && !existingIdent.IsSelf {
+							needsReconcile = true
 						}
 					}
-					if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownIdentity.IdentityID, preservedSender); rErr != nil {
-						return sqlite.MessageProjection{}, nil, rErr
+					if needsReconcile {
+						if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownIdentity.IdentityID, preservedSender); rErr != nil {
+							return sqlite.MessageProjection{}, nil, rErr
+						}
+						w.markSignalAccountReconciled(accountID, identityRaw(event.Sender))
 					}
 				}
 			}
@@ -2436,10 +2484,11 @@ func (w *Worker) messageProjection(
 			if ownID != "" {
 				senderIdentityID = &ownID
 			}
-			if allowPromote {
+			if allowPromote && !w.isSignalAccountReconciled(accountID, identityRaw(event.Sender)) {
 				if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownID); rErr != nil {
 					return sqlite.MessageProjection{}, nil, rErr
 				}
+				w.markSignalAccountReconciled(accountID, identityRaw(event.Sender))
 			}
 		}
 		if !history && conversation.Kind == sqlite.ConversationKindDirect {
@@ -2678,11 +2727,25 @@ func (w *Worker) signalOutgoingRemoteID(
 	sender := strings.TrimSpace(senderRaw)
 	var expectedFallbackID string
 	fallbackOccupiedByOther := false
+	allowSenderlessClaim := true
 	if sender != "" {
 		expectedFallbackID = remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sender, timestamp)
-		senderCandidates, _, aliasErr := w.signalSenderAliases(accountID, sender)
+		senderCandidates, senderIsSelf, aliasErr := w.signalSenderAliases(accountID, sender)
 		if aliasErr != nil {
 			return "", nil, aliasErr
+		}
+		// Require positive ownership before allowing a stale/displaced account
+		// to claim a senderless outgoing outbox or Desktop row.
+		if !w.canReconcileSignalSelf(accountID, sender, 0) {
+			allowSenderlessClaim = false
+		} else if !senderIsSelf && w.store != nil {
+			selfIdents, sErr := w.store.ListSelfIdentities(accountID)
+			if sErr != nil {
+				return "", nil, sErr
+			}
+			if len(selfIdents) > 0 {
+				allowSenderlessClaim = false
+			}
 		}
 		var ownedFallbacks []sqlite.Message
 		seenFallback := map[string]bool{}
@@ -2724,7 +2787,8 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 	displacedNumeric := false
 	if existing, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); getErr == nil {
-		if existing.Direction == sqlite.MessageDirectionOutgoing {
+		hasPositiveSender := existing.SenderIdentityID != nil && strings.TrimSpace(*existing.SenderIdentityID) != ""
+		if existing.Direction == sqlite.MessageDirectionOutgoing && (hasPositiveSender || allowSenderlessClaim) {
 			owned, derr := w.signalRowOwnedBySender(existing.SenderIdentityID, sender)
 			if derr != nil {
 				return "", nil, derr
@@ -2740,11 +2804,11 @@ func (w *Worker) signalOutgoingRemoteID(
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
 	if aliased, aerr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); aerr == nil {
 		// Require outgoing direction on all outgoing candidates, and when the
-		// numeric row at this timestamp had an ownership/direction conflict,
-		// require positive sender ownership before reusing a local alias so a
-		// senderless Desktop row is never overwritten.
+		// numeric row at this timestamp had an ownership/direction conflict or
+		// the sender is displaced, require positive sender ownership before
+		// reusing a local alias so a senderless row is never overwritten.
 		hasPositiveSender := aliased.SenderIdentityID != nil && strings.TrimSpace(*aliased.SenderIdentityID) != ""
-		if aliased.Direction == sqlite.MessageDirectionOutgoing && (!displacedNumeric || hasPositiveSender) {
+		if aliased.Direction == sqlite.MessageDirectionOutgoing && (hasPositiveSender || (!displacedNumeric && allowSenderlessClaim)) {
 			owned, derr := w.signalRowOwnedBySender(aliased.SenderIdentityID, sender)
 			if derr != nil {
 				return "", nil, derr

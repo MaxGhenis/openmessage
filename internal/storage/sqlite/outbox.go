@@ -397,10 +397,11 @@ type Confirmation struct {
 // for a reaction. OccurredAt is when the transport accepted it, and orders the
 // reaction against other mutations of the same reactor.
 type ReactionConfirmation struct {
-	OutboxID       string
-	LeaseToken     string
-	ResultRemoteID string
-	OccurredAt     time.Time
+	OutboxID        string
+	LeaseToken      string
+	ResultRemoteID  string
+	OccurredAt      time.Time
+	ActorIdentityID string
 }
 
 // ReconcileRequest identifies one accepted transport request and its
@@ -2811,6 +2812,45 @@ func (r *OutboxRepository) ConfirmReaction(
 		)
 	}
 	reaction.Action = bridge.ReactionAction(action)
+	if actorID := strings.TrimSpace(confirmation.ActorIdentityID); actorID != "" {
+		var isSelf bool
+		var displayName, canonicalValue string
+		actorErr := tx.QueryRowContext(ctx, `
+			SELECT is_self, display_name, canonical_value
+			FROM identities
+			WHERE identity_id = ? AND account_id = ?
+		`, actorID, reaction.AccountID).Scan(&isSelf, &displayName, &canonicalValue)
+		if actorErr != nil && !errors.Is(actorErr, sql.ErrNoRows) {
+			return false, fmt.Errorf(
+				"confirm reaction outbox item %q: read actor identity %q: %w",
+				confirmation.OutboxID,
+				actorID,
+				actorErr,
+			)
+		}
+		actorIDCopy := actorID
+		reaction.ReactorIdentityID = &actorIDCopy
+		if actorErr == nil && isSelf {
+			reaction.ReactorKey = SelfReactorKey
+			reaction.ReactorIsSelf = true
+			reaction.ReactorLabel = SelfReactorLabel
+		} else {
+			// The dispatching Signal account was demoted (account switched)
+			// between transport send and confirmation. Record the mutation
+			// under that account's own demoted reactor key so it cannot
+			// overwrite the newly connected account's 'self' reaction.
+			label := strings.TrimSpace(displayName)
+			if label == "" {
+				label = strings.TrimSpace(canonicalValue)
+			}
+			if label == "" {
+				label = actorID
+			}
+			reaction.ReactorKey = actorID
+			reaction.ReactorIsSelf = false
+			reaction.ReactorLabel = label
+		}
+	}
 	if !snapshotSeqMS.Valid || snapshotSeqMS.Int64 < calledAtMS.Int64 {
 		applied, err = applyReaction(ctx, tx, reaction, nowMS)
 		if err != nil {

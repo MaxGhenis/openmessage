@@ -97,6 +97,36 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 			return m.MessageID, nil
 		}
 	}
+	// If an incoming message arrived with both phone and explicit ACI before
+	// phone ambiguity became known, its stored message_id/sender_number may
+	// still carry the phone while signal_message_author_acis retains the
+	// durable explicit ACI association.
+	if timeMS > 0 {
+		var aciMatch string
+		aciAmbiguous := false
+		seenACI := map[string]bool{}
+		for _, author := range authors {
+			normACI := strings.ToLower(strings.TrimSpace(author))
+			if normACI == "" || strings.HasPrefix(normACI, "+") || seenACI[normACI] {
+				continue
+			}
+			seenACI[normACI] = true
+			byACI, aciErr := s.FindSignalMessageByAuthorACI(conversationID, normACI, timeMS)
+			if aciErr != nil {
+				return "", aciErr
+			}
+			if byACI != nil {
+				if aciMatch != "" && aciMatch != byACI.MessageID {
+					aciAmbiguous = true
+					break
+				}
+				aciMatch = byACI.MessageID
+			}
+		}
+		if aciMatch != "" && !aciAmbiguous {
+			return aciMatch, nil
+		}
+	}
 	// Fallback for surviving pre-v0.2.9 body-hashed Signal rows: check unique
 	// eligible exact-send candidates at (conversation, timestamp_ms) BEFORE
 	// edit-time candidates so a legacy survivor sent at timeMS is never
@@ -161,7 +191,15 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 	for _, m := range edited {
 		// An edit whose message hasn't arrived is stored under an ID of its own,
 		// which goes away when the message does arrive.
-		if quoted(m) && !strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+		if strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+			continue
+		}
+		if quoted(m) {
+			return m.MessageID, nil
+		}
+		if matched, aciErr := s.messageMatchesAuthorACI(s.db, m.MessageID, authors); aciErr != nil {
+			return "", aciErr
+		} else if matched {
 			return m.MessageID, nil
 		}
 	}
@@ -578,6 +616,11 @@ func validateSignalReplyTargetForAuthorTx(tx *sql.Tx, conversationID, messageID,
 			return replyToID, nil
 		}
 	}
+	if matched, aciErr := messageMatchesAuthorACIQueryer(tx, replyToID, auth.Authors); aciErr != nil {
+		return "", aciErr
+	} else if matched {
+		return replyToID, nil
+	}
 	return "", nil
 }
 
@@ -874,6 +917,136 @@ func (s *Store) SignalAccountAliasPairs() ([][2]string, error) {
 	return pairs, rows.Err()
 }
 
+// RecordSignalObservedPhoneACI durably records a peer (phone, ACI) pair seen
+// on live Signal envelopes for ambiguity detection across restarts, without
+// polluting verified signal_account_aliases.
+func (s *Store) RecordSignalObservedPhoneACI(phone, aci string) error {
+	phone = strings.TrimSpace(phone)
+	aci = strings.ToLower(strings.TrimSpace(aci))
+	if phone == "" || !strings.HasPrefix(phone, "+") || aci == "" || strings.HasPrefix(aci, "+") {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO signal_observed_phone_acis (phone, aci) VALUES (?, ?)`,
+		phone, aci,
+	)
+	return err
+}
+
+// SignalObservedPhoneACIPairs returns all persisted (phone, aci) pairs from
+// signal_observed_phone_acis.
+func (s *Store) SignalObservedPhoneACIPairs() ([][2]string, error) {
+	rows, err := s.db.Query(`SELECT phone, aci FROM signal_observed_phone_acis`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pairs [][2]string
+	for rows.Next() {
+		var phone, aci string
+		if err := rows.Scan(&phone, &aci); err != nil {
+			return nil, err
+		}
+		phone = strings.TrimSpace(phone)
+		aci = strings.ToLower(strings.TrimSpace(aci))
+		if phone == "" || !strings.HasPrefix(phone, "+") || aci == "" || strings.HasPrefix(aci, "+") {
+			continue
+		}
+		pairs = append(pairs, [2]string{phone, aci})
+	}
+	return pairs, rows.Err()
+}
+
+// FindSignalMessageByAuthorACI returns the unique eligible stored Signal
+// message in conversationID at timestampMS carrying the durable explicit
+// authorACI association in signal_message_author_acis, or (nil, nil) when no
+// unique match exists.
+func (s *Store) FindSignalMessageByAuthorACI(conversationID, authorACI string, timestampMS int64) (*Message, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	authorACI = strings.ToLower(strings.TrimSpace(authorACI))
+	if s == nil || s.db == nil || conversationID == "" || authorACI == "" || strings.HasPrefix(authorACI, "+") || timestampMS <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE message_id IN (
+			SELECT message_id
+			FROM signal_message_author_acis
+			WHERE conversation_id = ? AND author_aci = ? AND timestamp_ms = ?
+		)
+			AND conversation_id = ?
+			AND `+signalDuplicateEligible+`
+		ORDER BY message_id ASC
+		LIMIT 2`,
+		conversationID, authorACI, timestampMS, conversationID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	matches, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(matches) != 1 {
+		return nil, nil
+	}
+	return matches[0], nil
+}
+
+func (s *Store) messageMatchesAuthorACI(q signalReplyTargetQuerier, messageID string, authors []string) (bool, error) {
+	return messageMatchesAuthorACIQueryer(q, messageID, authors)
+}
+
+func messageMatchesAuthorACIQueryer(q signalReplyTargetQuerier, messageID string, authors []string) (bool, error) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" || len(authors) == 0 {
+		return false, nil
+	}
+	var storedACI string
+	err := q.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, messageID).Scan(&storedACI)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	storedACI = strings.TrimSpace(storedACI)
+	if storedACI == "" {
+		return false, nil
+	}
+	for _, author := range authors {
+		trimmed := strings.TrimSpace(author)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "+") && strings.EqualFold(trimmed, storedACI) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func recordSignalMessageAuthorACITx(tx *sql.Tx, m *Message, authorACI string) error {
+	if m == nil || m.SourcePlatform != "signal" {
+		return nil
+	}
+	authorACI = strings.ToLower(strings.TrimSpace(authorACI))
+	id := strings.TrimSpace(m.MessageID)
+	if authorACI == "" || strings.HasPrefix(authorACI, "+") || id == "" || m.TimestampMS <= 0 ||
+		strings.HasPrefix(id, "signal:missing-edit:") || strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+		return nil
+	}
+	_, err := tx.Exec(`
+		INSERT INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(message_id) DO UPDATE SET
+			conversation_id = excluded.conversation_id,
+			timestamp_ms = excluded.timestamp_ms,
+			author_aci = excluded.author_aci`,
+		id, m.ConversationID, m.TimestampMS, authorACI,
+	)
+	return err
+}
+
 // GetVerifiedSignalAliases returns unambiguous 1:1 verified Signal aliases for
 // addr from signal_account_aliases (checking both directions). If addr maps to
 // multiple distinct peers (or its peer maps to multiple distinct peers), nil is
@@ -962,7 +1135,7 @@ func signalAuthoritativeSendTSFromID(messageID string) (int64, bool) {
 // genuine-send provenance, transfers placeholder edit history, and deletes
 // placeholderID in one SQLite transaction.
 func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo, false, nil)
+	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo, false, nil, "")
 }
 
 // UpsertSignalOutgoingMessage atomically revalidates outgoing conversation and
@@ -973,14 +1146,14 @@ func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholder
 // completes any matching missing-edit placeholder using the authoritative send
 // timestamp, and persists the message.
 func (s *Store) UpsertSignalOutgoingMessage(m *Message, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true, nil)
+	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true, nil, "")
 }
 
 // UpsertSignalOutgoingMessageWithReplyAuth behaves like
 // UpsertSignalOutgoingMessage while revalidating reply target ownership inside
 // the SQLite transaction.
 func (s *Store) UpsertSignalOutgoingMessageWithReplyAuth(m *Message, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool, replyAuth *SignalReplyTargetAuth) error {
-	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true, replyAuth)
+	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true, replyAuth, "")
 }
 
 // UpsertSignalIncomingMessageAndConversation commits an incoming Signal message
@@ -988,14 +1161,23 @@ func (s *Store) UpsertSignalOutgoingMessageWithReplyAuth(m *Message, allowedAlia
 // with its transactional conversation update and unread increment in a single
 // SQLite transaction.
 func (s *Store) UpsertSignalIncomingMessageAndConversation(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, nil)
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, nil, "")
 }
 
 // UpsertSignalIncomingMessageAndConversationWithReplyAuth behaves like
 // UpsertSignalIncomingMessageAndConversation while revalidating reply target
 // ownership inside the SQLite transaction.
 func (s *Store) UpsertSignalIncomingMessageAndConversationWithReplyAuth(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool, replyAuth *SignalReplyTargetAuth) error {
-	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, replyAuth)
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, replyAuth, "")
+}
+
+// UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI behaves like
+// UpsertSignalIncomingMessageAndConversationWithReplyAuth while atomically
+// persisting an explicit incoming author ACI association in
+// signal_message_author_acis so later phone ambiguity never breaks quote
+// lookups or replay deduplication.
+func (s *Store) UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool, replyAuth *SignalReplyTargetAuth, authorACI string) error {
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, replyAuth, authorACI)
 }
 
 func findMatchingMissingEditPlaceholderTx(
@@ -1066,7 +1248,7 @@ func findMatchingMissingEditPlaceholderTx(
 	return matched, nil
 }
 
-func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo, preserveExistingBody bool, replyAuth *SignalReplyTargetAuth) error {
+func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo, preserveExistingBody bool, replyAuth *SignalReplyTargetAuth, authorACI string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1204,6 +1386,9 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 		}
 	}
 	if err := markSignalGenuineSendTx(tx, &copyMsg); err != nil {
+		return err
+	}
+	if err := recordSignalMessageAuthorACITx(tx, &copyMsg, authorACI); err != nil {
 		return err
 	}
 	if phMerged {

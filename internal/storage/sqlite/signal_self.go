@@ -110,6 +110,7 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	}
 
 	nowMS := time.Now().UTC().UnixMilli()
+	materialized := false
 	// Materialize the connected Signal account's identity row if it does not
 	// exist yet so subsequent self reactions have a concrete owner to demote
 	// cleanly when switching away to another account later.
@@ -122,6 +123,7 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 			}
 		}
 		if !foundActive {
+			materialized = true
 			newIdent := Identity{
 				IdentityID:     v2keys.DeriveID("identity", accountID, activeKey.Kind+"\x1f"+activeKey.Canonical),
 				AccountID:      accountID,
@@ -152,6 +154,7 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	}
 
 	var demoted []Identity
+	var promoted []Identity
 	var activeSelf []Identity
 	for _, ident := range allIdentities {
 		shouldBeSelf := keepIDs[ident.IdentityID] || keepCanon[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))]
@@ -163,6 +166,9 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 		if ident.IsSelf == shouldBeSelf {
 			continue
 		}
+		if shouldBeSelf {
+			promoted = append(promoted, ident)
+		}
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE identities SET is_self = ?, updated_at_ms = MAX(updated_at_ms, created_at_ms, ?) WHERE identity_id = ?`,
@@ -170,6 +176,11 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 		); err != nil {
 			return fmt.Errorf("reconcile active signal self: update identity %q: %w", ident.IdentityID, err)
 		}
+	}
+	if len(demoted) == 0 && len(promoted) == 0 && !materialized {
+		// Connected self identities are already reconciled; avoid scanning the
+		// reactions table on unchanged routine calls.
+		return nil
 	}
 
 	// Step 1: Demote previously active account's 'self' reactions under its

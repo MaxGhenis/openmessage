@@ -2392,4 +2392,80 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if gotCombA, err := b.store.GetMessageByID(combAMsgID); err != nil || gotCombA == nil || !strings.Contains(gotCombA.Reactions, conflictACIA) || strings.Contains(gotCombA.Reactions, conflictACIB) {
 		t.Fatalf("combined phone+ACI B removal erased A's reaction or left B behind: %+v, %v", gotCombA, err)
 	}
+
+	// Incremental phone/ACI ambiguity across restart:
+	// 1) Group message arrives from (P, A) at T before ambiguity exists (stored under P).
+	// 2) Later envelope from (P, B) establishes phone ambiguity durably.
+	// 3) After restart (fresh Bridge with empty caches), an A-specific quote
+	//    still resolves to the original message, a B-specific quote does NOT,
+	//    and replaying the original (P, A) envelope updates in place without
+	//    creating a duplicate message.
+	const incPhone = "+15558881234"
+	const incACIA = "aaaaaaaa-1111-4444-8888-111111111111"
+	const incACIB = "bbbbbbbb-2222-4444-8888-222222222222"
+	const incGroupID = "group-incremental-ambig"
+	const incGroupConv = "signal-group:" + incGroupID
+	const incTS = chainStart + 240_000
+	incLineA := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"first from A","groupInfo":{"groupId":%q,"groupName":"Inc Group"}}}}`,
+		incPhone, incACIA, incTS, incTS, incGroupID)
+	incLineB := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"second from B","groupInfo":{"groupId":%q,"groupName":"Inc Group"}}}}`,
+		incPhone, incACIB, incTS+1_000, incTS+1_000, incGroupID)
+	if _, err := b.processReceiveLine(chainMe, []byte(incLineA), false); err != nil {
+		t.Fatalf("processReceiveLine(incLineA): %v", err)
+	}
+	origIncID := "signal:" + signalIncomingSourceID(incGroupConv, incPhone, incTS, "")
+	if orig, err := b.store.GetMessageByID(origIncID); err != nil || orig == nil {
+		t.Fatalf("original incremental message not stored under %q: %+v, %v", origIncID, orig, err)
+	}
+	if _, err := b.processReceiveLine(chainMe, []byte(incLineB), false); err != nil {
+		t.Fatalf("processReceiveLine(incLineB): %v", err)
+	}
+	// Simulate process restart with a fresh Bridge sharing only the SQLite store.
+	restarted := &Bridge{
+		store:   b.store,
+		logger:  zerolog.Nop(),
+		account: chainMe,
+	}
+	if !restarted.isAmbiguousPhoneNumber(incPhone) {
+		t.Fatalf("restarted Bridge did not retain ambiguity for %q", incPhone)
+	}
+	quoteALine := fmt.Sprintf(`{"envelope":{"sourceNumber":"+15557770001","timestamp":%d,"dataMessage":{"timestamp":%d,"message":"quote A after restart","groupInfo":{"groupId":%q},"quote":{"id":%d,"author":%q,"authorNumber":%q,"authorUuid":%q,"text":"first from A"}}}}`,
+		incTS+2_000, incTS+2_000, incGroupID, incTS, incPhone, incPhone, incACIA)
+	quoteBLine := fmt.Sprintf(`{"envelope":{"sourceNumber":"+15557770002","timestamp":%d,"dataMessage":{"timestamp":%d,"message":"quote B after restart","groupInfo":{"groupId":%q},"quote":{"id":%d,"author":%q,"authorNumber":%q,"authorUuid":%q,"text":"first from A"}}}}`,
+		incTS+3_000, incTS+3_000, incGroupID, incTS, incPhone, incPhone, incACIB)
+	for _, rawLine := range []string{quoteALine, quoteBLine, incLineA} {
+		if _, err := restarted.processReceiveLine(chainMe, []byte(rawLine), false); err != nil {
+			t.Fatalf("restarted.processReceiveLine(): %v", err)
+		}
+	}
+	quoteAReplyID := "signal:" + signalIncomingSourceID(incGroupConv, "+15557770001", incTS+2_000, "")
+	if gotQA, err := b.store.GetMessageByID(quoteAReplyID); err != nil || gotQA == nil || gotQA.ReplyToID != origIncID {
+		t.Fatalf("A-specific quote after restart linked to %+v, want ReplyToID=%q, err=%v", gotQA, origIncID, err)
+	}
+	quoteBReplyID := "signal:" + signalIncomingSourceID(incGroupConv, "+15557770002", incTS+3_000, "")
+	if gotQB, err := b.store.GetMessageByID(quoteBReplyID); err != nil || gotQB == nil || gotQB.ReplyToID != "" {
+		t.Fatalf("B-specific quote wrongly matched A's message: %+v, err=%v", gotQB, err)
+	}
+	// Replaying incLineA after restart must NOT create a duplicate message row.
+	incMsgs, err := b.store.GetMessagesByConversation(incGroupConv, 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(incGroupConv): %v", err)
+	}
+	if len(incMsgs) != 4 {
+		t.Fatalf("incGroupConv message count after replay = %d, want 4 (no duplicate on replay)", len(incMsgs))
+	}
+
+	// ACI-only reaction target resolution at capture must match incoming author
+	// resolution: unambiguous 1:1 ACI resolves to phone; ambiguous ACI returns "".
+	const rxACI = "cccccccc-3333-4444-8888-333333333333"
+	const rxPhone = "+15558889999"
+	restarted.mu.Lock()
+	restarted.contactByACI = map[string]string{rxACI: rxPhone}
+	restarted.mu.Unlock()
+	if got := restarted.resolveReactionTargetAtCapture(&signalReaction{TargetAuthorUUID: rxACI}); got != rxPhone {
+		t.Fatalf("resolveReactionTargetAtCapture(unambiguous ACI-only) = %q, want %q", got, rxPhone)
+	}
+	if got := restarted.resolveReactionTargetAtCapture(&signalReaction{TargetAuthorUUID: incACIA}); got != "" {
+		t.Fatalf("resolveReactionTargetAtCapture(ambiguous ACI-only) = %q, want empty", got)
+	}
 }

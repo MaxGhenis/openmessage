@@ -814,6 +814,24 @@ func (s *Store) migrate() error {
 		)`); err != nil {
 		return fmt.Errorf("create signal_account_aliases table: %w", err)
 	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS signal_observed_phone_acis (
+			phone TEXT NOT NULL,
+			aci TEXT NOT NULL,
+			PRIMARY KEY (phone, aci)
+		)`); err != nil {
+		return fmt.Errorf("create signal_observed_phone_acis table: %w", err)
+	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS signal_message_author_acis (
+			message_id TEXT PRIMARY KEY,
+			conversation_id TEXT NOT NULL,
+			timestamp_ms INTEGER NOT NULL,
+			author_aci TEXT NOT NULL
+		)`); err != nil {
+		return fmt.Errorf("create signal_message_author_acis table: %w", err)
+	}
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_message_author_acis_lookup ON signal_message_author_acis(conversation_id, author_aci, timestamp_ms)`)
 	// Finds the newest protocol notice in each conversation for conversationColumns.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_protocol_notice ON messages(conversation_id, timestamp_ms, message_id) WHERE ` + isProtocolNotice)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
