@@ -2,13 +2,14 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ var ErrGlobalDefaultMismatch = errors.New("read receipt global_default changed c
 type ReadReceiptSettingsSnapshot struct {
 	GlobalDefault bool   `json:"global_default"`
 	Revision      uint64 `json:"revision"`
+	InstanceID    string `json:"instance_id,omitempty"`
 }
 
 // ReadReceiptSettingsStore persists the global read-receipt toggle in a
@@ -33,6 +35,7 @@ type ReadReceiptSettingsSnapshot struct {
 type ReadReceiptSettingsStore struct {
 	mu                 sync.Mutex
 	db                 *sql.DB
+	instanceID         string
 	globalDefault      bool
 	pausedUntilPersist bool
 	revision           uint64
@@ -41,12 +44,20 @@ type ReadReceiptSettingsStore struct {
 	activeSends        map[uint64]context.CancelFunc
 }
 
+func newReadReceiptInstanceID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano())
+}
+
 // OpenReadReceiptSettingsStore opens read_receipts.sqlite3 in dataDir (0600),
 // or an isolated in-memory database when dataDir is empty.
 func OpenReadReceiptSettingsStore(dataDir string) (*ReadReceiptSettingsStore, error) {
 	dsn := ":memory:"
-	if trimmed := strings.TrimSpace(dataDir); trimmed != "" {
-		absDir, err := filepath.Abs(trimmed)
+	if dataDir != "" {
+		absDir, err := filepath.Abs(dataDir)
 		if err != nil {
 			return nil, fmt.Errorf("resolve read receipt settings dir: %w", err)
 		}
@@ -99,6 +110,7 @@ func OpenReadReceiptSettingsStore(dataDir string) (*ReadReceiptSettingsStore, er
 
 	return &ReadReceiptSettingsStore{
 		db:            db,
+		instanceID:    newReadReceiptInstanceID(),
 		globalDefault: err == nil && enabledInt != 0,
 		revision:      1,
 		activeSends:   make(map[uint64]context.CancelFunc),
@@ -228,6 +240,7 @@ func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot 
 	return ReadReceiptSettingsSnapshot{
 		GlobalDefault: s.globalEnabledLocked(),
 		Revision:      s.revision,
+		InstanceID:    s.instanceID,
 	}
 }
 

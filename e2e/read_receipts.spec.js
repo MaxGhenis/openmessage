@@ -66,6 +66,12 @@ test.beforeEach(async ({ page, request }) => {
   await request.delete('/_e2e/read-receipts');
 });
 
+test.afterEach(async ({ request }) => {
+  await request.post('/api/settings', {
+    data: { read_receipts: { global_default: false } },
+  }).catch(() => {});
+});
+
 test('defaults off, sends WhatsApp and Signal text/caption receipts with exact IDs, and skips Google SMS and history sync', async ({ page, request }) => {
   const captured = await captureReadReceiptRequests(page);
   const now = Date.now();
@@ -751,6 +757,201 @@ test('pausing aborts an in-flight read-receipt request and stays paused in-tab i
   expect(askedMessageIDs(captured)).not.toContain(afterFailedPauseMsg.v2_message_id);
   expect(captured).toHaveLength(0);
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+
+  // Reconnecting SSE with unchanged server state (global_default=true at same revision)
+  // must preserve the failed in-tab pause and still send 0 receipts.
+  await page.unroute('**/api/settings');
+  const reconnectStatus = page.waitForResponse(res => res.url().endsWith('/api/status') && res.ok());
+  await page.evaluate(() => {
+    window.__openMessageTestHooks.reconnectEventStream();
+  });
+  const reconnectRes = await reconnectStatus;
+  const reconnectBody = await reconnectRes.json();
+  expect(reconnectBody.read_receipts.global_default).toBe(true);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+
+  const afterReconnectMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `After reconnect still paused ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS + 2,
+  });
+  await expect(page.locator('#messages-area')).toContainText(`After reconnect still paused ${baseTS}`);
+  await page.waitForTimeout(250);
+  expect(askedMessageIDs(captured)).not.toContain(afterReconnectMsg.v2_message_id);
+  expect(captured).toHaveLength(0);
+  expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
+});
+
+test('queues pause click during in-flight enable, rejects stale delayed responses, and keeps button disabled until hydration', async ({ context, page, request }) => {
+  // 1. Pre-hydration: when persisted state is already enabled, button stays disabled until /api/status hydrates.
+  await setLocalReadReceipts(page, true);
+  let releaseInitialStatus;
+  const initialStatusGate = new Promise(resolve => { releaseInitialStatus = resolve; });
+  let holdStatus = true;
+  await page.route('**/api/status', async (route) => {
+    if (holdStatus) {
+      await initialStatusGate;
+    }
+    await route.continue();
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('#read-receipts-btn')).toBeDisabled();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  holdStatus = false;
+  releaseInitialStatus();
+  await expect(page.locator('#read-receipts-btn')).toBeEnabled();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.unroute('**/api/status');
+  expect((await (await request.get('/api/settings')).json()).read_receipts.global_default).toBe(true);
+
+  // Reset to paused for the in-flight queue test (stay on Sarah Chen while toggling,
+  // then open Lisa Rodriguez after the queued Pause lands to verify 0 receipts are sent).
+  await setLocalReadReceipts(page, false);
+  const captured = await captureReadReceiptRequests(page);
+  const baseTS = Date.now() + 70000;
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `Queued pause check ${baseTS}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: baseTS,
+  });
+
+  // 2. Hold POST /api/settings response for Enable after server processes it (so SSE enables UI first),
+  // then click Pause while the Enable POST is still in flight.
+  let releaseEnableResp;
+  const enableRespGate = new Promise(resolve => { releaseEnableResp = resolve; });
+  let heldEnable = false;
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST' && !heldEnable) {
+      heldEnable = true;
+      const response = await route.fetch();
+      const body = await response.body();
+      await enableRespGate;
+      await route.fulfill({ response, body });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(() => {
+    window.__pauseQueuedClickFired = false;
+    const btn = document.getElementById('read-receipts-btn');
+    const obs = new MutationObserver(() => {
+      if (btn.getAttribute('aria-pressed') === 'true') {
+        obs.disconnect();
+        window.__pauseQueuedClickFired = true;
+        btn.click();
+      }
+    });
+    obs.observe(btn, { attributes: true, attributeFilter: ['aria-pressed'] });
+  });
+  await page.locator('#read-receipts-btn').click();
+  // MutationObserver clicks Pause as soon as SSE flips aria-pressed="true" while Enable POST is still in flight.
+  await page.waitForFunction(() => window.__pauseQueuedClickFired === true);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+
+  releaseEnableResp();
+  await expect.poll(async () => (await (await request.get('/api/settings')).json()).read_receipts.global_default).toBe(false);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(`Queued pause check ${baseTS}`);
+  await page.waitForTimeout(200);
+  expect(captured).toHaveLength(0);
+  await page.unroute('**/api/settings');
+
+  // 3. Delayed responses must not overwrite newer cross-tab decisions or newer SSE events:
+  //    (a) delayed Off response (rev N) arriving after another tab enabled (rev N+1)
+  //    (b) delayed failed Off arriving after another tab enabled
+  //    (c) delayed reconnect /api/status arriving after a newer SSE event
+  const pageB = await context.newPage();
+  await pageB.goto('/');
+  await expect(pageB.locator('#read-receipts-btn')).toBeEnabled();
+
+  await setLocalReadReceipts(page, true);
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+
+  // (a) Hold Tab A's Off POST response while Tab B re-enables on a newer revision.
+  let releaseOffResp;
+  const offRespGate = new Promise(resolve => { releaseOffResp = resolve; });
+  let heldOff = false;
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST' && !heldOff) {
+      heldOff = true;
+      const response = await route.fetch();
+      const body = await response.body();
+      await offRespGate;
+      await route.fulfill({ response, body });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.locator('#read-receipts-btn').click();
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await pageB.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  releaseOffResp();
+  await page.waitForTimeout(100);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.unroute('**/api/settings');
+
+  // (b) Hold a failing Off POST in Tab A while Tab B toggles Off->On to a newer revision.
+  let rejectOffResp;
+  const failOffGate = new Promise(resolve => { rejectOffResp = resolve; });
+  let heldFailOff = false;
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST' && !heldFailOff) {
+      heldFailOff = true;
+      await failOffGate;
+      await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'timeout' }) });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await pageB.locator('#read-receipts-btn').click();
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await pageB.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  rejectOffResp();
+  await page.waitForTimeout(100);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.unroute('**/api/settings');
+
+  // (c) Hold reconnect /api/status captured while disabled, then Tab B enables via SSE before status returns.
+  await setLocalReadReceipts(page, false);
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  let releaseReconnectStatus;
+  const reconnectStatusGate = new Promise(resolve => { releaseReconnectStatus = resolve; });
+  let heldReconnectStatus = false;
+  await page.route('**/api/status', async (route) => {
+    if (!heldReconnectStatus) {
+      heldReconnectStatus = true;
+      const response = await route.fetch();
+      const body = await response.body();
+      await reconnectStatusGate;
+      await route.fulfill({ response, body });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(() => {
+    window.__openMessageTestHooks.reconnectEventStream();
+  });
+  await expect.poll(() => heldReconnectStatus).toBe(true);
+  await pageB.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  releaseReconnectStatus();
+  await page.waitForTimeout(100);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.unroute('**/api/status');
+  await pageB.close();
 });
 
 test('keeps all five 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {

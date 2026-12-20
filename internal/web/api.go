@@ -263,6 +263,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
 	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
+	var settingsMu sync.Mutex
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -3152,11 +3153,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "read_receipts.global_default is required", http.StatusBadRequest)
 				return
 			}
+			settingsMu.Lock()
 			before := opts.ReadReceiptSettings.Snapshot()
 			snap, err := opts.ReadReceiptSettings.SetGlobalDefault(*req.ReadReceipts.GlobalDefault, req.ReadReceipts.ExpectedGlobalDefault)
 			if err == nil || (!*req.ReadReceipts.GlobalDefault && snap.Revision != before.Revision) {
 				publishSettings(snap)
 			}
+			settingsMu.Unlock()
 			if err != nil {
 				status := http.StatusInternalServerError
 				if errors.Is(err, ErrGlobalDefaultMismatch) {

@@ -33,9 +33,11 @@ type eventSubscriber struct {
 	notify chan struct{}
 	done   chan struct{}
 
-	mu      sync.Mutex
-	order   []string
-	pending map[string]StreamEvent
+	mu             sync.Mutex
+	order          []string
+	pending        map[string]StreamEvent
+	settingsInstID string
+	maxSettingsRev uint64
 }
 
 func newEventSubscriber() *eventSubscriber {
@@ -70,14 +72,39 @@ func (s *eventSubscriber) run() {
 	}
 }
 
+func mergePendingStreamEvent(existing, incoming StreamEvent) StreamEvent {
+	if existing.Type == EventTypeSettings && incoming.Type == EventTypeSettings &&
+		existing.ReadReceipts != nil && incoming.ReadReceipts != nil &&
+		existing.ReadReceipts.InstanceID == incoming.ReadReceipts.InstanceID &&
+		incoming.ReadReceipts.Revision < existing.ReadReceipts.Revision {
+		return existing
+	}
+	return incoming
+}
+
 func (s *eventSubscriber) enqueue(evt StreamEvent) {
 	key := streamEventKey(evt)
 
 	s.mu.Lock()
-	if _, exists := s.pending[key]; !exists {
-		s.order = append(s.order, key)
+	if evt.Type == EventTypeSettings && evt.ReadReceipts != nil {
+		inst := evt.ReadReceipts.InstanceID
+		rev := evt.ReadReceipts.Revision
+		if inst != "" && inst != s.settingsInstID {
+			s.settingsInstID = inst
+			s.maxSettingsRev = rev
+		} else if rev > 0 && rev < s.maxSettingsRev {
+			s.mu.Unlock()
+			return
+		} else if rev > s.maxSettingsRev {
+			s.maxSettingsRev = rev
+		}
 	}
-	s.pending[key] = evt
+	if prev, exists := s.pending[key]; !exists {
+		s.order = append(s.order, key)
+		s.pending[key] = evt
+	} else {
+		s.pending[key] = mergePendingStreamEvent(prev, evt)
+	}
 	if len(s.order) > subscriberMaxPending {
 		s.collapseLocked(evt)
 	}
@@ -111,8 +138,12 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 	}
 	settingsEvt, hasSettings := s.pending[EventTypeSettings]
 	if incoming.Type == EventTypeSettings {
-		settingsEvt = incoming
-		hasSettings = true
+		if hasSettings {
+			settingsEvt = mergePendingStreamEvent(settingsEvt, incoming)
+		} else {
+			settingsEvt = incoming
+			hasSettings = true
+		}
 	}
 
 	s.order = s.order[:0]

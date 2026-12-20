@@ -362,3 +362,127 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 		t.Fatalf("enabled Google dispatch = code %d body %s marks=%v", rec.Code, rec.Body.String(), gPhone.marks)
 	}
 }
+
+func TestReadReceiptSettingsStoreDistinctTrailingWhitespaceDirs(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "account")
+	dirB := filepath.Join(base, "account ")
+
+	storeA, err := OpenReadReceiptSettingsStore(dirA)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(dirA): %v", err)
+	}
+	defer func() { _ = storeA.Close() }()
+
+	storeB, err := OpenReadReceiptSettingsStore(dirB)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(dirB): %v", err)
+	}
+	defer func() { _ = storeB.Close() }()
+
+	if snapA, snapB := storeA.Snapshot(), storeB.Snapshot(); snapA.InstanceID == "" || snapB.InstanceID == "" || snapA.InstanceID == snapB.InstanceID {
+		t.Fatalf("expected distinct non-empty instance IDs: A=%+v B=%+v", snapA, snapB)
+	}
+
+	if _, err := storeA.SetGlobalDefault(true, nil); err != nil {
+		t.Fatalf("storeA.SetGlobalDefault(true): %v", err)
+	}
+	if storeB.GlobalEnabled() {
+		t.Fatal("distinct trailing-whitespace data dir shared read-receipt consent")
+	}
+
+	reopenedB, err := OpenReadReceiptSettingsStore(dirB)
+	if err != nil {
+		t.Fatalf("reopen dirB: %v", err)
+	}
+	defer func() { _ = reopenedB.Close() }()
+	if reopenedB.GlobalEnabled() {
+		t.Fatal("reopened trailing-whitespace data dir observed storeA consent")
+	}
+}
+
+func TestEventBrokerSettingsKeepsHighestRevision(t *testing.T) {
+	// Test coalescing and overflow collapse deterministically on an unstarted subscriber.
+	sub := &eventSubscriber{
+		out:     make(chan StreamEvent, subscriberChannelBuffer),
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		pending: make(map[string]StreamEvent),
+	}
+
+	sub.enqueue(StreamEvent{
+		Type: EventTypeSettings,
+		ReadReceipts: &ReadReceiptSettingsSnapshot{
+			GlobalDefault: true,
+			Revision:      3,
+			InstanceID:    "inst-1",
+		},
+	})
+	sub.enqueue(StreamEvent{
+		Type: EventTypeSettings,
+		ReadReceipts: &ReadReceiptSettingsSnapshot{
+			GlobalDefault: false,
+			Revision:      2,
+			InstanceID:    "inst-1",
+		},
+	})
+
+	evt, ok := sub.next()
+	if !ok || evt.Type != EventTypeSettings || evt.ReadReceipts == nil || evt.ReadReceipts.Revision != 3 || !evt.ReadReceipts.GlobalDefault {
+		t.Fatalf("pending settings overwritten by older rev: ok=%v snap=%+v", ok, evt.ReadReceipts)
+	}
+
+	// Even after revision 3 was drained, publishing a stale revision 2 must be dropped.
+	sub.enqueue(StreamEvent{
+		Type: EventTypeSettings,
+		ReadReceipts: &ReadReceiptSettingsSnapshot{
+			GlobalDefault: false,
+			Revision:      2,
+			InstanceID:    "inst-1",
+		},
+	})
+	if staleEvt, ok := sub.next(); ok {
+		t.Fatalf("expected stale rev 2 to be dropped after rev 3 was drained, got %+v", staleEvt)
+	}
+
+	// Overflow collapse must also preserve the higher-revision settings event.
+	sub.enqueue(StreamEvent{
+		Type: EventTypeSettings,
+		ReadReceipts: &ReadReceiptSettingsSnapshot{
+			GlobalDefault: true,
+			Revision:      5,
+			InstanceID:    "inst-1",
+		},
+	})
+	sub.mu.Lock()
+	sub.collapseLocked(StreamEvent{
+		Type: EventTypeSettings,
+		ReadReceipts: &ReadReceiptSettingsSnapshot{
+			GlobalDefault: false,
+			Revision:      4,
+			InstanceID:    "inst-1",
+		},
+	})
+	collapsed := sub.pending[EventTypeSettings]
+	sub.mu.Unlock()
+	if collapsed.ReadReceipts == nil || collapsed.ReadReceipts.Revision != 5 || !collapsed.ReadReceipts.GlobalDefault {
+		t.Fatalf("collapseLocked overwrote rev 5 with rev 4: %+v", collapsed.ReadReceipts)
+	}
+
+	// Also verify end-to-end through EventBroker.PublishSettings.
+	broker := NewEventBroker()
+	subID, ch := broker.Subscribe()
+	defer broker.Unsubscribe(subID)
+
+	broker.PublishSettings(ReadReceiptSettingsSnapshot{GlobalDefault: true, Revision: 3, InstanceID: "inst-1"})
+	first := <-ch
+	if first.Type != EventTypeSettings || first.ReadReceipts == nil || first.ReadReceipts.Revision != 3 {
+		t.Fatalf("unexpected first broker event: %+v", first)
+	}
+	broker.PublishSettings(ReadReceiptSettingsSnapshot{GlobalDefault: false, Revision: 2, InstanceID: "inst-1"})
+	broker.PublishConversations()
+	second := <-ch
+	if second.Type != EventTypeConversations {
+		t.Fatalf("expected conversations after dropped stale rev 2, got %+v", second)
+	}
+}
