@@ -605,11 +605,16 @@ func TestRound15EchoProvenanceDispatchAndReplay(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.db.QueryRowContext(ctx, `SELECT heuristic_echo FROM outbox WHERE outbox_id = 'ob-capfirst-1'`).Scan(&heur); err != nil {
+	var capHeur int
+	if err := store.db.QueryRowContext(ctx, `SELECT caption_heuristic FROM outbox WHERE outbox_id = 'ob-capfirst-1'`).Scan(&capHeur); err != nil {
 		t.Fatal(err)
 	}
-	if heur != 1 {
-		t.Fatalf("caption-first heuristic_echo = %d, want 1 preserved", heur)
+	if capHeur != 1 {
+		t.Fatalf("caption-first caption_heuristic = %d, want 1 preserved", capHeur)
+	}
+	capDeliv, ok, err := outbox.LatestDeliveryForLocalMessage(ctx, "acct", "msg-capfirst-1")
+	if err != nil || !ok || !capDeliv.HeuristicEcho {
+		t.Fatalf("LatestDeliveryForLocalMessage(caption-first) = (%+v, %v, %v), want HeuristicEcho=true", capDeliv, ok, err)
 	}
 
 	// 4. P1 #5: MarkUncertain promotes already-delivered bound message to confirmed.
@@ -1139,5 +1144,161 @@ func TestRound18DisplacementCaptionKeyAndSendAgainRace(t *testing.T) {
 	}
 	if chRes != "exact-B" || chHeur != 0 {
 		t.Fatalf("after authoritative correction: (res=%q, heur=%d), want (exact-B, 0)", chRes, chHeur)
+	}
+}
+
+func TestRound19ReviewFixes(t *testing.T) {
+	ctx := context.Background()
+	now := time.UnixMilli(20000).UTC()
+	store := openIdentityGraphTestStore(t)
+	clock := func() time.Time { return now }
+	outbox, err := NewOutboxRepository(store, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := NewMessageRepository(store, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms)
+		VALUES ('acct', 'google_messages', 1000, 1000);
+		INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms)
+		VALUES ('conv', 'acct', 'rc-1', 'direct', 1000, 1000);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P0 #1 + P1 #2: Heuristic binding preserves displaced message + reactions + fence,
+	// and authoritative correction restores A while clearing A's delivery status from B.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, legacy_send_status, legacy_send_status_at_ms, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-disp-A', 'conv', 'acct', 'phone-A', 'outgoing', 'hi', 'OUTGOING_DELIVERED', 15000, 'active', 15000, 15000, 15000);
+		INSERT INTO reactions (message_id, reactor_key, account_id, conversation_id, reactor_is_self, reactor_label, emoji, state, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-disp-A', 'self', 'acct', 'conv', 1, 'Me', '👍', 'active', 15100, 15100, 15100, 15100);
+		INSERT INTO reaction_snapshot_fences (message_id, source_seq_ms, updated_at_ms)
+		VALUES ('msg-disp-A', 15100, 15100);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := outbox.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+		OutboxID:           "ob-r19-1",
+		AccountID:          "acct",
+		ConversationID:     "conv",
+		Kind:               OutboxKindText,
+		IdempotencyKey:     "idem-r19-1",
+		PayloadHash:        "hash-r19-1",
+		Operation:          "send_text",
+		LocalMessageID:     "msg-local-1",
+		TransportRequestID: "req-r19-1",
+		ScheduledFor:       now,
+	}, Message{
+		MessageID:       "msg-local-1",
+		ConversationID:  "conv",
+		AccountID:       "acct",
+		RemoteMessageID: "req-r19-1",
+		Direction:       MessageDirectionOutgoing,
+		Body:            "hi",
+		State:           MessageStateActive,
+		OccurredAtMS:    now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.MarkUncertain(ctx, "ob-r19-1", "", "transient", "timeout", "timed out"); err != nil {
+		// MarkUncertain requires a lease; transition via state update for unit test.
+		if _, uErr := store.db.ExecContext(ctx, `UPDATE outbox SET state = 'uncertain' WHERE outbox_id = 'ob-r19-1'`); uErr != nil {
+			t.Fatal(uErr)
+		}
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-r19-1",
+		ResultRemoteID:     "phone-A",
+		Heuristic:          true,
+		Evidence:           "OUTGOING_DELIVERED",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(heuristic A): %v", err)
+	}
+	// Simulate A's delivery status having been merged onto msg-local-1 before correction.
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE messages SET legacy_send_status = 'OUTGOING_DELIVERED', legacy_send_status_at_ms = 15000 WHERE message_id = 'msg-local-1'
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-r19-1",
+		ResultRemoteID:     "exact-B",
+		Heuristic:          false,
+		Evidence:           "OUTGOING_DELIVERED",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(authoritative B): %v", err)
+	}
+	var restoredEmoji string
+	var restoredFence int64
+	if err := store.db.QueryRowContext(ctx, `SELECT emoji FROM reactions WHERE message_id = 'msg-disp-A'`).Scan(&restoredEmoji); err != nil || restoredEmoji != "👍" {
+		t.Fatalf("restored reaction = (%q, %v), want 👍", restoredEmoji, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT source_seq_ms FROM reaction_snapshot_fences WHERE message_id = 'msg-disp-A'`).Scan(&restoredFence); err != nil || restoredFence != 15100 {
+		t.Fatalf("restored fence = (%d, %v), want 15100", restoredFence, err)
+	}
+	var localStatus *string
+	if err := store.db.QueryRowContext(ctx, `SELECT legacy_send_status FROM messages WHERE message_id = 'msg-local-1'`).Scan(&localStatus); err != nil {
+		t.Fatal(err)
+	}
+	if localStatus != nil {
+		t.Fatalf("msg-local-1 legacy_send_status = %q, want NULL (A's status cleared)", *localStatus)
+	}
+
+	// 2. P1 #5: caption_heuristic remains true even if image is exact.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-cap-heur', 'conv', 'acct', 'exact-img', 'outgoing', '', 'active', 20000, 20000, 20000);
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, caption_remote_id, heuristic_echo, caption_heuristic, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-cap-heur', 'acct', 'conv', 'media', 'req-cap-heur', 'idem-cap-heur', 'hash-ch2', 'send_media', 'msg-cap-heur', 'exact-img', 'cap-heur-1', 0, 1, 'confirmed', 1, 20000, 20000, 20000);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	delivery, ok, err := outbox.LatestDeliveryForLocalMessage(ctx, "acct", "msg-cap-heur")
+	if err != nil || !ok || !delivery.HeuristicEcho {
+		t.Fatalf("LatestDeliveryForLocalMessage = (%+v, %v, %v), want HeuristicEcho=true", delivery, ok, err)
+	}
+
+	// 3. P2 #10: PreserveHistoricalSendStatus advances timestamp on repeated identical status.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, legacy_send_status, legacy_send_status_at_ms, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-hist-ts', 'conv', 'acct', 'hist-1', 'outgoing', 'hi', 'OUTGOING_FAILED', 1000, 'active', 1000, 1000, 1000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := msgs.PreserveHistoricalSendStatus(ctx, "msg-hist-ts", "OUTGOING_FAILED", 2000); err != nil {
+		t.Fatal(err)
+	}
+	var ts int64
+	if err := store.db.QueryRowContext(ctx, `SELECT legacy_send_status_at_ms FROM messages WHERE message_id = 'msg-hist-ts'`).Scan(&ts); err != nil || ts != 2000 {
+		t.Fatalf("legacy_send_status_at_ms = (%d, %v), want 2000", ts, err)
+	}
+
+	// 4. P2 #8: Exact echo confirming same heuristic ID clears heuristic_echo=0.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-same-id', 'conv', 'acct', 'same-A', 'outgoing', 'hi', 'active', 20000, 20000, 20000);
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, heuristic_echo, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-same-id', 'acct', 'conv', 'text', 'req-same-id', 'idem-same-id', 'hash-si', 'send_text', 'msg-same-id', 'same-A', 1, 'confirmed', 1, 20000, 20000, 20000);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-same-id",
+		ResultRemoteID:     "same-A",
+		Heuristic:          false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var sameHeur int
+	if err := store.db.QueryRowContext(ctx, `SELECT heuristic_echo FROM outbox WHERE outbox_id = 'ob-same-id'`).Scan(&sameHeur); err != nil || sameHeur != 0 {
+		t.Fatalf("same-ID authoritative upgrade heuristic_echo = (%d, %v), want 0", sameHeur, err)
 	}
 }

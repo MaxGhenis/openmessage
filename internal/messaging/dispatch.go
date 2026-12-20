@@ -412,6 +412,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		); err != nil {
 			return fmt.Errorf("dispatch outbox item %q: record invalid transport result: %w", item.OutboxID, err)
 		}
+		s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, nil)
 		s.signalChange()
 		return nil
 	}
@@ -704,6 +705,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		); err != nil {
 			return fmt.Errorf("dispatch outbox item %q: record invalid transport result: %w", item.OutboxID, err)
 		}
+		s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, nil)
 		s.signalChange()
 		return nil
 	}
@@ -1326,7 +1328,7 @@ func (s *MessageService) pairStoredMediaEchoes(
 	if s.skipStoredEchoRecheck {
 		return
 	}
-	var sentAtMS int64
+	sentAtMS := calledAtMS
 	if imageSentAtMS != nil {
 		sentAtMS = imageSentAtMS.Load()
 	}

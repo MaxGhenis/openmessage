@@ -589,7 +589,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 ) (bool, error) {
 	if pair.intent.captionOf == "" {
 		if pair.intent.awaitsCaption() {
-			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID, true)
+			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID, true, bridge.ClassifySendEvidence(pair.echo.status))
 		}
 		confirmedAtMS := pair.echo.occurredAtMS
 		if confirmedAtMS <= 0 {
@@ -619,6 +619,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 			ConfirmedAtMS:      confirmedAtMS,
 			CorrelateOnly:      bridge.IsNonEditableSendStatus(pair.echo.status),
 			Heuristic:          true,
+			Evidence:           bridge.ClassifySendEvidence(pair.echo.status),
 			DisplacedEcho:      displaced,
 		})
 		if err != nil {
@@ -635,6 +636,9 @@ func (r *OutboxRepository) applyEchoPairTx(
 		}
 		affected, err := res.RowsAffected()
 		return err == nil && affected > 0, err
+	}
+	if bridge.ClassifySendEvidence(pair.echo.status) != bridge.SendEvidenceDelivered {
+		return false, nil
 	}
 	nowMS, err := r.nowMS("split caption")
 	if err != nil {
@@ -668,6 +672,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	transportRequestID string,
 	remoteID string,
 	heuristic bool,
+	evidence string,
 ) (bool, error) {
 	nowMS, err := r.nowMS("bind uncertain media send")
 	if err != nil {
@@ -694,8 +699,20 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 		return false, fmt.Errorf("bind uncertain media send %q to its image's echo %q: %w", transportRequestID, remoteID, err)
 	}
 	if localMessageID.Valid {
-		if err := r.repointLocalMessage(ctx, tx, accountID, localMessageID.String, transportRequestID, remoteID); err != nil {
+		if err := r.repointLocalMessageWithDisplaced(ctx, tx, accountID, localMessageID.String, transportRequestID, remoteID, heuristic, false, nil); err != nil {
 			return false, fmt.Errorf("bind uncertain media send %q: outbox item %q: %w", transportRequestID, outboxID, err)
+		}
+		if evidence == bridge.SendEvidenceDelivered {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET legacy_send_status = COALESCE(NULLIF(trim(legacy_send_status), ''), 'OUTGOING_DELIVERED'),
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE message_id = ?
+				  AND direction = 'outgoing'
+				  AND (legacy_send_status IS NULL OR trim(legacy_send_status) = '' OR legacy_send_status IN ('OUTGOING_SENDING', 'OUTGOING_RESENDING', 'OUTGOING_YET_TO_SEND'))
+			`, nowMS, localMessageID.String); err != nil {
+				return false, fmt.Errorf("record image delivery evidence for %q: %w", localMessageID.String, err)
+			}
 		}
 	}
 	return true, nil
@@ -760,7 +777,7 @@ func (r *OutboxRepository) splitCaptionTx(
 	if heuristic {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE outbox
-			SET heuristic_echo = 1
+			SET caption_heuristic = 1
 			WHERE outbox_id = ?
 		`, outboxID); err != nil {
 			return false, fmt.Errorf("record heuristic caption provenance for outbox item %q: %w", outboxID, err)
@@ -774,7 +791,6 @@ func (r *OutboxRepository) splitCaptionTx(
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET state = 'confirmed',
-				heuristic_echo = MAX(heuristic_echo, ?),
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -784,9 +800,11 @@ func (r *OutboxRepository) splitCaptionTx(
 			WHERE outbox_id = ?
 			  AND kind = 'media'
 			  AND state = 'uncertain'
+			  AND caption_failed = 0
 			  AND result_remote_id IS NOT NULL
+			  AND result_remote_id <> ''
 			  AND result_remote_id <> transport_request_id
-		`, boolToInt(heuristic), nowMS, nowMS, outboxID); err != nil {
+		`, nowMS, nowMS, outboxID); err != nil {
 			return false, fmt.Errorf("settle outbox item %q on its caption's echo %q: %w", outboxID, echoRemoteID, err)
 		}
 	}
@@ -948,6 +966,7 @@ func (r *OutboxRepository) ConfirmBoundUncertain(
 		ResultRemoteID:     req.RemoteMessageID,
 		ConfirmedAtMS:      confirmedAtMS,
 		Heuristic:          boundHeuristicEcho != 0,
+		Evidence:           bridge.ClassifySendEvidence(req.Status),
 	})
 }
 

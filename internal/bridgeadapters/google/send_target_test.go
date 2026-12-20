@@ -1252,6 +1252,7 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 			AccountID:          reactionDispatchAccountID,
 			TransportRequestID: row.TransportRequestID,
 			RemoteMessageID:    "gm-img-genuine-echo",
+			Status:             "OUTGOING_DELIVERED",
 		}); err != nil {
 			t.Fatalf("ObserveTransportEcho(image): %v", err)
 		}
@@ -1259,6 +1260,7 @@ func TestDispatchAbandonDuringPreCaptionRecheckPreservesCaptionNotSent(t *testin
 			AccountID:          reactionDispatchAccountID,
 			TransportRequestID: row.TransportRequestID + bridge.CaptionRequestIDSuffix,
 			RemoteMessageID:    "gm-caption-genuine-echo",
+			Status:             "OUTGOING_DELIVERED",
 		}); err != nil {
 			t.Fatalf("ObserveTransportEcho(caption): %v", err)
 		}

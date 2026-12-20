@@ -885,6 +885,15 @@ func (s *MessageService) SendAgain(
 		)
 	}
 
+	resendBody := message.Body
+	resendReplyTo := message.ReplyToRemoteID
+	if payload, hasPayload, pErr := s.outbox.GetResendPayload(ctx, item.OutboxID); pErr != nil {
+		return Submission{}, fmt.Errorf("send again: read prior resend payload: %w", pErr)
+	} else if hasPayload {
+		resendBody = payload.Body
+		resendReplyTo = payload.ReplyToRemoteID
+	}
+
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
 	if err != nil {
 		return Submission{}, err
@@ -908,19 +917,19 @@ func (s *MessageService) SendAgain(
 		AccountID:       item.AccountID,
 		RemoteMessageID: newRequestID,
 		Direction:       sqlite.MessageDirectionOutgoing,
-		Body:            message.Body,
-		ReplyToRemoteID: message.ReplyToRemoteID,
+		Body:            resendBody,
+		ReplyToRemoteID: resendReplyTo,
 		State:           sqlite.MessageStateActive,
 		OccurredAtMS:    now.UnixMilli(),
 	}
-	replyToRemoteID := stringValue(message.ReplyToRemoteID)
+	replyToRemoteID := stringValue(resendReplyTo)
 
 	var resent sqlite.OutboxItem
 	var disposition sqlite.EnqueueDisposition
 	switch item.Kind {
 	case sqlite.OutboxKindText:
 		newItem.Operation = textOperation
-		newItem.PayloadHash, err = textPayloadHash(message.Body, replyToRemoteID)
+		newItem.PayloadHash, err = textPayloadHash(resendBody, replyToRemoteID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send again: hash text payload: %w", err)
 		}
@@ -936,7 +945,7 @@ func (s *MessageService) SendAgain(
 			attachment.SizeBytes,
 			attachment.MIME,
 			attachment.Filename,
-			message.Body,
+			resendBody,
 			replyToRemoteID,
 		)
 		if err != nil {
@@ -994,18 +1003,24 @@ func (s *MessageService) ObserveTransportEcho(
 		}
 	}
 
+	evidence := bridge.ClassifySendEvidence(echo.Status)
 	req := sqlite.ReconcileRequest{
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
 		CorrelateOnly:      bridge.IsNonEditableSendStatus(echo.Status),
+		Evidence:           evidence,
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
-		if bridge.IsSendingSendStatus(echo.Status) {
+		switch evidence {
+		case bridge.SendEvidenceDelivered:
+			req.CorrelateOnly = false
+		case bridge.SendEvidenceFailed:
+			req.CorrelateOnly = true
+		default:
 			return sqlite.ReconcileOutcomeNoop, nil
 		}
-		req.CorrelateOnly = bridge.IsFailedSendStatus(echo.Status)
 		req.TransportRequestID = parent
 		reconcile = s.outbox.ReconcileCaptionEcho
 	}
@@ -1479,7 +1494,7 @@ func isDisplacedRemoteConversationID(remoteID string) bool {
 }
 
 func mapEnqueueError(op string, err error) error {
-	if errors.Is(err, sqlite.ErrDisplacedConversation) {
+	if errors.Is(err, sqlite.ErrDisplacedConversation) || errors.Is(err, sqlite.ErrInvalidOutboxState) {
 		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)

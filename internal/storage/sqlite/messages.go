@@ -816,7 +816,10 @@ func (r *MessageRepository) ProjectMessage(
 			message.ConversationID,
 			message.RemoteMessageID,
 		))
-		if afterErr != nil || !naturalKeyExists || !sameProjectedMessage(existing, after) {
+		if afterErr != nil || !naturalKeyExists ||
+			!sameProjectedMessage(existing, after) ||
+			existing.Body != message.Body ||
+			!optionalStringEqual(existing.ReplyToRemoteID, message.ReplyToRemoteID) {
 			return fmt.Errorf(
 				"%w: %w: processed inbox %q does not match message natural key/content (%q, %q, %q)",
 				ErrInvalidMessage,
@@ -940,7 +943,6 @@ func (r *MessageRepository) upsertMessage(
 			END,
 			reply_to_remote_id = CASE
 				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
-				 AND messages.reply_to_remote_id IS NOT NULL
 				THEN messages.reply_to_remote_id
 				ELSE excluded.reply_to_remote_id
 			END,
@@ -1395,22 +1397,28 @@ func (r *MessageRepository) PreserveHistoricalSendStatus(
 	if err != nil {
 		return err
 	}
-	if evidenceAtMS <= 0 {
-		evidenceAtMS = nowMS
+	hasEvidenceTime := evidenceAtMS > 0
+	insertAtMS := evidenceAtMS
+	if insertAtMS <= 0 {
+		insertAtMS = nowMS
 	}
 	merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.legacy_send_status_at_ms", "inc.incoming_ts")
 	_, err = r.store.db.ExecContext(ctx, `
 		UPDATE messages
 		SET legacy_send_status = `+merged+`,
 			legacy_send_status_at_ms = CASE
-				WHEN (`+merged+`) IS inc.incoming_status THEN inc.incoming_ts
+				WHEN (`+merged+`) IS NOT messages.legacy_send_status AND (`+merged+`) IS inc.incoming_status THEN inc.insert_ts
+				WHEN (`+merged+`) IS inc.incoming_status AND inc.has_evidence_ts = 1 AND inc.incoming_ts > messages.legacy_send_status_at_ms THEN inc.incoming_ts
 				ELSE messages.legacy_send_status_at_ms
 			END,
 			updated_at_ms = MAX(updated_at_ms, ?)
-		FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
+		FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts, CAST(? AS INTEGER) AS insert_ts, CAST(? AS INTEGER) AS has_evidence_ts) AS inc
 		WHERE messages.message_id = ?
 		  AND messages.direction = 'outgoing'
-		  AND messages.legacy_send_status IS NOT (`+merged+`)
-	`, nowMS, trimmed, evidenceAtMS, messageID)
+		  AND (
+			messages.legacy_send_status IS NOT (`+merged+`)
+			OR (inc.has_evidence_ts = 1 AND (`+merged+`) IS inc.incoming_status AND inc.incoming_ts > messages.legacy_send_status_at_ms)
+		  )
+	`, nowMS, trimmed, evidenceAtMS, insertAtMS, boolToInt(hasEvidenceTime), messageID)
 	return err
 }
