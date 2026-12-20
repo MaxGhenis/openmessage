@@ -5587,7 +5587,13 @@ html[data-theme="light"] .theme-icon-moon {
   border: 1px solid rgba(220, 80, 60, 0.16);
   font-size: 13px;
   line-height: 1.4;
-  color: #d44432;
+  color: var(--bad-text);
+}
+
+.thread-feedback[data-tone="info"] {
+  background: var(--accent-glow);
+  border-color: var(--border-accent);
+  color: var(--text-primary);
 }
 
 .thread-feedback.active {
@@ -9607,7 +9613,7 @@ html[data-theme="light"] .theme-icon-moon {
         const value = btn.dataset.copy || '';
         if (!value) return;
         await copyTextToClipboard(value);
-        showThreadFeedback('Phone number copied.');
+        showThreadFeedback('Phone number copied.', 'request', 'info');
         if (closeOnCopy) closeContactPopover();
       });
     });
@@ -10076,7 +10082,7 @@ html[data-theme="light"] .theme-icon-moon {
       deselectConversation();
     }
     redrawConversationList();
-    showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`);
+    showThreadFeedback(tab === TAB_ARCHIVE ? 'Moved to Archive.' : `Moved to ${tabDisplayName(tab)}.`, 'request', 'info');
   }
 
   async function moveSelectedToTab(tab) {
@@ -10087,7 +10093,7 @@ html[data-theme="light"] .theme-icon-moon {
       ids.forEach(id => applyConversationPatch(id, { Tab: tab, tab }));
       const n = ids.length;
       exitSelectionMode();
-      showThreadFeedback(`Moved ${n} thread${n === 1 ? '' : 's'} to ${tabDisplayName(tab)}.`);
+      showThreadFeedback(`Moved ${n} thread${n === 1 ? '' : 's'} to ${tabDisplayName(tab)}.`, 'request', 'info');
     } catch (err) {
       console.error('Failed to move conversations:', err);
       showThreadFeedback(err.message || 'Failed to move threads.');
@@ -11111,11 +11117,11 @@ html[data-theme="light"] .theme-icon-moon {
           ? 'Unable to save read-receipt preference; read receipts paused.'
           : 'Unable to save read-receipt pause; read receipts paused in this tab.';
       }
-      showThreadFeedback(msg);
+      showThreadFeedback(msg, 'request', persisted ? 'info' : 'error');
       return;
     }
     scheduleVisibleReadReceiptCheck(80);
-    showThreadFeedback('Read receipts enabled.');
+    showThreadFeedback('Read receipts enabled.', 'request', 'info');
   }
 
   function syncNotificationButton() {
@@ -11167,7 +11173,7 @@ html[data-theme="light"] .theme-icon-moon {
         } catch (err) {
           console.error('Failed to open notification settings:', err);
         }
-        showThreadFeedback('Open System Settings > Notifications > OpenMessage to re-enable desktop notifications.');
+        showThreadFeedback('Open System Settings > Notifications > OpenMessage to re-enable desktop notifications.', 'request', 'info');
         return;
       }
       const shouldEnable = !notificationsAllowed();
@@ -11180,18 +11186,18 @@ html[data-theme="light"] .theme-icon-moon {
       }
       syncNotificationButton();
       if (!shouldEnable) {
-        showThreadFeedback('Desktop notifications disabled.');
+        showThreadFeedback('Desktop notifications disabled.', 'request', 'info');
         return;
       }
       if (nativeNotificationState && nativeNotificationState.enabled) {
-        showThreadFeedback('Desktop notifications enabled.');
+        showThreadFeedback('Desktop notifications enabled.', 'request', 'info');
         return;
       }
       if (notificationPermission() === 'denied') {
         showThreadFeedback('Desktop notifications are blocked in macOS notification settings.');
         return;
       }
-      showThreadFeedback('Desktop notifications remain disabled.');
+      showThreadFeedback('Desktop notifications remain disabled.', 'request', 'info');
       return;
     }
 
@@ -11204,7 +11210,7 @@ html[data-theme="light"] .theme-icon-moon {
       notificationsEnabled = false;
       persistNotificationPreference(false);
       syncNotificationButton();
-      showThreadFeedback('Desktop notifications disabled.');
+      showThreadFeedback('Desktop notifications disabled.', 'request', 'info');
       return;
     }
     if (notificationPermission() === 'denied') {
@@ -11221,7 +11227,7 @@ html[data-theme="light"] .theme-icon-moon {
     notificationsEnabled = permission === 'granted';
     persistNotificationPreference(notificationsEnabled);
     syncNotificationButton();
-    showThreadFeedback(notificationsEnabled ? 'Desktop notifications enabled.' : 'Desktop notifications remain disabled.');
+    showThreadFeedback(notificationsEnabled ? 'Desktop notifications enabled.' : 'Desktop notifications remain disabled.', 'request', 'info');
   }
 
   function rememberKnownMessage(messageID) {
@@ -11396,7 +11402,7 @@ html[data-theme="light"] .theme-icon-moon {
     if ($searchInput.value.trim()) {
       await renderConversationListPreservingSearch();
     }
-    showThreadFeedback('Left WhatsApp group.');
+    showThreadFeedback('Left WhatsApp group.', 'request', 'info');
   }
 
   async function copyTextToClipboard(text) {
@@ -11532,7 +11538,7 @@ html[data-theme="light"] .theme-icon-moon {
       return;
     }
     await copyTextToClipboard('openmessage pair --google');
-    showThreadFeedback('Pair command copied. Run `openmessage pair --google` in Terminal, paste your Messages for web cookies, then confirm the emoji on your phone.');
+    showThreadFeedback('Pair command copied. Run `openmessage pair --google` in Terminal, paste your Messages for web cookies, then confirm the emoji on your phone.', 'request', 'info');
   }
 
   function closeContextMenu() {
@@ -11979,7 +11985,7 @@ html[data-theme="light"] .theme-icon-moon {
       }
 
       closeForwardDialog();
-      showThreadFeedback(`Forwarded to ${targetName}.`);
+      showThreadFeedback(`Forwarded to ${targetName}.`, 'request', 'info');
       try {
         if (activeConvoId === targetID) {
           await loadMessages(targetID, {poll: true, forceBottom: true});
@@ -13215,7 +13221,7 @@ html[data-theme="light"] .theme-icon-moon {
       showThreadFeedback('Waiting for an earlier item in this send to finish.', 'send');
       return;
     }
-    showThreadFeedback('Retrying message...', 'send');
+    showThreadFeedback('Retrying message...', 'send', 'info');
     await flushQueuedSends();
   }
 
@@ -13226,16 +13232,18 @@ html[data-theme="light"] .theme-icon-moon {
     }
     $threadFeedback.textContent = '';
     $threadFeedback.classList.remove('active');
+    $threadFeedback.removeAttribute('data-tone');
     refreshOpenComposePopoverBounds();
   }
 
-  function showThreadFeedback(message, context = 'request') {
+  function showThreadFeedback(message, context = 'request', tone = 'error') {
     message = userFacingErrorMessage(message, context);
     if (!message) return;
     if (threadFeedbackTimer) {
       clearTimeout(threadFeedbackTimer);
     }
     $threadFeedback.textContent = message;
+    $threadFeedback.dataset.tone = tone === 'info' ? 'info' : 'error';
     $threadFeedback.classList.add('active');
     refreshOpenComposePopoverBounds();
     threadFeedbackTimer = setTimeout(() => {
@@ -16174,7 +16182,7 @@ html[data-theme="light"] .theme-icon-moon {
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      showThreadFeedback('Showing thread search result.');
+      showThreadFeedback('Showing thread search result.', 'request', 'info');
       requestAnimationFrame(() => {
         if (threadToken === activeThreadToken) scrollToMessage(messageID);
       });
@@ -16659,7 +16667,7 @@ html[data-theme="light"] .theme-icon-moon {
       autoResize();
     }
     if (sameConversation) {
-      showThreadFeedback(`Scheduled for ${formatScheduledWhen(sendAt)}.`);
+      showThreadFeedback(`Scheduled for ${formatScheduledWhen(sendAt)}.`, 'request', 'info');
     }
     return sameConversation;
   }
@@ -20322,7 +20330,7 @@ html[data-theme="light"] .theme-icon-moon {
       applyAppStatus(status || {});
       // The request only starts a reconnect or a cookie-refresh retry; say
       // "reconnected" only once the status shows it.
-      showThreadFeedback(googleStatus.connected ? 'Google Messages reconnected.' : 'Reconnecting Google Messages…');
+      showThreadFeedback(googleStatus.connected ? 'Google Messages reconnected.' : 'Reconnecting Google Messages…', 'request', 'info');
     } catch (err) {
       showGoogleError(err.message || 'Failed to reconnect Google Messages', 'reconnect');
     } finally {
@@ -20345,7 +20353,7 @@ html[data-theme="light"] .theme-icon-moon {
     try {
       await postJSON('/api/backfill', {});
       await refreshBackfillStatus().catch(() => {});
-      showThreadFeedback('Google Messages history sync started.');
+      showThreadFeedback('Google Messages history sync started.', 'request', 'info');
     } catch (err) {
       showGoogleError(err.message || 'Failed to start history sync');
     } finally {
@@ -20381,7 +20389,7 @@ html[data-theme="light"] .theme-icon-moon {
     const diagnostics = await fetchDiagnostics();
     const text = formatDiagnostics(diagnostics);
     await navigator.clipboard.writeText(text);
-    showThreadFeedback('Diagnostics copied to clipboard.');
+    showThreadFeedback('Diagnostics copied to clipboard.', 'request', 'info');
   }
 
   async function downloadDiagnostics() {
@@ -20396,7 +20404,7 @@ html[data-theme="light"] .theme-icon-moon {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 0);
-    showThreadFeedback('Diagnostics exported.');
+    showThreadFeedback('Diagnostics exported.', 'request', 'info');
   }
 
   async function reportIssue() {
@@ -20404,7 +20412,7 @@ html[data-theme="light"] .theme-icon-moon {
     const diagnosticsText = formatDiagnostics(diagnostics);
     try {
       await navigator.clipboard.writeText(diagnosticsText);
-      showThreadFeedback('Diagnostics copied. Paste them into the issue body.');
+      showThreadFeedback('Diagnostics copied. Paste them into the issue body.', 'request', 'info');
     } catch {}
     const body = [
       '## What happened',
@@ -20841,21 +20849,21 @@ html[data-theme="light"] .theme-icon-moon {
           if (action === 'toggle-favorite') {
             const willFavorite = !conversationFavoriteOf(context.conversation);
             await setConversationFavorite(context.conversation, willFavorite);
-            showThreadFeedback(willFavorite ? 'Added to favorites.' : 'Removed from favorites.');
+            showThreadFeedback(willFavorite ? 'Added to favorites.' : 'Removed from favorites.', 'request', 'info');
             return;
           }
           if (action === 'copy-number') {
             const identity = conversationPersonIdentity(context.conversation);
             if (identity && identity.number) {
               await copyTextToClipboard(identity.number);
-              showThreadFeedback('Phone number copied.');
+              showThreadFeedback('Phone number copied.', 'request', 'info');
             }
             return;
           }
           if (action.startsWith('notification:')) {
             const mode = action.split(':')[1] || NOTIFICATION_MODE_ALL;
             await setConversationNotificationMode(context.conversation, mode);
-            showThreadFeedback(`Notifications set to ${notificationModeLabel(mode).toLowerCase()}.`);
+            showThreadFeedback(`Notifications set to ${notificationModeLabel(mode).toLowerCase()}.`, 'request', 'info');
             return;
           }
           if (action.startsWith('move-tab:')) {
@@ -20941,12 +20949,12 @@ html[data-theme="light"] .theme-icon-moon {
               ? () => pendingSendFile(message._pendingSendItem)
               : info.src;
             await copyImageToClipboard(source, message.MimeType || '');
-            showThreadFeedback('Image copied.');
+            showThreadFeedback('Image copied.', 'request', 'info');
             return;
           }
           if (action === 'copy-message') {
             await copyTextToClipboard(message.Body || '');
-            showThreadFeedback('Message copied.');
+            showThreadFeedback('Message copied.', 'request', 'info');
             return;
           }
           if (action === 'open-link' && primaryURL) {
@@ -20955,7 +20963,7 @@ html[data-theme="light"] .theme-icon-moon {
           }
           if (action === 'copy-link' && primaryURL) {
             await copyTextToClipboard(primaryURL);
-            showThreadFeedback('Link copied.');
+            showThreadFeedback('Link copied.', 'request', 'info');
             return;
           }
         }
@@ -22908,7 +22916,7 @@ html[data-theme="light"] .theme-icon-moon {
     }
     scheduleOutboxRefresh(0);
     scheduleQueuedSendFlush(0);
-    showThreadFeedback('Back online. Queued messages will send when their route is connected.');
+    showThreadFeedback('Back online. Queued messages will send when their route is connected.', 'request', 'info');
   });
 
   // Native macOS app bridge. The Swift wrapper opens the Platforms overlay via

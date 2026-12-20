@@ -16301,3 +16301,42 @@ test('the viewer says why a video could not be converted', async ({ page }) => {
     await expect(viewer).toHaveCount(0);
   }
 });
+
+test('thread feedback uses neutral info tone for confirmations and red error tone for errors', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+  const feedback = page.locator('#thread-feedback');
+  const readReceiptsBtn = page.locator('#read-receipts-btn');
+  await expect(readReceiptsBtn).toBeVisible();
+
+  await readReceiptsBtn.click();
+  await expect(feedback).toHaveClass(/active/);
+  await expect(feedback).toContainText('Read receipts enabled.');
+  await expect(feedback).toHaveAttribute('data-tone', 'info');
+  const infoStyle = await feedback.evaluate(el => {
+    const s = getComputedStyle(el);
+    return { bg: s.backgroundColor, color: s.color };
+  });
+
+  await readReceiptsBtn.click();
+  await expect(feedback).toContainText('Read receipts paused.');
+  await expect(feedback).toHaveAttribute('data-tone', 'info');
+
+  // Force a real error (failed favorite update) and verify error tone stays distinct/red.
+  await page.route('**/api/conversations/*/favorite', route => route.fulfill({
+    status: 500,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'database busy' }),
+  }));
+  const favBtn = page.locator('#chat-header-favorite-btn');
+  await expect(favBtn).toBeVisible();
+  await favBtn.click();
+  await expect(feedback).toHaveClass(/active/);
+  await expect(feedback).toHaveAttribute('data-tone', 'error');
+  const errorStyle = await feedback.evaluate(el => {
+    const s = getComputedStyle(el);
+    return { bg: s.backgroundColor, color: s.color };
+  });
+  expect(errorStyle.bg).not.toBe(infoStyle.bg);
+  expect(errorStyle.color).not.toBe(infoStyle.color);
+});
