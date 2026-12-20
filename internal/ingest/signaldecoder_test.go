@@ -820,6 +820,24 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if displacedAfter.SenderIdentityID == nil || *displacedAfter.SenderIdentityID != displacedIdentityID {
 		t.Fatalf("displaced row lost sender_identity_id after oldMe replay: %+v", displacedAfter)
 	}
+	// Switching back to oldMe and replaying a verified outgoing transcript must
+	// promote oldMe's identity to IsSelf=true so EditMessageV2 allows edits.
+	reconnectedIdent, err := harness.store.GetIdentity(displacedIdentityID)
+	if err != nil || !reconnectedIdent.IsSelf {
+		t.Fatalf("reconnected oldMe identity after verified outgoing transcript = (%+v, %v), want IsSelf=true", reconnectedIdent, err)
+	}
+
+	// While account B (+15550001111) is connected, a peer reaction naming
+	// displaced account A (+15559990000) by E.164 phone number must resolve A's
+	// migrated outgoing numeric row rather than being dropped as orphaned.
+	displacedPhoneReactLine := []byte(`{"account":"+15550001111","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006700,"dataMessage":{"timestamp":1700000006700,"reaction":{"emoji":"🔥","target":{"timestamp":1700000006000,"authorNumber":"+15559990000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, displacedPhoneReactLine)); err != nil {
+		t.Fatalf("AppendIngress(displaced E.164 reaction while other account active): %v", err)
+	}
+	waitSignalCondition(t, "Signal reaction naming displaced account by E.164", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == 3
+	})
+	assertSingleActiveReaction(t, harness.reactions, displacedMessageID, "🔥", "+16505550100", false)
 
 	// A displaced previous-account local:<hash> row must never be overwritten
 	// by the current account's replay at the same timestamp.

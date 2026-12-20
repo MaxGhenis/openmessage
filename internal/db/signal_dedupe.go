@@ -42,7 +42,7 @@ const signalDuplicateMaxEditTSExpr = `CASE WHEN edited != 0 THEN (CASE WHEN sign
 const signalDuplicateRanks = `
 	SELECT
 		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id, reply_to_id,
-		signal_edit_times, reactions, signal_reaction_server_ts,
+		signal_edit_times, reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts,
 		ROW_NUMBER() OVER ranked AS rn,
 		FIRST_VALUE(message_id) OVER ranked AS kept_id,
 		FIRST_VALUE(source_id) OVER ranked AS kept_source_id
@@ -222,9 +222,10 @@ func (s *Store) dedupeSignalMessages() error {
 		editTimes      string
 		reactions      string
 		reactionServTS int64
+		desktopServTS  int64
 	}
 	mergeRows, err := tx.Query(`
-		SELECT message_id, kept_id, signal_edit_times, reactions, signal_reaction_server_ts
+		SELECT message_id, kept_id, signal_edit_times, reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts
 		FROM _signal_dedupe_ranks
 		WHERE rn > 1`)
 	if err != nil {
@@ -234,7 +235,7 @@ func (s *Store) dedupeSignalMessages() error {
 	var keptOrder []string
 	for mergeRows.Next() {
 		var dm dupMerge
-		if err := mergeRows.Scan(&dm.msgID, &dm.keptID, &dm.editTimes, &dm.reactions, &dm.reactionServTS); err != nil {
+		if err := mergeRows.Scan(&dm.msgID, &dm.keptID, &dm.editTimes, &dm.reactions, &dm.reactionServTS, &dm.desktopServTS); err != nil {
 			mergeRows.Close()
 			return err
 		}
@@ -259,8 +260,8 @@ func (s *Store) dedupeSignalMessages() error {
 			}
 		}
 		var keptReactions string
-		var keptServTS int64
-		if err := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, keptID).Scan(&keptReactions, &keptServTS); err != nil {
+		var keptServTS, keptDesktopTS int64
+		if err := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`, keptID).Scan(&keptReactions, &keptServTS, &keptDesktopTS); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -271,20 +272,22 @@ func (s *Store) dedupeSignalMessages() error {
 			messageID: keptID,
 			reactions: keptReactions,
 			serverTS:  keptServTS,
+			desktopTS: keptDesktopTS,
 		})
 		for _, dm := range dups {
 			sources = append(sources, signalReactionCopy{
 				messageID: dm.msgID,
 				reactions: dm.reactions,
 				serverTS:  dm.reactionServTS,
+				desktopTS: dm.desktopServTS,
 			})
 		}
-		mergedReactions, mergedServTS, err := mergeSignalDuplicateReactionsTx(tx, sources)
+		mergedReactions, mergedServTS, mergedDesktopTS, err := mergeSignalDuplicateReactionsTx(tx, sources)
 		if err != nil {
 			return err
 		}
-		if mergedReactions != keptReactions || mergedServTS != keptServTS {
-			if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, mergedReactions, mergedServTS, keptID); err != nil {
+		if mergedReactions != keptReactions || mergedServTS != keptServTS || mergedDesktopTS != keptDesktopTS {
+			if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ?, signal_desktop_reaction_server_ts = ? WHERE message_id = ?`, mergedReactions, mergedServTS, mergedDesktopTS, keptID); err != nil {
 				return err
 			}
 		}
@@ -409,6 +412,7 @@ type signalReactionCopy struct {
 	messageID string
 	reactions string
 	serverTS  int64
+	desktopTS int64
 }
 
 type signalDedupeReactionItem struct {
@@ -417,14 +421,18 @@ type signalDedupeReactionItem struct {
 	Actors []string `json:"actors,omitempty"`
 }
 
-func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (string, int64, error) {
+func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (string, int64, int64, error) {
 	if len(copies) == 0 {
-		return "", 0, nil
+		return "", 0, 0, nil
 	}
 	maxServTS := copies[0].serverTS
+	maxDesktopTS := copies[0].desktopTS
 	for _, c := range copies[1:] {
 		if c.serverTS > maxServTS {
 			maxServTS = c.serverTS
+		}
+		if c.desktopTS > maxDesktopTS {
+			maxDesktopTS = c.desktopTS
 		}
 	}
 	type actorMeta struct {
@@ -434,24 +442,30 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 	}
 	tombstones := map[string]actorMeta{}
 	for _, c := range copies {
-		rows, err := tx.Query(`SELECT actor_id, emoji, removed, last_server_ts FROM signal_nearby_reaction_targets WHERE message_id = ?`, c.messageID)
+		rows, err := tx.Query(`SELECT actor_id, emoji, removed, last_server_ts, is_exact FROM signal_nearby_reaction_targets WHERE message_id = ?`, c.messageID)
 		if err != nil {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 		for rows.Next() {
 			var actorID, emoji string
-			var removed int
+			var removed, isExact int
 			var lastTS int64
-			if err := rows.Scan(&actorID, &emoji, &removed, &lastTS); err != nil {
+			if err := rows.Scan(&actorID, &emoji, &removed, &lastTS, &isExact); err != nil {
 				rows.Close()
-				return "", 0, err
+				return "", 0, 0, err
+			}
+			// A retired guessed redirect/tombstone (is_exact=0, removed=1)
+			// belongs to some other missing target message and must never
+			// suppress an independent Desktop or live reaction on this message.
+			if removed != 0 && isExact == 0 {
+				continue
 			}
 			key := strings.ToLower(strings.TrimSpace(actorID))
 			if key == "" {
 				continue
 			}
 			prev, ok := tombstones[key]
-			// If an actor has both a retired guessed record (removed=1) and an
+			// If an actor has both a retired record (removed=1) and an
 			// independent active record (removed=0) on this message group, the
 			// active record must remain active rather than being suppressed by
 			// the unrelated retired redirect.
@@ -478,19 +492,30 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 			}
 		}
 		if err := rows.Close(); err != nil {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 		if err := rows.Err(); err != nil {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 	}
 
-	// Process copies from newest message-level reaction timestamp to oldest so
-	// newer emoji choices per actor take precedence when no per-actor record
-	// exists.
+	// Process copies from newest effective reaction timestamp (max of live
+	// watermark and Desktop progress, tie-broken by live watermark) to oldest
+	// so newer Desktop or live emoji choices per actor take precedence while
+	// keeping live and Desktop progress columns separate.
 	ordered := make([]signalReactionCopy, len(copies))
 	copy(ordered, copies)
+	effectiveTS := func(c signalReactionCopy) int64 {
+		if c.desktopTS > c.serverTS {
+			return c.desktopTS
+		}
+		return c.serverTS
+	}
 	sort.SliceStable(ordered, func(i, j int) bool {
+		ei, ej := effectiveTS(ordered[i]), effectiveTS(ordered[j])
+		if ei != ej {
+			return ei > ej
+		}
 		return ordered[i].serverTS > ordered[j].serverTS
 	})
 
@@ -504,9 +529,10 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 	unattributedLocked := false
 	hasAnyActor := false
 	for _, c := range ordered {
+		cEffTS := effectiveTS(c)
 		raw := strings.TrimSpace(c.reactions)
 		if raw == "" || raw == "null" || raw == "[]" {
-			if !unattributedLocked && len(actorChoices) == 0 && c.serverTS > 0 {
+			if !unattributedLocked && len(actorChoices) == 0 && cEffTS > 0 {
 				// A strictly newer empty reaction state supersedes older
 				// unattributed-only reactions (e.g. a newer removal).
 				unattributedLocked = true
@@ -533,7 +559,7 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 				hasAnyActor = true
 				key := strings.ToLower(actorTrim)
 				if _, exists := actorChoices[key]; !exists {
-					actorChoices[key] = actorChoice{raw: actorTrim, emoji: emoji, ts: c.serverTS}
+					actorChoices[key] = actorChoice{raw: actorTrim, emoji: emoji, ts: cEffTS}
 				}
 			}
 			unattr := item.Count - validActors
@@ -552,7 +578,7 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 	}
 
 	if !hasAnyActor && len(unattributedByEmoji) == 0 {
-		return "", maxServTS, nil
+		return "", maxServTS, maxDesktopTS, nil
 	}
 
 	// Reconcile per-actor choices against durable per-actor ordering records.
@@ -583,7 +609,7 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 		}
 	}
 	if len(emojiSet) == 0 {
-		return "", maxServTS, nil
+		return "", maxServTS, maxDesktopTS, nil
 	}
 	emojis := make([]string, 0, len(emojiSet))
 	for emoji := range emojiSet {
@@ -609,7 +635,7 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
-	return string(encoded), maxServTS, nil
+	return string(encoded), maxServTS, maxDesktopTS, nil
 }

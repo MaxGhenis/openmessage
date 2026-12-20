@@ -1109,6 +1109,22 @@ func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, time
 	return scanMessages(rows)
 }
 
+// GetAllMessagesByConversationAtTimestamp returns all messages in conversationID
+// at exact timestampMS without truncation.
+func (s *Store) GetAllMessagesByConversationAtTimestamp(conversationID string, timestampMS int64) ([]*Message, error) {
+	rows, err := s.db.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE conversation_id = ? AND timestamp_ms = ?
+		ORDER BY message_id ASC
+	`, conversationID, timestampMS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
 // GetSignalCompositeFallbacksBySentTimestamp returns all outgoing non-received
 // Signal composite fallback rows ("signal:<sentTS>:<hash>") with a non-empty
 // sender_number in conversationID for sentTimestampMS, without truncation.

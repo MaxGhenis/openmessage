@@ -2164,4 +2164,65 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if gotSLNear, err := b.store.GetMessageByID(slNearID); err != nil || gotSLNear == nil || gotSLNear.Body != "senderless nearby untouched" {
 		t.Fatalf("edit targeting senderless Desktop local overwrote nearby send: %+v, %v", gotSLNear, err)
 	}
+
+	// Crowded exact timestamp (10+ incoming messages sorting before a senderless
+	// Desktop signal:local: row at T) must still prevent speculative editing of
+	// an unrelated outgoing message at T+2s.
+	const crowdOff = int64(190_000)
+	const crowdTS = chainStart + crowdOff
+	for i := 0; i < 12; i++ {
+		incID := fmt.Sprintf("signal:%040x", i+1)
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: incID, ConversationID: thread, SenderName: "Peer", SenderNumber: fmt.Sprintf("+155500020%02d", i),
+			Body: fmt.Sprintf("crowd incoming %d", i), TimestampMS: crowdTS, Status: "received", IsFromMe: false,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(incID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	crowdLocalID := localOutgoingMessageID(thread, crowdTS, "")
+	crowdNearID := fmt.Sprintf("signal:%d", crowdTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: crowdLocalID, ConversationID: thread, SenderName: "Me", SenderNumber: "",
+		Body: "crowded senderless local at T", TimestampMS: crowdTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(crowdLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: crowdNearID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "crowded nearby untouched", TimestampMS: crowdTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", crowdTS+2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: crowdOff + 5_000, target: crowdOff, body: "must not edit crowded nearby", kind: "edit", mine: true}.receive(b)
+	if gotCrowdNear, err := b.store.GetMessageByID(crowdNearID); err != nil || gotCrowdNear == nil || gotCrowdNear.Body != "crowded nearby untouched" {
+		t.Fatalf("crowded-timestamp edit with senderless local overwrote nearby send: %+v, %v", gotCrowdNear, err)
+	}
+
+	// Durable ingress capture (resolveContactAddressAtCapture / observeIngress)
+	// must NOT emit an ambiguous phone ResolvedSource when two ACIs map to the
+	// same phone, so the v2 decoder preserves the explicit ACI identity.
+	b.mu.Lock()
+	b.contactByACI = map[string]string{
+		conflictACIA: conflictPhone,
+		conflictACIB: conflictPhone,
+	}
+	b.mu.Unlock()
+	if gotCap := b.resolveContactAddressAtCapture(conflictACIA); gotCap != "" {
+		t.Fatalf("resolveContactAddressAtCapture(ambiguous ACI) = %q, want empty", gotCap)
+	}
+	var capturedLines []IngressLine
+	stopObserve := b.ObserveIngressLine(func(line IngressLine) {
+		capturedLines = append(capturedLines, line)
+	})
+	defer stopObserve()
+	ambigLine := fmt.Sprintf(`{"envelope":{"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"v2 ingress edit","groupInfo":{"groupId":%q}}}}}`, conflictACIA, grpTS+6_000, grpTS, grpTS+6_000, grpID)
+	if _, err := b.processReceiveLine(chainMe, []byte(ambigLine), false); err != nil {
+		t.Fatalf("processReceiveLine(ambiguous ACI edit) = %v", err)
+	}
+	if len(capturedLines) != 1 || capturedLines[0].ResolvedSource != "" {
+		t.Fatalf("captured IngressLine.ResolvedSource for ambiguous ACI = %+v, want empty ResolvedSource", capturedLines)
+	}
 }

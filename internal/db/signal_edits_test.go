@@ -1745,6 +1745,100 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		}
 	})
 
+	t.Run("equal_desktop_ts_reconciles_durable_and_visible", func(t *testing.T) {
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:desk-eq-ts-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "equal ts", TimestampMS: 24_300, SourcePlatform: "signal", SourceID: "desk-eq-ts-x",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:desk-eq-ts-x", 100, "signal:+1", 24_300, "+1", "+21", "👍", false, true, true,
+			func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+21"]}]`, true, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:desk-eq-ts-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "equal ts", TimestampMS: 24_300, SourcePlatform: "signal", SourceID: "desk-eq-ts-x",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"❤️","count":1,"actors":["+21"]}]`, 900, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Second Desktop snapshot at the same timestamp 900 with changed emoji 😮
+		// must update BOTH visible JSON and durable record so live removal succeeds.
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:desk-eq-ts-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "equal ts", TimestampMS: 24_300, SourcePlatform: "signal", SourceID: "desk-eq-ts-x",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"😮","count":1,"actors":["+21"]}]`, 900, 0); err != nil {
+			t.Fatal(err)
+		}
+		if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+			"signal:+1", 24_300, "+1", "+21", 950,
+			func(stored, prevEmoji string) (string, bool, bool, error) {
+				if prevEmoji != "😮" {
+					return stored, false, false, nil
+				}
+				return "", true, true, nil
+			},
+		); err != nil || !handled || !changed {
+			t.Fatalf("live removal after equal-TS Desktop emoji change = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+		}
+	})
+
+	t.Run("desktop_reaction_after_guessed_add_survives_removal_and_relocation", func(t *testing.T) {
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:desk-after-guess-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk after guess X", TimestampMS: 24_400, SourcePlatform: "signal", SourceID: "desk-after-guess-x",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// 1) Guessed 👍 targeting missing 24450 lands on X.
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:desk-after-guess-x", 100, "signal:+1", 24_450, "+1", "+22", "👍", true, false, false,
+			func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+22"]}]`, true, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		// 2) Desktop reports independent exact 👍 by +22 on X at 200.
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:desk-after-guess-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk after guess X", TimestampMS: 24_400, SourcePlatform: "signal", SourceID: "desk-after-guess-x",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍","count":1,"actors":["+22"]}]`, 200, 0); err != nil {
+			t.Fatal(err)
+		}
+		// 3) Removing missing 24450 must preserve X's independent Desktop 👍.
+		if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+			"signal:+1", 24_450, "+1", "+22", 300,
+			func(string, string) (string, bool, bool, error) { return "", true, true, nil },
+		); err != nil || !handled || changed {
+			t.Fatalf("remove guessed after Desktop exact = (%v, %v, %v), want (true, false, nil)", handled, changed, err)
+		}
+		if got, err := store.GetMessageByID("signal:desk-after-guess-x"); err != nil || got == nil || !strings.Contains(got.Reactions, "👍") {
+			t.Fatalf("Desktop reaction after guessed add disappeared on removal: %+v, %v", got, err)
+		}
+	})
+
+	t.Run("desktop_upsert_rejects_cross_conversation_reassignment", func(t *testing.T) {
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:24500", ConversationID: "signal:+convY", SenderNumber: "+1",
+			Body: "conv Y numeric", TimestampMS: 24_500, IsFromMe: true, Status: "sent",
+			SourcePlatform: "signal", SourceID: "24500",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:24500", ConversationID: "signal:+convX", SenderNumber: "+1",
+			Body: "conv X must not overwrite conv Y", TimestampMS: 24_500, IsFromMe: true, Status: "sent",
+			SourcePlatform: "signal", SourceID: "24500",
+		}, "+1", []string{"+1"}, true, "", "signal:24500:convxfb", "", "", "", 0, 0)
+		if err != nil || res.FinalMessageID != "signal:24500:convxfb" {
+			t.Fatalf("cross-conversation Desktop upsert = (%+v, %v), want redirect to fallback", res, err)
+		}
+		if gotY, err := store.GetMessageByID("signal:24500"); err != nil || gotY == nil || gotY.ConversationID != "signal:+convY" || gotY.Body != "conv Y numeric" {
+			t.Fatalf("conv Y numeric message was reassigned/overwritten: %+v, %v", gotY, err)
+		}
+	})
+
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns
 	// ErrSignalOutgoingOwnerConflict when another account concurrently claimed
 	// the target row so callers can retry without carrying over borrowed fields.
@@ -2098,5 +2192,55 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	}
 	if isAfterDel, err := store.IsSignalGenuineSend("signal:8000"); err != nil || isAfterDel {
 		t.Fatalf("DeleteConversation left survivor genuine-send provenance = (%v, %v), want (false, nil)", isAfterDel, err)
+	}
+
+	// Startup dedupe must (1) NOT let a retired guessed tombstone (is_exact=0,
+	// removed=1) erase an independent Desktop reaction on the survivor, and
+	// (2) select reaction content using Desktop progress when live timestamps
+	// are zero so newer Desktop reactions win alongside Desktop progress.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:9000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "edited survivor desktop 700", TimestampMS: 9_000, Edited: true,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["+444"]}]`,
+		SourcePlatform: "signal", SourceID: "9000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = 700 WHERE message_id = 'signal:9000'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:9000a0009000a0009000a0009000a0009000a000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "unedited dup desktop 900", TimestampMS: 9_000,
+		Reactions:      `[{"emoji":"❤️","count":1,"actors":["+444"]}]`,
+		SourcePlatform: "signal", SourceID: "9000a0009000a0009000a0009000a0009000a000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = 900 WHERE message_id = 'signal:9000a0009000a0009000a0009000a0009000a000'`); err != nil {
+		t.Fatal(err)
+	}
+	// Add a retired guessed tombstone (is_exact=0, removed=1) for +444 on another
+	// missing timestamp 9050 -> must NOT erase +444's independent Desktop reaction.
+	if _, err := store.db.Exec(`
+		INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts, is_exact)
+		VALUES ('signal:+1', 9050, '+1', '+444', 'signal:9000', '😮', 1, 800, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	got9k, err := store.GetMessageByID("signal:9000")
+	if err != nil || got9k == nil || !strings.Contains(got9k.Reactions, "❤️") || strings.Contains(got9k.Reactions, "👍") {
+		t.Fatalf("dedupe Desktop progress + guessed tombstone survivor = %+v, %v; want ❤️ preserved", got9k, err)
+	}
+	var got9kDeskTS int64
+	if err := store.db.QueryRow(`SELECT signal_desktop_reaction_server_ts FROM messages WHERE message_id = 'signal:9000'`).Scan(&got9kDeskTS); err != nil || got9kDeskTS != 900 {
+		t.Fatalf("dedupe survivor signal_desktop_reaction_server_ts = %d, %v; want 900", got9kDeskTS, err)
 	}
 }

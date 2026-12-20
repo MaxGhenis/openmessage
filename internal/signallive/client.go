@@ -3773,7 +3773,17 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			return senderlessSelf, signalTargetSent, nil
 		}
 	}
-	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
+	var messages []*db.Message
+	var err error
+	if useEditTimes {
+		// Load every row at exact targetTimestamp without truncation so a
+		// crowded timestamp (e.g. 10+ incoming messages ahead of a senderless
+		// signal:local: outgoing row) never hides an unresolved exact edit
+		// candidate and triggers speculative nearby editing.
+		messages, err = b.store.GetAllMessagesByConversationAtTimestamp(conversationID, targetTimestamp)
+	} else {
+		messages, err = b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
+	}
 	if err != nil {
 		return nil, signalTargetNearby, err
 	}
@@ -4166,9 +4176,11 @@ func (b *Bridge) resolveUnambiguousContactAddress(value string) string {
 }
 
 // resolveContactAddressAtCapture resolves only from the already-loaded contact
-// cache. Unlike resolveContactAddress, it must not refresh contacts: capture is
-// on the durable tee boundary, where running signal-cli or mutating state
-// would make observation change receive behavior.
+// cache and persisted unambiguous 1:1 aliases. Unlike resolveContactAddress, it
+// must not refresh contacts: capture is on the durable tee boundary, where
+// running signal-cli or mutating state would make observation change receive
+// behavior. Ambiguous mappings (e.g. two ACIs sharing a phone) return "" so
+// callers preserve explicit ACI identities.
 func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 	value = normalizeSignalAddress(value)
 	if value == "" {
@@ -4177,10 +4189,10 @@ func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 	if strings.HasPrefix(value, "+") {
 		return value
 	}
-	b.mu.RLock()
-	resolved := normalizeSignalAddress(b.contactByACI[value])
-	b.mu.RUnlock()
-	return resolved
+	if resolved := b.resolveContactOrPersistedAddressAtCapture(value); resolved != "" && !addressesMatch(resolved, value) {
+		return resolved
+	}
+	return ""
 }
 
 func (b *Bridge) refreshContacts(account string) {

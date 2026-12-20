@@ -459,10 +459,10 @@ func decodeSignalReaction(
 	if signallive.AddressesMatch(targetAuthor, account) {
 		targetRemoteID = strconv.FormatInt(targetTimestamp, 10)
 		reactionTargetAuthor = targetAuthor
-	} else if key, err := v2keys.IdentityKey("", "signal", targetAuthor); err == nil && key.Kind == "signal_aci" {
-		// Preserve an ACI target author and timestamp so the worker can match a
-		// verified self ACI alias against an outgoing phone-number message when
-		// no incoming message holds the hashed ID.
+	} else if key, err := v2keys.IdentityKey("", "signal", targetAuthor); err == nil && (key.Kind == "signal_aci" || key.Kind == "e164") {
+		// Preserve explicit non-self ACI and E.164 target authors + timestamps
+		// so the worker can match a verified self alias or displaced-account
+		// outgoing numeric message when no incoming row holds the hashed ID.
 		reactionTargetAuthor = targetAuthor
 		reactionTargetTS = targetTimestamp
 	}

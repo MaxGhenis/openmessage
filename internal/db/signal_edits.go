@@ -1086,29 +1086,43 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, senderNum, sourceID, body, reactions, editTimes string, rxTS, deskRxTS int64, err error) {
+	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, convID, platform, senderNum, sourceID, body, reactions, editTimes string, rxTS, deskRxTS int64, err error) {
 		qErr := tx.QueryRow(
-			`SELECT is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`,
+			`SELECT conversation_id, source_platform, is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`,
 			id,
-		).Scan(&isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &rxTS, &deskRxTS)
+		).Scan(&convID, &platform, &isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &rxTS, &deskRxTS)
 		if errors.Is(qErr, sql.ErrNoRows) {
-			return false, false, false, false, "", "", "", "", "", 0, 0, nil
+			return false, false, false, false, "", "", "", "", "", "", "", 0, 0, nil
 		}
 		if qErr != nil {
-			return false, false, false, false, "", "", "", "", "", 0, 0, qErr
+			return false, false, false, false, "", "", "", "", "", "", "", 0, 0, qErr
 		}
-		return true, isFromMe, mentionsMe, edited, senderNum, sourceID, body, reactions, editTimes, rxTS, deskRxTS, nil
+		return true, isFromMe, mentionsMe, edited, convID, platform, senderNum, sourceID, body, reactions, editTimes, rxTS, deskRxTS, nil
 	}
-	existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err := loadExisting(copyMsg.MessageID)
+	existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err := loadExisting(copyMsg.MessageID)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	// Revalidate outgoing account ownership and received-only separation inside
-	// tx so neither a senderless import, a concurrent identified import from
-	// another account, nor a concurrent received-only outgoing row can merge
-	// distinct outgoing messages.
-	outgoingReceivedCollision := isGenuine && existedInTx && copyMsg.IsFromMe && exIsFromMe && strings.HasPrefix(strings.TrimSpace(exSourceID), "received:")
-	outgoingOwnerConflict := existedInTx && copyMsg.IsFromMe && exIsFromMe && !signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases)
+	// Revalidate conversation, platform, direction, outgoing account ownership,
+	// and received-only separation inside tx so neither a reassigned numeric
+	// row in another conversation, a senderless import, a concurrent identified
+	// import from another account, nor a concurrent received-only outgoing row
+	// can overwrite a distinct message.
+	if existedInTx && !copyMsg.IsFromMe && (exConversationID != copyMsg.ConversationID ||
+		exSourcePlatform != copyMsg.SourcePlatform || exIsFromMe) {
+		return SignalDesktopUpsertResult{
+			FinalMessageID: copyMsg.MessageID,
+			FinalSourceID:  copyMsg.SourceID,
+			Skipped:        true,
+		}, nil
+	}
+	outgoingReceivedCollision := isGenuine && existedInTx && copyMsg.IsFromMe && exIsFromMe &&
+		exConversationID == copyMsg.ConversationID && exSourcePlatform == copyMsg.SourcePlatform &&
+		strings.HasPrefix(strings.TrimSpace(exSourceID), "received:")
+	outgoingOwnerConflict := existedInTx && copyMsg.IsFromMe && (exConversationID != copyMsg.ConversationID ||
+		exSourcePlatform != copyMsg.SourcePlatform ||
+		!exIsFromMe ||
+		!signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases))
 	if outgoingOwnerConflict || outgoingReceivedCollision {
 		targetFallback := conflictFallbackID
 		if !outgoingOwnerConflict && outgoingReceivedCollision && targetFallback == "" {
@@ -1117,11 +1131,13 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		if targetFallback != "" && targetFallback != copyMsg.MessageID {
 			copyMsg.MessageID = targetFallback
 			copyMsg.SourceID = strings.TrimPrefix(targetFallback, "signal:")
-			existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
+			existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
 			if err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
-			if existedInTx && (!exIsFromMe ||
+			if existedInTx && (exConversationID != copyMsg.ConversationID ||
+				exSourcePlatform != copyMsg.SourcePlatform ||
+				!exIsFromMe ||
 				!signalSenderMatchesAliases(exSenderNumber, importSender, allowedSenderAliases) ||
 				(isGenuine && strings.HasPrefix(strings.TrimSpace(exSourceID), "received:"))) {
 				return SignalDesktopUpsertResult{
@@ -2144,8 +2160,9 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 			}
 		}
 	}
+	var msgConv, msgSender string
 	var msgTS int64
-	_ = tx.QueryRow(`SELECT timestamp_ms FROM messages WHERE message_id = ?`, messageID).Scan(&msgTS)
+	_ = tx.QueryRow(`SELECT conversation_id, timestamp_ms, sender_number FROM messages WHERE message_id = ?`, messageID).Scan(&msgConv, &msgTS, &msgSender)
 	if authTS, ok := signalAuthoritativeSendTSFromID(messageID); ok && authTS > 0 {
 		msgTS = authTS
 	}
@@ -2180,12 +2197,23 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	hasExactForActor := map[string]bool{}
+	hasActiveGuessedForActor := map[string]bool{}
 	for _, r := range targets {
-		if r.lastTS >= desktopServerTS {
-			continue
-		}
 		isExactTarget := r.isExact != 0 || (msgTS > 0 && r.targetTS == msgTS)
 		key := strings.ToLower(strings.TrimSpace(r.actorID))
+		if isExactTarget {
+			hasExactForActor[key] = true
+		} else if r.removed == 0 {
+			hasActiveGuessedForActor[key] = true
+		}
+		// Allow equal desktopServerTS to reconcile (since Desktop snapshots can
+		// change reaction emojis while sharing the archive's max message
+		// timestamp; strictly newer live reactions already blocked Desktop in
+		// UpsertSignalDesktopMessage).
+		if r.lastTS > desktopServerTS {
+			continue
+		}
 		if newEmoji, active := desktopByActor[key]; active {
 			// Desktop snapshots represent exact reactions on messageID. Never
 			// reactivate or overwrite unrelated guessed redirects for other
@@ -2207,6 +2235,32 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 				SET removed = 1, last_server_ts = ?
 				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
 				desktopServerTS, r.convID, r.targetTS, r.author, r.actorID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	// If Desktop reports an exact reaction on messageID for an actor currently
+	// represented ONLY by active guessed redirect(s), establish an independent
+	// exact ownership record so later removing or relocating the guessed
+	// redirect preserves Desktop's reaction on messageID.
+	if msgConv != "" && msgTS > 0 {
+		msgAuthor := strings.ToLower(strings.TrimSpace(msgSender))
+		for actorKey, newEmoji := range desktopByActor {
+			if !hasActiveGuessedForActor[actorKey] || hasExactForActor[actorKey] {
+				continue
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts, is_exact)
+				VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1)
+				ON CONFLICT(conversation_id, target_timestamp, target_author, actor_id)
+				DO UPDATE SET
+					message_id = excluded.message_id,
+					emoji = excluded.emoji,
+					removed = 0,
+					is_exact = 1,
+					last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)`,
+				msgConv, msgTS, msgAuthor, actorKey, messageID, newEmoji, desktopServerTS,
 			); err != nil {
 				return err
 			}

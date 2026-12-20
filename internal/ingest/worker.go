@@ -2238,6 +2238,23 @@ func (w *Worker) messageProjection(
 			preservedSender := strings.TrimSpace(*existingSignalOutgoing.SenderIdentityID)
 			if preservedSender != "" {
 				senderIdentityID = &preservedSender
+				// If a verified live outgoing transcript for the currently
+				// connected account matches a previously displaced outgoing row
+				// (e.g. after switching back post-migration), reconcile
+				// IsSelf=true on the active account's identity so EditMessageV2
+				// accepts edits on it.
+				if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && event.Sender.IsSelf && identityRaw(event.Sender) != "" {
+					if _, ownErr := w.resolveIdentityFor(accountID, platform, event.Sender, false); ownErr != nil {
+						return sqlite.MessageProjection{}, nil, ownErr
+					}
+					if existingIdent, gErr := w.store.GetIdentity(preservedSender); gErr == nil && !existingIdent.IsSelf {
+						existingIdent.IsSelf = true
+						existingIdent.UpdatedAtMS = time.Now().UTC().UnixMilli()
+						if uErr := w.store.UpsertIdentity(existingIdent); uErr != nil {
+							return sqlite.MessageProjection{}, nil, uErr
+						}
+					}
+				}
 			}
 		} else if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && identityRaw(event.Sender) != "" {
 			// Persist self account ownership on newly projected outgoing Signal
