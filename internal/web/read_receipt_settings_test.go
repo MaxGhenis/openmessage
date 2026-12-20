@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -541,5 +542,85 @@ func TestReadReceiptSettingsStoreExpectedRevisionInstanceAndMutationID(t *testin
 		MutationID:            "tabA-wrong-inst",
 	}); !errors.Is(err, ErrGlobalDefaultMismatch) {
 		t.Fatalf("expected ErrGlobalDefaultMismatch for wrong instance, got %v", err)
+	}
+}
+
+func TestWhatsAppPostDispatchCancelDoesNotRestoreTracker(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	settings, err := OpenReadReceiptSettingsStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = settings.Close() }()
+	if _, err := settings.SetGlobalDefault(true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker := NewReadReceiptTracker()
+	waClient := &testReceiptClient{name: "wa"}
+	const waConv = "whatsapp:15551118888@s.whatsapp.net"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: waConv, SourcePlatform: "whatsapp", LastMessageTS: 1000, Participants: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inDispatch := make(chan struct{})
+	releaseDispatch := make(chan struct{})
+	var waCalls int
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		ReadReceiptSettings: settings,
+		ReadReceiptTracker:  tracker,
+		IsConnected:         func() bool { return true },
+		SendWhatsAppReadReceipt: func(ctx context.Context, _ any, _ string, _ []string, _ string, _ time.Time) error {
+			waCalls++
+			if waCalls == 1 {
+				close(inDispatch)
+				<-releaseDispatch
+				// Simulate whatsmeow cancelling after socket write has started (no ErrSendNotDispatched).
+				return fmt.Errorf("mark WhatsApp messages read: %w", ctx.Err())
+			}
+			return nil
+		},
+	})
+
+	tracker.Add(bridge.ReadReceiptCandidate{
+		Platform: "whatsapp", RemoteConversationID: waConv, RemoteMessageID: "m-post-cancel",
+		SenderID: "+15551118888", TimestampMS: 1001, Client: waClient,
+	})
+
+	done := make(chan int, 1)
+	go func() {
+		rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+			"conversation_id": waConv,
+			"messages":        []map[string]any{{"message_id": "id1", "source_id": "m-post-cancel", "timestamp_ms": 1001}},
+		})
+		done <- rec.Code
+	}()
+
+	<-inDispatch
+	if _, err := settings.SetGlobalDefault(false, nil); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseDispatch)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("/api/read-receipts code = %d, want 200", code)
+	}
+
+	// Re-enabling and retrying must NOT re-send the already-dispatched receipt.
+	if _, err := settings.SetGlobalDefault(true, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
+		"conversation_id": waConv,
+		"messages":        []map[string]any{{"message_id": "id1", "source_id": "m-post-cancel", "timestamp_ms": 1001}},
+	})
+	if rec.Code != http.StatusOK || waCalls != 1 {
+		t.Fatalf("after post-dispatch cancel: code=%d waCalls=%d, want 200 and 1 call (not restored)", rec.Code, waCalls)
 	}
 }

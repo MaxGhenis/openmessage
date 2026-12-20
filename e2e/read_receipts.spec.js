@@ -1061,17 +1061,20 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   // (e2) Delayed Enable POST held while Off must be rejected (409) after Tab B enables and pauses.
   await setLocalReadReceipts(page, false);
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  const e2BaseSnap = (await (await request.get('/api/settings')).json()).read_receipts;
   let releaseDelayedEnable;
   const delayedEnableGate = new Promise(resolve => { releaseDelayedEnable = resolve; });
   let heldDelayedEnable = false;
   let delayedEnableStatus = 0;
+  let delayedEnableBody = null;
   await page.route('**/api/settings', async (route) => {
     if (route.request().method() === 'POST' && !heldDelayedEnable) {
       heldDelayedEnable = true;
       await delayedEnableGate;
       const response = await route.fetch();
       delayedEnableStatus = response.status();
-      await route.fulfill({ response });
+      delayedEnableBody = await response.json();
+      await route.fulfill({ response, body: JSON.stringify(delayedEnableBody) });
       return;
     }
     await route.continue();
@@ -1082,11 +1085,80 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
   await pageB.locator('#read-receipts-btn').click(); // Tab B pauses
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(async () => {
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    return snap.global_default === false && Number(snap.revision || 0) >= Number(e2BaseSnap.revision || 0) + 2;
+  }).toBe(true);
   releaseDelayedEnable();
   await expect.poll(() => delayedEnableStatus).toBe(409);
+  expect(delayedEnableBody?.read_receipts?.global_default).toBe(false);
+  expect(Number(delayedEnableBody?.read_receipts?.revision || 0)).toBeGreaterThanOrEqual(Number(e2BaseSnap.revision || 0) + 2);
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   expect((await (await request.get('/api/settings')).json()).read_receipts.global_default).toBe(false);
   await page.unroute('**/api/settings');
+
+  // (e3) Fresh Pause after cross-tab Enable SSE supersedes in-flight Enable POST sends Pause POST immediately.
+  await setLocalReadReceipts(page, false);
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  let releaseHeldEnableE3;
+  const heldEnableGateE3 = new Promise(resolve => { releaseHeldEnableE3 = resolve; });
+  let heldEnableE3 = false;
+  let e3PausePosted = false;
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      if (body?.read_receipts?.global_default === true && !heldEnableE3) {
+        heldEnableE3 = true;
+        await heldEnableGateE3;
+        await route.continue();
+        return;
+      }
+      if (body?.read_receipts?.global_default === false) {
+        e3PausePosted = true;
+      }
+    }
+    await route.continue();
+  });
+  await page.locator('#read-receipts-btn').click(); // Tab A Enable in-flight (held)
+  await expect.poll(() => heldEnableE3).toBe(true);
+  await pageB.locator('#read-receipts-btn').click(); // Tab B enables -> SSE updates Tab A to On
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#read-receipts-btn').click(); // Fresh Pause in Tab A while A's Enable is still held
+  await expect.poll(() => e3PausePosted).toBe(true);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(async () => (await (await request.get('/api/settings')).json()).read_receipts.global_default).toBe(false);
+  releaseHeldEnableE3();
+  await page.waitForTimeout(100);
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await page.unroute('**/api/settings');
+
+  // (e4) Rejected Pause (409 with global_default: true at newer revision) preserves local pause and shows warning.
+  await setLocalReadReceipts(page, true);
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      const currentSnap = (await (await request.get('/api/settings')).json()).read_receipts;
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'conflict',
+          read_receipts: {
+            global_default: true,
+            revision: Number(currentSnap.revision || 1) + 2,
+            instance_id: currentSnap.instance_id,
+          },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.locator('#read-receipts-btn').click(); // Pause rejected with 409 (server at rev+2 On)
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('.thread-feedback')).toContainText('paused in this tab');
+  await page.unroute('**/api/settings');
+  await page.reload();
+  await expect(page.locator('#read-receipts-btn')).toBeEnabled();
 
   // (f) Delayed initial /api/status from old instance must not retire the live instance (including after opening Platforms),
   // and overlapping initial + reconnect /api/status resolving out of order must not discard newer state.
@@ -1142,12 +1214,15 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   // (f2) Overlapping /api/status where oldest resolves first must not discard newer /api/status response.
   const pageD = await context.newPage();
   let dCallCount = 0;
-  let releaseSecondStatus;
-  const secondStatusGate = new Promise(resolve => { releaseSecondStatus = resolve; });
+  let releaseFirstDStatus;
+  const firstDStatusGate = new Promise(resolve => { releaseFirstDStatus = resolve; });
+  let releaseLaterDStatus;
+  const laterDStatusGate = new Promise(resolve => { releaseLaterDStatus = resolve; });
   await pageD.route('**/api/status', async (route) => {
     dCallCount += 1;
     const callNum = dCallCount;
     if (callNum === 1) {
+      await firstDStatusGate;
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -1158,7 +1233,7 @@ test('queues pause click during in-flight enable, rejects stale delayed response
       });
       return;
     }
-    await secondStatusGate;
+    await laterDStatusGate;
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -1169,12 +1244,24 @@ test('queues pause click during in-flight enable, rejects stale delayed response
     });
   });
   await pageD.goto('/');
-  await expect.poll(() => dCallCount).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => dCallCount).toBeGreaterThanOrEqual(3);
+  releaseFirstDStatus();
   await expect(pageD.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
-  releaseSecondStatus();
+  releaseLaterDStatus();
   await expect(pageD.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
   await pageD.unroute('**/api/status');
   await pageD.close();
+
+  // (f3) Transient initial /api/status failures while SSE is healthy still hydrate via retry and enable the toggle.
+  const pageE = await context.newPage();
+  await pageE.route('**/api/status', async (route) => {
+    await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'unavailable' }) });
+  });
+  await pageE.goto('/');
+  await expect(pageE.locator('#read-receipts-btn')).toBeDisabled();
+  await expect(pageE.locator('#read-receipts-btn')).toBeEnabled({ timeout: 5000 });
+  await pageE.unroute('**/api/status');
+  await pageE.close();
 
   // (g) Explicit Enable after a failed SQLite Pause + server restart with persisted On clears local pause latch on 409.
   await setLocalReadReceipts(page, true);
@@ -1209,6 +1296,47 @@ test('queues pause click during in-flight enable, rejects stale delayed response
   await page.locator('#read-receipts-btn').click(); // Explicit Enable -> 409 with rev 1, global_default: true
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
   await page.unroute('**/api/settings');
+
+  // (g2) Failed SQLite Pause (500 with temporary_pause: true) updates local revision/global_default so next Enable uses updated preconditions.
+  await setLocalReadReceipts(pageB, true);
+  const g2Snap = (await (await request.get('/api/settings')).json()).read_receipts;
+  const g2NextRev = Number(g2Snap.revision || 1) + 1;
+  let g2EnablePayload = null;
+  await pageB.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      if (body?.read_receipts?.global_default === false) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'persist failed',
+            read_receipts: { global_default: false, revision: g2NextRev, instance_id: g2Snap.instance_id, temporary_pause: true },
+          }),
+        });
+        return;
+      }
+      g2EnablePayload = body?.read_receipts;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          read_receipts: { global_default: true, revision: g2NextRev + 1, instance_id: g2Snap.instance_id },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await pageB.locator('#read-receipts-btn').click(); // Failed Pause -> 500 with temporary_pause: true at g2NextRev
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await pageB.locator('#read-receipts-btn').click(); // Next Enable -> must send expected_revision: g2NextRev, expected_global_default: false
+  await expect.poll(() => g2EnablePayload).not.toBeNull();
+  expect(g2EnablePayload.expected_revision).toBe(g2NextRev);
+  expect(g2EnablePayload.expected_global_default).toBe(false);
+  await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await pageB.unroute('**/api/settings');
   await pageB.close();
 });
 

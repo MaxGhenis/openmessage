@@ -7339,6 +7339,8 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptStreamOpenSeq = 0;
   let readReceiptStatusReqSeq = 0;
   let readReceiptLastAppliedStatusReqGen = 0;
+  let readReceiptHydrationRetryTimer = null;
+  let readReceiptHydrationRetryAttempt = 0;
   const readReceiptClientId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
     ? crypto.randomUUID()
     : `tab-${Math.random().toString(36).slice(2)}-${Date.now()}`;
@@ -11059,12 +11061,42 @@ html[data-theme="light"] .theme-icon-moon {
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
   }
 
+  function clearReadReceiptHydrationRetry() {
+    if (readReceiptHydrationRetryTimer) {
+      clearTimeout(readReceiptHydrationRetryTimer);
+      readReceiptHydrationRetryTimer = null;
+    }
+    readReceiptHydrationRetryAttempt = 0;
+  }
+
+  function scheduleReadReceiptHydrationRetry() {
+    if (readReceiptSettingsLoaded || readReceiptHydrationRetryTimer) return;
+    const delay = Math.min(1000 * Math.pow(2, readReceiptHydrationRetryAttempt), 15000);
+    readReceiptHydrationRetryAttempt += 1;
+    readReceiptHydrationRetryTimer = setTimeout(async () => {
+      readReceiptHydrationRetryTimer = null;
+      if (readReceiptSettingsLoaded) {
+        clearReadReceiptHydrationRetry();
+        return;
+      }
+      try {
+        const s = await fetchJSON('/api/settings');
+        if (s && s.read_receipts) {
+          applyReadReceiptSettings(s.read_receipts);
+        }
+      } catch {}
+      if (!readReceiptSettingsLoaded) {
+        scheduleReadReceiptHydrationRetry();
+      }
+    }, delay);
+  }
+
   function readReadReceiptsPreference() {
     if (!readReceiptSettingsLoaded || readReceiptsPausedInTab || readReceiptsFailedPauseInTab) return false;
     return readReceiptGlobalDefault === true;
   }
 
-  function applyReadReceiptSettings(snapshot, { fromMutation = false, allowLegacyRestart = false, fromStatus = false } = {}) {
+  function applyReadReceiptSettings(snapshot, { fromMutation = false, allowLegacyRestart = false, fromStatus = false, preserveLocalPause = false } = {}) {
     if (!snapshot || typeof snapshot.global_default !== 'boolean') return false;
     const rev = Number(snapshot.revision || 0);
     const inst = typeof snapshot.instance_id === 'string' ? snapshot.instance_id : '';
@@ -11085,6 +11117,8 @@ html[data-theme="light"] .theme-icon-moon {
     }
 
     const wasEnabled = readReadReceiptsPreference();
+    const wasPausedInTab = readReceiptsPausedInTab;
+    const wasFailedPauseInTab = readReceiptsFailedPauseInTab;
     if (instanceChanged) {
       retiredReadReceiptInstanceIds.add(prevInst);
     }
@@ -11093,6 +11127,7 @@ html[data-theme="light"] .theme-icon-moon {
     }
 
     readReceiptSettingsLoaded = true;
+    clearReadReceiptHydrationRetry();
     const nextGlobalDefault = snapshot.global_default === true;
     const isTemporaryPause = snapshot.temporary_pause === true;
     const globalChanged = !prevLoaded || readReceiptGlobalDefault !== nextGlobalDefault;
@@ -11123,8 +11158,11 @@ html[data-theme="light"] .theme-icon-moon {
         && snapMutationId
         && snapMutationId === readReceiptInFlightMutationId
       );
-      if (confirmedOwnOp) {
-        if (queuedReadReceiptIntent !== null) {
+      const opStaleRev = (readReceiptInFlightOriginRev > 0 && rev > readReceiptInFlightOriginRev)
+        || (readReceiptInFlightOriginRev === 0 && rev > 0);
+      const supersededOwnOp = !confirmedOwnOp && (!opSameInst || opStaleRev);
+      if (confirmedOwnOp || supersededOwnOp) {
+        if (queuedReadReceiptIntent !== null || supersededOwnOp) {
           readReceiptToggleEpoch += 1;
           readReceiptToggleInFlight = false;
           readReceiptInFlightConfirmedByServer = false;
@@ -11133,8 +11171,10 @@ html[data-theme="light"] .theme-icon-moon {
           readReceiptInFlightOriginRev = 0;
           readReceiptInFlightAppliedSeq = 0;
           readReceiptInFlightMutationId = '';
-          dispatchQueuedAfterRelease = queuedReadReceiptIntent.target;
-          queuedReadReceiptIntent = null;
+          if (queuedReadReceiptIntent !== null) {
+            dispatchQueuedAfterRelease = queuedReadReceiptIntent.target;
+            queuedReadReceiptIntent = null;
+          }
         } else {
           readReceiptInFlightConfirmedByServer = true;
         }
@@ -11143,7 +11183,7 @@ html[data-theme="light"] .theme-icon-moon {
 
     const hasQueuedPause = (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === false)
       || dispatchQueuedAfterRelease === false;
-    if (hasQueuedPause) {
+    if (hasQueuedPause || preserveLocalPause) {
       readReceiptsPausedInTab = true;
     } else if (fromMutation) {
       readReceiptsPausedInTab = false;
@@ -11163,7 +11203,9 @@ html[data-theme="light"] .theme-icon-moon {
       readReceiptsFailedPauseInTab = false;
     }
 
-    if (instanceChanged || allowLegacyRestart || rev > prevRev || !prevLoaded || globalChanged || fromMutation) {
+    const clearedLocalPause = (wasPausedInTab && !readReceiptsPausedInTab)
+      || (wasFailedPauseInTab && !readReceiptsFailedPauseInTab);
+    if (instanceChanged || allowLegacyRestart || rev > prevRev || !prevLoaded || globalChanged || clearedLocalPause) {
       readReceiptSettingsAppliedSeq += 1;
       if (!fromStatus) {
         readReceiptNonStatusAppliedSeq += 1;
@@ -11299,11 +11341,29 @@ html[data-theme="light"] .theme-icon-moon {
       if (opEpoch !== readReceiptToggleEpoch) {
         return;
       }
-      if (err && err.status === 409 && err.payload && err.payload.read_receipts) {
-        const conflictSnap = err.payload.read_receipts;
-        const clearOnExplicitEnable = nextEnabled === true && conflictSnap.global_default === true;
-        const applied = applyReadReceiptSettings(conflictSnap, { fromMutation: clearOnExplicitEnable });
-        if (conflictSnap.global_default === nextEnabled) {
+      const respSnap = err && err.payload && err.payload.read_receipts;
+      const respInst = respSnap && typeof respSnap.instance_id === 'string' ? respSnap.instance_id : '';
+      const movedToDifferentInst = Boolean(
+        opInst
+        && readReceiptSettingsInstanceId
+        && readReceiptSettingsInstanceId !== opInst
+        && (!respInst || respInst !== readReceiptSettingsInstanceId)
+      );
+      if (movedToDifferentInst) {
+        return;
+      }
+      if (err && err.status === 409 && respSnap) {
+        const clearOnExplicitEnable = nextEnabled === true && respSnap.global_default === true;
+        const preserveLocalPause = !nextEnabled && respSnap.global_default === true;
+        if (preserveLocalPause) {
+          readReceiptsPausedInTab = true;
+          readReceiptsFailedPauseInTab = true;
+        }
+        const applied = applyReadReceiptSettings(respSnap, {
+          fromMutation: clearOnExplicitEnable,
+          preserveLocalPause,
+        });
+        if (respSnap.global_default === nextEnabled) {
           if (applied && queuedReadReceiptIntent === null) {
             if (nextEnabled) {
               showThreadFeedback('Read receipts enabled.', 'request', 'info');
@@ -11313,10 +11373,16 @@ html[data-theme="light"] .theme-icon-moon {
           }
           return;
         }
+      } else if (!nextEnabled && respSnap && respSnap.global_default === false && respSnap.temporary_pause === true) {
+        readReceiptsPausedInTab = true;
+        readReceiptsFailedPauseInTab = true;
+        applyReadReceiptSettings(respSnap, { preserveLocalPause: true });
       }
 
+      const isConflict = Boolean(err && err.status === 409);
       const sameInstance = !opInst || !readReceiptSettingsInstanceId || readReceiptSettingsInstanceId === opInst;
-      const newerServerEnable = readReceiptGlobalDefault === true
+      const newerServerEnable = !isConflict
+        && readReceiptGlobalDefault === true
         && readReceiptSettingsAppliedSeq !== opAppliedSeq
         && (sameInstance ? readReceiptSettingsRevision > opRev : readReceiptSettingsRevision > 1);
 
@@ -20624,8 +20690,9 @@ html[data-theme="light"] .theme-icon-moon {
     $gmReconnectBtn.disabled = true;
     $gmReconnectBtn.textContent = 'Reconnecting...';
     try {
+      const reqToken = beginStatusReadReceiptRequest();
       const status = await postJSON('/api/google/reconnect', {});
-      applyAppStatus(status || {});
+      applyStatusWithReadReceiptGuard(status || {}, reqToken);
       // The request only starts a reconnect or a cookie-refresh retry; say
       // "reconnected" only once the status shows it.
       showThreadFeedback(googleStatus.connected ? 'Google Messages reconnected.' : 'Reconnecting Google Messages…', 'request', 'info');
@@ -20725,6 +20792,47 @@ html[data-theme="light"] .theme-icon-moon {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
+  function beginStatusReadReceiptRequest() {
+    return {
+      nonStatusAppliedSeq: readReceiptNonStatusAppliedSeq,
+      streamOpenSeq: readReceiptStreamOpenSeq,
+      reqGen: ++readReceiptStatusReqSeq,
+    };
+  }
+
+  function applyStatusWithReadReceiptGuard(status, reqToken) {
+    const snap = status && status.read_receipts;
+    const snapIsNewerSameInstance = Boolean(
+      snap
+      && snap.instance_id
+      && readReceiptSettingsInstanceId
+      && snap.instance_id === readReceiptSettingsInstanceId
+      && Number(snap.revision || 0) > readReceiptSettingsRevision
+    );
+    const skipReadReceipts = Boolean(
+      readReceiptSettingsLoaded
+      && !snapIsNewerSameInstance
+      && (reqToken.reqGen < readReceiptLastAppliedStatusReqGen
+        || readReceiptNonStatusAppliedSeq !== reqToken.nonStatusAppliedSeq
+        || readReceiptStreamOpenSeq !== reqToken.streamOpenSeq)
+    );
+    if (!skipReadReceipts && snap) {
+      readReceiptLastAppliedStatusReqGen = reqToken.reqGen;
+    }
+    const allowLegacyRestart = Boolean(
+      !skipReadReceipts
+      && snap && !snap.instance_id
+      && reqToken.streamOpenSeq > 0
+      && readReceiptNonStatusAppliedSeq === reqToken.nonStatusAppliedSeq
+      && readReceiptStreamOpenSeq === reqToken.streamOpenSeq
+    );
+    applyAppStatus(status, {
+      allowLegacyReadReceiptRestart: allowLegacyRestart,
+      skipReadReceipts,
+      fromStatus: true,
+    });
+  }
+
   async function checkStatus() {
     const wasWAConnected = !!whatsAppStatus.connected;
     const wasSignalConnected = !!signalStatus.connected;
@@ -20735,27 +20843,8 @@ html[data-theme="light"] .theme-icon-moon {
       }
     };
     try {
-      const statusReqNonStatusAppliedSeq = readReceiptNonStatusAppliedSeq;
-      const statusReqStreamOpenSeq = readReceiptStreamOpenSeq;
-      const statusReqGen = ++readReceiptStatusReqSeq;
+      const reqToken = beginStatusReadReceiptRequest();
       const status = await fetchJSON('/api/status');
-      const snap = status && status.read_receipts;
-      const skipReadReceipts = Boolean(
-        readReceiptSettingsLoaded
-        && (statusReqGen < readReceiptLastAppliedStatusReqGen
-          || readReceiptNonStatusAppliedSeq !== statusReqNonStatusAppliedSeq
-          || readReceiptStreamOpenSeq !== statusReqStreamOpenSeq)
-      );
-      if (!skipReadReceipts && snap) {
-        readReceiptLastAppliedStatusReqGen = statusReqGen;
-      }
-      const allowLegacyRestart = Boolean(
-        !skipReadReceipts
-        && snap && !snap.instance_id
-        && statusReqStreamOpenSeq > 0
-        && readReceiptNonStatusAppliedSeq === statusReqNonStatusAppliedSeq
-        && readReceiptStreamOpenSeq === statusReqStreamOpenSeq
-      );
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
       const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
       const signalCaps = status.capabilities && status.capabilities.signal ? status.capabilities.signal : null;
@@ -20777,7 +20866,10 @@ html[data-theme="light"] .theme-icon-moon {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
-      applyAppStatus(status, { allowLegacyReadReceiptRestart: allowLegacyRestart, skipReadReceipts, fromStatus: true });
+      applyStatusWithReadReceiptGuard(status, reqToken);
+      if (!readReceiptSettingsLoaded) {
+        scheduleReadReceiptHydrationRetry();
+      }
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
@@ -20788,6 +20880,9 @@ html[data-theme="light"] .theme-icon-moon {
     } catch {
       browserOnline = browserReportsOnline();
       applyAppStatus({ connected: false });
+      if (!readReceiptSettingsLoaded) {
+        scheduleReadReceiptHydrationRetry();
+      }
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
         refreshActiveThreadForStatusChange();
@@ -20913,9 +21008,25 @@ html[data-theme="light"] .theme-icon-moon {
       if (payload && payload.read_receipts) {
         applyReadReceiptSettings(payload.read_receipts);
       } else {
+        const reqAppliedSeq = readReceiptSettingsAppliedSeq;
+        const reqStreamSeq = readReceiptStreamOpenSeq;
         fetchJSON('/api/settings')
-          .then(s => { if (s && s.read_receipts) applyReadReceiptSettings(s.read_receipts); })
-          .catch(() => {});
+          .then(s => {
+            const snap = s && s.read_receipts;
+            if (!snap) return;
+            const snapIsNewerSameInstance = Boolean(
+              snap.instance_id
+              && readReceiptSettingsInstanceId
+              && snap.instance_id === readReceiptSettingsInstanceId
+              && Number(snap.revision || 0) > readReceiptSettingsRevision
+            );
+            if ((readReceiptSettingsAppliedSeq === reqAppliedSeq && readReceiptStreamOpenSeq === reqStreamSeq) || snapIsNewerSameInstance) {
+              applyReadReceiptSettings(snap);
+            }
+          })
+          .catch(() => {
+            if (!readReceiptSettingsLoaded) scheduleReadReceiptHydrationRetry();
+          });
       }
     });
     source.addEventListener('conversations', () => {

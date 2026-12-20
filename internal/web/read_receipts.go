@@ -394,7 +394,12 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			continue
 		}
 
-		putBack := nothingWentOut(err) || (dispatchCtx.Err() != nil && isPlainCancelErr(err))
+		// Only restore the receipt to the tracker when we have explicit
+		// evidence nothing was dispatched (e.g., ErrSendNotDispatched or
+		// bridge.DispatchNotCalled). A bare or wrapped context.Canceled from
+		// whatsmeow can occur after noisesocket has already started the socket
+		// write goroutine.
+		putBack := nothingWentOut(err)
 		for _, item := range batch.items {
 			d.tracker.FinishSend(item.entry, putBack)
 			if !putBack {
