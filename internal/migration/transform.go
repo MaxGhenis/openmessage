@@ -627,6 +627,12 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, displaced
 				switch {
 				case strings.EqualFold(actor, "me") || isOwnReactionActor(platform, actor, normalizedActor, ownNumbers[platform]):
 					row.ReactorKey, row.ReactorIsSelf, row.ReactorLabel = sqlite.SelfReactorKey, true, sqlite.SelfReactorLabel
+					if platform == "signal" && normalizedActor != "" && !strings.EqualFold(actor, "me") {
+						if key, err := addIdentity(state, conversation.Account, normalizedActor, "", true, 5); err == nil {
+							id := identityID(key)
+							row.ReactorIdentityID = &id
+						}
+					}
 				case actor == "":
 					row.ReactorKey = "anon:" + emoji
 				default:

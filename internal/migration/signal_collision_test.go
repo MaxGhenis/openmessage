@@ -973,4 +973,16 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if preservedRxCount != 2 {
 		t.Fatalf("unverified phone+ACI reactions preserved = %d, want 2 (neither dropped)", preservedRxCount)
 	}
+	// Connecting a third account after migration must demote the elected ACI
+	// 'self' reaction under its own ACI identity instead of overwriting the
+	// phone reaction, preserving both distinct active reactions.
+	v2Store10, err := sqlite.Open(staged10)
+	mustNoError(t, err)
+	defer v2Store10.Close()
+	mustNoError(t, v2Store10.ReconcileActiveSignalSelf("signal-primary", "+15559990009"))
+	var postSwitchRxCount int
+	mustNoError(t, target10.QueryRow(`SELECT COUNT(*) FROM reactions WHERE state = 'active'`).Scan(&postSwitchRxCount))
+	if postSwitchRxCount != 2 {
+		t.Fatalf("unverified phone+ACI reactions after third account connect = %d, want 2", postSwitchRxCount)
+	}
 }

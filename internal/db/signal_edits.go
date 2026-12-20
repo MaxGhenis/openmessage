@@ -331,7 +331,17 @@ func (s *Store) setSignalReplyToIfUnresolvedChecked(
 				break
 			}
 		}
-		if trimmedReplySender != "" && hasExpectedSender {
+		if trimmedReplySender == "" {
+			if hasExpectedSender {
+				// Original replying row had an explicit sender; reject if
+				// concurrently replaced by a senderless outgoing row.
+				return false, nil
+			}
+		} else if !hasExpectedSender {
+			// Original replying row was senderless; reject if concurrently
+			// replaced by an explicitly identified message from another account.
+			return false, nil
+		} else {
 			matched := false
 			for _, cand := range expectedReplySenders {
 				if trimmed := strings.TrimSpace(cand); trimmed != "" && strings.EqualFold(trimmed, trimmedReplySender) {
@@ -342,10 +352,6 @@ func (s *Store) setSignalReplyToIfUnresolvedChecked(
 			if !matched {
 				return false, nil
 			}
-		} else if trimmedReplySender != "" && !hasExpectedSender {
-			// Original replying row was senderless; reject if concurrently
-			// replaced by an explicitly identified message from another account.
-			return false, nil
 		}
 	}
 	if checkAuthor {
@@ -956,7 +962,7 @@ func signalAuthoritativeSendTSFromID(messageID string) (int64, bool) {
 // genuine-send provenance, transfers placeholder edit history, and deletes
 // placeholderID in one SQLite transaction.
 func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo, false)
+	return s.upsertSignalMessageWithConvo(m, nil, nil, "", placeholderID, copyReplyTo, false, nil)
 }
 
 // UpsertSignalOutgoingMessage atomically revalidates outgoing conversation and

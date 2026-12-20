@@ -3210,17 +3210,20 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 				messageTimestamp = existingMsg.TimestampMS
 			}
 			if exactMatch {
-				// Deterministic matches keep any valid existing link, and can repair an
-				// initially empty or dangling link once the quoted target has arrived.
+				// Deterministic matches keep any valid existing link directly
+				// from current transactional state (avoid writing a pre-read
+				// snapshot back without revalidation if the target was deleted
+				// and reassigned), repairing only when currently empty/invalid.
 				if existingReply := strings.TrimSpace(existingMsg.ReplyToID); existingReply != "" {
 					if valid, err := b.store.HasValidSignalReplyTarget(conversationID, messageID, existingReply); err == nil && valid {
-						replyToID = existingReply
+						replyToID = ""
 						replyAuth = nil
 					}
 				}
 			} else {
-				// The match can be a guess by text, so the quote may be another send's.
-				replyToID = existingMsg.ReplyToID
+				// The match can be a guess by text, so leave reply_to_id empty
+				// to preserve the current transactional link in SQLite.
+				replyToID = ""
 				replyAuth = nil
 			}
 		}
@@ -3456,10 +3459,16 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		// A guess at the nearest message keeps its link: it can be the very message
 		// that the edit quotes. Also reject self-links (e.g. an earlier send whose
 		// confirmation time collided with a missing reply's sent timestamp).
+		// When the edit does not supply a fresh validated quote, leave
+		// updated.ReplyToID empty so the SQL UPDATE preserves the current
+		// transactional reply_to_id rather than restoring a stale pre-read link
+		// after target deletion/reassignment.
 		var editReplyAuth *db.SignalReplyTargetAuth
 		if replyToID != "" && replyToID != updated.MessageID && match != signalTargetNearby {
 			updated.ReplyToID = replyToID
 			editReplyAuth = replyAuth
+		} else {
+			updated.ReplyToID = ""
 		}
 		if len(dataMessage.Attachments) > 0 {
 			updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
@@ -4762,6 +4771,11 @@ func (b *Bridge) accountAliases(account string) []string {
 		for aci, phone := range b.contactByACI {
 			addEdge(aci, phone)
 		}
+		for phone, acis := range b.observedPhoneACIs {
+			for aci := range acis {
+				addEdge(aci, phone)
+			}
+		}
 		b.mu.RUnlock()
 		if b.store != nil {
 			if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
@@ -5225,7 +5239,11 @@ func (b *Bridge) observePhoneACI(phone, aci string) {
 		b.observedPhoneACIs[phoneKey] = map[string]struct{}{}
 	}
 	b.observedPhoneACIs[phoneKey][normACI] = struct{}{}
+	store := b.store
 	b.mu.Unlock()
+	if store != nil {
+		_ = store.RecordSignalAccountAlias(normPhone, normACI)
+	}
 }
 
 func (b *Bridge) observeEnvelopeIdentities(env *signalEnvelope) {

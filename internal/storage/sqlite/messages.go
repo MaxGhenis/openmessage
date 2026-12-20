@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -121,6 +122,25 @@ func (r *MessageRepository) AppendInbox(
 		return "", err
 	}
 
+	if record.Codec == "signal.jsonrpc" {
+		if legacyKey, incomingACI, ok := legacySignalCombinedDedupeKey(record.DedupeKey); ok {
+			var legacyInboxID string
+			var legacyPayload []byte
+			lErr := r.store.db.QueryRowContext(
+				ctx,
+				`SELECT inbox_id, payload FROM inbox WHERE account_id = ? AND dedupe_key = ?`,
+				record.AccountID,
+				legacyKey,
+			).Scan(&legacyInboxID, &legacyPayload)
+			if lErr == nil && storedSignalPayloadMatchesACI(legacyPayload, incomingACI) {
+				return legacyInboxID, nil
+			}
+			if lErr != nil && !errors.Is(lErr, sql.ErrNoRows) {
+				return "", fmt.Errorf("append inbox %q: check legacy signal dedupe key: %w", record.InboxID, lErr)
+			}
+		}
+	}
+
 	result, err := r.store.db.ExecContext(ctx, `
 		INSERT INTO inbox (
 			inbox_id,
@@ -172,6 +192,60 @@ func (r *MessageRepository) AppendInbox(
 		)
 	}
 	return existingID, nil
+}
+
+// legacySignalCombinedDedupeKey decomposes a combined-field Signal dedupe key
+// ("env:<phone>:<aci>:<ts>") into the pre-upgrade key ("env:<phone>:<ts>") and
+// explicit ACI so WAL replays across upgrades deduplicate identical envelopes
+// without collapsing distinct ACIs sharing the same phone.
+func legacySignalCombinedDedupeKey(dedupeKey string) (legacyKey, aci string, ok bool) {
+	rest, hasPrefix := strings.CutPrefix(strings.TrimSpace(dedupeKey), "env:")
+	if !hasPrefix {
+		return "", "", false
+	}
+	parts := strings.Split(rest, ":")
+	if len(parts) != 3 || !strings.HasPrefix(parts[0], "+") || parts[1] == "" || strings.HasPrefix(parts[1], "+") || parts[2] == "" {
+		return "", "", false
+	}
+	return "env:" + parts[0] + ":" + parts[2], parts[1], true
+}
+
+func storedSignalPayloadMatchesACI(payload []byte, targetACI string) bool {
+	if len(payload) == 0 || strings.TrimSpace(targetACI) == "" {
+		return false
+	}
+	var frame struct {
+		Line json.RawMessage `json:"line"`
+	}
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
+		return false
+	}
+	var probe struct {
+		Envelope struct {
+			SourceServiceID string `json:"sourceServiceId"`
+			SourceUUID      string `json:"sourceUuid"`
+		} `json:"envelope"`
+		Result *struct {
+			Envelope struct {
+				SourceServiceID string `json:"sourceServiceId"`
+				SourceUUID      string `json:"sourceUuid"`
+			} `json:"envelope"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(frame.Line, &probe); err != nil {
+		return false
+	}
+	storedACI := strings.TrimSpace(probe.Envelope.SourceServiceID)
+	if storedACI == "" {
+		storedACI = strings.TrimSpace(probe.Envelope.SourceUUID)
+	}
+	if storedACI == "" && probe.Result != nil {
+		storedACI = strings.TrimSpace(probe.Result.Envelope.SourceServiceID)
+		if storedACI == "" {
+			storedACI = strings.TrimSpace(probe.Result.Envelope.SourceUUID)
+		}
+	}
+	return storedACI != "" && strings.EqualFold(storedACI, strings.TrimSpace(targetACI))
 }
 
 // Unprocessed returns durable frames in receipt order. Multiple workers may

@@ -581,19 +581,30 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.MessagesDuplicate++
 				skippedToSurvivor[msg.MessageID] = survivorID
 				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
-					if !insertedIDs[survivorID] {
-						if _, seen := replyBefore[survivorID]; !seen {
-							if surv, _ := store.GetMessageByID(survivorID); surv != nil {
+					surv, _ := store.GetMessageByID(survivorID)
+					if surv != nil && surv.IsFromMe == msg.IsFromMe &&
+						(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
+							signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx)) {
+						if !insertedIDs[survivorID] {
+							if _, seen := replyBefore[survivorID]; !seen {
 								replyBefore[survivorID] = surv.ReplyToID
 							}
 						}
+						var replySenders []string
+						if survSender := strings.TrimSpace(surv.SenderNumber); survSender != "" {
+							replySenders = signalDesktopAccountAliases(survSender, aliasIdx)
+						} else if msgSender := strings.TrimSpace(msg.SenderNumber); msgSender != "" {
+							replySenders = signalDesktopAccountAliases(msgSender, aliasIdx)
+						}
+						deferredReplies = append(deferredReplies, deferredReply{
+							messageID:            survivorID,
+							expectedSourceID:     strings.TrimSpace(survivorSourceID),
+							expectedIsFromMe:     surv.IsFromMe,
+							expectedReplySenders: replySenders,
+							conversationID:       msg.ConversationID,
+							quoteJSON:            row.QuoteJSON,
+						})
 					}
-					deferredReplies = append(deferredReplies, deferredReply{
-						messageID:        survivorID,
-						expectedSourceID: strings.TrimSpace(survivorSourceID),
-						conversationID:   msg.ConversationID,
-						quoteJSON:        row.QuoteJSON,
-					})
 				}
 				continue
 			}

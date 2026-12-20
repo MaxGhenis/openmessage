@@ -212,9 +212,6 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 		SetActiveAccountObserver(func(accountID, connectedAccount string) error) error
 	}); ok && platform == bridge.PlatformSignal {
 		if err := observable.SetActiveAccountObserver(func(acctID, connectedAccount string) error {
-			if err := s.Store.ReconcileActiveSignalSelf(acctID, connectedAccount); err != nil {
-				return err
-			}
 			s.signalActiveMu.Lock()
 			w := s.worker
 			if s.signalActiveAccounts == nil {
@@ -223,9 +220,9 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 			s.signalActiveAccounts[acctID] = connectedAccount
 			s.signalActiveMu.Unlock()
 			if w != nil {
-				w.SetActiveSignalAccount(acctID, connectedAccount)
+				return w.ReconcileActiveSignalAccount(acctID, connectedAccount)
 			}
-			return nil
+			return s.Store.ReconcileActiveSignalSelf(acctID, connectedAccount)
 		}); err != nil {
 			return fmt.Errorf("register v2 adapter %q: reconcile active Signal self: %w", accountID, err)
 		}

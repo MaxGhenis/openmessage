@@ -1363,18 +1363,73 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	waitSignalCondition(t, "connected self reaction applied", func() bool {
 		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforePinnedRx+1
 	})
+	beforePinnedRemoved := harness.counters.Snapshot(signalDecoderAccountID).ReactionsRemoved
 	staleSelfRemove := []byte(`{"account":"+15554440000","envelope":{"sourceNumber":"+15554440000","timestamp":1700000015400,"syncMessage":{"sentMessage":{"timestamp":1700000015400,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","reaction":{"emoji":"🔥","isRemove":true,"target":{"timestamp":1700000015100,"authorNumber":"+16505550100"}}}}}}`)
 	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, staleSelfRemove, "", "+16505550100")); err != nil {
 		t.Fatalf("AppendIngress(staleSelfRemove): %v", err)
 	}
 	waitSignalCondition(t, "stale sent reaction remove processed", func() bool {
-		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforePinnedRx+2
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsRemoved == beforePinnedRemoved+1
 	})
 	staleMsg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, staleRemoteID)
 	if err != nil {
 		t.Fatalf("GetMessageByRemote(staleRemoteID): %v", err)
 	}
-	assertSingleActiveReaction(t, harness.reactions, staleMsg.MessageID, "🔥", sqlite.SelfReactorLabel, true)
+	assertSingleActiveReaction(t, harness.reactions, staleMsg.MessageID, "🔥", "+15551230000", true)
+	// Upgrade WAL dedupe compatibility: a pre-upgrade inbox row keyed by
+	// legacy "env:<phone>:<ts>" must deduplicate a replayed combined-field
+	// envelope ("env:<phone>:<aci>:<ts>") for the SAME ACI, while allowing a
+	// distinct ACI sharing that phone at the same timestamp.
+	const upgPhone = "+15559997777"
+	const upgACIA = "cccccccc-1111-2222-3333-444444444444"
+	const upgACIB = "dddddddd-1111-2222-3333-444444444444"
+	const upgTS = int64(1_700_000_015_450)
+	upgLineA := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015450,"dataMessage":{"timestamp":1700000015450,"message":"upgrade same ACI"}}}`)
+	upgLineB := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"dddddddd-1111-2222-3333-444444444444","timestamp":1700000015450,"dataMessage":{"timestamp":1700000015450,"message":"upgrade other ACI"}}}`)
+	recUpgA, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, upgLineA, upgACIA, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(upgLineA): %v", err)
+	}
+	legacyInboxID, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      "legacy-upg-a",
+		AccountID:    signalDecoderAccountID,
+		Generation:   1,
+		DedupeKey:    fmt.Sprintf("env:%s:%d", upgPhone, upgTS),
+		Codec:        SignalJSONRPCCodec,
+		CodecVersion: SignalJSONRPCCodecVersion,
+		Payload:      recUpgA.Payload,
+	})
+	if err != nil || legacyInboxID != "legacy-upg-a" {
+		t.Fatalf("AppendInbox(legacy A) = (%q, %v), want legacy-upg-a", legacyInboxID, err)
+	}
+	replayedID, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      "upgraded-replay-a",
+		AccountID:    signalDecoderAccountID,
+		Generation:   2,
+		DedupeKey:    recUpgA.DedupeKey,
+		Codec:        SignalJSONRPCCodec,
+		CodecVersion: SignalJSONRPCCodecVersion,
+		Payload:      recUpgA.Payload,
+	})
+	if err != nil || replayedID != "legacy-upg-a" {
+		t.Fatalf("AppendInbox(upgraded replay A) = (%q, %v), want dedupe to legacy-upg-a", replayedID, err)
+	}
+	recUpgB, _, err := BuildSignalIngress(signalDecoderAccountID, 2, signalSelf, upgLineB, upgACIB, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(upgLineB): %v", err)
+	}
+	distinctID, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      "upgraded-distinct-b",
+		AccountID:    signalDecoderAccountID,
+		Generation:   2,
+		DedupeKey:    recUpgB.DedupeKey,
+		Codec:        SignalJSONRPCCodec,
+		CodecVersion: SignalJSONRPCCodecVersion,
+		Payload:      recUpgB.Payload,
+	})
+	if err != nil || distinctID != "upgraded-distinct-b" {
+		t.Fatalf("AppendInbox(distinct ACI B) = (%q, %v), want new inbox row upgraded-distinct-b", distinctID, err)
+	}
 	// Reset connected pin so subsequent legacy multi-account test sections
 	// exercising revPhone (+15557778888) continue freely.
 	harness.worker.SetActiveSignalAccount(signalDecoderAccountID, "")
@@ -1653,7 +1708,7 @@ func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing
 	waitSignalCondition(t, "Signal sent self-reaction echo", func() bool {
 		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == 2
 	})
-	assertSingleActiveReaction(t, harness.reactions, targetMessageID, "🔥", "", true)
+	assertSingleActiveReaction(t, harness.reactions, targetMessageID, "🔥", "+15551230000", true)
 
 	// Replaying the same durable echo must converge on the same self row.
 	if err := harness.sink.AppendIngress(context.Background(), selfRecord); err != nil {
@@ -1663,7 +1718,7 @@ func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing
 		snapshot := harness.counters.Snapshot(signalDecoderAccountID)
 		return snapshot.Deduped == 1 && snapshot.DecodedEvents == 4
 	})
-	assertSingleActiveReaction(t, harness.reactions, targetMessageID, "🔥", "", true)
+	assertSingleActiveReaction(t, harness.reactions, targetMessageID, "🔥", "+15551230000", true)
 
 	appendLine("orphan", `{"account":"+15551230000","envelope":{"sourceNumber":"+15551234567","sourceName":"Taylor","timestamp":1700000006123,"dataMessage":{"timestamp":1700000006123,"reaction":{"emoji":"😂","target":{"timestamp":1700000000888,"authorNumber":"+15551230000"}}}}}`)
 	waitSignalCondition(t, "Signal orphan reaction", func() bool {

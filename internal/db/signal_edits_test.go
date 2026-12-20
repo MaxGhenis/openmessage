@@ -2223,6 +2223,23 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if gotReplacedRep, err := store.GetMessageByID("signal:24995"); err != nil || gotReplacedRep == nil || gotReplacedRep.ReplyToID != "" {
 			t.Fatalf("deferred quote attached to replacement reply row owned by B: %+v, %v", gotReplacedRep, err)
 		}
+		// 15) SetSignalReplyToIfUnresolvedChecked also rejects a senderless
+		// replacement of an originally identified replying row.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:24996", ConversationID: "signal:+1", SenderNumber: "",
+			Body: "senderless replacement reply row", TimestampMS: 24_996, IsFromMe: true, SourcePlatform: "signal", SourceID: "24996",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if updated, err := store.SetSignalReplyToIfUnresolvedChecked(
+			"signal:24996", "24996", true, []string{"+15551110000"},
+			"signal:24960", []string{"+15552220000"}, false,
+		); err != nil || updated {
+			t.Fatalf("SetSignalReplyToIfUnresolvedChecked(senderless replacement) = (%v, %v), want (false, nil)", updated, err)
+		}
+		if gotSLRep, err := store.GetMessageByID("signal:24996"); err != nil || gotSLRep == nil || gotSLRep.ReplyToID != "" {
+			t.Fatalf("deferred quote attached to senderless replacement row: %+v, %v", gotSLRep, err)
+		}
 	})
 
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns

@@ -122,6 +122,8 @@ type Worker struct {
 	changeMu sync.Mutex
 	changed  chan struct{}
 
+	signalSwitchMu         sync.Mutex
+	currentSignalGen       bridge.Generation
 	signalActiveMu         sync.Mutex
 	signalConnectedAccount map[string]string
 	signalMaxGeneration    map[string]bridge.Generation
@@ -690,6 +692,25 @@ func (w *Worker) SetActiveSignalAccount(accountID, connectedAccount string) {
 	w.signalActiveMu.Unlock()
 }
 
+// ReconcileActiveSignalAccount atomically serializes connection-time Signal
+// self-identity and reaction-key reconciliation with live Signal frame
+// ingestion so an in-flight stale frame cannot interleave between account
+// switch preparation and commit.
+func (w *Worker) ReconcileActiveSignalAccount(accountID, connectedAccount string) error {
+	if w == nil {
+		return nil
+	}
+	w.signalSwitchMu.Lock()
+	defer w.signalSwitchMu.Unlock()
+	if w.store != nil {
+		if err := w.store.ReconcileActiveSignalSelf(accountID, connectedAccount); err != nil {
+			return err
+		}
+	}
+	w.SetActiveSignalAccount(accountID, connectedAccount)
+	return nil
+}
+
 func (w *Worker) canReconcileSignalSelf(accountID, candidateAccount string, generation bridge.Generation) bool {
 	if w == nil {
 		return false
@@ -700,6 +721,9 @@ func (w *Worker) canReconcileSignalSelf(accountID, candidateAccount string, gene
 	}
 	w.signalActiveMu.Lock()
 	defer w.signalActiveMu.Unlock()
+	if generation == 0 {
+		generation = w.currentSignalGen
+	}
 	if connected := strings.TrimSpace(w.signalConnectedAccount[accountID]); connected != "" {
 		return signallive.AddressesMatch(candidateAccount, connected)
 	}
@@ -724,6 +748,18 @@ func (w *Worker) applyEvents(
 	events []bridge.Event,
 	progress *historyFrameProgress,
 ) (bool, error) {
+	if platform == bridge.PlatformSignal {
+		w.signalSwitchMu.Lock()
+		w.signalActiveMu.Lock()
+		w.currentSignalGen = record.Generation
+		w.signalActiveMu.Unlock()
+		defer func() {
+			w.signalActiveMu.Lock()
+			w.currentSignalGen = 0
+			w.signalActiveMu.Unlock()
+			w.signalSwitchMu.Unlock()
+		}()
+	}
 	accountID := record.AccountID
 	if !history && platform == bridge.PlatformSignal && len(record.Payload) > 0 {
 		if capturedAccount := signalCapturedAccountFromPayload(record.Payload); capturedAccount != "" &&
