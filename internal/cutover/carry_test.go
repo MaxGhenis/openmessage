@@ -1071,12 +1071,19 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 					t.Fatal(err)
 				}
 			}
-			if err := ep.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
-				{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
-				{AccountID: "google-primary", ConversationID: convID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
-			}); err != nil {
-				t.Fatal(err)
-			}
+		}
+		if err := old.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+			{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: "google-primary", ConversationID: convID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed fresh with Alice alone first so freshWeaker (missing self exclusions)
+		// enqueues cleanly, then activate the unflagged owner before CarryPendingOutbox.
+		if err := fresh.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+			{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		}); err != nil {
+			t.Fatal(err)
 		}
 
 		// Old intent carries verified SelfKeys + SelfIdentityIDs for owner; fresh
@@ -1113,9 +1120,19 @@ func TestCarryPendingOutboxPreservesExpectedTargetAndRejectsReplacementRoster(t 
 		}); err != nil {
 			t.Fatalf("EnqueueOutgoingMessage(fresh weaker): %v", err)
 		}
+		if err := fresh.Store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+			{AccountID: "google-primary", ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: "google-primary", ConversationID: convID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
 
-		if _, err := CarryPendingOutbox(ctx, old, fresh); err == nil || !strings.Contains(err.Error(), "incompatible recipient snapshot") {
-			t.Fatalf("CarryPendingOutbox(missing self exclusions) error = %v, want incompatible recipient snapshot", err)
+		report, err := CarryPendingOutbox(ctx, old, fresh)
+		if err != nil {
+			t.Fatalf("CarryPendingOutbox(missing self exclusions): %v", err)
+		}
+		if len(report.Carried) != 0 || len(report.Uncarryable) != 1 || !strings.Contains(report.Uncarryable[0].Reason, "incompatible recipient snapshot") {
+			t.Fatalf("report = %+v, want 0 carried and 1 uncarryable naming incompatible recipient snapshot", report)
 		}
 	})
 }

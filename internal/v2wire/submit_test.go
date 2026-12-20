@@ -643,6 +643,108 @@ func TestSubmitMediaRejectsRosterSwapDuringBlobUpload(t *testing.T) {
 	}
 }
 
+func TestSubmitMediaAllowsLateUnflaggedOwnerDuringBlobUpload(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-group-late-owner-media"
+	const ts = int64(1_900_000_050_000)
+	v2ConvID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+	aliceID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550001111")
+	carolID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550003333")
+	lateOwnerID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550009393")
+
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice and Carol",
+		IsGroup:        true,
+		Participants:   `[{"name":"Alice","phone":"+15550001111"},{"name":"Carol","phone":"+15550003333"},{"name":"Me","phone":"+15550009393","isMe":true}]`,
+		LastMessageTS:  ts,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	for _, id := range []sqlite.Identity{
+		{IdentityID: aliceID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+		{IdentityID: carolID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+	} {
+		if err := v2.UpsertIdentity(id); err != nil {
+			t.Fatalf("v2.UpsertIdentity(%s): %v", id.DisplayName, err)
+		}
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ConvID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindGroup, Title: "Alice and Carol",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: ts, UpdatedAtMS: ts,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{
+		{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatalf("v2.ReplaceConversationParticipants(initial): %v", err)
+	}
+
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {MediaSend: true},
+	}}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+	deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+	reader := &hookReader{
+		data: bytes.NewReader([]byte("media payload bytes")),
+		onRead: func() {
+			// Live ingest adds the unflagged owner (recorded in SelfKeys from legacy)
+			// to v2 while blobs.Put is streaming the attachment.
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID: lateOwnerID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15550009393", RawValue: "+15550009393", DisplayName: "Me", IsSelf: false,
+				MetadataJSON: "{}", CreatedAtMS: ts + 500, UpdatedAtMS: ts + 500,
+			}); err != nil {
+				t.Errorf("upsert late owner during upload: %v", err)
+				return
+			}
+			if err := v2.ReplaceConversationParticipants(v2ConvID, []sqlite.ConversationParticipant{
+				{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+				{AccountID: googleAccountID, ConversationID: v2ConvID, IdentityID: lateOwnerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+			}); err != nil {
+				t.Errorf("add late owner during upload: %v", err)
+			}
+		},
+	}
+
+	sub, err := SubmitMedia(context.Background(), deps, MediaInput{
+		ConversationID: legacyID,
+		Content:        reader,
+		Filename:       "late-owner.jpg",
+		MIME:           "image/jpeg",
+		IdempotencyKey: "media-late-unflagged-owner",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMedia(late unflagged owner during upload) error = %v, want nil", err)
+	}
+	if sub.OutboxID == "" {
+		t.Fatal("expected non-empty outbox_id")
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	row, err := outbox.FindByIdempotencyKey(context.Background(), googleAccountID, "media-late-unflagged-owner")
+	if err != nil || row.State != sqlite.OutboxQueued {
+		t.Fatalf("FindByIdempotencyKey(late owner media) = (%+v, %v), want queued", row, err)
+	}
+	target, err := row.ExpectedTarget()
+	if err != nil || target == nil || len(target.SelfKeys) == 0 {
+		t.Fatalf("ExpectedTarget() = (%+v, %v), want preserved SelfKeys", target, err)
+	}
+}
+
 type hookTextSender struct {
 	calls int
 	send  func(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error)

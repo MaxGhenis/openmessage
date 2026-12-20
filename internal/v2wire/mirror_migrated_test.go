@@ -1837,6 +1837,16 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("ReplaceConversationParticipants(absent group initial): %v", err)
 		}
+		// First attempt returns a retryable DispatchNotCalled failure after
+		// MarkTransportCalled; MarkCalledNotDispatchedForPeers must filter SelfKeys
+		// and keep the item retryable rather than rejecting as google_roster_changed.
+		adapter.EnqueueTextError(bridge.OpError{
+			Class:     bridge.FailureTransient,
+			Operation: "send_text",
+			Dispatch:  bridge.DispatchNotCalled,
+			RetryAt:   time.Now().Add(-time.Second),
+			Cause:     errors.New("transient phone lookup"),
+		})
 		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-group-owner-appeared-ok", AcceptedAt: time.Now()})
 		if _, err := SubmitText(context.Background(), deps, TextInput{
 			ConversationID: absentGroupLegacyID,
@@ -1862,11 +1872,18 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			t.Fatalf("ReplaceConversationParticipants(absent group with late owner): %v", err)
 		}
 		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
-			t.Fatalf("DispatchDue(group owner appeared while queued): %v", err)
+			t.Fatalf("DispatchDue(group late owner first transient attempt): %v", err)
 		}
 		groupRow, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "group-owner-appears-while-queued-key")
+		if err != nil || groupRow.State != sqlite.OutboxNotDispatched {
+			t.Fatalf("group owner appeared row after transient lookup = (%+v, %v), want not_dispatched", groupRow, err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(group late owner retry): %v", err)
+		}
+		groupRow, err = outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "group-owner-appears-while-queued-key")
 		if err != nil || groupRow.State != sqlite.OutboxConfirmed {
-			t.Fatalf("group owner appeared row = (%+v, %v), want confirmed", groupRow, err)
+			t.Fatalf("group owner appeared row after retry = (%+v, %v), want confirmed", groupRow, err)
 		}
 		groupReqs := adapter.TextRequests()
 		groupReq := groupReqs[len(groupReqs)-1]
@@ -1881,6 +1898,107 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		})
 		if groupCheck.Contradicts {
 			t.Fatalf("CheckGoogleSendTarget(group late owner) Contradicts = true, want false (check=%+v, ref=%+v)", groupCheck, groupReq.Conversation)
+		}
+
+		// Adoption recheck regression: legacy starts with Alice + flagged owner while v2
+		// has Alice alone; during bootstrap legacy refreshes to Alice alone (dropping owner).
+		// Compatible recheck must preserve verified SelfKeys so a subsequent remote lookup
+		// containing Alice + unflagged owner still passes CheckGoogleSendTarget.
+		const recheckLegacyID = "google-direct-recheck-drops-owner"
+		recheckV2ID := v2keys.DeriveID("conversation", googleAccountID, recheckLegacyID)
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: recheckLegacyID,
+			Name:           "Alice",
+			IsGroup:        false,
+			Participants:   `[{"name":"Alice","phone":"+15550001111"},{"name":"Me","phone":"+15550009494","isMe":true}]`,
+			LastMessageTS:  ts + 5_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(recheck): %v", err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID:       recheckV2ID,
+			AccountID:            googleAccountID,
+			RemoteConversationID: recheckLegacyID,
+			Kind:                 sqlite.ConversationKindDirect,
+			Title:                "Alice",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          ts + 5_000,
+			UpdatedAtMS:          ts + 5_000,
+		}); err != nil {
+			t.Fatalf("v2.UpsertConversation(recheck): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(recheckV2ID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: recheckV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(recheck): %v", err)
+		}
+		recheckHookFired := false
+		beforeMirrorAdoptionReturn = func(acct, lID, adoptedID string) {
+			if lID != recheckLegacyID || recheckHookFired {
+				return
+			}
+			recheckHookFired = true
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: recheckLegacyID,
+				Name:           "Alice",
+				IsGroup:        false,
+				Participants:   `[{"name":"Alice","phone":"+15550001111"}]`,
+				LastMessageTS:  ts + 5_500,
+				SourcePlatform: "sms",
+			}); err != nil {
+				t.Errorf("hook legacy.UpsertConversation(drop owner): %v", err)
+			}
+		}
+		t.Cleanup(func() { beforeMirrorAdoptionReturn = nil })
+		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-recheck-self-preserved-ok", AcceptedAt: time.Now()})
+		if _, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID: recheckLegacyID,
+			Body:           "preserve self keys across adoption recheck",
+			IdempotencyKey: "recheck-preserve-self-keys",
+		}); err != nil {
+			t.Fatalf("SubmitText(recheck drops owner): %v", err)
+		}
+		beforeMirrorAdoptionReturn = nil
+		if !recheckHookFired {
+			t.Fatal("beforeMirrorAdoptionReturn hook did not fire for recheckLegacyID")
+		}
+		// Also verify live ingest adding the unflagged owner to this direct thread
+		// while queued does NOT invalidate the pending outbox row.
+		recheckLateOwnerID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550009494")
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: recheckLateOwnerID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550009494", RawValue: "+15550009494", DisplayName: "Me", IsSelf: false,
+			MetadataJSON: "{}", CreatedAtMS: ts + 5_600, UpdatedAtMS: ts + 5_600,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(recheckLateOwner): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(recheckV2ID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: recheckV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: recheckV2ID, IdentityID: recheckLateOwnerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(recheck with late owner): %v", err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(recheck drops owner): %v", err)
+		}
+		recheckRow, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "recheck-preserve-self-keys")
+		if err != nil || recheckRow.State != sqlite.OutboxConfirmed {
+			t.Fatalf("recheck preserve self row = (%+v, %v), want confirmed", recheckRow, err)
+		}
+		recheckReqs := adapter.TextRequests()
+		recheckReq := recheckReqs[len(recheckReqs)-1]
+		recheckCheck := ingest.CheckGoogleSendTarget(googleAccountID, recheckReq.Conversation, &gmproto.Conversation{
+			ConversationID: recheckLegacyID,
+			IsGroupChat:    false,
+			Participants: []*gmproto.Participant{
+				{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15550001111"}},
+				{FullName: "Me", IsMe: false, ID: &gmproto.SmallInfo{Number: "+15550009494"}},
+			},
+		})
+		if recheckCheck.Contradicts {
+			t.Fatalf("CheckGoogleSendTarget(recheck dropped owner, unflagged remote) Contradicts = true, want false (check=%+v, ref=%+v)", recheckCheck, recheckReq.Conversation)
 		}
 
 		// Mismatched non-self peer must still be rejected.

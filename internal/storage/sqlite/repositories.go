@@ -1052,15 +1052,16 @@ func (s *Store) ReplaceConversationParticipants(
 
 	var conversationAccountID string
 	var conversationKind ConversationKind
+	var conversationRemoteID string
 	var bridgeKey string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT c.account_id, c.kind, COALESCE(a.bridge_key, '')
+		`SELECT c.account_id, c.kind, COALESCE(c.remote_conversation_id, ''), COALESCE(a.bridge_key, '')
 		 FROM conversations c
 		 JOIN accounts a ON a.account_id = c.account_id
 		 WHERE c.conversation_id = ?`,
 		conversationID,
-	).Scan(&conversationAccountID, &conversationKind, &bridgeKey); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&conversationAccountID, &conversationKind, &conversationRemoteID, &bridgeKey); errors.Is(err, sql.ErrNoRows) {
 		return notFound("conversation", conversationID)
 	} else if err != nil {
 		return fmt.Errorf("replace participants for conversation %q: read account: %w", conversationID, err)
@@ -1177,26 +1178,78 @@ func (s *Store) ReplaceConversationParticipants(
 			return fmt.Errorf("replace participants for conversation %q: read updated peers: %w", conversationID, err)
 		}
 		if googleRosterInvalidatesPendingSends(conversationKind, oldPeers, newPeers) {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE outbox
-				SET state = 'rejected',
-					error_class = 'recipient_mismatch',
-					error_code = 'google_roster_changed',
-					error_detail = 'google conversation peer roster cleared or replaced while send was queued',
-					next_attempt_at_ms = NULL,
-					lease_owner = NULL,
-					lease_token = NULL,
-					lease_expires_at_ms = NULL,
-					transport_called_at_ms = NULL,
-					updated_at_ms = MAX(updated_at_ms, ?)
+			type pendingOutboxRow struct {
+				outboxID          string
+				expectedTargetRaw sql.NullString
+			}
+			pendingRows, err := tx.QueryContext(ctx, `
+				SELECT outbox_id, expected_target_json
+				FROM outbox
 				WHERE account_id = ? AND conversation_id = ?
 				  AND kind IN ('text', 'media', 'reaction')
 				  AND (
 				      state IN ('queued', 'not_dispatched')
 				      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
 				  )
-			`, time.Now().UnixMilli(), conversationAccountID, conversationID); err != nil {
-				return fmt.Errorf("replace participants for conversation %q: invalidate pending google sends: %w", conversationID, err)
+			`, conversationAccountID, conversationID)
+			if err != nil {
+				return fmt.Errorf("replace participants for conversation %q: list pending google sends: %w", conversationID, err)
+			}
+			var pending []pendingOutboxRow
+			for pendingRows.Next() {
+				var row pendingOutboxRow
+				if err := pendingRows.Scan(&row.outboxID, &row.expectedTargetRaw); err != nil {
+					pendingRows.Close()
+					return fmt.Errorf("replace participants for conversation %q: scan pending google send: %w", conversationID, err)
+				}
+				pending = append(pending, row)
+			}
+			if err := pendingRows.Err(); err != nil {
+				pendingRows.Close()
+				return fmt.Errorf("replace participants for conversation %q: iterate pending google sends: %w", conversationID, err)
+			}
+			pendingRows.Close()
+
+			nowMS := time.Now().UnixMilli()
+			for _, row := range pending {
+				if row.expectedTargetRaw.Valid && strings.TrimSpace(row.expectedTargetRaw.String) != "" {
+					raw := row.expectedTargetRaw.String
+					if target, parseErr := ParseExpectedTarget(&raw); parseErr == nil && target != nil {
+						filteredPeers, filterErr := activePeerIdentityIDsForExpectedTargetTx(
+							ctx,
+							tx,
+							conversationAccountID,
+							conversationID,
+							target,
+						)
+						if filterErr != nil {
+							return fmt.Errorf("replace participants for conversation %q: read filtered peers: %w", conversationID, filterErr)
+						}
+						if expectedTargetMatchesCurrent(target, conversationKind, conversationRemoteID, filteredPeers) {
+							continue
+						}
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE outbox
+					SET state = 'rejected',
+						error_class = 'recipient_mismatch',
+						error_code = 'google_roster_changed',
+						error_detail = 'google conversation peer roster cleared or replaced while send was queued',
+						next_attempt_at_ms = NULL,
+						lease_owner = NULL,
+						lease_token = NULL,
+						lease_expires_at_ms = NULL,
+						transport_called_at_ms = NULL,
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE outbox_id = ?
+					  AND (
+					      state IN ('queued', 'not_dispatched')
+					      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
+					  )
+				`, nowMS, row.outboxID); err != nil {
+					return fmt.Errorf("replace participants for conversation %q: invalidate pending google send %q: %w", conversationID, row.outboxID, err)
+				}
 			}
 		}
 	}

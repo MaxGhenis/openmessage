@@ -796,7 +796,7 @@ func (r *OutboxRepository) enqueue(
 				)
 			}
 			if item.ExpectedTarget != nil && len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
-				currentPeers, peerErr := activePeerIdentityIDsTx(ctx, tx, item.AccountID, item.ConversationID)
+				currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
 				if peerErr != nil {
 					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
 				}
@@ -2225,7 +2225,7 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 
 	invalidated := false
 	if expectedTarget != nil || len(expectedPeerIDs) > 0 {
-		currentPeers, err := activePeerIdentityIDsTx(ctx, tx, accountID, conversationID)
+		currentPeers, err := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, expectedTarget)
 		if err != nil {
 			return fmt.Errorf("mark outbox item %q not dispatched: read peers: %w", outboxID, err)
 		}

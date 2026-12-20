@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -228,6 +229,7 @@ func mirrorConversationWithSnapshot(
 				sqlite.ErrConversationIdentityConflict,
 			)
 		}
+		initialExpected = mergeLegacySelfIntoExpectedTarget(initialExpected, conversation)
 	}
 
 	bridgeKey, displayName := accountBootstrap(accountID)
@@ -278,7 +280,7 @@ func mirrorConversationWithSnapshot(
 			remoteID:       remoteID,
 			deviceID:       deviceID,
 			adopted:        true,
-			expectedTarget: recheckedExpected,
+			expectedTarget: mergeVerifiedSelfTarget(initialExpected, recheckedExpected),
 		}, nil
 	}
 
@@ -317,6 +319,7 @@ func mirrorConversationWithSnapshot(
 							sqlite.ErrConversationIdentityConflict,
 						)
 					}
+					racedExpected = mergeLegacySelfIntoExpectedTarget(racedExpected, conversation)
 				}
 				return mirroredConversation{
 					accountID:      accountID,
@@ -353,6 +356,7 @@ func mirrorConversationWithSnapshot(
 						sqlite.ErrConversationIdentityConflict,
 					)
 				}
+				racedExpected = mergeLegacySelfIntoExpectedTarget(racedExpected, conversation)
 			}
 			return mirroredConversation{
 				accountID:      accountID,
@@ -849,6 +853,76 @@ func expectedTargetsMatch(a, b *sqlite.ExpectedTarget) bool {
 		a.ExactPeers == b.ExactPeers &&
 		sameStringSet(a.PeerIdentityIDs, b.PeerIdentityIDs) &&
 		sameStringSet(a.PeerKeys, b.PeerKeys)
+}
+
+func mergeVerifiedSelfTarget(base, next *sqlite.ExpectedTarget) *sqlite.ExpectedTarget {
+	if next == nil {
+		return nil
+	}
+	if base == nil || (len(base.SelfKeys) == 0 && len(base.SelfIdentityIDs) == 0) {
+		return next
+	}
+	merged := *next
+	peerKeySet := make(map[string]struct{}, len(merged.PeerKeys))
+	for _, k := range merged.PeerKeys {
+		peerKeySet[k] = struct{}{}
+	}
+	peerIDSet := make(map[string]struct{}, len(merged.PeerIdentityIDs))
+	for _, id := range merged.PeerIdentityIDs {
+		peerIDSet[id] = struct{}{}
+	}
+	selfKeySet := make(map[string]struct{}, len(merged.SelfKeys)+len(base.SelfKeys))
+	for _, k := range merged.SelfKeys {
+		if _, isPeer := peerKeySet[k]; !isPeer {
+			selfKeySet[k] = struct{}{}
+		}
+	}
+	for _, k := range base.SelfKeys {
+		if _, isPeer := peerKeySet[k]; !isPeer {
+			selfKeySet[k] = struct{}{}
+		}
+	}
+	if len(selfKeySet) > 0 {
+		merged.SelfKeys = make([]string, 0, len(selfKeySet))
+		for k := range selfKeySet {
+			merged.SelfKeys = append(merged.SelfKeys, k)
+		}
+		sort.Strings(merged.SelfKeys)
+	}
+	selfIDSet := make(map[string]struct{}, len(merged.SelfIdentityIDs)+len(base.SelfIdentityIDs))
+	for _, id := range merged.SelfIdentityIDs {
+		if _, isPeer := peerIDSet[id]; !isPeer {
+			selfIDSet[id] = struct{}{}
+		}
+	}
+	for _, id := range base.SelfIdentityIDs {
+		if _, isPeer := peerIDSet[id]; !isPeer {
+			selfIDSet[id] = struct{}{}
+		}
+	}
+	if len(selfIDSet) > 0 {
+		merged.SelfIdentityIDs = make([]string, 0, len(selfIDSet))
+		for id := range selfIDSet {
+			merged.SelfIdentityIDs = append(merged.SelfIdentityIDs, id)
+		}
+		sort.Strings(merged.SelfIdentityIDs)
+	}
+	return &merged
+}
+
+func mergeLegacySelfIntoExpectedTarget(target *sqlite.ExpectedTarget, legacyConv *db.Conversation) *sqlite.ExpectedTarget {
+	if target == nil || legacyConv == nil {
+		return target
+	}
+	extra := mergeLegacySelfKeys(nil, legacyConv)
+	if len(extra) == 0 {
+		return target
+	}
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	return mergeVerifiedSelfTarget(&sqlite.ExpectedTarget{SelfKeys: keys}, target)
 }
 
 func mergeLegacySelfKeys(base map[string]struct{}, legacyConv *db.Conversation) map[string]struct{} {

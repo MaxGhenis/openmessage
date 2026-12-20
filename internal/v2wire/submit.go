@@ -297,7 +297,7 @@ func verifyAdoptedSendTarget(legacy *db.Store, v2 *sqlite.Store, mirrored mirror
 			sqlite.ErrConversationIdentityConflict,
 		)
 	}
-	return expected, nil
+	return mergeVerifiedSelfTarget(mirrored.expectedTarget, expected), nil
 }
 
 // resolveCommittedLegacyReplayTarget checks read-only whether (accountID, idempotencyKey)
