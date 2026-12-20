@@ -225,7 +225,7 @@ func EditMessageV2(
 	}
 
 	var editAtMS int64
-	if !sendRes.AcceptedAt.IsZero() {
+	if account.BridgeKey == "signal_cli" && !sendRes.AcceptedAt.IsZero() {
 		editAtMS = sendRes.AcceptedAt.UnixMilli()
 	}
 

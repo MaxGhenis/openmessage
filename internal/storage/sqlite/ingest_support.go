@@ -175,13 +175,16 @@ func (r *MessageRepository) ApplyMessageMutation(
 
 // ApplySignalEditMutation atomically records editAtMS in signal_message_edits,
 // updates the target message body/state only when editAtMS is at least as new
-// as signal_last_edit_at_ms (preventing stale replays from overwriting newer
-// edits), and marks inboxID processed in the same transaction.
+// as signal_last_edit_at_ms (preventing stale replays and undated edits from
+// overwriting newer or unknown-order edited text), and marks inboxID processed
+// in the same transaction. When expectedDirection is non-empty, only targets
+// with that direction are eligible.
 func (r *MessageRepository) ApplySignalEditMutation(
 	ctx context.Context,
 	accountID string,
 	conversationID string,
 	remoteMessageID string,
+	expectedDirection MessageDirection,
 	body string,
 	inboxID string,
 	editAtMS int64,
@@ -198,15 +201,12 @@ func (r *MessageRepository) ApplySignalEditMutation(
 	}
 	defer tx.Rollback()
 
-	var (
-		inboxAccountID     string
-		inboxProcessedAtMS sql.NullInt64
-	)
+	var inboxAccountID string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT account_id, processed_at_ms
+		SELECT account_id
 		FROM inbox
 		WHERE inbox_id = ?
-	`, inboxID).Scan(&inboxAccountID, &inboxProcessedAtMS); errors.Is(err, sql.ErrNoRows) {
+	`, inboxID).Scan(&inboxAccountID); errors.Is(err, sql.ErrNoRows) {
 		return false, invalidMessageError(
 			ErrOrphanMessage,
 			"signal edit source inbox %q does not exist",
@@ -241,16 +241,15 @@ func (r *MessageRepository) ApplySignalEditMutation(
 		messageID    string
 		direction    string
 		state        string
-		occurredAtMS int64
 		lastEditAtMS sql.NullInt64
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT message_id, direction, state, occurred_at_ms, signal_last_edit_at_ms
+		SELECT message_id, direction, state, signal_last_edit_at_ms
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
-	`, accountID, conversationID, remoteMessageID).Scan(&messageID, &direction, &state, &occurredAtMS, &lastEditAtMS)
+	`, accountID, conversationID, remoteMessageID).Scan(&messageID, &direction, &state, &lastEditAtMS)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf(
 			"apply signal edit mutation to message (%q, %q, %q): load target: %w",
@@ -261,8 +260,9 @@ func (r *MessageRepository) ApplySignalEditMutation(
 		)
 	}
 
+	directionMatches := expectedDirection == "" || direction == string(expectedDirection)
 	updated := false
-	if err == nil && state != string(MessageStateDeleted) {
+	if err == nil && state != string(MessageStateDeleted) && directionMatches {
 		if editAtMS > 0 {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO signal_message_edits (
@@ -282,64 +282,26 @@ func (r *MessageRepository) ApplySignalEditMutation(
 			}
 		}
 
-		// Protect pre-0015 edited rows whose signal_last_edit_at_ms is still
-		// NULL by backfilling provable edit history from durable inbox frames;
-		// if ordering remains unknown, never overwrite the existing edited body.
-		effectiveWatermark := int64(0)
 		hasWatermark := lastEditAtMS.Valid && lastEditAtMS.Int64 > 0
-		if hasWatermark {
-			effectiveWatermark = lastEditAtMS.Int64
-		} else if state == string(MessageStateEdited) {
-			provenMax, bfErr := backfillPre0015SignalEditHistory(ctx, tx, accountID, conversationID, messageID, direction, occurredAtMS)
-			if bfErr != nil {
-				return false, fmt.Errorf(
-					"apply signal edit mutation to message (%q, %q, %q): backfill pre-0015 edits: %w",
-					accountID,
-					conversationID,
-					remoteMessageID,
-					bfErr,
-				)
-			}
-			if provenMax > 0 {
-				effectiveWatermark = provenMax
-				hasWatermark = true
-				if _, wErr := tx.ExecContext(ctx, `
-					UPDATE messages
-					SET signal_last_edit_at_ms = ?
-					WHERE message_id = ? AND signal_last_edit_at_ms IS NULL
-				`, provenMax, messageID); wErr != nil {
-					return false, fmt.Errorf(
-						"apply signal edit mutation to message (%q, %q, %q): persist backfilled watermark: %w",
-						accountID,
-						conversationID,
-						remoteMessageID,
-						wErr,
-					)
-				}
-			}
-		}
-
 		allowBodyUpdate := false
 		switch {
 		case hasWatermark:
 			// Monotonic guard: once a positive watermark exists, reject both
 			// older edits and undated/unorderable edits (editAtMS <= 0).
-			allowBodyUpdate = editAtMS > 0 && editAtMS >= effectiveWatermark
+			allowBodyUpdate = editAtMS > 0 && editAtMS >= lastEditAtMS.Int64
 		case state == string(MessageStateEdited):
-			// Ordering of this pre-0015 edited row could not be proven from
-			// inbox history; protect its body from replays or unorderable edits.
+			// Ordering of this pre-0015 edited row could not be proven during
+			// upgrade backfill; protect its body from replays or unorderable edits.
 			allowBodyUpdate = false
 		default:
 			// First edit on an active (unedited) message.
-			allowBodyUpdate = !inboxProcessedAtMS.Valid || editAtMS > 0
+			allowBodyUpdate = true
 		}
 
 		if allowBodyUpdate {
 			var nextLastEdit any
 			if editAtMS > 0 {
 				nextLastEdit = editAtMS
-			} else if hasWatermark {
-				nextLastEdit = effectiveWatermark
 			}
 			result, uErr := tx.ExecContext(ctx, `
 				UPDATE messages
@@ -401,65 +363,52 @@ var ErrMessageDeleted = errors.New("message was deleted")
 // outbound edit could be committed locally.
 var ErrEditConflict = errors.New("message changed before edit completed")
 
-func backfillPre0015SignalEditHistory(
-	ctx context.Context,
-	tx *sql.Tx,
-	accountID string,
-	conversationID string,
-	messageID string,
-	direction string,
-	occurredAtMS int64,
-) (int64, error) {
-	if occurredAtMS <= 0 {
-		return 0, nil
-	}
-	var (
-		remoteConvID string
-		senderVal    sql.NullString
-		authorACI    sql.NullString
-	)
-	if err := tx.QueryRowContext(ctx, `
-		SELECT
-			COALESCE(c.remote_conversation_id, ''),
-			i.canonical_value,
-			m.signal_author_aci
-		FROM messages AS m
-		JOIN conversations AS c
-			ON c.conversation_id = m.conversation_id
-			AND c.account_id = m.account_id
-		LEFT JOIN identities AS i
-			ON i.identity_id = m.sender_identity_id
-			AND i.account_id = m.account_id
-		WHERE m.message_id = ?
-	`, messageID).Scan(&remoteConvID, &senderVal, &authorACI); err != nil {
-		return 0, err
-	}
-	remoteConvID = strings.TrimSpace(remoteConvID)
-	wantGroupID, isGroup := strings.CutPrefix(remoteConvID, "signal-group:")
-
+// backfillSignalProvenanceFromInbox runs once inside migration 0015's atomic
+// transaction to recover provable Signal edit timestamps, watermarks, and
+// incoming author ACIs from already-processed v14 signal.jsonrpc inbox frames
+// without ORDER BY sorting or repeated per-message scans.
+func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT payload
+		SELECT account_id, payload
 		FROM inbox
-		WHERE account_id = ?
-		  AND codec = 'signal_jsonrpc'
+		WHERE codec = 'signal.jsonrpc'
 		  AND processed_at_ms IS NOT NULL
-		ORDER BY received_at_ms ASC, inbox_id ASC
-	`, accountID)
+	`)
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("query processed signal.jsonrpc inbox frames: %w", err)
 	}
 	type editEdge struct {
-		targetTS int64
-		editTS   int64
+		accountID    string
+		remoteConvID string
+		direction    MessageDirection
+		authorSource string
+		authorACI    string
+		editAccount  string
+		targetTS     int64
+		editTS       int64
 	}
-	var edges []editEdge
+	type incomingACIHint struct {
+		accountID    string
+		remoteConvID string
+		source       string
+		aci          string
+		occurredAtMS int64
+	}
+	var (
+		edges    []editEdge
+		aciHints []incomingACIHint
+	)
 	for rows.Next() {
-		var payload []byte
-		if err := rows.Scan(&payload); err != nil {
+		var (
+			accountID string
+			payload   []byte
+		)
+		if err := rows.Scan(&accountID, &payload); err != nil {
 			rows.Close()
-			return 0, err
+			return fmt.Errorf("scan signal.jsonrpc inbox frame: %w", err)
 		}
 		var frame struct {
+			Account                string          `json:"account"`
 			Line                   json.RawMessage `json:"line"`
 			ResolvedSource         string          `json:"resolved_source"`
 			ResolvedDestination    string          `json:"resolved_destination"`
@@ -468,34 +417,41 @@ func backfillPre0015SignalEditHistory(
 		if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
 			continue
 		}
-		type editData struct {
-			Timestamp int64 `json:"timestamp"`
-			GroupInfo *struct {
-				GroupID string `json:"groupId"`
-			} `json:"groupInfo"`
+		type groupBlock struct {
+			GroupID string `json:"groupId"`
+		}
+		type dataBlock struct {
+			Timestamp int64           `json:"timestamp"`
+			Reaction  json.RawMessage `json:"reaction"`
+			GroupInfo *groupBlock     `json:"groupInfo"`
 		}
 		type editBlock struct {
-			TargetSentTimestamp int64     `json:"targetSentTimestamp"`
-			DataMessage         *editData `json:"dataMessage"`
+			TargetSentTimestamp int64      `json:"targetSentTimestamp"`
+			DataMessage         *dataBlock `json:"dataMessage"`
 		}
 		type envProbe struct {
 			SourceNumber    string     `json:"sourceNumber"`
 			SourceServiceID string     `json:"sourceServiceId"`
 			SourceUUID      string     `json:"sourceUuid"`
 			Timestamp       int64      `json:"timestamp"`
+			DataMessage     *dataBlock `json:"dataMessage"`
 			EditMessage     *editBlock `json:"editMessage"`
 			SyncMessage     *struct {
 				SentMessage *struct {
-					Destination       string     `json:"destination"`
-					DestinationNumber string     `json:"destinationNumber"`
-					DestinationUUID   string     `json:"destinationUuid"`
-					EditMessage       *editBlock `json:"editMessage"`
+					Timestamp         int64       `json:"timestamp"`
+					Destination       string      `json:"destination"`
+					DestinationNumber string      `json:"destinationNumber"`
+					DestinationUUID   string      `json:"destinationUuid"`
+					GroupInfo         *groupBlock `json:"groupInfo"`
+					EditMessage       *editBlock  `json:"editMessage"`
 				} `json:"sentMessage"`
 			} `json:"syncMessage"`
 		}
 		var probe struct {
+			Account  string   `json:"account"`
 			Envelope envProbe `json:"envelope"`
 			Result   *struct {
+				Account  string   `json:"account"`
 				Envelope envProbe `json:"envelope"`
 			} `json:"result"`
 		}
@@ -503,100 +459,344 @@ func backfillPre0015SignalEditHistory(
 			continue
 		}
 		env := probe.Envelope
-		if env.EditMessage == nil && env.SyncMessage == nil && probe.Result != nil {
+		envAccount := strings.TrimSpace(probe.Account)
+		if env.DataMessage == nil && env.EditMessage == nil && env.SyncMessage == nil && probe.Result != nil {
 			env = probe.Result.Envelope
-		}
-		var eb *editBlock
-		isOutgoingEdit := false
-		if env.EditMessage != nil && env.EditMessage.DataMessage != nil {
-			eb = env.EditMessage
-		} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil &&
-			env.SyncMessage.SentMessage.EditMessage != nil && env.SyncMessage.SentMessage.EditMessage.DataMessage != nil {
-			eb = env.SyncMessage.SentMessage.EditMessage
-			isOutgoingEdit = true
-		}
-		if eb == nil || eb.TargetSentTimestamp <= 0 {
-			continue
-		}
-		if (direction == string(MessageDirectionOutgoing)) != isOutgoingEdit {
-			continue
-		}
-		editTS := eb.DataMessage.Timestamp
-		if editTS <= 0 {
-			editTS = env.Timestamp
-		}
-		if editTS <= 0 {
-			continue
-		}
-		grp := ""
-		if eb.DataMessage.GroupInfo != nil {
-			grp = strings.TrimSpace(eb.DataMessage.GroupInfo.GroupID)
-		}
-		if isGroup {
-			if grp != strings.TrimSpace(wantGroupID) {
-				continue
-			}
-		} else {
-			if grp != "" {
-				continue
-			}
-			if rc := strings.TrimSpace(frame.ResolvedConversationID); rc != "" && rc != remoteConvID {
-				continue
+			if envAccount == "" {
+				envAccount = strings.TrimSpace(probe.Result.Account)
 			}
 		}
-		if !isOutgoingEdit {
-			candSource := strings.TrimSpace(frame.ResolvedSource)
-			if candSource == "" {
-				candSource = strings.TrimSpace(env.SourceNumber)
-			}
-			candACI := strings.TrimSpace(env.SourceServiceID)
-			if candACI == "" {
-				candACI = strings.TrimSpace(env.SourceUUID)
-			}
-			matchedAuthor := false
-			if authorACI.Valid && authorACI.String != "" && candACI != "" && strings.EqualFold(authorACI.String, candACI) {
-				matchedAuthor = true
-			}
-			if !matchedAuthor && senderVal.Valid && senderVal.String != "" {
-				if (candSource != "" && strings.EqualFold(senderVal.String, candSource)) ||
-					(candACI != "" && strings.EqualFold(senderVal.String, candACI)) {
-					matchedAuthor = true
+		if envAccount == "" {
+			envAccount = strings.TrimSpace(frame.Account)
+		}
+		candACI := strings.ToLower(strings.TrimSpace(env.SourceServiceID))
+		if candACI == "" {
+			candACI = strings.ToLower(strings.TrimSpace(env.SourceUUID))
+		}
+		if strings.HasPrefix(candACI, "+") {
+			candACI = ""
+		}
+		candSource := strings.TrimSpace(frame.ResolvedSource)
+		if candSource == "" {
+			candSource = strings.TrimSpace(env.SourceNumber)
+		}
+		if candSource == "" {
+			candSource = candACI
+		}
+
+		// Collect incoming data-message ACI hints.
+		if env.DataMessage != nil && candACI != "" {
+			trimmedReaction := strings.TrimSpace(string(env.DataMessage.Reaction))
+			if trimmedReaction == "" || trimmedReaction == "null" {
+				msgTS := env.DataMessage.Timestamp
+				if msgTS <= 0 {
+					msgTS = env.Timestamp
+				}
+				if msgTS > 0 {
+					grp := ""
+					if env.DataMessage.GroupInfo != nil {
+						grp = strings.TrimSpace(env.DataMessage.GroupInfo.GroupID)
+					}
+					remoteConv := ""
+					if grp != "" {
+						remoteConv = "signal-group:" + grp
+					} else if rc := strings.TrimSpace(frame.ResolvedConversationID); rc != "" {
+						remoteConv = rc
+					} else if candSource != "" {
+						remoteConv = "signal:" + candSource
+					}
+					if remoteConv != "" {
+						aciHints = append(aciHints, incomingACIHint{
+							accountID:    accountID,
+							remoteConvID: remoteConv,
+							source:       candSource,
+							aci:          candACI,
+							occurredAtMS: msgTS,
+						})
+					}
 				}
 			}
-			if !matchedAuthor {
-				continue
+		}
+
+		// Collect incoming edit edges.
+		if env.EditMessage != nil && env.EditMessage.DataMessage != nil && env.EditMessage.TargetSentTimestamp > 0 {
+			editTS := env.EditMessage.DataMessage.Timestamp
+			if editTS <= 0 {
+				editTS = env.Timestamp
+			}
+			if editTS > 0 {
+				grp := ""
+				if env.EditMessage.DataMessage.GroupInfo != nil {
+					grp = strings.TrimSpace(env.EditMessage.DataMessage.GroupInfo.GroupID)
+				}
+				remoteConv := ""
+				if grp != "" {
+					remoteConv = "signal-group:" + grp
+				} else if rc := strings.TrimSpace(frame.ResolvedConversationID); rc != "" {
+					remoteConv = rc
+				} else if candSource != "" {
+					remoteConv = "signal:" + candSource
+				}
+				if remoteConv != "" && (candSource != "" || candACI != "") {
+					edges = append(edges, editEdge{
+						accountID:    accountID,
+						remoteConvID: remoteConv,
+						direction:    MessageDirectionIncoming,
+						authorSource: candSource,
+						authorACI:    candACI,
+						targetTS:     env.EditMessage.TargetSentTimestamp,
+						editTS:       editTS,
+					})
+				}
 			}
 		}
-		edges = append(edges, editEdge{targetTS: eb.TargetSentTimestamp, editTS: editTS})
+
+		// Collect synced outgoing edit edges with strict destination matching.
+		if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil &&
+			env.SyncMessage.SentMessage.EditMessage != nil &&
+			env.SyncMessage.SentMessage.EditMessage.DataMessage != nil &&
+			env.SyncMessage.SentMessage.EditMessage.TargetSentTimestamp > 0 {
+			sent := env.SyncMessage.SentMessage
+			eb := sent.EditMessage
+			editTS := eb.DataMessage.Timestamp
+			if editTS <= 0 {
+				editTS = sent.Timestamp
+			}
+			if editTS <= 0 {
+				editTS = env.Timestamp
+			}
+			if editTS > 0 {
+				grp := ""
+				if eb.DataMessage.GroupInfo != nil {
+					grp = strings.TrimSpace(eb.DataMessage.GroupInfo.GroupID)
+				}
+				if grp == "" && sent.GroupInfo != nil {
+					grp = strings.TrimSpace(sent.GroupInfo.GroupID)
+				}
+				dest := strings.TrimSpace(frame.ResolvedDestination)
+				if dest == "" {
+					dest = strings.TrimSpace(sent.DestinationNumber)
+				}
+				if dest == "" {
+					dest = strings.TrimSpace(sent.Destination)
+				}
+				if dest == "" {
+					dest = strings.TrimSpace(sent.DestinationUUID)
+				}
+				remoteConv := ""
+				if grp != "" {
+					remoteConv = "signal-group:" + grp
+				} else if rc := strings.TrimSpace(frame.ResolvedConversationID); rc != "" {
+					remoteConv = rc
+				} else if dest != "" {
+					remoteConv = "signal:" + dest
+				}
+				if remoteConv != "" {
+					edges = append(edges, editEdge{
+						accountID:    accountID,
+						remoteConvID: remoteConv,
+						direction:    MessageDirectionOutgoing,
+						editAccount:  envAccount,
+						targetTS:     eb.TargetSentTimestamp,
+						editTS:       editTS,
+					})
+				}
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, err
+		return fmt.Errorf("iterate signal.jsonrpc inbox frames: %w", err)
 	}
 	rows.Close()
 
-	reachable := map[int64]bool{occurredAtMS: true}
-	var maxEditTS int64
-	for progress := true; progress; {
-		progress = false
-		for _, e := range edges {
-			if reachable[e.targetTS] && !reachable[e.editTS] {
-				reachable[e.editTS] = true
-				progress = true
-				if e.editTS > maxEditTS {
-					maxEditTS = e.editTS
-				}
-				if _, err := tx.ExecContext(ctx, `
-					INSERT OR IGNORE INTO signal_message_edits (
-						account_id, conversation_id, message_id, edit_at_ms
-					) VALUES (?, ?, ?, ?)
-				`, accountID, conversationID, messageID, e.editTS); err != nil {
-					return 0, err
-				}
+	if len(aciHints) == 0 && len(edges) == 0 {
+		return nil
+	}
+
+	// Load existing Signal messages once for in-memory matching.
+	msgRows, err := tx.QueryContext(ctx, `
+		SELECT
+			m.message_id,
+			m.account_id,
+			m.conversation_id,
+			c.remote_conversation_id,
+			m.remote_message_id,
+			m.direction,
+			m.state,
+			m.occurred_at_ms,
+			m.signal_author_aci,
+			COALESCE(i.canonical_value, ''),
+			COALESCE(i.is_self, 0)
+		FROM messages AS m
+		JOIN conversations AS c
+			ON c.conversation_id = m.conversation_id
+			AND c.account_id = m.account_id
+		JOIN accounts AS a
+			ON a.account_id = m.account_id
+		LEFT JOIN identities AS i
+			ON i.identity_id = m.sender_identity_id
+			AND i.account_id = m.account_id
+		WHERE a.bridge_key = 'signal_cli'
+		  AND m.remote_message_id NOT LIKE 'missing-edit:%'
+		  AND trim(m.remote_message_id) NOT LIKE 'received:%'
+	`)
+	if err != nil {
+		return fmt.Errorf("load signal messages for migration 0015 backfill: %w", err)
+	}
+	type msgRow struct {
+		messageID    string
+		accountID    string
+		convID       string
+		remoteConvID string
+		remoteMsgID  string
+		direction    MessageDirection
+		state        MessageState
+		occurredAtMS int64
+		authorACI    string
+		senderVal    string
+		senderIsSelf bool
+	}
+	var msgs []msgRow
+	for msgRows.Next() {
+		var (
+			mr      msgRow
+			dir, st string
+			aciNull sql.NullString
+			selfInt int
+		)
+		if err := msgRows.Scan(
+			&mr.messageID, &mr.accountID, &mr.convID, &mr.remoteConvID,
+			&mr.remoteMsgID, &dir, &st, &mr.occurredAtMS, &aciNull,
+			&mr.senderVal, &selfInt,
+		); err != nil {
+			msgRows.Close()
+			return fmt.Errorf("scan signal message for migration 0015 backfill: %w", err)
+		}
+		mr.direction = MessageDirection(dir)
+		mr.state = MessageState(st)
+		if aciNull.Valid {
+			mr.authorACI = strings.ToLower(strings.TrimSpace(aciNull.String))
+		}
+		mr.senderVal = strings.TrimSpace(mr.senderVal)
+		mr.senderIsSelf = selfInt != 0
+		msgs = append(msgs, mr)
+	}
+	if err := msgRows.Err(); err != nil {
+		msgRows.Close()
+		return fmt.Errorf("iterate signal messages for migration 0015 backfill: %w", err)
+	}
+	msgRows.Close()
+
+	// 1. Backfill signal_author_aci for incoming messages where unique hint matches.
+	for i := range msgs {
+		m := &msgs[i]
+		if m.direction != MessageDirectionIncoming || m.authorACI != "" {
+			continue
+		}
+		matchedACI := ""
+		ambiguous := false
+		for _, h := range aciHints {
+			if h.accountID != m.accountID || h.remoteConvID != m.remoteConvID || h.occurredAtMS != m.occurredAtMS {
+				continue
+			}
+			if m.senderVal != "" && !strings.EqualFold(m.senderVal, h.source) && !strings.EqualFold(m.senderVal, h.aci) {
+				continue
+			}
+			if matchedACI != "" && !strings.EqualFold(matchedACI, h.aci) {
+				ambiguous = true
+				break
+			}
+			matchedACI = h.aci
+		}
+		if !ambiguous && matchedACI != "" {
+			m.authorACI = matchedACI
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET signal_author_aci = ?
+				WHERE message_id = ? AND signal_author_aci IS NULL
+			`, matchedACI, m.messageID); err != nil {
+				return fmt.Errorf("backfill signal_author_aci for %q: %w", m.messageID, err)
 			}
 		}
 	}
-	return maxEditTS, nil
+
+	// 2. Backfill signal_message_edits and signal_last_edit_at_ms per message.
+	for i := range msgs {
+		m := &msgs[i]
+		if m.occurredAtMS <= 0 {
+			continue
+		}
+		var relevant []editEdge
+		for _, e := range edges {
+			if e.accountID != m.accountID || e.remoteConvID != m.remoteConvID || e.direction != m.direction {
+				continue
+			}
+			if m.direction == MessageDirectionOutgoing {
+				if m.senderVal != "" {
+					if e.editAccount != "" && !strings.EqualFold(m.senderVal, e.editAccount) {
+						continue
+					}
+				} else if e.editAccount == "" {
+					continue
+				}
+			} else {
+				if m.authorACI != "" && e.authorACI != "" && !strings.EqualFold(m.authorACI, e.authorACI) {
+					continue
+				}
+				matched := false
+				if m.authorACI != "" && e.authorACI != "" && strings.EqualFold(m.authorACI, e.authorACI) {
+					matched = true
+				} else if m.senderVal != "" {
+					if (e.authorACI != "" && strings.EqualFold(m.senderVal, e.authorACI)) ||
+						(e.authorSource != "" && strings.EqualFold(m.senderVal, e.authorSource)) {
+						matched = true
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			relevant = append(relevant, e)
+		}
+		if len(relevant) == 0 {
+			continue
+		}
+		reachable := map[int64]bool{m.occurredAtMS: true}
+		var maxEditTS int64
+		for progress := true; progress; {
+			progress = false
+			for _, e := range relevant {
+				if reachable[e.targetTS] && !reachable[e.editTS] {
+					reachable[e.editTS] = true
+					progress = true
+					if e.editTS > maxEditTS {
+						maxEditTS = e.editTS
+					}
+					if _, err := tx.ExecContext(ctx, `
+						INSERT OR IGNORE INTO signal_message_edits (
+							account_id, conversation_id, message_id, edit_at_ms
+						) VALUES (?, ?, ?, ?)
+					`, m.accountID, m.convID, m.messageID, e.editTS); err != nil {
+						return fmt.Errorf("backfill signal_message_edits for %q: %w", m.messageID, err)
+					}
+				}
+			}
+		}
+		if maxEditTS > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET signal_last_edit_at_ms = CASE
+					WHEN signal_last_edit_at_ms IS NULL OR ? > signal_last_edit_at_ms THEN ?
+					ELSE signal_last_edit_at_ms
+				END
+				WHERE message_id = ?
+			`, maxEditTS, maxEditTS, m.messageID); err != nil {
+				return fmt.Errorf("backfill signal_last_edit_at_ms for %q: %w", m.messageID, err)
+			}
+		}
+	}
+	return nil
 }
 
 // ApplyOutboundEdit updates an existing message's body and marks its state as
@@ -641,7 +841,7 @@ func (r *MessageRepository) ApplyOutboundEditWithTimestamp(
 		SET body = ?,
 			state = 'edited',
 			signal_last_edit_at_ms = CASE
-				WHEN ? > 0 AND (signal_last_edit_at_ms IS NULL OR ? > signal_last_edit_at_ms) THEN ?
+				WHEN ? > 0 AND (signal_last_edit_at_ms IS NULL OR ? >= signal_last_edit_at_ms) THEN ?
 				ELSE signal_last_edit_at_ms
 			END,
 			updated_at_ms = MAX(updated_at_ms, ?)
@@ -650,7 +850,8 @@ func (r *MessageRepository) ApplyOutboundEditWithTimestamp(
 		  AND conversation_id = ?
 		  AND state != 'deleted'
 		  AND body = ?
-	`, body, editAtMS, editAtMS, editAtMS, nowMS, messageID, accountID, conversationID, expectedBody)
+		  AND (? <= 0 OR signal_last_edit_at_ms IS NULL OR ? >= signal_last_edit_at_ms)
+	`, body, editAtMS, editAtMS, editAtMS, nowMS, messageID, accountID, conversationID, expectedBody, editAtMS, editAtMS)
 	if err != nil {
 		return fmt.Errorf("apply outbound edit to message %q: %w", messageID, err)
 	}
@@ -659,17 +860,37 @@ func (r *MessageRepository) ApplyOutboundEditWithTimestamp(
 		return fmt.Errorf("apply outbound edit to message %q: read rows affected: %w", messageID, err)
 	}
 	if affected == 0 {
-		var state string
+		var (
+			state        string
+			storedBody   string
+			lastEditAtMS sql.NullInt64
+		)
 		scanErr := tx.QueryRowContext(ctx, `
-			SELECT state
+			SELECT state, body, signal_last_edit_at_ms
 			FROM messages
 			WHERE message_id = ?
 			  AND account_id = ?
 			  AND conversation_id = ?
-		`, messageID, accountID, conversationID).Scan(&state)
+		`, messageID, accountID, conversationID).Scan(&state, &storedBody, &lastEditAtMS)
 		if scanErr == nil {
 			if MessageState(state) == MessageStateDeleted {
 				return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrMessageDeleted)
+			}
+			if editAtMS > 0 && storedBody == expectedBody && lastEditAtMS.Valid && editAtMS < lastEditAtMS.Int64 {
+				if _, eErr := tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO signal_message_edits (
+						account_id,
+						conversation_id,
+						message_id,
+						edit_at_ms
+					) VALUES (?, ?, ?, ?)
+				`, accountID, conversationID, messageID, editAtMS); eErr != nil {
+					return fmt.Errorf("apply outbound edit to message %q: record stale edit timestamp: %w", messageID, eErr)
+				}
+				if cErr := tx.Commit(); cErr != nil {
+					return fmt.Errorf("apply outbound edit to message %q: commit stale edit timestamp: %w", messageID, cErr)
+				}
+				return nil
 			}
 			return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrEditConflict)
 		}

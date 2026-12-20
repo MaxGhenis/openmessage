@@ -1978,7 +1978,7 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 // edit that arrives late doesn't replace its text, and only adds its time, so
 // a later edit can still name it.
 func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) error {
-	return s.upsertSignalEditCore(m, editedMS, keepTime, false, nil)
+	return s.upsertSignalEditCore(m, editedMS, keepTime, false, "", nil)
 }
 
 // UpdateExistingSignalEdit applies an edit transactionally only when m.MessageID
@@ -1986,13 +1986,21 @@ func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) erro
 // m.MessageID before this transaction began, it returns ErrMessageNotFound
 // without recreating the deleted row.
 func (s *Store) UpdateExistingSignalEdit(m *Message, editedMS int64, keepTime bool) error {
-	return s.upsertSignalEditCore(m, editedMS, keepTime, true, nil)
+	return s.upsertSignalEditCore(m, editedMS, keepTime, true, "", nil)
 }
 
 // UpdateExistingSignalEditWithReplyAuth behaves like UpdateExistingSignalEdit
 // while revalidating reply target author ownership inside the transaction.
 func (s *Store) UpdateExistingSignalEditWithReplyAuth(m *Message, editedMS int64, keepTime bool, replyAuth *SignalReplyTargetAuth) error {
-	return s.upsertSignalEditCore(m, editedMS, keepTime, true, replyAuth)
+	return s.upsertSignalEditCore(m, editedMS, keepTime, true, "", replyAuth)
+}
+
+// UpdateExistingSignalEditWithAuthorAndReplyAuth behaves like
+// UpdateExistingSignalEditWithReplyAuth while also revalidating durable
+// signal_message_author_acis provenance for expectedAuthorACI inside the
+// transaction.
+func (s *Store) UpdateExistingSignalEditWithAuthorAndReplyAuth(m *Message, editedMS int64, keepTime bool, expectedAuthorACI string, replyAuth *SignalReplyTargetAuth) error {
+	return s.upsertSignalEditCore(m, editedMS, keepTime, true, expectedAuthorACI, replyAuth)
 }
 
 // UpsertSignalMissingEditPlaceholder transactionally verifies that no
@@ -2088,7 +2096,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithReplyAuth(placeholder *Mes
 	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, placeholder.MessageID).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	if times := parseSignalEditTimes(stored); editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {
+	if times := parseSignalEditTimes(stored); len(times) == 0 || (editedMS > 0 && times[0] <= editedMS) {
 		copyMsg := *placeholder
 		if copyMsg.ReplyToID != "" {
 			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)
@@ -2114,7 +2122,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithReplyAuth(placeholder *Mes
 	return "", tx.Commit()
 }
 
-func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requireExisting bool, replyAuth *SignalReplyTargetAuth) error {
+func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requireExisting bool, expectedAuthorACI string, replyAuth *SignalReplyTargetAuth) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -2133,12 +2141,29 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 	} else if requireExisting {
 		// Revalidate that the existing target was not concurrently reclassified
 		// as received-only or reassigned to another conversation/direction/sender
-		// (including empty-to-identified sender transitions).
+		// or another author ACI in signal_message_author_acis.
 		if strings.HasPrefix(strings.TrimSpace(exSourceID), "received:") ||
 			exConv != m.ConversationID ||
 			exIsFromMe != m.IsFromMe ||
 			!strings.EqualFold(strings.TrimSpace(exSender), strings.TrimSpace(m.SenderNumber)) {
 			return ErrMessageNotFound
+		}
+		if expectedACI := strings.ToLower(strings.TrimSpace(expectedAuthorACI)); expectedACI != "" && !strings.HasPrefix(expectedACI, "+") {
+			var storedACI string
+			aciErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, m.MessageID).Scan(&storedACI)
+			if aciErr != nil && !errors.Is(aciErr, sql.ErrNoRows) {
+				return aciErr
+			}
+			storedACI = strings.ToLower(strings.TrimSpace(storedACI))
+			if storedACI != "" {
+				if !strings.EqualFold(storedACI, expectedACI) {
+					return ErrMessageNotFound
+				}
+			} else if !strings.EqualFold(strings.TrimSpace(exSender), expectedACI) {
+				// Phone-keyed target expected to belong to expectedACI lost its
+				// durable ACI provenance concurrently; abort mutation.
+				return ErrMessageNotFound
+			}
 		}
 	}
 	var exDesktopEditTS int64
@@ -2154,7 +2179,10 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 	if exDesktopEditTS > maxExistingEditTS {
 		maxExistingEditTS = exDesktopEditTS
 	}
-	if editedMS <= 0 || maxExistingEditTS == 0 || maxExistingEditTS <= editedMS {
+	// Monotonic guard: once a dated edit watermark exists (or the row is
+	// already marked edited), never let an undated edit (editedMS <= 0) or an
+	// older dated edit overwrite newer text.
+	if (maxExistingEditTS == 0 && (!exEdited || editedMS > 0)) || (editedMS > 0 && maxExistingEditTS <= editedMS) {
 		copyMsg := *m
 		if copyMsg.ReplyToID != "" {
 			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)

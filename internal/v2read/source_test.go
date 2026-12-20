@@ -823,9 +823,9 @@ func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
 
 	// Narrow window excluding the parent: DB fallback still resolves ReplyToID
 	// to the parent's local MessageID.
-	window, err := source.GetMessagesByConversationBetween("conv-signal-dm", 190, 210, 5)
+	window, err := source.GetMessagesByConversationsRange([]string{"conv-signal-dm"}, 190, 210, 5)
 	if err != nil {
-		t.Fatalf("GetMessagesByConversationBetween(): %v", err)
+		t.Fatalf("GetMessagesByConversationsRange(): %v", err)
 	}
 	if len(window) != 1 || window[0].ReplyToID != parent.MessageID {
 		t.Fatalf("narrow-window ReplyToID = %+v, want %q", window, parent.MessageID)

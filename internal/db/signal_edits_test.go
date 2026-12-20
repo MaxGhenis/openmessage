@@ -2948,4 +2948,35 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	if !strings.Contains(deskLookupPlan, "idx_signal_desktop_edited_edit_ts") || strings.Contains(deskLookupPlan, "TEMP B-TREE") || strings.Contains(deskLookupPlan, "idx_messages_conv_ts") {
 		t.Fatalf("desktop edit_ts join plan = %q, want idx_signal_desktop_edited_edit_ts without TEMP B-TREE or idx_messages_conv_ts", deskLookupPlan)
 	}
+
+	// Undated edit (editedMS=0) must NOT overwrite a dated edit in legacy store.
+	if err := store.UpdateExistingSignalEditWithAuthorAndReplyAuth(&Message{
+		MessageID: live1ID, ConversationID: convID, SenderNumber: phone,
+		Body: "undated overwrite attempt", TimestampMS: sent1TS, Status: "received", Edited: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(live1ID, "signal:"),
+	}, 0, false, aciA, nil); err != nil {
+		t.Fatalf("UpdateExistingSignalEditWithAuthorAndReplyAuth(undated): %v", err)
+	}
+	if gotAfterUndated, err := store.GetMessageByID(live1ID); err != nil || gotAfterUndated == nil || gotAfterUndated.Body != "first live edited" {
+		t.Fatalf("legacy undated edit overwrote dated edit: (%+v, %v)", gotAfterUndated, err)
+	}
+	// Concurrent author ACI reassignment to B must cause A's edit transaction
+	// to fail with ErrMessageNotFound rather than mutating B's row.
+	const aciB = "bbbbbbbb-4444-4444-8888-444444444444"
+	if err := store.RecordSignalMessageAuthorACI(live1ID, convID, sent1TS, aciB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE signal_message_author_acis SET author_aci = ? WHERE message_id = ?`, aciB, live1ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateExistingSignalEditWithAuthorAndReplyAuth(&Message{
+		MessageID: live1ID, ConversationID: convID, SenderNumber: phone,
+		Body: "stale A edit racing B reassignment", TimestampMS: sent1TS, Status: "received", Edited: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(live1ID, "signal:"),
+	}, liveEditTS+1_000, true, aciA, nil); !errors.Is(err, ErrMessageNotFound) {
+		t.Fatalf("UpdateExistingSignalEditWithAuthorAndReplyAuth(reassigned ACI) = %v, want ErrMessageNotFound", err)
+	}
+	if gotAfterRace, err := store.GetMessageByID(live1ID); err != nil || gotAfterRace == nil || gotAfterRace.Body != "first live edited" {
+		t.Fatalf("reassigned row was mutated by stale A edit: (%+v, %v)", gotAfterRace, err)
+	}
 }

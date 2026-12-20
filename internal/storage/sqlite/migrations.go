@@ -23,12 +23,15 @@ var ErrMigrationChecksumMismatch = errors.New("sqlite migration checksum mismatc
 
 type migrationArguments func() ([]any, error)
 
+type migrationPostHook func(ctx context.Context, tx *sql.Tx) error
+
 type migration struct {
 	version        int
 	name           string
 	upSQL          string
 	checksumSHA256 string
 	arguments      migrationArguments
+	postHook       migrationPostHook
 }
 
 type appliedMigration struct {
@@ -97,7 +100,19 @@ var embeddedMigrations = []migration{
 	newMigration(12, "outbox_caption_echo", migration0012SQL, nil),
 	newMigration(13, "edit_window_and_migrated_status", migration0013SQL, nil),
 	newMigration(14, "outbox_expected_target", migration0014SQL, nil),
-	newMigration(15, "signal_provenance", migration0015SQL, nil),
+	newMigrationWithPostHook(15, "signal_provenance", migration0015SQL, nil, backfillSignalProvenanceFromInbox),
+}
+
+func newMigrationWithPostHook(
+	version int,
+	name string,
+	upSQL string,
+	arguments migrationArguments,
+	postHook migrationPostHook,
+) migration {
+	m := newMigration(version, name, upSQL, arguments)
+	m.postHook = postHook
+	return m
 }
 
 func newMigration(
@@ -432,6 +447,11 @@ func applyMigration(ctx context.Context, tx *sql.Tx, migration migration) error 
 	started := time.Now()
 	if _, err := tx.ExecContext(ctx, migration.upSQL, arguments...); err != nil {
 		return fmt.Errorf("execute SQL: %w", err)
+	}
+	if migration.postHook != nil {
+		if err := migration.postHook(ctx, tx); err != nil {
+			return fmt.Errorf("run migration post-hook: %w", err)
+		}
 	}
 	if err := checkForeignKeys(ctx, tx); err != nil {
 		return err

@@ -3589,10 +3589,19 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		}
 		// The next edit names the message by this time. A guess at the nearest
 		// message doesn't keep it: the message the edit names may not be stored yet.
-		// Require the selected target row to still exist inside the transaction so
-		// an edit racing placeholder completion never resurrects the deleted
-		// placeholder, and re-resolve once to apply onto the completed original.
-		err = b.store.UpdateExistingSignalEditWithReplyAuth(&updated, editedMS, match != signalTargetNearby, editReplyAuth)
+		// Require the selected target row (and its durable author ACI when the
+		// edit author is an ACI) to still match inside the transaction so an
+		// edit racing placeholder completion or concurrent ACI reassignment
+		// never overwrites another author's row.
+		expectedAuthorACI := ""
+		if !updated.IsFromMe {
+			if cand := normalizeSignalAddress(resolvedAuthor); cand != "" && !strings.HasPrefix(cand, "+") {
+				expectedAuthorACI = cand
+			} else if cand := normalizeSignalAddress(targetAuthor); cand != "" && !strings.HasPrefix(cand, "+") {
+				expectedAuthorACI = cand
+			}
+		}
+		err = b.store.UpdateExistingSignalEditWithAuthorAndReplyAuth(&updated, editedMS, match != signalTargetNearby, expectedAuthorACI, editReplyAuth)
 		if errors.Is(err, db.ErrMessageNotFound) {
 			if attempt == 0 {
 				continue

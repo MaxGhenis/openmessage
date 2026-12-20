@@ -579,9 +579,9 @@ func decodeSignalSent(
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	sent := env.SyncMessage.SentMessage
-	// Sent-message edits are retained by the legacy path but have no specified
-	// v2 remote-id mapping in this slice; keep the durable frame and emit no
-	// projection until that mapping is defined.
+	// Synced outgoing edits are persisted in v2 directly by Worker.applyEvents
+	// (via ApplySignalEditMutation) so their edit timestamps are recorded
+	// monotonically without altering SignalDecoder's generic event stream.
 	if sent.EditMessage != nil {
 		return nil, nil
 	}

@@ -304,6 +304,10 @@ func (r *MessageRepository) HasNewerProcessedSignalInbox(
 // originally stored under an E.164 sender identity (before phone ambiguity
 // arose) when durable inbox provenance proves the original incoming data
 // message envelope belonged to remoteConversationID and carried authorACI.
+// ErrAmbiguousSignalTarget reports that multiple distinct Signal messages
+// matched an ACI or edit-timestamp lookup and the caller must fail closed.
+var ErrAmbiguousSignalTarget = errors.New("ambiguous signal target")
+
 func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 	ctx context.Context,
 	accountID string,
@@ -353,7 +357,7 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 	}
 	directRows.Close()
 	if len(matchedByID) > 1 {
-		return Message{}, false, nil
+		return Message{}, false, ErrAmbiguousSignalTarget
 	}
 
 	// 2. Fallback for pre-0015 phone-keyed incoming rows whose durable
@@ -438,7 +442,7 @@ func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
 			if proven {
 				matchedByID[cand.msg.MessageID] = cand.msg
 				if len(matchedByID) > 1 {
-					return Message{}, false, nil
+					return Message{}, false, ErrAmbiguousSignalTarget
 				}
 			}
 		}
@@ -544,17 +548,20 @@ func (r *MessageRepository) signalInboxProvesAuthorACI(
 }
 
 // FindSignalTargetByEditTimestamp resolves a Signal message in
-// (accountID, conversationID) that has a recorded edit at editAtMS and whose
-// author matches targetAuthor (or outgoing self aliases when allowOutgoing is
-// true). Returns (zero, false, nil) when zero or multiple messages match.
+// (accountID, conversationID) that has a recorded edit at editAtMS matching
+// directionFilter and author criteria. When explicitACI is non-empty for
+// incoming lookups, candidates with contradictory durable signal_author_aci
+// or unproven bare phone identities are rejected. Returns
+// ErrAmbiguousSignalTarget when multiple distinct messages match.
 func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 	ctx context.Context,
 	accountID string,
 	conversationID string,
 	remoteConversationID string,
+	directionFilter MessageDirection,
 	targetAuthor string,
+	explicitACI string,
 	editAtMS int64,
-	allowOutgoing bool,
 	allowSenderlessOutgoing bool,
 	outgoingAuthors []string,
 ) (Message, bool, error) {
@@ -562,10 +569,14 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 	conversationID = strings.TrimSpace(conversationID)
 	remoteConversationID = strings.TrimSpace(remoteConversationID)
 	targetAuthor = strings.TrimSpace(targetAuthor)
+	explicitACI = strings.ToLower(strings.TrimSpace(explicitACI))
+	if strings.HasPrefix(explicitACI, "+") {
+		explicitACI = ""
+	}
 	if r == nil || r.store == nil || r.store.db == nil || accountID == "" || conversationID == "" || editAtMS <= 0 {
 		return Message{}, false, nil
 	}
-	if targetAuthor == "" && !allowOutgoing {
+	if directionFilter == MessageDirectionIncoming && targetAuthor == "" && explicitACI == "" {
 		return Message{}, false, nil
 	}
 	rows, err := r.store.db.QueryContext(ctx, `
@@ -641,38 +652,50 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 	var matched *Message
 	for i := range candidates {
 		cand := &candidates[i]
+		if directionFilter != "" && cand.msg.Direction != directionFilter {
+			continue
+		}
 		isMatch := false
 		if cand.msg.Direction == MessageDirectionOutgoing {
-			if allowOutgoing {
-				if cand.msg.SenderIdentityID == nil || strings.TrimSpace(*cand.msg.SenderIdentityID) == "" {
-					isMatch = allowSenderlessOutgoing
-				} else if cand.identVal != "" {
-					if targetAuthor != "" && strings.EqualFold(cand.identVal, targetAuthor) {
-						isMatch = true
-					}
-					if !isMatch {
-						for _, oa := range outgoingAuthors {
-							if oa = strings.TrimSpace(oa); oa != "" && strings.EqualFold(cand.identVal, oa) {
-								isMatch = true
-								break
-							}
+			if cand.msg.SenderIdentityID == nil || strings.TrimSpace(*cand.msg.SenderIdentityID) == "" {
+				isMatch = allowSenderlessOutgoing
+			} else if cand.identVal != "" {
+				if targetAuthor != "" && strings.EqualFold(cand.identVal, targetAuthor) {
+					isMatch = true
+				}
+				if !isMatch {
+					for _, oa := range outgoingAuthors {
+						if oa = strings.TrimSpace(oa); oa != "" && strings.EqualFold(cand.identVal, oa) {
+							isMatch = true
+							break
 						}
 					}
 				}
 			}
-		} else if targetAuthor != "" {
-			if cand.msg.SignalAuthorACI != nil && strings.EqualFold(*cand.msg.SignalAuthorACI, targetAuthor) {
-				isMatch = true
-			} else if cand.identVal != "" && strings.EqualFold(cand.identVal, targetAuthor) {
-				isMatch = true
-			} else if !strings.HasPrefix(targetAuthor, "+") && cand.identKind == "e164" && cand.identVal != "" && cand.msg.SignalAuthorACI == nil && remoteConversationID != "" {
-				expectedPhoneRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, cand.identVal, cand.msg.OccurredAtMS)
-				if cand.msg.RemoteMessageID == expectedPhoneRemoteID {
-					proven, pErr := r.signalInboxProvesAuthorACI(ctx, accountID, remoteConversationID, cand.identVal, targetAuthor, cand.msg.OccurredAtMS)
-					if pErr != nil {
-						return Message{}, false, pErr
+		} else {
+			if explicitACI != "" {
+				// Explicit ACI is present: durable signal_author_aci is
+				// authoritative; never allow a bare phone match to override
+				// contradictory or unproven ACI provenance.
+				if cand.msg.SignalAuthorACI != nil {
+					isMatch = strings.EqualFold(*cand.msg.SignalAuthorACI, explicitACI)
+				} else if cand.identVal != "" && strings.EqualFold(cand.identVal, explicitACI) {
+					isMatch = true
+				} else if cand.identKind == "e164" && cand.identVal != "" && remoteConversationID != "" {
+					expectedPhoneRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, cand.identVal, cand.msg.OccurredAtMS)
+					if cand.msg.RemoteMessageID == expectedPhoneRemoteID {
+						proven, pErr := r.signalInboxProvesAuthorACI(ctx, accountID, remoteConversationID, cand.identVal, explicitACI, cand.msg.OccurredAtMS)
+						if pErr != nil {
+							return Message{}, false, pErr
+						}
+						isMatch = proven
 					}
-					isMatch = proven
+				}
+			} else if targetAuthor != "" {
+				if cand.msg.SignalAuthorACI != nil && strings.EqualFold(*cand.msg.SignalAuthorACI, targetAuthor) {
+					isMatch = true
+				} else if cand.identVal != "" && strings.EqualFold(cand.identVal, targetAuthor) {
+					isMatch = true
 				}
 			}
 		}
@@ -680,7 +703,7 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 			continue
 		}
 		if matched != nil && matched.MessageID != cand.msg.MessageID {
-			return Message{}, false, nil
+			return Message{}, false, ErrAmbiguousSignalTarget
 		}
 		matched = &cand.msg
 	}

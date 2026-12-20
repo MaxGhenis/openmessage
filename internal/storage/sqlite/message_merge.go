@@ -204,6 +204,42 @@ func mergeDuplicateRows(
 			`,
 		},
 		{
+			name: "preserve edited duplicate content and signal provenance",
+			query: `
+				UPDATE messages
+				SET body = COALESCE((
+						SELECT d.body
+						FROM messages AS d
+						WHERE d.message_id = :duplicate_id
+						  AND d.state = 'edited'
+						  AND (
+							messages.state = 'active'
+							OR (
+								d.signal_last_edit_at_ms IS NOT NULL
+								AND (messages.signal_last_edit_at_ms IS NULL OR d.signal_last_edit_at_ms > messages.signal_last_edit_at_ms)
+							)
+						  )
+					), body),
+					state = CASE
+						WHEN messages.state = 'active' AND EXISTS (
+							SELECT 1 FROM messages AS d WHERE d.message_id = :duplicate_id AND d.state = 'edited'
+						) THEN 'edited'
+						ELSE state
+					END,
+					signal_author_aci = COALESCE(signal_author_aci, (
+						SELECT d.signal_author_aci FROM messages AS d WHERE d.message_id = :duplicate_id
+					)),
+					signal_last_edit_at_ms = CASE
+						WHEN (SELECT d.signal_last_edit_at_ms FROM messages AS d WHERE d.message_id = :duplicate_id) IS NULL THEN signal_last_edit_at_ms
+						WHEN signal_last_edit_at_ms IS NULL THEN (SELECT d.signal_last_edit_at_ms FROM messages AS d WHERE d.message_id = :duplicate_id)
+						ELSE MAX(signal_last_edit_at_ms, (SELECT d.signal_last_edit_at_ms FROM messages AS d WHERE d.message_id = :duplicate_id))
+					END,
+					updated_at_ms = MAX(updated_at_ms, :now_ms)
+				WHERE message_id = :survivor_id
+				  AND state != 'deleted'
+			`,
+		},
+		{
 			name: "merge reaction snapshot fence",
 			query: `
 				INSERT INTO reaction_snapshot_fences (message_id, source_seq_ms, updated_at_ms)
