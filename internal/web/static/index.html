@@ -13221,7 +13221,7 @@ html[data-theme="light"] .theme-icon-moon {
           const stored = storedQueuedSends().find(candidate => candidate && candidate.id === item.id);
           const liveItem = findQueuedSend(item.id);
           if (!liveItem || !queuedSendCanFlush(liveItem)) return;
-          if (stored ? String(stored.status || '').trim() !== 'pending' : !unsavedQueuedSendIDs.has(item.id)) return;
+          if (stored && String(stored.status || '').trim() !== 'pending') return;
           const googleGenerationAtSend = googleConnectionGeneration();
           const nowMS = Date.now();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: nowMS, lease_at: nowMS, last_error: '' });
@@ -13267,7 +13267,7 @@ html[data-theme="light"] .theme-icon-moon {
           } finally {
             clearInterval(leaseTimer);
           }
-        });
+        }, 'shared');
       }
     } finally {
       pendingSendFlushInProgress = false;
@@ -20731,8 +20731,18 @@ html[data-theme="light"] .theme-icon-moon {
         if (v2PrimaryChanged) {
           syncOutboxMode();
           if (activeConvoId && lastLatestThreadMessages.length) {
-            pruneQueuedSendsConfirmedByMessages(lastLatestThreadMessages, activeConvoId);
-            syncQueuedSendsForActiveConversation();
+            const targetConvoID = activeConvoId;
+            const snapshot = lastLatestThreadMessages;
+            const finalizeV2Prune = (lockState) => {
+              if (activeConvoId !== targetConvoID) return;
+              pruneQueuedSendsConfirmedByMessages(snapshot, targetConvoID, lockState);
+              syncQueuedSendsForActiveConversation();
+            };
+            if (hasStoredSendingQueuedSends()) {
+              queryLiveQueuedSendLockState().then(finalizeV2Prune).catch(() => {});
+            } else {
+              finalizeV2Prune({ liveIDs: new Set(), checkedIDs: new Map() });
+            }
           }
         }
         refreshActiveThreadForStatusChange();
