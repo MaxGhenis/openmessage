@@ -444,6 +444,78 @@ func TestCheckSendTargetAgreesWithHistoryStaleBindingCheck(t *testing.T) {
 	}
 }
 
+func TestCheckSendTargetExactPeersRejectsOverlappingAndUnverifiableGroups(t *testing.T) {
+	ref := stRef(string(sqlite.ConversationKindGroup), "+15550001111", "+15550003333")
+	ref.ExactPeers = true
+
+	tests := []struct {
+		name           string
+		snapshot       bridge.ConversationEvent
+		wantContradict bool
+	}{
+		{
+			name:           "overlapping replacement group rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550002222"), stPeer("+15550003333")),
+			wantContradict: true,
+		},
+		{
+			name:           "empty phone roster rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup)),
+			wantContradict: true,
+		},
+		{
+			name:           "self-only phone roster rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stMe(stSelf)),
+			wantContradict: true,
+		},
+		{
+			name:           "unkeyable phone roster rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+")),
+			wantContradict: true,
+		},
+		{
+			name:           "mixed valid and blank non-self participant rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer("")),
+			wantContradict: true,
+		},
+		{
+			name:           "mixed valid and unkeyable non-self participant rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer("+")),
+			wantContradict: true,
+		},
+		{
+			name:           "exact matching group with self entry permitted",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stMe(stSelf), stPeer("+15550001111"), stPeer("+15550003333")),
+			wantContradict: false,
+		},
+		{
+			name:           "exact matching group permitted",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333")),
+			wantContradict: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			check := CheckSendTarget("google-primary", bridge.PlatformGoogle, ref, tc.snapshot)
+			if check.Contradicts != tc.wantContradict {
+				t.Fatalf("CheckSendTarget(%s) = %+v, want Contradicts=%v", tc.name, check, tc.wantContradict)
+			}
+		})
+	}
+
+	// Ordinary (non-ExactPeers) sends preserve legacy tolerance for unkeyable/blank entries.
+	ordinaryRef := stRef(string(sqlite.ConversationKindGroup), "+15550001111", "+15550003333")
+	ordinaryCheck := CheckSendTarget(
+		"google-primary",
+		bridge.PlatformGoogle,
+		ordinaryRef,
+		stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer(""), stPeer("+")),
+	)
+	if ordinaryCheck.Contradicts {
+		t.Fatalf("CheckSendTarget(ordinary mixed) = %+v, want Contradicts=false", ordinaryCheck)
+	}
+}
+
 func containsString(values []string, value string) bool {
 	for _, candidate := range values {
 		if candidate == value {

@@ -82,6 +82,13 @@ func TestReadQueryPlansStayOffWholeTableScans(t *testing.T) {
 
 	cases := []planCase{
 		{
+			name:      "a repeated frame seeks its dedupe key",
+			query:     inboxByDedupeKeyQuery,
+			args:      []any{account, "frame-a"},
+			want:      []string{"SEARCH inbox USING INDEX inbox_dedupe_uq (account_id=? AND dedupe_key=?)"},
+			wantExact: true,
+		},
+		{
 			name:      "page before a keyset cursor",
 			query:     messagesBeforeCursorQuery,
 			args:      []any{conv, int64(10), "m", 50},

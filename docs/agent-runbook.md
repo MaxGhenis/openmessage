@@ -393,6 +393,20 @@ fix (this PR) makes v2 reads accept **either** key: unknown ids fall back to a
 carries the canonical v2 id. Prefer storing the **v2 id** for anything durable;
 the alias exists so old references keep working.
 
+`resolve_contact_routes` takes no Google thread number, alias or not. A phone
+change re-numbers Google threads (issue #177), so a stored thread number can
+name another person's thread. The tool refuses such a query and asks for a
+name or phone number. It also calls a Google route unsendable when its thread
+has no stored peer that the send check could compare with the phone, or when
+another conversation took its thread number (a `displaced:` remote ID, which
+the outbox refuses). The route then carries `not_sendable_because`.
+`send_to_conversation` and `send_media_to_conversation` refuse those
+conversations too. The dispatcher also rejects derived Google conversations
+whose peer roster is missing at dispatch (`google_missing_peer_roster`) and
+rejects queued Google sends if the peer roster is cleared or replaced before
+transport is called (`google_roster_changed`); non-derived legacy-keyed Google
+threads still follow the adapter's roster check (issue #464).
+
 Three more cutover artifacts worth knowing:
 
 - **Only the Google decoder emits `ConversationEvent` frames.** Signal and
@@ -418,15 +432,24 @@ Three more cutover artifacts worth knowing:
 om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
 ```
 
-- **The legacy→v2 mirror never rewrites migrated rows.** A legacy-primary
+- **The legacy→v2 mirror adopts unambiguous migrated rows without rewriting them.** A legacy-primary
   daemon with `OPENMESSAGES_V2_SEND=1` (for example after rolling back from
   v2-primary) mirrors each `/api/v1/outbox` send and each `/api/mark-read`
   into the v2 store (`internal/v2wire/mirror.go`). On a migrated store it
   reuses the account's migrated local device, whose id is a derived hash
-  (`9bcc1343…` for Google), not `local-primary:<account>`. It also leaves the
-  account row alone. A thread the migration already keyed by hash fails with
-  `natural key belongs to v2 conversation <id>`, and the migrated row is left
-  unchanged. Before
+  (`9bcc1343…` for Google), not `local-primary:<account>`, and leaves the
+  account row alone. When a migrated or ingested v2 conversation already owns
+  the legacy thread under the routed account with an exact byte-for-byte
+  matching remote ID and no displaced, rebound, or shadowing row, the mirror
+  adopts that v2 conversation ID without altering its metadata, and the
+  visibility projector maps confirmed sends back into the legacy thread. Unsafe
+  or ambiguous cases still fail with `ErrConversationIdentityConflict` (HTTP
+  409 on `/api/v1/outbox`; logged on `/api/mark-read`) and leave existing rows
+  untouched: another account or post-migration platform change, a displaced or
+  rebound Google binding (`displaced:…`), a legacy ID whose normalized key
+  collides with a differently keyed owner (such as a Signal ID with stray
+  whitespace alongside a migrated normalized thread), a shadowing legacy-ID
+  row, or multiple candidate owners. Before
   2026-10-09 every mirror call on a migrated store failed with
   `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
   account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a
@@ -444,9 +467,10 @@ sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite
 
 Cutover moved the message-read tools to v2. It did not stop writes to
 `messages.db`, and some readers still use it: the web UI's People view
-(`/api/people`) loads its messages there with no v2-primary gate, and
-`list_contacts` and `resolve_contact_routes` look contacts and conversations
-up there. On a v2-primary daemon:
+(`/api/people`) loads its messages there with no v2-primary gate,
+`list_contacts` looks contacts up there, and `resolve_contact_routes` turns
+names into numbers there before it finds their v2 conversations. On a
+v2-primary daemon:
 
 - **Live transports write both stores.** The Google adapter hands each event
   to v2 ingest (`teeIngress`) and then to the legacy `client.EventHandler`,
@@ -607,15 +631,33 @@ threads would go to the other person. The adapter already looks the thread up
 before every text, media and reaction send, and now compares the phone's
 participants with the stored thread's roster using the rule history applies to
 stale bindings (`ingest.CheckSendTarget`). The kinds must agree, a direct
-thread's peers must match exactly, and a group must keep at least one member.
-A thread with no stored roster, or a phone answer naming only this account,
-proves nothing and sends. On a contradiction nothing goes out:
+thread's peers must match exactly, and an ordinary group must keep at least one
+member; legacy-adopted Google sends carry `ExactPeers: true`, which requires an
+exact, nonempty, fully keyable peer-set match on the phone even for groups
+(empty, self-only, or partially unkeyable phone rosters are refused, and adopted
+media sends revalidate the phone roster again after `UploadMedia` before
+dispatching the payload). For ordinary (non-`ExactPeers`) sends, a non-derived
+thread with no stored roster, or a phone answer naming only this account, proves
+nothing and sends; a derived Google thread with no stored roster is rejected
+pre-call at dispatch (`google_missing_peer_roster`), and clearing or replacing a
+Google thread's peer roster while a send is queued rejects the queued intent
+(`google_roster_changed`). On a contradiction:
 
-- the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
+- for pre-send contradictions (before text, reaction, or media payload dispatch),
+  the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
   `error_code` `send_text`, `send_media` or `send_reaction`. The dispatcher
-  never retries it, and the adapter refuses media before uploading it;
+  never retries it; pre-upload contradictions refuse media before uploading, and
+  for adopted (`ExactPeers`) media sends a post-upload contradiction refuses
+  before `SendMessage`;
+- for adopted (`ExactPeers`) captioned media sends whose phone roster changes
+  after the image `SendMessage` has already succeeded, the adapter withholds the
+  separate caption and surfaces `DispatchUncertain` (`error_class:
+  recipient_mismatch`), leaving the outbox row `uncertain` with a diagnostic
+  noting the image went out and the caption was withheld so the image is never
+  automatically resent;
 - the log says `Refused a Google send: the phone's thread for this conversation
-  now names other people`, with counts of each side's people;
+  now names other people` (or the caption-specific refusal message), with counts
+  of each side's people;
 - the refusal leaves the receive lifecycle alone, since the phone answered.
 
 While the app runs, only live traffic moves a thread to its new number. A
@@ -947,10 +989,11 @@ request waited forever and held the backfill guard until the process restarted.
   scheduler (legacy-primary daemons) treats a scheduled SMS the same way: any
   SendMessage error other than an auth rejection or no client (an unanswered
   request, a disconnect, a network or server error) marks it `failed`, noting
-  it may have gone out, instead of re-sending it with a new TmpID. While the
-  phone stays silent, outbox intents are held, so the dispatch loop waits on
-  the phone at most once per window (see "Every send stuck behind one that
-  never returned").
+  it may have gone out, instead of re-sending it with a new TmpID. It does the
+  same for a scheduled WhatsApp send, unless the bridge marks the error
+  `ErrSendNotDispatched`. While the phone stays silent, outbox intents are
+  held, so the dispatch loop waits on the phone at most once per window (see
+  "Every send stuck behind one that never returned").
 - **What you see.**
   - A timed-out INBOX listing shows in `google.pull_health` as
     `last_outcome: error` with `last_error` containing
@@ -1157,6 +1200,16 @@ running app:
   #140, with the same do-not-resend idempotency contract. With the app closed,
   send tools return an actionable "start the OpenMessage app" error — they
   never fall back to opening their own connections.
+- **A conversation send refuses an app that serves another store.** A
+  client pinned by `OPENMESSAGES_DATA_DIR` reads its own store while the app
+  serves another. Migrated stores derive a Google conversation's ID from its
+  thread number, so an ID read here can name another person's thread in the
+  app's store. The client also picks its read store when it starts, so an app
+  that starts or switches stores later reads the other one.
+  `send_to_conversation` and `send_media_to_conversation` compare the app's
+  `auth.data_dir` and `v2_primary` with the client's and refuse a mismatch.
+  `resolve_contact_routes` then calls no route sendable and gives the reason
+  in `send_blocked_reason`. Fix the data directory or restart the MCP server.
 - **Transcripts save through the daemon too** (`/api/transcript`), so
   `set_message_transcript` never writes the live `messages.db` from the
   client. `draft_message` and `import_messages` still write it from the
@@ -2702,11 +2755,15 @@ Rules worth knowing when a quote looks wrong:
   lookup. A delivery that fails with `signal reply target not found` is that
   case. Check the quoted message's own outbox row
   (`GET /api/v1/outbox/<outbox_id>`).
-- On legacy-primary with `OPENMESSAGES_V2_SEND=1`, the mirror keys a reply
-  target by its legacy ID (`signal:<ts>`) and records no sender or attachment.
-  Such an ID still quotes from its legacy row when that row exists. If the
-  legacy lookup itself fails, the send fails before signal-cli runs rather
-  than quoting the mirror's sender-less copy.
+- On legacy-primary with `OPENMESSAGES_V2_SEND=1`, the mirror first reuses any
+  existing prefixed `signal:<ts>` copy (preserving idempotency keys across
+  retries if ingest later adds a bare-ID row). Otherwise it reuses an existing
+  bare-ID Signal target in v2 when it is outgoing or has a stored sender
+  identity (so dispatch carries the quote author without adding a
+  `legacy-reply:` copy). In all other cases it keys the target by its legacy ID
+  (`signal:<ts>`) with no sender or attachment, which still quotes from its
+  legacy row when that row exists; if the legacy lookup fails, the send fails
+  before signal-cli runs rather than quoting the mirror's sender-less copy.
 
 ### Signal reactions through the v2 outbox
 

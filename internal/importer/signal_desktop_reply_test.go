@@ -288,3 +288,160 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCaptureQuote(t *testing.T) {
 		})
 	}
 }
+
+// An outgoing received-only Desktop row must not canonicalize onto a distinct
+// numeric signal:<T> send sharing its timestamp (which would drop "received:").
+func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCanonicalizeOntoNumericSend(t *testing.T) {
+	const (
+		me     = "+15551230000"
+		myACI  = "99999999-8888-7777-6666-555555555555"
+		taylor = "+15551234567"
+		thread = "signal:" + taylor
+		ts     = int64(1700000000000)
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	numericID := fmt.Sprintf("signal:%d", ts)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      numericID,
+		ConversationID: thread,
+		Body:           "real numeric send",
+		TimestampMS:    ts,
+		SenderNumber:   me,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("%d", ts),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: ts},
+			{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "outgoing-received-only",
+				ConversationID: "peer",
+				Type:           "outgoing",
+				Body:           "unrelated received-only row",
+				SentAt:         0,
+				ReceivedAt:     ts,
+			},
+		},
+	})
+	result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(result.Errors) != 0 {
+		t.Fatalf("ImportFromDB = %+v, %v", result, err)
+	}
+
+	numeric, err := store.GetMessageByID(numericID)
+	if err != nil || numeric == nil {
+		t.Fatalf("numeric send = %+v, %v", numeric, err)
+	}
+	if numeric.Body != "real numeric send" || numeric.SourceID != fmt.Sprintf("%d", ts) {
+		t.Fatalf("numeric send mutated = %+v, want untouched", numeric)
+	}
+
+	// If the received-only row was stored separately (not dropped as a dedupe
+	// tie), it must keep its received: marker.
+	recID, _ := signalDesktopMessageIDs(thread, me, ts, "", true)
+	if rec, err := store.GetMessageByID(recID); err != nil {
+		t.Fatal(err)
+	} else if rec != nil && !strings.HasPrefix(rec.SourceID, "received:") {
+		t.Fatalf("received-only row SourceID = %q, want received: prefix", rec.SourceID)
+	}
+}
+
+// Upgrading from an older DB where an outgoing received-only Desktop row was
+// stored without a "received:" prefix must not bind a reply-first import to
+// that row; the batch updates the row to "received:" before resolving links.
+func TestSignalDesktopUpgradeDoesNotBindReplyToLegacyUnmarkedReceivedRow(t *testing.T) {
+	const (
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		when    = int64(1700000060000)
+		replied = when + 60_000
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	// Seed legacy main format: outgoing received-only row stored without "received:".
+	legacyID, legacySourceID := signalDesktopMessageIDs(thread, me, when, "", true)
+	if err := store.UpsertArchivedMessage(&db.Message{
+		MessageID:      legacyID,
+		ConversationID: thread,
+		Body:           "legacy unmarked outgoing",
+		TimestampMS:    when,
+		SenderNumber:   me,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       legacySourceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+			{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+		},
+		// Reply appears BEFORE the received-only row in the export.
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "reply",
+				ConversationID: "peer",
+				Type:           "incoming",
+				Body:           "reply",
+				SentAt:         replied,
+				Source:         taylor,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, when, myACI),
+			},
+			{
+				ID:             "outgoing-received-only",
+				ConversationID: "peer",
+				Type:           "outgoing",
+				Body:           "legacy unmarked outgoing",
+				SentAt:         0,
+				ReceivedAt:     when,
+			},
+		},
+	})
+	for pass := 1; pass <= 2; pass++ {
+		result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(result.Errors) != 0 {
+			t.Fatalf("pass %d ImportFromDB = %+v, %v", pass, result, err)
+		}
+		rec, err := store.GetMessageByID(legacyID)
+		if err != nil || rec == nil || !strings.HasPrefix(rec.SourceID, "received:") {
+			t.Fatalf("pass %d legacy row = %+v, %v; want received: SourceID", pass, rec, err)
+		}
+		messages, err := store.GetMessagesByConversation(thread, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, m := range messages {
+			if m.Body != "reply" {
+				continue
+			}
+			found = true
+			if m.ReplyToID != "" {
+				t.Fatalf("pass %d reply linked to %q (legacy row %q), want empty ReplyToID", pass, m.ReplyToID, legacyID)
+			}
+		}
+		if !found {
+			t.Fatalf("pass %d: reply not stored", pass)
+		}
+	}
+}

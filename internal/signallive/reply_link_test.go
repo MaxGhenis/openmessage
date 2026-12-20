@@ -306,3 +306,39 @@ func TestSignalOutgoingReplyRemainsEditableAfterIncompatibleDedupeRestart(t *tes
 		t.Fatalf("updated reply = %+v, want edited body", updated)
 	}
 }
+
+// If an earlier send signal:T1 has its confirmation time stored as TimestampMS=T2
+// and an edit targeting a missing reply sent at T2 quotes T1, applying the edit
+// must not create a self-link (signal:T1 pointing at signal:T1).
+func TestSignalEditedReplyDoesNotSelfLinkOnConfirmationCollision(t *testing.T) {
+	const (
+		thread = "signal:" + chainTaylor
+		t2     = chainStart + 4_000
+		tEdit  = chainStart + 60_000
+	)
+	b := openChainBridge(t, t.TempDir())
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000000000",
+		ConversationID: thread,
+		SenderNumber:   chainMe,
+		Body:           "original send",
+		TimestampMS:    t2, // confirmation time collides with missing reply's sent time
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000000000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit targeting missing reply sent at t2 (4000ms after chainStart) that quotes t1.
+	chainStep{at: tEdit - chainStart, target: t2 - chainStart, body: "edited reply", kind: "edit", mine: true, quote: quoteOf(0, chainMe)}.receive(b)
+
+	got, err := b.store.GetMessageByID("signal:1700000000000")
+	if err != nil || got == nil {
+		t.Fatalf("signal:1700000000000 = %+v, %v", got, err)
+	}
+	if got.ReplyToID == got.MessageID {
+		t.Fatalf("message self-linked: ReplyToID = %q", got.ReplyToID)
+	}
+}

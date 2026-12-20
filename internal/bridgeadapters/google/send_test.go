@@ -1445,17 +1445,21 @@ func requireMediaOpError(t *testing.T, err error) bridge.OpError {
 type fakeMediaSendClient struct {
 	uploadResult       *gmproto.MediaContent
 	uploadErr          error
+	onUpload           func()
 	conversationResult *gmproto.Conversation
 	conversationErr    error
+	onGetConversation  func(call int) (*gmproto.Conversation, error)
 	sendResults        []*gmproto.SendMessageResponse
 	sendErrors         []error
+	onSendMessage      func(call int)
 
-	uploadCalls    int
-	uploadData     []byte
-	uploadFilename string
-	uploadMIME     string
-	conversationID string
-	sent           []*gmproto.SendMessageRequest
+	uploadCalls          int
+	getConversationCalls int
+	uploadData           []byte
+	uploadFilename       string
+	uploadMIME           string
+	conversationID       string
+	sent                 []*gmproto.SendMessageRequest
 }
 
 func (f *fakeMediaSendClient) UploadMedia(_ context.Context, data []byte, filename, mime string) (*gmproto.MediaContent, error) {
@@ -1463,17 +1467,27 @@ func (f *fakeMediaSendClient) UploadMedia(_ context.Context, data []byte, filena
 	f.uploadData = append([]byte(nil), data...)
 	f.uploadFilename = filename
 	f.uploadMIME = mime
+	if f.onUpload != nil {
+		f.onUpload()
+	}
 	return f.uploadResult, f.uploadErr
 }
 
 func (f *fakeMediaSendClient) GetConversation(_ context.Context, conversationID string) (*gmproto.Conversation, error) {
+	f.getConversationCalls++
 	f.conversationID = conversationID
+	if f.onGetConversation != nil {
+		return f.onGetConversation(f.getConversationCalls)
+	}
 	return f.conversationResult, f.conversationErr
 }
 
 func (f *fakeMediaSendClient) SendMessage(_ context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 	f.sent = append(f.sent, payload)
 	index := len(f.sent) - 1
+	if f.onSendMessage != nil {
+		f.onSendMessage(len(f.sent))
+	}
 	var result *gmproto.SendMessageResponse
 	if index < len(f.sendResults) {
 		result = f.sendResults[index]

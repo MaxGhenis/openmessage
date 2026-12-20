@@ -38,12 +38,15 @@ type EventHandler struct {
 	OnSessionInvalid         OnSessionInvalid
 	OnConnectionLost         OnConnectionLost
 	OnIncomingMessage        func(*db.Message)
+	OnGoogleEditCandidates   func(conversationID, messageID string, candidates []*db.Message)
 	OnPendingMedia           func(conversationID, messageID string)
 	OnMessagesChange         func(string)
 	OnRealtimeGapRecovered   func(string)
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleConversation     func(any, *gmproto.Conversation)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
+	PhoneProtocols           *PhoneProtocols
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -164,6 +167,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 	if media := ExtractMediaInfo(msg); media != nil {
 		dbMsg.MediaID = media.MediaID
+		dbMsg.ThumbnailMediaID = media.ThumbnailMediaID
 		dbMsg.MimeType = media.MimeType
 		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
 	}
@@ -191,17 +195,39 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	// Drop completed contentless stubs (e.g. an empty message that group
-	// activity leaks into a 1:1 thread). They would render as "Empty message"
-	// and wrongly surface the conversation in recents.
+	// Reconcile recognized outgoing status updates for known attempts/aliases
+	// before dropping unrelated empty stubs (e.g. an empty message that group
+	// activity leaks into a 1:1 thread).
 	if db.IsEmptyStubMessage(dbMsg) {
-		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
+		handled, err := h.Store.ReconcileGoogleEmptyStubStatus(dbMsg, msg.GetTmpID(), true)
+		if err != nil {
+			h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to reconcile outgoing status update")
+			return
+		}
+		if !handled {
+			h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
+			return
+		}
+		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Reconciled outgoing status update")
+		if h.OnMessagesChange != nil {
+			h.OnMessagesChange(dbMsg.ConversationID)
+		}
+		if h.OnConversationsChange != nil {
+			h.OnConversationsChange()
+		}
 		return
 	}
 
-	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
+	replay, candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
+	}
+	if replay {
+		return
+	}
+	if !evt.IsOld && len(candidates) > 0 && h.OnGoogleEditCandidates != nil {
+		h.OnGoogleEditCandidates(dbMsg.ConversationID, dbMsg.MessageID, candidates)
 	}
 
 	h.Logger.Debug().
@@ -229,14 +255,20 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 // StoreAndReconcileGoogleMessage atomically upserts dbMsg, optionally advances
 // conversation recency, and reconciles any matching Google tmp_ placeholder in
-// the same SQLite transaction.
-func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) error {
+// the same SQLite transaction. It reports replays of saved copies so callers
+// can skip notifications for them.
+func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (savedReplay bool, err error) {
+	savedReplay, _, err = storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
+	return savedReplay, err
+}
+
+func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (bool, []*db.Message, error) {
 	if store == nil || dbMsg == nil {
-		return nil
+		return false, nil, nil
 	}
 	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
 	if err != nil {
-		return err
+		return false, nil, err
 	}
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	switch {
@@ -248,10 +280,13 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 	if res.RestoredPlaceholderID != "" {
 		logger.Debug().Str("tmp_id", res.RestoredPlaceholderID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Restored provisionally displaced tmp placeholder")
 	}
-	return nil
+	return res.SavedReplay, res.EditCandidates, nil
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
+	if h.OnGoogleConversation != nil && h.Client != nil && h.Client.GM != nil {
+		h.OnGoogleConversation(h.Client.GM, conv)
+	}
 	if !h.storeConversation(conv) {
 		return
 	}
@@ -261,6 +296,7 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	h.PhoneProtocols.Note(conv)
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {

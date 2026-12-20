@@ -84,11 +84,12 @@ type legacyScheduledMessage struct {
 }
 
 type legacyDataset struct {
-	conversations []legacyConversation
-	messages      []legacyMessage
-	contacts      []legacyContact
-	unified       []legacyUnifiedContact
-	scheduled     []legacyScheduledMessage
+	conversations             []legacyConversation
+	messages                  []legacyMessage
+	whatsappReplyQuoteStanzas map[string]string
+	contacts                  []legacyContact
+	unified                   []legacyUnifiedContact
+	scheduled                 []legacyScheduledMessage
 
 	tableCounts              map[string]int64
 	scheduleByStatus         map[string]int64
@@ -314,6 +315,37 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	}
 	if err := closeRows(rows); err != nil {
 		return fmt.Errorf("read messages: %w", err)
+	}
+
+	stanzaCols, err := legacyTableColumns(ctx, database, "whatsapp_reply_quote_stanzas")
+	if err != nil {
+		return fmt.Errorf("inspect whatsapp_reply_quote_stanzas columns: %w", err)
+	}
+	if stanzaCols["message_id"] && stanzaCols["stanza_id"] {
+		stanzaRows, err := database.QueryContext(ctx, `
+			SELECT COALESCE(message_id, ''), COALESCE(stanza_id, '')
+			FROM whatsapp_reply_quote_stanzas
+			ORDER BY message_id
+		`)
+		if err != nil {
+			return fmt.Errorf("read whatsapp_reply_quote_stanzas: %w", err)
+		}
+		dataset.whatsappReplyQuoteStanzas = map[string]string{}
+		for stanzaRows.Next() {
+			var msgID, stanzaID string
+			if err := stanzaRows.Scan(&msgID, &stanzaID); err != nil {
+				stanzaRows.Close()
+				return fmt.Errorf("scan whatsapp_reply_quote_stanzas: %w", err)
+			}
+			msgID = strings.TrimSpace(msgID)
+			stanzaID = strings.TrimPrefix(strings.TrimSpace(stanzaID), "whatsapp:")
+			if msgID != "" && stanzaID != "" {
+				dataset.whatsappReplyQuoteStanzas[msgID] = stanzaID
+			}
+		}
+		if err := closeRows(stanzaRows); err != nil {
+			return fmt.Errorf("read whatsapp_reply_quote_stanzas: %w", err)
+		}
 	}
 
 	rows, err = database.QueryContext(ctx, `

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
@@ -443,6 +445,281 @@ func TestMarkReadMirrorsOntoMigratedLocalDevice(t *testing.T) {
 	}
 }
 
+func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
+	h := newA3Harness(t, false)
+	const migratedLegacyID = a3GoogleConversationID
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	migratedV2ID := v2keys.DeriveID("conversation", "google-primary", migratedLegacyID)
+	if _, err := h.v2.EnsureAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: migratedV2ID, AccountID: "google-primary", RemoteConversationID: migratedLegacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Migrated Google Thread",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Before a peer roster is present, sending to an adopted Google thread returns 409.
+	emptyRosterResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-empty-roster", "must refuse blind")
+	assertA3Status(t, emptyRosterResp, http.StatusConflict)
+
+	const peerID = "identity-migrated-google-peer"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: peerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("phone"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(migratedV2ID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: migratedV2ID, IdentityID: peerID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-1", "hello migrated")
+	assertA3Status(t, resp, http.StatusOK)
+	submission := decodeA3JSON[v1SubmissionResponse](t, resp.body)
+	if submission.OutboxID == "" || submission.LocalMessageID == "" {
+		t.Fatalf("submission = %+v, want non-empty outbox_id and local_message_id", submission)
+	}
+	repo, err := sqlite.NewMessageRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	queued, err := repo.GetMessage(context.Background(), submission.LocalMessageID)
+	if err != nil || queued.ConversationID != migratedV2ID {
+		t.Fatalf("queued v2 message = %+v, %v; want adopted conversation_id %q", queued, err, migratedV2ID)
+	}
+
+	// Filtering pending sends by the original legacy conversation_id must find the adopted intent.
+	pendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, pendingResp, http.StatusOK)
+	pending := decodeA3JSON[[]v1PendingResponse](t, pendingResp.body)
+	if len(pending) != 1 || pending[0].OutboxID != submission.OutboxID {
+		t.Fatalf("GET /api/v1/outbox?conversation_id=%s = %+v, want [%q]", migratedLegacyID, pending, submission.OutboxID)
+	}
+
+	// Temporary legacy roster loss (Participants: []) must NOT hide the already-queued
+	// pending send from /api/v1/outbox, while still rejecting new sends (409).
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Alice", Participants: `[]`,
+		LastMessageTS: 1_700_000_000_500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingWhileEmptyResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, pendingWhileEmptyResp, http.StatusOK)
+	pendingWhileEmpty := decodeA3JSON[[]v1PendingResponse](t, pendingWhileEmptyResp.body)
+	if len(pendingWhileEmpty) != 1 || pendingWhileEmpty[0].OutboxID != submission.OutboxID {
+		t.Fatalf("GET /api/v1/outbox while roster empty = %+v, want [%q]", pendingWhileEmpty, submission.OutboxID)
+	}
+	assertA3Status(t, h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-empty-after-enqueue", "must still refuse write"), http.StatusConflict)
+
+	// Replacement recipient (Bob) must still reject read adoption so Alice's pending
+	// send is never surfaced under Bob's reused legacy conversation_id — even when
+	// Bob's roster also contains an unkeyable participant, a JSON type mismatch,
+	// or malformed JSON.
+	for _, participantsJSON := range []string{
+		`[{"name":"Bob","number":"+15550009999"}]`,
+		`[{"number":"+15550009999"},{"name":"Unknown"}]`,
+		`[{"number":"+15550009999"},{"id":7}]`,
+		`[{"number":"+15550009999","id":7}]`,
+		`not-valid-json`,
+	} {
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: migratedLegacyID, Name: "Migrated Bob",
+			Participants:  participantsJSON,
+			LastMessageTS: 1_700_000_001_000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pendingMismatchResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+		assertA3Status(t, pendingMismatchResp, http.StatusOK)
+		pendingMismatch := decodeA3JSON[[]v1PendingResponse](t, pendingMismatchResp.body)
+		if len(pendingMismatch) != 0 {
+			t.Fatalf("GET /api/v1/outbox for participants %s = %+v, want empty", participantsJSON, pendingMismatch)
+		}
+	}
+
+	// Restore Alice's roster, enqueue a second snapshot-bearing send, PLUS two
+	// historical snapshot-free (pre-0014) sends (uncertain and store_failed),
+	// PLUS 505 earlier uncertain Alice rows (>500 maxListPending) to prove:
+	// (1) neither snapshot-bearing nor historical snapshot-free Alice uncertain /
+	//     store_failed sends leak after BOTH legacy and v2 move to Bob, and
+	// (2) keyset pagination past >500 filtered-out rows still surfaces Bob's
+	//     newly queued send even with limit=1.
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Alice",
+		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS: 1_700_000_001_500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secondAliceResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-2", "second alice secret")
+	assertA3Status(t, secondAliceResp, http.StatusOK)
+	secondAliceSub := decodeA3JSON[v1SubmissionResponse](t, secondAliceResp.body)
+
+	// Seed two historical snapshot-free (ExpectedTarget == nil) rows directly on migratedV2ID.
+	histUncertainSub, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:      "google-primary",
+			ConversationID: migratedV2ID,
+			IdempotencyKey: "migrated-hist-uncertain",
+		},
+		Body: "historical alice uncertain",
+	})
+	if err != nil {
+		t.Fatalf("SendText(hist uncertain): %v", err)
+	}
+	histStoreFailedSub, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:      "google-primary",
+			ConversationID: migratedV2ID,
+			IdempotencyKey: "migrated-hist-store-failed",
+		},
+		Body: "historical alice store_failed",
+	})
+	if err != nil {
+		t.Fatalf("SendText(hist store_failed): %v", err)
+	}
+
+	// Seed 505 additional historical snapshot-free rows so >500 filtered-out rows
+	// precede Bob's send in ListPending order.
+	const extraFilteredRows = 505
+	for i := range extraFilteredRows {
+		if _, err := h.service.SendText(context.Background(), messaging.SendTextCommand{
+			CommonCommand: messaging.CommonCommand{
+				AccountID:      "google-primary",
+				ConversationID: migratedV2ID,
+				IdempotencyKey: fmt.Sprintf("migrated-hist-bulk-%04d", i),
+			},
+			Body: fmt.Sprintf("historical alice bulk %d", i),
+		}); err != nil {
+			t.Fatalf("SendText(hist bulk %d): %v", i, err)
+		}
+	}
+
+	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	leased, err := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner: "test-worker", Limit: extraFilteredRows + 10, Duration: time.Minute, Now: time.Now(),
+	})
+	if err != nil || len(leased) != extraFilteredRows+4 {
+		t.Fatalf("LeaseDue(alice sends) = (%d leases, %v), want %d", len(leased), err, extraFilteredRows+4)
+	}
+	for i, lease := range leased {
+		if err := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
+			OutboxID:                     lease.OutboxID,
+			LeaseToken:                   *lease.LeaseToken,
+			AttemptToken:                 fmt.Sprintf("att-alice-%d", i),
+			StartedAt:                    time.Now(),
+			ExpectedRemoteConversationID: migratedLegacyID,
+		}); err != nil {
+			t.Fatalf("MarkTransportCalled(%s): %v", lease.OutboxID, err)
+		}
+		switch lease.OutboxID {
+		case secondAliceSub.OutboxID:
+			if err := outboxRepo.MarkStoreFailed(context.Background(), lease.OutboxID, *lease.LeaseToken, "gm-sf-alice", "store write error"); err != nil {
+				t.Fatalf("MarkStoreFailed(%s): %v", lease.OutboxID, err)
+			}
+		case histStoreFailedSub.OutboxID:
+			if err := outboxRepo.MarkStoreFailed(context.Background(), lease.OutboxID, *lease.LeaseToken, "gm-sf-hist", "store write error"); err != nil {
+				t.Fatalf("MarkStoreFailed(hist %s): %v", lease.OutboxID, err)
+			}
+		default:
+			_ = histUncertainSub
+			if err := outboxRepo.MarkUncertain(context.Background(), lease.OutboxID, *lease.LeaseToken, "transient", "send_text", "network lost"); err != nil {
+				t.Fatalf("MarkUncertain(%s): %v", lease.OutboxID, err)
+			}
+		}
+	}
+
+	// Move BOTH stores to Bob through an intermediate empty roster.
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Empty", Participants: `[]`,
+		LastMessageTS: 1_700_000_002_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const bobPeerID = "identity-migrated-google-bob"
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: bobPeerID, AccountID: "google-primary", Kind: sqlite.IdentityKind("phone"),
+		CanonicalValue: "+15550009999", RawValue: "+15550009999", DisplayName: "Bob",
+		MetadataJSON: "{}", CreatedAtMS: 1_700_000_002_000, UpdatedAtMS: 1_700_000_002_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(migratedV2ID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: migratedV2ID, IdentityID: bobPeerID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Bob",
+		Participants:  `[{"name":"Bob","number":"+15550009999"}]`,
+		LastMessageTS: 1_700_000_002_500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// None of Alice's snapshot-bearing or historical snapshot-free uncertain/store_failed
+	// rows may appear for Bob.
+	bobEmptyPendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, bobEmptyPendingResp, http.StatusOK)
+	if bobPending := decodeA3JSON[[]v1PendingResponse](t, bobEmptyPendingResp.body); len(bobPending) != 0 {
+		t.Fatalf("GET /api/v1/outbox after both stores moved to Bob = %+v, want empty (Alice uncertain/store_failed/historical must not leak)", bobPending)
+	}
+
+	// Ensure Bob's send sorts strictly after all 505+ earlier Alice rows, then
+	// verify limit=1 paginates past all >500 filtered-out rows and returns Bob's send.
+	time.Sleep(2 * time.Millisecond)
+	bobSendResp := h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-bob-1", "hello bob")
+	assertA3Status(t, bobSendResp, http.StatusOK)
+	bobSub := decodeA3JSON[v1SubmissionResponse](t, bobSendResp.body)
+	bobLimitedResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID+"&limit=1", "", nil)
+	assertA3Status(t, bobLimitedResp, http.StatusOK)
+	bobLimited := decodeA3JSON[[]v1PendingResponse](t, bobLimitedResp.body)
+	if len(bobLimited) != 1 || bobLimited[0].OutboxID != bobSub.OutboxID {
+		t.Fatalf("GET /api/v1/outbox?conversation_id=%s&limit=1 = %+v, want [%q]", migratedLegacyID, bobLimited, bobSub.OutboxID)
+	}
+
+	// Introducing a shadowing legacy conversation literally named migratedV2ID
+	// (whether on sms or on an unsupported platform like imessage/gchat) must
+	// return empty (conflict) rather than bypassing filtering to leak pending rows.
+	for _, shadowPlatform := range []string{"sms", "imessage", "gchat"} {
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: migratedV2ID, Name: "Shadow Hash Thread",
+			Participants:  `[{"name":"Shadow","number":"+15550008888"}]`,
+			LastMessageTS: 1_700_000_003_000, SourcePlatform: shadowPlatform,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		shadowResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedV2ID, "", nil)
+		assertA3Status(t, shadowResp, http.StatusOK)
+		if shadowPending := decodeA3JSON[[]v1PendingResponse](t, shadowResp.body); len(shadowPending) != 0 {
+			t.Fatalf("GET /api/v1/outbox?conversation_id=%s (shadowing %s hash) = %+v, want empty", migratedV2ID, shadowPlatform, shadowPending)
+		}
+	}
+}
+
 // TestMarkReadSkipsLegacyMirrorOnV2Primary pins that a v2-primary daemon does
 // not run the legacy mirror: it would resolve the id against the legacy store
 // and, for a thread the v2 store lacks, add a legacy-keyed conversation (and
@@ -589,5 +866,201 @@ func TestStatusReportsV2DispatchHealth(t *testing.T) {
 	}
 	if _, present := legacyPayload["v2_dispatch"]; present {
 		t.Fatalf("status without the v2 send stack reports v2_dispatch: %#v", legacyPayload["v2_dispatch"])
+	}
+}
+
+func TestSubmitMediaRefusesSimultaneousGoogleRosterSwapAfterPreflight(t *testing.T) {
+	h := newA3Harness(t, true)
+	const legacyID = "google-http-media-swap-group"
+	groupV2ID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+	const ts = int64(1_700_000_000_000)
+
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: ts, UpdatedAtMS: ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice and Carol",
+		IsGroup:        true,
+		Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"}]`,
+		LastMessageTS:  ts,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID:       groupV2ID,
+		AccountID:            "google-primary",
+		RemoteConversationID: legacyID,
+		Kind:                 sqlite.ConversationKindGroup,
+		Title:                "Alice and Carol",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          ts,
+		UpdatedAtMS:          ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aliceID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550001111")
+	bobID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550002222")
+	carolID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550003333")
+	for _, id := range []sqlite.Identity{
+		{IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+		{IdentityID: bobID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550002222", RawValue: "+15550002222", DisplayName: "Bob", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+		{IdentityID: carolID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+	} {
+		if err := h.v2.UpsertIdentity(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.v2.ReplaceConversationParticipants(groupV2ID, []sqlite.ConversationParticipant{
+		{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	swapped := false
+	afterMediaPreflightHook = func(convID string) {
+		if convID != legacyID || swapped {
+			return
+		}
+		swapped = true
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice and Bob",
+			IsGroup:        true,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`,
+			LastMessageTS:  ts + 1_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Errorf("hook legacy.UpsertConversation(swap): %v", err)
+		}
+		if err := h.v2.ReplaceConversationParticipants(groupV2ID, []sqlite.ConversationParticipant{
+			{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		}); err != nil {
+			t.Errorf("hook v2.ReplaceConversationParticipants(swap): %v", err)
+		}
+	}
+	t.Cleanup(func() { afterMediaPreflightHook = nil })
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("conversation_id", legacyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.WriteField("idempotency_key", "http-media-preflight-swap-key"); err != nil {
+		t.Fatal(err)
+	}
+	part, err := mw.CreateFormFile("file", "photo.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("\x89PNG\r\n\x1a\nfake")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.request(t, http.MethodPost, "/api/v1/outbox/media", mw.FormDataContentType(), body.Bytes())
+	assertA3Status(t, resp, http.StatusConflict)
+	if !bytes.Contains(resp.body, []byte(sqlite.ErrConversationIdentityConflict.Error())) {
+		t.Fatalf("HTTP 409 body = %s, want identity conflict %q", resp.body, sqlite.ErrConversationIdentityConflict.Error())
+	}
+	if !swapped {
+		t.Fatal("afterMediaPreflightHook did not fire")
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), "google-primary", "http-media-preflight-swap-key"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPendingReadSurfacesAdoptedGoogleSendAfterUnflaggedOwnerRefresh(t *testing.T) {
+	h := newA3Harness(t, true)
+	const (
+		legacyID = "google-pending-unflagged-owner"
+		ts       = int64(1_700_000_000_000)
+	)
+	v2ID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: ts, UpdatedAtMS: ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aliceID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550001111")
+	if err := h.v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
+		MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: v2ID, AccountID: "google-primary", RemoteConversationID: legacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: ts, UpdatedAtMS: ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: v2ID, IdentityID: aliceID,
+		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID, Name: "Alice",
+		Participants:  `[{"name":"Alice","number":"+15550001111"},{"name":"Me","number":"+15550009090","is_me":true}]`,
+		LastMessageTS: ts, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sendResp := h.postTextToConversation(t, legacyID, "pending-unflagged-owner-key", "hello alice")
+	assertA3Status(t, sendResp, http.StatusOK)
+	sub := decodeA3JSON[v1SubmissionResponse](t, sendResp.body)
+
+	// Legacy refreshes with owner unflagged while v2 still has only Alice:
+	// GET /api/v1/outbox must still surface the valid queued send via expected.SelfKeys.
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID, Name: "Alice",
+		Participants:  `[{"name":"Alice","number":"+15550001111"},{"name":"Me","number":"+15550009090"}]`,
+		LastMessageTS: ts + 1_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+legacyID, "", nil)
+	assertA3Status(t, pendingResp, http.StatusOK)
+	pending := decodeA3JSON[[]v1PendingResponse](t, pendingResp.body)
+	if len(pending) != 1 || pending[0].OutboxID != sub.OutboxID {
+		t.Fatalf("GET /api/v1/outbox after unflagged owner refresh = %+v, want [%q]", pending, sub.OutboxID)
+	}
+
+	// Genuine recipient replacement (Bob) must still hide Alice's queued send.
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID, Name: "Bob",
+		Participants:  `[{"name":"Bob","number":"+15550002222"}]`,
+		LastMessageTS: ts + 2_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bobResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+legacyID, "", nil)
+	assertA3Status(t, bobResp, http.StatusOK)
+	if bobPending := decodeA3JSON[[]v1PendingResponse](t, bobResp.body); len(bobPending) != 0 {
+		t.Fatalf("GET /api/v1/outbox after Bob replacement = %+v, want empty", bobPending)
 	}
 }

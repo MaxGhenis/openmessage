@@ -73,6 +73,21 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 	return "", nil
 }
 
+// SetMessageReplyToIfEmpty sets reply_to_id on messageID only if it is empty
+// and distinct from messageID, without modifying any other columns.
+func (s *Store) SetMessageReplyToIfEmpty(messageID, replyToID string) error {
+	messageID = strings.TrimSpace(messageID)
+	replyToID = strings.TrimSpace(replyToID)
+	if messageID == "" || replyToID == "" || messageID == replyToID {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE messages SET reply_to_id = ? WHERE message_id = ? AND reply_to_id = ''`,
+		replyToID, messageID,
+	)
+	return err
+}
+
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if
 // keepTime, remembers that time. If the message already has a later edit, an
 // edit that arrives late doesn't replace its text, and only adds its time, so

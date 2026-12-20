@@ -112,6 +112,17 @@ func TestNewConversationLegacySMSPreservesExistingRow(t *testing.T) {
 		raw, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
 	}
+	var payload struct {
+		ConversationID string   `json:"conversation_id"`
+		IsGroup        *bool    `json:"is_group"`
+		ExpectedPeers  []string `json:"expected_peers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /api/new-conversation response: %v", err)
+	}
+	if payload.ConversationID != "3105" || payload.IsGroup == nil || *payload.IsGroup || len(payload.ExpectedPeers) != 1 || payload.ExpectedPeers[0] != "+15555550101" {
+		t.Fatalf("/api/new-conversation payload = %+v, want conversation_id=3105 is_group=false expected_peers=[+15555550101]", payload)
+	}
 
 	existing, err := ts.store.GetConversation("3105")
 	if err != nil {
@@ -166,7 +177,7 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 		platform:  bridge.PlatformGoogle,
 		online:    true,
 		text:      &a3TextSender{},
-		media:     a3MediaSender{},
+		media:     &a3MediaSender{},
 	}
 	service, err := messaging.NewMessageService(v2Store, registry, blobs, messaging.SystemClock{}, &a3IDs{})
 	if err != nil {

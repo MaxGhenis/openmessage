@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -919,13 +921,17 @@ func TestSearchMessages(t *testing.T) {
 	ts := newTestServer(t)
 
 	ts.store.UpsertConversation(&db.Conversation{
-		ConversationID: "c1",
-		Name:           "Nathan",
-		Participants:   `[{"name":"Nathan","number":"+12675550100"}]`,
-		LastMessageTS:  200,
-		SourcePlatform: "sms",
-		IsFavorite:     true,
+		ConversationID:   "c1",
+		Name:             "Nathan",
+		Participants:     `[{"name":"Nathan","number":"+12675550100"}]`,
+		LastMessageTS:    200,
+		SourcePlatform:   "sms",
+		IsFavorite:       true,
+		NotificationMode: db.NotificationModeMuted,
 	})
+	if err := ts.store.SetConversationTab("c1", "archive"); err != nil {
+		t.Fatal(err)
+	}
 	ts.store.UpsertMessage(&db.Message{
 		MessageID: "m1", ConversationID: "c1", Body: "lunch tomorrow?",
 		TimestampMS: 100,
@@ -945,8 +951,12 @@ func TestSearchMessages(t *testing.T) {
 		t.Fatalf("got status %d, want 200", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var results []SearchResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := json.Unmarshal(body, &results); err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 {
@@ -960,6 +970,12 @@ func TestSearchMessages(t *testing.T) {
 	}
 	if !results[0].IsFavorite {
 		t.Fatal("search result should include favorite state")
+	}
+	// The page reads these two by name.
+	for _, field := range []string{`"notification_mode":"muted"`, `"tab":"archive"`} {
+		if !strings.Contains(string(body), field) {
+			t.Fatalf("search result is missing %s: %s", field, body)
+		}
 	}
 }
 
@@ -1207,6 +1223,80 @@ func TestConversationMessagesAroundRoute(t *testing.T) {
 		if got[i].MessageID != wantID {
 			t.Fatalf("result %d = %s, want %s", i, got[i].MessageID, wantID)
 		}
+	}
+}
+
+func TestSavedMessageCannotBeTargetedOnGoogle(t *testing.T) {
+	const saved = "saved:700:0123456789abcdef"
+	h := newA3Harness(t, true)
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: saved, ConversationID: a3GoogleConversationID, TimestampMS: 1000, Body: "old text",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gm, requests := newMockGoogleWebClient(t, a3GoogleConversationID)
+	clientLookups := 0
+	handler := APIHandlerWithOptions(h.legacy, nil, zerolog.Nop(), nil, APIOptions{
+		V2: &V2Options{Service: h.service, V2Store: h.v2, Registry: h.registry},
+		Client: func() *client.Client {
+			clientLookups++
+			return &client.Client{GM: gm, Logger: zerolog.Nop()}
+		},
+	})
+	oldGIFClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Request:    r,
+			Header:     http.Header{"Content-Type": []string{"image/gif"}},
+			Body:       io.NopCloser(strings.NewReader("GIF89a")),
+		}, nil
+	})}
+	t.Cleanup(func() { gifHTTPClient = oldGIFClient })
+
+	sendAt := time.Now().Add(time.Hour).UnixMilli()
+	check := func(path, contentType string, body io.Reader) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007"+path, body)
+		req.Header.Set("Content-Type", contentType)
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), db.ErrSavedMessageTarget.Error()) {
+			t.Errorf("%s = %d %s, want saved message error", path, rec.Code, rec.Body.String())
+		}
+		if clientLookups != 0 || len(requests()) != 0 || h.ids.count() != 0 {
+			t.Fatalf("%s reached the Google client or allocated an outbox ID", path)
+		}
+	}
+	checkJSON := func(path string, fields map[string]any) {
+		t.Helper()
+		fields["conversation_id"] = a3GoogleConversationID
+		body, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(path, "application/json", bytes.NewReader(body))
+	}
+	checkJSON("/api/send", map[string]any{"message": "hi", "reply_to_id": saved})
+	checkJSON("/api/react", map[string]any{"message_id": saved, "emoji": "👍"})
+	checkJSON("/api/send-gif", map[string]any{"url": "https://media.klipy.com/fake/test.gif", "reply_to_id": saved})
+	checkJSON("/api/schedule", map[string]any{"body": "hi", "reply_to_id": saved, "send_at": sendAt})
+	checkJSON("/api/v1/outbox/messages", map[string]any{"body": "hi", "reply_to_id": saved, "idempotency_key": "saved-text"})
+	for _, path := range []string{"/api/send-media", "/api/schedule-media", "/api/v1/outbox/media"} {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		_ = form.WriteField("conversation_id", a3GoogleConversationID)
+		_ = form.WriteField("idempotency_key", "saved-media")
+		_ = form.WriteField("reply_to_id", saved)
+		_ = form.WriteField("send_at", fmt.Sprint(sendAt))
+		part, err := form.CreateFormFile("file", "pic.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("picture"))
+		_ = form.Close()
+		check(path, form.FormDataContentType(), &body)
 	}
 }
 
@@ -2748,7 +2838,30 @@ func TestPWAStaticAssets(t *testing.T) {
 	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/manifest+json") {
 		t.Fatalf("manifest content-type = %q", got)
 	}
-
+	var manifest struct {
+		ShareTarget struct {
+			Action  string `json:"action"`
+			Method  string `json:"method"`
+			Enctype string `json:"enctype"`
+			Params  struct {
+				Title string `json:"title"`
+				Text  string `json:"text"`
+				URL   string `json:"url"`
+				Files []struct {
+					Name   string   `json:"name"`
+					Accept []string `json:"accept"`
+				} `json:"files"`
+			} `json:"params"`
+		} `json:"share_target"`
+		Icons []struct {
+			Src     string `json:"src"`
+			Sizes   string `json:"sizes"`
+			Purpose string `json:"purpose"`
+		} `json:"icons"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
 	resp2, err := http.Get(ts.server.URL + "/sw.js")
 	if err != nil {
 		t.Fatal(err)
@@ -2759,6 +2872,107 @@ func TestPWAStaticAssets(t *testing.T) {
 	}
 	if got := resp2.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/javascript") {
 		t.Fatalf("service worker content-type = %q", got)
+	}
+	worker, err := io.ReadAll(resp2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Icons are cached for a year, so a changed icon needs a new URL, and the
+	// service worker must cache the same URL the manifest names.
+	found := map[string]bool{}
+	for _, icon := range manifest.Icons {
+		maskable := false
+		for _, purpose := range strings.Fields(icon.Purpose) {
+			maskable = maskable || purpose == "maskable"
+		}
+		found[fmt.Sprintf("%s maskable=%t", icon.Sizes, maskable)] = true
+		if !strings.Contains(icon.Src, "?v=") {
+			t.Fatalf("icon %q has no version in its URL", icon.Src)
+		}
+		if !strings.Contains(string(worker), "'"+icon.Src+"'") {
+			t.Fatalf("service worker does not cache icon %q", icon.Src)
+		}
+		iconResp, err := http.Get(ts.server.URL + icon.Src)
+		if err != nil {
+			t.Fatalf("fetch icon %q: %v", icon.Src, err)
+		}
+		img, decodeErr := png.Decode(iconResp.Body)
+		iconResp.Body.Close()
+		if iconResp.StatusCode != http.StatusOK {
+			t.Fatalf("icon %q status = %d, want 200", icon.Src, iconResp.StatusCode)
+		}
+		if got := iconResp.Header.Get("Content-Type"); !strings.HasPrefix(got, "image/png") {
+			t.Fatalf("icon %q content-type = %q", icon.Src, got)
+		}
+		if decodeErr != nil {
+			t.Fatalf("decode icon %q: %v", icon.Src, decodeErr)
+		}
+		b := img.Bounds()
+		if got := fmt.Sprintf("%dx%d", b.Dx(), b.Dy()); got != icon.Sizes {
+			t.Fatalf("icon %q is %s, manifest says %s", icon.Src, got, icon.Sizes)
+		}
+		// A maskable icon is opaque to its edges. A standard icon may have
+		// see-through corners, but is opaque inside the circle that fits it.
+		center := float64(b.Dx()-1) / 2
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				inside := math.Hypot(float64(x-b.Min.X)-center, float64(y-b.Min.Y)-center) <= float64(b.Dx())/2
+				if _, _, _, a := img.At(x, y).RGBA(); a != 0xffff && (maskable || inside) {
+					t.Fatalf("icon %q (purpose %q) is see-through at %d,%d", icon.Src, icon.Purpose, x, y)
+				}
+			}
+		}
+	}
+	for _, want := range []string{"192x192 maskable=false", "512x512 maskable=false", "512x512 maskable=true"} {
+		if !found[want] {
+			t.Fatalf("manifest has no %s icon", want)
+		}
+	}
+	if manifest.ShareTarget.Action != "/share-target" || manifest.ShareTarget.Method != "POST" || manifest.ShareTarget.Enctype != "multipart/form-data" {
+		t.Fatalf("unexpected share_target config: %+v", manifest.ShareTarget)
+	}
+	if manifest.ShareTarget.Params.Title != "title" || manifest.ShareTarget.Params.Text != "text" || manifest.ShareTarget.Params.URL != "url" {
+		t.Fatalf("unexpected share_target text params: %+v", manifest.ShareTarget.Params)
+	}
+	if len(manifest.ShareTarget.Params.Files) != 1 || manifest.ShareTarget.Params.Files[0].Name != "media" {
+		t.Fatalf("unexpected share_target files config: %+v", manifest.ShareTarget.Params.Files)
+	}
+	if got := manifest.ShareTarget.Params.Files[0].Accept; len(got) != 2 || got[0] != "image/*" || got[1] != "video/*" {
+		t.Fatalf("unexpected share_target accept types = %v, want [image/* video/*]", got)
+	}
+}
+
+func TestPWAShareTargetFallbackRedirect(t *testing.T) {
+	ts := newTestServer(t)
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	postResp, err := noFollow.Post(ts.server.URL+"/share-target", "multipart/form-data; boundary=test", strings.NewReader("--test--\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /share-target status = %d, want 303", postResp.StatusCode)
+	}
+	if loc := postResp.Header.Get("Location"); loc != "/?share_error=1" {
+		t.Fatalf("POST /share-target Location = %q, want /?share_error=1", loc)
+	}
+
+	getResp, err := noFollow.Get(ts.server.URL + "/share-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /share-target status = %d, want 303", getResp.StatusCode)
+	}
+	if loc := getResp.Header.Get("Location"); loc != "/" {
+		t.Fatalf("GET /share-target Location = %q, want /", loc)
 	}
 }
 

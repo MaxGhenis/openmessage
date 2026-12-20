@@ -2,14 +2,132 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/readsource"
 )
+
+const personNumberLookupLimit = 100
+
+// findPersonConversationsForName finds the serving store's conversations for a
+// person name by combining:
+//  1. Substring matches against Name and Participants (keeping group chats only
+//     when includeGroups is true, matching existing behavior).
+//  2. Direct (non-group) conversations whose non-self participant matches a
+//     number associated with name in the legacy store (address book, thread
+//     participants, and sender names), never matching group chats or thread-ID
+//     only hits. Displaced direct conversations are retained for reads because
+//     they still hold that person's history (unlike send routes, which withhold
+//     them via ConversationRouteProblem).
+//
+// Results are deduplicated by conversation ID and sorted newest first.
+func findPersonConversationsForName(
+	reads readsource.ReadSource,
+	people *db.Store,
+	name string,
+	includeGroups bool,
+) ([]*db.Conversation, error) {
+	allConvs, err := reads.ListConversations(1000)
+	if err != nil {
+		return nil, fmt.Errorf("list conversations: %v", err)
+	}
+
+	nameLower := strings.ToLower(name)
+	seen := make(map[string]*db.Conversation)
+	for _, c := range allConvs {
+		if c == nil {
+			continue
+		}
+		if !includeGroups && c.IsGroup {
+			continue
+		}
+		if strings.Contains(strings.ToLower(c.Name), nameLower) ||
+			strings.Contains(strings.ToLower(c.Participants), nameLower) {
+			seen[c.ConversationID] = c
+		}
+	}
+
+	if people != nil {
+		for _, number := range routeNumbersForName(people, name, personNumberLookupLimit) {
+			wantNorm := normalizePersonIdentifier(number)
+			if wantNorm == "" {
+				continue
+			}
+			queries := []string{number}
+			if wantNorm != strings.ToLower(strings.TrimSpace(number)) {
+				queries = append(queries, wantNorm)
+			}
+			for _, q := range queries {
+				numberConvos, searchErr := reads.SearchConversationsByMetadata(q, personNumberLookupLimit)
+				if searchErr != nil {
+					continue
+				}
+				for _, c := range numberConvos {
+					if c == nil || c.IsGroup {
+						continue
+					}
+					if _, exists := seen[c.ConversationID]; exists {
+						continue
+					}
+					if !directConversationHasOtherParticipant(c, wantNorm) {
+						continue
+					}
+					seen[c.ConversationID] = c
+				}
+			}
+		}
+	}
+
+	results := make([]*db.Conversation, 0, len(seen))
+	for _, c := range seen {
+		results = append(results, c)
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].LastMessageTS != results[j].LastMessageTS {
+			return results[i].LastMessageTS > results[j].LastMessageTS
+		}
+		return results[i].ConversationID < results[j].ConversationID
+	})
+	return results, nil
+}
+
+func directConversationHasOtherParticipant(conv *db.Conversation, wantNorm string) bool {
+	if conv == nil || conv.IsGroup || wantNorm == "" || strings.TrimSpace(conv.Participants) == "" {
+		return false
+	}
+	var participants []routeParticipant
+	if err := json.Unmarshal([]byte(conv.Participants), &participants); err != nil {
+		return false
+	}
+	for _, participant := range participants {
+		if participant.IsMe || participant.IsMeCamel {
+			continue
+		}
+		for _, raw := range []string{participant.Number, participant.Phone, participant.Email, participant.ID} {
+			if normalizePersonIdentifier(raw) == wantNorm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizePersonIdentifier(value string) string {
+	trimmed := strings.TrimSpace(value)
+	lower := strings.ToLower(trimmed)
+	if strings.HasSuffix(lower, "@s.whatsapp.net") {
+		trimmed = trimmed[:len(trimmed)-len("@s.whatsapp.net")]
+	}
+	return normalizeRouteIdentifier(trimmed)
+}
 
 func getPersonMessagesTool() mcp.Tool {
 	return mcp.NewTool("get_person_messages",
@@ -31,37 +149,31 @@ func getPersonMessagesHandler(a *app.App, configured ...Options) server.ToolHand
 		}
 		limit, capped := personReadLimit(intArg(args, "limit", 50), maxPersonMessagesLimit, options.V2Primary)
 
-		// Find all conversations that mention this person
-		allConvs, err := options.Reads.ListConversations(1000)
+		var people *db.Store
+		if a != nil {
+			people = a.Store
+		}
+
+		// Find all conversations for this person (by name or legacy-known number)
+		matchingConvs, err := findPersonConversationsForName(options.Reads, people, name, true)
 		if err != nil {
-			return errorResult(fmt.Sprintf("list conversations: %v", err)), nil
+			return errorResult(err.Error()), nil
 		}
 
-		nameLower := strings.ToLower(name)
-		var matchingConvIDs []string
-		for _, c := range allConvs {
-			if strings.Contains(strings.ToLower(c.Name), nameLower) ||
-				strings.Contains(strings.ToLower(c.Participants), nameLower) {
-				matchingConvIDs = append(matchingConvIDs, c.ConversationID)
-			}
-		}
-
-		if len(matchingConvIDs) == 0 {
+		if len(matchingConvs) == 0 {
 			return textResult(fmt.Sprintf("No conversations found with '%s'.", name)), nil
 		}
 
-		// Build a map of conversation metadata for display
-		convMap := make(map[string]*struct{ name, platform string })
-		for _, c := range allConvs {
-			for _, id := range matchingConvIDs {
-				if c.ConversationID == id {
-					platform := c.SourcePlatform
-					if platform == "" {
-						platform = "sms"
-					}
-					convMap[id] = &struct{ name, platform string }{personConversationLabel(c), platform}
-				}
+		// Build IDs and metadata map for display
+		matchingConvIDs := make([]string, 0, len(matchingConvs))
+		convMap := make(map[string]*struct{ name, platform string }, len(matchingConvs))
+		for _, c := range matchingConvs {
+			matchingConvIDs = append(matchingConvIDs, c.ConversationID)
+			platform := c.SourcePlatform
+			if platform == "" {
+				platform = "sms"
 			}
+			convMap[c.ConversationID] = &struct{ name, platform string }{personConversationLabel(c), platform}
 		}
 
 		// Batch fetch all messages in one query
