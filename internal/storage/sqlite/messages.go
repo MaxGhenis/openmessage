@@ -805,7 +805,18 @@ func (r *MessageRepository) ProjectMessage(
 		if err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
 			return err
 		}
-		if !naturalKeyExists || !sameProjectedMessage(existing, message) {
+		after, afterErr := scanMessage(tx.QueryRowContext(ctx, `
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE account_id = ?
+			  AND conversation_id = ?
+			  AND remote_message_id = ?
+		`,
+			message.AccountID,
+			message.ConversationID,
+			message.RemoteMessageID,
+		))
+		if afterErr != nil || !naturalKeyExists || !sameProjectedMessage(existing, after) {
 			return fmt.Errorf(
 				"%w: %w: processed inbox %q does not match message natural key/content (%q, %q, %q)",
 				ErrInvalidMessage,
@@ -915,10 +926,24 @@ func (r *MessageRepository) upsertMessage(
 			updated_at_ms
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
-			sender_identity_id = excluded.sender_identity_id,
+			sender_identity_id = CASE
+				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
+				THEN messages.sender_identity_id
+				ELSE excluded.sender_identity_id
+			END,
 			direction = excluded.direction,
-			body = excluded.body,
-			reply_to_remote_id = excluded.reply_to_remote_id,
+			body = CASE
+				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
+				 AND messages.body <> ''
+				THEN messages.body
+				ELSE excluded.body
+			END,
+			reply_to_remote_id = CASE
+				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
+				 AND messages.reply_to_remote_id IS NOT NULL
+				THEN messages.reply_to_remote_id
+				ELSE excluded.reply_to_remote_id
+			END,
 			legacy_send_status = `+mergedStatus+`,
 			legacy_send_status_at_ms = CASE
 				WHEN (`+mergedStatus+`) IS NOT messages.legacy_send_status AND (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL THEN excluded.legacy_send_status_at_ms

@@ -914,6 +914,17 @@ func (r *OutboxRepository) enqueue(
 			return OutboxItem{}, "", err
 		}
 	}
+	if disposition == EnqueueInserted && item.SendAgainOfOutboxID != "" {
+		var predState OutboxState
+		if err := tx.QueryRowContext(ctx, `
+			SELECT state FROM outbox WHERE outbox_id = ? AND account_id = ?
+		`, item.SendAgainOfOutboxID, item.AccountID).Scan(&predState); err != nil {
+			return OutboxItem{}, "", fmt.Errorf("enqueue send again %q: read predecessor %q: %w", item.OutboxID, item.SendAgainOfOutboxID, err)
+		}
+		if predState == OutboxConfirmed || predState == OutboxCanceled {
+			return OutboxItem{}, "", fmt.Errorf("%w: predecessor %q transitioned to %q", ErrInvalidOutboxState, item.SendAgainOfOutboxID, predState)
+		}
+	}
 	if disposition == EnqueueInserted {
 		var remoteConversationID string
 		err := tx.QueryRowContext(ctx, `
@@ -941,6 +952,13 @@ func (r *OutboxRepository) enqueue(
 	if disposition == EnqueueInserted && message != nil {
 		if err := r.insertOutgoingMessage(ctx, tx, item, *message, nowMS); err != nil {
 			return OutboxItem{}, "", err
+		}
+		if item.Kind == OutboxKindMedia && captionText(message.Body) != "" {
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE outbox SET unresolved_caption = 1
+				WHERE outbox_id = ?
+				  AND EXISTS (SELECT 1 FROM accounts AS a WHERE a.account_id = outbox.account_id AND a.bridge_key IN ('google_messages', 'google'))
+			`, item.OutboxID)
 		}
 	}
 	if disposition == EnqueueInserted && carriers.attachment != nil {
@@ -3131,6 +3149,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		localRemoteMessageID    sql.NullString
 		localBody               string
 		bridgeKey               string
+		existingHeuristicEcho   int
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT
@@ -3141,7 +3160,8 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			o.result_remote_id,
 			m.remote_message_id,
 			COALESCE(m.body, ''),
-			COALESCE(a.bridge_key, '')
+			COALESCE(a.bridge_key, ''),
+			o.heuristic_echo
 		FROM outbox AS o
 		LEFT JOIN messages AS m ON m.message_id = o.local_message_id
 		LEFT JOIN accounts AS a ON a.account_id = o.account_id
@@ -3155,6 +3175,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		&localRemoteMessageID,
 		&localBody,
 		&bridgeKey,
+		&existingHeuristicEcho,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
@@ -3286,7 +3307,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		}
 		if !localMessageID.Valid ||
 			!localRemoteMessageID.Valid ||
-			localRemoteMessageID.String != req.TransportRequestID ||
+			(localRemoteMessageID.String != req.TransportRequestID && (existingHeuristicEcho == 0 || req.Heuristic)) ||
 			req.ResultRemoteID == req.TransportRequestID {
 			return ReconcileOutcomeNoop, nil
 		}
@@ -3298,15 +3319,15 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
-				heuristic_echo = MAX(heuristic_echo, ?),
+				heuristic_echo = CASE WHEN ? = 0 AND result_remote_id <> ? THEN 0 ELSE MAX(heuristic_echo, ?) END,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state = 'confirmed'
-			  AND result_remote_id = transport_request_id
-		`, req.ResultRemoteID, boolToInt(req.Heuristic), nowMS, outboxID)
+			  AND (result_remote_id = transport_request_id OR (heuristic_echo = 1 AND ? = 0))
+		`, req.ResultRemoteID, boolToInt(req.Heuristic), req.ResultRemoteID, boolToInt(req.Heuristic), nowMS, outboxID, boolToInt(req.Heuristic))
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: enrich: %w", outboxID, err)
 		}
@@ -3328,13 +3349,15 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				affected,
 			)
 		}
-		if err := r.repointLocalMessage(
+		if err := r.repointLocalMessageWithDisplaced(
 			ctx,
 			tx,
 			req.AccountID,
 			localMessageID.String,
-			req.TransportRequestID,
+			localRemoteMessageID.String,
 			req.ResultRemoteID,
+			req.Heuristic && req.CorrelateOnly,
+			req.DisplacedEcho,
 		); err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
 		}
@@ -3362,13 +3385,15 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		`, req.ResultRemoteID, boolToInt(req.Heuristic), nowMS, outboxID); err != nil {
 			return "", fmt.Errorf("correlate dispatching outbox item %q: %w", outboxID, err)
 		}
-		if err := r.repointLocalMessage(
+		if err := r.repointLocalMessageWithDisplaced(
 			ctx,
 			tx,
 			req.AccountID,
 			localMessageID.String,
-			req.TransportRequestID,
+			localRemoteMessageID.String,
 			req.ResultRemoteID,
+			req.Heuristic && req.CorrelateOnly,
+			req.DisplacedEcho,
 		); err != nil {
 			return "", fmt.Errorf("correlate dispatching outbox item %q: %w", outboxID, err)
 		}
@@ -3398,23 +3423,52 @@ func requireSingleReconcileMutation(result sql.Result, outboxID string) error {
 	return nil
 }
 
+type DisplacedAttachmentSnapshot struct {
+	Ordinal    int    `json:"ordinal"`
+	RemoteID   string `json:"remote_id"`
+	Filename   string `json:"filename"`
+	MIME       string `json:"mime"`
+	State      string `json:"state"`
+	RemoteRef  []byte `json:"remote_ref,omitempty"`
+	BlobHash   string `json:"blob_hash,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
+	SizeBytes  *int64 `json:"size_bytes,omitempty"`
+	CreatedAtMS int64 `json:"created_at_ms"`
+	UpdatedAtMS int64 `json:"updated_at_ms"`
+}
+
+type DisplacedReactionSnapshot struct {
+	ReactorKey   string `json:"reactor_key"`
+	Label        string `json:"label"`
+	Emoji        string `json:"emoji"`
+	State        string `json:"state"`
+	IdentityID   string `json:"identity_id,omitempty"`
+	IsSelf       bool   `json:"is_self"`
+	OccurredAtMS int64  `json:"occurred_at_ms"`
+	SourceSeqMS  int64  `json:"source_seq_ms"`
+	CreatedAtMS  int64  `json:"created_at_ms"`
+	UpdatedAtMS  int64  `json:"updated_at_ms"`
+}
+
 type DisplacedEchoSnapshot struct {
-	ParkedMessageID      string  `json:"parked_message_id,omitempty"`
-	OrigState            string  `json:"orig_state,omitempty"`
-	MessageID            string  `json:"message_id,omitempty"`
-	ConversationID       string  `json:"conversation_id,omitempty"`
-	AccountID            string  `json:"account_id,omitempty"`
-	RemoteMessageID      string  `json:"remote_message_id"`
-	SenderIdentityID     *string `json:"sender_identity_id,omitempty"`
-	Direction            string  `json:"direction"`
-	Body                 string  `json:"body"`
-	ReplyToRemoteID      *string `json:"reply_to_remote_id,omitempty"`
-	LegacySendStatus     *string `json:"legacy_send_status,omitempty"`
-	LegacySendStatusAtMS int64   `json:"legacy_send_status_at_ms"`
-	State                string  `json:"state"`
-	OccurredAtMS         int64   `json:"occurred_at_ms"`
-	CreatedAtMS          int64   `json:"created_at_ms"`
-	UpdatedAtMS          int64   `json:"updated_at_ms"`
+	ParkedMessageID      string                        `json:"parked_message_id,omitempty"`
+	OrigState            string                        `json:"orig_state,omitempty"`
+	MessageID            string                        `json:"message_id,omitempty"`
+	ConversationID       string                        `json:"conversation_id,omitempty"`
+	AccountID            string                        `json:"account_id,omitempty"`
+	RemoteMessageID      string                        `json:"remote_message_id"`
+	SenderIdentityID     *string                       `json:"sender_identity_id,omitempty"`
+	Direction            string                        `json:"direction"`
+	Body                 string                        `json:"body"`
+	ReplyToRemoteID      *string                       `json:"reply_to_remote_id,omitempty"`
+	LegacySendStatus     *string                       `json:"legacy_send_status,omitempty"`
+	LegacySendStatusAtMS int64                         `json:"legacy_send_status_at_ms"`
+	State                string                        `json:"state"`
+	OccurredAtMS         int64                         `json:"occurred_at_ms"`
+	CreatedAtMS          int64                         `json:"created_at_ms"`
+	UpdatedAtMS          int64                         `json:"updated_at_ms"`
+	Attachments          []DisplacedAttachmentSnapshot `json:"attachments,omitempty"`
+	Reactions            []DisplacedReactionSnapshot   `json:"reactions,omitempty"`
 }
 
 func (r *OutboxRepository) repointLocalMessage(
@@ -3493,6 +3547,30 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 				if legacyStatus.Valid {
 					disp.LegacySendStatus = &legacyStatus.String
 				}
+				if attRows, aErr := tx.QueryContext(ctx, `
+					SELECT ordinal, remote_id, filename, mime, state, remote_ref, COALESCE(blob_hash, ''), COALESCE(last_error, ''), size_bytes, created_at_ms, updated_at_ms
+					FROM message_attachments WHERE message_id = ?
+				`, collisionMessageID); aErr == nil {
+					for attRows.Next() {
+						var a DisplacedAttachmentSnapshot
+						if attRows.Scan(&a.Ordinal, &a.RemoteID, &a.Filename, &a.MIME, &a.State, &a.RemoteRef, &a.BlobHash, &a.LastError, &a.SizeBytes, &a.CreatedAtMS, &a.UpdatedAtMS) == nil {
+							disp.Attachments = append(disp.Attachments, a)
+						}
+					}
+					attRows.Close()
+				}
+				if rRows, rErr := tx.QueryContext(ctx, `
+					SELECT reactor_key, label, emoji, state, COALESCE(identity_id, ''), is_self, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms
+					FROM message_reactions WHERE message_id = ?
+				`, collisionMessageID); rErr == nil {
+					for rRows.Next() {
+						var r DisplacedReactionSnapshot
+						if rRows.Scan(&r.ReactorKey, &r.Label, &r.Emoji, &r.State, &r.IdentityID, &r.IsSelf, &r.OccurredAtMS, &r.SourceSeqMS, &r.CreatedAtMS, &r.UpdatedAtMS) == nil {
+							disp.Reactions = append(disp.Reactions, r)
+						}
+					}
+					rRows.Close()
+				}
 				if rawDisp, mErr := json.Marshal(disp); mErr == nil {
 					_, _ = tx.ExecContext(ctx, `
 						UPDATE outbox SET displaced_echo_json = ?
@@ -3501,19 +3579,21 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 				}
 			}
 		}
-		if err := mergeDuplicateMessage(
-			ctx,
-			tx,
-			collisionMessageID,
-			localMessageID,
-			nowMS,
-		); err != nil {
-			return fmt.Errorf(
-				"repoint local message %q: merge echo duplicate %q: %w",
-				localMessageID,
+		if !saveDisplaced {
+			if err := mergeDuplicateMessage(
+				ctx,
+				tx,
 				collisionMessageID,
-				mapConstraintError(err),
-			)
+				localMessageID,
+				nowMS,
+			); err != nil {
+				return fmt.Errorf(
+					"repoint local message %q: merge echo duplicate %q: %w",
+					localMessageID,
+					collisionMessageID,
+					mapConstraintError(err),
+				)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM messages
@@ -3534,7 +3614,7 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 			hint.RemoteMessageID = realID
 		}
 		if hint.MessageID == "" {
-			hint.MessageID = "displaced_" + hint.RemoteMessageID
+			hint.MessageID = "displaced_" + localConversationID + "_" + hint.RemoteMessageID
 		}
 		if hint.CreatedAtMS <= 0 {
 			hint.CreatedAtMS = nowMS
@@ -3569,7 +3649,7 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 		var disp DisplacedEchoSnapshot
 		if json.Unmarshal([]byte(displacedJSON.String), &disp) == nil && disp.RemoteMessageID == transportRequestID && disp.RemoteMessageID != realID {
 			if disp.MessageID != "" {
-				if _, insErr := tx.ExecContext(ctx, `
+				insRes, insErr := tx.ExecContext(ctx, `
 					INSERT INTO messages (
 						message_id, conversation_id, account_id, remote_message_id, sender_identity_id,
 						direction, body, reply_to_remote_id, legacy_send_status, legacy_send_status_at_ms,
@@ -3580,8 +3660,23 @@ func (r *OutboxRepository) repointLocalMessageWithDisplaced(
 					disp.MessageID, disp.ConversationID, disp.AccountID, disp.RemoteMessageID, disp.SenderIdentityID,
 					disp.Direction, disp.Body, disp.ReplyToRemoteID, disp.LegacySendStatus, disp.LegacySendStatusAtMS,
 					disp.State, disp.OccurredAtMS, disp.CreatedAtMS, disp.UpdatedAtMS,
-				); insErr == nil {
-					_, _ = tx.ExecContext(ctx, `UPDATE outbox SET displaced_echo_json = NULL WHERE local_message_id = ?`, localMessageID)
+				)
+				if insErr == nil {
+					if aff, aErr := insRes.RowsAffected(); aErr == nil && aff > 0 {
+						for _, a := range disp.Attachments {
+							_, _ = tx.ExecContext(ctx, `
+								INSERT INTO message_attachments (message_id, ordinal, remote_id, filename, mime, state, remote_ref, blob_hash, last_error, size_bytes, created_at_ms, updated_at_ms)
+								VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?) ON CONFLICT DO NOTHING
+							`, disp.MessageID, a.Ordinal, a.RemoteID, a.Filename, a.MIME, a.State, a.RemoteRef, a.BlobHash, a.LastError, a.SizeBytes, a.CreatedAtMS, a.UpdatedAtMS)
+						}
+						for _, rx := range disp.Reactions {
+							_, _ = tx.ExecContext(ctx, `
+								INSERT INTO message_reactions (message_id, reactor_key, account_id, conversation_id, label, emoji, state, identity_id, is_self, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms)
+								VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+							`, disp.MessageID, rx.ReactorKey, disp.AccountID, disp.ConversationID, rx.Label, rx.Emoji, rx.State, rx.IdentityID, rx.IsSelf, rx.OccurredAtMS, rx.SourceSeqMS, rx.CreatedAtMS, rx.UpdatedAtMS)
+						}
+						_, _ = tx.ExecContext(ctx, `UPDATE outbox SET displaced_echo_json = NULL WHERE local_message_id = ?`, localMessageID)
+					}
 				}
 			}
 		}
@@ -4045,7 +4140,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, kind, heuristic_echo, caption_failed, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
+	SELECT state, kind, heuristic_echo, caption_failed, unresolved_caption, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -4055,14 +4150,15 @@ const latestOutboxStateQuery = `
 // LocalMessageDelivery describes the most recent outbox delivery state for a
 // local outgoing message.
 type LocalMessageDelivery struct {
-	State          OutboxState
-	Kind           OutboxKind
-	HeuristicEcho  bool
-	CaptionFailed  bool
-	ConfirmedAtMS  int64
-	UpdatedAtMS    int64
-	ResultRemoteID string
-	IdempotencyKey string
+	State             OutboxState
+	Kind              OutboxKind
+	HeuristicEcho     bool
+	CaptionFailed     bool
+	UnresolvedCaption bool
+	ConfirmedAtMS     int64
+	UpdatedAtMS       int64
+	ResultRemoteID    string
+	IdempotencyKey    string
 }
 
 // SeedOutboxOutcome records an already-settled outbox entry (confirmed or
@@ -4137,10 +4233,10 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	accountID, localMessageID string,
 ) (delivery LocalMessageDelivery, ok bool, err error) {
 	var value, kind string
-	var heuristicInt, captionFailedInt int
+	var heuristicInt, captionFailedInt, unresolvedCaptionInt int
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &kind, &heuristicInt, &captionFailedInt, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
+	).Scan(&value, &kind, &heuristicInt, &captionFailedInt, &unresolvedCaptionInt, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}
@@ -4156,6 +4252,7 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	delivery.Kind = OutboxKind(kind)
 	delivery.HeuristicEcho = heuristicInt != 0
 	delivery.CaptionFailed = captionFailedInt != 0
+	delivery.UnresolvedCaption = unresolvedCaptionInt != 0
 	return delivery, true, nil
 }
 

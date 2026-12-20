@@ -388,6 +388,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	}
 	request.ReplyTo = replyTo
 	closeLease = false
+	calledAtMS := s.clock.Now().UnixMilli()
 	result, sendErr := callTransport(s, ctx, item, textOperation, s.transportTimeout,
 		func(callCtx context.Context) (bridge.SendResult, error) {
 			defer dispatchLease.Close()
@@ -396,7 +397,9 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, textOperation, googleKind, googlePeerIDs)
+		err := s.recordSendError(mutationCtx, item, sendErr, textOperation, googleKind, googlePeerIDs)
+		s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, nil)
+		return err
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -1323,7 +1326,11 @@ func (s *MessageService) pairStoredMediaEchoes(
 	if s.skipStoredEchoRecheck {
 		return
 	}
-	if paired, err := s.outbox.PairStoredMediaEchoes(ctx, outboxID, calledAtMS, imageSentAtMS.Load()); err == nil && paired > 0 {
+	var sentAtMS int64
+	if imageSentAtMS != nil {
+		sentAtMS = imageSentAtMS.Load()
+	}
+	if paired, err := s.outbox.PairStoredMediaEchoes(ctx, outboxID, calledAtMS, sentAtMS); err == nil && paired > 0 {
 		s.signalChange()
 	}
 }
