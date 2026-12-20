@@ -24,9 +24,10 @@ var ErrGlobalDefaultMismatch = errors.New("read receipt global_default changed c
 
 // ReadReceiptSettingsSnapshot is the client-visible global read-receipt state.
 type ReadReceiptSettingsSnapshot struct {
-	GlobalDefault bool   `json:"global_default"`
-	Revision      uint64 `json:"revision"`
-	InstanceID    string `json:"instance_id,omitempty"`
+	GlobalDefault  bool   `json:"global_default"`
+	Revision       uint64 `json:"revision"`
+	InstanceID     string `json:"instance_id,omitempty"`
+	TemporaryPause bool   `json:"temporary_pause,omitempty"`
 }
 
 // ReadReceiptSettingsStore persists the global read-receipt toggle in a
@@ -238,9 +239,10 @@ func (s *ReadReceiptSettingsStore) globalEnabledLocked() bool {
 
 func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot {
 	return ReadReceiptSettingsSnapshot{
-		GlobalDefault: s.globalEnabledLocked(),
-		Revision:      s.revision,
-		InstanceID:    s.instanceID,
+		GlobalDefault:  s.globalEnabledLocked(),
+		Revision:       s.revision,
+		InstanceID:     s.instanceID,
+		TemporaryPause: s.pausedUntilPersist,
 	}
 }
 

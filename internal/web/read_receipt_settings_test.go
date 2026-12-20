@@ -136,7 +136,7 @@ func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected SQLite persistence error on dropped table")
 	}
-	if store.GlobalEnabled() || snap.GlobalDefault || snap.Revision <= revBefore {
+	if store.GlobalEnabled() || snap.GlobalDefault || !snap.TemporaryPause || snap.Revision <= revBefore {
 		t.Fatalf("opt-out did not fail closed: snap=%+v enabled=%v revBefore=%d", snap, store.GlobalEnabled(), revBefore)
 	}
 	if sendCtx.Err() == nil {
@@ -158,7 +158,7 @@ func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recover write: %v", err)
 	}
-	if !snap.GlobalDefault || !store.GlobalEnabled() {
+	if !snap.GlobalDefault || snap.TemporaryPause || !store.GlobalEnabled() {
 		t.Fatalf("expected recovery after successful write: snap=%+v enabled=%v", snap, store.GlobalEnabled())
 	}
 }

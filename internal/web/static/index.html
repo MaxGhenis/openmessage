@@ -7336,9 +7336,16 @@ html[data-theme="light"] .theme-icon-moon {
   const retiredReadReceiptInstanceIds = new Set();
   let readReceiptSettingsAppliedSeq = 0;
   let readReceiptStreamOpenSeq = 0;
+  let readReceiptStatusReqSeq = 0;
   let readReceiptsPausedInTab = false;
+  let readReceiptsFailedPauseInTab = false;
   let readReceiptToggleInFlight = false;
+  let readReceiptInFlightConfirmedByServer = false;
+  let readReceiptToggleEpoch = 0;
   let readReceiptInFlightTarget = null;
+  let readReceiptInFlightOriginInst = '';
+  let readReceiptInFlightOriginRev = 0;
+  let readReceiptInFlightAppliedSeq = 0;
   let queuedReadReceiptIntent = null;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
@@ -11046,7 +11053,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function readReadReceiptsPreference() {
-    if (!readReceiptSettingsLoaded || readReceiptsPausedInTab) return false;
+    if (!readReceiptSettingsLoaded || readReceiptsPausedInTab || readReceiptsFailedPauseInTab) return false;
     return readReceiptGlobalDefault === true;
   }
 
@@ -11079,24 +11086,64 @@ html[data-theme="light"] .theme-icon-moon {
 
     readReceiptSettingsLoaded = true;
     const nextGlobalDefault = snapshot.global_default === true;
+    const isTemporaryPause = snapshot.temporary_pause === true;
     const globalChanged = !prevLoaded || readReceiptGlobalDefault !== nextGlobalDefault;
     readReceiptGlobalDefault = nextGlobalDefault;
     if (instanceChanged || allowLegacyRestart || rev > prevRev || prevRev === 0) {
       readReceiptSettingsRevision = rev;
     }
 
-    if (queuedReadReceiptIntent === false) {
+    if (queuedReadReceiptIntent !== null && !fromMutation) {
+      const q = queuedReadReceiptIntent;
+      const qSameInst = !q.originInst || !inst || inst === q.originInst;
+      const superseded = !qSameInst
+        || rev > q.originRev + 1
+        || (rev > q.originRev && nextGlobalDefault !== readReceiptInFlightTarget);
+      if (superseded) {
+        queuedReadReceiptIntent = null;
+      }
+    }
+
+    let dispatchQueuedAfterRelease = null;
+    if (readReceiptToggleInFlight && !fromMutation) {
+      const opSameInst = !readReceiptInFlightOriginInst || !inst || inst === readReceiptInFlightOriginInst;
+      if (!opSameInst || rev > readReceiptInFlightOriginRev) {
+        if (queuedReadReceiptIntent !== null) {
+          readReceiptToggleEpoch += 1;
+          readReceiptToggleInFlight = false;
+          readReceiptInFlightConfirmedByServer = false;
+          readReceiptInFlightTarget = null;
+          readReceiptInFlightOriginInst = '';
+          readReceiptInFlightOriginRev = 0;
+          readReceiptInFlightAppliedSeq = 0;
+          dispatchQueuedAfterRelease = queuedReadReceiptIntent.target;
+          queuedReadReceiptIntent = null;
+        } else {
+          readReceiptInFlightConfirmedByServer = true;
+        }
+      }
+    }
+
+    const hasQueuedPause = (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === false)
+      || dispatchQueuedAfterRelease === false;
+    if (hasQueuedPause) {
       readReceiptsPausedInTab = true;
-    } else if (!nextGlobalDefault) {
-      readReceiptsPausedInTab = false;
     } else if (fromMutation) {
       readReceiptsPausedInTab = false;
+      readReceiptsFailedPauseInTab = false;
+    } else if (!nextGlobalDefault) {
+      if (!isTemporaryPause) {
+        readReceiptsPausedInTab = false;
+        readReceiptsFailedPauseInTab = false;
+      }
     } else if (instanceChanged || allowLegacyRestart) {
       if (rev > 1) {
         readReceiptsPausedInTab = false;
+        readReceiptsFailedPauseInTab = false;
       }
     } else if (rev > prevRev && prevLoaded) {
       readReceiptsPausedInTab = false;
+      readReceiptsFailedPauseInTab = false;
     }
 
     if (instanceChanged || allowLegacyRestart || rev > prevRev || !prevLoaded || globalChanged || fromMutation) {
@@ -11109,6 +11156,9 @@ html[data-theme="light"] .theme-icon-moon {
       scheduleVisibleReadReceiptCheck(80);
     } else if (!nowEnabled) {
       pauseReadReceiptsInTab();
+    }
+    if (dispatchQueuedAfterRelease !== null) {
+      void toggleReadReceiptsWithTarget(dispatchQueuedAfterRelease);
     }
     return true;
   }
@@ -11176,10 +11226,13 @@ html[data-theme="light"] .theme-icon-moon {
     return parsed;
   }
 
-  async function applyToggleReadReceiptIntent(nextEnabled) {
+  async function applyToggleReadReceiptIntent(nextEnabled, opEpoch) {
     const opInst = readReceiptSettingsInstanceId;
     const opRev = readReceiptSettingsRevision;
     const opAppliedSeq = readReceiptSettingsAppliedSeq;
+    readReceiptInFlightOriginInst = opInst;
+    readReceiptInFlightOriginRev = opRev;
+    readReceiptInFlightAppliedSeq = opAppliedSeq;
     const expected = readReceiptSettingsLoaded ? readReceiptGlobalDefault : undefined;
     if (!nextEnabled) {
       readReceiptsPausedInTab = true;
@@ -11193,6 +11246,9 @@ html[data-theme="light"] .theme-icon-moon {
           ...(expected !== undefined ? { expected_global_default: expected } : {}),
         },
       });
+      if (opEpoch !== readReceiptToggleEpoch) {
+        return;
+      }
       const snap = res && res.read_receipts;
       if (!snap || typeof snap.global_default !== 'boolean') {
         throw new Error('Invalid read-receipt settings response');
@@ -11213,6 +11269,9 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     } catch (err) {
+      if (opEpoch !== readReceiptToggleEpoch) {
+        return;
+      }
       if (err && err.status === 409 && err.payload && err.payload.read_receipts) {
         const conflictSnap = err.payload.read_receipts;
         const applied = applyReadReceiptSettings(conflictSnap);
@@ -11236,6 +11295,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (!nextEnabled) {
         if (queuedReadReceiptIntent === null && !newerServerEnable) {
           readReceiptsPausedInTab = true;
+          readReceiptsFailedPauseInTab = true;
           pauseReadReceiptsInTab();
           syncReadReceiptsButton();
           showThreadFeedback('Unable to save read-receipt pause; read receipts paused in this tab.', 'request', 'error');
@@ -11243,10 +11303,16 @@ html[data-theme="light"] .theme-icon-moon {
       } else {
         try {
           const current = await fetchJSON('/api/settings');
+          if (opEpoch !== readReceiptToggleEpoch) {
+            return;
+          }
           if (current && current.read_receipts) {
             applyReadReceiptSettings(current.read_receipts);
           }
         } catch {}
+        if (opEpoch !== readReceiptToggleEpoch) {
+          return;
+        }
         syncReadReceiptsButton();
         if (queuedReadReceiptIntent === null && !newerServerEnable) {
           showThreadFeedback((err && err.message) || 'Unable to update read-receipt setting; read receipts paused.', 'request', 'error');
@@ -11275,11 +11341,18 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function toggleReadReceiptsWithTarget(desired) {
-    if (readReceiptToggleInFlight) {
-      if (queuedReadReceiptIntent === null && desired === readReceiptInFlightTarget) {
+    if (readReceiptToggleInFlight && !readReceiptInFlightConfirmedByServer) {
+      if (queuedReadReceiptIntent === null
+        && desired === readReceiptInFlightTarget
+        && readReceiptSettingsAppliedSeq === readReceiptInFlightAppliedSeq) {
         return;
       }
-      queuedReadReceiptIntent = desired;
+      queuedReadReceiptIntent = {
+        target: desired,
+        originInst: readReceiptSettingsInstanceId,
+        originRev: readReceiptSettingsRevision,
+        originAppliedSeq: readReceiptSettingsAppliedSeq,
+      };
       if (!desired) {
         readReceiptsPausedInTab = true;
         pauseReadReceiptsInTab();
@@ -11287,19 +11360,28 @@ html[data-theme="light"] .theme-icon-moon {
       }
       return;
     }
+    const myEpoch = ++readReceiptToggleEpoch;
     readReceiptToggleInFlight = true;
+    readReceiptInFlightConfirmedByServer = false;
     let targetEnabled = desired;
     try {
-      while (targetEnabled !== null) {
+      while (targetEnabled !== null && myEpoch === readReceiptToggleEpoch) {
         readReceiptInFlightTarget = targetEnabled;
-        await applyToggleReadReceiptIntent(targetEnabled);
-        targetEnabled = queuedReadReceiptIntent;
+        await applyToggleReadReceiptIntent(targetEnabled, myEpoch);
+        if (myEpoch !== readReceiptToggleEpoch) break;
+        targetEnabled = queuedReadReceiptIntent !== null ? queuedReadReceiptIntent.target : null;
         queuedReadReceiptIntent = null;
       }
     } finally {
-      readReceiptInFlightTarget = null;
-      queuedReadReceiptIntent = null;
-      readReceiptToggleInFlight = false;
+      if (myEpoch === readReceiptToggleEpoch) {
+        readReceiptInFlightTarget = null;
+        readReceiptInFlightOriginInst = '';
+        readReceiptInFlightOriginRev = 0;
+        readReceiptInFlightAppliedSeq = 0;
+        queuedReadReceiptIntent = null;
+        readReceiptToggleInFlight = false;
+        readReceiptInFlightConfirmedByServer = false;
+      }
     }
   }
 
@@ -19743,9 +19825,9 @@ html[data-theme="light"] .theme-icon-moon {
     return `History sync running${parts.length ? ' • ' + parts.join(' • ') : '…'}`;
   }
 
-  function applyAppStatus(status = {}, { allowLegacyReadReceiptRestart = false } = {}) {
+  function applyAppStatus(status = {}, { allowLegacyReadReceiptRestart = false, skipReadReceipts = false } = {}) {
     appStatus = status || {};
-    if (appStatus.read_receipts) {
+    if (appStatus.read_receipts && !skipReadReceipts) {
       applyReadReceiptSettings(appStatus.read_receipts, { allowLegacyRestart: allowLegacyReadReceiptRestart });
     }
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
@@ -20621,10 +20703,18 @@ html[data-theme="light"] .theme-icon-moon {
     try {
       const statusReqAppliedSeq = readReceiptSettingsAppliedSeq;
       const statusReqStreamOpenSeq = readReceiptStreamOpenSeq;
+      const statusReqGen = ++readReceiptStatusReqSeq;
       const status = await fetchJSON('/api/status');
       const snap = status && status.read_receipts;
+      const skipReadReceipts = Boolean(
+        readReceiptSettingsLoaded
+        && (statusReqGen !== readReceiptStatusReqSeq
+          || readReceiptSettingsAppliedSeq !== statusReqAppliedSeq
+          || readReceiptStreamOpenSeq !== statusReqStreamOpenSeq)
+      );
       const allowLegacyRestart = Boolean(
-        snap && !snap.instance_id
+        !skipReadReceipts
+        && snap && !snap.instance_id
         && statusReqStreamOpenSeq > 0
         && readReceiptSettingsAppliedSeq === statusReqAppliedSeq
         && readReceiptStreamOpenSeq === statusReqStreamOpenSeq
@@ -20650,7 +20740,7 @@ html[data-theme="light"] .theme-icon-moon {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
-      applyAppStatus(status, { allowLegacyReadReceiptRestart: allowLegacyRestart });
+      applyAppStatus(status, { allowLegacyReadReceiptRestart: allowLegacyRestart, skipReadReceipts });
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
