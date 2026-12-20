@@ -238,3 +238,52 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 		})
 	}
 }
+
+func TestDedupeSignalMessagesPreservesDiscardedDuplicateReplyLink(t *testing.T) {
+	const thread = "signal:+15551234567"
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{
+			MessageID: "signal:parent", ConversationID: thread, SenderNumber: "+15551234567",
+			Body: "parent", TimestampMS: 1700000000000, SourcePlatform: "signal", SourceID: "parent",
+		},
+		// Shorter local copy carries valid ReplyToID; longer numeric copy wins dedupe without one.
+		{
+			MessageID: "signal:local:short", ConversationID: thread, SenderNumber: "+15551230000",
+			Body: "short", TimestampMS: 1700000005000, IsFromMe: true, ReplyToID: "signal:parent",
+			SourcePlatform: "signal", SourceID: "local:short",
+		},
+		{
+			MessageID: "signal:1700000005000", ConversationID: thread, SenderNumber: "+15551230000",
+			Body: "longer surviving numeric copy", TimestampMS: 1700000005000, IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000005000",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	kept, err := store.GetMessageByID("signal:1700000005000")
+	if err != nil || kept == nil {
+		t.Fatalf("surviving row = %+v, %v", kept, err)
+	}
+	if kept.ReplyToID != "signal:parent" {
+		t.Fatalf("surviving row ReplyToID = %q, want %q", kept.ReplyToID, "signal:parent")
+	}
+	if gone, err := store.GetMessageByID("signal:local:short"); err != nil || gone != nil {
+		t.Fatalf("discarded copy still present: %+v, %v", gone, err)
+	}
+}

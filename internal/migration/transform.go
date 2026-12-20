@@ -1284,14 +1284,24 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		}
 	}
 
-	// Only composite fallbacks arising from a genuine multi-account collision
-	// establish global active ownership; same-account cross-chat fallbacks do not.
+	// Collect authoritative fallback timestamps per sender across genuine
+	// multi-account collisions so contradictory cross-group evidence can be
+	// reconciled without marking every participating account displaced.
+	maxFallbackTS := map[string]int64{}
+	collidingSenders := map[string]struct{}{}
 	for tsStr, senders := range sendersByTS {
 		if len(senders) < 2 {
 			continue
 		}
+		tsVal, _ := strconv.ParseInt(tsStr, 10, 64)
+		for sender := range senders {
+			collidingSenders[sender] = struct{}{}
+		}
 		for sender := range fallbackSendersByTS[tsStr] {
 			establishedFallbackOwners[sender] = struct{}{}
+			if tsVal > maxFallbackTS[sender] {
+				maxFallbackTS[sender] = tsVal
+			}
 		}
 	}
 
@@ -1309,6 +1319,47 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		}
 		for _, id := range msgIDsByTS[tsStr] {
 			preserveMsgIDs[id] = struct{}{}
+		}
+	}
+
+	// Reconcile contradictory multi-account fallback ownership globally before
+	// assigning displaced status: if two or more accounts own composite fallbacks
+	// in different colliding timestamp groups, pick the single most-recent active
+	// account (highest authoritative outgoing send timestamp, tie-broken by
+	// highest colliding fallback timestamp) so active sends stay editable in v2.
+	if len(establishedFallbackOwners) >= 2 {
+		var bestSendTS int64 = -1
+		var bestFBTS int64 = -1
+		var winners []string
+		for sender := range establishedFallbackOwners {
+			sTS := maxTSBySender[sender]
+			fbTS := maxFallbackTS[sender]
+			if sTS > bestSendTS || (sTS == bestSendTS && fbTS > bestFBTS) {
+				bestSendTS = sTS
+				bestFBTS = fbTS
+				winners = []string{sender}
+			} else if sTS == bestSendTS && fbTS == bestFBTS {
+				winners = append(winners, sender)
+			}
+		}
+		if len(winners) == 1 {
+			winner := winners[0]
+			for sender := range collidingSenders {
+				if sender != winner {
+					markDisplaced(sender)
+				}
+			}
+		} else {
+			for sender := range collidingSenders {
+				markDisplaced(sender)
+			}
+		}
+		return displacedSenders, preserveMsgIDs
+	}
+
+	for tsStr, senders := range sendersByTS {
+		if len(senders) < 2 {
+			continue
 		}
 		if fbOwners := fallbackSendersByTS[tsStr]; len(fbOwners) > 0 {
 			for sender := range senders {

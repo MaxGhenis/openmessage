@@ -232,11 +232,35 @@ func (s *Store) HasValidSignalReplyTarget(conversationID, messageID, replyToID s
 	return valid != "", nil
 }
 
+// pruneInvalidSignalReplyTx clears any stored reply_to_id on messageID that no
+// longer points to an existing, eligible Signal target in conversationID. This
+// prevents a pre-existing dangling or received:-only reply link from surviving
+// a conflict upsert when the incoming message carried no quote or an invalid one.
+func pruneInvalidSignalReplyTx(tx *sql.Tx, conversationID, messageID string) error {
+	var storedReply string
+	err := tx.QueryRow(`SELECT reply_to_id FROM messages WHERE message_id = ?`, messageID).Scan(&storedReply)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(storedReply) == "" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	valid, err := validateSignalReplyTargetTx(tx, conversationID, messageID, storedReply)
+	if err != nil {
+		return err
+	}
+	if valid == "" {
+		_, err = tx.Exec(`UPDATE messages SET reply_to_id = '' WHERE message_id = ?`, messageID)
+		return err
+	}
+	return nil
+}
+
 // UpsertSignalMessage stores a live Signal message while atomically validating
 // that any ReplyToID still points to an existing, eligible target message in
 // the same conversation. If the target was deleted or marked received: between
 // quote lookup and persistence, ReplyToID is cleared so no dangling or invalid
-// link is written.
+// link is written or preserved on conflict.
 func (s *Store) UpsertSignalMessage(m *Message) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -253,6 +277,11 @@ func (s *Store) UpsertSignalMessage(m *Message) error {
 	}
 	if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
 		return err
+	}
+	if copyMsg.ReplyToID == "" {
+		if err := pruneInvalidSignalReplyTx(tx, copyMsg.ConversationID, copyMsg.MessageID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -282,6 +311,11 @@ func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) erro
 		}
 		if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
 			return err
+		}
+		if copyMsg.ReplyToID == "" {
+			if err := pruneInvalidSignalReplyTx(tx, copyMsg.ConversationID, copyMsg.MessageID); err != nil {
+				return err
+			}
 		}
 	}
 	if keepTime {

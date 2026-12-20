@@ -1109,6 +1109,34 @@ func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, time
 	return scanMessages(rows)
 }
 
+// GetSignalCompositeFallbacksBySentTimestamp returns all outgoing non-received
+// Signal composite fallback rows ("signal:<sentTS>:<hash>") with a non-empty
+// sender_number in conversationID for sentTimestampMS, without truncation.
+func (s *Store) GetSignalCompositeFallbacksBySentTimestamp(conversationID string, sentTimestampMS int64) ([]*Message, error) {
+	if sentTimestampMS <= 0 {
+		return nil, nil
+	}
+	tsStr := strconv.FormatInt(sentTimestampMS, 10)
+	lo := "signal:" + tsStr + ":"
+	hi := "signal:" + tsStr + ";"
+	rows, err := s.db.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE message_id >= ? AND message_id < ?
+			AND conversation_id = ?
+			AND source_platform = 'signal'
+			AND is_from_me != 0
+			AND trim(sender_number) != ''
+			AND trim(source_id) NOT LIKE 'received:%'
+		ORDER BY message_id ASC
+	`, lo, hi, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
 func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS, endMS int64, limit int) ([]*Message, error) {
 	if limit <= 0 {
 		limit = 25

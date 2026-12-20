@@ -1394,4 +1394,87 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("same-account genuine send and received-only row colliding at T survive in both orders", func(t *testing.T) {
+		const tReply = ts + 5_000
+		for _, tc := range []struct {
+			name     string
+			messages []signalDesktopMessageRow
+		}{
+			{
+				name: "genuine first then received-only",
+				messages: []signalDesktopMessageRow{
+					{ID: "genuine", ConversationID: "peer", Type: "outgoing", Body: "genuine send", SentAt: ts, ReceivedAt: ts},
+					{ID: "reply", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "reply to genuine", SentAt: tReply, ReceivedAt: tReply,
+						QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q,"text":"genuine send"}`, ts, me)},
+					{ID: "rec", ConversationID: "peer", Type: "outgoing", Body: "received-only collision", SentAt: 0, ReceivedAt: ts},
+				},
+			},
+			{
+				name: "received-only first then genuine",
+				messages: []signalDesktopMessageRow{
+					{ID: "rec", ConversationID: "peer", Type: "outgoing", Body: "received-only collision", SentAt: 0, ReceivedAt: ts},
+					{ID: "genuine", ConversationID: "peer", Type: "outgoing", Body: "genuine send", SentAt: ts, ReceivedAt: ts},
+					{ID: "reply", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "reply to genuine", SentAt: tReply, ReceivedAt: tReply,
+						QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q,"text":"genuine send"}`, ts, me)},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+
+				supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+					Conversations: []signalDesktopConversationRow{
+						{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tReply},
+						{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+					},
+					Messages: tc.messages,
+				})
+				imp := &SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}
+				for pass := 1; pass <= 2; pass++ {
+					res, err := imp.ImportFromDB(store)
+					if err != nil || len(res.Errors) != 0 {
+						t.Fatalf("pass %d ImportFromDB = %+v, %v", pass, res, err)
+					}
+					if pass == 2 && res.MessagesImported != 0 {
+						t.Fatalf("pass 2 re-import duplicated rows: MessagesImported=%d, want 0", res.MessagesImported)
+					}
+				}
+				msgs, err := store.GetMessagesByConversation(thread, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(msgs) != 3 {
+					t.Fatalf("stored %d messages, want 3: %+v", len(msgs), msgs)
+				}
+				var genuineMsg, recMsg, replyMsg *db.Message
+				for _, m := range msgs {
+					switch m.Body {
+					case "genuine send":
+						genuineMsg = m
+					case "received-only collision":
+						recMsg = m
+					case "reply to genuine":
+						replyMsg = m
+					}
+				}
+				if genuineMsg == nil || recMsg == nil || replyMsg == nil {
+					t.Fatalf("missing expected rows: genuine=%+v rec=%+v reply=%+v", genuineMsg, recMsg, replyMsg)
+				}
+				if strings.HasPrefix(genuineMsg.SourceID, "received:") {
+					t.Fatalf("genuine send wrongly marked received: %+v", genuineMsg)
+				}
+				if !strings.HasPrefix(recMsg.SourceID, "received:") {
+					t.Fatalf("received-only row missing received: prefix: %+v", recMsg)
+				}
+				if replyMsg.ReplyToID != genuineMsg.MessageID {
+					t.Fatalf("reply ReplyToID = %q, want genuine send %q", replyMsg.ReplyToID, genuineMsg.MessageID)
+				}
+			})
+		}
+	})
 }

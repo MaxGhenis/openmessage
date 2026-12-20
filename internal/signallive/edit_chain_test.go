@@ -353,36 +353,46 @@ func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 // after the copy arrives.
 func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	const s = int64(1000)
-	b := openChainBridge(t, t.TempDir())
-	chainStep{at: -2 * s, body: "X", mine: true}.receive(b)
-	if err := b.store.UpsertMessage(&db.Message{
-		MessageID: fmt.Sprintf("signal:%d", chainStart), ConversationID: "signal:" + chainTaylor,
-		Body: "A", TimestampMS: chainStart + 6*s, IsFromMe: true, Status: "sent",
-		SourcePlatform: "signal", SourceID: fmt.Sprint(chainStart),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	chainStep{at: 10 * s, body: "👍", kind: "react", mine: true}.receive(b)
-	chainStep{body: "A", mine: true}.receive(b)
-	chainStep{at: 20 * s, body: "👍", kind: "react", mine: true, remove: true}.receive(b)
-	if got, want := chainThread(t, b), []string{"X", "A"}; !slices.Equal(got, want) {
-		t.Errorf("thread = %q, want %q", got, want)
-	}
+	for _, tc := range []struct {
+		name     string
+		confirmS int64
+	}{
+		{"outbox farther than X (+6s vs -2s)", 6},
+		{"outbox closer than X (+1s vs -2s)", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := openChainBridge(t, t.TempDir())
+			chainStep{at: -2 * s, body: "X", mine: true}.receive(b)
+			if err := b.store.UpsertMessage(&db.Message{
+				MessageID: fmt.Sprintf("signal:%d", chainStart), ConversationID: "signal:" + chainTaylor,
+				Body: "A", TimestampMS: chainStart + tc.confirmS*s, IsFromMe: true, Status: "sent",
+				SourcePlatform: "signal", SourceID: fmt.Sprint(chainStart),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			chainStep{at: 10 * s, body: "👍", kind: "react", mine: true}.receive(b)
+			chainStep{body: "A", mine: true}.receive(b)
+			chainStep{at: 20 * s, body: "👍", kind: "react", mine: true, remove: true}.receive(b)
+			if got, want := chainThread(t, b), []string{"X", "A"}; !slices.Equal(got, want) {
+				t.Errorf("thread = %q, want %q", got, want)
+			}
 
-	// Same consistency when the reaction arrives even BEFORE the outbox row exists.
-	b2 := openChainBridge(t, t.TempDir())
-	chainStep{at: -2 * s, body: "X", mine: true}.receive(b2)
-	chainStep{at: 10 * s, body: "👍", kind: "react", mine: true}.receive(b2)
-	if err := b2.store.UpsertMessage(&db.Message{
-		MessageID: fmt.Sprintf("signal:%d", chainStart), ConversationID: "signal:" + chainTaylor,
-		Body: "A", TimestampMS: chainStart + 6*s, IsFromMe: true, Status: "sent",
-		SourcePlatform: "signal", SourceID: fmt.Sprint(chainStart),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	chainStep{body: "A", mine: true}.receive(b2)
-	chainStep{at: 20 * s, body: "👍", kind: "react", mine: true, remove: true}.receive(b2)
-	if got, want := chainThread(t, b2), []string{"X", "A"}; !slices.Equal(got, want) {
-		t.Errorf("pre-outbox reaction thread = %q, want %q", got, want)
+			// Same consistency when the reaction arrives even BEFORE the outbox row exists.
+			b2 := openChainBridge(t, t.TempDir())
+			chainStep{at: -2 * s, body: "X", mine: true}.receive(b2)
+			chainStep{at: 10 * s, body: "👍", kind: "react", mine: true}.receive(b2)
+			if err := b2.store.UpsertMessage(&db.Message{
+				MessageID: fmt.Sprintf("signal:%d", chainStart), ConversationID: "signal:" + chainTaylor,
+				Body: "A", TimestampMS: chainStart + tc.confirmS*s, IsFromMe: true, Status: "sent",
+				SourcePlatform: "signal", SourceID: fmt.Sprint(chainStart),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			chainStep{body: "A", mine: true}.receive(b2)
+			chainStep{at: 20 * s, body: "👍", kind: "react", mine: true, remove: true}.receive(b2)
+			if got, want := chainThread(t, b2), []string{"X", "A"}; !slices.Equal(got, want) {
+				t.Errorf("pre-outbox reaction thread = %q, want %q", got, want)
+			}
+		})
 	}
 }

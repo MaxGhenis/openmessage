@@ -512,4 +512,64 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 			t.Fatalf("same-account reverse alias row %q got sender_identity_id=%q, want NULL", remoteID, senderID.String)
 		}
 	}
+
+	// Contradictory cross-group fallback ownership (A owns numeric & B owns
+	// fallback at T1; B owns numeric & A owns fallback at T2 > T1) must
+	// reconcile globally rather than marking both accounts displaced.
+	const (
+		acctA   = "+15551110000"
+		acctB   = "+15552220000"
+		contra1 = int64(1700000050000)
+		contra2 = int64(1700000060000)
+	)
+	root3 := t.TempDir()
+	legacyPath3 := filepath.Join(root3, "messages.db")
+	legacy3, err := legacydb.New(legacyPath3)
+	mustNoError(t, err)
+	mustNoError(t, legacy3.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: contra2 + 10_000, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	fbB1 := "1700000050000:" + v2keys.SignalIncomingSourceID(thread, acctB, contra1)
+	fbA2 := "1700000060000:" + v2keys.SignalIncomingSourceID(thread, acctA, contra2)
+	for _, msg := range []legacydb.Message{
+		{MessageID: "signal:1700000050000", ConversationID: thread, SenderName: "A", SenderNumber: acctA, Body: "A num T1", TimestampMS: contra1, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000050000"},
+		{MessageID: "signal:" + fbB1, ConversationID: thread, SenderName: "B", SenderNumber: acctB, Body: "B fb T1", TimestampMS: contra1, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fbB1},
+		{MessageID: "signal:1700000060000", ConversationID: thread, SenderName: "B", SenderNumber: acctB, Body: "B num T2", TimestampMS: contra2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000060000"},
+		{MessageID: "signal:" + fbA2, ConversationID: thread, SenderName: "A", SenderNumber: acctA, Body: "A fb T2", TimestampMS: contra2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fbA2},
+		{MessageID: "signal:1700000070000", ConversationID: thread, SenderName: "A", SenderNumber: acctA, Body: "A newer active", TimestampMS: contra2 + 10_000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000070000"},
+	} {
+		mustNoError(t, legacy3.UpsertMessage(&msg))
+	}
+	mustNoError(t, legacy3.Close())
+
+	staged3 := filepath.Join(root3, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath3, TempStorePath: staged3,
+		TempBlobPath: filepath.Join(root3, "blobs.tmp"),
+		TargetPath:   filepath.Join(root3, "canonical"), TargetStorePath: filepath.Join(root3, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	store3, err := sqlite.Open(staged3)
+	mustNoError(t, err)
+	defer store3.Close()
+	target3 := openReadOnlyTestDB(t, staged3)
+
+	var aSenderID, bSenderID sql.NullString
+	mustNoError(t, target3.QueryRow(`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`, fbA2).Scan(&aSenderID))
+	mustNoError(t, target3.QueryRow(`SELECT sender_identity_id FROM messages WHERE remote_message_id = ?`, fbB1).Scan(&bSenderID))
+	if !aSenderID.Valid || !bSenderID.Valid {
+		t.Fatalf("expected explicit identities on colliding rows: A=%+v B=%+v", aSenderID, bSenderID)
+	}
+	idA, err := store3.GetIdentity(aSenderID.String)
+	mustNoError(t, err)
+	idB, err := store3.GetIdentity(bSenderID.String)
+	mustNoError(t, err)
+	if !idA.IsSelf {
+		t.Fatalf("active winner A identity = %+v, want IsSelf=true", idA)
+	}
+	if idB.IsSelf {
+		t.Fatalf("displaced B identity = %+v, want IsSelf=false", idB)
+	}
 }

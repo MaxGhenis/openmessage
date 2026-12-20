@@ -3504,13 +3504,91 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	changed, err := b.store.UpdateMessageReactionsWithServerTS(targetMessage.MessageID, serverReceivedTS, func(stored string) (string, bool, error) {
 		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
 	})
-	if err != nil || !changed {
+	if err != nil {
 		return err
+	}
+	if !changed && reaction.IsRemove {
+		if fallback, ferr := b.findReactionRemovalFallback(conversationID, reaction, actorID, account, targetMessage.MessageID); ferr != nil {
+			return ferr
+		} else if fallback != nil {
+			changed, err = b.store.UpdateMessageReactionsWithServerTS(fallback.MessageID, serverReceivedTS, func(stored string) (string, bool, error) {
+				if !storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
+					return stored, false, nil
+				}
+				return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+			})
+			if err != nil {
+				return err
+			}
+			if changed {
+				targetMessage = fallback
+			}
+		}
+	}
+	if !changed {
+		return nil
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(targetMessage.ConversationID)
 	}
 	return nil
+}
+
+// findReactionRemovalFallback locates the nearest same-author message in the
+// reaction timestamp window that actually holds actorID's reaction when a
+// removal's primary target shifted (for example after an outbox row's sync
+// transcript arrived closer to targetTimestamp than the earlier fallback row).
+func (b *Bridge) findReactionRemovalFallback(conversationID string, reaction *signalReaction, actorID, account, skipMessageID string) (*db.Message, error) {
+	targetTimestamp := signalReactionTargetTimestamp(reaction)
+	if b == nil || b.store == nil || reaction == nil || targetTimestamp == 0 {
+		return nil, nil
+	}
+	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
+	windowMS := int64(reactionMatchWindow / time.Millisecond)
+	messages, err := b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
+	if err != nil {
+		return nil, err
+	}
+	var best *db.Message
+	bestDelta := int64(-1)
+	for _, m := range messages {
+		if m == nil || m.MessageID == skipMessageID {
+			continue
+		}
+		if targetAuthor != "" && !addressesMatch(normalizeSignalAddress(m.SenderNumber), targetAuthor) {
+			continue
+		}
+		if !storedReactionsContainActorEmoji(m.Reactions, actorID, reaction.Emoji) {
+			continue
+		}
+		delta := absInt64(m.TimestampMS - targetTimestamp)
+		if best == nil || delta < bestDelta || (delta == bestDelta && m.MessageID < best.MessageID) {
+			best = m
+			bestDelta = delta
+		}
+	}
+	return best, nil
+}
+
+func storedReactionsContainActorEmoji(existingJSON, actorID, emoji string) bool {
+	reactions, err := parseStoredReactions(existingJSON)
+	if err != nil {
+		return false
+	}
+	actorID = strings.TrimSpace(actorID)
+	emoji = strings.TrimSpace(emoji)
+	if actorID == "" {
+		return false
+	}
+	for _, r := range reactions {
+		if emoji != "" && strings.TrimSpace(r.Emoji) != emoji {
+			continue
+		}
+		if reactionActorIndex(r.Actors, actorID) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // findReactionTarget doesn't use edit times. A reaction can arrive before the
@@ -3618,6 +3696,15 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	messages, err = b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
 	if err != nil {
 		return nil, signalTargetNearby, err
+	}
+	if useEditTimes {
+		filtered := make([]*db.Message, 0, len(messages))
+		for _, m := range messages {
+			if !signalMessageSentAtConflicts(m, targetTimestamp) {
+				filtered = append(filtered, m)
+			}
+		}
+		messages = filtered
 	}
 	// Do not expand speculative nearby matches across aliases or trigger
 	// synchronous contact refreshes during candidate iteration.
@@ -4473,6 +4560,44 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	return msg
 }
 
+// findUniqueOwnedSignalFallback searches all stored composite fallbacks
+// ("signal:<timestamp>:<40-hex>") for (conversationID, timestamp) in SQLite
+// without truncation or contact RPCs, returning the unique row positively owned
+// by non-empty account (or nil, false if none or more than one match).
+func (b *Bridge) findUniqueOwnedSignalFallback(conversationID, account string, timestamp int64) (*db.Message, bool) {
+	if b == nil || b.store == nil || timestamp <= 0 {
+		return nil, false
+	}
+	account = strings.TrimSpace(account)
+	if account == "" {
+		return nil, false
+	}
+	candidates, err := b.store.GetSignalCompositeFallbacksBySentTimestamp(conversationID, timestamp)
+	if err != nil {
+		return nil, false
+	}
+	tsStr := strconv.FormatInt(timestamp, 10)
+	var ownedFallback *db.Message
+	for _, candidate := range candidates {
+		if candidate == nil || !candidate.IsFromMe || candidate.SourcePlatform != "signal" {
+			continue
+		}
+		if strings.TrimSpace(candidate.SenderNumber) == "" ||
+			!b.signalMessageOwnedByAccountAtCapture(candidate, account) {
+			continue
+		}
+		fbTS, suffix, ok := signalFallbackTimestamp(candidate.SourceID)
+		if !ok || fbTS != timestamp || candidate.MessageID != "signal:"+tsStr+":"+suffix {
+			continue
+		}
+		if ownedFallback != nil {
+			return nil, false
+		}
+		ownedFallback = candidate
+	}
+	return ownedFallback, ownedFallback != nil
+}
+
 func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, account string, timestamp int64) (*db.Message, bool) {
 	if b == nil || b.store == nil {
 		return nil, false
@@ -4508,27 +4633,8 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 		// account's E.164 still lives at (conversationID, timestamp) with a
 		// positive, matching SenderNumber. Match it cleanly without issuing
 		// any contact refresh RPC.
-		if atTS, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, timestamp, 10); err == nil {
-			var ownedFallback *db.Message
-			matches := 0
-			for _, candidate := range atTS {
-				if candidate == nil || !candidate.IsFromMe || candidate.SourcePlatform != "signal" {
-					continue
-				}
-				if strings.TrimSpace(candidate.SenderNumber) == "" ||
-					!b.signalMessageOwnedByAccountAtCapture(candidate, account) {
-					continue
-				}
-				fbTS, suffix, ok := signalFallbackTimestamp(candidate.SourceID)
-				if !ok || fbTS != timestamp || candidate.MessageID != "signal:"+tsStr+":"+suffix {
-					continue
-				}
-				ownedFallback = candidate
-				matches++
-			}
-			if matches == 1 {
-				return ownedFallback, true
-			}
+		if ownedFallback, ok := b.findUniqueOwnedSignalFallback(conversationID, account, timestamp); ok {
+			return ownedFallback, true
 		}
 	}
 	if numericConflict {
@@ -4642,6 +4748,12 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 			seenFB[strings.ToLower(author)] = true
 			authors = append(authors, author)
 			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
+		}
+		if ownedFallback, ok := b.findUniqueOwnedSignalFallback(conversationID, account, quote.SentAtMS); ok {
+			ids = append(ids, ownedFallback.MessageID)
+			if fbSender := normalizeSignalAddress(ownedFallback.SenderNumber); fbSender != "" {
+				authors = append(authors, fbSender)
+			}
 		}
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	}
@@ -5248,7 +5360,7 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 			replyTarget.RemoteID = ""
 		}
 	}
-	return resolveQuoteSpecForAliases(quoteConv, replyTarget, account, b.accountAliases(account), b.resolveContactAddress)
+	return b.resolveQuoteSpecWithStore(quoteConv, replyTarget, account)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {

@@ -2201,6 +2201,19 @@ func (w *Worker) messageProjection(
 			if preservedSender != "" {
 				senderIdentityID = &preservedSender
 			}
+		} else if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && identityRaw(event.Sender) != "" {
+			// Persist self account ownership on newly projected outgoing Signal
+			// messages so a subsequent sync transcript from another Signal account
+			// at the same (conversation, timestamp) cannot overwrite this row.
+			// Resolved in this branch so self is never added as a direct peer.
+			ownIdentity, ownErr := w.resolveIdentityFor(accountID, platform, event.Sender, history)
+			if ownErr != nil {
+				return sqlite.MessageProjection{}, nil, ownErr
+			}
+			ownID := strings.TrimSpace(ownIdentity.IdentityID)
+			if ownID != "" {
+				senderIdentityID = &ownID
+			}
 		}
 		if !history && conversation.Kind == sqlite.ConversationKindDirect {
 			if err := w.ensureDirectPeerFromRemoteID(

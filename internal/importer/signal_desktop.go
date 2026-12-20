@@ -271,9 +271,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	textBefore := map[string]string{}  // existing message ID -> its text before this import
-	replyBefore := map[string]string{} // existing message ID -> its reply_to_id before this import
-	insertedIDs := map[string]bool{}   // message IDs newly inserted during this import batch
+	textBefore := map[string]string{}   // existing message ID -> its text before this import
+	replyBefore := map[string]string{}  // existing message ID -> its reply_to_id before this import
+	insertedIDs := map[string]bool{}    // message IDs newly inserted during this import batch
+	genuineSentIDs := map[string]bool{} // message IDs written as genuine (SentAt > 0) sends in this batch
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -288,8 +289,30 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		existing, _ := store.GetMessageByID(msg.MessageID)
+		sameAccount := existing != nil && existing.IsFromMe && msg.IsFromMe &&
+			signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+		existingReceived := existing != nil && strings.HasPrefix(strings.TrimSpace(existing.SourceID), "received:")
+		incomingReceived := row.SentAt <= 0 || strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
+		// A genuine outgoing send (SentAt > 0) and a different received-only
+		// outgoing row (SentAt <= 0, ReceivedAt == T) hash to the same
+		// signal:local:<hash> ID. Separate them into disjoint IDs while still
+		// allowing an older unmarked received-only row with the same message to
+		// be reclassified in place when no genuine send owns that slot.
+		sameAccountReceivedCollision := false
+		if sameAccount && existingReceived != incomingReceived {
+			if existingReceived && !incomingReceived {
+				sameAccountReceivedCollision = true
+			} else if !existingReceived && incomingReceived {
+				if genuineSentIDs[msg.MessageID] ||
+					strings.TrimSpace(existing.SourceID) == strconv.FormatInt(msg.TimestampMS, 10) ||
+					(strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(msg.Body) != "" &&
+						strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body)) {
+					sameAccountReceivedCollision = true
+				}
+			}
+		}
 		conflictingLocal := existing != nil && existing.IsFromMe && msg.IsFromMe &&
-			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+			(!sameAccount || sameAccountReceivedCollision)
 		if existing != nil && !conflictingLocal && existing.IsFromMe && msg.IsFromMe {
 			msg.SenderNumber = signalDesktopPreferPhoneSender(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
 		}
@@ -309,7 +332,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 				if existing == nil || conflictingLocal {
 					rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-					for _, aliasAddr := range signalDesktopAccountAliases(rawAddr, byServiceID, byE164) {
+					aliases := signalDesktopAccountAliases(rawAddr, byServiceID, byE164)
+					if sameAccountReceivedCollision && len(aliases) == 0 {
+						aliases = []string{"me"}
+					}
+					for _, aliasAddr := range aliases {
 						fbID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + v2keys.SignalIncomingSourceID(msg.ConversationID, aliasAddr, msg.TimestampMS)
 						if fb, _ := store.GetMessageByID(fbID); fb != nil &&
 							fb.ConversationID == msg.ConversationID &&
@@ -329,7 +356,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				// Received-only outgoing collision fallback: search across all
 				// verified aliases before creating a new received:sent:<hash> row.
 				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-				for _, aliasAddr := range signalDesktopAccountAliases(rawAddr, byServiceID, byE164) {
+				aliases := signalDesktopAccountAliases(rawAddr, byServiceID, byE164)
+				if sameAccountReceivedCollision && len(aliases) == 0 {
+					aliases = []string{"me"}
+				}
+				for _, aliasAddr := range aliases {
 					recFBID := "signal:received:sent:" + v2keys.SignalIncomingSourceID(msg.ConversationID, aliasAddr, msg.TimestampMS)
 					if fb, _ := store.GetMessageByID(recFBID); fb != nil &&
 						fb.ConversationID == msg.ConversationID &&
@@ -347,21 +378,25 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 		// Outgoing Desktop IDs hash (conversationID, "me", timestamp) without the
-		// account, so a previous Signal account's outgoing row can occupy the same
-		// ID. Do not overwrite its sender or merge into it; instead store this
-		// account's distinct message under an account-specific collision fallback
-		// ID in a namespace disjoint from incoming "signal:<hash>" rows while
-		// treating aliases (ACI vs phone number) of the same account as compatible.
+		// account, so a previous Signal account's outgoing row or a same-account
+		// received-only collision can occupy the same ID. Do not overwrite it;
+		// store this distinct message under a disjoint collision fallback ID.
 		if conflictingLocal {
 			rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
 			resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
 			fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr)
-			if fallbackAddr == "" {
-				result.MessagesDuplicate++
-				continue
+			hashSeed := fallbackAddr
+			if hashSeed == "" {
+				if !sameAccountReceivedCollision {
+					result.MessagesDuplicate++
+					continue
+				}
+				hashSeed = "me"
 			}
-			msg.SenderNumber = fallbackAddr
-			fallbackHash := v2keys.SignalIncomingSourceID(msg.ConversationID, fallbackAddr, msg.TimestampMS)
+			if fallbackAddr != "" {
+				msg.SenderNumber = fallbackAddr
+			}
+			fallbackHash := v2keys.SignalIncomingSourceID(msg.ConversationID, hashSeed, msg.TimestampMS)
 			if row.SentAt > 0 {
 				sourceID := strconv.FormatInt(msg.TimestampMS, 10) + ":" + fallbackHash
 				msg.MessageID = "signal:" + sourceID
@@ -416,6 +451,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if _, err := store.ReplaceSignalDesktopReactions(msg.MessageID, desktopReactions, desktopServerTS); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
 			}
+		}
+		if row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
+			genuineSentIDs[msg.MessageID] = true
 		}
 		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
 			clearedIDs, err := store.ClearSignalRepliesTo(msg.MessageID)

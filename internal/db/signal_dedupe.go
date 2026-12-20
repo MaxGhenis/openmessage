@@ -21,7 +21,7 @@ const signalDuplicateEligible = `source_platform = 'signal'
 // longest body, then lowest message_id. kept_id is the best one's message_id.
 const signalDuplicateRanks = `
 	SELECT
-		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id,
+		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id, reply_to_id,
 		ROW_NUMBER() OVER ranked AS rn,
 		FIRST_VALUE(message_id) OVER ranked AS kept_id,
 		FIRST_VALUE(source_id) OVER ranked AS kept_source_id
@@ -113,6 +113,35 @@ func (s *Store) dedupeSignalMessages() error {
 		UPDATE messages SET reply_to_id = ''
 		WHERE source_platform = 'signal'
 			AND reply_to_id IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		WITH parent_link AS (
+			SELECT
+				copy.kept_id,
+				MIN(copy.reply_to_id) AS reply_to_id
+			FROM (` + signalDuplicateRanks + `) AS copy
+			WHERE copy.rn > 1
+				AND copy.reply_to_id != ''
+				AND copy.reply_to_id != copy.kept_id
+				AND copy.message_id NOT LIKE 'signal:missing-edit:%'
+				AND copy.kept_id NOT LIKE 'signal:missing-edit:%'
+				AND EXISTS (
+					SELECT 1 FROM messages AS target
+					WHERE target.message_id = copy.reply_to_id
+						AND target.source_platform = 'signal'
+						AND target.conversation_id = copy.conversation_id
+						AND trim(target.source_id) NOT LIKE 'received:%'
+						AND target.message_id NOT LIKE 'signal:missing-edit:%'
+						AND target.message_id NOT IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)
+				)
+			GROUP BY copy.kept_id
+			HAVING COUNT(DISTINCT copy.reply_to_id) = 1
+		)
+		UPDATE messages SET reply_to_id = parent_link.reply_to_id
+		FROM parent_link
+		WHERE messages.message_id = parent_link.kept_id
+			AND messages.reply_to_id = ''`); err != nil {
 		return err
 	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {

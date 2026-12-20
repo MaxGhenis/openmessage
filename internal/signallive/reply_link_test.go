@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -376,6 +377,9 @@ func TestSignalEditedReplyDoesNotSelfLinkOrAttachQuoteOnConfirmationCollision(t 
 			}
 			if got.ReplyToID != "" {
 				t.Fatalf("confirmation-colliding message gained ReplyToID = %q, want empty", got.ReplyToID)
+			}
+			if got.Body != "original send" || got.Edited {
+				t.Fatalf("confirmation-colliding message was overwritten by edit: body=%q edited=%v, want body=%q edited=false", got.Body, got.Edited, "original send")
 			}
 		})
 	}
@@ -1070,6 +1074,57 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}
 	if gotNorm, err := b.store.GetMessageByID(uncachedFBID); err != nil || gotNorm == nil || gotNorm.Body != "normalized ACI fallback replayed" {
 		t.Fatalf("normalized ACI fallback after replay = %+v, %v", gotNorm, err)
+	}
+	// An incoming phone-number-only quote and outbound replies (legacy & v2)
+	// must also resolve the uniquely owned uncached ACI composite fallback.
+	chainStep{
+		at:    115_000,
+		body:  "reply quoting uncached ACI fallback",
+		quote: map[string]any{"id": uncachedACITS, "author": chainMe, "authorNumber": chainMe, "text": "normalized ACI fallback replayed"},
+	}.receive(b)
+	incomingQuoteReplyID := "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+115_000, "")
+	if gotReply, err := b.store.GetMessageByID(incomingQuoteReplyID); err != nil || gotReply == nil || gotReply.ReplyToID != uncachedFBID {
+		t.Fatalf("incoming phone-only quote ReplyToID = %+v, %v; want %q", gotReply, err, uncachedFBID)
+	}
+	if spec, err := b.signalQuoteSpec(thread, uncachedFBID, chainMe); err != nil || spec.timestampMS != uncachedACITS || spec.author != chainMe {
+		t.Fatalf("signalQuoteSpec(uncached ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
+	}
+	if spec, err := b.replyQuoteSpec(thread, ReplyTarget{
+		RemoteID: uncachedSource,
+		AuthorID: chainMe,
+		SentAt:   time.UnixMilli(uncachedACITS),
+		Text:     "normalized ACI fallback replayed",
+	}, chainMe); err != nil || spec.timestampMS != uncachedACITS || spec.author != chainMe {
+		t.Fatalf("replyQuoteSpec(uncached ACI fallback) = (%+v, %v), want timestamp=%d author=%q", spec, err, uncachedACITS, chainMe)
+	}
+	// Uniqueness check must scan the complete timestamp bucket (not truncate at
+	// 10 rows) and require a non-empty account.
+	if fb, ok := b.findUniqueOwnedSignalFallback(thread, "", uncachedACITS); ok || fb != nil {
+		t.Fatalf("findUniqueOwnedSignalFallback with empty account = (%+v, %v), want (nil, false)", fb, ok)
+	}
+	const crowdedTS = chainStart + 120_000
+	for i := 0; i < 12; i++ {
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:000-filler-%02d", i), ConversationID: thread, SenderNumber: chainTaylor,
+			Body: "filler", TimestampMS: crowdedTS, Status: "received", SourcePlatform: "signal",
+			SourceID: fmt.Sprintf("000-filler-%02d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fbA := "1700000120000:" + signalIncomingSourceID(thread, "aaaaaaaa-1111-2222-3333-444444444444", crowdedTS, "")
+	fbB := "1700000120000:" + signalIncomingSourceID(thread, "bbbbbbbb-1111-2222-3333-444444444444", crowdedTS, "")
+	for _, src := range []string{fbA, fbB} {
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: "signal:" + src, ConversationID: thread, SenderNumber: chainMe,
+			Body: "ambiguous fallback", TimestampMS: crowdedTS, Status: "sent",
+			IsFromMe: true, SourcePlatform: "signal", SourceID: src,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fb, ok := b.findUniqueOwnedSignalFallback(thread, chainMe, crowdedTS); ok || fb != nil {
+		t.Fatalf("findUniqueOwnedSignalFallback with 2 eligible fallbacks after 12 fillers = (%+v, %v), want (nil, false)", fb, ok)
 	}
 }
 

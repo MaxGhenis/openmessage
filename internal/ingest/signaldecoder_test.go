@@ -1004,6 +1004,33 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if senderlessAfter.Body != "senderless desktop local row" {
 		t.Fatalf("senderless local row was overwritten: %+v", senderlessAfter)
 	}
+
+	// Freshly projected outgoing Signal sync transcripts (without migration
+	// fixtures) must persist account ownership so a second account's transcript
+	// at the same (conversation, timestamp) lands under its composite fallback
+	// rather than overwriting the first account's numeric row.
+	const freshTS = int64(1_700_000_012_000)
+	firstFresh := []byte(`{"account":"+15551110000","envelope":{"sourceNumber":"+15551110000","timestamp":1700000012000,"syncMessage":{"sentMessage":{"timestamp":1700000012000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"first account fresh sync"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, firstFresh, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(first fresh sync): %v", err)
+	}
+	waitSignalCondition(t, "first fresh Signal sync persists sender ownership", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000012000")
+		return err == nil && msg.Body == "first account fresh sync" && msg.SenderIdentityID != nil
+	})
+	secondFresh := []byte(`{"account":"+15552220000","envelope":{"sourceNumber":"+15552220000","timestamp":1700000012000,"syncMessage":{"sentMessage":{"timestamp":1700000012000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"second account fresh sync"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, secondFresh, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(second fresh sync): %v", err)
+	}
+	wantSecondFallback := "1700000012000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15552220000", freshTS)
+	waitSignalCondition(t, "second fresh Signal sync uses composite fallback", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantSecondFallback)
+		return err == nil && msg.Body == "second account fresh sync" && msg.SenderIdentityID != nil
+	})
+	firstAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000012000")
+	if err != nil || firstAfter.Body != "first account fresh sync" {
+		t.Fatalf("first fresh Signal sync row was overwritten: %+v, %v", firstAfter, err)
+	}
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

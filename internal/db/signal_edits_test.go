@@ -319,6 +319,47 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	if err != nil || editedSaved == nil || editedSaved.ReplyToID != "" {
 		t.Fatalf("UpsertSignalEdit with deleted target = %+v, %v; want empty ReplyToID", editedSaved, err)
 	}
+
+	// Conflict updates: once an existing row's reply target disappears, both
+	// UpsertSignalMessage and UpsertSignalEdit must clear the stale ReplyToID
+	// instead of preserving it via ON CONFLICT DO UPDATE; valid existing links
+	// remain intact on replay with an empty incoming quote.
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:live-valid-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "replayed without quote", TimestampMS: 3_000, ReplyToID: "", SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stillValid, err := store.GetMessageByID("signal:live-valid-target"); err != nil || stillValid == nil || stillValid.ReplyToID != "signal:target" {
+		t.Fatalf("valid existing ReplyToID after empty-quote replay = %+v, %v; want signal:target", stillValid, err)
+	}
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:live-edit-conflict", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "before edit", TimestampMS: 3_200, ReplyToID: "signal:target", SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`DELETE FROM messages WHERE message_id = 'signal:target'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSignalMessage(&Message{
+		MessageID: "signal:live-valid-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "replayed after target deleted", TimestampMS: 3_000, ReplyToID: "signal:target", SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if clearedMsg, err := store.GetMessageByID("signal:live-valid-target"); err != nil || clearedMsg == nil || clearedMsg.ReplyToID != "" {
+		t.Fatalf("UpsertSignalMessage conflict after target deleted = %+v, %v; want empty ReplyToID", clearedMsg, err)
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:live-edit-conflict", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "edited after target deleted", TimestampMS: 3_200, Edited: true, ReplyToID: "signal:target", SourcePlatform: "signal",
+	}, 3_700, true); err != nil {
+		t.Fatal(err)
+	}
+	if clearedEdit, err := store.GetMessageByID("signal:live-edit-conflict"); err != nil || clearedEdit == nil || clearedEdit.ReplyToID != "" {
+		t.Fatalf("UpsertSignalEdit conflict after target deleted = %+v, %v; want empty ReplyToID", clearedEdit, err)
+	}
 }
 
 // When live holds a message under another ID than Desktop's copy, the startup
