@@ -2566,18 +2566,37 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 		t.Fatalf("resolveOutboundConversationTarget(ambiguous phone without exclusive ACI) = (%q, nil), want error", gotTarget)
 	}
 
-	// Chained incoming edits after phone reuse: Edit #1 targets original ts
-	// (found via FindSignalMessageByAuthorACI), Edit #2 targets Edit #1's
-	// timestamp (must find phone-keyed row via SignalMessagesEditedAt +
-	// SignalMessageAuthorACI, while B's edit targeting Edit #1 must be rejected).
-	dmEdit1TS := dmTS + 6_000
-	dmEdit2TS := dmTS + 7_000
-	dmEdit1Line := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"dm A edit 1"}}}}`,
-		dmPhone, dmACIA, dmEdit1TS, dmTS, dmEdit1TS)
-	dmEdit2Line := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"dm A edit 2"}}}}`,
-		dmPhone, dmACIA, dmEdit2TS, dmEdit1TS, dmEdit2TS)
-	dmEditBLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"dm B hijack"}}}}`,
-		dmPhone, dmACIB, dmTS+8_000, dmEdit1TS, dmTS+8_000)
+	// Chained incoming edits after phone reuse on an UNREPLAYED phone-keyed
+	// message (whose stored SenderNumber is STILL the phone, not the ACI!):
+	// Edit #1 targets original ts (found via FindSignalMessageByAuthorACI),
+	// Edit #2 targets Edit #1's timestamp (must find the phone-keyed row via
+	// SignalMessagesEditedAt + SignalMessageAuthorACI), while B's edit targeting
+	// Edit #1 must be rejected.
+	const freshPhone = "+15558889012"
+	const freshACIA = "a1a1a1a1-1111-4444-8888-111111111111"
+	const freshACIB = "b2b2b2b2-2222-4444-8888-222222222222"
+	const freshTS = chainStart + 270_000
+	freshLineA := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"fresh phone-keyed A"}}}`,
+		freshPhone, freshACIA, freshTS, freshTS)
+	freshLineB := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"fresh B triggers ambiguity"}}}`,
+		freshPhone, freshACIB, freshTS+1_000, freshTS+1_000)
+	for _, rawLine := range []string{freshLineA, freshLineB} {
+		if _, err := restartedDM.processReceiveLine(chainMe, []byte(rawLine), false); err != nil {
+			t.Fatalf("restartedDM.processReceiveLine(fresh setup): %v", err)
+		}
+	}
+	freshOrigID := "signal:" + signalIncomingSourceID("signal:"+freshPhone, freshPhone, freshTS, "")
+	if origCheck, err := b.store.GetMessageByID(freshOrigID); err != nil || origCheck == nil || origCheck.SenderNumber != freshPhone {
+		t.Fatalf("fresh setup message = (%+v, %v), want SenderNumber=%q", origCheck, err, freshPhone)
+	}
+	dmEdit1TS := freshTS + 6_000
+	dmEdit2TS := freshTS + 7_000
+	dmEdit1Line := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"fresh A edit 1"}}}}`,
+		freshPhone, freshACIA, dmEdit1TS, freshTS, dmEdit1TS)
+	dmEdit2Line := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"fresh A edit 2"}}}}`,
+		freshPhone, freshACIA, dmEdit2TS, dmEdit1TS, dmEdit2TS)
+	dmEditBLine := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"fresh B hijack"}}}}`,
+		freshPhone, freshACIB, freshTS+8_000, dmEdit1TS, freshTS+8_000)
 	var dmCaptured []IngressLine
 	stopDMObserve := restartedDM.ObserveIngressLine(func(line IngressLine) {
 		dmCaptured = append(dmCaptured, line)
@@ -2588,23 +2607,55 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 			t.Fatalf("restartedDM.processReceiveLine(chained DM edit): %v", err)
 		}
 	}
-	if gotDMOrig, err := b.store.GetMessageByID(dmOrigID); err != nil || gotDMOrig == nil || gotDMOrig.Body != "dm A edit 2" {
-		t.Fatalf("chained incoming edit after phone reuse = (%+v, %v), want Body=%q", gotDMOrig, err, "dm A edit 2")
+	if gotDMOrig, err := b.store.GetMessageByID(freshOrigID); err != nil || gotDMOrig == nil || gotDMOrig.Body != "fresh A edit 2" {
+		t.Fatalf("chained incoming edit on phone-keyed row = (%+v, %v), want Body=%q", gotDMOrig, err, "fresh A edit 2")
 	}
-	// Verify capture carried ResolvedConversationID="signal:<dmPhone>" for A's
+	// Verify capture carried ResolvedConversationID="signal:<freshPhone>" for A's
 	// DM edits while keeping B's ResolvedConversationID empty.
-	if len(dmCaptured) != 3 || dmCaptured[0].ResolvedConversationID != "signal:"+dmPhone || dmCaptured[1].ResolvedConversationID != "signal:"+dmPhone || dmCaptured[2].ResolvedConversationID != "" {
-		t.Fatalf("DM capture ResolvedConversationIDs = %+v, want [signal:%s, signal:%s, \"\"]", dmCaptured, dmPhone, dmPhone)
+	if len(dmCaptured) != 3 || dmCaptured[0].ResolvedConversationID != "signal:"+freshPhone || dmCaptured[1].ResolvedConversationID != "signal:"+freshPhone || dmCaptured[2].ResolvedConversationID != "" {
+		t.Fatalf("DM capture ResolvedConversationIDs = %+v, want [signal:%s, signal:%s, \"\"]", dmCaptured, freshPhone, freshPhone)
+	}
+	// Chained-edit uniqueness across direct sender AND durable author ACI:
+	// seed a second ACI-keyed message belonging to freshACIA with the same edit
+	// timestamp dmEdit2TS; findTimestampTarget must fail closed (nil) instead
+	// of arbitrarily picking the direct match over the phone-keyed ACI match.
+	tieID := "signal:" + signalIncomingSourceID("signal:"+freshPhone, freshACIA, freshTS+2_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: tieID, ConversationID: "signal:" + freshPhone, SenderName: "A", SenderNumber: freshACIA,
+		Body: "second A msg", TimestampMS: freshTS + 2_000, Status: "received", IsFromMe: false,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(tieID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpdateExistingSignalEditWithReplyAuth(&db.Message{
+		MessageID: tieID, ConversationID: "signal:" + freshPhone, SenderName: "A", SenderNumber: freshACIA,
+		Body: "second A msg edited at dmEdit2TS", TimestampMS: freshTS + 2_000, Status: "received", IsFromMe: false,
+		Edited: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(tieID, "signal:"),
+	}, dmEdit2TS, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tiedTarget, _, err := restartedDM.findTimestampTarget("signal:"+freshPhone, dmEdit2TS, freshACIA, chainMe, true); err != nil || tiedTarget != nil {
+		t.Fatalf("findTimestampTarget(tied direct + ACI edited rows) = (%+v, %v), want (nil, nil) fail-closed", tiedTarget, err)
 	}
 	// Described quote target with ambiguous phone must resolve via durable
-	// author ACI (or fail closed when none exists).
-	if spec, err := restartedDM.resolveQuoteSpecWithStore("signal:"+dmPhone, ReplyTarget{
-		RemoteID: strings.TrimPrefix(dmOrigID, "signal:"),
-		AuthorID: dmPhone,
-		SentAt:   time.UnixMilli(dmTS),
-		Text:     "dm A edit 2",
-	}, chainMe); err != nil || !strings.EqualFold(spec.author, dmACIA) {
-		t.Fatalf("resolveQuoteSpecWithStore(ambiguous phone with durable ACI) = (%+v, %v), want author=%q", spec, err, dmACIA)
+	// author ACI (or fail closed when none exists or when DisplacedOutgoing=true).
+	if spec, err := restartedDM.resolveQuoteSpecWithStore("signal:"+freshPhone, ReplyTarget{
+		RemoteID: strings.TrimPrefix(freshOrigID, "signal:"),
+		AuthorID: freshPhone,
+		SentAt:   time.UnixMilli(freshTS),
+		Text:     "fresh A edit 2",
+	}, chainMe); err != nil || !strings.EqualFold(spec.author, freshACIA) {
+		t.Fatalf("resolveQuoteSpecWithStore(ambiguous phone with durable ACI) = (%+v, %v), want author=%q", spec, err, freshACIA)
+	}
+	if spec, err := restartedDM.resolveQuoteSpecWithStore("signal:"+freshPhone, ReplyTarget{
+		RemoteID:          fmt.Sprintf("%d", freshTS+9_000),
+		AuthorID:          freshPhone,
+		Outgoing:          false,
+		DisplacedOutgoing: true,
+		SentAt:            time.UnixMilli(freshTS + 9_000),
+		Text:              "former account outgoing",
+	}, chainMe); err == nil {
+		t.Fatalf("resolveQuoteSpecWithStore(DisplacedOutgoing ambiguous phone) = (%+v, nil), want fail-closed error", spec)
 	}
 	if spec, err := restartedDM.resolveQuoteSpecWithStore("signal:"+editAmbPhone, ReplyTarget{
 		RemoteID: "nonexistent",
@@ -2613,6 +2664,40 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 		Text:     "ambiguous",
 	}, chainMe); err == nil {
 		t.Fatalf("resolveQuoteSpecWithStore(ambiguous phone without ACI) = (%+v, nil), want error", spec)
+	}
+	// Direct ambiguity regressions for DownloadMediaRef and SendReactionRequest:
+	if _, _, err := restartedDM.DownloadMediaRef(chainMe, "remote", "att-1", "", editAmbPhone, false); err == nil {
+		t.Fatalf("DownloadMediaRef(ambiguous phone without exclusive ACI) = nil, want fail-closed error")
+	}
+	var sentReactionParams map[string]any
+	installDaemonCallForTest(restartedDM, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			sentReactionParams = params
+			return json.RawMessage(`{}`), nil
+		}
+		return nil, fmt.Errorf("unexpected method %s", method)
+	})
+	if err := restartedDM.SendReactionRequest("signal:"+freshPhone, ReactionTarget{
+		RemoteID:          fmt.Sprintf("%d", freshTS+9_000),
+		AuthorID:          freshPhone,
+		Outgoing:          false,
+		DisplacedOutgoing: true,
+		SentAt:            time.UnixMilli(freshTS + 9_000),
+	}, "👍", "add"); err == nil {
+		t.Fatalf("SendReactionRequest(DisplacedOutgoing ambiguous phone) = nil, want fail-closed error")
+	}
+	if err := restartedDM.SendReactionRequest("signal:"+freshPhone, ReactionTarget{
+		RemoteID: strings.TrimPrefix(freshOrigID, "signal:"),
+		AuthorID: freshPhone,
+		SentAt:   time.UnixMilli(freshTS),
+	}, "👍", "add"); err != nil {
+		t.Fatalf("SendReactionRequest(ambiguous phone with durable ACI): %v", err)
+	}
+	if gotAuthor, _ := sentReactionParams["targetAuthor"].(string); !strings.EqualFold(gotAuthor, freshACIA) {
+		t.Fatalf("SendReactionRequest targetAuthor = %q, want %q", gotAuthor, freshACIA)
+	}
+	if gotRecips, _ := sentReactionParams["recipients"].([]string); len(gotRecips) != 1 || !strings.EqualFold(gotRecips[0], freshACIA) {
+		t.Fatalf("SendReactionRequest recipients = %v, want [%q]", gotRecips, freshACIA)
 	}
 	// Outbound recipient resolution must fail closed when DB reads error.
 	closedStore, err := db.New(filepath.Join(t.TempDir(), "closed.db"))

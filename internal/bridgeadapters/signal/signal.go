@@ -739,7 +739,7 @@ func (a *Adapter) Start(
 	unregisterIngress = func() {}
 	if durableIngress {
 		unregisterIngress = a.poller.ObserveIngressLine(func(captured signallive.IngressLine) {
-			record, ephemeral, err := ingest.BuildSignalIngressWithConversation(
+			record, ephemeral, err := ingest.BuildSignalIngressWithQuoteAndConversation(
 				req.AccountID,
 				req.Generation,
 				captured.Account,
@@ -747,6 +747,7 @@ func (a *Adapter) Start(
 				captured.ResolvedSource,
 				captured.ResolvedDestination,
 				captured.ResolvedReactionTarget,
+				captured.ResolvedQuoteAuthor,
 				captured.ResolvedConversationID,
 				captured.AttachmentErrors,
 				time.Now(),

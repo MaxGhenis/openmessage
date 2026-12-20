@@ -1669,13 +1669,16 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	assertNoActiveReactions(t, harness.reactions, dmProvMsgA.MessageID)
 
 	// Durable v2 ingress carrying ResolvedConversationID="signal:<phone>" with
-	// ResolvedSource=A must project A's post-reuse DM reply into signal:<phone>
-	// (matching legacy/Desktop) rather than splitting into signal:<aciA>.
-	const dmUnifiedTS = int64(1_700_000_015_494)
-	dmUnifiedLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015494,"dataMessage":{"timestamp":1700000015494,"message":"v2 unified DM from A"}}}`)
-	recDMUnified, _, err := BuildSignalIngressWithConversation(signalDecoderAccountID, 1, signalSelf, dmUnifiedLine, upgACIA, "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	// ResolvedSource=A and ResolvedQuoteAuthor=A must project A's post-reuse DM
+	// reply into signal:<phone> AND resolve ReplyToRemoteID to A's original
+	// phone-keyed DM row (not split into signal:<aciA> and not lose the quote
+	// link). Likewise, a v2 edit targeting A's original phone-keyed DM must
+	// resolve via FindSignalIncomingTargetByAuthorACI and update the row in place.
+	const dmUnifiedTS = int64(1_700_000_015_501)
+	dmUnifiedLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015501,"dataMessage":{"timestamp":1700000015501,"message":"v2 unified DM reply from A","quote":{"id":1700000015495,"author":"+15559997777","authorNumber":"+15559997777","authorUuid":"cccccccc-1111-2222-3333-444444444444"}}}}`)
+	recDMUnified, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, dmUnifiedLine, upgACIA, "", "", upgACIA, dmProvRemoteP, nil, signalDecoderReceivedAt)
 	if err != nil {
-		t.Fatalf("BuildSignalIngressWithConversation(dmUnifiedLine): %v", err)
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(dmUnifiedLine): %v", err)
 	}
 	if err := harness.sink.AppendIngress(context.Background(), *recDMUnified); err != nil {
 		t.Fatalf("AppendIngress(dmUnifiedLine): %v", err)
@@ -1684,8 +1687,22 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("Sync(dmUnifiedLine): %v", err)
 	}
 	wantDMUnifiedRemote := v2keys.SignalIncomingSourceID(dmProvRemoteP, upgACIA, dmUnifiedTS)
-	if gotUnified, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, wantDMUnifiedRemote); err != nil || gotUnified.Body != "v2 unified DM from A" {
-		t.Fatalf("v2 unified DM reply not projected into %q under %q: (%+v, %v)", dmProvConvP, wantDMUnifiedRemote, gotUnified, err)
+	if gotUnified, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, wantDMUnifiedRemote); err != nil || gotUnified.Body != "v2 unified DM reply from A" || gotUnified.ReplyToRemoteID == nil || *gotUnified.ReplyToRemoteID != dmProvMsgA.RemoteMessageID {
+		t.Fatalf("v2 unified DM reply = (%+v, %v), want Body=%q ReplyToRemoteID=%q", gotUnified, err, "v2 unified DM reply from A", dmProvMsgA.RemoteMessageID)
+	}
+	dmEditLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015502,"editMessage":{"targetSentTimestamp":1700000015495,"dataMessage":{"timestamp":1700000015502,"message":"v2 edited phone-keyed DM"}}}}`)
+	recDMEdit, _, err := BuildSignalIngressWithQuoteAndConversation(signalDecoderAccountID, 1, signalSelf, dmEditLine, upgACIA, "", "", "", dmProvRemoteP, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithQuoteAndConversation(dmEditLine): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recDMEdit); err != nil {
+		t.Fatalf("AppendIngress(dmEditLine): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(dmEditLine): %v", err)
+	}
+	if gotEditedDM, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, dmProvConvP, dmProvMsgA.RemoteMessageID); err != nil || gotEditedDM.Body != "v2 edited phone-keyed DM" {
+		t.Fatalf("v2 edit on phone-keyed DM after reuse = (%+v, %v), want Body=%q", gotEditedDM, err, "v2 edited phone-keyed DM")
 	}
 
 	// ACI-only incoming message resolved to phone P at capture (stored in inbox

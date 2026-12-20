@@ -632,6 +632,16 @@ type Envelope = signalEnvelope
 // out of signallive.
 type DataMessage = signalDataMessage
 type SentMessage = signalSentMessage
+type QuotedMessage = signalQuotedMessage
+
+// QuoteAuthor returns the normalized raw quote author address from q.
+func QuoteAuthor(q *QuotedMessage) string {
+	if q == nil {
+		return ""
+	}
+	return normalizeSignalAddress(firstNonEmpty(q.AuthorNumber, q.AuthorUUID, q.Author))
+}
+
 type Reaction = signalReaction
 type Attachment = signalAttachment
 
@@ -643,6 +653,7 @@ type IngressLine struct {
 	ResolvedSource         string
 	ResolvedDestination    string
 	ResolvedReactionTarget string
+	ResolvedQuoteAuthor    string
 	ResolvedConversationID string
 	// AttachmentErrors maps an attachment id in Line to the failure signal-cli
 	// logged while downloading it during the receive call that printed Line.
@@ -1693,7 +1704,7 @@ func (b *Bridge) SendReactionRequest(
 					resolvedACI = aci
 				}
 			}
-			if resolvedACI == "" && !isGroup && !target.Outgoing && !strings.HasPrefix(recipient, "+") && strings.TrimSpace(recipient) != "" {
+			if resolvedACI == "" && !isGroup && !target.Outgoing && !target.DisplacedOutgoing && !strings.HasPrefix(recipient, "+") && strings.TrimSpace(recipient) != "" {
 				resolvedACI = recipient
 			}
 			if resolvedACI == "" {
@@ -2650,6 +2661,12 @@ func (b *Bridge) processReceiveLineWithOptions(
 	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && env.SyncMessage.SentMessage.Reaction != nil {
 		resolvedReactionTarget = b.resolveReactionTargetAtCapture(env.SyncMessage.SentMessage.Reaction)
 	}
+	resolvedQuoteAuthor := ""
+	if env.DataMessage != nil && env.DataMessage.Quote != nil {
+		resolvedQuoteAuthor = b.resolveQuoteAuthorAtCapture(env.DataMessage.Quote)
+	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && env.SyncMessage.SentMessage.Quote != nil {
+		resolvedQuoteAuthor = b.resolveQuoteAuthorAtCapture(env.SyncMessage.SentMessage.Quote)
+	}
 	resolvedConversationID := b.resolveDirectConversationAtCapture(&env, resolvedSource, resolvedDestination)
 	attachmentErrors := failures.forEnvelope(&env)
 	for attachmentID, cause := range attachmentErrors {
@@ -2665,6 +2682,7 @@ func (b *Bridge) processReceiveLineWithOptions(
 		ResolvedSource:         resolvedSource,
 		ResolvedDestination:    resolvedDestination,
 		ResolvedReactionTarget: resolvedReactionTarget,
+		ResolvedQuoteAuthor:    resolvedQuoteAuthor,
 		ResolvedConversationID: resolvedConversationID,
 		AttachmentErrors:       attachmentErrors,
 	})
@@ -3930,28 +3948,60 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			return nil, signalTargetNearby, err
 		}
 		editedCandidates = edited
-		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); target != nil {
-			return target, signalTargetEdited, nil
+		// Collect all matching edited messages across BOTH direct sender
+		// matching and durable SignalMessageAuthorACI matching, requiring
+		// uniqueness across the union and propagating provenance DB errors.
+		var unionMatches []*db.Message
+		seenMatch := map[string]bool{}
+		addMatch := func(m *db.Message) {
+			if m == nil || seenMatch[m.MessageID] {
+				return
+			}
+			seenMatch[m.MessageID] = true
+			unionMatches = append(unionMatches, m)
+		}
+		if targetAuthor == "" {
+			if directTarget := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactOrPersistedAddressAtCapture); directTarget != nil {
+				addMatch(directTarget)
+			}
+		} else {
+			resolvedTarget := normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(targetAuthor))
+			for _, m := range edited {
+				if m == nil {
+					continue
+				}
+				sender := normalizeSignalAddress(m.SenderNumber)
+				resolvedSender := ""
+				if sender != "" {
+					resolvedSender = normalizeSignalAddress(b.resolveContactOrPersistedAddressAtCapture(sender))
+				}
+				if addressesMatch(sender, targetAuthor) ||
+					(resolvedSender != "" && resolvedTarget != "" && addressesMatch(resolvedSender, resolvedTarget)) {
+					addMatch(m)
+				}
+			}
 		}
 		if !strings.HasPrefix(targetAuthor, "+") {
-			var aciEdited *db.Message
 			for _, m := range edited {
 				if m == nil || m.ConversationID != conversationID || m.SourcePlatform != "signal" ||
 					strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
 					strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
 					continue
 				}
-				if storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID); aErr == nil && storedACI != "" && strings.EqualFold(storedACI, targetAuthor) {
-					if aciEdited != nil {
-						aciEdited = nil
-						break
-					}
-					aciEdited = m
+				storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID)
+				if aErr != nil {
+					return nil, signalTargetNearby, aErr
+				}
+				if storedACI != "" && strings.EqualFold(storedACI, targetAuthor) {
+					addMatch(m)
 				}
 			}
-			if aciEdited != nil {
-				return aciEdited, signalTargetEdited, nil
-			}
+		}
+		if len(unionMatches) == 1 {
+			return unionMatches[0], signalTargetEdited, nil
+		}
+		if len(unionMatches) > 1 {
+			return nil, signalTargetNearby, nil
 		}
 		if isSelfAuthor {
 			for _, m := range edited {
@@ -5567,6 +5617,34 @@ func (b *Bridge) resolveSentTargetAtCapture(sent *signalSentMessage) string {
 		return aci
 	}
 	return b.resolveContactAddressAtCapture(signalSentTarget(sent))
+}
+
+func (b *Bridge) resolveQuoteAuthorAtCapture(quote *signalQuotedMessage) string {
+	if quote == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(quote.AuthorNumber)
+	if phone == "" {
+		if cand := normalizeSignalAddress(quote.Author); strings.HasPrefix(cand, "+") {
+			phone = cand
+		}
+	}
+	aci := normalizeSignalAddress(quote.AuthorUUID)
+	if aci == "" {
+		if cand := normalizeSignalAddress(quote.Author); cand != "" && !strings.HasPrefix(cand, "+") {
+			aci = cand
+		}
+	}
+	if aci != "" && !strings.HasPrefix(aci, "+") {
+		if phone != "" {
+			if b.isAmbiguousPhoneNumber(phone) {
+				return aci
+			}
+			return ""
+		}
+		return b.resolveContactAddressAtCapture(aci)
+	}
+	return ""
 }
 
 func (b *Bridge) resolveReactionTargetAtCapture(reaction *signalReaction) string {

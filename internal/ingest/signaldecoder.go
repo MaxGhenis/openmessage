@@ -27,6 +27,7 @@ type signalJSONRPCFrame struct {
 	ResolvedSource         string          `json:"resolved_source"`
 	ResolvedDestination    string          `json:"resolved_destination"`
 	ResolvedReactionTarget string          `json:"resolved_reaction_target,omitempty"`
+	ResolvedQuoteAuthor    string          `json:"resolved_quote_author,omitempty"`
 	ResolvedConversationID string          `json:"resolved_conversation_id,omitempty"`
 	// AttachmentErrors maps an attachment id in Line to the download failure
 	// signal-cli logged for it while printing Line. Absent from frames whose
@@ -149,6 +150,37 @@ func BuildSignalIngressWithConversation(
 	attachmentErrors map[string]string,
 	receivedAt time.Time,
 ) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
+	return BuildSignalIngressWithQuoteAndConversation(
+		accountID,
+		generation,
+		signalAccount,
+		line,
+		resolvedSource,
+		resolvedDestination,
+		resolvedReactionTarget,
+		"",
+		resolvedConversationID,
+		attachmentErrors,
+		receivedAt,
+	)
+}
+
+// BuildSignalIngressWithQuoteAndConversation extends
+// BuildSignalIngressWithConversation with optional ambiguity-preserving quote
+// author resolution captured at receive time.
+func BuildSignalIngressWithQuoteAndConversation(
+	accountID string,
+	generation bridge.Generation,
+	signalAccount string,
+	line []byte,
+	resolvedSource string,
+	resolvedDestination string,
+	resolvedReactionTarget string,
+	resolvedQuoteAuthor string,
+	resolvedConversationID string,
+	attachmentErrors map[string]string,
+	receivedAt time.Time,
+) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
 	resolvedAccount, env, err := signallive.ParseReceiveEnvelope(signalAccount, line)
 	if err != nil {
 		return nil, nil, fmt.Errorf("classify Signal ingress: %w", err)
@@ -188,6 +220,7 @@ func BuildSignalIngressWithConversation(
 		resolvedSource,
 		resolvedDestination,
 		resolvedReactionTarget,
+		resolvedQuoteAuthor,
 		resolvedConversationID,
 		attachmentErrors,
 	)
@@ -217,6 +250,7 @@ func marshalSignalJSONRPCFrame(
 	resolvedSource string,
 	resolvedDestination string,
 	resolvedReactionTarget string,
+	resolvedQuoteAuthor string,
 	resolvedConversationID string,
 	attachmentErrors map[string]string,
 ) ([]byte, error) {
@@ -251,6 +285,14 @@ func marshalSignalJSONRPCFrame(
 		}
 		payload = append(payload, `,"resolved_reaction_target":`...)
 		payload = append(payload, encodedTarget...)
+	}
+	if trimmedQuote := strings.TrimSpace(resolvedQuoteAuthor); trimmedQuote != "" {
+		encodedQuote, err := json.Marshal(trimmedQuote)
+		if err != nil {
+			return nil, fmt.Errorf("encode Signal ingress resolved quote author: %w", err)
+		}
+		payload = append(payload, `,"resolved_quote_author":`...)
+		payload = append(payload, encodedQuote...)
 	}
 	if trimmedConv := strings.TrimSpace(resolvedConversationID); trimmedConv != "" {
 		encodedConv, err := json.Marshal(trimmedConv)
@@ -362,7 +404,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.DataMessage != nil {
-		event, err := decodeSignalData(account, &env, source, frame.ResolvedReactionTarget, frame.ResolvedConversationID, frame.AttachmentErrors)
+		event, err := decodeSignalData(account, &env, source, frame.ResolvedReactionTarget, frame.ResolvedQuoteAuthor, frame.ResolvedConversationID, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -371,7 +413,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
-		event, err := decodeSignalSent(account, &env, destination, frame.ResolvedReactionTarget, frame.ResolvedConversationID, frame.AttachmentErrors)
+		event, err := decodeSignalSent(account, &env, destination, frame.ResolvedReactionTarget, frame.ResolvedQuoteAuthor, frame.ResolvedConversationID, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -382,11 +424,36 @@ func (d *SignalDecoder) Decode(
 	return events, nil
 }
 
+func decodeSignalQuoteReply(
+	account string,
+	conversationID string,
+	quote *signallive.QuotedMessage,
+	resolvedQuoteAuthor string,
+) (replyToRemoteID string, replyToAuthor string, replyToTimestampMS int64) {
+	if quote == nil || quote.SentAtMS <= 0 {
+		return "", "", 0
+	}
+	quoteAuthor := resolvedSignalAddress(resolvedQuoteAuthor, signallive.QuoteAuthor(quote))
+	if quoteAuthor == "" {
+		return "", "", 0
+	}
+	replyToTimestampMS = quote.SentAtMS
+	if signallive.AddressesMatch(quoteAuthor, account) {
+		return strconv.FormatInt(quote.SentAtMS, 10), quoteAuthor, replyToTimestampMS
+	}
+	remoteID := v2keys.SignalIncomingSourceID(conversationID, quoteAuthor, quote.SentAtMS)
+	if key, err := v2keys.IdentityKey("", "signal", quoteAuthor); err == nil && (key.Kind == "signal_aci" || key.Kind == "e164") {
+		replyToAuthor = quoteAuthor
+	}
+	return remoteID, replyToAuthor, replyToTimestampMS
+}
+
 func decodeSignalData(
 	account string,
 	env *signallive.Envelope,
 	source string,
 	resolvedReactionTarget string,
+	resolvedQuoteAuthor string,
 	resolvedConversationID string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
@@ -424,19 +491,27 @@ func decodeSignalData(
 	if err != nil {
 		return nil, err
 	}
+	replyToRemoteID, replyToAuthor, replyToTS := decodeSignalQuoteReply(account, conversationID, message.Quote, resolvedQuoteAuthor)
+	remoteMessageID := v2keys.SignalIncomingSourceID(conversationID, source, timestamp)
+	if replyToRemoteID == remoteMessageID {
+		replyToRemoteID, replyToAuthor, replyToTS = "", "", 0
+	}
 	return &bridge.Event{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
 			RemoteConversationID: conversationID,
-			RemoteMessageID:      v2keys.SignalIncomingSourceID(conversationID, source, timestamp),
+			RemoteMessageID:      remoteMessageID,
 			Sender: bridge.IdentityRef{
 				Raw:  source,
 				Name: strings.TrimSpace(env.SourceName),
 			},
-			Direction:   "incoming",
-			Body:        message.DisplayBody(),
-			Attachments: attachments,
-			OccurredAt:  time.UnixMilli(timestamp),
+			Direction:          "incoming",
+			Body:               message.DisplayBody(),
+			Attachments:        attachments,
+			ReplyToRemoteID:    replyToRemoteID,
+			ReplyToAuthor:      replyToAuthor,
+			ReplyToTimestampMS: replyToTS,
+			OccurredAt:         time.UnixMilli(timestamp),
 		},
 	}, nil
 }
@@ -470,6 +545,12 @@ func decodeSignalEdit(
 	if occurredAt == 0 {
 		occurredAt = env.Timestamp
 	}
+	var targetAuthor string
+	var targetTimestampMS int64
+	if !strings.HasPrefix(source, "+") {
+		targetAuthor = source
+		targetTimestampMS = edit.TargetSentTimestamp
+	}
 	return &bridge.Event{
 		Kind: bridge.EventMessageMutation,
 		MessageMutation: &bridge.MessageMutationEvent{
@@ -479,9 +560,11 @@ func decodeSignalEdit(
 				source,
 				edit.TargetSentTimestamp,
 			),
-			Kind:       "edit",
-			Body:       edit.DataMessage.DisplayBody(),
-			OccurredAt: time.UnixMilli(occurredAt),
+			TargetAuthor:      targetAuthor,
+			TargetTimestampMS: targetTimestampMS,
+			Kind:              "edit",
+			Body:              edit.DataMessage.DisplayBody(),
+			OccurredAt:        time.UnixMilli(occurredAt),
 		},
 	}, nil
 }
@@ -491,6 +574,7 @@ func decodeSignalSent(
 	env *signallive.Envelope,
 	target string,
 	resolvedReactionTarget string,
+	resolvedQuoteAuthor string,
 	resolvedConversationID string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
@@ -531,15 +615,23 @@ func decodeSignalSent(
 	if err != nil {
 		return nil, err
 	}
+	replyToRemoteID, replyToAuthor, replyToTS := decodeSignalQuoteReply(account, conversationID, sent.Quote, resolvedQuoteAuthor)
+	sentRemoteID := strconv.FormatInt(timestamp, 10)
+	if replyToRemoteID == sentRemoteID {
+		replyToRemoteID, replyToAuthor, replyToTS = "", "", 0
+	}
 	return &bridge.Event{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
 			RemoteConversationID: conversationID,
-			RemoteMessageID:      strconv.FormatInt(timestamp, 10),
+			RemoteMessageID:      sentRemoteID,
 			Sender:               bridge.IdentityRef{Raw: account, IsSelf: true},
 			Direction:            "outgoing",
 			Body:                 sent.DisplayBody(),
 			Attachments:          attachments,
+			ReplyToRemoteID:      replyToRemoteID,
+			ReplyToAuthor:        replyToAuthor,
+			ReplyToTimestampMS:   replyToTS,
 			OccurredAt:           time.UnixMilli(timestamp),
 		},
 	}, nil

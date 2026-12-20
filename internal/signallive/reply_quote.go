@@ -235,7 +235,7 @@ func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTa
 				return spec, nil
 			}
 		}
-		if !target.Outgoing && strings.HasPrefix(strings.TrimSpace(conversationID), "signal:") && !strings.HasPrefix(strings.TrimSpace(conversationID), "signal-group:") {
+		if !target.Outgoing && !target.DisplacedOutgoing && strings.HasPrefix(strings.TrimSpace(conversationID), "signal:") && !strings.HasPrefix(strings.TrimSpace(conversationID), "signal-group:") {
 			aci, ok, aciErr := b.store.ExclusiveSignalAuthorACIInConversation(conversationID)
 			if aciErr != nil {
 				return signalQuoteSpec{}, fmt.Errorf("resolve exclusive Signal quote author for %s: %w", conversationID, aciErr)

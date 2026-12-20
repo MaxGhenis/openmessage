@@ -72,12 +72,16 @@ type MessageEvent struct {
 	Body                 string
 	Attachments          []Attachment
 	ReplyToRemoteID      string
+	ReplyToAuthor        string
+	ReplyToTimestampMS   int64
 	OccurredAt           time.Time
 }
 
 type MessageMutationEvent struct {
 	RemoteConversationID string
 	RemoteMessageID      string
+	TargetAuthor         string
+	TargetTimestampMS    int64
 	Kind                 string // edit or delete
 	Body                 string
 	OccurredAt           time.Time

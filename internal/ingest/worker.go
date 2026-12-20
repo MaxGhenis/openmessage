@@ -1152,6 +1152,35 @@ func (w *Worker) applyEvents(
 		if err != nil {
 			return false, err
 		}
+		if !updated && platform == bridge.PlatformSignal &&
+			mutation.TargetTimestampMS > 0 &&
+			strings.TrimSpace(mutation.TargetAuthor) != "" &&
+			!strings.HasPrefix(strings.TrimSpace(mutation.TargetAuthor), "+") &&
+			conversation.ConversationID != "" {
+			if incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+				ctx,
+				accountID,
+				conversation.ConversationID,
+				remoteConversationID,
+				mutation.TargetAuthor,
+				mutation.TargetTimestampMS,
+			); incErr != nil {
+				return false, incErr
+			} else if found {
+				updated, err = w.messages.ApplyMessageMutation(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					incomingTarget.RemoteMessageID,
+					mutation.Kind,
+					mutation.Body,
+					inboxID,
+				)
+				if err != nil {
+					return false, err
+				}
+			}
+		}
 		if updated {
 			w.counters.account(accountID).mutations.Add(1)
 			changed = true
@@ -2215,126 +2244,16 @@ func (w *Worker) resolveReactionTarget(
 	}
 	targetRemoteID := strings.TrimSpace(reaction.TargetRemoteMessageID)
 	resolveSignalOutgoingTarget := func(ts int64, tsStr, targetAuthor string, requireKnownOwner bool) (sqlite.Message, bool, error) {
-		authorCandidates, targetAuthorIsSelf, aErr := w.signalSenderAliases(accountID, targetAuthor)
-		if aErr != nil {
-			return sqlite.Message{}, false, aErr
-		}
-		// When signaldecoder preserved a non-self E.164 targetAuthor, it already
-		// proved targetAuthor != capturedAccount; never let a stale IsSelf flag
-		// match a senderless outgoing row. Also enforce the same active-account
-		// ownership guard as signalOutgoingRemoteID so a stale/recovered
-		// reaction from a displaced account cannot target the active account's
-		// senderless outgoing row before the displaced transcript arrives.
-		trimmedTargetAuthor := strings.TrimSpace(targetAuthor)
-		allowSenderless := false
-		if trimmedTargetAuthor == "" {
-			allowSenderless = !requireKnownOwner
-		} else if !w.isDisplacedByPinnedSignalAccount(accountID, trimmedTargetAuthor) {
-			if targetAuthorIsSelf {
-				allowSenderless = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
-			} else if !requireKnownOwner {
-				allowSenderless = true
-				if !w.canReconcileSignalSelf(accountID, trimmedTargetAuthor, 0) {
-					allowSenderless = false
-				} else if w.store != nil {
-					selfIdents, sErr := w.store.ListSelfIdentities(accountID)
-					if sErr != nil {
-						return sqlite.Message{}, false, sErr
-					}
-					if len(selfIdents) > 0 {
-						allowSenderless = false
-					}
-				}
-			}
-		}
-		for _, candidateAuthor := range authorCandidates {
-			spellings := []string{candidateAuthor}
-			if lower := strings.ToLower(candidateAuthor); lower != candidateAuthor {
-				spellings = append(spellings, lower)
-			}
-			if upper := strings.ToUpper(candidateAuthor); upper != candidateAuthor {
-				spellings = append(spellings, upper)
-			}
-			for _, seed := range spellings {
-				expectedFallbackID := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seed, ts)
-				if fallback, ferr := w.messages.GetMessageByRemote(
-					ctx,
-					accountID,
-					conversation.ConversationID,
-					expectedFallbackID,
-				); ferr == nil {
-					if fallback.Direction != sqlite.MessageDirectionOutgoing {
-						continue
-					}
-					if !allowSenderless && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
-						continue
-					}
-					owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
-					if oerr != nil {
-						return sqlite.Message{}, false, oerr
-					}
-					if owned {
-						return fallback, true, nil
-					}
-				} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-					return sqlite.Message{}, false, ferr
-				}
-			}
-		}
-		displacedNumeric := false
-		target, err := w.messages.GetMessageByRemote(
+		return w.resolveSignalOutgoingReactionTarget(
 			ctx,
 			accountID,
 			conversation.ConversationID,
+			remoteConversationID,
+			ts,
 			tsStr,
+			targetAuthor,
+			requireKnownOwner,
 		)
-		if err == nil {
-			allowRow := target.Direction == sqlite.MessageDirectionOutgoing &&
-				(allowSenderless || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
-			if allowRow {
-				owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
-				if derr != nil {
-					return sqlite.Message{}, false, derr
-				}
-				if owned {
-					return target, true, nil
-				}
-			}
-			displacedNumeric = true
-		} else if !errors.Is(err, sqlite.ErrNotFound) {
-			return sqlite.Message{}, false, err
-		}
-		alias := v2keys.SignalLocalAlias(remoteConversationID, ts)
-		target, err = w.messages.GetMessageByRemote(
-			ctx,
-			accountID,
-			conversation.ConversationID,
-			alias,
-		)
-		if err == nil {
-			// Require outgoing direction on all outgoing candidates, and when
-			// the numeric row at this timestamp had an ownership/direction
-			// conflict (or when falling back from a non-self ACI target author),
-			// require positive sender ownership before selecting a local alias.
-			if target.Direction != sqlite.MessageDirectionOutgoing {
-				return sqlite.Message{}, false, nil
-			}
-			if (displacedNumeric || !allowSenderless) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
-				return sqlite.Message{}, false, nil
-			}
-			owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
-			if aerr != nil {
-				return sqlite.Message{}, false, aerr
-			}
-			if owned {
-				return target, true, nil
-			}
-			return sqlite.Message{}, false, nil
-		}
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return sqlite.Message{}, false, nil
-		}
-		return sqlite.Message{}, false, err
 	}
 	if platform == bridge.PlatformSignal {
 		if timestamp, parseErr := strconv.ParseInt(targetRemoteID, 10, 64); parseErr == nil &&
@@ -2373,6 +2292,128 @@ func (w *Worker) resolveReactionTarget(
 		return sqlite.Message{}, false, err
 	}
 	return target, true, nil
+}
+
+func (w *Worker) resolveSignalOutgoingReactionTarget(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	ts int64,
+	tsStr string,
+	targetAuthor string,
+	requireKnownOwner bool,
+) (sqlite.Message, bool, error) {
+	authorCandidates, targetAuthorIsSelf, aErr := w.signalSenderAliases(accountID, targetAuthor)
+	if aErr != nil {
+		return sqlite.Message{}, false, aErr
+	}
+	trimmedTargetAuthor := strings.TrimSpace(targetAuthor)
+	allowSenderless := false
+	if trimmedTargetAuthor == "" {
+		allowSenderless = !requireKnownOwner
+	} else if !w.isDisplacedByPinnedSignalAccount(accountID, trimmedTargetAuthor) {
+		if targetAuthorIsSelf {
+			allowSenderless = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+		} else if !requireKnownOwner {
+			allowSenderless = true
+			if !w.canReconcileSignalSelf(accountID, trimmedTargetAuthor, 0) {
+				allowSenderless = false
+			} else if w.store != nil {
+				selfIdents, sErr := w.store.ListSelfIdentities(accountID)
+				if sErr != nil {
+					return sqlite.Message{}, false, sErr
+				}
+				if len(selfIdents) > 0 {
+					allowSenderless = false
+				}
+			}
+		}
+	}
+	for _, candidateAuthor := range authorCandidates {
+		spellings := []string{candidateAuthor}
+		if lower := strings.ToLower(candidateAuthor); lower != candidateAuthor {
+			spellings = append(spellings, lower)
+		}
+		if upper := strings.ToUpper(candidateAuthor); upper != candidateAuthor {
+			spellings = append(spellings, upper)
+		}
+		for _, seed := range spellings {
+			expectedFallbackID := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seed, ts)
+			if fallback, ferr := w.messages.GetMessageByRemote(
+				ctx,
+				accountID,
+				conversationID,
+				expectedFallbackID,
+			); ferr == nil {
+				if fallback.Direction != sqlite.MessageDirectionOutgoing {
+					continue
+				}
+				if !allowSenderless && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
+					continue
+				}
+				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
+				if oerr != nil {
+					return sqlite.Message{}, false, oerr
+				}
+				if owned {
+					return fallback, true, nil
+				}
+			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+				return sqlite.Message{}, false, ferr
+			}
+		}
+	}
+	displacedNumeric := false
+	target, err := w.messages.GetMessageByRemote(
+		ctx,
+		accountID,
+		conversationID,
+		tsStr,
+	)
+	if err == nil {
+		allowRow := target.Direction == sqlite.MessageDirectionOutgoing &&
+			(allowSenderless || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
+		if allowRow {
+			owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
+			if derr != nil {
+				return sqlite.Message{}, false, derr
+			}
+			if owned {
+				return target, true, nil
+			}
+		}
+		displacedNumeric = true
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return sqlite.Message{}, false, err
+	}
+	alias := v2keys.SignalLocalAlias(remoteConversationID, ts)
+	target, err = w.messages.GetMessageByRemote(
+		ctx,
+		accountID,
+		conversationID,
+		alias,
+	)
+	if err == nil {
+		if target.Direction != sqlite.MessageDirectionOutgoing {
+			return sqlite.Message{}, false, nil
+		}
+		if (displacedNumeric || !allowSenderless) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
+			return sqlite.Message{}, false, nil
+		}
+		owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
+		if aerr != nil {
+			return sqlite.Message{}, false, aerr
+		}
+		if owned {
+			return target, true, nil
+		}
+		return sqlite.Message{}, false, nil
+	}
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return sqlite.Message{}, false, nil
+	}
+	return sqlite.Message{}, false, err
 }
 
 func (w *Worker) countOrphanReaction(
@@ -2688,7 +2729,73 @@ func (w *Worker) messageProjection(
 
 	var replyToRemoteID *string
 	if reply := strings.TrimSpace(event.ReplyToRemoteID); reply != "" {
-		replyToRemoteID = &reply
+		resolvedReply := reply
+		if platform == bridge.PlatformSignal && event.ReplyToTimestampMS > 0 && strings.TrimSpace(event.ReplyToAuthor) != "" {
+			replyAuthor := strings.TrimSpace(event.ReplyToAuthor)
+			tsStr := strconv.FormatInt(event.ReplyToTimestampMS, 10)
+			if reply == tsStr {
+				if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					remoteConversationID,
+					event.ReplyToTimestampMS,
+					tsStr,
+					replyAuthor,
+					false,
+				); outErr != nil {
+					return sqlite.MessageProjection{}, nil, outErr
+				} else if found {
+					if outTarget.RemoteMessageID != remoteMessageID {
+						resolvedReply = outTarget.RemoteMessageID
+					} else {
+						resolvedReply = ""
+					}
+				} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, tsStr); getErr == nil {
+					// A displaced row occupies tsStr and failed ownership checks;
+					// do not cross-link to another account's message.
+					resolvedReply = ""
+				} else if !errors.Is(getErr, sqlite.ErrNotFound) {
+					return sqlite.MessageProjection{}, nil, getErr
+				}
+			} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
+				if !strings.HasPrefix(replyAuthor, "+") && w.messages != nil {
+					if incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+						ctx,
+						accountID,
+						conversation.ConversationID,
+						remoteConversationID,
+						replyAuthor,
+						event.ReplyToTimestampMS,
+					); incErr != nil {
+						return sqlite.MessageProjection{}, nil, incErr
+					} else if found && incomingTarget.RemoteMessageID != remoteMessageID {
+						resolvedReply = incomingTarget.RemoteMessageID
+					}
+				}
+				if resolvedReply == reply {
+					if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
+						ctx,
+						accountID,
+						conversation.ConversationID,
+						remoteConversationID,
+						event.ReplyToTimestampMS,
+						tsStr,
+						replyAuthor,
+						true,
+					); outErr != nil {
+						return sqlite.MessageProjection{}, nil, outErr
+					} else if found && outTarget.RemoteMessageID != remoteMessageID {
+						resolvedReply = outTarget.RemoteMessageID
+					}
+				}
+			} else if getErr != nil {
+				return sqlite.MessageProjection{}, nil, getErr
+			}
+		}
+		if resolvedReply != "" {
+			replyToRemoteID = &resolvedReply
+		}
 	} else if existingSignalOutgoing != nil && existingSignalOutgoing.ReplyToRemoteID != nil {
 		if preserved := strings.TrimSpace(*existingSignalOutgoing.ReplyToRemoteID); preserved != "" {
 			replyToRemoteID = &preserved
