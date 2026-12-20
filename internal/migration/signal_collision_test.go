@@ -384,3 +384,77 @@ func TestMigratedSignalSameAccountACIAliasFallbackDoesNotDisplacePhone(t *testin
 		}
 	}
 }
+
+// An ACI-hashed composite fallback whose SenderNumber was later normalized to
+// E.164 must migrate under the canonical E.164-hashed composite remote_message_id
+// (with any reply pointing to it updated in lockstep) so v2 replay and inbound
+// reactions match it without creating a duplicate row.
+func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) {
+	const (
+		oldMe  = "+15559990000"
+		me     = "+15551230000"
+		meACI  = "99999999-8888-7777-6666-555555555555"
+		taylor = "+15551234567"
+		thread = "signal:" + taylor
+		ts     = int64(1700000030000)
+	)
+	root := t.TempDir()
+	legacyPath := filepath.Join(root, "messages.db")
+	legacy, err := legacydb.New(legacyPath)
+	mustNoError(t, err)
+	mustNoError(t, legacy.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: ts + 1000, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	aciSource := "1700000030000:" + v2keys.SignalIncomingSourceID(thread, meACI, ts)
+	aciLegacyID := "signal:" + aciSource
+	wantPhoneSource := "1700000030000:" + v2keys.SignalIncomingSourceID(thread, me, ts)
+	for _, msg := range []legacydb.Message{
+		{
+			MessageID: "signal:1700000030000", ConversationID: thread,
+			SenderName: "Old Me", SenderNumber: oldMe, Body: "old numeric",
+			TimestampMS: ts, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000030000",
+		},
+		{
+			MessageID: aciLegacyID, ConversationID: thread,
+			SenderName: "Me", SenderNumber: me, Body: "normalized aci fallback",
+			TimestampMS: ts, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: aciSource,
+		},
+		{
+			MessageID: "signal:" + v2keys.SignalIncomingSourceID(thread, taylor, ts+1000), ConversationID: thread,
+			SenderName: "Taylor", SenderNumber: taylor, Body: "reply to normalized fallback",
+			TimestampMS: ts + 1000, Status: "received", IsFromMe: false, ReplyToID: aciLegacyID,
+			SourcePlatform: "signal", SourceID: v2keys.SignalIncomingSourceID(thread, taylor, ts+1000),
+		},
+	} {
+		mustNoError(t, legacy.UpsertMessage(&msg))
+	}
+	mustNoError(t, legacy.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath, TempStorePath: staged,
+		TempBlobPath: filepath.Join(root, "blobs.tmp"),
+		TargetPath:   filepath.Join(root, "canonical"), TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target := openReadOnlyTestDB(t, staged)
+
+	var body string
+	mustNoError(t, target.QueryRow(
+		`SELECT body FROM messages WHERE remote_message_id = ?`,
+		wantPhoneSource,
+	).Scan(&body))
+	if body != "normalized aci fallback" {
+		t.Fatalf("canonicalized phone fallback body = %q, want %q", body, "normalized aci fallback")
+	}
+	var replyTo sql.NullString
+	mustNoError(t, target.QueryRow(
+		`SELECT reply_to_remote_id FROM messages WHERE body = ?`,
+		"reply to normalized fallback",
+	).Scan(&replyTo))
+	if !replyTo.Valid || replyTo.String != wantPhoneSource {
+		t.Fatalf("reply_to_remote_id = %+v, want %q", replyTo, wantPhoneSource)
+	}
+}

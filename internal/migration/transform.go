@@ -1372,10 +1372,28 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 }
 
 func deriveRemoteMessageID(message legacyMessage) string {
+	raw := stripPlatformPrefix(message.ID)
 	if message.SourceID != "" {
-		return message.SourceID
+		raw = message.SourceID
 	}
-	return stripPlatformPrefix(message.ID)
+	// If an outgoing Signal composite fallback ("<ts>:<40-hex>") was originally
+	// hashed under an ACI and later normalized to a canonical E.164 phone
+	// sender, canonicalize its migrated remote_message_id to the E.164 hash so
+	// v2 replay, inbound reactions, edits, and quotes match it directly without
+	// duplicating the row.
+	if message.IsFromMe && normalizeLegacyPlatform(message.Platform) == "signal" {
+		if rawTS, suffix, ok := strings.Cut(strings.TrimSpace(raw), ":"); ok &&
+			isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
+			if sender := strings.TrimSpace(message.SenderNumber); strings.HasPrefix(sender, "+") {
+				if parsedTS, err := strconv.ParseInt(rawTS, 10, 64); err == nil && parsedTS > 0 {
+					if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS); canonHash != suffix {
+						return rawTS + ":" + canonHash
+					}
+				}
+			}
+		}
+	}
+	return raw
 }
 
 func stripPlatformPrefix(value string) string {

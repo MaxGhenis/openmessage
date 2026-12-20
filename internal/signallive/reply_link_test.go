@@ -916,6 +916,19 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Live edit BEFORE replay: verify aciFBID still carries SenderNumber==myACI
+	// right before the edit so alias-aware edit matching is exercised directly,
+	// editing aciFBID rather than nearbyID.
+	if preEdit, err := b.store.GetMessageByID(aciFBID); err != nil || preEdit == nil || preEdit.SenderNumber != myACI {
+		t.Fatalf("pre-edit ACI fallback = %+v, %v; want SenderNumber=%q", preEdit, err, myACI)
+	}
+	chainStep{at: 75_000, target: 70_000, kind: "edit", body: "aci fallback edited", mine: true}.receive(b)
+	if editedACI, err := b.store.GetMessageByID(aciFBID); err != nil || editedACI == nil || editedACI.Body != "aci fallback edited" {
+		t.Fatalf("ACI fallback after alias-aware edit = %+v, %v", editedACI, err)
+	}
+	if untouchedNearby, err := b.store.GetMessageByID(nearbyID); err != nil || untouchedNearby == nil || untouchedNearby.Body != "nearby unrelated message" {
+		t.Fatalf("nearby message was overwritten by edit of ACI row: %+v, %v", untouchedNearby, err)
+	}
 	// Live replay converges onto aciFBID without creating a phone-hashed duplicate.
 	chainStep{at: 70_000, body: "aci fallback replayed", mine: true}.receive(b)
 	phoneDup := "signal:1700000070000:" + signalIncomingSourceID(thread, chainMe, aciTS, "")
@@ -930,13 +943,33 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if capturedQuoteTS != aciTS || capturedQuoteAuthor != chainMe {
 		t.Fatalf("ACI fallback quote = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, aciTS, chainMe)
 	}
-	// Live edit targeting aciTS under chainMe edits aciFBID, not nearbyID.
-	chainStep{at: 75_000, target: 70_000, kind: "edit", body: "aci fallback edited", mine: true}.receive(b)
-	if editedACI, err := b.store.GetMessageByID(aciFBID); err != nil || editedACI == nil || editedACI.Body != "aci fallback edited" {
-		t.Fatalf("ACI fallback after alias-aware edit = %+v, %v", editedACI, err)
+
+	// Authoritative send ID priority over nearby timestamp proximity: an edit
+	// targeting T where signal:T has confirmation drift T+4s must update
+	// signal:T, NOT a closer unrelated ACI-sender Desktop local row at T+2s.
+	const driftT = chainStart + 80_000
+	driftNumericID := "signal:1700000080000"
+	closerACILocalID := localOutgoingMessageID(thread, driftT+2_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: driftNumericID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "intended drifted send", TimestampMS: driftT + 4_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000080000",
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if untouchedNearby, err := b.store.GetMessageByID(nearbyID); err != nil || untouchedNearby == nil || untouchedNearby.Body != "nearby unrelated message" {
-		t.Fatalf("nearby message was overwritten by edit of ACI row: %+v, %v", untouchedNearby, err)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: closerACILocalID, ConversationID: thread, SenderNumber: myACI,
+		Body: "unrelated closer ACI local", TimestampMS: driftT + 2_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(closerACILocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 86_000, target: 80_000, kind: "edit", body: "intended drifted edited", mine: true}.receive(b)
+	if gotIntended, err := b.store.GetMessageByID(driftNumericID); err != nil || gotIntended == nil || gotIntended.Body != "intended drifted edited" {
+		t.Fatalf("drifted send row = %+v, %v; want edited body", gotIntended, err)
+	}
+	if gotCloser, err := b.store.GetMessageByID(closerACILocalID); err != nil || gotCloser == nil || gotCloser.Body != "unrelated closer ACI local" || gotCloser.Edited {
+		t.Fatalf("unrelated closer ACI local row was overwritten: %+v, %v", gotCloser, err)
 	}
 }
 

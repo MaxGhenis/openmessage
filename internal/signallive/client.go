@@ -3543,6 +3543,29 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if b == nil || b.store == nil || targetTimestamp == 0 {
 		return nil, signalTargetNearby, nil
 	}
+	if targetAuthor != "" && targetTimestamp > 0 {
+		// Prioritize authoritative verified send IDs ("signal:<T>" and
+		// "signal:<T>:<aliasHash>") before timestamp proximity so a message
+		// whose stored confirmation TimestampMS drifted cannot be beaten by an
+		// unrelated nearby message.
+		tsStr := strconv.FormatInt(targetTimestamp, 10)
+		authIDs := []string{"signal:" + tsStr}
+		for _, alias := range b.accountAliases(targetAuthor) {
+			authIDs = append(authIDs, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, alias, targetTimestamp, ""))
+		}
+		var authCandidates []*db.Message
+		for _, id := range authIDs {
+			if m, gErr := b.store.GetMessageByID(id); gErr == nil && m != nil &&
+				m.ConversationID == conversationID &&
+				m.SourcePlatform == "signal" &&
+				!signalMessageSentAtConflicts(m, targetTimestamp) {
+				authCandidates = append(authCandidates, m)
+			}
+		}
+		if target := pickReactionTargetMessage(authCandidates, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
+			return target, signalTargetSent, nil
+		}
+	}
 	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, targetTimestamp, 10)
 	if err != nil {
 		return nil, signalTargetNearby, err
@@ -3553,7 +3576,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 			exactCandidates = append(exactCandidates, m)
 		}
 	}
-	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactAddress); target != nil {
+	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
 		return target, signalTargetSent, nil
 	}
 	if useEditTimes && targetAuthor != "" {
@@ -3561,7 +3584,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		if err != nil {
 			return nil, signalTargetNearby, err
 		}
-		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactAddress); target != nil {
+		if target := pickReactionTargetMessage(edited, targetAuthor, targetTimestamp, b.resolveContactAddressAtCapture); target != nil {
 			return target, signalTargetEdited, nil
 		}
 	}
@@ -3570,7 +3593,9 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, signalTargetNearby, err
 	}
-	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, b.resolveContactAddress), signalTargetNearby, nil
+	// Do not expand speculative nearby matches across aliases or trigger
+	// synchronous contact refreshes during candidate iteration.
+	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, nil), signalTargetNearby, nil
 }
 
 // signalMessageSentAtConflicts reports whether m cannot have been sent at
@@ -4325,7 +4350,7 @@ func (b *Bridge) accountAliases(account string) []string {
 	seen := map[string]bool{strings.ToLower(normAccount): true}
 	aliases := []string{normAccount}
 	if b != nil {
-		if resolved := normalizeSignalAddress(b.resolveContactAddress(normAccount)); resolved != "" {
+		if resolved := normalizeSignalAddress(b.resolveContactAddressAtCapture(normAccount)); resolved != "" {
 			if !seen[strings.ToLower(resolved)] {
 				seen[strings.ToLower(resolved)] = true
 				aliases = append(aliases, resolved)
