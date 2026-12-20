@@ -94,3 +94,75 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 		})
 	}
 }
+
+// A reply imported for one Signal account must not fall back to linking against
+// a previous account's outgoing message that shares the same conversation and
+// timestamp (and therefore the same deterministic outgoing Desktop message ID).
+func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) {
+	const (
+		oldMe   = "+15559990000"
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		sent    = int64(1700000000000)
+		replied = sent + 120_000
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	// Outgoing Desktop ID hashes (conversationID, "me", sent), omitting the account.
+	outgoingID, sourceID := signalDesktopMessageIDs(thread, oldMe, sent, "", true)
+	if err := store.UpsertArchivedMessage(&db.Message{
+		MessageID:      outgoingID,
+		ConversationID: thread,
+		Body:           "previous account message",
+		TimestampMS:    sent,
+		SenderNumber:   oldMe,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       sourceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+			{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+		},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "reply",
+				ConversationID: "peer",
+				Type:           "incoming",
+				Body:           "reply",
+				SentAt:         replied,
+				Source:         taylor,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+			},
+		},
+	})
+	result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(result.Errors) != 0 {
+		t.Fatalf("ImportFromDB = %+v, %v", result, err)
+	}
+
+	messages, err := store.GetMessagesByConversation(thread, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range messages {
+		if message.Body != "reply" {
+			continue
+		}
+		if message.ReplyToID != "" {
+			t.Fatalf("reply linked to %q (previous account ID %q), want empty ReplyToID", message.ReplyToID, outgoingID)
+		}
+		return
+	}
+	t.Fatal("the reply isn't stored")
+}

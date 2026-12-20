@@ -698,7 +698,8 @@ func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 }
 
 // signalDesktopReplyToID returns the ID of the message that a reply quotes, or
-// the ID this import gives it if it isn't stored yet.
+// the ID this import gives it if that ID isn't already occupied by another
+// message in store.
 func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string) string {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
@@ -725,8 +726,18 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		ids = []string{"signal:" + strconv.FormatInt(quote.ID, 10), id, received}
 	}
 	authors := []string{author, strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author)}
-	if stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID); err == nil && stored != "" {
+	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)
+	if err != nil {
+		return ""
+	}
+	if stored != "" {
 		return stored
+	}
+	// If the deterministic candidate ID is already occupied by a message that
+	// SignalQuotedMessageID rejected (e.g. a previous account's outgoing message
+	// in the same conversation at the same timestamp), do not link to it.
+	if existing, err := store.GetMessageByID(id); err != nil || existing != nil {
+		return ""
 	}
 	return id
 }
