@@ -103,7 +103,7 @@ func (s *MessageService) replyRefForLease(
 	if !found {
 		return &bridge.MessageRef{RemoteID: remoteID}, "", nil
 	}
-	awaiting, err := s.awaitingTransportID(ctx, item, target)
+	parentRow, awaiting, err := s.ownSendRow(ctx, item.AccountID, target)
 	if err != nil {
 		return nil, "load_reply_target", err
 	}
@@ -114,6 +114,19 @@ func (s *MessageService) replyRefForLease(
 			return nil, "load_reply_target", rerr
 		}
 		if aliasID == "" || aliasID == target.RemoteMessageID {
+			// Defer adopted Google replies while the parent still carries only
+			// its provisional transport request ID so neither text nor captioned
+			// media replies dispatch a temporary ID into Google's quote payload.
+			if item.AccountID == "google-primary" &&
+				parentRow.State != sqlite.OutboxCanceled &&
+				parentRow.State != sqlite.OutboxRejected {
+				if expected, eerr := item.ExpectedTarget(); eerr == nil && expected != nil {
+					return nil, "reply_target_provisional", fmt.Errorf(
+						"reply target %q still awaits permanent Google message id",
+						target.RemoteMessageID,
+					)
+				}
+			}
 			return &bridge.MessageRef{RemoteID: target.RemoteMessageID}, "", nil
 		}
 		resolvedRemoteID = aliasID
@@ -174,18 +187,6 @@ func (s *MessageService) replyTarget(
 		return sqlite.Message{}, false, nil
 	}
 	return target, true, nil
-}
-
-// awaitingTransportID reports whether target is an outgoing message whose
-// remote ID is still the transport request ID of its own outbox row, so the
-// transport has not given it an ID (Signal: a sent timestamp) yet.
-func (s *MessageService) awaitingTransportID(
-	ctx context.Context,
-	item sqlite.OutboxItem,
-	target sqlite.Message,
-) (bool, error) {
-	_, found, err := s.ownSendRow(ctx, item.AccountID, target)
-	return found, err
 }
 
 // ownSendRow returns the outbox row whose transport request ID target's

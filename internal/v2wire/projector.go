@@ -786,8 +786,16 @@ func (p *Projector) resolveLegacyReplyID(
 		} else {
 			bareRemoteID = strings.TrimPrefix(remoteID, "signal:")
 		}
-		if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, bareRemoteID); err == nil && existingID != "" {
+		// Prefer the exact stored source_id first (preserving migrated prefixed
+		// WhatsApp source IDs such as "whatsapp:wa-r5-explicit-source"), then
+		// try the prefix-stripped form for bare source_id rows.
+		if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, remoteID); err == nil && existingID != "" {
 			return existingID
+		}
+		if bareRemoteID != remoteID {
+			if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, bareRemoteID); err == nil && existingID != "" {
+				return existingID
+			}
 		}
 		if msg, err := p.Legacy.GetMessageByID(fallback); err == nil && msg != nil && msg.ConversationID == legacyConvID {
 			storedSource := strings.TrimSpace(msg.SourceID)

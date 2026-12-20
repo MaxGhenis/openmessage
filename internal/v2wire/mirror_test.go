@@ -586,4 +586,30 @@ func TestMirrorReplyTargetGoogleUnquotableWhitespaceSourceID(t *testing.T) {
 	if err != nil || len(after) != len(before) {
 		t.Fatalf("v2 messages after rejected padded source = %d, %v; want unchanged %d", len(after), err, len(before))
 	}
+
+	// Colliding explicit SourceID case: row 101 has SourceID 202 (migrated under
+	// remote id 202), while row 303 has SourceID 101 (migrated under remote id 101).
+	// Replying to legacy message 101 must be rejected as ErrReplyTargetUnavailable
+	// rather than selecting row 303 via direct remote-id lookup on "101".
+	for _, m := range []*db.Message{
+		{MessageID: "101", ConversationID: convID, Body: "row 101", TimestampMS: 1_900_000_021_000, SourcePlatform: "sms", SourceID: "202"},
+		{MessageID: "303", ConversationID: convID, Body: "row 303", TimestampMS: 1_900_000_022_000, SourcePlatform: "sms", SourceID: "101"},
+	} {
+		if err := legacy.UpsertMessage(m); err != nil {
+			t.Fatalf("legacy UpsertMessage(%s): %v", m.MessageID, err)
+		}
+	}
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-row-101", ConversationID: v2ConvID, AccountID: googleAccountID,
+		RemoteMessageID: "202", Direction: sqlite.MessageDirectionIncoming,
+		Body: "row 101", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_021_000,
+	})
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-row-303", ConversationID: v2ConvID, AccountID: googleAccountID,
+		RemoteMessageID: "101", Direction: sqlite.MessageDirectionIncoming,
+		Body: "row 303", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_022_000,
+	})
+	if got, err := MirrorReplyTarget(legacy, v2, "101"); !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("MirrorReplyTarget(colliding source id 101) = (%q, %v), want ErrReplyTargetUnavailable (must not select v2-row-303)", got, err)
+	}
 }

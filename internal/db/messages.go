@@ -1724,32 +1724,39 @@ func (s *Store) GetMessageIDByConversationSourceID(conversationID, sourceID stri
 }
 
 func resolveWhatsAppReplyToIDTx(tx *sql.Tx, conversationID, messageID, candidateReplyID, stanzaID string) (string, error) {
-	// 1. Prefer authoritative conversation-scoped source_id match.
-	var bySource string
-	err := tx.QueryRow(`
-		SELECT message_id
-		FROM messages
-		WHERE conversation_id = ? AND source_id = ?
-		ORDER BY timestamp_ms ASC, message_id ASC
-		LIMIT 1
-	`, conversationID, stanzaID).Scan(&bySource)
-	if err == nil && bySource != "" {
-		return bySource, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", err
+	// 1. Prefer authoritative conversation-scoped source_id match: check exact
+	// prefixed source_id first (e.g. migrated "whatsapp:<source>"), then bare stanzaID.
+	for _, srcCandidate := range []string{candidateReplyID, stanzaID} {
+		if srcCandidate == "" {
+			continue
+		}
+		var bySource string
+		err := tx.QueryRow(`
+			SELECT message_id
+			FROM messages
+			WHERE conversation_id = ? AND source_id = ?
+			ORDER BY timestamp_ms ASC, message_id ASC
+			LIMIT 1
+		`, conversationID, srcCandidate).Scan(&bySource)
+		if err == nil && bySource != "" {
+			return bySource, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
 	}
 
 	// 2. Validate candidateReplyID if a row exists under that exact message_id.
 	var candidateSource string
-	err = tx.QueryRow(`
+	err := tx.QueryRow(`
 		SELECT source_id
 		FROM messages
 		WHERE conversation_id = ? AND message_id = ?
 		LIMIT 1
 	`, conversationID, candidateReplyID).Scan(&candidateSource)
 	if err == nil {
-		if strings.TrimSpace(candidateSource) == "" || strings.TrimSpace(candidateSource) == stanzaID {
+		trimmed := strings.TrimSpace(candidateSource)
+		if trimmed == "" || trimmed == candidateReplyID || trimmed == stanzaID {
 			return candidateReplyID, nil
 		}
 		// candidateReplyID collides with a distinct message (different source_id).

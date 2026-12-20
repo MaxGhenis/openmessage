@@ -995,6 +995,24 @@ func resolveExistingReplyTargetInV2(
 			return "", nil, "", err
 		}
 	}
+	if accountID == googleAccountID {
+		// Check conflicting explicit Google SourceID BEFORE looking up by
+		// remoteMessageID so another migrated row whose SourceID collides with
+		// this row's legacy MessageID cannot bypass the unquotable-target guard.
+		if sourceID := resolvedTarget.SourceID; sourceID != "" && sourceID != remoteMessageID {
+			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, sourceID); err == nil {
+				return "", nil, "", fmt.Errorf(
+					"%w: legacy message %q is already stored as %q under unquotable remote id %q",
+					ErrReplyTargetUnavailable,
+					legacyMessageID,
+					existing.MessageID,
+					sourceID,
+				)
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				return "", nil, "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+			}
+		}
+	}
 	// Check exact remoteMessageID first so an existing legacy-reply copy (e.g.
 	// Signal signal:<ts>) stays stable across idempotent retries even if ingest
 	// later adds a bare-ID copy.
@@ -1018,23 +1036,6 @@ func resolveExistingReplyTargetInV2(
 					(existing.SenderIdentityID != nil && strings.TrimSpace(*existing.SenderIdentityID) != "") {
 					return existing.MessageID, resolvedTarget, remoteMessageID, nil
 				}
-			} else if !errors.Is(err, sqlite.ErrNotFound) {
-				return "", nil, "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
-			}
-		}
-	}
-	if accountID == googleAccountID {
-		// Migration preserves nonempty SourceID verbatim (deriveRemoteMessageID),
-		// so check the exact SourceID without trimming to match migrated rows.
-		if sourceID := resolvedTarget.SourceID; sourceID != "" && sourceID != remoteMessageID {
-			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, sourceID); err == nil {
-				return "", nil, "", fmt.Errorf(
-					"%w: legacy message %q is already stored as %q under unquotable remote id %q",
-					ErrReplyTargetUnavailable,
-					legacyMessageID,
-					existing.MessageID,
-					sourceID,
-				)
 			} else if !errors.Is(err, sqlite.ErrNotFound) {
 				return "", nil, "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
 			}

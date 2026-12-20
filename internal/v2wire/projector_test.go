@@ -2385,6 +2385,58 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	if err != nil || afterEcho == nil || afterEcho.ReplyToID != "whatsapp:original" {
 		t.Fatalf("afterEcho ReplyToID = (%+v, %v), want %q", afterEcho, err, "whatsapp:original")
 	}
+
+	// Prefixed WhatsApp source_id case (matching cmd/r5_backend_it_test.go):
+	// legacy message_id "whatsapp:wa-r5-lid" with SourceID "whatsapp:wa-r5-explicit-source"
+	// must resolve to "whatsapp:wa-r5-lid" across both projection and live echo delivery.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "whatsapp:wa-r5-lid", ConversationID: waLegacyID,
+		Body: "prefixed source message", TimestampMS: nowMS - 500,
+		Status: "delivered", SourcePlatform: "whatsapp", SourceID: "whatsapp:wa-r5-explicit-source",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(wa-r5-lid): %v", err)
+	}
+	if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID: "v2-wa-prefixed-src", AccountID: whatsappAccountID, ConversationID: waV2ID,
+			RemoteMessageID: "whatsapp:wa-r5-explicit-source", Direction: sqlite.MessageDirectionIncoming,
+			State: sqlite.MessageStateActive, Body: "prefixed source message",
+			OccurredAtMS: nowMS - 500, CreatedAtMS: nowMS - 500, UpdatedAtMS: nowMS - 500,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(wa-prefixed-src): %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "wa-reply-prefixed-1", AcceptedAt: time.Now()})
+	if _, err := SubmitText(context.Background(), Deps{
+		Legacy: legacy, V2: v2, Service: service, Registry: registry,
+	}, TextInput{
+		ConversationID: waLegacyID, Body: "replying to prefixed source",
+		ReplyToID: "whatsapp:wa-r5-lid", IdempotencyKey: "wa-prefixed-src-reply-1",
+	}); err != nil {
+		t.Fatalf("SubmitText(prefixed source): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(prefixed source): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(prefixed source): %v", err)
+	}
+	projPrefixed, err := legacy.GetMessageByID("whatsapp:wa-reply-prefixed-1")
+	if err != nil || projPrefixed == nil || projPrefixed.ReplyToID != "whatsapp:wa-r5-lid" {
+		t.Fatalf("projected prefixed-source reply = (%+v, %v), want ReplyToID=%q", projPrefixed, err, "whatsapp:wa-r5-lid")
+	}
+	if err := legacy.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
+		MessageID: "whatsapp:wa-reply-prefixed-1", ConversationID: waLegacyID,
+		Body: "replying to prefixed source", TimestampMS: nowMS + 200,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:wa-r5-explicit-source",
+		SourcePlatform: "whatsapp", SourceID: "wa-reply-prefixed-1",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(prefixed source): %v", err)
+	}
+	afterPrefixedEcho, err := legacy.GetMessageByID("whatsapp:wa-reply-prefixed-1")
+	if err != nil || afterPrefixedEcho == nil || afterPrefixedEcho.ReplyToID != "whatsapp:wa-r5-lid" {
+		t.Fatalf("afterPrefixedEcho ReplyToID = (%+v, %v), want %q", afterPrefixedEcho, err, "whatsapp:wa-r5-lid")
+	}
 }
 
 func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarget(t *testing.T) {
@@ -2419,10 +2471,14 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 		t.Fatalf("v2.ReplaceConversationParticipants(): %v", err)
 	}
 
+	clock := &projectorTestClock{now: time.UnixMilli(nowMS)}
 	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
 	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
-	service := newSubmitTestService(t, v2, registry, nil)
-	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	service, err := messaging.NewMessageService(v2, registry, nil, clock, messaging.CryptoIDSource{})
+	if err != nil {
+		t.Fatalf("NewMessageService(): %v", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, clock.Now)
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
@@ -2440,12 +2496,12 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 		t.Fatalf("FindByID(parent): %v", err)
 	}
 	adapter.EnqueueTextResult(bridge.SendResult{
-		RemoteMessageID: parentQueued.TransportRequestID, AcceptedAt: time.Now(), EchoExpected: true,
+		RemoteMessageID: parentQueued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
 	})
 	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
 		t.Fatalf("DispatchDue(parent): %v", err)
 	}
-	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop()}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
 	cursor := newProjectorCursor(0)
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
 		t.Fatalf("projectConfirmedSince(parent): %v", err)
@@ -2465,7 +2521,20 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 		t.Fatalf("FindByID(reply): %v", err)
 	}
 
-	// 3. Reconcile parent to permanent Google ID in both legacy and v2 outbox BEFORE dispatching reply.
+	// 2b. Dispatching BEFORE parent reconciles must defer the adopted Google reply
+	// (never sending the provisional transport request ID into Google's quote payload).
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(while provisional): %v", err)
+	}
+	if reqs := adapter.TextRequests(); len(reqs) != 1 {
+		t.Fatalf("transport received %d requests while parent provisional (%+v), want 1 (parent only; reply must defer)", len(reqs), reqs)
+	}
+	deferredReply, err := outbox.FindByID(context.Background(), replySub.OutboxID)
+	if err != nil || deferredReply.State != sqlite.OutboxNotDispatched {
+		t.Fatalf("reply outbox while parent provisional = (%+v, %v), want not_dispatched", deferredReply, err)
+	}
+
+	// 3. Reconcile parent to permanent Google ID in both legacy and v2 outbox BEFORE retrying reply.
 	const parentCanonID = "gm-parent-reconciled-perm"
 	if err := legacy.DeleteMessageByID(tmpParentID); err != nil {
 		t.Fatalf("DeleteMessageByID(tmpParentID): %v", err)
@@ -2482,13 +2551,19 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 		t.Fatalf("ReconcileConfirm(parent): %v", err)
 	}
 
-	// 4. Dispatch & project the queued reply; its legacy ReplyToID must resolve to
-	// parentCanonID (which exists in legacy) rather than the bare transport request ID.
+	// 4. Advance clock past retry delay, dispatch & project the queued reply;
+	// verify BOTH the outgoing transport quote ID AND legacy ReplyToID resolve to parentCanonID.
+	clock.now = clock.now.Add(15 * time.Second)
 	adapter.EnqueueTextResult(bridge.SendResult{
-		RemoteMessageID: replyQueued.TransportRequestID, AcceptedAt: time.Now(), EchoExpected: true,
+		RemoteMessageID: replyQueued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
 	})
 	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
 		t.Fatalf("DispatchDue(reply): %v", err)
+	}
+	reqs := adapter.TextRequests()
+	if len(reqs) != 2 || reqs[1].ReplyTo == nil || reqs[1].ReplyTo.RemoteID != parentCanonID {
+		t.Fatalf("dispatched reply request = %+v, want ReplyTo.RemoteID=%q (not provisional %q)",
+			reqs, parentCanonID, parentQueued.TransportRequestID)
 	}
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
 		t.Fatalf("projectConfirmedSince(reply): %v", err)
@@ -2505,11 +2580,12 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 		t.Fatalf("projected reply target %q = (%+v, %v), want existing message in %q", projectedReply.ReplyToID, target, err, legacyID)
 	}
 
-	// 5. Concurrent race subcase: queue a second reply to a fresh parent whose
-	// placeholder tmp_v2_ is STILL present when resolveLegacyReplyID runs, then
-	// reconcile the parent inside beforeProjectLegacyWrite (right before
-	// ProjectGoogleV2OutgoingMessageWithGuard opens its write tx). The in-tx
-	// alias recheck must rewrite ReplyToID from deleted tmp_v2_ to parentCanon2.
+	// 5. Concurrent race subcase: parent2 reconciles in v2 outbox (allowing reply2
+	// to dispatch cleanly with permanent parent2CanonID) while legacy STILL holds
+	// tmpParent2ID (so resolveLegacyReplyID picks tmpParent2ID). Then legacy
+	// reconciliation runs inside beforeProjectLegacyWrite right before
+	// ProjectGoogleV2OutgoingMessageWithGuard opens its write tx; the in-tx
+	// alias recheck must rewrite ReplyToID from deleted tmpParent2ID to parent2CanonID.
 	parent2Sub, err := SubmitText(context.Background(), deps, TextInput{
 		ConversationID: legacyID, Body: "parent 2 msg", IdempotencyKey: "parent2-race-reconcile",
 	})
@@ -2521,7 +2597,7 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 		t.Fatalf("FindByID(parent2): %v", err)
 	}
 	adapter.EnqueueTextResult(bridge.SendResult{
-		RemoteMessageID: parent2Queued.TransportRequestID, AcceptedAt: time.Now(), EchoExpected: true,
+		RemoteMessageID: parent2Queued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
 	})
 	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
 		t.Fatalf("DispatchDue(parent2): %v", err)
@@ -2542,14 +2618,24 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 	if err != nil {
 		t.Fatalf("FindByID(reply2): %v", err)
 	}
+	const parent2CanonID = "gm-parent2-race-reconciled"
+	// Reconcile parent2 in v2 outbox FIRST while legacy still holds tmpParent2ID.
+	if _, err := outbox.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+		AccountID: googleAccountID, TransportRequestID: parent2Queued.TransportRequestID, ResultRemoteID: parent2CanonID,
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(parent2): %v", err)
+	}
 	adapter.EnqueueTextResult(bridge.SendResult{
-		RemoteMessageID: reply2Queued.TransportRequestID, AcceptedAt: time.Now(), EchoExpected: true,
+		RemoteMessageID: reply2Queued.TransportRequestID, AcceptedAt: clock.Now(), EchoExpected: true,
 	})
 	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
 		t.Fatalf("DispatchDue(reply2): %v", err)
 	}
+	reqs = adapter.TextRequests()
+	if len(reqs) != 4 || reqs[3].ReplyTo == nil || reqs[3].ReplyTo.RemoteID != parent2CanonID {
+		t.Fatalf("dispatched reply2 request = %+v, want ReplyTo.RemoteID=%q", reqs, parent2CanonID)
+	}
 
-	const parent2CanonID = "gm-parent2-race-reconciled"
 	var raceErr error
 	beforeProjectLegacyWrite = func(outboxID, _ string) {
 		if outboxID != reply2Sub.OutboxID {
